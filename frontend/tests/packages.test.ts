@@ -7,6 +7,7 @@ import {
   filterPackages,
   groupByChannel,
   installedLabel,
+  isAppPackage,
   jobCancellable,
   jobFraction,
   linkLabel,
@@ -14,6 +15,7 @@ import {
   onAppTiles,
   packageOfApp,
   sortForTiles,
+  splitPackages,
   statusLine,
   suggestedVersion,
   systemSourceLabel,
@@ -274,4 +276,38 @@ test("package icons become safe data URLs and reject untrusted payloads", () => 
   assert.equal(packageIconDataUrl({ mediaType: "image/png", data: "" }), null);
   assert.equal(packageIconDataUrl({ mediaType: "image/png", data: "a".repeat(96 * 1024 + 4) }), null);
   assert.equal(packageIconDataUrl(null), null);
+});
+
+test("app packages (Code Editor, Craft apps) group with Apps while runtimes stay in Runtimes", () => {
+  const agent: AppPackage = { id: "agent", name: "AI Agent", description: "", installed: true, removable: true };
+  const files: AppPackage = { id: "files", name: "File Station", description: "", installed: true, removable: false };
+  const aiPkg = pkg("ai-agent", { packageType: "app", appId: "agent", name: "AI Agent", installed: [{ version: "1.9.0" } as never], updateState: "ready", updates: [{ channel: "stable", from: "1.9.0", to: "1.10.0", revision: 1, replacesDefault: true, fromSystem: false }] });
+  const codeEditor = pkg("code-editor", { packageType: "app", appId: "code", name: "Code Editor", versions: [choice("1.0.0")] });
+  const wordcraft = pkg("wordcraft", { packageType: "app", appId: "wordcraft", name: "WordCraft", installed: [{ version: "0.19.1" } as never] });
+  const go = pkg("go", { packageType: "runtime", name: "Go", installed: [{ version: "1.27.4" } as never] });
+  const php = pkg("php", { packageType: "runtime", name: "PHP CLI" });
+  const all = [aiPkg, codeEditor, wordcraft, go, php];
+
+  assert.equal(isAppPackage(codeEditor), true);
+  assert.equal(isAppPackage(go), false);
+
+  // All Packages: AI Agent stays on its RAST app tile; WordCraft + Code Editor go to appPackages; Go + PHP go to runtimes.
+  const allSplit = splitPackages([agent, files], all, "all", "");
+  assert.deepEqual(allSplit.appPackages.map((p) => p.id), ["wordcraft", "code-editor"]);
+  assert.deepEqual(allSplit.runtimes.map((p) => p.id), ["go", "php"]);
+
+  // Installed: only installed app packages (WordCraft) and installed runtimes (Go).
+  const instSplit = splitPackages([agent, files], all, "installed", "");
+  assert.deepEqual(instSplit.appPackages.map((p) => p.id), ["wordcraft"]);
+  assert.deepEqual(instSplit.runtimes.map((p) => p.id), ["go"]);
+
+  // Updates: no Apps section, so packages with updates (including ai-agent) appear in the single updates list.
+  const updSplit = splitPackages([], all, "updates", "");
+  assert.deepEqual(updSplit.appPackages, []);
+  assert.deepEqual(updSplit.runtimes.map((p) => p.id), ["ai-agent"]);
+
+  // Search for Code Editor finds it in appPackages and leaves runtimes empty.
+  const searchSplit = splitPackages([], all, "all", "code editor");
+  assert.deepEqual(searchSplit.appPackages.map((p) => p.id), ["code-editor"]);
+  assert.deepEqual(searchSplit.runtimes, []);
 });

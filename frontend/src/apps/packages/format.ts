@@ -32,6 +32,34 @@ export function onAppTiles(apps: AppPackage[], packages: PackageView[]): Set<str
   return new Set(packages.filter((p) => p.appId && ids.has(p.appId)).map((p) => p.id));
 }
 
+/** Whether a catalog/installed package provides a desktop app (not a runtime). */
+export function isAppPackage(p: Pick<PackageView, "packageType">): boolean {
+  return p.packageType === "app";
+}
+
+/**
+ * Split visible packages into desktop app packages (Code Editor, Craft apps,
+ * …) and runtimes/other packages. Packages already represented on a RAST app
+ * tile (such as AI Agent) are excluded from both.
+ */
+export function splitPackages(
+  apps: AppPackage[],
+  packages: PackageView[],
+  view: PackageFilter,
+  query = "",
+): { appPackages: PackageView[]; runtimes: PackageView[] } {
+  const shownOnApps = onAppTiles(apps, packages);
+  const visible = sortForTiles(filterPackages(packages, view, query)).filter((p) => !shownOnApps.has(p.id));
+  if (view === "updates") return { appPackages: [], runtimes: visible };
+  const appPackages: PackageView[] = [];
+  const runtimes: PackageView[] = [];
+  for (const p of visible) {
+    if (isAppPackage(p)) appPackages.push(p);
+    else runtimes.push(p);
+  }
+  return { appPackages, runtimes };
+}
+
 /** The short line under an app's name: its package's version when it has one. */
 export function appTileLine(app: AppPackage, pkg?: PackageView): string {
   const kind = app.removable ? "Optional app" : "Built-in app";

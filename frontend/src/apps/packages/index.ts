@@ -19,19 +19,18 @@ import { openGithubImport } from "./github";
 import {
   appTileLine,
   filterApps,
-  filterPackages,
   groupByChannel,
+  isAppPackage,
   jobActionLabel,
   jobCancellable,
   jobFraction,
   linkLabel,
   monogram,
   monogramColor,
-  onAppTiles,
   packageIconDataUrl,
   packageOfApp,
   shortSha,
-  sortForTiles,
+  splitPackages,
   stateLabel,
   statusLine,
   suggestedVersion,
@@ -609,7 +608,8 @@ class PackageCenterApp {
     const title = VIEWS.find((v) => v.id === view)?.label ?? "Packages";
     content.appendChild(h("h2", { class: "pkg-heading" }, title));
     // The Updates view lists packages only (an app's package shows there as a tile).
-    if (view !== "updates" && this.overview.apps?.length) {
+    const hasApps = Boolean(this.overview.apps?.length) || this.overview.packages.some(isAppPackage);
+    if (view !== "updates" && hasApps) {
       this.appGrid = h("div", { class: "pkg-grid" });
       this.appSection = h("section", { class: "pkg-group", ariaLabel: "Apps" }, h("h3", { class: "pkg-group-title" }, "Apps"), this.appGrid);
       content.appendChild(this.appSection);
@@ -694,16 +694,19 @@ class PackageCenterApp {
       this.componentSection.hidden = components.length === 0;
     }
     const apps = this.appGrid ? filterApps(this.overview?.apps ?? [], view, this.query) : [];
+    const { appPackages, runtimes } = splitPackages(apps, this.overview?.packages ?? [], view, this.query);
     if (this.appGrid && this.appSection) {
       clear(this.appGrid);
       for (const app of apps) this.appGrid.appendChild(this.appTile(app));
-      this.appSection.hidden = apps.length === 0;
+      for (const p of appPackages) this.appGrid.appendChild(this.tile(p));
+      this.appSection.hidden = apps.length === 0 && appPackages.length === 0;
     }
-    // An app's package (AI Agent's) is installed and updated from the app's tile.
-    const shownOnApps = onAppTiles(apps, this.overview?.packages ?? []);
-    const packages = sortForTiles(filterPackages(this.overview?.packages ?? [], view, this.query)).filter((p) => !shownOnApps.has(p.id));
-    if (this.runtimeSection) this.runtimeSection.hidden = packages.length === 0 && apps.length > 0 && Boolean(this.query);
-    if (packages.length === 0) {
+    const hasShownApps = apps.length > 0 || appPackages.length > 0;
+    const hasShownComponents = Boolean(this.componentSection && !this.componentSection.hidden);
+    if (this.runtimeSection) {
+      this.runtimeSection.hidden = runtimes.length === 0 && (hasShownApps || hasShownComponents) && Boolean(this.query);
+    }
+    if (runtimes.length === 0) {
       grid.appendChild(
         this.query
           ? emptyBlock("No matching packages", "Try another search.")
@@ -715,7 +718,7 @@ class PackageCenterApp {
       );
       return;
     }
-    for (const p of packages) grid.appendChild(this.tile(p));
+    for (const p of runtimes) grid.appendChild(this.tile(p));
   }
 
   private tile(p: PackageView): HTMLElement {
@@ -1052,6 +1055,9 @@ class PackageCenterApp {
       el = this.pill(update ? "Update" : "Install", update ? "is-strong" : "is-accent", `${update ? "Update" : "Install"} ${p.name} ${version}`, () =>
         this.installVersion(p, version, update ? "update" : "install", state.makeDefault ?? true),
       );
+    } else if (state.action === "installed" && p.appId && p.appId !== "packages" && this.canOpen(p.appId)) {
+      const appId = p.appId;
+      el = this.pill("Open", "is-quiet", `Open ${p.name}`, () => this.ctx.openApp(appId));
     } else {
       const label =
         state.action === "update" ? "Update available" : state.action === "installed" ? "Installed" : state.action === "unavailable" ? "Unavailable" : "Not installed";
@@ -1173,6 +1179,8 @@ class PackageCenterApp {
     const scroll = this.main.scrollTop;
     clear(this.main);
     this.grid = null;
+    this.appGrid = null;
+    this.componentGrid = null;
     const content = h("div", { class: "app-content pkg-content pkg-detail" });
     this.main.appendChild(content);
     if (this.detailError) {
@@ -1226,7 +1234,11 @@ class PackageCenterApp {
 
   /** One main button (Update, Install or Up to date) and a menu for the rest. */
   private heroActions(p: PackageView): HTMLElement | null {
-    if (this.readOnly) return null;
+    const openableAppId = p.installed.length > 0 && p.appId && p.appId !== "packages" && this.canOpen(p.appId) ? p.appId : null;
+    const openBtn = openableAppId ? this.actionButton("Open", "primary", () => this.ctx.openApp(openableAppId)) : null;
+    if (this.readOnly) {
+      return openBtn ? h("div", { class: "pkg-hero-actions" }, openBtn) : null;
+    }
     const state = tileState(p);
     const version = state.version;
     let primary: HTMLButtonElement;
@@ -1235,6 +1247,8 @@ class PackageCenterApp {
       primary = this.actionButton(update ? `Update to ${version}` : `Install ${version}`, "primary", () =>
         this.installVersion(p, version, update ? "update" : "install", state.makeDefault ?? true),
       );
+    } else if (openBtn) {
+      primary = openBtn;
     } else {
       primary = h("button", { class: "btn btn-sm btn-secondary", type: "button", disabled: true }, state.action === "installed" ? "Up to date" : "Unavailable");
     }
@@ -1252,12 +1266,14 @@ class PackageCenterApp {
       });
       group.appendChild(caret);
     }
+    // When an update is ready, keep Open beside Update so the installed app stays one click away.
+    const extraOpen = openBtn && primary !== openBtn ? this.actionButton("Open", "secondary", () => this.ctx.openApp(openableAppId!)) : null;
     const uninstall =
       p.installed.length > 0
         ? this.actionButton("Uninstall", "secondary", () => this.uninstall(p))
         : null;
     if (uninstall) uninstall.title = `Remove every ${p.name} version installed by App Center`;
-    const actions = h("div", { class: "pkg-hero-actions", dataset: { actionFor: p.id } }, group, uninstall);
+    const actions = h("div", { class: "pkg-hero-actions", dataset: { actionFor: p.id } }, group, extraOpen, uninstall);
     if (this.liveJobFor(p)) actions.classList.add("hidden");
     return actions;
   }
@@ -1286,7 +1302,9 @@ class PackageCenterApp {
     items.push(["Developer", p.publisher.url ? externalLink(p.publisher.url, p.publisher.name) : p.publisher.name]);
     items.push(["Installed version", installedText(p)]);
     items.push(["Newest version", p.latest?.version ?? "—"]);
-    items.push(["In the terminal", this.terminalText(p)]);
+    if (!isAppPackage(p) || p.terminal) {
+      items.push(["In the terminal", this.terminalText(p)]);
+    }
     const everywhere = systemWideText(p, this.overview?.shell?.system);
     if (everywhere) {
       items.push([
@@ -1295,7 +1313,7 @@ class PackageCenterApp {
       ]);
     }
     items.push(["Source", p.official ? "Official RAST catalog" : externalLink(`https://github.com/${p.sourceRepo ?? ""}`, p.sourceRepo ?? "GitHub")]);
-    items.push(["Category", p.packageType === "runtime" ? "Runtime" : p.packageType]);
+    items.push(["Category", p.packageType === "runtime" ? "Runtime" : isAppPackage(p) ? "App" : p.packageType]);
     if (p.license) items.push(["License", p.license]);
     if (p.homepage) items.push(["Homepage", externalLink(p.homepage, linkLabel(p.homepage))]);
     return h(
@@ -1485,6 +1503,7 @@ class PackageCenterApp {
   }
 
   private consumersSection(p: PackageView): HTMLElement | null {
+    if (isAppPackage(p) && p.consumers.length === 0) return null;
     if (p.installed.length === 0 && p.consumers.length === 0) return null;
     const body: Array<HTMLElement | null> = [
       h("p", { class: "small muted" }, "Record what uses this runtime. A consumer that follows the default moves with it; a pinned one keeps its version and protects it from removal."),
