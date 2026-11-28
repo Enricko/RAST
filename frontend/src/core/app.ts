@@ -21,7 +21,18 @@ export interface DesktopActions {
   isPinned(appId: string): boolean;
   pin(appId: string): void;
   unpin(appId: string): void;
+  /**
+   * Ask an app's window to do something (AI Agent working in an app): the
+   * topmost window of `appId` that answers requests (see
+   * `AppContext.onRequest`) gets `method` and `params`, and the promise
+   * settles with its answer. The app opens first when no window of it is
+   * open. Rejects when the app answers no requests or fails.
+   */
+  request(appId: string, method: string, params?: unknown): Promise<unknown>;
 }
+
+/** A window's answer to another app's request (see `DesktopActions.request`). */
+export type AppRequestHandler = (method: string, params: unknown) => Promise<unknown>;
 
 export interface AppContext {
   api: ApiClient;
@@ -74,6 +85,8 @@ export interface AppContext {
    * a tab that opens the dialog closes).
    */
   onDialog(name: string, reopen: (params: unknown) => void | Promise<unknown>): () => void;
+  /** Answer other apps' requests to this window (see `DesktopActions.request`). */
+  onRequest(handler: AppRequestHandler): void;
 }
 
 export interface AppInstance {

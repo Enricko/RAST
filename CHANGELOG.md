@@ -9,6 +9,36 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Craft apps work with your RAST files.** A web page window whose app
+  follows ArtCraft's Craft web host contract (WordCraft, PdfCraft, CADCraft,
+  GridCraft, FigCraft, DeckCraft, FilmCraft, LightCraft) now runs in its
+  same-document host mode: RAST serves the page with a small bridge script,
+  in the same sandboxed origin. The window opens the file it was opened with
+  (`{ path }`, as File Station's "Open with" and AI Agent pass it); Save
+  writes that file back; Save As and exports ask for a folder (and before
+  replacing a file). The title shows the file and a dot while there are
+  unsaved changes. The app still reaches nothing of RAST: only the window
+  talks to it, and the window decides where a save goes.
+- **Apps can ask other apps' windows to do something.** `ctx.onRequest`
+  lets a window answer requests; `ctx.desktop.request(appId, method,
+  params)` hands one to the app's topmost window (opening the app first when
+  none is open). A Craft web page window answers through the app's page
+  command API (`window.<app>.request`: its commands, document and window
+  state, typing, screenshots), so AI Agent 1.8.0 can work in it.
+- The host API's app list says which apps' windows may answer requests
+  (`commands` in `GET /v1/users/{id}/apps`).
+
+### Changed
+
+- A web page window may name the files it opens (`app.window.opens`), so
+  File Station offers "Open in <app>" for them; RAST 0.9.19 refused `opens`
+  on web page windows.
+- A web page window's page is fetched again each time (it carries RAST's
+  bridge); its address changed once, so pages browsers kept from before
+  load anew. The app's other files stay cached for good.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

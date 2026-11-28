@@ -942,10 +942,11 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
     };
     if window.is_web() {
         file("app.window.entry", &window.entry, ".html")?;
-        if !window.styles.is_empty() || !window.opens.is_empty() {
+        // It may name files it opens: one that follows the Craft web host
+        // contract takes them from RAST (RAST 0.9.20 and later).
+        if !window.styles.is_empty() {
             return Err(
-                "a web page window (app.window.entry ending in .html) takes no styles or opens"
-                    .into(),
+                "a web page window (app.window.entry ending in .html) takes no styles".into(),
             );
         }
     } else {
@@ -1463,10 +1464,6 @@ pub(crate) mod tests {
                 serde_json::json!({"entry": "web/index.html", "sdk": 1, "styles": ["a.css"]}),
             ),
             (
-                "opens",
-                serde_json::json!({"entry": "web/index.html", "sdk": 1, "opens": ["text"]}),
-            ),
-            (
                 "another page type",
                 serde_json::json!({"entry": "web/index.php", "sdk": 1}),
             ),
@@ -1474,6 +1471,13 @@ pub(crate) mod tests {
             web["app"]["window"] = window;
             assert!(parse_value(&web).is_err(), "{what}");
         }
+        // It may name the files it opens (taken from RAST by the bridge).
+        web["app"]["window"] =
+            serde_json::json!({"entry": "web/index.html", "sdk": 1, "opens": [".docx", "pdf"]});
+        assert_eq!(
+            parse_value(&web).unwrap().app.unwrap().window.opens,
+            vec![".docx".to_string(), "pdf".to_string()]
+        );
         // Files the window opens: kinds and extensions.
         let mut opens = sample_app();
         opens["app"]["window"]["opens"] = serde_json::json!(["text", ".py", ".c++", ".tar_gz"]);

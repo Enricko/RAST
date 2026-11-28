@@ -1,0 +1,204 @@
+// A web page window's side of RAST's bridge (the page's side is
+// `src/apphost/web_bridge.js`, which RAST serves in the page): messages
+// between the RAST window and an app in its sandboxed frame that follows the
+// Craft web host contract. The app takes documents (`open`), hands over what
+// it saves (`save`, answered by `saved`), says when it has unsaved changes
+// (`dirty`), and answers requests through its page command API (`request`,
+// answered by `reply`).
+//
+// Everything from the frame is the app's word, never trusted further than
+// that: the window decides where a save goes.
+
+/** A file the app saved or exported, for the window to store. */
+export interface WebSave {
+  /** The file's name (as the app gives it; clean it before use). */
+  name: string;
+  bytes: ArrayBuffer;
+  /** Answer `saved` with it once stored (absent: nothing to answer). */
+  id?: unknown;
+  /** The saved file becomes the document's file (Save As). */
+  saveAs: boolean;
+}
+
+export interface WebBridgeHooks {
+  /** The app takes documents now. */
+  ready?(): void;
+  save?(save: WebSave): void;
+  dirty?(dirty: boolean): void;
+  failed?(error: string): void;
+}
+
+/** The frame's window, as the bridge posts to it. */
+export interface WebFrameTarget {
+  postMessage(message: unknown, targetOrigin: string, transfer?: Transferable[]): void;
+}
+
+/** How long after the page's modules ran the app may still say what it offers. */
+export const OFFER_GRACE_MS = 4000;
+
+interface Pending {
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export class WebBridge {
+  private documents = false;
+  private commands = false;
+  /** When the page's modules ran (null: not yet). */
+  private startedAt: number | null = null;
+  private readonly pending = new Map<number, Pending>();
+  private readonly waiters = new Set<() => void>();
+  private nextId = 1;
+  private disposed = false;
+
+  constructor(
+    private readonly target: WebFrameTarget,
+    private readonly hooks: WebBridgeHooks,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  /** A message from the frame (the caller checked it came from the frame). */
+  receive(data: unknown): void {
+    if (this.disposed || !isRecord(data) || data.rastWeb !== 1) return;
+    switch (data.kind) {
+      case "hello":
+        if (data.started === true && this.startedAt === null) this.startedAt = this.now();
+        if (data.documents === true) this.documents = true;
+        if (data.commands === true) this.commands = true;
+        this.wake();
+        break;
+      case "ready": {
+        const first = !this.documents;
+        this.documents = true;
+        this.wake();
+        if (first) this.hooks.ready?.();
+        break;
+      }
+      case "save":
+        if (typeof data.name === "string" && data.bytes instanceof ArrayBuffer) {
+          this.hooks.save?.({
+            name: data.name,
+            bytes: data.bytes,
+            ...(data.id !== undefined ? { id: data.id } : {}),
+            saveAs: data.saveAs === true,
+          });
+        }
+        break;
+      case "dirty":
+        this.hooks.dirty?.(data.dirty === true);
+        break;
+      case "failed":
+        this.hooks.failed?.(typeof data.error === "string" ? data.error : "");
+        break;
+      case "reply": {
+        const id = typeof data.id === "number" ? data.id : NaN;
+        const waiting = this.pending.get(id);
+        if (!waiting) return;
+        this.pending.delete(id);
+        clearTimeout(waiting.timer);
+        if (data.ok === true) waiting.resolve(data.result ?? null);
+        else waiting.reject(new Error(typeof data.error === "string" && data.error ? data.error : "the app could not do it"));
+        break;
+      }
+    }
+  }
+
+  /** Whether the app takes documents (waits until it says, at most `limitMs`). */
+  takesDocuments(limitMs: number): Promise<boolean> {
+    return this.until(() => (this.documents ? true : this.settled() ? false : null), limitMs);
+  }
+
+  /** Whether the app answers requests (waits until it says, at most `limitMs`). */
+  takesCommands(limitMs: number): Promise<boolean> {
+    return this.until(() => (this.commands ? true : this.settled() ? false : null), limitMs);
+  }
+
+  /** Hand the app a document to open (the bytes move to the frame). */
+  open(name: string, bytes: ArrayBuffer): void {
+    this.post({ kind: "open", name, bytes }, [bytes]);
+  }
+
+  /** The save `id` is stored. */
+  saved(id: unknown): void {
+    this.post({ kind: "saved", id });
+  }
+
+  /** Ask the frame what the app offers again (after the frame reloaded). */
+  hello(): void {
+    this.post({ kind: "hello" });
+  }
+
+  /** One request to the app's page command API. */
+  request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    if (this.disposed) return Promise.reject(new Error("the window is closed"));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`no answer in ${Math.round(timeoutMs / 1000)} seconds`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.post({ kind: "request", id, method, params: params ?? {} });
+    });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const waiting of this.pending.values()) {
+      clearTimeout(waiting.timer);
+      waiting.reject(new Error("the window is closed"));
+    }
+    this.pending.clear();
+    this.wake();
+  }
+
+  /** The page ran long enough that what it offers is what it says. */
+  private settled(): boolean {
+    return this.disposed || (this.startedAt !== null && this.now() - this.startedAt >= OFFER_GRACE_MS);
+  }
+
+  private post(message: Record<string, unknown>, transfer: Transferable[] = []): void {
+    if (this.disposed) return;
+    // The frame's origin is opaque: it has no name to address it by.
+    this.target.postMessage({ rastWeb: 1, ...message }, "*", transfer);
+  }
+
+  private wake(): void {
+    for (const waiter of [...this.waiters]) waiter();
+  }
+
+  private until(decide: () => boolean | null, limitMs: number): Promise<boolean> {
+    const first = decide();
+    if (first !== null) return Promise.resolve(first);
+    return new Promise((resolve) => {
+      const check = () => {
+        const answer = this.disposed ? false : decide();
+        if (answer === null) return;
+        done(answer);
+      };
+      const tick = setInterval(check, 250);
+      const limit = setTimeout(() => done(decide() ?? false), limitMs);
+      const done = (answer: boolean) => {
+        clearInterval(tick);
+        clearTimeout(limit);
+        this.waiters.delete(check);
+        resolve(answer);
+      };
+      this.waiters.add(check);
+    });
+  }
+}
+
+/** A file name the app gave, as one safe name (empty when nothing is left). */
+export function cleanFileName(raw: string): string {
+  const last = raw.split(/[/\\]/).pop() ?? "";
+  // eslint-disable-next-line no-control-regex
+  const name = last.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 255);
+  return name === "." || name === ".." ? "" : name;
+}

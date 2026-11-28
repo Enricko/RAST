@@ -41,16 +41,26 @@ an `app` section; the `runtime` section is optional:
   do through RAST's API); an app with a server program needs an
   administrator's grant. Both are listed in the access rules.
 - A web page window: `window.entry` names an `.html` page (e.g.
-  `web/index.html`, with `sdk: 1` and no `styles` or `opens`), a
-  self-contained web app such as the Craft apps' WebAssembly builds. The
-  desktop shows it in a frame sandboxed without `allow-same-origin`, so it
-  runs in an opaque origin: no session, no RAST API, no storage, and it may
-  reach the web. RAST serves the page's folder at
-  `/api/appweb/<key>/…` (`key` = HMAC of app id, version and revision with
-  the server's secret, given only with `/api/appfiles`) without a sign-in,
-  with `.wasm` as `application/wasm`, `Access-Control-Allow-Origin: *` and
-  the policy `WEB_CSP` in `src/apphost/proxy.rs` (inline scripts and
+  `web/index.html`, with `sdk: 1` and no `styles`), a self-contained web
+  app such as the Craft apps' WebAssembly builds. The desktop shows it in a
+  frame sandboxed without `allow-same-origin`, so it runs in an opaque
+  origin: no session, no RAST API, no storage, and it may reach the web.
+  RAST serves the page's folder at `/api/appweb/<key>/…` (`key` = HMAC of
+  app id, version, revision and the bridge's generation with the server's
+  secret, given only with `/api/appfiles`) without a sign-in, with `.wasm`
+  as `application/wasm`, `Access-Control-Allow-Origin: *` and the policy
+  `WEB_CSP` in `src/apphost/proxy.rs` (inline scripts and
   `'wasm-unsafe-eval'` allowed in the sandbox).
+- The page itself comes with RAST's bridge script
+  (`src/apphost/web_bridge.js`, uncached): for an app that follows
+  ArtCraft's Craft web host contract (craft-web-host, craft-web-api) it
+  turns on the same-document host mode (`data-host="page"` on the page's
+  canvas) and relays between the app and its window with `postMessage`.
+  The window opens `{ path }` in the app, stores its saves (Save writes the
+  open file; Save As and exports ask for a folder), and answers other apps'
+  requests (`ctx.desktop.request`) through the app's page command API.
+  Such a window may name the files it opens in `opens` (RAST 0.9.20 and
+  later).
 - `window.entry`: an ES module whose default export is `{ mount(ctx, sdk) }`;
   RAST serves the entry's folder at
   `/api/appfiles/<appId>/<version>/<revision>/…` (immutable per version).

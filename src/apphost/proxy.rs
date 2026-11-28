@@ -200,11 +200,42 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 's
 media-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' data: blob: https:; \
 frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
+/// RAST's script in a web page window's page (see `web_bridge.js`): it joins
+/// the window to an app that follows the Craft web host contract, so the app
+/// opens and saves the person's RAST files and answers other apps' requests.
+const WEB_BRIDGE: &str = include_str!("web_bridge.js");
+/// Largest page RAST adds its script to (a larger one is served as it is).
+const MAX_BRIDGED_PAGE: u64 = 2 * 1024 * 1024;
+
+/// The page with RAST's script in it, just before `</body>`: the page's
+/// canvas is there by then, and its module scripts run only after the whole
+/// document is read, so the script's listeners are in place before the app
+/// starts.
+fn page_with_bridge(html: &str) -> String {
+    let script = format!("<script>{WEB_BRIDGE}</script>");
+    match html.to_ascii_lowercase().rfind("</body>") {
+        Some(at) => format!("{}{script}\n{}", &html[..at], &html[at..]),
+        None => format!("{html}\n{script}\n"),
+    }
+}
+
+/// What a web page window's address key signs: the app's version, and the
+/// bridge's generation, so a page browsers kept from before a change of
+/// [`WEB_BRIDGE`] that matters is asked for again at a new address (its
+/// files are cached for good under the old one).
+fn web_key_message(app: &App) -> String {
+    format!(
+        "{}\n{}\n{}\nbridge 1",
+        app.app_id, app.version, app.revision
+    )
+}
+
 /// The secret part of a web page window's address: the same for a version's
 /// files on this server, unguessable without the server's secret.
 fn web_key(state: &AppState, app: &App) -> String {
-    let message = format!("{}\n{}\n{}", app.app_id, app.version, app.revision);
-    state.secrets.hmac_hex("app web files", message.as_bytes())
+    state
+        .secrets
+        .hmac_hex("app web files", web_key_message(app).as_bytes())
 }
 
 /// The media type RAST serves an app's file as.
@@ -303,10 +334,9 @@ pub async fn web_files(
         .into_iter()
         .filter(|app| app.spec.window.is_web())
         .find(|app| {
-            let message = format!("{}\n{}\n{}", app.app_id, app.version, app.revision);
             state
                 .secrets
-                .verify_hmac_hex("app web files", message.as_bytes(), &key)
+                .verify_hmac_hex("app web files", web_key_message(app).as_bytes(), &key)
         })
         .ok_or_else(not_found)?;
     let relative = std::path::Path::new(&path);
@@ -335,21 +365,42 @@ pub async fn web_files(
     if !meta.is_file() {
         return Err(not_found());
     }
-    let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-        opened,
-        256 * 1024,
-    ));
+    // The window's own page carries RAST's script, which changes with RAST
+    // (not with the app): asked for again each time.
+    let page = std::path::Path::new(&app.spec.window.entry)
+        .file_name()
+        .is_some_and(|name| relative.as_os_str() == name);
+    let bridged = if page && meta.len() <= MAX_BRIDGED_PAGE {
+        tokio::fs::read(&file)
+            .await
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|html| page_with_bridge(&html))
+    } else {
+        None
+    };
+    let (body, length, cache) = match bridged {
+        Some(html) => {
+            let length = html.len() as u64;
+            (Body::from(html), length, "no-cache")
+        }
+        None => (
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+                opened,
+                256 * 1024,
+            )),
+            meta.len(),
+            "public, max-age=31536000, immutable",
+        ),
+    };
     let mut response = Response::new(body);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(media_type(&file)),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.len()));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
-    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(WEB_CSP),
@@ -445,4 +496,35 @@ pub async fn files(
         HeaderValue::from_static("nosniff"),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bridge_goes_in_before_the_end_of_the_body() {
+        let html = "<html><head><script type=\"module\">import init from './a.js';</script></head><body>\n  <canvas id=\"wordcraft_canvas\"></canvas>\n</BODY>\n</html>\n";
+        let out = page_with_bridge(html);
+        let script = format!("<script>{WEB_BRIDGE}</script>\n</BODY>");
+        assert!(out.contains(&script), "{out}");
+        assert!(out.starts_with("<html><head><script type=\"module\">"));
+        assert!(out.ends_with("</BODY>\n</html>\n"));
+        assert_eq!(out.matches("<canvas").count(), 1);
+    }
+
+    #[test]
+    fn a_page_without_a_body_end_gets_the_bridge_at_its_end() {
+        let out = page_with_bridge("<canvas id=\"x\"></canvas>");
+        assert_eq!(
+            out,
+            format!("<canvas id=\"x\"></canvas>\n<script>{WEB_BRIDGE}</script>\n")
+        );
+    }
+
+    #[test]
+    fn the_bridge_never_ends_its_own_script_element() {
+        assert!(!WEB_BRIDGE.to_ascii_lowercase().contains("</script"));
+        assert!(!WEB_BRIDGE.contains("<!--"));
+    }
 }

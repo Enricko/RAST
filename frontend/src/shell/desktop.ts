@@ -3,7 +3,7 @@
 
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
-import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type DesktopActions } from "../core/app";
+import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions } from "../core/app";
 import { rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
@@ -108,6 +108,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const reopenListeners = new Map<string, (params: unknown) => void>();
   /** Apps that follow another page moving them elsewhere. */
   const placeListeners = new Map<string, (params: unknown) => void>();
+  /** Windows that answer other apps' requests (`ctx.onRequest`), by window. */
+  const requestHandlers = new Map<string, { appId: string; handle: AppRequestHandler }>();
   /**
    * Windows opened or moved from a saved session, with the placement saved
    * and the one shown: a smaller screen moves windows to fit, and as long as
@@ -276,6 +278,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           windowParams.delete(windowId);
           windowKeys.delete(windowId);
           placeListeners.delete(windowId);
+          requestHandlers.delete(windowId);
           sessionPlaces.delete(windowId);
         });
         mount.contentEl.replaceChildren();
@@ -358,6 +361,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           },
           dialog: (name: string, dialogParams?: unknown) => dialogs.session(name, dialogParams),
           onDialog: (name: string, reopen: (next: unknown) => void) => dialogs.register(name, reopen),
+          onRequest: (handler: AppRequestHandler) => {
+            if (!mount.window.isClosed()) requestHandlers.set(windowId, { appId: app.id, handle: handler });
+          },
         };
         await app.mount(ctx);
         // Dialogs the window had open open again now that the app runs.
@@ -665,7 +671,37 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     isPinned,
     pin: pinApp,
     unpin: unpinApp,
+    request: requestApp,
   };
+
+  /** The topmost window of `appId` that answers requests. */
+  function requestTarget(appId: string): AppRequestHandler | null {
+    const order = wm.stackOrder();
+    for (let index = order.length - 1; index >= 0; index -= 1) {
+      const entry = requestHandlers.get(order[index] ?? "");
+      if (entry?.appId === appId) return entry.handle;
+    }
+    return null;
+  }
+
+  async function requestApp(appId: string, method: string, params?: unknown): Promise<unknown> {
+    const app = visibleApps().find((candidate) => candidate.id === appId);
+    if (!app) throw new Error(`${findApp(appId)?.name ?? appId} is not available to this account`);
+    let target = requestTarget(appId);
+    if (!target) {
+      // Open it, then wait for its window to start; a window already open
+      // answers as soon as it has mounted, or not at all.
+      const open = wm.list().some((win) => win.appId === appId);
+      if (!open) openApp(appId);
+      const until = Date.now() + (open ? 3000 : 20_000);
+      while (!target && !disposed && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        target = requestTarget(appId);
+      }
+    }
+    if (!target) throw new Error(`${app.name} takes no commands`);
+    return target(method, params ?? {});
+  }
 
   // --------------------------------------------------------------- panels
   function closePanel(): void {

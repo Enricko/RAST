@@ -1,0 +1,117 @@
+// A web page window's bridge to an app in its frame (the Craft web host
+// contract): documents in, saves out, requests answered, and an app without
+// the contract recognised as such once its page ran.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { cleanFileName, OFFER_GRACE_MS, WebBridge, type WebSave } from "../src/core/web-bridge";
+
+function harness() {
+  const posted: Array<{ message: Record<string, unknown>; origin: string; transfer: unknown[] }> = [];
+  const saves: WebSave[] = [];
+  const dirty: boolean[] = [];
+  const failed: string[] = [];
+  let readies = 0;
+  let clock = 1000;
+  const bridge = new WebBridge(
+    { postMessage: (message, origin, transfer) => posted.push({ message: message as Record<string, unknown>, origin, transfer: transfer ?? [] }) },
+    {
+      ready: () => (readies += 1),
+      save: (save) => saves.push(save),
+      dirty: (value) => dirty.push(value),
+      failed: (error) => failed.push(error),
+    },
+    () => clock,
+  );
+  return {
+    bridge,
+    posted,
+    saves,
+    dirty,
+    failed,
+    readies: () => readies,
+    advance: (ms: number) => (clock += ms),
+  };
+}
+
+test("an app that says ready takes documents, and opening hands it the bytes", async () => {
+  const h = harness();
+  h.bridge.receive({ rastWeb: 1, kind: "ready", version: "1", appVersion: "0.19.1" });
+  h.bridge.receive({ rastWeb: 1, kind: "ready" });
+  assert.equal(h.readies(), 1);
+  assert.equal(await h.bridge.takesDocuments(10), true);
+  const bytes = new ArrayBuffer(4);
+  h.bridge.open("Poem.docx", bytes);
+  assert.deepEqual(h.posted.at(-1)?.message, { rastWeb: 1, kind: "open", name: "Poem.docx", bytes });
+  assert.equal(h.posted.at(-1)?.origin, "*");
+  assert.deepEqual(h.posted.at(-1)?.transfer, [bytes]);
+});
+
+test("an app without the contract is known once its page ran a while", async () => {
+  const h = harness();
+  h.bridge.receive({ rastWeb: 1, kind: "hello", app: "photocraft", started: true, documents: false, commands: false });
+  const pending = h.bridge.takesDocuments(5000);
+  h.advance(OFFER_GRACE_MS);
+  assert.equal(await pending, false);
+  assert.equal(await h.bridge.takesCommands(10), false);
+});
+
+test("before the page ran, nothing is decided until the limit", async () => {
+  const h = harness();
+  assert.equal(await h.bridge.takesCommands(30), false);
+  const later = h.bridge.takesCommands(5000);
+  h.bridge.receive({ rastWeb: 1, kind: "hello", started: true, documents: true, commands: true });
+  assert.equal(await later, true);
+});
+
+test("saves, unsaved changes and failures reach the window; odd messages do not", () => {
+  const h = harness();
+  const bytes = new ArrayBuffer(2);
+  h.bridge.receive({ rastWeb: 1, kind: "save", name: "Poem.docx", bytes, id: 7, saveAs: false });
+  h.bridge.receive({ rastWeb: 1, kind: "save", name: "Poem.pdf", bytes });
+  h.bridge.receive({ rastWeb: 1, kind: "save", name: "x", bytes: "not bytes" });
+  h.bridge.receive({ kind: "save", name: "y", bytes });
+  h.bridge.receive(null);
+  h.bridge.receive({ rastWeb: 1, kind: "dirty", dirty: true });
+  h.bridge.receive({ rastWeb: 1, kind: "failed", error: "no WebGL2" });
+  assert.deepEqual(h.saves, [
+    { name: "Poem.docx", bytes, id: 7, saveAs: false },
+    { name: "Poem.pdf", bytes, saveAs: false },
+  ]);
+  assert.deepEqual(h.dirty, [true]);
+  assert.deepEqual(h.failed, ["no WebGL2"]);
+  h.bridge.saved(7);
+  assert.deepEqual(h.posted.at(-1)?.message, { rastWeb: 1, kind: "saved", id: 7 });
+});
+
+test("a request settles with the app's reply, an error, or the limit", async () => {
+  const h = harness();
+  const asked = h.bridge.request("document.inspect", { text: true }, 1000);
+  const sent = h.posted.at(-1)?.message;
+  assert.equal(sent?.kind, "request");
+  assert.equal(sent?.method, "document.inspect");
+  assert.deepEqual(sent?.params, { text: true });
+  h.bridge.receive({ rastWeb: 1, kind: "reply", id: sent?.id, ok: true, result: { blocks: [] } });
+  assert.deepEqual(await asked, { blocks: [] });
+
+  const refused = h.bridge.request("engine.execute", {}, 1000);
+  const second = h.posted.at(-1)?.message;
+  h.bridge.receive({ rastWeb: 1, kind: "reply", id: second?.id, ok: false, error: "unknown command" });
+  await assert.rejects(refused, /unknown command/);
+
+  await assert.rejects(h.bridge.request("ui.inspect", {}, 20), /no answer in 0 seconds/);
+
+  const open = h.bridge.request("ui.inspect", {}, 1000);
+  h.bridge.dispose();
+  await assert.rejects(open, /the window is closed/);
+  await assert.rejects(h.bridge.request("ui.inspect", {}, 1000), /the window is closed/);
+});
+
+test("file names from the app come down to one safe name", () => {
+  assert.equal(cleanFileName("Poem.docx"), "Poem.docx");
+  assert.equal(cleanFileName("../../etc/passwd"), "passwd");
+  assert.equal(cleanFileName("C:\\Users\\me\\Report.pdf"), "Report.pdf");
+  assert.equal(cleanFileName(" a\u0000b\u001f.txt "), "ab.txt");
+  assert.equal(cleanFileName(".."), "");
+  assert.equal(cleanFileName("folder/"), "");
+  assert.equal(cleanFileName("x".repeat(300)).length, 255);
+});

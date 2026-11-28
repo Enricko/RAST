@@ -9,7 +9,7 @@
 //! | GET | `/v1/users/{id}` | `{user}` (404 when gone) |
 //! | GET | `/v1/groups` | `{groups:[{id, name}]}` |
 //! | GET | `/v1/users/{id}/apps/{appId}` | `{allowed, readOnly, installed}`: may the account open that RAST app |
-//! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest |
+//! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does) |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
 //! | GET | `/v1/terminal/status` | the root helper's status, or 503 `terminal_off` |
@@ -284,11 +284,15 @@ async fn user_apps(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
             if !user.is_admin() && !access::app_access(&state.db, &user, &app_id).await?.allowed {
                 continue;
             }
+            // A web page window may answer other apps' requests (an app
+            // that follows the Craft web host contract does).
+            let commands = window.as_ref().is_some_and(|w| w.is_web());
             apps.push(json!({
                 "id": app_id,
                 "name": access::app_label(&app_id),
                 "description": access::app_description(&app_id),
                 "opens": window.map(|w| w.opens).unwrap_or_default(),
+                "commands": commands,
             }));
         }
     }

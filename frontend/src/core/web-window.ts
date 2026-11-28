@@ -1,0 +1,184 @@
+// A web page window: the app's page in a sandboxed frame of its own origin,
+// which reaches nothing of RAST. An app that follows the Craft web host
+// contract works with the person's RAST files through the window (see
+// `web-bridge.ts`): the window opens `{ path }` in it, stores what it saves
+// (Save writes the open file; Save As and exports ask for a folder), and
+// answers other apps' requests (AI Agent working in it) through its page
+// command API.
+
+import { baseName, joinPath, parentPath } from "../apps/files/types";
+import { pickDestination } from "../apps/files/picker";
+import { AppLifecycle } from "../components/lifecycle";
+import type { AppContext, AppInstance } from "./app";
+import { confirmDialog, errorMessage } from "./ui";
+import { cleanFileName, WebBridge, type WebSave } from "./web-bridge";
+
+/** What a web page window's frame may do (the server's policy says the same). */
+export const WEB_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock";
+
+/** Largest file the window hands an app (the Craft apps' own limit). */
+const MAX_OPEN_BYTES = 512 * 1024 * 1024;
+/** How long an app may take to start before it is asked something. */
+const START_LIMIT_MS = 90_000;
+/** How long one request to the app may take. */
+const REQUEST_LIMIT_MS = 45_000;
+
+interface WebWindow {
+  name: string;
+}
+
+function pathOf(params: unknown): string | null {
+  const path = (params as { path?: unknown } | null | undefined)?.path;
+  return typeof path === "string" && path.startsWith("/") && path.length > 1 ? path : null;
+}
+
+/** Show a web page window: its page fills the window. */
+export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): AppInstance {
+  const lifecycle = new AppLifecycle(ctx);
+  const frame = document.createElement("iframe");
+  frame.className = "package-web-frame";
+  frame.src = page;
+  frame.title = window.name;
+  frame.setAttribute("sandbox", WEB_SANDBOX);
+  frame.setAttribute("allow", "fullscreen; clipboard-read; clipboard-write");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  ctx.root.classList.add("package-web-root");
+  ctx.root.replaceChildren(frame);
+
+  let path: string | null = null;
+  let dirty = false;
+  let opened = 0;
+  /** The document being opened: requests wait for it. */
+  let opening: Promise<void> = Promise.resolve();
+  let saving: Promise<void> = Promise.resolve();
+
+  const showTitle = () => {
+    const mark = dirty ? "• " : "";
+    ctx.setTitle(path ? `${mark}${baseName(path)} — ${window.name}` : `${mark}${window.name}`);
+  };
+
+  const bridge = new WebBridge(
+    { postMessage: (message, origin, transfer) => frame.contentWindow?.postMessage(message, origin, transfer ?? []) },
+    {
+      save: (save) => {
+        saving = saving.then(() => store(save)).catch((error) => {
+          ctx.toast.error(`Could not save ${cleanFileName(save.name) || "the file"}: ${errorMessage(error)}`);
+        });
+      },
+      dirty: (next) => {
+        dirty = next;
+        showTitle();
+      },
+      failed: (error) => {
+        if (error) ctx.toast.warning(`${window.name}: ${error}`);
+      },
+    },
+  );
+
+  const onMessage = (event: MessageEvent) => {
+    if (frame.contentWindow && event.source === frame.contentWindow) bridge.receive(event.data);
+  };
+  globalThis.addEventListener("message", onMessage);
+
+  /** Hand the app the file at `next` from the person's files. */
+  function openDocument(next: string): void {
+    const ticket = ++opened;
+    const name = baseName(next);
+    opening = (async () => {
+      if (!(await bridge.takesDocuments(START_LIMIT_MS))) {
+        if (ticket === opened) ctx.toast.info(`${window.name} opens files from its own File menu.`);
+        return;
+      }
+      const response = await fetch(ctx.api.downloadUrl(next), { credentials: "same-origin", signal: lifecycle.signal });
+      if (!response.ok) throw new Error(response.status === 404 ? "it is no longer there" : `the server answered ${response.status}`);
+      const size = Number(response.headers.get("content-length") ?? "0");
+      if (size > MAX_OPEN_BYTES) throw new Error("it is larger than 512 MB");
+      const bytes = await response.arrayBuffer();
+      if (ticket !== opened || lifecycle.signal.aborted) return;
+      bridge.open(name, bytes);
+      path = next;
+      dirty = false;
+      ctx.saveState({ path });
+      showTitle();
+      // The app reads it in its next frames.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    })().catch((error) => {
+      if (lifecycle.signal.aborted) return;
+      ctx.toast.error(`Could not open ${name}: ${errorMessage(error)}`);
+    });
+  }
+
+  /** Where a Save As or an export goes: a folder the person picks. */
+  async function chooseTarget(name: string): Promise<string | null> {
+    const folder = await pickDestination(ctx, lifecycle, {
+      title: `Save “${name}”`,
+      confirmLabel: "Save here",
+      startPath: path ? parentPath(path) : "/",
+    });
+    if (folder === null) return null;
+    const target = joinPath(folder, name);
+    const exists = await ctx.api
+      .get("/api/files/stat", { path: target })
+      .then(() => true)
+      .catch(() => false);
+    if (exists) {
+      const replace = await confirmDialog({
+        title: "Replace the file?",
+        message: `${name} is already in ${folder === "/" ? "Home" : folder}. Replace it?`,
+        confirmLabel: "Replace",
+        danger: true,
+        within: ctx.root,
+      });
+      if (!replace) return null;
+    }
+    return target;
+  }
+
+  async function store(save: WebSave): Promise<void> {
+    const name = cleanFileName(save.name) || "Untitled";
+    // Save writes the open file; everything else goes where the person says.
+    const target = !save.saveAs && path && baseName(path) === name ? path : await chooseTarget(name);
+    if (!target) return;
+    const file = new File([save.bytes], name);
+    await ctx.api.upload(parentPath(target), file, { name, overwrite: true });
+    if (save.id !== undefined) bridge.saved(save.id);
+    if (target !== path) {
+      ctx.toast.success(`Saved ${name} to ${parentPath(target) === "/" ? "Home" : parentPath(target)}`);
+      if (save.saveAs || !path) {
+        path = target;
+        ctx.saveState({ path });
+      }
+    }
+    showTitle();
+  }
+
+  const first = pathOf(ctx.params);
+  if (first) openDocument(first);
+  ctx.onReopen((params) => {
+    const next = pathOf(params);
+    if (next && next !== path) openDocument(next);
+  });
+
+  ctx.onRequest(async (method, params) => {
+    await opening;
+    if (!(await bridge.takesCommands(START_LIMIT_MS))) throw new Error(`${window.name} takes no commands`);
+    if (ctx.window.isMinimized()) ctx.window.focus();
+    return bridge.request(method, params, REQUEST_LIMIT_MS);
+  });
+
+  // A click inside the frame stays in the frame: bring the window forward
+  // when the frame takes the focus.
+  const onBlur = () => {
+    if (document.activeElement === frame) ctx.window.focus();
+  };
+  globalThis.addEventListener("blur", onBlur);
+  return {
+    destroy() {
+      globalThis.removeEventListener("blur", onBlur);
+      globalThis.removeEventListener("message", onMessage);
+      bridge.dispose();
+      lifecycle.dispose();
+      frame.remove();
+    },
+  };
+}

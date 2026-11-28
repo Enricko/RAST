@@ -4,9 +4,10 @@
 // versioned path) and hands it the window context and the SDK.
 
 import type { ApiClient } from "./api";
-import type { AppContext, AppDefinition, AppInstance } from "./app";
+import type { AppDefinition, AppInstance } from "./app";
 import { setPackageAppIcon } from "./icons";
 import { sdk } from "./sdk";
+import { mountWebPage } from "./web-window";
 
 export interface PackageWindow {
   appId: string;
@@ -30,34 +31,6 @@ export interface PackageWindow {
    * frame of its own origin, which reaches nothing of RAST.
    */
   web?: string | null;
-}
-
-/** What a web page window's frame may do (the server's policy says the same). */
-const WEB_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock";
-
-/** Show a web page window: its page fills the window. */
-function mountWebPage(ctx: AppContext, window: PackageWindow, page: string): AppInstance {
-  const frame = document.createElement("iframe");
-  frame.className = "package-web-frame";
-  frame.src = page;
-  frame.title = window.name;
-  frame.setAttribute("sandbox", WEB_SANDBOX);
-  frame.setAttribute("allow", "fullscreen; clipboard-read; clipboard-write");
-  frame.setAttribute("referrerpolicy", "no-referrer");
-  ctx.root.classList.add("package-web-root");
-  ctx.root.replaceChildren(frame);
-  // A click inside the frame stays in the frame: bring the window forward
-  // when the frame takes the focus.
-  const onBlur = () => {
-    if (document.activeElement === frame) ctx.window.focus();
-  };
-  globalThis.addEventListener("blur", onBlur);
-  return {
-    destroy() {
-      globalThis.removeEventListener("blur", onBlur);
-      frame.remove();
-    },
-  };
 }
 
 interface WindowModule {
