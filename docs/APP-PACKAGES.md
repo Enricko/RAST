@@ -44,7 +44,8 @@ an `app` section; the `runtime` section is optional:
   `web/index.html`, with `sdk: 1` and no `styles`), a self-contained web
   app such as the Craft apps' WebAssembly builds. The desktop shows it in a
   frame sandboxed without `allow-same-origin`, so it runs in an opaque
-  origin: no session, no RAST API, no storage, and it may reach the web.
+  origin: no session, no RAST API, no browser storage of its own, and it
+  may reach the web.
   RAST serves the page's folder at `/api/appweb/<key>/…` (`key` = HMAC of
   app id, version, revision and the bridge's generation with the server's
   secret, given only with `/api/appfiles`) without a sign-in, with `.wasm`
@@ -61,6 +62,18 @@ an `app` section; the `runtime` section is optional:
   requests (`ctx.desktop.request`) through the app's page command API.
   Such a window may name the files it opens in `opens` (RAST 0.9.20 and
   later).
+- Storage for web pages (RAST 0.9.21 and later): RAST's storage script
+  (`src/apphost/web_storage.js`, before the bridge) gives the page
+  `localStorage` and `indexedDB`, which the window keeps for the account on
+  the server (`/api/webstorage/<appId>`, table `web_storage`): an app's
+  settings and what it keeps follow the account to every browser, and each
+  account has its own. The frame's name carries the account's
+  `localStorage` of the app into the page before its modules run (5 MB at
+  most); IndexedDB covers databases with versions, object stores with or
+  without a key path and key generator, `put`, `add`, `get`, `getKey`,
+  `getAll`, `getAllKeys`, `count`, `delete` and `clear` by key or key
+  range, and transactions that commit or abort whole (indexes and cursors
+  throw `NotSupportedError`). One app keeps at most 256 MB for an account.
 - `window.entry`: an ES module whose default export is `{ mount(ctx, sdk) }`;
   RAST serves the entry's folder at
   `/api/appfiles/<appId>/<version>/<revision>/…` (immutable per version).

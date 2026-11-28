@@ -204,15 +204,19 @@ frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-
 /// the window to an app that follows the Craft web host contract, so the app
 /// opens and saves the person's RAST files and answers other apps' requests.
 const WEB_BRIDGE: &str = include_str!("web_bridge.js");
+/// RAST's storage in a web page window's page (see `web_storage.js`): the
+/// page's localStorage and IndexedDB, which the window keeps for the
+/// account (`/api/webstorage`). It goes before the bridge.
+const WEB_STORAGE: &str = include_str!("web_storage.js");
 /// Largest page RAST adds its script to (a larger one is served as it is).
 const MAX_BRIDGED_PAGE: u64 = 2 * 1024 * 1024;
 
-/// The page with RAST's script in it, just before `</body>`: the page's
+/// The page with RAST's scripts in it, just before `</body>`: the page's
 /// canvas is there by then, and its module scripts run only after the whole
-/// document is read, so the script's listeners are in place before the app
-/// starts.
+/// document is read, so the page has its storage and the bridge's listeners
+/// are in place before the app starts.
 fn page_with_bridge(html: &str) -> String {
-    let script = format!("<script>{WEB_BRIDGE}</script>");
+    let script = format!("<script>{WEB_STORAGE}</script><script>{WEB_BRIDGE}</script>");
     match html.to_ascii_lowercase().rfind("</body>") {
         Some(at) => format!("{}{script}\n{}", &html[..at], &html[at..]),
         None => format!("{html}\n{script}\n"),
@@ -225,7 +229,7 @@ fn page_with_bridge(html: &str) -> String {
 /// files are cached for good under the old one).
 fn web_key_message(app: &App) -> String {
     format!(
-        "{}\n{}\n{}\nbridge 1",
+        "{}\n{}\n{}\nbridge 2",
         app.app_id, app.version, app.revision
     )
 }
@@ -421,7 +425,7 @@ pub async fn web_files(
     Ok(response)
 }
 
-async fn may_open(state: &AppState, user: &AuthUser, app: &App) -> AppResult<bool> {
+pub(crate) async fn may_open(state: &AppState, user: &AuthUser, app: &App) -> AppResult<bool> {
     if app.spec.window.admin_only && !user.is_admin() {
         return Ok(false);
     }
@@ -506,7 +510,8 @@ mod tests {
     fn the_bridge_goes_in_before_the_end_of_the_body() {
         let html = "<html><head><script type=\"module\">import init from './a.js';</script></head><body>\n  <canvas id=\"wordcraft_canvas\"></canvas>\n</BODY>\n</html>\n";
         let out = page_with_bridge(html);
-        let script = format!("<script>{WEB_BRIDGE}</script>\n</BODY>");
+        let script =
+            format!("<script>{WEB_STORAGE}</script><script>{WEB_BRIDGE}</script>\n</BODY>");
         assert!(out.contains(&script), "{out}");
         assert!(out.starts_with("<html><head><script type=\"module\">"));
         assert!(out.ends_with("</BODY>\n</html>\n"));
@@ -518,13 +523,15 @@ mod tests {
         let out = page_with_bridge("<canvas id=\"x\"></canvas>");
         assert_eq!(
             out,
-            format!("<canvas id=\"x\"></canvas>\n<script>{WEB_BRIDGE}</script>\n")
+            format!("<canvas id=\"x\"></canvas>\n<script>{WEB_STORAGE}</script><script>{WEB_BRIDGE}</script>\n")
         );
     }
 
     #[test]
-    fn the_bridge_never_ends_its_own_script_element() {
-        assert!(!WEB_BRIDGE.to_ascii_lowercase().contains("</script"));
-        assert!(!WEB_BRIDGE.contains("<!--"));
+    fn the_scripts_never_end_their_own_script_element() {
+        for script in [WEB_BRIDGE, WEB_STORAGE] {
+            assert!(!script.to_ascii_lowercase().contains("</script"));
+            assert!(!script.contains("<!--"));
+        }
     }
 }

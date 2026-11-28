@@ -4,7 +4,8 @@
 // `web-bridge.ts`): the window opens `{ path }` in it, stores what it saves
 // (Save writes the open file; Save As and exports ask for a folder), and
 // answers other apps' requests (AI Agent working in it) through its page
-// command API.
+// command API. What the page stores (its localStorage and IndexedDB) the
+// window keeps for the account (see `web-storage.ts`).
 
 import { baseName, joinPath, parentPath } from "../apps/files/types";
 import { pickDestination } from "../apps/files/picker";
@@ -12,6 +13,7 @@ import { AppLifecycle } from "../components/lifecycle";
 import type { AppContext, AppInstance } from "./app";
 import { confirmDialog, errorMessage } from "./ui";
 import { cleanFileName, WebBridge, type WebSave } from "./web-bridge";
+import { frameName, WebAppStorage } from "./web-storage";
 
 /** What a web page window's frame may do (the server's policy says the same). */
 export const WEB_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock";
@@ -22,8 +24,11 @@ const MAX_OPEN_BYTES = 512 * 1024 * 1024;
 const START_LIMIT_MS = 90_000;
 /** How long one request to the app may take. */
 const REQUEST_LIMIT_MS = 45_000;
+/** How long the page waits for the account's storage before it starts without. */
+const STORAGE_WAIT_MS = 8_000;
 
 interface WebWindow {
+  appId: string;
   name: string;
 }
 
@@ -37,13 +42,11 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   const lifecycle = new AppLifecycle(ctx);
   const frame = document.createElement("iframe");
   frame.className = "package-web-frame";
-  frame.src = page;
   frame.title = window.name;
   frame.setAttribute("sandbox", WEB_SANDBOX);
   frame.setAttribute("allow", "fullscreen; clipboard-read; clipboard-write");
   frame.setAttribute("referrerpolicy", "no-referrer");
   ctx.root.classList.add("package-web-root");
-  ctx.root.replaceChildren(frame);
 
   let path: string | null = null;
   let dirty = false;
@@ -51,6 +54,12 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   /** The document being opened: requests wait for it. */
   let opening: Promise<void> = Promise.resolve();
   let saving: Promise<void> = Promise.resolve();
+  let storageWarned = false;
+  const storage = new WebAppStorage(ctx.api, window.appId, (error) => {
+    if (storageWarned || lifecycle.signal.aborted) return;
+    storageWarned = true;
+    ctx.toast.warning(`${window.name} could not keep its settings: ${errorMessage(error)}`);
+  });
 
   const showTitle = () => {
     const mark = dirty ? "• " : "";
@@ -72,8 +81,29 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       failed: (error) => {
         if (error) ctx.toast.warning(`${window.name}: ${error}`);
       },
+      storage: (request) => storage.handle(request),
     },
   );
+
+  // The page starts with the account's localStorage of the app in the
+  // frame's name (without it, when RAST is slow to answer, the page keeps
+  // nothing, as before). The browser gives the page the name the frame has
+  // when it joins the window, so the frame joins with its name and address.
+  const wait = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("RAST took too long")), STORAGE_WAIT_MS));
+  void Promise.race([storage.loadLocal(), wait])
+    .then(
+      (items) => {
+        frame.name = frameName(items);
+      },
+      () => undefined,
+    )
+    .finally(() => {
+      if (lifecycle.signal.aborted) return;
+      frame.src = page;
+      ctx.root.replaceChildren(frame);
+    });
+  const leaving = () => void storage.flush(true);
+  globalThis.addEventListener("pagehide", leaving);
 
   const onMessage = (event: MessageEvent) => {
     if (frame.contentWindow && event.source === frame.contentWindow) bridge.receive(event.data);
@@ -175,7 +205,9 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   return {
     destroy() {
       globalThis.removeEventListener("blur", onBlur);
+      globalThis.removeEventListener("pagehide", leaving);
       globalThis.removeEventListener("message", onMessage);
+      void storage.flush(true);
       bridge.dispose();
       lifecycle.dispose();
       frame.remove();

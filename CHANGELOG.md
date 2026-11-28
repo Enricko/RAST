@@ -9,6 +9,18 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Web page apps keep their settings and what they store.** Their pages
+  run in a sandbox without browser storage, so WordCraft and the other
+  Craft apps started fresh every time: the theme, recent items, "Don't show
+  this again" and added fonts were gone. RAST now gives the page
+  `localStorage` and IndexedDB and keeps both for each account on the
+  server (`/api/webstorage/<appId>`, schema v22): they come back in every
+  window and follow the account to other browsers. Each account has its
+  own; one app keeps at most 256 MB for an account (5 MB of it in
+  `localStorage`, as browsers allow).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

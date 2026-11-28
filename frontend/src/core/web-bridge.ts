@@ -4,7 +4,9 @@
 // Craft web host contract. The app takes documents (`open`), hands over what
 // it saves (`save`, answered by `saved`), says when it has unsaved changes
 // (`dirty`), and answers requests through its page command API (`request`,
-// answered by `reply`).
+// answered by `reply`). RAST's storage in the page (`web-storage.ts`) asks
+// the window to keep what the page stores (`storage`, answered by
+// `storage-reply` when it has an `id`).
 //
 // Everything from the frame is the app's word, never trusted further than
 // that: the window decides where a save goes.
@@ -26,6 +28,8 @@ export interface WebBridgeHooks {
   save?(save: WebSave): void;
   dirty?(dirty: boolean): void;
   failed?(error: string): void;
+  /** What the page stores (`web-storage.ts`): the answer to send back. */
+  storage?(request: Record<string, unknown>): Promise<unknown>;
 }
 
 /** The frame's window, as the bridge posts to it. */
@@ -95,6 +99,23 @@ export class WebBridge {
       case "failed":
         this.hooks.failed?.(typeof data.error === "string" ? data.error : "");
         break;
+      case "storage": {
+        const id = typeof data.id === "number" ? data.id : null;
+        const hook = this.hooks.storage;
+        const answer = hook ? hook(data) : Promise.reject(new Error("this window keeps nothing for the page"));
+        answer.then(
+          (result) => {
+            if (id !== null) this.post({ kind: "storage-reply", id, ok: true, result: result ?? null });
+          },
+          (error: unknown) => {
+            if (id === null) return;
+            const name = isRecord(error) && typeof error.storageName === "string" ? error.storageName : "UnknownError";
+            const message = error instanceof Error ? error.message : String(error);
+            this.post({ kind: "storage-reply", id, ok: false, error: message, name });
+          },
+        );
+        break;
+      }
       case "reply": {
         const id = typeof data.id === "number" ? data.id : NaN;
         const waiting = this.pending.get(id);

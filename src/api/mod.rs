@@ -26,6 +26,7 @@ pub mod settings;
 pub mod system;
 pub mod terminal;
 pub mod users;
+pub mod webstorage;
 
 /// Build the complete application router (API + embedded frontend).
 pub fn router(state: AppState) -> Router {
@@ -54,6 +55,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(monitor::routes())
         .merge(backup::routes())
         .merge(packages::routes())
+        .merge(webstorage::routes())
         .merge(extra)
         .route("/api/events", get(events::stream))
         // Package Center apps: their windows, and their APIs (any
