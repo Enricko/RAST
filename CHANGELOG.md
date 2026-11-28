@@ -27,6 +27,21 @@ this file by `scripts/changelog-section.sh`.
   `/v1/files/bytes` reads and writes an account's files as they are (up to
   64 MiB), and `/v1/users/{id}/webstorage/{appId}/…` reaches the account's
   storage of the app.
+- **Every app's window on the server (host API 3).** An app's server may
+  open a session of an account for a window of RAST's own window code on
+  the server (`/v1/users/{id}/window-sessions`, 12 hours at most, listed
+  in the account's Sessions as "RAST app window on the server" and
+  audited as `auth.window_session`): RAST's page at its own address with
+  `?window=<appId>` then shows that app's window alone, maximized, and
+  saves nothing of the desktop. AI Agent works in Code Editor, File
+  Station and the other apps this way with the person's browser closed.
+  `/v1/users/{id}/apps` says each app's `window` kind, and RAST takes
+  changes from its own address on the server as from its public one.
+- **Any web page app can take RAST files and other apps' requests.** The
+  web bridge takes an element marked `data-rast-app` (with an id) as
+  well as a Craft app's canvas, and an app's `ready` event as its start,
+  so a plain web app (such as the package template's example) follows the
+  same contract as the Craft apps.
 
 ### Fixed
 

@@ -1,7 +1,8 @@
 //! The host API: what an app's server may ask RAST for, over its own
 //! `host.sock` (0600 in a 0700 folder), each request carrying
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
-//! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*):
+//! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
+//! marked *3*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -10,7 +11,9 @@
 //! | GET | `/v1/users/{id}` | `{user}` (404 when gone) |
 //! | GET | `/v1/groups` | `{groups:[{id, name}]}` |
 //! | GET | `/v1/users/{id}/apps/{appId}` | `{allowed, readOnly, installed, web}`: may the account open that RAST app; `web` *2*: when allowed and its window is a web page, the page's path on `localUrl` (`/api/appweb/{key}/{page}`, served by the key alone, with RAST's scripts in the page) |
-//! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does) |
+//! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands, window}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does); `window` *3*: `web` (a web page window) or `desktop` (RAST's own window code) |
+//! | POST | `/v1/users/{id}/window-sessions` | *3* `{cookie, token, sessionId, expiresAt}`: a session of the account for its window of an app on the server, 12 hours at most (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<appId>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
+//! | DELETE | `/v1/users/{id}/window-sessions/{sessionId}` | *3* `{closed}`: ends such a session |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
 //! | GET | `/v1/terminal/status` | the root helper's status, or 503 `terminal_off` |
@@ -91,6 +94,11 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/users/{id}", get(user))
         .route("/v1/users/{id}/apps/{app_id}", get(user_app))
         .route("/v1/users/{id}/apps", get(user_apps))
+        .route("/v1/users/{id}/window-sessions", post(window_session_open))
+        .route(
+            "/v1/users/{id}/window-sessions/{session_id}",
+            axum::routing::delete(window_session_close),
+        )
         .route("/v1/groups", get(groups))
         .route("/v1/events", post(events))
         .route("/v1/audit", post(audit_entry))
@@ -141,7 +149,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 2,
+        "hostApi": 3,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -320,6 +328,7 @@ async fn user_apps(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
                 "description": access::app_description(&app_id),
                 "opens": window.map(|w| w.opens).unwrap_or_default(),
                 "commands": commands,
+                "window": if commands { "web" } else { "desktop" },
             }));
         }
     }
@@ -471,6 +480,62 @@ async fn audit_entry(
     }
     audit::record_with_events(&state.db, &state.events, log).await;
     Ok(Json(json!({ "recorded": true })))
+}
+
+// ------------------------------------------------------ window sessions
+
+/// A session for an account's window of an app on the server (*3*): its
+/// page at `localUrl` + `/?window=<appId>` shows that window alone.
+async fn window_session_open(
+    State(state): State<AppState>,
+    app: Option<Extension<Arc<App>>>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    use crate::auth::session;
+    let user = acting_user(&state, id).await?;
+    let made = session::create(
+        &state.db,
+        user.id,
+        session::WINDOW_SESSION_HOURS,
+        "127.0.0.1",
+        session::WINDOW_SESSION_AGENT,
+    )
+    .await?;
+    let mut log = AuditLog::new("auth.window_session");
+    log.user_id = Some(user.id);
+    log.username = user.username.clone();
+    log.object_type = "session".into();
+    log.object_id = made.session_id.clone();
+    log.detail = match app {
+        Some(Extension(app)) => format!("an app window on the server, for {}", app.spec.id),
+        None => "an app window on the server".into(),
+    };
+    log.ip = "127.0.0.1".into();
+    audit::record_with_events(&state.db, &state.events, log).await;
+    Ok(Json(json!({
+        "cookie": session::SESSION_COOKIE,
+        "token": made.token,
+        "sessionId": made.session_id,
+        "expiresAt": made.expires_at,
+    })))
+}
+
+/// End a window session ([`window_session_open`]) of the account.
+async fn window_session_close(
+    State(state): State<AppState>,
+    Path((id, session_id)): Path<(i64, String)>,
+) -> AppResult<Json<Value>> {
+    let closed = sqlx::query(
+        "UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND user_agent = ? AND revoked_at IS NULL",
+    )
+    .bind(crate::db::now_ms())
+    .bind(&session_id)
+    .bind(id)
+    .bind(crate::auth::session::WINDOW_SESSION_AGENT)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    Ok(Json(json!({ "closed": closed > 0 })))
 }
 
 // ------------------------------------------------------------- commands

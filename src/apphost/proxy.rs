@@ -229,7 +229,7 @@ fn page_with_bridge(html: &str) -> String {
 /// files are cached for good under the old one).
 fn web_key_message(app: &App) -> String {
     format!(
-        "{}\n{}\n{}\nbridge 2",
+        "{}\n{}\n{}\nbridge 3",
         app.app_id, app.version, app.revision
     )
 }

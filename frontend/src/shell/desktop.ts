@@ -91,6 +91,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const taskbar = h("div", { class: "taskbar", role: "toolbar", ariaLabel: "Taskbar" });
   const toast = new ToastCenter(desktop);
   desktop.append(wallpaperLayer, iconLayer, widgetLayer, windowsLayer, taskbar);
+  if (options.solo) desktop.classList.add("desktop-solo");
   deps.root.appendChild(desktop);
 
   // The account's pins (saved with its appearance); defaults until loaded.
@@ -124,7 +125,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const disposers: Array<() => void> = [];
 
   const wm = new WindowManager(windowsLayer, {
-    taskbarHeight: 58,
+    taskbarHeight: options.solo ? 0 : 58,
     onChange: () => {
       renderTaskbar();
       if (sessionReady) sessionSaver.schedule();
@@ -703,6 +704,34 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     return target(method, params ?? {});
   }
 
+  /**
+   * An app's window on the server (`options.solo`): the app's window alone,
+   * maximized; the account's saved windows are neither opened nor saved.
+   * The app's server reaches it through `window.__rastWindow`.
+   */
+  function startSolo(appId: string): void {
+    const find = (): WindowInfo | undefined => wm.list().find((win) => win.appId === appId);
+    const show = (params?: unknown): boolean => {
+      if (!visibleApps().some((app) => app.id === appId)) return false;
+      openApp(appId, params);
+      const win = find();
+      if (win && !win.maximized) wm.toggleMaximize(win.id);
+      return Boolean(win);
+    };
+    (window as unknown as { __rastWindow?: unknown }).__rastWindow = {
+      appId,
+      open: (params?: unknown) => show(params),
+      request: (method: string, params?: unknown) => requestApp(appId, method, params),
+      answers: () => requestTarget(appId) !== null,
+      state: () => {
+        const win = find();
+        return { open: Boolean(win), title: win?.title ?? "", dialogs: document.querySelectorAll(".modal-backdrop").length };
+      },
+      text: () => windowsLayer.innerText.slice(0, 200_000),
+    };
+    show();
+  }
+
   // --------------------------------------------------------------- panels
   function closePanel(): void {
     if (panel) {
@@ -1242,7 +1271,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // --------------------------------------------------------- realtime stream
   const realtime = getRealtime(deps.events);
   // The account's other pages saved their windows: show them here too.
-  disposers.push(realtime.on<SessionUpdate>("desktop.session", (data) => sessionSaver.receive(data)));
+  if (!options.solo) {
+    disposers.push(realtime.on<SessionUpdate>("desktop.session", (data) => sessionSaver.receive(data)));
+  }
   disposers.push(
     realtime.onResync(() => {
       // Events may have been missed (asleep, offline): catch up.
@@ -1598,7 +1629,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // After an expired session, the windows of this page (newer than the last
   // save); otherwise the session saved on the server.
   const inMemory = options.restore && options.restore.userId === me.user.id ? options.restore : null;
-  void startSession(inMemory);
+  if (options.solo) startSolo(options.solo);
+  else void startSession(inMemory);
 
   renderTaskbar();
   updateTray();

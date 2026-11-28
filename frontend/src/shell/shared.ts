@@ -29,6 +29,12 @@ export interface DesktopController {
 export interface DesktopOptions {
   /** Applications to reopen after re-authentication. */
   restore?: SessionSnapshot | null;
+  /**
+   * One app's window alone (`?window=<appId>` in a session of an app's
+   * window on the server, host API 3): no taskbar, icons or widgets, the
+   * account's saved windows neither opened nor saved.
+   */
+  solo?: string | null;
   /** Called after the user signs out (desktop is already disposed). */
   onSignedOut(notice: string): void;
   /**

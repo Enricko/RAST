@@ -288,6 +288,10 @@ pub struct MeResponse {
     /// launcher/UI. Group policy can hide or read-only-limit an application.
     pub permissions: PermissionsDto,
     pub server_time: i64,
+    /// A session of an app's window on the server (`session::WINDOW_SESSION_AGENT`):
+    /// the page shows the one window its address names (`?window=<appId>`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub window: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -324,12 +328,18 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
     let record = users::find_by_id(&state.db, user.id)
         .await?
         .ok_or(AppError::Unauthorized("account no longer exists"))?;
-    let expires_at: i64 =
-        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = ? AND revoked_at IS NULL")
-            .bind(&user.session_id)
-            .fetch_optional(&state.db)
-            .await?
-            .unwrap_or_else(|| db::now_ms() + state.config.session_ttl_hours * 3_600_000);
+    let session: Option<(i64, String)> = sqlx::query_as(
+        "SELECT expires_at, user_agent FROM sessions WHERE id = ? AND revoked_at IS NULL",
+    )
+    .bind(&user.session_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let window = session
+        .as_ref()
+        .is_some_and(|(_, agent)| agent == crate::auth::session::WINDOW_SESSION_AGENT);
+    let expires_at = session
+        .map(|(expires, _)| expires)
+        .unwrap_or_else(|| db::now_ms() + state.config.session_ttl_hours * 3_600_000);
     let mut apps = BTreeMap::new();
     for app_id in access::app_ids() {
         let grant = access::app_access(&state.db, &user, &app_id).await?;
@@ -359,6 +369,7 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
         permissions: PermissionsDto { apps, groups },
         server_time: db::now_ms(),
         user: UserDto::from(record),
+        window,
     }))
 }
 

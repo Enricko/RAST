@@ -3681,3 +3681,108 @@ async fn host_api_reads_and_writes_files_as_they_are() {
         "http://127.0.0.1:18748"
     );
 }
+
+#[tokio::test]
+async fn window_sessions_show_one_window_and_end() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let id = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let call = |method: &str, uri: String| {
+        let host = host.clone();
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request");
+        async move {
+            let response = host.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (status, made) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let session_id = made["sessionId"].as_str().expect("session id").to_string();
+    let cookie = format!(
+        "{}={}",
+        made["cookie"].as_str().expect("cookie name"),
+        made["token"].as_str().expect("token")
+    );
+    let mut window = HeaderMap::new();
+    window.insert(header::COOKIE, cookie.parse().unwrap());
+
+    // It signs the window in as the account, and says it is a window's.
+    let (status, _, me) = server
+        .request("GET", "/api/auth/me", None, window.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["user"]["id"], id);
+    assert_eq!(me["window"], true);
+    // The person's own sessions are not.
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let (_, _, mine) = server
+        .request("GET", "/api/auth/me", None, alice.headers())
+        .await;
+    assert!(mine.get("window").is_none(), "{mine}");
+
+    // The window changes things from RAST's own address on the server.
+    let mut changing = window.clone();
+    changing.insert(
+        "x-csrf-token",
+        me["csrfToken"].as_str().unwrap().parse().unwrap(),
+    );
+    let local = rast::apphost::host_api::local_url(server.state.config.bind);
+    changing.insert(header::ORIGIN, local.parse().unwrap());
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/from-window"})),
+            changing,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Its end ends only window sessions: the person's own stays.
+    let own: String = sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = ? AND id != ?")
+        .bind(id)
+        .bind(&session_id)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let (status, closed) = call("DELETE", format!("/v1/users/{id}/window-sessions/{own}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(closed["closed"], false);
+    let (status, closed) = call(
+        "DELETE",
+        format!("/v1/users/{id}/window-sessions/{session_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(closed["closed"], true);
+    let (status, _, _) = server.request("GET", "/api/auth/me", None, window).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = server
+        .request("GET", "/api/auth/me", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A turned-off account gets none.
+    sqlx::query("UPDATE users SET active = 0 WHERE id = ?")
+        .bind(id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, _) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

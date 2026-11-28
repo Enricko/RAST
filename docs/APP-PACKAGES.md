@@ -61,7 +61,14 @@ an `app` section; the `runtime` section is optional:
   open file; Save As and exports ask for a folder), and answers other apps'
   requests (`ctx.desktop.request`) through the app's page command API.
   Such a window may name the files it opens in `opens` (RAST 0.9.20 and
-  later).
+  later). Any web page app may follow the contract (RAST 0.9.21 and
+  later): an element with an `id` and `data-rast-app` (the app's name,
+  e.g. `<main id="notes" data-rast-app="notes">`) stands for the Craft
+  canvas; the app listens for `<name>:open` (`detail: {name, bytes}`) and
+  `<name>:saved` on it, dispatches `<name>:ready`, `<name>:save`
+  (`{name, bytes, id, saveAs}`), `<name>:dirty` and `<name>:failed` on it,
+  and answers requests with `window.<name>.request(method, params)` (a
+  promise).
 - Storage for web pages (RAST 0.9.21 and later): RAST's storage script
   (`src/apphost/web_storage.js`, before the bridge) gives the page
   `localStorage` and `indexedDB`, which the window keeps for the account on
@@ -122,6 +129,20 @@ path alone), an account's files as bytes (`POST /v1/files/bytes` to read,
 `PUT /v1/files/bytes?userId=&path=` to write, at most 64 MiB), and an
 account's storage of a web page app (`/v1/users/{id}/webstorage/{appId}/…`,
 the same as the account's own `/api/webstorage/{appId}/…`).
+
+`hostApi` 3 adds windows of RAST's own window code on the server (AI Agent
+works in Code Editor, File Station and every other app there): a session
+of an account for such a window (`POST /v1/users/{id}/window-sessions`, 12
+hours at most, shown in the account's Sessions as "RAST app window on the
+server" and in the audit log as `auth.window_session`; `DELETE
+/v1/users/{id}/window-sessions/{sessionId}` ends it), and each app's
+`window` kind in `/v1/users/{id}/apps`. Signed in with that session at
+`localUrl`, `/?window=<appId>` shows that app's window alone, maximized,
+with neither the taskbar nor the account's saved windows (nothing of the
+desktop is saved from it); the page's `window.__rastWindow` opens it with
+parameters (`open`), sends it requests (`request`, `answers`) and tells
+its state and text (`state`, `text`). RAST takes changes from its own
+address on the server as from its public address.
 
 ## Window SDK v1
 

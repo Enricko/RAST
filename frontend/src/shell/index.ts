@@ -19,6 +19,15 @@ import { startDesktop } from "./desktop";
 import { forcePasswordChange } from "./dialogs";
 import type { DesktopController, SessionSnapshot, ShellDeps } from "./shared";
 
+/**
+ * The app whose window alone this page shows: `?window=<appId>` in a session
+ * of an app's window on the server (host API 3); otherwise the desktop.
+ */
+function soloApp(me: MeResponse): string | null {
+  const id = new URLSearchParams(window.location.search).get("window");
+  return me.window === true && id && /^[a-z0-9-]{1,40}$/.test(id) ? id : null;
+}
+
 export async function boot(root: HTMLElement): Promise<void> {
   const deps: ShellDeps = {
     api: new ApiClient(),
@@ -71,6 +80,7 @@ export async function boot(root: HTMLElement): Promise<void> {
   const openDesktop = (me: MeResponse): void => {
     desktop = startDesktop(deps, me, {
       restore: pendingRestore,
+      solo: soloApp(me),
       onSignedOut: (notice) => {
         pendingRestore = null;
         showLogin(notice);

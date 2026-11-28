@@ -1886,3 +1886,14 @@ body.app-ready #boot-splash {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+
+/* An app's window on the server (`?window=<appId>`, host API 3): the app's
+   window alone, maximized over the whole page. */
+.desktop.desktop-solo {
+  --taskbar-total: 0px;
+}
+.desktop-solo .taskbar,
+.desktop-solo .desktop-icons,
+.desktop-solo .widget-layer {
+  display: none !important;
+}

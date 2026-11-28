@@ -161,6 +161,20 @@ pub fn origin_allowed(headers: &HeaderMap, cfg: &crate::config::Config) -> bool 
         if origin == "null" {
             return false;
         }
+        // RAST's own address on this server (an app's window on the server,
+        // host API 3) is RAST too.
+        let local = [
+            crate::apphost::host_api::local_url(cfg.bind),
+            format!("http://localhost:{}", cfg.bind.port()),
+        ];
+        if let Some(actual) = origin_of(origin) {
+            if local
+                .iter()
+                .any(|url| origin_of(url).as_deref() == Some(&actual))
+            {
+                return true;
+            }
+        }
         if let Some(expected) = cfg.public_url.as_deref() {
             let expected = origin_of(expected);
             let actual = origin_of(origin);
@@ -236,6 +250,16 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example.com"),
         );
+        assert!(!origin_allowed(&headers, &cfg));
+        // RAST's own address on the server (an app's window there) is RAST.
+        let local = format!("http://127.0.0.1:{}", cfg.bind.port());
+        headers.insert(header::ORIGIN, HeaderValue::from_str(&local).unwrap());
+        assert!(origin_allowed(&headers, &cfg));
+        let localhost = format!("http://localhost:{}", cfg.bind.port());
+        headers.insert(header::ORIGIN, HeaderValue::from_str(&localhost).unwrap());
+        assert!(origin_allowed(&headers, &cfg));
+        let other = format!("http://127.0.0.1:{}", cfg.bind.port().wrapping_add(1));
+        headers.insert(header::ORIGIN, HeaderValue::from_str(&other).unwrap());
         assert!(!origin_allowed(&headers, &cfg));
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!origin_allowed(&headers, &cfg));

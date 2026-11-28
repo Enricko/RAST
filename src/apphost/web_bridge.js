@@ -7,15 +7,18 @@
 //   place of the browser's file dialogs and downloads;
 // - its page command API (`window.<app>.request`) answers RAST's requests,
 //   so other apps (AI Agent) can work in it.
+// Any web page app may follow the contract: its element with an id and
+// `data-rast-app` (the app's name, or the id) stands for the canvas, and
+// its `ready` event says it started (a Craft app's is Trunk's start event).
 // Messages go only to and from the RAST page that frames this one.
 (() => {
   "use strict";
   const parent = window.parent;
-  const canvas = document.querySelector("canvas[id]");
+  const canvas = document.querySelector("canvas[id]") || document.querySelector("[data-rast-app][id]");
   if (!canvas || parent === window) return;
   // The contract names events and the API after the app: `wordcraft_canvas`
   // and `pdfcraft` are WordCraft's and PdfCraft's canvases.
-  const app = canvas.id.replace(/_canvas$/, "");
+  const app = (canvas.getAttribute("data-rast-app") || canvas.id).replace(/_canvas$/, "");
   // The frame's own origin is opaque; its address is RAST's.
   const rast = location.origin;
   const parentMode = new URLSearchParams(location.search).has("host");
@@ -57,7 +60,10 @@
       const detail = event.detail || {};
       const message = { kind };
       for (const key of keys) if (detail[key] !== undefined) message[key] = detail[key];
-      if (kind === "ready") ready = true;
+      if (kind === "ready") {
+        ready = true;
+        started = true;
+      }
       post(message);
       if (kind === "ready") hello();
     });

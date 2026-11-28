@@ -16,6 +16,12 @@ pub const TOKEN_BYTES: usize = 32;
 pub const ABSOLUTE_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Minimum interval between last_seen updates to avoid a write per request.
 pub const TOUCH_INTERVAL_MS: i64 = 60_000;
+/// The user agent of a session an app's server opened for an account's
+/// window of an app on the server (host API 3, AI Agent): the account's
+/// Sessions list shows it by this name, and its page shows that one window.
+pub const WINDOW_SESSION_AGENT: &str = "RAST app window on the server";
+/// How long such a session lasts at most.
+pub const WINDOW_SESSION_HOURS: i64 = 12;
 
 pub struct NewSession {
     /// Token only exists in the `Set-Cookie` header, never in the database.

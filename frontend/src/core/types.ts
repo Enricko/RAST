@@ -36,6 +36,8 @@ export interface MeResponse {
   serverTime: number;
   /** Present when the groups backend is enabled; absent on older servers. */
   permissions?: Permissions;
+  /** A session of an app's window on the server (host API 3). */
+  window?: boolean;
 }
 
 // ---------------------------------------------------------------------------
