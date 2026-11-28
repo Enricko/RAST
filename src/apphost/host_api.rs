@@ -1,14 +1,15 @@
 //! The host API: what an app's server may ask RAST for, over its own
 //! `host.sock` (0600 in a 0700 folder), each request carrying
-//! `Authorization: Bearer <RAST_APP_TOKEN>`. Version 1 (`/v1/…`):
+//! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
+//! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
-//! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, dockerEnabled, homesRoot, privatePaths}` (`privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs) |
+//! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, localUrl, dockerEnabled, homesRoot, privatePaths}` (`privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs; `localUrl` *2*: RAST's own address on this server, such as `http://127.0.0.1:8720`) |
 //! | GET | `/v1/users` | `{users:[{id, username, displayName, role, active, quotaBytes, groups:[id]}]}` |
 //! | GET | `/v1/users/{id}` | `{user}` (404 when gone) |
 //! | GET | `/v1/groups` | `{groups:[{id, name}]}` |
-//! | GET | `/v1/users/{id}/apps/{appId}` | `{allowed, readOnly, installed}`: may the account open that RAST app |
+//! | GET | `/v1/users/{id}/apps/{appId}` | `{allowed, readOnly, installed, web}`: may the account open that RAST app; `web` *2*: when allowed and its window is a web page, the page's path on `localUrl` (`/api/appweb/{key}/{page}`, served by the key alone, with RAST's scripts in the page) |
 //! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does) |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
@@ -21,6 +22,9 @@
 //! | POST | `/v1/files/search` | `{userId, path, query}` → `{items, total, truncated, …}` (first 100) |
 //! | POST | `/v1/files/write` | `{userId, path, content}` → `{entry, existed}`; File Station's checks and quota, and live updates for open windows |
 //! | POST | `/v1/files/mkdir` | `{userId, path}` → `{entry}` |
+//! | POST | `/v1/files/bytes` | *2* `{userId, path}` → the file's bytes (`application/octet-stream`, at most 64 MiB; 413 past that) |
+//! | PUT | `/v1/files/bytes?userId=&path=` | *2* the file's new bytes (at most 64 MiB) → `{entry, existed}`, as `/v1/files/write` |
+//! | GET, POST, DELETE | `/v1/users/{id}/webstorage/{appId}/…` | *2* the account's storage of a web page app it may open, as the account's own `/api/webstorage/{appId}/…` (see `api::webstorage`) |
 //! | GET, POST | `/v1/migrate/ai…` | AI Agent only: its data from RAST, once (see [`super::migrate`]) |
 //!
 //! File and command routes act as the account `userId`, with its rights.
@@ -30,8 +34,9 @@
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
 use axum::{
-    extract::{Path, Request, State},
-    http::header,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{header, HeaderValue},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -96,8 +101,18 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/files/list", post(files_list))
         .route("/v1/files/read", post(files_read))
         .route("/v1/files/search", post(files_search))
-        .route("/v1/files/write", post(files_write))
+        .route(
+            "/v1/files/write",
+            post(files_write).layer(DefaultBodyLimit::max(2 * MAX_WRITE_BYTES + 64 * 1024)),
+        )
         .route("/v1/files/mkdir", post(files_mkdir))
+        .route(
+            "/v1/files/bytes",
+            post(files_bytes)
+                .put(files_put_bytes)
+                .layer(DefaultBodyLimit::max(MAX_BYTES + 64 * 1024)),
+        )
+        .merge(crate::api::webstorage::host_routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
@@ -126,16 +141,28 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 1,
+        "hostApi": 2,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
         "dataDir": app.data_dir(),
         "publicUrl": config.public_url,
+        "localUrl": local_url(config.bind),
         "dockerEnabled": config.docker_enabled,
         "homesRoot": state.storage.homes_root,
         "privatePaths": private_paths(config),
     }))
+}
+
+/// RAST's own address on this server: where it listens (its loopback
+/// address when it listens on every address).
+pub fn local_url(bind: std::net::SocketAddr) -> String {
+    let ip = match bind.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    format!("http://{}", std::net::SocketAddr::new(ip, bind.port()))
 }
 
 /// Places on the server an app must keep out of what it shows or runs:
@@ -312,16 +339,26 @@ async fn user_app(
             json!({"allowed": false, "readOnly": false, "installed": installed}),
         ));
     }
-    if user.is_admin() {
-        return Ok(Json(
-            json!({"allowed": true, "readOnly": false, "installed": true}),
-        ));
+    let (allowed, read_only) = if user.is_admin() {
+        (true, false)
+    } else {
+        let grant = access::app_access(&state.db, &user, &app_id).await?;
+        (grant.allowed, grant.read_only)
+    };
+    // A web page window's page, for an account that may open it.
+    let mut web = None;
+    if allowed {
+        if let Some(app) = state.apps.get(&app_id) {
+            if super::proxy::may_open(&state, &user, &app).await? {
+                web = super::proxy::web_page(&state, &app);
+            }
+        }
     }
-    let grant = access::app_access(&state.db, &user, &app_id).await?;
     Ok(Json(json!({
-        "allowed": grant.allowed,
-        "readOnly": grant.read_only,
+        "allowed": allowed,
+        "readOnly": read_only,
         "installed": true,
+        "web": web,
     })))
 }
 
@@ -615,15 +652,31 @@ async fn files_write(
     State(state): State<AppState>,
     Json(body): Json<FileBody>,
 ) -> AppResult<Json<Value>> {
-    use crate::storage::ops;
-    use tokio::io::AsyncWriteExt;
     let user = acting_user(&state, body.user_id).await?;
     if body.content.len() > MAX_WRITE_BYTES {
         return Err(AppError::PayloadTooLarge(
             "files written by apps are at most 10 MB",
         ));
     }
-    let path = body.path.trim_end_matches('/');
+    let (entry, existed) = write_file(&state, &user, &body.path, body.content.as_bytes()).await?;
+    Ok(Json(json!({ "entry": entry, "existed": existed })))
+}
+
+/// The most `/v1/files/bytes` reads or writes.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Write a file for the account (replacing one there), with File Station's
+/// checks and quota and live updates for open windows: its entry, and
+/// whether a file was there before.
+async fn write_file(
+    state: &AppState,
+    user: &AuthUser,
+    path: &str,
+    content: &[u8],
+) -> AppResult<(crate::storage::ops::EntryDto, bool)> {
+    use crate::storage::ops;
+    use tokio::io::AsyncWriteExt;
+    let path = path.trim_end_matches('/');
     let (dir, name) = match path.rsplit_once('/') {
         Some((dir, name)) if !name.is_empty() => (if dir.is_empty() { "/" } else { dir }, name),
         _ => {
@@ -632,29 +685,75 @@ async fn files_write(
             ))
         }
     };
-    let existed = ops::stat(&state.db, &state.storage, &user, path)
+    let existed = ops::stat(&state.db, &state.storage, user, path)
         .await
         .is_ok();
-    let size = body.content.len() as u64;
-    let mut plan =
-        ops::plan_upload(&state.db, &state.storage, &user, dir, name, true, size).await?;
-    if let Err(error) = plan.file.write_all(body.content.as_bytes()).await {
-        ops::abort_upload(&state.db, &user, plan).await;
+    let size = content.len() as u64;
+    let mut plan = ops::plan_upload(&state.db, &state.storage, user, dir, name, true, size).await?;
+    if let Err(error) = plan.file.write_all(content).await {
+        ops::abort_upload(&state.db, user, plan).await;
         return Err(AppError::internal(format!(
             "cannot write the file: {error}"
         )));
     }
-    let entry = ops::commit_upload(&state.db, &state.storage, &user, plan, size).await?;
+    let entry = ops::commit_upload(&state.db, &state.storage, user, plan, size).await?;
     crate::realtime::publish_commit(
         &state.events,
         &state.db,
-        &user,
+        user,
         "upload",
         std::slice::from_ref(&entry.path),
         Some(&entry),
         true,
     )
     .await;
+    Ok((entry, existed))
+}
+
+/// POST /v1/files/bytes — a file of the account, as it is.
+async fn files_bytes(
+    State(state): State<AppState>,
+    Json(body): Json<FileBody>,
+) -> AppResult<Response> {
+    use crate::storage::{ops, safe_path::Access};
+    let user = acting_user(&state, body.user_id).await?;
+    let resolved =
+        ops::require_file(&state.db, &state.storage, &user, &body.path, Access::Read).await?;
+    let size = tokio::fs::metadata(&resolved.physical).await?.len();
+    if size > MAX_BYTES as u64 {
+        return Err(AppError::PayloadTooLarge(
+            "files apps read through the host are at most 64 MiB",
+        ));
+    }
+    let bytes = tokio::fs::read(&resolved.physical).await?;
+    let mut response = bytes.into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BytesTarget {
+    user_id: i64,
+    path: String,
+}
+
+/// PUT /v1/files/bytes?userId=&path= — write a file of the account.
+async fn files_put_bytes(
+    State(state): State<AppState>,
+    Query(target): Query<BytesTarget>,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    let user = acting_user(&state, target.user_id).await?;
+    if body.len() > MAX_BYTES {
+        return Err(AppError::PayloadTooLarge(
+            "files apps write through the host are at most 64 MiB",
+        ));
+    }
+    let (entry, existed) = write_file(&state, &user, &target.path, &body).await?;
     Ok(Json(json!({ "entry": entry, "existed": existed })))
 }
 

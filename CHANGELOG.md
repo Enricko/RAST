@@ -20,6 +20,18 @@ this file by `scripts/changelog-section.sh`.
   window and follow the account to other browsers. Each account has its
   own; one app keeps at most 256 MB for an account (5 MB of it in
   `localStorage`, as browsers allow).
+- **Apps' windows on the server (host API 2).** An app's server can now run
+  a web page app for an account on the server, as AI Agent does so its work
+  in WordCraft goes on after the person closes RAST: `/v1/info` gives RAST's
+  own address (`localUrl`), `/v1/users/{id}/apps/{appId}` the app's page,
+  `/v1/files/bytes` reads and writes an account's files as they are (up to
+  64 MiB), and `/v1/users/{id}/webstorage/{appId}/…` reaches the account's
+  storage of the app.
+
+### Fixed
+
+- Apps writing a text file larger than 2 MB through the host API
+  (`/v1/files/write`) were refused before RAST's own 10 MB limit applied.
 
 ### Planned
 

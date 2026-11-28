@@ -3570,3 +3570,114 @@ async fn access_decisions_are_not_shared_between_servers() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn host_api_reads_and_writes_files_as_they_are() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let id = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let call = |method: &str, uri: String, body: Body| {
+        let host = host.clone();
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("request");
+        async move {
+            let response = host.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (status, bytes.to_vec())
+        }
+    };
+    // Bytes that are not text, written and read back as they are.
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    let (status, answer) = call(
+        "PUT",
+        format!("/v1/files/bytes?userId={id}&path=%2Fdocs%2Fa.bin"),
+        Body::from(bytes.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let (status, _) = call(
+        "POST",
+        "/v1/files/mkdir".into(),
+        Body::from(json!({"userId": id, "path": "/docs"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, answer) = call(
+        "PUT",
+        format!("/v1/files/bytes?userId={id}&path=%2Fdocs%2Fa.bin"),
+        Body::from(bytes.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let written: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(written["existed"], false);
+    assert_eq!(written["entry"]["path"], "/docs/a.bin");
+    let (status, read) = call(
+        "POST",
+        "/v1/files/bytes".into(),
+        Body::from(json!({"userId": id, "path": "/docs/a.bin"}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read, bytes);
+    let (status, answer) = call(
+        "PUT",
+        format!("/v1/files/bytes?userId={id}&path=%2Fdocs%2Fa.bin"),
+        Body::from(vec![1u8, 2, 3]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer).unwrap()["existed"],
+        true
+    );
+    let (_, read) = call(
+        "POST",
+        "/v1/files/bytes".into(),
+        Body::from(json!({"userId": id, "path": "/docs/a.bin"}).to_string()),
+    )
+    .await;
+    assert_eq!(read, vec![1u8, 2, 3]);
+    // Outside the account's files: refused.
+    let (status, _) = call(
+        "POST",
+        "/v1/files/bytes".into(),
+        Body::from(json!({"userId": id, "path": "/../etc/passwd"}).to_string()),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+
+    assert_eq!(
+        rast::apphost::host_api::local_url("0.0.0.0:8720".parse().unwrap()),
+        "http://127.0.0.1:8720"
+    );
+    assert_eq!(
+        rast::apphost::host_api::local_url("[::]:9000".parse().unwrap()),
+        "http://[::1]:9000"
+    );
+    assert_eq!(
+        rast::apphost::host_api::local_url("127.0.0.1:18748".parse().unwrap()),
+        "http://127.0.0.1:18748"
+    );
+}

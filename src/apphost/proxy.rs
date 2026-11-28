@@ -242,6 +242,19 @@ fn web_key(state: &AppState, app: &App) -> String {
         .hmac_hex("app web files", web_key_message(app).as_bytes())
 }
 
+/// A web page window's page address on this server (None: the app's
+/// window is not a web page).
+pub(crate) fn web_page(state: &AppState, app: &App) -> Option<String> {
+    let window = &app.spec.window;
+    window.is_web().then(|| {
+        let page = std::path::Path::new(&window.entry)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("index.html");
+        format!("/api/appweb/{}/{page}", web_key(state, app))
+    })
+}
+
 /// The media type RAST serves an app's file as.
 fn media_type(file: &std::path::Path) -> &'static str {
     let ext = file
@@ -298,13 +311,7 @@ pub fn window_view(state: &AppState, app: &App) -> Value {
         "defaultSize": window.default_size,
         "minSize": window.min_size,
         "opens": window.opens,
-        "web": window.is_web().then(|| {
-            let page = std::path::Path::new(&window.entry)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("index.html");
-            format!("/api/appweb/{}/{page}", web_key(state, app))
-        }),
+        "web": web_page(state, app),
         "apiPrefix": app.api_prefix(),
         "server": app.status(),
     })

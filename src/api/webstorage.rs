@@ -28,6 +28,10 @@
 //! order). Keys and values are the window's encodings: RAST keeps them as
 //! they come. One app keeps at most 256 MiB for an account, 5 MiB of it in
 //! `localStorage` (as browsers allow); past that a write is refused (413).
+//!
+//! An app's server reaches the same routes for an account through the host
+//! API (`/v1/users/{id}/webstorage/{app}/…`, [`host_routes`]): AI Agent's
+//! windows of an app on the server keep what the account's own do.
 
 use axum::{
     body::Bytes,
@@ -80,6 +84,83 @@ pub fn routes() -> Router<AppState> {
                 .delete(delete_database)
                 .layer(DefaultBodyLimit::max(MAX_BUNDLE_BYTES)),
         )
+}
+
+/// The same routes for the host API: the account by its id.
+pub fn host_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/users/{id}/webstorage/{app_id}/local",
+            get(host_get_local).post(host_post_local),
+        )
+        .route(
+            "/v1/users/{id}/webstorage/{app_id}/idb",
+            get(host_list_databases),
+        )
+        .route(
+            "/v1/users/{id}/webstorage/{app_id}/idb/db",
+            get(host_get_database)
+                .post(host_post_database)
+                .delete(host_delete_database)
+                .layer(DefaultBodyLimit::max(MAX_BUNDLE_BYTES)),
+        )
+}
+
+async fn host_user(state: &AppState, id: i64) -> AppResult<AuthUser> {
+    crate::apphost::host_api::acting_user(state, id).await
+}
+
+async fn host_get_local(
+    State(state): State<AppState>,
+    Path((id, app_id)): Path<(i64, String)>,
+) -> AppResult<Response> {
+    let user = host_user(&state, id).await?;
+    get_local(State(state), user, Path(app_id)).await
+}
+
+async fn host_post_local(
+    State(state): State<AppState>,
+    Path((id, app_id)): Path<(i64, String)>,
+    changes: Json<LocalChanges>,
+) -> AppResult<Json<Value>> {
+    let user = host_user(&state, id).await?;
+    post_local(State(state), user, Path(app_id), changes).await
+}
+
+async fn host_list_databases(
+    State(state): State<AppState>,
+    Path((id, app_id)): Path<(i64, String)>,
+) -> AppResult<Response> {
+    let user = host_user(&state, id).await?;
+    list_databases(State(state), user, Path(app_id)).await
+}
+
+async fn host_get_database(
+    State(state): State<AppState>,
+    Path((id, app_id)): Path<(i64, String)>,
+    name: Query<DatabaseName>,
+) -> AppResult<Response> {
+    let user = host_user(&state, id).await?;
+    get_database(State(state), user, Path(app_id), name).await
+}
+
+async fn host_post_database(
+    State(state): State<AppState>,
+    Path((id, app_id)): Path<(i64, String)>,
+    name: Query<DatabaseName>,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    let user = host_user(&state, id).await?;
+    post_database(State(state), user, Path(app_id), name, body).await
+}
+
+async fn host_delete_database(
+    State(state): State<AppState>,
+    Path((id, app_id)): Path<(i64, String)>,
+    name: Query<DatabaseName>,
+) -> AppResult<Json<Value>> {
+    let user = host_user(&state, id).await?;
+    delete_database(State(state), user, Path(app_id), name).await
 }
 
 /// The app, when it is a web page app this account may open (a 404 for

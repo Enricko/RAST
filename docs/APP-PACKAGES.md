@@ -113,6 +113,16 @@ Terminal helper, or in an account's sandbox), and AI Agent's one-time data
 handover (`src/apphost/migrate.rs`). A version's routes never change meaning;
 new routes come with later versions.
 
+`hostApi` 2 (in `/v1/info`) adds what a window of a web page app on the
+server needs (AI Agent's app windows, which keep working in WordCraft when
+the person closes RAST): RAST's own address on the server (`localUrl`), a
+web page app's page for an account that may open it (`web` in
+`/v1/users/{id}/apps/{appId}`; RAST serves its files by the key in that
+path alone), an account's files as bytes (`POST /v1/files/bytes` to read,
+`PUT /v1/files/bytes?userId=&path=` to write, at most 64 MiB), and an
+account's storage of a web page app (`/v1/users/{id}/webstorage/{appId}/…`,
+the same as the account's own `/api/webstorage/{appId}/…`).
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
