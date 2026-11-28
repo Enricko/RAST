@@ -43,6 +43,8 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
         Some("backup")
     } else if path == "/api/terminal" || path.starts_with("/api/terminal/") {
         Some("terminal")
+    } else if path == "/api/studio" || path.starts_with("/api/studio/") {
+        Some("studio")
     } else if path == "/api/ai" || path.starts_with("/api/ai/") {
         Some("agent")
     } else {

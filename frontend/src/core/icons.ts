@@ -41,6 +41,7 @@ const PATHS: Record<string, string> = {
   play: `<path d="M7.4 4.8 19 12 7.4 19.2z" fill="currentColor"/>`,
   stop: `<rect x="6.2" y="6.2" width="11.6" height="11.6" rx="1.4" fill="currentColor"/>`,
   restart: `<path d="M20 12a8 8 0 1 1-2.6-5.9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M20 3.8v4.8h-4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
+  studio: `<rect x="3" y="4" width="18" height="16" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 8.5h18M10 12.2l4.5 2.5-4.5 2.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>`,
   terminal: `<rect x="3.4" y="4.8" width="17.2" height="14.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m7.4 9.4 3 2.6-3 2.6M12.6 15h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`,
   external: `<path d="M13.4 4.6h6v6M19.4 4.6 11 13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.6 6.2H6.2a1.6 1.6 0 0 0-1.6 1.6v10a1.6 1.6 0 0 0 1.6 1.6h10a1.6 1.6 0 0 0 1.6-1.6v-4.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>`,
   check: `<path d="m5.2 12.6 4.4 4.4L18.8 6.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
@@ -138,6 +139,7 @@ const APP_ICONS: Record<string, string> = {
   backup: `<path d="M12 3.4a8.4 8.4 0 1 1-7.6 4.9" fill="none" stroke="#D9772A" stroke-width="2.2" stroke-linecap="round"/><path d="M4 3.6v5h5" fill="none" stroke="#D9772A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><rect x="7.8" y="10" width="8.4" height="7.6" rx="1.2" fill="#F4C39A"/><path d="M10.4 12.4h3.2M10.4 14.6h3.2" stroke="#C25E19" stroke-width="1" stroke-linecap="round"/>`,
   controlpanel: `<circle cx="12" cy="12" r="3" fill="none" stroke="#5A6673" stroke-width="2"/><path d="M12 2.9v3M12 18.1v3M2.9 12h3M18.1 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="#5A6673" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="1.3" fill="#2785D8"/>`,
   packages: `<path d="M12 2.8 20.4 7.3v9.4L12 21.2 3.6 16.7V7.3z" fill="#7B5BD6"/><path d="M3.6 7.3 12 11.8l8.4-4.5L12 2.8z" fill="#9C82EA"/><path d="M12 11.8v9.4l8.4-4.5V7.3z" fill="#6446BF"/><path d="M7.6 5 16.2 9.6v3.2" fill="none" stroke="#F1ECFF" stroke-width="1.5" stroke-linejoin="round"/>`,
+  studio: `<rect x="2.8" y="3.6" width="18.4" height="16.8" rx="3.4" fill="#2563EB"/><rect x="4.6" y="7.4" width="14.8" height="11.2" rx="1.8" fill="#EFF6FF"/><circle cx="6.3" cy="5.5" r=".75" fill="#BFDBFE"/><circle cx="8.6" cy="5.5" r=".75" fill="#BFDBFE"/><path d="m10.4 10.6 4.4 2.4-4.4 2.4z" fill="#2563EB"/>`,
   terminal: `<rect x="2.8" y="4" width="18.4" height="16" rx="2.6" fill="#1D2733"/><path d="M2.8 6.6c0-1.4 1.2-2.6 2.6-2.6h13.2c1.4 0 2.6 1.2 2.6 2.6v.8H2.8z" fill="#3A4757"/><path d="m6.6 11 3 2.4-3 2.4" fill="none" stroke="#5FD48A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.8 16.4h5" stroke="#D5DDE6" stroke-width="1.6" stroke-linecap="round"/>`,
   agent: `<rect x="3" y="3" width="18" height="18" rx="5" fill="#0F8F86"/><path d="M7.4 9.2c0-1.4 1.1-2.4 2.4-2.4h4.4c1.3 0 2.4 1 2.4 2.4v3.4c0 1.4-1.1 2.4-2.4 2.4h-2.6l-2.6 2.2V15c-.9-.3-1.6-1.2-1.6-2.3z" fill="#E6FAF7"/><circle cx="10.3" cy="10.9" r="1" fill="#0F8F86"/><circle cx="13.7" cy="10.9" r="1" fill="#0F8F86"/><path d="M17.6 4.6l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3-1.3-.5 1.3-.5z" fill="#FFD66B"/>`,
   logs: `<path d="M5.4 3.6h9.2l4 4v12.8H5.4z" fill="#F3F5F7" stroke="#8C98A6" stroke-width="1.4" stroke-linejoin="round"/><path d="M14.4 3.8v4h4" fill="none" stroke="#8C98A6" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.2 10.4h7.4M8.2 13h7.4M8.2 15.6h4.6" stroke="#2785D8" stroke-width="1.3" stroke-linecap="round"/>`,
@@ -152,6 +154,7 @@ const APP_ACCENT: Record<string, string> = {
   packages: "packages",
   controlpanel: "controlpanel",
   logs: "logs",
+  studio: "applications",
   terminal: "terminal",
   agent: "agent",
 };

@@ -1213,7 +1213,9 @@ class PackageCenterApp {
     const pending = updateSummary(p);
     const publisher = p.official
       ? h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("shield", 13), `${p.publisher.name} · Official`)
-      : h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("github", 13), `${p.sourceRepo ?? p.publisher.name} · Third-party`);
+      : p.source === "local"
+        ? h("div", { class: "pkg-hero-publisher", title: "Packaged locally in Sandbox Studio" }, iconSvg("package", 13), `${p.publisher.name} · Custom App`)
+        : h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("github", 13), `${p.sourceRepo ?? p.publisher.name} · Third-party`);
     return h(
       "section",
       { class: "pkg-hero" },

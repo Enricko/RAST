@@ -33,6 +33,8 @@ pub struct AppState {
     pub packages: Arc<crate::packages::PackageManager>,
     /// Package Center apps RAST runs (see `crate::apphost`).
     pub apps: crate::apphost::AppHost,
+    /// Sandbox Studio preview & /app/<slug> runner.
+    pub studio: crate::studio::StudioManager,
     pub started_at: i64,
     pub login_ip_limiter: Arc<RateLimiter>,
     pub login_user_limiter: Arc<RateLimiter>,
@@ -99,6 +101,7 @@ impl AppState {
             docker,
             packages,
             apps: crate::apphost::AppHost::new(),
+            studio: crate::studio::StudioManager::new(),
             started_at: now_ms(),
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),

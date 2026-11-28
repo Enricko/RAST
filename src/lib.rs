@@ -26,6 +26,7 @@ pub mod secrets;
 pub mod server;
 pub mod state;
 pub mod storage;
+pub mod studio;
 pub mod terminal;
 pub mod update;
 pub mod users;

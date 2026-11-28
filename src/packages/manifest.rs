@@ -74,6 +74,7 @@ pub const HOST_API_SEGMENTS: &[&str] = &[
     "files",
     "shares",
     "storage",
+    "studio",
     "packages",
     "apps",
     "system",
