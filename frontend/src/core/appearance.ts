@@ -45,6 +45,12 @@ export interface WallpaperSettings {
   position: WallpaperPosition;
   /** Darkening overlay percentage, 0-60. */
   overlay: number;
+  /** Non-destructive display focal point X (0-100%, default 50). */
+  cropX: number;
+  /** Non-destructive display focal point Y (0-100%, default 50). */
+  cropY: number;
+  /** Non-destructive display zoom multiplier (1-4, default 1). */
+  cropZoom: number;
 }
 
 export interface AppearanceUpload {
@@ -221,6 +227,9 @@ export const DEFAULT_APPEARANCE: Appearance = {
     fit: "cover",
     position: "center",
     overlay: 20,
+    cropX: 50,
+    cropY: 50,
+    cropZoom: 1,
   },
   widgets: [],
   widgetsCustomized: true,
@@ -526,6 +535,12 @@ export function normalizeDesktopIcons(input: unknown): DesktopIcon[] | null {
 export function normalizeAppearance(input: Partial<Appearance> | null | undefined): Appearance {
   const wallpaper = { ...DEFAULT_APPEARANCE.wallpaper, ...(input?.wallpaper ?? {}) };
   const overlay = Math.max(0, Math.min(60, Math.round(Number(wallpaper.overlay) || 0)));
+  const rawCropX = Number(wallpaper.cropX);
+  const rawCropY = Number(wallpaper.cropY);
+  const rawCropZoom = Number(wallpaper.cropZoom);
+  const cropX = Number.isFinite(rawCropX) ? Math.round(Math.max(0, Math.min(100, rawCropX)) * 100) / 100 : 50;
+  const cropY = Number.isFinite(rawCropY) ? Math.round(Math.max(0, Math.min(100, rawCropY)) * 100) / 100 : 50;
+  const cropZoom = Number.isFinite(rawCropZoom) ? Math.round(Math.max(1, Math.min(4, rawCropZoom)) * 100) / 100 : 1;
   return {
     theme: (input?.theme as ThemeSetting) ?? DEFAULT_APPEARANCE.theme,
     accent: isAccentId(String(input?.accent ?? "")) ? (input!.accent as AccentId) : DEFAULT_ACCENT,
@@ -537,6 +552,9 @@ export function normalizeAppearance(input: Partial<Appearance> | null | undefine
       fit: (wallpaper.fit as WallpaperFit) ?? "cover",
       position: (wallpaper.position as WallpaperPosition) ?? "center",
       overlay,
+      cropX,
+      cropY,
+      cropZoom,
     },
     widgets: normalizeWidgets(input?.widgets),
     widgetsCustomized: input?.widgetsCustomized !== false,
@@ -572,9 +590,13 @@ export function applyAppearance(appearance: Appearance, options: { preview?: boo
   } else {
     root.style.removeProperty("--wallpaper-image");
   }
+  const customFraming = wallpaper.cropZoom > 1.001 || Math.abs(wallpaper.cropX - 50) > 0.05 || Math.abs(wallpaper.cropY - 50) > 0.05;
+  const posValue = customFraming ? `${wallpaper.cropX}% ${wallpaper.cropY}%` : positionCss(wallpaper.position);
   root.style.setProperty("--wallpaper-color", wallpaper.color || DEFAULT_APPEARANCE.wallpaper.color);
   root.style.setProperty("--wallpaper-size", fitCss(wallpaper.fit));
-  root.style.setProperty("--wallpaper-position", positionCss(wallpaper.position));
+  root.style.setProperty("--wallpaper-position", posValue);
+  root.style.setProperty("--wallpaper-origin", `${wallpaper.cropX}% ${wallpaper.cropY}%`);
+  root.style.setProperty("--wallpaper-zoom", String(wallpaper.cropZoom));
   root.style.setProperty("--wallpaper-overlay", String(wallpaper.overlay / 100));
   root.dataset.accent = appearance.accent;
   root.dataset.wallpaperKind = wallpaper.kind;
@@ -589,7 +611,7 @@ export function applyAppearance(appearance: Appearance, options: { preview?: boo
 /** Revert document CSS variables to a previously captured state. */
 export function captureWallpaper(): Partial<CSSStyleDeclaration> | null {
   const root = document.documentElement;
-  const props = ["--wallpaper-image", "--wallpaper-color", "--wallpaper-size", "--wallpaper-position", "--wallpaper-overlay"];
+  const props = ["--wallpaper-image", "--wallpaper-color", "--wallpaper-size", "--wallpaper-position", "--wallpaper-origin", "--wallpaper-zoom", "--wallpaper-overlay"];
   const snapshot: Record<string, string> = {};
   for (const prop of props) {
     const value = root.style.getPropertyValue(prop);
@@ -600,7 +622,7 @@ export function captureWallpaper(): Partial<CSSStyleDeclaration> | null {
 
 export function restoreWallpaper(snapshot: Partial<CSSStyleDeclaration> | null): void {
   const root = document.documentElement;
-  const props = ["--wallpaper-image", "--wallpaper-color", "--wallpaper-size", "--wallpaper-position", "--wallpaper-overlay"];
+  const props = ["--wallpaper-image", "--wallpaper-color", "--wallpaper-size", "--wallpaper-position", "--wallpaper-origin", "--wallpaper-zoom", "--wallpaper-overlay"];
   for (const prop of props) {
     const value = snapshot ? (snapshot as Record<string, string>)[prop] : "";
     if (value) root.style.setProperty(prop, value);
@@ -661,7 +683,7 @@ export function appearancePatch(baseline: Appearance, draft: Appearance): Appear
   if (draft.theme !== baseline.theme) patch.theme = draft.theme;
   if (draft.accent !== baseline.accent) patch.accent = draft.accent;
   const wallpaper: Partial<WallpaperSettings> = {};
-  const keys: Array<keyof WallpaperSettings> = ["kind", "builtinId", "uploadId", "color", "fit", "position", "overlay"];
+  const keys: Array<keyof WallpaperSettings> = ["kind", "builtinId", "uploadId", "color", "fit", "position", "overlay", "cropX", "cropY", "cropZoom"];
   for (const key of keys) {
     if (draft.wallpaper[key] !== baseline.wallpaper[key]) {
       (wallpaper as Record<string, unknown>)[key] = draft.wallpaper[key];

@@ -158,6 +158,8 @@ pre {
   background-repeat: no-repeat;
   background-size: var(--wallpaper-size);
   background-position: var(--wallpaper-position);
+  transform: scale(var(--wallpaper-zoom, 1));
+  transform-origin: var(--wallpaper-origin, 50% 50%);
   transition: opacity 160ms ease;
 }
 
@@ -1872,3 +1874,26 @@ pre.code {
 .wallpaper-crop-dot {
   opacity: 0.55;
 }
+
+.wallpaper-upload-btns { display: flex; align-items: center; gap: 4px; }
+.wallpaper-framing-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wallpaper-framing-row .field-hint { margin: 0; font-variant-numeric: tabular-nums; }
+.wallpaper-frame-stage { background: radial-gradient(circle at center, #18202c 0%, #0b0f16 100%); }
+.wallpaper-frame-screen {
+  position: absolute;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1.5px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  background: #0d1117;
+}
+.wallpaper-frame-media {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+  background-size: cover;
+  will-change: transform, background-position;
+  pointer-events: none;
+}
+.wallpaper-frame-overlay { position: absolute; inset: 0; pointer-events: none; }
+.wallpaper-crop-grid { position: absolute; inset: 0; pointer-events: none; }

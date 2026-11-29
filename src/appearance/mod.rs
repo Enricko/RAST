@@ -63,6 +63,11 @@ pub const DEFAULT_COLOR: &str = "#1B2430";
 pub const DEFAULT_FIT: &str = "cover";
 pub const DEFAULT_POSITION: &str = "center";
 pub const DEFAULT_OVERLAY: i64 = 20;
+pub const DEFAULT_CROP_X: f64 = 50.0;
+pub const DEFAULT_CROP_Y: f64 = 50.0;
+pub const DEFAULT_CROP_ZOOM: f64 = 1.0;
+pub const MIN_CROP_ZOOM: f64 = 1.0;
+pub const MAX_CROP_ZOOM: f64 = 4.0;
 
 /// Bundled wallpapers the frontend ships (`/wallpapers/<id>.jpg`).
 pub const BUILTIN_IDS: &[&str] = &["alpine-dawn", "forest-mist", "coastal-calm", "desert-dusk"];
@@ -112,6 +117,9 @@ pub struct WallpaperSettingsDto {
     pub fit: String,
     pub position: String,
     pub overlay: i64,
+    pub crop_x: f64,
+    pub crop_y: f64,
+    pub crop_zoom: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,6 +203,12 @@ pub struct WallpaperPatch {
     pub position: Option<String>,
     #[serde(default)]
     pub overlay: Option<i64>,
+    #[serde(default)]
+    pub crop_x: Option<f64>,
+    #[serde(default)]
+    pub crop_y: Option<f64>,
+    #[serde(default)]
+    pub crop_zoom: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -237,6 +251,9 @@ impl Default for WallpaperSettingsDto {
             fit: DEFAULT_FIT.to_string(),
             position: DEFAULT_POSITION.to_string(),
             overlay: DEFAULT_OVERLAY,
+            crop_x: DEFAULT_CROP_X,
+            crop_y: DEFAULT_CROP_Y,
+            crop_zoom: DEFAULT_CROP_ZOOM,
         }
     }
 }
@@ -388,6 +405,22 @@ fn validate_overlay(value: i64) -> AppResult<i64> {
     } else {
         Err(bad_request("overlay must be between 0 and 60"))
     }
+}
+
+fn validate_crop_percent(name: &str, value: f64) -> AppResult<f64> {
+    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+        return Err(bad_request(format!("{name} must be between 0 and 100")));
+    }
+    Ok((value * 100.0).round() / 100.0)
+}
+
+fn validate_crop_zoom(value: f64) -> AppResult<f64> {
+    if !value.is_finite() || !(MIN_CROP_ZOOM..=MAX_CROP_ZOOM).contains(&value) {
+        return Err(bad_request(format!(
+            "cropZoom must be between {MIN_CROP_ZOOM} and {MAX_CROP_ZOOM}"
+        )));
+    }
+    Ok((value * 100.0).round() / 100.0)
 }
 
 /// Round a placement fraction to 4 decimals (sub-pixel on any screen).
@@ -941,6 +974,9 @@ struct StoredWallpaper {
     fit: String,
     position: String,
     overlay: i64,
+    crop_x: f64,
+    crop_y: f64,
+    crop_zoom: f64,
     widgets: Vec<WidgetDto>,
     widgets_customized: bool,
     taskbar_pins: Vec<String>,
@@ -959,6 +995,9 @@ impl StoredWallpaper {
             fit: DEFAULT_FIT.to_string(),
             position: DEFAULT_POSITION.to_string(),
             overlay: DEFAULT_OVERLAY,
+            crop_x: DEFAULT_CROP_X,
+            crop_y: DEFAULT_CROP_Y,
+            crop_zoom: DEFAULT_CROP_ZOOM,
             widgets: Vec::new(),
             widgets_customized: false,
             taskbar_pins: default_taskbar_pins(),
@@ -987,6 +1026,21 @@ impl StoredWallpaper {
             self.position = DEFAULT_POSITION.to_string();
         }
         self.overlay = self.overlay.clamp(0, 60);
+        self.crop_x = if self.crop_x.is_finite() {
+            self.crop_x.clamp(0.0, 100.0)
+        } else {
+            DEFAULT_CROP_X
+        };
+        self.crop_y = if self.crop_y.is_finite() {
+            self.crop_y.clamp(0.0, 100.0)
+        } else {
+            DEFAULT_CROP_Y
+        };
+        self.crop_zoom = if self.crop_zoom.is_finite() {
+            self.crop_zoom.clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM)
+        } else {
+            DEFAULT_CROP_ZOOM
+        };
         if !self.color.starts_with('#') || self.color.len() != 7 {
             self.color = DEFAULT_COLOR.to_string();
         }
@@ -1004,6 +1058,7 @@ impl StoredWallpaper {
 async fn load_stored(pool: &SqlitePool, user_id: i64) -> AppResult<StoredWallpaper> {
     let row = sqlx::query(
         "SELECT theme, accent, wallpaper_kind, builtin_id, upload_id, color, fit, position, overlay,
+                crop_x, crop_y, crop_zoom,
                 widgets, widgets_customized, taskbar_pins, desktop_icons
          FROM user_appearance WHERE user_id = ?",
     )
@@ -1021,6 +1076,9 @@ async fn load_stored(pool: &SqlitePool, user_id: i64) -> AppResult<StoredWallpap
             fit: row.get("fit"),
             position: row.get("position"),
             overlay: row.get("overlay"),
+            crop_x: row.get("crop_x"),
+            crop_y: row.get("crop_y"),
+            crop_zoom: row.get("crop_zoom"),
             widgets: parse_stored_widgets(row.get::<String, _>("widgets").as_str()),
             widgets_customized: row.get::<i64, _>("widgets_customized") != 0,
             taskbar_pins: parse_stored_pins(row.get::<String, _>("taskbar_pins").as_str()),
@@ -1081,6 +1139,9 @@ fn build_appearance(stored: StoredWallpaper, uploads: Vec<AppearanceUploadDto>) 
             fit: stored.fit,
             position: stored.position,
             overlay: stored.overlay,
+            crop_x: stored.crop_x,
+            crop_y: stored.crop_y,
+            crop_zoom: stored.crop_zoom,
         },
         widgets: stored.widgets,
         widgets_customized: stored.widgets_customized,
@@ -1119,8 +1180,9 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
     sqlx::query(
         "INSERT INTO user_appearance
             (user_id, theme, accent, wallpaper_kind, builtin_id, upload_id, color, fit, position, overlay,
+             crop_x, crop_y, crop_zoom,
              widgets, widgets_customized, taskbar_pins, desktop_icons, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET
             theme = excluded.theme,
             accent = excluded.accent,
@@ -1131,6 +1193,9 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
             fit = excluded.fit,
             position = excluded.position,
             overlay = excluded.overlay,
+            crop_x = excluded.crop_x,
+            crop_y = excluded.crop_y,
+            crop_zoom = excluded.crop_zoom,
             widgets = excluded.widgets,
             widgets_customized = excluded.widgets_customized,
             taskbar_pins = excluded.taskbar_pins,
@@ -1147,6 +1212,9 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
     .bind(&stored.fit)
     .bind(&stored.position)
     .bind(stored.overlay)
+    .bind(stored.crop_x)
+    .bind(stored.crop_y)
+    .bind(stored.crop_zoom)
     .bind(serde_json::to_string(&stored.widgets).unwrap_or_else(|_| "[]".to_string()))
     .bind(i64::from(stored.widgets_customized))
     .bind(serde_json::to_string(&stored.taskbar_pins).unwrap_or_else(|_| "[]".to_string()))
@@ -1204,6 +1272,15 @@ pub async fn update(
         }
         if let Some(overlay) = wallpaper.overlay {
             stored.overlay = validate_overlay(overlay)?;
+        }
+        if let Some(crop_x) = wallpaper.crop_x {
+            stored.crop_x = validate_crop_percent("cropX", crop_x)?;
+        }
+        if let Some(crop_y) = wallpaper.crop_y {
+            stored.crop_y = validate_crop_percent("cropY", crop_y)?;
+        }
+        if let Some(crop_zoom) = wallpaper.crop_zoom {
+            stored.crop_zoom = validate_crop_zoom(crop_zoom)?;
         }
     }
     if let Some(widgets) = patch.widgets {
@@ -2075,6 +2152,7 @@ pub(crate) mod tests {
                     fit: Some("contain".into()),
                     position: Some("top-left".into()),
                     overlay: Some(45),
+                    ..Default::default()
                 }),
             },
         )

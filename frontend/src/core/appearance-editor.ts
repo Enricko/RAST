@@ -28,7 +28,8 @@ import { iconSvg } from "./icons";
 import type { AppContext } from "./app";
 import type { ToastCenter } from "./toast";
 import { confirmDialog, errorMessage } from "./ui";
-import { openWallpaperCropDialog } from "./wallpaper-crop";
+import { openWallpaperFrameDialog } from "./wallpaper-crop";
+import { DEFAULT_FRAMING, isDefaultFraming, positionToCropPercent } from "./wallpaper-crop-math";
 
 export interface AppearanceEditorOptions {
   service: AppearanceService;
@@ -136,6 +137,73 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
   function setKind(kind: "builtin" | "upload" | "color"): void {
     draft = { ...draft, wallpaper: { ...draft.wallpaper, kind } };
     emitChange();
+  }
+
+  function activeWallpaperImage(): { url: string; width?: number; height?: number } | null {
+    const wp = draft.wallpaper;
+    if (wp.kind === "upload" && wp.uploadId) {
+      const item = (draft.uploads ?? []).find((u) => u.id === wp.uploadId);
+      return { url: uploadUrl(wp.uploadId), width: item?.width, height: item?.height };
+    }
+    if (wp.kind === "builtin") {
+      const item = BUILTIN_WALLPAPERS.find((b) => b.id === wp.builtinId);
+      if (item) return { url: item.file };
+    }
+    return null;
+  }
+
+  async function openFramingEditor(): Promise<void> {
+    const active = activeWallpaperImage();
+    if (!active) return;
+    const before = {
+      cropX: draft.wallpaper.cropX,
+      cropY: draft.wallpaper.cropY,
+      cropZoom: draft.wallpaper.cropZoom,
+    };
+    const result = await openWallpaperFrameDialog({
+      imageUrl: active.url,
+      initial: before,
+      imageSize: active.width && active.height ? { width: active.width, height: active.height } : undefined,
+      overlay: draft.wallpaper.overlay,
+      within: el,
+      onPreview: (framing) => {
+        draft = {
+          ...draft,
+          wallpaper: {
+            ...draft.wallpaper,
+            fit: "cover",
+            cropX: framing.cropX,
+            cropY: framing.cropY,
+            cropZoom: framing.cropZoom,
+          },
+        };
+        emitChange();
+      },
+    });
+    if (result.kind === "apply") {
+      draft = {
+        ...draft,
+        wallpaper: {
+          ...draft.wallpaper,
+          fit: "cover",
+          cropX: result.framing.cropX,
+          cropY: result.framing.cropY,
+          cropZoom: result.framing.cropZoom,
+        },
+      };
+      emitChange();
+    } else {
+      draft = {
+        ...draft,
+        wallpaper: {
+          ...draft.wallpaper,
+          cropX: before.cropX,
+          cropY: before.cropY,
+          cropZoom: before.cropZoom,
+        },
+      };
+      emitChange();
+    }
   }
 
   function refresh(): void {
@@ -298,7 +366,12 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
           onClick: () => {
             draft = {
               ...draft,
-              wallpaper: { ...draft.wallpaper, kind: "builtin", builtinId: wallpaper.id },
+              wallpaper: {
+                ...draft.wallpaper,
+                kind: "builtin",
+                builtinId: wallpaper.id,
+                ...DEFAULT_FRAMING,
+              },
             };
             emitChange();
           },
@@ -433,39 +506,32 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
 
     async function handleUpload(file: File): Promise<void> {
       const hintText = `JPEG, PNG or WebP · up to ${formatBytes(maxBytes)}`;
-      let fileToUpload = file;
-      try {
-        const cropResult = await openWallpaperCropDialog({
-          file,
-          maxBytes,
-          within: el,
-        });
-        if (cropResult.kind === "cancel") return;
-        fileToUpload = cropResult.file;
-      } catch (error) {
-        toast.error(errorMessage(error));
-        return;
-      }
-
-      if (fileToUpload.size > maxBytes) {
-        toast.error(`Image is too large (${formatBytes(fileToUpload.size)}). Maximum is ${formatBytes(maxBytes)}.`);
+      if (file.size > maxBytes) {
+        toast.error(`Image is too large (${formatBytes(file.size)}). Maximum is ${formatBytes(maxBytes)}.`);
         return;
       }
       choose.disabled = true;
       status.textContent = "Uploading and validating…";
       options.onLocalMutation?.();
       try {
-        const upload = await service.upload(fileToUpload);
-        // Merge the new upload into the draft so the "My wallpapers" list
-        // refreshes immediately (the service keeps its own copy).
+        const upload = await service.upload(file);
+        // Keep the uploaded image untouched; display framing can be adjusted
+        // non-destructively at any time without re-uploading.
         draft = {
           ...draft,
           uploads: service.value.uploads,
-          wallpaper: { ...draft.wallpaper, kind: "upload", uploadId: upload.id },
+          wallpaper: {
+            ...draft.wallpaper,
+            kind: "upload",
+            uploadId: upload.id,
+            fit: "cover",
+            ...DEFAULT_FRAMING,
+          },
         };
         emitChange();
         status.textContent = hintText;
         toast.success("Wallpaper uploaded");
+        void openFramingEditor();
       } catch (error) {
         toast.error(errorMessage(error));
         status.textContent = hintText;
@@ -541,11 +607,40 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
               h("span", { class: "wallpaper-upload-name" }, formatBytes(upload.sizeBytes)),
             ),
           );
+          const adjust = h(
+            "button",
+            {
+              class: "btn btn-sm btn-subtle",
+              type: "button",
+              title: "Adjust display framing & zoom",
+              ariaLabel: "Adjust display framing",
+              onClick: () => {
+                const switching = draft.wallpaper.kind !== "upload" || draft.wallpaper.uploadId !== upload.id;
+                draft = {
+                  ...draft,
+                  wallpaper: {
+                    ...draft.wallpaper,
+                    kind: "upload",
+                    uploadId: upload.id,
+                    ...(switching ? DEFAULT_FRAMING : {}),
+                  },
+                };
+                emitChange();
+                void openFramingEditor();
+              },
+            },
+            iconSvg("maximize", 14),
+          );
           const card = h(
             "div",
             { class: "wallpaper-upload-card", dataset: { uploadId: upload.id } },
             select,
-            h("div", { class: "wallpaper-upload-actions" }, h("span", { class: "wallpaper-upload-name" }, "Private"), remove),
+            h(
+              "div",
+              { class: "wallpaper-upload-actions" },
+              h("span", { class: "wallpaper-upload-name" }, "Private"),
+              h("div", { class: "wallpaper-upload-btns" }, adjust, remove),
+            ),
           );
           if (state.wallpaper.kind === "upload" && state.wallpaper.uploadId === upload.id) {
             card.classList.add("is-selected");
@@ -583,7 +678,16 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
         ariaLabel: `Position ${position.label}`,
         ariaPressed: false,
         onClick: () => {
-          draft = { ...draft, wallpaper: { ...draft.wallpaper, position: position.id } };
+          const coords = positionToCropPercent(position.id);
+          draft = {
+            ...draft,
+            wallpaper: {
+              ...draft.wallpaper,
+              position: position.id,
+              cropX: coords.cropX,
+              cropY: coords.cropY,
+            },
+          };
           emitChange();
         },
       });
@@ -607,9 +711,43 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
       emitChange();
     });
 
+    const framingBtn = h(
+      "button",
+      {
+        class: "btn btn-sm",
+        type: "button",
+        onClick: () => void openFramingEditor(),
+      },
+      iconSvg("maximize", 14),
+      "Adjust framing…",
+    );
+    const framingResetBtn = h(
+      "button",
+      {
+        class: "btn btn-sm btn-subtle",
+        type: "button",
+        hidden: true,
+        onClick: () => {
+          draft = {
+            ...draft,
+            wallpaper: { ...draft.wallpaper, position: "center", ...DEFAULT_FRAMING },
+          };
+          emitChange();
+        },
+      },
+      "Reset",
+    );
+    const framingSummary = h("span", { class: "field-hint" }, "Default (100%)");
+    const framingField = h(
+      "div",
+      { class: "appearance-field" },
+      h("span", { class: "appearance-field-label" }, "Display crop"),
+      h("div", { class: "wallpaper-framing-row" }, framingBtn, framingResetBtn, framingSummary),
+    );
+
     const el = section(
       "Layout",
-      "Control how the image fills the desktop and add a little darkening for legibility.",
+      "Control how the image fills the desktop, adjust display framing without re-uploading, and darken for legibility.",
       h(
         "div",
         { class: "appearance-row", style: "margin-bottom:12px" },
@@ -620,6 +758,7 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
           h("span", { class: "appearance-field-label" }, "Position"),
           positionGrid,
         ),
+        framingField,
         h(
           "div",
           { class: "appearance-field", style: "flex:1;min-width:220px" },
@@ -627,7 +766,7 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
           h("div", { class: "appearance-range" }, overlayInput, overlayValue),
         ),
       ),
-      h("div", { class: "appearance-preview-note" }, iconSvg("info", 14), "Position applies to Cover and Contain; Center keeps the image at its natural size."),
+      h("div", { class: "appearance-preview-note" }, iconSvg("info", 14), "Display crop adjusts focal point and zoom non-destructively so you can re-frame any time without re-uploading."),
     );
     return {
       el,
@@ -640,6 +779,19 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
         }
         overlayInput.value = String(state.wallpaper.overlay);
         overlayValue.textContent = `${state.wallpaper.overlay}%`;
+        const hasImage = state.wallpaper.kind !== "color";
+        framingBtn.disabled = !hasImage;
+        const custom = !isDefaultFraming({
+          cropX: state.wallpaper.cropX,
+          cropY: state.wallpaper.cropY,
+          cropZoom: state.wallpaper.cropZoom,
+        });
+        framingResetBtn.hidden = !hasImage || !custom;
+        framingSummary.textContent = !hasImage
+          ? "Solid colour"
+          : custom
+            ? `${Math.round(state.wallpaper.cropZoom * 100)}% · ${Math.round(state.wallpaper.cropX)}%, ${Math.round(state.wallpaper.cropY)}%`
+            : "Default (100%)";
       },
     };
   }

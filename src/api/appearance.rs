@@ -952,4 +952,47 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["wallpaper"]["kind"], "builtin");
     }
+
+    #[tokio::test]
+    async fn display_crop_persists_validates_and_resets() {
+        let (_tmp, state) = state_with_users(Role::User).await;
+        let app = app_for(&state, auth_user(1, "alice", Role::User)).await;
+
+        let (status, body) = json_call(
+            &app,
+            Method::PUT,
+            "/api/appearance",
+            json!({
+                "wallpaper": { "cropX": 22.5, "cropY": 78.25, "cropZoom": 1.65 }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["wallpaper"]["cropX"], 22.5);
+        assert_eq!(body["wallpaper"]["cropY"], 78.25);
+        assert_eq!(body["wallpaper"]["cropZoom"], 1.65);
+
+        let (status, _) = json_call(
+            &app,
+            Method::PUT,
+            "/api/appearance",
+            json!({ "wallpaper": { "cropZoom": 9.0 } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, bytes) = request(
+            &app,
+            Method::POST,
+            "/api/appearance/reset",
+            HeaderMap::new(),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["wallpaper"]["cropX"], 50.0);
+        assert_eq!(body["wallpaper"]["cropY"], 50.0);
+        assert_eq!(body["wallpaper"]["cropZoom"], 1.0);
+    }
 }
