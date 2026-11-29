@@ -117,7 +117,8 @@ async fn serve_static_from_dir(root: &Path, subpath: &str, base_prefix: &str) ->
         Err(_) => return (StatusCode::NOT_FOUND, "cannot read file").into_response(),
     };
     let mime = mime_guess::from_path(&chosen).first_or_octet_stream();
-    let is_html = mime.type_() == mime_guess::mime::TEXT && mime.subtype() == mime_guess::mime::HTML;
+    let is_html =
+        mime.type_() == mime_guess::mime::TEXT && mime.subtype() == mime_guess::mime::HTML;
 
     let body = if is_html {
         let html = String::from_utf8_lossy(&bytes);
@@ -150,7 +151,11 @@ async fn serve_static_from_dir(root: &Path, subpath: &str, base_prefix: &str) ->
     );
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if is_html { "no-cache" } else { "public, max-age=60" }),
+        HeaderValue::from_static(if is_html {
+            "no-cache"
+        } else {
+            "public, max-age=60"
+        }),
     );
     headers.insert(
         HeaderName::from_static("x-frame-options"),
@@ -174,7 +179,10 @@ async fn proxy_to_loopback(port: u16, subpath: &str, request: Request) -> Respon
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
         Ok(pair) => pair,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("upstream handshake failed: {e}"))
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("upstream handshake failed: {e}"),
+            )
                 .into_response();
         }
     };
@@ -223,9 +231,10 @@ async fn proxy_to_loopback(port: u16, subpath: &str, request: Request) -> Respon
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
     let resp_body = Body::new(upstream_resp.into_body());
-    let mut out = Response::builder().status(status).body(resp_body).unwrap_or_else(|_| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "response error").into_response()
-    });
+    let mut out = Response::builder()
+        .status(status)
+        .body(resp_body)
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "response error").into_response());
     for (name, value) in &resp_headers {
         let lower = name.as_str().to_ascii_lowercase();
         if HOP_BY_HOP.contains(&lower.as_str()) || lower == "x-frame-options" {

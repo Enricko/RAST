@@ -104,7 +104,9 @@ async fn update(
     if let Some(name) = input.name {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > 80 {
-            return Err(AppError::bad_request("project name must be 1-80 characters"));
+            return Err(AppError::bad_request(
+                "project name must be 1-80 characters",
+            ));
         }
         project.name = trimmed.to_string();
     }
@@ -406,7 +408,10 @@ async fn handle_deployed(
                     .into_response();
             }
             _ => {
-                return (StatusCode::FORBIDDEN, "access restricted to the project owner")
+                return (
+                    StatusCode::FORBIDDEN,
+                    "access restricted to the project owner",
+                )
                     .into_response();
             }
         }

@@ -21,8 +21,8 @@ pub use runner::{RuntimeStatus, StudioManager};
 
 const MAX_PROJECTS_PER_USER: i64 = 50;
 const RESERVED_SLUGS: &[&str] = &[
-    "api", "assets", "app", "apps", "healthz", "login", "setup", "static", "favicon",
-    "manifest", "robots", "ws",
+    "api", "assets", "app", "apps", "healthz", "login", "setup", "static", "favicon", "manifest",
+    "robots", "ws",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,7 +102,9 @@ pub fn validate_mode(mode: &str) -> AppResult<&'static str> {
         "" | "auto" => Ok("auto"),
         "static" => Ok("static"),
         "server" => Ok("server"),
-        _ => Err(AppError::bad_request("mode must be auto, static, or server")),
+        _ => Err(AppError::bad_request(
+            "mode must be auto, static, or server",
+        )),
     }
 }
 
@@ -153,8 +155,12 @@ pub fn detect_project(dir: &Path) -> DetectedProject {
         let has_script = |k: &str| scripts.is_some_and(|m| m.contains_key(k));
         let deps_text = format!(
             "{} {}",
-            parsed.get("dependencies").unwrap_or(&serde_json::Value::Null),
-            parsed.get("devDependencies").unwrap_or(&serde_json::Value::Null)
+            parsed
+                .get("dependencies")
+                .unwrap_or(&serde_json::Value::Null),
+            parsed
+                .get("devDependencies")
+                .unwrap_or(&serde_json::Value::Null)
         );
         if deps_text.contains("\"vite\"") && has_script("dev") {
             let public_dir = if dir.join("dist").join("index.html").is_file() {
@@ -164,7 +170,11 @@ pub fn detect_project(dir: &Path) -> DetectedProject {
             };
             return DetectedProject {
                 kind: "Vite / Node.js".into(),
-                mode: if public_dir.is_empty() { "server".into() } else { "static".into() },
+                mode: if public_dir.is_empty() {
+                    "server".into()
+                } else {
+                    "static".into()
+                },
                 runtime: "nodejs".into(),
                 command: "npm run dev -- --host 127.0.0.1 --port $PORT".into(),
                 public_dir,
@@ -296,7 +306,10 @@ pub async fn get_project(pool: &SqlitePool, id: &str) -> AppResult<Option<Sandbo
     Ok(row.as_ref().map(row_to_project))
 }
 
-pub async fn get_project_by_slug(pool: &SqlitePool, slug: &str) -> AppResult<Option<SandboxProject>> {
+pub async fn get_project_by_slug(
+    pool: &SqlitePool,
+    slug: &str,
+) -> AppResult<Option<SandboxProject>> {
     let row = sqlx::query("SELECT * FROM sandbox_projects WHERE slug = ?")
         .bind(slug)
         .fetch_optional(pool)
@@ -340,11 +353,15 @@ pub async fn create_project(
         .fetch_one(&state.db)
         .await?;
     if count >= MAX_PROJECTS_PER_USER {
-        return Err(AppError::bad_request("maximum number of sandbox projects reached"));
+        return Err(AppError::bad_request(
+            "maximum number of sandbox projects reached",
+        ));
     }
     let name = input.name.trim();
     if name.is_empty() || name.len() > 80 {
-        return Err(AppError::bad_request("project name must be 1-80 characters"));
+        return Err(AppError::bad_request(
+            "project name must be 1-80 characters",
+        ));
     }
     let slug = clean_slug(
         input

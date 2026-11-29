@@ -69,7 +69,11 @@ impl StudioManager {
             let err = p.last_error.lock().ok().and_then(|g| g.clone());
             return RuntimeStatus {
                 running,
-                state: if running { "running".into() } else { "stopped".into() },
+                state: if running {
+                    "running".into()
+                } else {
+                    "stopped".into()
+                },
                 pid: if running { p.pid } else { None },
                 port: if running { Some(p.port) } else { None },
                 started_at: Some(p.started_at),
@@ -173,9 +177,9 @@ impl StudioManager {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = command.spawn().map_err(|e| {
-            AppError::bad_request(format!("failed to start sandbox process: {e}"))
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|e| AppError::bad_request(format!("failed to start sandbox process: {e}")))?;
 
         let pid = child.id();
         let stdout = child.stdout.take();
