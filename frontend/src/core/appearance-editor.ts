@@ -28,6 +28,7 @@ import { iconSvg } from "./icons";
 import type { AppContext } from "./app";
 import type { ToastCenter } from "./toast";
 import { confirmDialog, errorMessage } from "./ui";
+import { openWallpaperCropDialog } from "./wallpaper-crop";
 
 export interface AppearanceEditorOptions {
   service: AppearanceService;
@@ -431,15 +432,30 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
     );
 
     async function handleUpload(file: File): Promise<void> {
-      if (file.size > maxBytes) {
-        toast.error(`Image is too large (${formatBytes(file.size)}). Maximum is ${formatBytes(maxBytes)}.`);
+      const hintText = `JPEG, PNG or WebP · up to ${formatBytes(maxBytes)}`;
+      let fileToUpload = file;
+      try {
+        const cropResult = await openWallpaperCropDialog({
+          file,
+          maxBytes,
+          within: el,
+        });
+        if (cropResult.kind === "cancel") return;
+        fileToUpload = cropResult.file;
+      } catch (error) {
+        toast.error(errorMessage(error));
+        return;
+      }
+
+      if (fileToUpload.size > maxBytes) {
+        toast.error(`Image is too large (${formatBytes(fileToUpload.size)}). Maximum is ${formatBytes(maxBytes)}.`);
         return;
       }
       choose.disabled = true;
       status.textContent = "Uploading and validating…";
       options.onLocalMutation?.();
       try {
-        const upload = await service.upload(file);
+        const upload = await service.upload(fileToUpload);
         // Merge the new upload into the draft so the "My wallpapers" list
         // refreshes immediately (the service keeps its own copy).
         draft = {
@@ -448,10 +464,11 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
           wallpaper: { ...draft.wallpaper, kind: "upload", uploadId: upload.id },
         };
         emitChange();
+        status.textContent = hintText;
         toast.success("Wallpaper uploaded");
       } catch (error) {
         toast.error(errorMessage(error));
-        status.textContent = `JPEG, PNG or WebP · up to ${formatBytes(maxBytes)}`;
+        status.textContent = hintText;
       } finally {
         choose.disabled = false;
       }
