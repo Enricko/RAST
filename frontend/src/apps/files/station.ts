@@ -989,10 +989,13 @@ export class FileStation {
           type: "button",
           title: root.path,
         },
-        iconSvg(root.kind === "home" ? "files" : "folder", 16),
+        iconSvg(root.kind === "home" ? "files" : root.group ? "users" : "folder", 16),
         h("span", { class: "nav-label" }, root.name),
       );
-      if (root.kind === "share" && root.perms) {
+      if (root.group) {
+        btn.title = `${root.path} · shared workspace of ${root.group}`;
+        btn.classList.add("fs-root-group");
+      } else if (root.kind === "share" && root.perms) {
         btn.appendChild(h("span", { class: `badge ${root.perms === "read" ? "" : "info"} fs-root-badge` }, root.perms === "read" ? "read-only" : root.perms));
       }
       btn.addEventListener("click", () => void this.navigate(root.path));

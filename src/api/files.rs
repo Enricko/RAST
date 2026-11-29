@@ -295,17 +295,39 @@ pub async fn list_files(
 /// GET /api/files/roots
 pub async fn list_roots(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     let mut roots = vec![json!({"name": "Home", "path": "/", "kind": "home"})];
+    // Shared workspaces of the account's groups come first, named by group.
+    let workspaces: std::collections::HashMap<String, String> = sqlx::query_as(
+        "SELECT g.workspace_share_id, g.name FROM groups g
+         JOIN group_members m ON m.group_id = g.id
+         WHERE m.user_id = ? AND g.workspace_share_id IS NOT NULL
+         ORDER BY g.name COLLATE NOCASE",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .collect();
+    let mut first = Vec::new();
     // The evaluator decides both visibility (group rules, legacy membership,
     // ownership) and the advertised permission level.
     for (share, level) in shares::list_for_user_with_levels(&state.db, &user).await? {
-        roots.push(json!({
+        let mut root = json!({
             "name": share.name,
             "path": share.path,
             "kind": "share",
             "perms": level.as_str(),
-        }));
+        });
+        match workspaces.get(&share.id) {
+            Some(group) => {
+                root["group"] = json!(group);
+                first.push(root);
+            }
+            None => roots.push(root),
+        }
     }
-    Ok(Json(Value::Array(roots)))
+    first.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    first.extend(roots);
+    Ok(Json(Value::Array(first)))
 }
 
 /// GET /api/files/stat

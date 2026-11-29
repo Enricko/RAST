@@ -81,6 +81,14 @@ export interface GroupSummary {
   appRuleCount: number;
   createdAt: number;
   updatedAt: number;
+  /** The group's shared workspace folder, when on. */
+  workspace?: GroupWorkspace | null;
+}
+
+export interface GroupWorkspace {
+  shareId: string;
+  shareName: string;
+  path: string;
 }
 
 export interface GroupDetail extends GroupSummary {
@@ -95,6 +103,8 @@ export interface GroupInput {
   members?: number[];
   folderRules?: GroupFolderRule[];
   appRules?: GroupAppRule[];
+  /** Turn the shared workspace on or off (absent: as it is). */
+  sharedWorkspace?: boolean;
 }
 
 export interface UserGroupsResponse {
@@ -253,6 +263,8 @@ export interface FileRoot {
   path: string;
   kind: "home" | "share";
   perms?: "read" | "write" | "admin";
+  /** The group whose shared workspace this folder is. */
+  group?: string;
 }
 
 export interface TrashEntry {

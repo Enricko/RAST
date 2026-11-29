@@ -2,14 +2,15 @@
 //! `host.sock` (0600 in a 0700 folder), each request carrying
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
-//! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*):
+//! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
+//! marked *7*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
 //! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, localUrl, dockerEnabled, homesRoot, privatePaths}` (`privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs; `localUrl` *2*: RAST's own address on this server, such as `http://127.0.0.1:8720`) |
 //! | GET | `/v1/users` | `{users:[{id, username, displayName, role, active, quotaBytes, groups:[id]}]}` |
 //! | GET | `/v1/users/{id}` | `{user}` (404 when gone) |
-//! | GET | `/v1/groups` | `{groups:[{id, name}]}` |
+//! | GET | `/v1/groups` | `{groups:[{id, name, workspace}]}` (`workspace` *7*: the group's shared workspace folder, like `/shared/DEVELOPER`, or null: see `docs/APP-PACKAGES.md`) |
 //! | GET | `/v1/users/{id}/apps/{appId}` | `{allowed, readOnly, installed, web}`: may the account open that RAST app; `web` *2*: when allowed and its window is a web page, the page's path on `localUrl` (`/api/appweb/{key}/{page}?control`, served by the key alone, with RAST's scripts in the page; `?control` turns on the page command API of the Craft apps that wait for it) |
 //! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands, window}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does); `window` *3*: `web` (a web page window) or `desktop` (RAST's own window code) |
 //! | POST | `/v1/users/{id}/window-sessions` | *3* `{cookie, token, sessionId, expiresAt}`: a session of the account for its window of an app on the server, 12 hours at most (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<appId>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
@@ -154,7 +155,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 6,
+        "hostApi": 7,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -266,14 +267,18 @@ async fn user(State(state): State<AppState>, Path(id): Path<i64>) -> AppResult<J
 }
 
 async fn groups(State(state): State<AppState>) -> AppResult<Json<Value>> {
-    let rows = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, name FROM groups ORDER BY name COLLATE NOCASE",
+    let rows = sqlx::query_as::<_, (i64, String, Option<String>)>(
+        "SELECT g.id, g.name, (SELECT s.name FROM shares s WHERE s.id = g.workspace_share_id)
+         FROM groups g ORDER BY g.name COLLATE NOCASE",
     )
     .fetch_all(&state.db)
     .await?;
     let groups: Vec<Value> = rows
         .into_iter()
-        .map(|(id, name)| json!({"id": id, "name": name}))
+        .map(|(id, name, share)| {
+            let workspace = share.map(|share| format!("/shared/{share}"));
+            json!({"id": id, "name": name, "workspace": workspace})
+        })
         .collect();
     Ok(Json(json!({ "groups": groups })))
 }

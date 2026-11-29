@@ -173,6 +173,13 @@ runs this RAST (`sudo systemctl restart rast-terminal`); a helper from
 before runs the command without them and answers `envDropped: true`.
 Sandbox commands take none (400).
 
+`hostApi` 7 tells each group's shared workspace (`workspace` in `GET
+/v1/groups`: its folder, like `/shared/DEVELOPER`, or null). An
+administrator turns it on in Control Panel → Groups: the group gets a
+shared folder every member reads and writes, first in their File Station.
+AI Agent gives such a group a space of its own whose chats every member
+shares.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets

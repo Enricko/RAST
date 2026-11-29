@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=25).collect::<Vec<i64>>(),
-        "0004 to 0025 are the new migrations"
+        (1..=26).collect::<Vec<i64>>(),
+        "0004 to 0026 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -3838,4 +3838,163 @@ async fn host_api_4_keeps_commands_by_run_id() {
         let (status, answer) = call("POST", path, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {answer}");
     }
+}
+
+/// A group's shared workspace: one switch gives its members a shared folder
+/// they read and write, first in File Station, told to apps through the
+/// host API; turning it off keeps the folder and its files.
+#[tokio::test]
+async fn group_shared_workspace_gives_members_one_folder() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server
+        .create_user("bob", "Bob-Password-123!", Role::User)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", "Bob-Password-123!").await;
+    let _other = create_share(&server, &admin, "Archive").await;
+    let roots = |session: &Session| {
+        let headers = session.headers();
+        let server = &server;
+        async move {
+            let (status, _, body) = server
+                .request("GET", "/api/files/roots", None, headers)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body.as_array().cloned().unwrap()
+        }
+    };
+
+    // On when the group is made: the folder is made, members write in it.
+    let (status, _, group) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "DEVELOPER", "members": [alice.user_id], "sharedWorkspace": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    let group_id = group["id"].as_i64().unwrap();
+    assert_eq!(group["workspace"]["path"], "/shared/DEVELOPER");
+    assert_eq!(group["workspace"]["shareName"], "DEVELOPER");
+    let share_id = group["workspace"]["shareId"].as_str().unwrap().to_string();
+    assert_eq!(group["folderRules"][0]["shareName"], "DEVELOPER");
+    assert_eq!(group["folderRules"][0]["rule"], "write");
+    let mine = roots(&alice).await;
+    assert_eq!(
+        mine[0]["name"], "DEVELOPER",
+        "first in File Station: {mine:?}"
+    );
+    assert_eq!(mine[0]["group"], "DEVELOPER");
+    assert_eq!(mine[0]["perms"], "write");
+    assert_eq!(mine[1]["kind"], "home");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/shared/DEVELOPER/src"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "a member writes there: {body}");
+    assert!(
+        !roots(&bob).await.iter().any(|r| r["name"] == "DEVELOPER"),
+        "others see none of it"
+    );
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let answer = {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/groups")
+            .body(Body::empty())
+            .unwrap();
+        let response = host.clone().oneshot(request).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    assert_eq!(
+        answer["groups"][0]["workspace"], "/shared/DEVELOPER",
+        "{answer}"
+    );
+
+    // Its folder stays Read & Write for members whatever the rules say.
+    let (status, _, group) = server
+        .request(
+            "PUT",
+            &format!("/api/groups/{group_id}"),
+            Some(json!({"name": "DEVELOPER", "members": [alice.user_id], "folderRules": []})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    assert_eq!(group["workspace"]["shareId"], share_id.as_str());
+    assert_eq!(group["folderRules"][0]["rule"], "write");
+
+    // Off: the space closes, the folder and its files stay.
+    let (status, _, group) = server
+        .request(
+            "PUT",
+            &format!("/api/groups/{group_id}"),
+            Some(json!({"name": "DEVELOPER", "members": [alice.user_id], "folderRules": [{"shareName": "DEVELOPER", "rule": "write"}], "sharedWorkspace": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    assert_eq!(group["workspace"], Value::Null);
+    let mine = roots(&alice).await;
+    assert_eq!(mine[0]["kind"], "home");
+    assert!(mine
+        .iter()
+        .any(|r| r["name"] == "DEVELOPER" && r.get("group").is_none()));
+    let (status, _, body) = server
+        .request(
+            "GET",
+            "/api/files/stat?path=%2Fshared%2FDEVELOPER%2Fsrc",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "its files stay: {body}");
+
+    // On again: the same folder.
+    let (_, _, group) = server
+        .request(
+            "PUT",
+            &format!("/api/groups/{group_id}"),
+            Some(json!({"name": "DEVELOPER", "members": [alice.user_id], "sharedWorkspace": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(group["workspace"]["shareId"], share_id.as_str());
+
+    // A group named like a shared folder takes that folder.
+    let (status, _, group) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "archive", "members": [bob.user_id], "sharedWorkspace": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    assert_eq!(group["workspace"]["shareName"], "Archive");
+    // A name no folder can have is refused before anything is saved.
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "..", "sharedWorkspace": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, list) = server
+        .request("GET", "/api/groups?perPage=50", None, admin.headers())
+        .await;
+    assert_eq!(list["total"], 2, "{list}");
 }

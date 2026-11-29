@@ -6,7 +6,7 @@
 // available yet the view shows an explicit "not available" state.
 
 import { apiErrorMessage, ApiError } from "../../core/api";
-import { pager } from "../../core/components";
+import { pager, switchControl } from "../../core/components";
 import { debounce, h } from "../../core/dom";
 import { relativeTime } from "../../core/format";
 import { formField, validateRequiredText } from "../../core/forms";
@@ -52,6 +52,7 @@ function normalizeDetail(detail: Partial<GroupDetail> | null | undefined): Group
     appRuleCount: Number(detail?.appRuleCount ?? appRules.length ?? 0),
     createdAt: Number(detail?.createdAt ?? 0),
     updatedAt: Number(detail?.updatedAt ?? 0),
+    workspace: detail?.workspace ?? null,
     members,
     folderRules,
     appRules,
@@ -223,7 +224,12 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
             "div",
             { class: "user-cell" },
             h("span", { class: "group-glyph" }, iconSvg("users", 16)),
-            h("span", { class: "user-cell-text" }, h("span", { class: "user-cell-name" }, group.name)),
+            h(
+              "span",
+              { class: "user-cell-text" },
+              h("span", { class: "user-cell-name" }, group.name),
+              group.workspace ? h("span", { class: "badge info group-workspace-badge", title: group.workspace.path }, "Shared workspace") : null,
+            ),
           ),
         ),
         h("td", { class: "hide-sm small muted group-description" }, group.description || "—"),
@@ -602,6 +608,26 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
         )
       : null;
 
+    // One switch: members share a folder (first in their File Station) and
+    // one space in AI Agent.
+    const workspaceSwitch = switchControl({
+      label: "Shared workspace",
+      checked: Boolean(initial.workspace),
+      hint: "Members share one folder (read & write) and one AI Agent space with the same chats.",
+    });
+    const workspaceNote = h("p", { class: "section-note muted" });
+    function paintWorkspace(): void {
+      const on = workspaceSwitch.isChecked();
+      const folder = initial.workspace?.path ?? `/shared/${nameInput.value.trim() || "…"}`;
+      workspaceNote.textContent = on
+        ? `Folder ${folder}: first in every member's File Station. In AI Agent the group has its own space beside each member's own chats.`
+        : initial.workspace
+          ? `Turning it off keeps ${initial.workspace.path} and its files; only the shared space closes.`
+          : "Off: members keep only their own files and chats.";
+    }
+    paintWorkspace();
+    nameInput.addEventListener("input", () => paintWorkspace());
+
     let closeModal: (() => void) | null = null;
     let saving = false;
     const workflow = createSaveWorkflow<GroupDetail>({
@@ -630,6 +656,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
           appRules: Array.from(appState.entries())
             .filter(([, rule]) => rule !== "inherit")
             .map(([appId, rule]) => ({ appId, rule: rule as GroupDetail["appRules"][number]["rule"] })),
+          sharedWorkspace: workspaceSwitch.isChecked(),
         };
         saving = true;
         try {
@@ -661,6 +688,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
         name: nameInput.value.trim(),
         description: descriptionInput.value.trim(),
         members: memberPicker ? memberPicker.selectedIds().sort((a, b) => a - b) : [],
+        workspace: workspaceSwitch.isChecked(),
         folder,
         apps,
       });
@@ -685,6 +713,10 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
 
     nameInput.addEventListener("input", markDirty);
     descriptionInput.addEventListener("input", markDirty);
+    workspaceSwitch.input.addEventListener("change", () => {
+      paintWorkspace();
+      markDirty();
+    });
 
     const bodyHost = h(
       "div",
@@ -697,6 +729,13 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
         h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "General")),
         nameField.el,
         descriptionField.el,
+      ),
+      h(
+        "div",
+        { class: "appearance-section group-section group-workspace" },
+        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Shared workspace")),
+        workspaceSwitch.el,
+        workspaceNote,
       ),
       h(
         "div",

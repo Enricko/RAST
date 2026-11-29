@@ -65,6 +65,19 @@ pub struct GroupSummary {
     pub app_rule_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The group's shared workspace, when on.
+    pub workspace: Option<GroupWorkspace>,
+}
+
+/// A group's shared workspace: a shared folder every member reads and
+/// writes (`/shared/<name>`), shown first in their File Station and as the
+/// group's space in AI Agent.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupWorkspace {
+    pub share_id: String,
+    pub share_name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +155,9 @@ pub struct GroupInput {
     pub folder_rules: Option<Vec<FolderRuleInput>>,
     #[serde(default)]
     pub app_rules: Option<Vec<AppRuleInput>>,
+    /// Turn the shared workspace on or off (absent: as it is).
+    #[serde(default)]
+    pub shared_workspace: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,7 +491,9 @@ async fn load_group_summary(pool: &sqlx::SqlitePool, id: i64) -> AppResult<Group
         "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
                 (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count,
                 (SELECT COUNT(*) FROM group_folder_rules r WHERE r.group_id = g.id) AS folder_rule_count,
-                (SELECT COUNT(*) FROM group_app_rules a WHERE a.group_id = g.id) AS app_rule_count
+                (SELECT COUNT(*) FROM group_app_rules a WHERE a.group_id = g.id) AS app_rule_count,
+                    g.workspace_share_id,
+                    (SELECT s.name FROM shares s WHERE s.id = g.workspace_share_id) AS workspace_share_name
          FROM groups g WHERE g.id = ?",
     )
     .bind(id)
@@ -495,7 +513,147 @@ fn summary_from_row(row: &sqlx::sqlite::SqliteRow) -> GroupSummary {
         app_rule_count: row.get("app_rule_count"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+        workspace: match (
+            row.get::<Option<String>, _>("workspace_share_id"),
+            row.get::<Option<String>, _>("workspace_share_name"),
+        ) {
+            (Some(share_id), Some(share_name)) => Some(GroupWorkspace {
+                path: format!("/shared/{share_name}"),
+                share_id,
+                share_name,
+            }),
+            _ => None,
+        },
     }
+}
+
+/// Check before saving that the group's shared workspace can be turned on:
+/// its folder is named like the group.
+async fn check_workspace(
+    pool: &sqlx::SqlitePool,
+    group_id: Option<i64>,
+    name: &str,
+    on: Option<bool>,
+) -> AppResult<()> {
+    if on != Some(true) {
+        return Ok(());
+    }
+    if let Some(id) = group_id {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT workspace_share_id FROM groups WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        if current.is_some() {
+            return Ok(());
+        }
+    }
+    crate::storage::shares::validate_share_name(name)
+        .map(|_| ())
+        .map_err(|_| AppError::bad_request("a shared workspace's folder is named like the group: this name cannot be a folder name"))
+}
+
+/// Turn the group's shared workspace on (its shared folder: the one it had,
+/// the one named like the group, or a new one; Read & Write for every
+/// member, whatever the folder rules say) or off (the folder, its files and
+/// its rules stay). `on` absent keeps it as it is. Whether it changed.
+async fn apply_workspace(
+    state: &AppState,
+    admin: &AuthUser,
+    group_id: i64,
+    name: &str,
+    on: Option<bool>,
+) -> AppResult<bool> {
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT workspace_share_id FROM groups WHERE id = ?")
+            .bind(group_id)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
+    let on = on.unwrap_or(current.is_some());
+    if !on {
+        if current.is_none() {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE groups SET workspace_share_id = NULL WHERE id = ?")
+            .bind(group_id)
+            .execute(&state.db)
+            .await?;
+        access::bump_generation();
+        return Ok(true);
+    }
+    use crate::storage::shares;
+    let kept = match &current {
+        Some(id) => shares::find_by_id(&state.db, id)
+            .await?
+            .map(|share| share.id),
+        None => None,
+    };
+    let share_id = match kept {
+        Some(id) => id,
+        None => match shares::find_by_name(&state.db, name).await? {
+            Some(share) => share.id,
+            None => {
+                shares::create(
+                    &state.db,
+                    &state.storage,
+                    admin,
+                    shares::CreateShareInput {
+                        name: name.to_string(),
+                        description: Some(format!("Shared workspace of the group {name}")),
+                        members: None,
+                    },
+                )
+                .await?
+                .id
+            }
+        },
+    };
+    let changed = current.as_deref() != Some(share_id.as_str());
+    sqlx::query("UPDATE groups SET workspace_share_id = ? WHERE id = ?")
+        .bind(&share_id)
+        .bind(group_id)
+        .execute(&state.db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO group_folder_rules (group_id, share_id, rule) VALUES (?, ?, 'write')
+         ON CONFLICT(group_id, share_id) DO UPDATE SET rule = 'write'",
+    )
+    .bind(group_id)
+    .bind(&share_id)
+    .execute(&state.db)
+    .await?;
+    access::bump_generation();
+    Ok(changed)
+}
+
+async fn audit_workspace(
+    state: &AppState,
+    admin: &AuthUser,
+    ip: &ClientIp,
+    group_id: i64,
+    name: &str,
+) {
+    let detail = match load_group_summary(&state.db, group_id).await {
+        Ok(GroupSummary {
+            workspace: Some(workspace),
+            ..
+        }) => format!("shared workspace on: {}", workspace.path),
+        _ => "shared workspace off (its folder stays)".to_string(),
+    };
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("group.workspace_update")
+            .actor(admin)
+            .object("group", group_id.to_string())
+            .path(name)
+            .success()
+            .detail(detail)
+            .ip(ip.as_string()),
+    )
+    .await;
 }
 
 async fn load_group_detail(pool: &sqlx::SqlitePool, id: i64) -> AppResult<GroupDetail> {
@@ -586,7 +744,9 @@ pub async fn list_groups(
             "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
                     (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count,
                     (SELECT COUNT(*) FROM group_folder_rules r WHERE r.group_id = g.id) AS folder_rule_count,
-                    (SELECT COUNT(*) FROM group_app_rules a WHERE a.group_id = g.id) AS app_rule_count
+                    (SELECT COUNT(*) FROM group_app_rules a WHERE a.group_id = g.id) AS app_rule_count,
+                    g.workspace_share_id,
+                    (SELECT s.name FROM shares s WHERE s.id = g.workspace_share_id) AS workspace_share_name
              {base} {filter}
              ORDER BY g.name COLLATE NOCASE LIMIT ? OFFSET ?"
         )))
@@ -605,7 +765,9 @@ pub async fn list_groups(
             "SELECT g.id, g.name, g.description, g.created_at, g.updated_at,
                     (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) AS member_count,
                     (SELECT COUNT(*) FROM group_folder_rules r WHERE r.group_id = g.id) AS folder_rule_count,
-                    (SELECT COUNT(*) FROM group_app_rules a WHERE a.group_id = g.id) AS app_rule_count
+                    (SELECT COUNT(*) FROM group_app_rules a WHERE a.group_id = g.id) AS app_rule_count,
+                    g.workspace_share_id,
+                    (SELECT s.name FROM shares s WHERE s.id = g.workspace_share_id) AS workspace_share_name
              FROM groups g ORDER BY g.name COLLATE NOCASE LIMIT ? OFFSET ?",
         )
         .bind(per_page)
@@ -636,6 +798,7 @@ pub async fn create_group(
     let folder_rules =
         validate_folder_rules(&state.db, body.folder_rules.as_deref().unwrap_or(&[])).await?;
     let app_rules = validate_app_rules(body.app_rules.as_deref().unwrap_or(&[]))?;
+    check_workspace(&state.db, None, &name, body.shared_workspace).await?;
 
     let now = db::now_ms();
     let mut tx = state.db.begin().await?;
@@ -700,6 +863,9 @@ pub async fn create_group(
             .ip(ip.as_string()),
     )
     .await;
+    if apply_workspace(&state, &admin.0, group_id, &name, body.shared_workspace).await? {
+        audit_workspace(&state, &admin.0, &ip, group_id, &name).await;
+    }
     publish_group_changed(&state, "created", group_id);
     publish_access_changed(
         &state,
@@ -736,6 +902,7 @@ pub async fn update_group(
     let folder_rules =
         validate_folder_rules(&state.db, body.folder_rules.as_deref().unwrap_or(&[])).await?;
     let app_rules = validate_app_rules(body.app_rules.as_deref().unwrap_or(&[]))?;
+    check_workspace(&state.db, Some(id), &name, body.shared_workspace).await?;
 
     let old_members: Vec<i64> = existing.members.iter().map(|m| m.user_id).collect();
     let old_folders: Vec<FolderRuleDto> = existing.folder_rules.clone();
@@ -807,9 +974,14 @@ pub async fn update_group(
     }
     tx.commit().await?;
     access::bump_generation();
+    let workspace_changed =
+        apply_workspace(&state, &admin.0, id, &name, body.shared_workspace).await?;
 
     let mut affected: Vec<i64> = old_members.clone();
     affected.extend(members.iter().copied());
+    if workspace_changed {
+        audit_workspace(&state, &admin.0, &ip, id, &name).await;
+    }
     if general_changed {
         audit::record_with_events(
             &state.db,
@@ -856,7 +1028,12 @@ pub async fn update_group(
         )
         .await;
     }
-    if !general_changed && !members_changed && !folders_changed && !apps_changed {
+    if !general_changed
+        && !members_changed
+        && !folders_changed
+        && !apps_changed
+        && !workspace_changed
+    {
         // Still bump the timestamp/return current state for a no-op save.
         audit::record_with_events(
             &state.db,

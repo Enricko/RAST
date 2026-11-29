@@ -9,6 +9,21 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Shared workspace for a group** (Control Panel → Groups → edit a group,
+  migration 0026). One switch gives the group a shared folder named like
+  it (`/shared/<group>`, made when missing; a shared folder of that name is
+  taken over), Read & Write for every member whatever the folder rules
+  say, first in each member's File Station with a group icon. Members keep
+  their own home. Turning it off, or deleting the group, keeps the folder
+  and its files. Audited `group.workspace_update`.
+- Host API 6: commands on `/v1/terminal/run` take environment variables
+  (`env`), kept out of the command's text; an older terminal helper runs
+  them without and says `envDropped`.
+- Host API 7: `GET /v1/groups` tells each group's shared workspace folder
+  (AI Agent gives such a group a space of its own).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
