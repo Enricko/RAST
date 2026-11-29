@@ -441,6 +441,80 @@ impl Drop for TempCleanup {
     }
 }
 
+/// A release of RAST on GitHub, as Control Panel → Update shows it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub version: String,
+    pub name: String,
+    /// Its notes (Markdown), cut to [`MAX_NOTES`] bytes.
+    pub notes: String,
+    pub url: String,
+    pub published_at: String,
+}
+
+/// How much of a release's notes Control Panel keeps.
+pub const MAX_NOTES: usize = 24 * 1024;
+
+/// Whether `candidate` is a newer version than `current`.
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    version_is_newer(candidate, current)
+}
+
+/// A version as release tags carry it (`1.2.3`, `1.2.3-rc.1`): safe to hand
+/// to `rast update --version`.
+pub fn valid_version(version: &str) -> bool {
+    let (core, extra) = version.split_once('-').unwrap_or((version, ""));
+    let numbers: Vec<&str> = core.split('.').collect();
+    numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+        && extra.len() <= 32
+        && extra
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
+/// The latest release on GitHub. Blocking: call it from
+/// `tokio::task::spawn_blocking`.
+pub fn latest_release_blocking() -> Result<Release, String> {
+    let release = fetch_latest().map_err(|e| e.to_string())?;
+    release_of(&release)
+}
+
+fn release_of(release: &Value) -> Result<Release, String> {
+    let text = |key: &str| {
+        release
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let version = text("tag_name").trim_start_matches('v').to_string();
+    if !valid_version(&version) {
+        return Err(format!(
+            "the latest release has an unexpected tag: {version:?}"
+        ));
+    }
+    let mut notes = text("body");
+    if notes.len() > MAX_NOTES {
+        let mut cut = MAX_NOTES;
+        while !notes.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        notes.truncate(cut);
+        notes.push('…');
+    }
+    Ok(Release {
+        name: text("name"),
+        url: text("html_url"),
+        published_at: text("published_at"),
+        notes,
+        version,
+    })
+}
+
 /// Small helper so `rast doctor` can report update availability cheaply.
 pub fn update_available_blocking() -> Option<String> {
     let latest = fetch_latest().ok()?;
@@ -460,6 +534,33 @@ fn _ensure_error_name(e: &AppError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_versions_are_checked_before_they_reach_a_command() {
+        for good in ["0.9.24", "1.0.0", "10.20.30", "1.2.3-rc.1"] {
+            assert!(valid_version(good), "{good}");
+        }
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "1.2.3; rm -rf /",
+            "v1.2.3",
+            "1.2.3-$(id)",
+            "1..3",
+        ] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+        let release = release_of(&json!({
+            "tag_name": "v0.9.24", "name": "RAST 0.9.24", "body": "## Added\n- Mail",
+            "html_url": "https://github.com/Enricko/rast/releases/tag/v0.9.24",
+            "published_at": "2026-11-30T10:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(release.version, "0.9.24");
+        assert_eq!(release.notes, "## Added\n- Mail");
+        assert!(release_of(&json!({"tag_name": "v1.2.3`id`"})).is_err());
+    }
 
     #[test]
     fn version_comparison() {

@@ -247,7 +247,22 @@ everything else still works.
 
 ## Updates
 
-Two supported update paths, both checksum-verified:
+RAST looks for a newer release on GitHub 90 seconds after it starts and
+then every 6 hours. When it finds one it tells every administrator once, in
+Notification Center. **Control Panel → Update** shows this version, the new
+one and its notes, and **Update now** installs it: RAST asks the root
+terminal helper (`rast-terminal.service`) to run `rast update --version
+<new>` as root, the same as path 2 below (checksums, database backup,
+binary swap, restart, health check, rollback when unhealthy). RAST restarts
+on the way. The helper keeps the run, so the new RAST reads how it ended
+and tells the administrators. The page then offers **Reload**. Without the
+helper the page shows the command to run instead. After an update the
+helper itself still runs the old version until it restarts; the page
+offers **Restart helper**, which closes open root shells. Audited as
+`system.update`, `system.update.finish` and
+`system.terminal_helper.restart`.
+
+Two supported update paths from a shell, both checksum-verified:
 
 ### 1. Installer (recommended for most deployments)
 

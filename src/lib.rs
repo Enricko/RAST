@@ -30,6 +30,7 @@ pub mod storage;
 pub mod studio;
 pub mod terminal;
 pub mod update;
+pub mod update_center;
 pub mod users;
 pub mod worker;
 

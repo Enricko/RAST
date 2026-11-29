@@ -927,6 +927,8 @@ async fn serve(
     let state = AppState::new(cfg.clone()).await?;
     // Package Center apps: start them and follow package changes.
     rast::apphost::AppHost::spawn(state.clone());
+    // Control Panel → Update: look for new releases, finish an install.
+    rast::update_center::spawn(state.clone());
     let app = rast::api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {

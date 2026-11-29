@@ -11,6 +11,17 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Control Panel → Update**. RAST looks for a new release on GitHub
+  (90 s after it starts, then every 6 hours, or on **Check now**), and
+  tells administrators once per version in Notification Center. The page
+  shows this version, the new one and its notes. **Update now** backs up
+  the database, installs the new release through the root terminal helper
+  (`rast update --version <new>` as root) and restarts RAST. The page
+  follows the restart, and the outcome arrives as a notification. Without
+  the helper the page shows `sudo rast update`. **Restart helper** brings
+  the root helper onto the installed version. API: `GET
+  /api/system/update`, `POST /api/system/update/check`, `.../install` and
+  `.../helper-restart` (administrators).
 - **Shared workspace for a group** (Control Panel → Groups → edit a group,
   migration 0026). One switch gives the group a shared folder named like
   it (`/shared/<group>`, made when missing; a shared folder of that name is

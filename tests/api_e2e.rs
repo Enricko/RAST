@@ -3998,3 +3998,99 @@ async fn group_shared_workspace_gives_members_one_folder() {
         .await;
     assert_eq!(list["total"], 2, "{list}");
 }
+
+/// Control Panel → Update: administrators see this version and the latest
+/// release (looked up in the background); installing goes through the root
+/// terminal helper, and without one RAST says how to update by hand.
+#[tokio::test]
+async fn update_center_shows_releases_and_needs_the_root_helper() {
+    // No helper at this address (as in the Terminal test).
+    std::env::set_var(
+        "RAST_TERMINAL_SOCKET",
+        "/nonexistent/rast-terminal-test.sock",
+    );
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+
+    let (status, _, _) = server
+        .request("GET", "/api/system/update", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = server
+        .request("GET", "/api/system/update", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["current"], rast::VERSION);
+    assert_eq!(body["available"], false);
+    assert_eq!(body["latest"], Value::Null);
+    assert_eq!(body["helper"]["on"], false);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/system/update/install",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // What the background look found (just now: Check now answers from it).
+    let latest = json!({
+        "release": {"version": "99.0.0", "name": "RAST 99.0.0", "notes": "## Added\n- Mail",
+                    "url": "https://github.com/Enricko/rast/releases/tag/v99.0.0",
+                    "publishedAt": "2026-11-30T10:00:00Z"},
+        "checkedAt": rast::state::now_ms(),
+        "error": null
+    });
+    rast::db::set_setting(&server.state.db, "update.latest", &latest.to_string())
+        .await
+        .unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/system/update/check",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["available"], true);
+    assert_eq!(body["latest"]["version"], "99.0.0");
+    assert_eq!(body["latest"]["notes"], "## Added\n- Mail");
+    assert_eq!(body["running"], Value::Null);
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/system/update/install",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sudo rast update"),
+        "{body}"
+    );
+    let (_, _, body) = server
+        .request("GET", "/api/system/update", None, admin.headers())
+        .await;
+    assert_eq!(body["running"], Value::Null, "nothing started");
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/system/update/install",
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

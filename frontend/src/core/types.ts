@@ -366,6 +366,30 @@ export interface SessionInfo {
   current?: boolean;
 }
 
+/** A RAST release on GitHub (Control Panel → Update). */
+export interface RastRelease {
+  version: string;
+  name: string;
+  /** Markdown. */
+  notes: string;
+  url: string;
+  publishedAt: string;
+}
+
+/** GET /api/system/update. */
+export interface UpdateView {
+  current: string;
+  latest: RastRelease | null;
+  checkedAt: number | null;
+  checkError: string | null;
+  available: boolean;
+  running: { runId: string; username: string; from: string; to: string; startedAt: number } | null;
+  last: { from: string; to: string; ok: boolean; detail: string; output: string; username: string; finishedAt: number } | null;
+  helper: { on: boolean; version?: string; sessions?: number };
+  command: string;
+  checkEveryHours: number;
+}
+
 export interface SystemInfo {
   product: string;
   description: string;
