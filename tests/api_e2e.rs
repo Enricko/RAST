@@ -3786,3 +3786,56 @@ async fn window_sessions_show_one_window_and_end() {
     let (status, _) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn host_api_4_keeps_commands_by_run_id() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let id = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let call = |method: &str, uri: &str, body: Value| {
+        let host = host.clone();
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        async move {
+            let response = host.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    // Run ids are checked before the helper is asked.
+    for (path, body) in [
+        (
+            "/v1/terminal/run",
+            json!({"userId": id, "command": "true", "timeoutSecs": 5, "runId": "a b"}),
+        ),
+        (
+            "/v1/sandbox/run",
+            json!({"userId": id, "command": "true", "timeoutSecs": 5, "runId": ""}),
+        ),
+        (
+            "/v1/terminal/run-result",
+            json!({"userId": id, "runId": "x".repeat(65), "waitSecs": 0}),
+        ),
+        (
+            "/v1/sandbox/run-result",
+            json!({"userId": id, "runId": "a/b", "waitSecs": 0}),
+        ),
+    ] {
+        let (status, answer) = call("POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {answer}");
+    }
+}

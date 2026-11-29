@@ -144,6 +144,18 @@ parameters (`open`), sends it requests (`request`, `answers`) and tells
 its state and text (`state`, `text`). RAST takes changes from its own
 address on the server as from its public address.
 
+`hostApi` 4 keeps commands' answers while RAST restarts: a command sent to
+`/v1/terminal/run` or `/v1/sandbox/run` with a `runId` (1-64 letters,
+digits, `-` and `_`, unique per account) runs to its end in the terminal
+helper even when RAST stops meanwhile, and its answer waits there for an
+hour: `POST /v1/terminal/run-result` (or `/v1/sandbox/run-result`) with
+`{userId, runId, waitSecs}` answers `{state: "done", …}` with the command's
+output, `{state: "running"}`, or 409 `refused` with `detail` `unknown_run`.
+AI Agent takes its replies up this way after RAST restarts (a deploy run
+from AI Agent included). The root helper keeps answers once it runs this
+RAST (`sudo systemctl restart rast-terminal` after updating; open Terminal
+shells end then); a helper from before answers as it did, without keeping.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets

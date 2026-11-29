@@ -36,8 +36,9 @@ use tokio::{
 };
 
 use super::{
-    socket_path, valid_session_id, Request, RunOutput, SessionInfo, DEFAULT_PEER_USER,
-    DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND, MAX_RUN_SECS, MAX_SESSIONS, RUN_OUTPUT, SCROLLBACK,
+    socket_path, valid_run_id, valid_session_id, Request, RunOutput, SessionInfo,
+    DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND, MAX_RUN_SECS, MAX_SESSIONS,
+    RUN_OUTPUT, SCROLLBACK,
 };
 use crate::{
     docker::exec::{clamp_size, read_frame, read_line_capped, write_frame, Frame},
@@ -443,7 +444,17 @@ pub struct Helper {
     limits: Limits,
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
     viewers: AtomicU64,
+    /// Commands started with a run id, by (account, id).
+    runs: Mutex<HashMap<(i64, String), KeptRun>>,
 }
+
+/// Finished commands kept for [`Request::RunResult`]: at most this many …
+const KEPT_RUNS: usize = 64;
+/// … for at most this long after they end.
+const KEEP_RUN: Duration = Duration::from_secs(3600);
+
+/// A command started with a run id: its answer once it ends.
+type KeptRun = tokio::sync::watch::Receiver<Option<(RunOutput, Instant)>>;
 
 /// Why a request was refused: a stable `code` and a message for people.
 #[derive(Debug)]
@@ -468,7 +479,45 @@ impl Helper {
             limits,
             sessions: Mutex::new(HashMap::new()),
             viewers: AtomicU64::new(1),
+            runs: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn kept_runs(&self) -> std::sync::MutexGuard<'_, HashMap<(i64, String), KeptRun>> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Keep `run` under (`owner`, `id`); false when that id is taken. Old
+    /// answers go first.
+    fn keep_run(&self, owner: i64, id: &str, run: KeptRun) -> bool {
+        let mut runs = self.kept_runs();
+        runs.retain(|_, run| {
+            run.borrow()
+                .as_ref()
+                .is_none_or(|(_, ended)| ended.elapsed() < KEEP_RUN)
+        });
+        let mut ended: Vec<((i64, String), Instant)> = runs
+            .iter()
+            .filter_map(|(key, run)| run.borrow().as_ref().map(|(_, at)| (key.clone(), *at)))
+            .collect();
+        if ended.len() >= KEPT_RUNS {
+            ended.sort_by_key(|(_, at)| *at);
+            for (key, _) in ended.iter().take(ended.len() + 1 - KEPT_RUNS) {
+                runs.remove(key);
+            }
+        }
+        let key = (owner, id.to_string());
+        if runs.contains_key(&key) {
+            return false;
+        }
+        runs.insert(key, run);
+        true
+    }
+
+    fn kept_run(&self, owner: i64, id: &str) -> Option<KeptRun> {
+        self.kept_runs().get(&(owner, id.to_string())).cloned()
     }
 
     /// Accounts that have shells open.
@@ -904,6 +953,7 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             user_name,
             command,
             timeout_secs,
+            run_id,
         } => {
             if command.trim().is_empty()
                 || command.len() > MAX_RUN_COMMAND
@@ -916,6 +966,25 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
                 .await;
                 return;
             }
+            if run_id.as_deref().is_some_and(|id| !valid_run_id(id)) {
+                refuse(
+                    &mut writer,
+                    Refusal::new("invalid", "a run id is 1-64 letters, digits, - and _"),
+                )
+                .await;
+                return;
+            }
+            if run_id
+                .as_deref()
+                .is_some_and(|id| helper.kept_run(user, id).is_some())
+            {
+                refuse(
+                    &mut writer,
+                    Refusal::new("run_exists", "a command with that run id already ran"),
+                )
+                .await;
+                return;
+            }
             let timeout = Duration::from_secs(u64::from(timeout_secs.clamp(1, MAX_RUN_SECS)));
             let name = clean_name(&user_name);
             match helper
@@ -924,13 +993,70 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
                 .await
             {
                 Ok(launch) => {
-                    let output = run_once(launch, timeout).await;
+                    let output = match run_id {
+                        None => run_once(launch, timeout).await,
+                        Some(id) => {
+                            // It runs to its end in a task of its own, and
+                            // its answer waits for RunResult if this
+                            // connection is gone by then.
+                            let (done, mut answer) = tokio::sync::watch::channel(None);
+                            if !helper.keep_run(user, &id, answer.clone()) {
+                                refuse(
+                                    &mut writer,
+                                    Refusal::new(
+                                        "run_exists",
+                                        "a command with that run id already ran",
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                            tokio::spawn(async move {
+                                let output = run_once(launch, timeout).await;
+                                let _ = done.send(Some((output, Instant::now())));
+                            });
+                            let kept = match answer.wait_for(Option::is_some).await {
+                                Ok(kept) => kept.as_ref().map(|(output, _)| output.clone()),
+                                Err(_) => None,
+                            };
+                            kept.unwrap_or_default()
+                        }
+                    };
                     let mut answer = serde_json::to_value(&output).unwrap_or_else(|_| json!({}));
                     merge(&mut answer, json!({"ok": true}));
                     let _ = respond(&mut writer, answer).await;
                 }
                 Err(refusal) => refuse(&mut writer, refusal).await,
             }
+        }
+        Request::RunResult {
+            user,
+            run_id,
+            wait_secs,
+        } => {
+            let Some(mut run) = helper.kept_run(user, &run_id) else {
+                refuse(
+                    &mut writer,
+                    Refusal::new(
+                        "unknown_run",
+                        "no command with that run id ran lately for this account",
+                    ),
+                )
+                .await;
+                return;
+            };
+            let wait = Duration::from_secs(u64::from(wait_secs.min(MAX_RUN_SECS)));
+            let _ = tokio::time::timeout(wait, run.wait_for(Option::is_some)).await;
+            let kept = run.borrow().as_ref().map(|(output, _)| output.clone());
+            let answer = match kept {
+                Some(output) => {
+                    let mut answer = serde_json::to_value(&output).unwrap_or_else(|_| json!({}));
+                    merge(&mut answer, json!({"ok": true, "state": "done"}));
+                    answer
+                }
+                None => json!({"ok": true, "state": "running"}),
+            };
+            let _ = respond(&mut writer, answer).await;
         }
         Request::Open {
             user,
@@ -1338,6 +1464,89 @@ mod tests {
         let _ = stop.send(());
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kept_runs_end_and_answer_after_their_asker_went_away() {
+        let dir = std::env::temp_dir().join(format!("rast-term-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("h.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // SAFETY: getuid never fails.
+        let uid = unsafe { libc::getuid() };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let helper = Helper::new(
+            Arc::new(HostLauncher(test_shell())),
+            Limits {
+                total: 8,
+                per_owner: 3,
+            },
+        );
+        let server = tokio::spawn(serve(helper.clone(), listener, uid, async {
+            let _ = stopped.await;
+        }));
+        let client = TerminalClient::new(&socket);
+        let marker = dir.join("ran");
+        let command = format!("sleep 1; echo done; touch {}", marker.display());
+        // The one who asked goes away (RAST restarting) while it runs.
+        let asking = {
+            let client = client.clone();
+            let command = command.clone();
+            tokio::spawn(
+                async move { client.run_kept(1, "alice", &command, 10, Some("r-1")).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        asking.abort();
+        assert_eq!(client.run_result(1, "r-1", 0).await.unwrap(), None);
+        let out = client
+            .run_result(1, "r-1", 10)
+            .await
+            .unwrap()
+            .expect("it ended");
+        assert_eq!((out.exit_code, out.stdout.as_str()), (Some(0), "done\n"));
+        assert!(marker.exists(), "the command ran to its end");
+        // Kept: asked again, the same answer; the id runs nothing twice.
+        assert_eq!(client.run_result(1, "r-1", 0).await.unwrap(), Some(out));
+        assert!(matches!(
+            client.run_kept(1, "alice", "echo again", 10, Some("r-1")).await,
+            Err(TerminalError::Refused { code, .. }) if code == "run_exists"
+        ));
+        // Another account's id, or one that never ran.
+        for (user, id) in [(2, "r-1"), (1, "r-2")] {
+            assert!(matches!(
+                client.run_result(user, id, 0).await,
+                Err(TerminalError::Refused { code, .. }) if code == "unknown_run"
+            ));
+        }
+        // With an id, an ordinary run answers as before.
+        let out = client
+            .run_kept(1, "alice", "echo kept", 10, Some("r-3"))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "kept\n");
+        let _ = stop.send(());
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_helpers_read_runs_without_an_id() {
+        let line = serde_json::to_value(Request::Run {
+            user: 1,
+            user_name: "alice".into(),
+            command: "ls".into(),
+            timeout_secs: 5,
+            run_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            line,
+            json!({"op": "run", "user": 1, "userName": "alice", "command": "ls", "timeoutSecs": 5})
+        );
+        assert!(valid_run_id("call_A-9") && !valid_run_id("") && !valid_run_id("a b"));
+        assert!(!valid_run_id(&"x".repeat(65)));
     }
 
     async fn read_until(session: &mut crate::terminal::HostSession, needle: &str) -> String {

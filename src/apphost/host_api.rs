@@ -2,7 +2,7 @@
 //! `host.sock` (0600 in a 0700 folder), each request carrying
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
-//! marked *3*):
+//! marked *3*, 4 those marked *4*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -17,9 +17,11 @@
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
 //! | GET | `/v1/terminal/status` | the root helper's status, or 503 `terminal_off` |
-//! | POST | `/v1/terminal/run` | `{userId, command, timeoutSecs}` → `RunOutput` (`{exitCode, stdout, stderr, truncated, timedOut}`): one command as root through the terminal helper; 503 `terminal_off`, 409 `refused` (`detail`: the helper's code) |
+//! | POST | `/v1/terminal/run` | `{userId, command, timeoutSecs, runId?}` → `RunOutput` (`{exitCode, stdout, stderr, truncated, timedOut}`): one command as root through the terminal helper; 503 `terminal_off`, 409 `refused` (`detail`: the helper's code). With `runId` *4* (1-64 letters, digits, `-`, `_`) the helper keeps its answer for an hour, and the command runs to its end when this request breaks (RAST restarting) |
+//! | POST | `/v1/terminal/run-result` | *4* `{userId, runId, waitSecs}` → `{state: "done", …RunOutput}` once that command ended (waiting up to `waitSecs`, at most 600), or `{state: "running"}`; 409 `refused` with `detail` `unknown_run` when no such command ran in the last hour (or the helper started again since) |
 //! | GET | `/v1/sandbox/{userId}` | `{allowed}`: whether the account has a Terminal sandbox |
-//! | POST | `/v1/sandbox/run` | `{userId, command, timeoutSecs}` → `RunOutput`, in the account's sandbox (its home made ready first) |
+//! | POST | `/v1/sandbox/run` | `{userId, command, timeoutSecs, runId?}` → `RunOutput`, in the account's sandbox (its home made ready first; `runId` *4* as for `/v1/terminal/run`) |
+//! | POST | `/v1/sandbox/run-result` | *4* as `/v1/terminal/run-result`, for the account's sandbox |
 //! | POST | `/v1/files/list` | `{userId, path}` → File Station's listing (first 500 by name) |
 //! | POST | `/v1/files/read` | `{userId, path, maxBytes}` → `{encoding, content, truncated, …}` |
 //! | POST | `/v1/files/search` | `{userId, path, query}` → `{items, total, truncated, …}` (first 100) |
@@ -104,8 +106,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/audit", post(audit_entry))
         .route("/v1/terminal/status", get(terminal_status))
         .route("/v1/terminal/run", post(terminal_run))
+        .route("/v1/terminal/run-result", post(terminal_run_result))
         .route("/v1/sandbox/{user_id}", get(sandbox_allowed))
         .route("/v1/sandbox/run", post(sandbox_run))
+        .route("/v1/sandbox/run-result", post(sandbox_run_result))
         .route("/v1/files/list", post(files_list))
         .route("/v1/files/read", post(files_read))
         .route("/v1/files/search", post(files_search))
@@ -149,7 +153,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 3,
+        "hostApi": 4,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -579,13 +583,74 @@ struct RunBody {
     user_id: i64,
     command: String,
     timeout_secs: u32,
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 fn checked_run(body: &RunBody) -> AppResult<u32> {
     if body.command.trim().is_empty() || body.command.len() > crate::terminal::MAX_RUN_COMMAND {
         return Err(AppError::bad_request("the command is empty or too long"));
     }
+    if body
+        .run_id
+        .as_deref()
+        .is_some_and(|id| !crate::terminal::valid_run_id(id))
+    {
+        return Err(AppError::bad_request(
+            "a run id is 1-64 letters, digits, - and _",
+        ));
+    }
     Ok(body.timeout_secs.clamp(1, crate::terminal::MAX_RUN_SECS))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunResultBody {
+    user_id: i64,
+    run_id: String,
+    #[serde(default)]
+    wait_secs: u32,
+}
+
+/// The answer of a kept command (`/v1/…/run-result`).
+async fn run_result(
+    state: &AppState,
+    client: crate::terminal::TerminalClient,
+    body: RunResultBody,
+) -> Response {
+    if !crate::terminal::valid_run_id(&body.run_id) {
+        return AppError::bad_request("a run id is 1-64 letters, digits, - and _").into_response();
+    }
+    if let Err(error) = acting_user(state, body.user_id).await {
+        return error.into_response();
+    }
+    match client
+        .run_result(body.user_id, &body.run_id, body.wait_secs)
+        .await
+    {
+        Ok(Some(output)) => {
+            let mut answer = serde_json::to_value(output).unwrap_or_else(|_| json!({}));
+            answer["state"] = json!("done");
+            Json(answer).into_response()
+        }
+        Ok(None) => Json(json!({"state": "running"})).into_response(),
+        Err(error) => terminal_error(error),
+    }
+}
+
+async fn terminal_run_result(
+    State(state): State<AppState>,
+    Json(body): Json<RunResultBody>,
+) -> Response {
+    run_result(&state, crate::terminal::TerminalClient::default(), body).await
+}
+
+async fn sandbox_run_result(
+    State(state): State<AppState>,
+    Json(body): Json<RunResultBody>,
+) -> Response {
+    let client = crate::sandbox::client(&state.config);
+    run_result(&state, client, body).await
 }
 
 async fn terminal_run(State(state): State<AppState>, Json(body): Json<RunBody>) -> Response {
@@ -599,7 +664,7 @@ async fn terminal_run(State(state): State<AppState>, Json(body): Json<RunBody>) 
     };
     let name = user.username.to_ascii_lowercase();
     match crate::terminal::TerminalClient::default()
-        .run(user.id, &name, &body.command, secs)
+        .run_kept(user.id, &name, &body.command, secs, body.run_id.as_deref())
         .await
     {
         Ok(output) => Json(output).into_response(),
@@ -629,7 +694,7 @@ async fn sandbox_run(State(state): State<AppState>, Json(body): Json<RunBody>) -
     }
     let name = user.username.to_ascii_lowercase();
     match crate::sandbox::client(&state.config)
-        .run(user.id, &name, &body.command, secs)
+        .run_kept(user.id, &name, &body.command, secs, body.run_id.as_deref())
         .await
     {
         Ok(output) => Json(output).into_response(),

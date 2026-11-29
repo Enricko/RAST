@@ -124,7 +124,31 @@ pub enum Request {
         command: String,
         #[serde(rename = "timeoutSecs")]
         timeout_secs: u32,
+        /// Keep the answer under this id (see [`valid_run_id`]) for
+        /// [`Request::RunResult`]: the command runs to its end even when the
+        /// one who asked goes away (RAST restarting), and its answer waits.
+        #[serde(default, rename = "runId", skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
+    /// The answer of the account's command started with `runId`, once it
+    /// ended (waiting up to `waitSecs`): `{state: "done", …RunOutput}`, or
+    /// `{state: "running"}`; refused `unknown_run` when no such command ran
+    /// in the last hour.
+    RunResult {
+        user: i64,
+        #[serde(rename = "runId")]
+        run_id: String,
+        #[serde(rename = "waitSecs")]
+        wait_secs: u32,
+    },
+}
+
+/// A run id: 1-64 letters, digits, `-` and `_`.
+pub fn valid_run_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// What a `run` command printed and how it ended.
@@ -250,6 +274,10 @@ impl TerminalClient {
                 self.open_timeout + Duration::from_secs(u64::from(*timeout_secs) + 15),
                 MAX_RUN_LINE,
             ),
+            Request::RunResult { wait_secs, .. } => (
+                RESPONSE_TIMEOUT + Duration::from_secs(u64::from(*wait_secs)),
+                MAX_RUN_LINE,
+            ),
             _ => (RESPONSE_TIMEOUT, MAX_LINE),
         };
         let answer = tokio::time::timeout(wait, read_line_capped(&mut reader, cap))
@@ -328,15 +356,62 @@ impl TerminalClient {
         command: &str,
         timeout_secs: u32,
     ) -> Result<RunOutput, TerminalError> {
+        self.run_kept(user, user_name, command, timeout_secs, None)
+            .await
+    }
+
+    /// [`Self::run`], its answer kept under `run_id` for
+    /// [`Self::run_result`]. A helper from before kept runs is asked
+    /// without the id (it refuses the request before running anything).
+    pub async fn run_kept(
+        &self,
+        user: i64,
+        user_name: &str,
+        command: &str,
+        timeout_secs: u32,
+        run_id: Option<&str>,
+    ) -> Result<RunOutput, TerminalError> {
+        let ask = |run_id: Option<&str>| Request::Run {
+            user,
+            user_name: user_name.to_string(),
+            command: command.to_string(),
+            timeout_secs: timeout_secs.clamp(1, MAX_RUN_SECS),
+            run_id: run_id.map(str::to_string),
+        };
+        let value = match self.request(&ask(run_id)).await {
+            // An older helper takes no run id: it reads no such request.
+            Err(TerminalError::Refused { code, message })
+                if code == "invalid" && message == "malformed request" && run_id.is_some() =>
+            {
+                self.request(&ask(None)).await?.0
+            }
+            other => other?.0,
+        };
+        serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
+    }
+
+    /// The answer of the command started with `run_id` (see
+    /// [`Request::RunResult`]): `None` while it still runs after
+    /// `wait_secs`.
+    pub async fn run_result(
+        &self,
+        user: i64,
+        run_id: &str,
+        wait_secs: u32,
+    ) -> Result<Option<RunOutput>, TerminalError> {
         let (value, ..) = self
-            .request(&Request::Run {
+            .request(&Request::RunResult {
                 user,
-                user_name: user_name.to_string(),
-                command: command.to_string(),
-                timeout_secs: timeout_secs.clamp(1, MAX_RUN_SECS),
+                run_id: run_id.to_string(),
+                wait_secs: wait_secs.min(MAX_RUN_SECS),
             })
             .await?;
-        serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
+        if value.get("state").and_then(Value::as_str) == Some("running") {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|e| TerminalError::Io(e.to_string()))
     }
 
     pub async fn open(

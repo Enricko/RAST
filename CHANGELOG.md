@@ -11,6 +11,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Commands outlive a restart of RAST (host API 4).** A command an app
+  sends with a `runId` (`/v1/terminal/run`, `/v1/sandbox/run`) runs to its
+  end in the terminal helper while RAST restarts, and its answer is kept
+  for an hour (`/v1/terminal/run-result`, `/v1/sandbox/run-result`). AI
+  Agent uses it to go on with a reply after RAST restarted, also when the
+  reply itself deployed RAST. The root helper keeps answers after
+  `sudo systemctl restart rast-terminal`; until then it answers as before.
+
 - **Web page apps keep their settings and what they store.** Their pages
   run in a sandbox without browser storage, so WordCraft and the other
   Craft apps started fresh every time: the theme, recent items, "Don't show
