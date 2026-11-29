@@ -20,6 +20,18 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+## [0.9.22] - 2026-11-29
+
+### Changed
+
+- **Non-destructive wallpaper display framing & zoom.** Uploaded wallpapers now
+  stay untouched at full original resolution on the server; framing adjustments
+  (focal point `cropX`/`cropY` and display `cropZoom`, schema v24) are stored
+  as lightweight appearance settings and applied at display time. Open
+  **Adjust framing…** in **Personalize** or **Control Panel → Appearance** (or
+  the framing button on any uploaded wallpaper) to drag and zoom with live
+  desktop preview at any time without re-uploading or duplicating files.
+
 ## [0.9.21] - 2026-11-29
 
 ### Fixed
