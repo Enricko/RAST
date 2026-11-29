@@ -1,0 +1,55 @@
+name: Repository stats
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo-stats
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Read previous download snapshots
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin refs/heads/repo-stats; then
+            git fetch --no-tags --depth=1 origin refs/heads/repo-stats:refs/remotes/origin/repo-stats
+            git show origin/repo-stats:history.json > "$RUNNER_TEMP/repo-stats-history.json"
+          else
+            result=$?
+            if [[ "$result" != 2 ]]; then exit "$result"; fi
+          fi
+      - name: Generate aggregate badges
+        env:
+          GH_RELEASE_TOKEN: ${{ github.token }}
+          GH_TRAFFIC_TOKEN: ${{ secrets.RAST_TRAFFIC_TOKEN }}
+        run: |
+          python3 scripts/repo-stats.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --history "$RUNNER_TEMP/repo-stats-history.json" \
+            --out "$RUNNER_TEMP/repo-stats"
+      - name: Publish to repo-stats (never main)
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet refs/remotes/origin/repo-stats; then
+            git switch --no-track -c repo-stats origin/repo-stats
+          else
+            git switch --orphan repo-stats
+          fi
+          cp "$RUNNER_TEMP/repo-stats/"{history.json,downloads-weekly.svg,downloads-total.svg,views.svg} .
+          git add -- history.json downloads-weekly.svg downloads-total.svg views.svg
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'chore: refresh repository stats'
+          git push origin HEAD:refs/heads/repo-stats
