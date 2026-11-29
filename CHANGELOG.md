@@ -20,6 +20,16 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+## [0.9.23] - 2026-11-29
+
+### Added
+- **Universal bottom-right notifications & persistent Notification Center**: SQLite-backed per-user notification history (`0025_notifications.sql`, `/api/notifications`), real-time SSE sync (`notification.created`, `notification.changed`), and a tray bell Notification Center with unread badges, `All` / `Unread` / `Alerts` filters, Do Not Disturb, Mark all read, Clear, and click-to-open target apps.
+- **All apps supported (current and future)**:
+  - Built-in & Window SDK v1 apps receive an app-scoped `ctx.toast` (automatically labelled and persisted) plus structured `ctx.notify(...)`.
+  - Web page apps can dispatch `<app>:notify` or call `window.rastNotify(...)` via `web_bridge.js` (also added to `rast-package-template`).
+  - Packaged app servers gain Host API v5 `POST /v1/notifications` over `host.sock`.
+- **Automatic system activity notifications**: background jobs (backups, package installs/updates, file tasks, Docker, Sandbox Studio) and Studio app packaging emit notifications upon completion or failure.
+
 ## [0.9.22] - 2026-11-29
 
 ### Changed
