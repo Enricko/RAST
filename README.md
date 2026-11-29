@@ -47,12 +47,17 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 | ![Login](docs/screenshots/login.jpg) | ![File Station](docs/screenshots/file-station.jpg) |
 | **Dark Theme** | **App Center** |
 | ![Dark Theme](docs/screenshots/dark-theme.jpg) | ![App Center](docs/screenshots/package-center-all.jpg) |
-| **Personalize** | **Appearance Settings** |
-| ![Personalize](docs/screenshots/personalize.jpg) | ![Appearance](docs/screenshots/control-panel-appearance.jpg) |
-| **Resource Monitor** | **Mobile Layout** |
-| ![Resource Monitor](docs/screenshots/resource-monitor.jpg) | ![Mobile](docs/screenshots/mobile.jpg) |
+| **Personalize** | **Custom Wallpaper Crop** |
+| ![Personalize](docs/screenshots/personalize.jpg) | ![Custom Wallpaper Crop](docs/screenshots/wallpaper-crop.jpg) |
+| **Appearance Settings** | **Resource Monitor** |
+| ![Appearance](docs/screenshots/control-panel-appearance.jpg) | ![Resource Monitor](docs/screenshots/resource-monitor.jpg) |
 | **Users & Groups** | **Effective Access** |
 | ![Users & Groups](docs/screenshots/user-groups-groups.jpg) | ![Effective Access](docs/screenshots/user-groups-effective-access.jpg) |
+
+<p align="center">
+  <strong>Mobile Layout</strong><br />
+  <img src="docs/screenshots/mobile.jpg" alt="RAST Mobile Layout" width="320" />
+</p>
 
 ---
 
