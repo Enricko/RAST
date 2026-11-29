@@ -159,6 +159,20 @@ from AI Agent included). The root helper keeps answers once it runs this
 RAST (`sudo systemctl restart rast-terminal` after updating; open Terminal
 shells end then); a helper from before answers as it did, without keeping.
 
+`hostApi` 5 adds notifications (`POST /v1/notifications`: a notification
+in the Notification Center of one account, some, the administrators or
+everyone).
+
+`hostApi` 6 gives a command on `/v1/terminal/run` environment variables
+(`env`: `{NAME: value}`, at most 32 names of letters, digits and `_`, 16 KiB
+in all) besides its login shell's own, kept out of the command's text,
+which `ps` shows every account on the server. AI Agent gives an
+administrator's commands their own GitHub sign-in this way (`GH_TOKEN` and
+git's credentials). As with `hostApi` 4, the root helper takes them once it
+runs this RAST (`sudo systemctl restart rast-terminal`); a helper from
+before runs the command without them and answers `envDropped: true`.
+Sandbox commands take none (400).
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets

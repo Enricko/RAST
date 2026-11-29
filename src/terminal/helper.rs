@@ -9,7 +9,7 @@
 //! sandbox containers (`crate::worker::sandbox`).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{CStr, CString},
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -36,7 +36,7 @@ use tokio::{
 };
 
 use super::{
-    socket_path, valid_run_id, valid_session_id, Request, RunOutput, SessionInfo,
+    socket_path, valid_env, valid_run_id, valid_session_id, Request, RunOutput, SessionInfo,
     DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND, MAX_RUN_SECS, MAX_SESSIONS,
     RUN_OUTPUT, SCROLLBACK,
 };
@@ -140,14 +140,16 @@ pub trait Launcher: Send + Sync + 'static {
     /// The command of a new shell for `owner`, run on the shell's terminal.
     async fn command(&self, owner: i64, owner_name: &str) -> Result<Command, Refusal>;
     /// The command that runs `script` once for `owner` in a login shell
-    /// without a terminal (stdin empty), within `timeout` (the helper also
-    /// stops it then; launchers whose processes the helper cannot stop by
-    /// itself, such as containers, stop it inside too).
+    /// without a terminal (stdin empty), with `env` besides the shell's own
+    /// variables, within `timeout` (the helper also stops it then; launchers
+    /// whose processes the helper cannot stop by itself, such as containers,
+    /// stop it inside too).
     async fn run_command(
         &self,
         owner: i64,
         owner_name: &str,
         script: &str,
+        env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Command, Refusal>;
     /// Whether the shell's foreground program can be read from `/proc`
@@ -179,11 +181,13 @@ impl Launcher for HostLauncher {
         _owner: i64,
         owner_name: &str,
         script: &str,
+        env: &BTreeMap<String, String>,
         _timeout: Duration,
     ) -> Result<Command, Refusal> {
         let mut command = self.0.command(owner_name);
         command.arg("-c").arg(script);
         quiet_env(&mut command);
+        command.envs(env);
         Ok(command)
     }
 }
@@ -270,6 +274,7 @@ pub async fn run_once(mut command: Command, timeout: Duration) -> RunOutput {
         stderr: clean_output(&stderr),
         truncated: cut_out || cut_err,
         timed_out,
+        env_dropped: false,
     }
 }
 
@@ -954,7 +959,19 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             command,
             timeout_secs,
             run_id,
+            env,
         } => {
+            if !valid_env(&env) {
+                refuse(
+                    &mut writer,
+                    Refusal::new(
+                        "invalid",
+                        "at most 32 environment variables, named with letters, digits and _",
+                    ),
+                )
+                .await;
+                return;
+            }
             if command.trim().is_empty()
                 || command.len() > MAX_RUN_COMMAND
                 || command.contains('\0')
@@ -989,7 +1006,7 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             let name = clean_name(&user_name);
             match helper
                 .launcher
-                .run_command(user, &name, &command, timeout)
+                .run_command(user, &name, &command, &env, timeout)
                 .await
             {
                 Ok(launch) => {
@@ -1467,6 +1484,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runs_take_environment_variables_kept_out_of_their_text() {
+        let dir = std::env::temp_dir().join(format!("rast-term-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("h.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // SAFETY: getuid never fails.
+        let uid = unsafe { libc::getuid() };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let helper = Helper::new(
+            Arc::new(HostLauncher(test_shell())),
+            Limits {
+                total: 8,
+                per_owner: 3,
+            },
+        );
+        let server = tokio::spawn(serve(helper.clone(), listener, uid, async {
+            let _ = stopped.await;
+        }));
+        let client = TerminalClient::new(&socket);
+        let env = BTreeMap::from([
+            ("GH_TOKEN".to_string(), "gho_secret".to_string()),
+            ("GIT_AUTHOR_NAME".to_string(), "Octo Cat".to_string()),
+        ]);
+        let out = client
+            .run_with(
+                1,
+                "alice",
+                "printf '%s|%s|' \"$GH_TOKEN\" \"$GIT_AUTHOR_NAME\"; tr '\\0' ' ' < /proc/$$/cmdline",
+                10,
+                Some("env-1"),
+                &env,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(out.stdout.starts_with("gho_secret|Octo Cat|"), "{out:?}");
+        assert!(
+            !out.stdout[21..].contains("gho_secret"),
+            "not in its text: {out:?}"
+        );
+        assert!(!out.env_dropped);
+        for bad in [
+            BTreeMap::from([("1ST".to_string(), String::new())]),
+            BTreeMap::from([("A-B".to_string(), String::new())]),
+            BTreeMap::from([("A".to_string(), "x\0y".to_string())]),
+            (0..33).map(|i| (format!("V{i}"), String::new())).collect(),
+            BTreeMap::from([("BIG".to_string(), "x".repeat(20_000))]),
+        ] {
+            assert!(matches!(
+                client.run_with(1, "alice", "true", 10, None, &bad).await,
+                Err(TerminalError::Refused { code, .. }) if code == "invalid"
+            ));
+        }
+        let _ = stop.send(());
+        let _ = server.await;
+
+        // A helper from before reads no request with `env`: asked again
+        // without it, the answer says so.
+        let old = dir.join("old.sock");
+        let _ = std::fs::remove_file(&old);
+        let listener = UnixListener::bind(&old).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = asked.clone();
+        let stand_in = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let answer = if request.get("env").is_some() {
+                    json!({"ok": false, "code": "invalid", "message": "malformed request"})
+                } else {
+                    json!({"ok": true, "exitCode": 0, "stdout": "ran\n", "stderr": "", "truncated": false, "timedOut": false})
+                };
+                seen.lock().unwrap().push(request);
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let out = TerminalClient::new(&old)
+            .run_with(1, "alice", "echo ran", 10, Some("env-2"), &env)
+            .await
+            .unwrap();
+        stand_in.await.unwrap();
+        assert_eq!(out.stdout, "ran\n");
+        assert!(out.env_dropped);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[1]["runId"], "env-2", "the run id stays");
+        assert_eq!(asked[1].get("env"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn kept_runs_end_and_answer_after_their_asker_went_away() {
         let dir = std::env::temp_dir().join(format!("rast-term-kept-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1539,6 +1654,7 @@ mod tests {
             command: "ls".into(),
             timeout_secs: 5,
             run_id: None,
+            env: BTreeMap::new(),
         })
         .unwrap();
         assert_eq!(

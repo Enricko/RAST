@@ -9,7 +9,7 @@
 //! and every other argument is fixed.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -498,8 +498,15 @@ impl Launcher for SandboxLauncher {
         owner: i64,
         owner_name: &str,
         script: &str,
+        env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Command, Refusal> {
+        if !env.is_empty() {
+            return Err(Refusal::new(
+                "invalid",
+                "sandbox commands take no environment",
+            ));
+        }
         let (mut command, container) = self.exec(owner, owner_name, false).await?;
         // Killing `docker exec` leaves the command running in the
         // container: `timeout` stops it there.

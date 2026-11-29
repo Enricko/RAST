@@ -2,7 +2,7 @@
 //! `host.sock` (0600 in a 0700 folder), each request carrying
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
-//! marked *3*, 4 those marked *4*):
+//! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -17,10 +17,10 @@
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
 //! | GET | `/v1/terminal/status` | the root helper's status, or 503 `terminal_off` |
-//! | POST | `/v1/terminal/run` | `{userId, command, timeoutSecs, runId?}` → `RunOutput` (`{exitCode, stdout, stderr, truncated, timedOut}`): one command as root through the terminal helper; 503 `terminal_off`, 409 `refused` (`detail`: the helper's code). With `runId` *4* (1-64 letters, digits, `-`, `_`) the helper keeps its answer for an hour, and the command runs to its end when this request breaks (RAST restarting) |
+//! | POST | `/v1/terminal/run` | `{userId, command, timeoutSecs, runId?}` → `RunOutput` (`{exitCode, stdout, stderr, truncated, timedOut}`): one command as root through the terminal helper; 503 `terminal_off`, 409 `refused` (`detail`: the helper's code). With `runId` *4* (1-64 letters, digits, `-`, `_`) the helper keeps its answer for an hour, and the command runs to its end when this request breaks (RAST restarting). `env` *6* (`{NAME: value}`, at most 32 names of letters, digits and `_`, 16 KiB in all): variables the command gets besides its login shell's own, kept out of its text (`ps` shows that to everyone); a helper from before runs it without them and the answer says `envDropped: true` |
 //! | POST | `/v1/terminal/run-result` | *4* `{userId, runId, waitSecs}` → `{state: "done", …RunOutput}` once that command ended (waiting up to `waitSecs`, at most 600), or `{state: "running"}`; 409 `refused` with `detail` `unknown_run` when no such command ran in the last hour (or the helper started again since) |
 //! | GET | `/v1/sandbox/{userId}` | `{allowed}`: whether the account has a Terminal sandbox |
-//! | POST | `/v1/sandbox/run` | `{userId, command, timeoutSecs, runId?}` → `RunOutput`, in the account's sandbox (its home made ready first; `runId` *4* as for `/v1/terminal/run`) |
+//! | POST | `/v1/sandbox/run` | `{userId, command, timeoutSecs, runId?}` → `RunOutput`, in the account's sandbox (its home made ready first; `runId` *4* as for `/v1/terminal/run`; 400 with an `env`) |
 //! | POST | `/v1/sandbox/run-result` | *4* as `/v1/terminal/run-result`, for the account's sandbox |
 //! | POST | `/v1/files/list` | `{userId, path}` → File Station's listing (first 500 by name) |
 //! | POST | `/v1/files/read` | `{userId, path, maxBytes}` → `{encoding, content, truncated, …}` |
@@ -154,7 +154,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 5,
+        "hostApi": 6,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -639,9 +639,16 @@ struct RunBody {
     timeout_secs: u32,
     #[serde(default)]
     run_id: Option<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
 }
 
 fn checked_run(body: &RunBody) -> AppResult<u32> {
+    if !crate::terminal::valid_env(&body.env) {
+        return Err(AppError::bad_request(
+            "at most 32 environment variables, named with letters, digits and _ (16 KiB in all)",
+        ));
+    }
     if body.command.trim().is_empty() || body.command.len() > crate::terminal::MAX_RUN_COMMAND {
         return Err(AppError::bad_request("the command is empty or too long"));
     }
@@ -718,7 +725,14 @@ async fn terminal_run(State(state): State<AppState>, Json(body): Json<RunBody>) 
     };
     let name = user.username.to_ascii_lowercase();
     match crate::terminal::TerminalClient::default()
-        .run_kept(user.id, &name, &body.command, secs, body.run_id.as_deref())
+        .run_with(
+            user.id,
+            &name,
+            &body.command,
+            secs,
+            body.run_id.as_deref(),
+            &body.env,
+        )
         .await
     {
         Ok(output) => Json(output).into_response(),
@@ -736,6 +750,9 @@ async fn sandbox_run(State(state): State<AppState>, Json(body): Json<RunBody>) -
         Ok(secs) => secs,
         Err(error) => return error.into_response(),
     };
+    if !body.env.is_empty() {
+        return AppError::bad_request("sandbox commands take no environment").into_response();
+    }
     let user = match acting_user(&state, body.user_id).await {
         Ok(user) => user,
         Err(error) => return error.into_response(),

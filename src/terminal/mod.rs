@@ -29,6 +29,7 @@ pub mod helper;
 pub mod unit;
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -64,6 +65,10 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_RUN_SECS: u32 = 600;
 /// Longest `run` command line.
 pub const MAX_RUN_COMMAND: usize = 32 * 1024;
+/// At most this many environment variables go with one `run`.
+pub const MAX_RUN_ENV: usize = 32;
+/// The environment of one `run`, names and values together.
+pub const MAX_RUN_ENV_BYTES: usize = 16 * 1024;
 /// Output kept per stream of a `run` command.
 pub const RUN_OUTPUT: usize = 64 * 1024;
 /// Largest `run` answer line (output escaped as JSON).
@@ -129,6 +134,11 @@ pub enum Request {
         /// one who asked goes away (RAST restarting), and its answer waits.
         #[serde(default, rename = "runId", skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
+        /// Variables the command gets besides its login shell's own (see
+        /// [`valid_env`]), such as an account's tokens: kept out of the
+        /// command's text, which `ps` shows everyone. Host shells only.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     /// The answer of the account's command started with `runId`, once it
     /// ended (waiting up to `waitSecs`): `{state: "done", …RunOutput}`, or
@@ -144,6 +154,23 @@ pub enum Request {
 }
 
 /// A run id: 1-64 letters, digits, `-` and `_`.
+/// A `run`'s environment variables: at most [`MAX_RUN_ENV`], named with
+/// letters, digits and `_` (not starting with a digit, 64 at most), with
+/// [`MAX_RUN_ENV_BYTES`] of names and values in all and no NUL.
+pub fn valid_env(env: &BTreeMap<String, String>) -> bool {
+    let name = |name: &str| {
+        let mut chars = name.chars();
+        name.len() <= 64
+            && chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    env.len() <= MAX_RUN_ENV
+        && env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() <= MAX_RUN_ENV_BYTES
+        && env.iter().all(|(k, v)| name(k) && !v.contains('\0'))
+}
+
 pub fn valid_run_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -162,6 +189,10 @@ pub struct RunOutput {
     /// Output beyond [`RUN_OUTPUT`] per stream was left out.
     pub truncated: bool,
     pub timed_out: bool,
+    /// The helper is from before environments (RAST 0.9.24): the command
+    /// ran without the `env` it was asked with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_dropped: bool,
 }
 
 /// One shell, as listed to its owner.
@@ -371,23 +402,61 @@ impl TerminalClient {
         timeout_secs: u32,
         run_id: Option<&str>,
     ) -> Result<RunOutput, TerminalError> {
-        let ask = |run_id: Option<&str>| Request::Run {
+        self.run_with(
             user,
-            user_name: user_name.to_string(),
-            command: command.to_string(),
-            timeout_secs: timeout_secs.clamp(1, MAX_RUN_SECS),
-            run_id: run_id.map(str::to_string),
-        };
-        let value = match self.request(&ask(run_id)).await {
-            // An older helper takes no run id: it reads no such request.
-            Err(TerminalError::Refused { code, message })
-                if code == "invalid" && message == "malformed request" && run_id.is_some() =>
-            {
-                self.request(&ask(None)).await?.0
+            user_name,
+            command,
+            timeout_secs,
+            run_id,
+            &BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// [`Self::run_kept`] with environment variables (see
+    /// [`Request::Run`]). An older helper reads no request with what it
+    /// does not know: it is asked again without the environment
+    /// ([`RunOutput::env_dropped`]), then without the run id.
+    pub async fn run_with(
+        &self,
+        user: i64,
+        user_name: &str,
+        command: &str,
+        timeout_secs: u32,
+        run_id: Option<&str>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<RunOutput, TerminalError> {
+        let none = BTreeMap::new();
+        let mut tries = vec![(run_id, env)];
+        if !env.is_empty() {
+            tries.push((run_id, &none));
+        }
+        if run_id.is_some() {
+            tries.push((None, &none));
+        }
+        let last = tries.len() - 1;
+        for (index, (run_id, vars)) in tries.into_iter().enumerate() {
+            let ask = Request::Run {
+                user,
+                user_name: user_name.to_string(),
+                command: command.to_string(),
+                timeout_secs: timeout_secs.clamp(1, MAX_RUN_SECS),
+                run_id: run_id.map(str::to_string),
+                env: vars.clone(),
+            };
+            match self.request(&ask).await {
+                Err(TerminalError::Refused { code, message })
+                    if code == "invalid" && message == "malformed request" && index < last => {}
+                Err(error) => return Err(error),
+                Ok((value, ..)) => {
+                    let mut output: RunOutput = serde_json::from_value(value)
+                        .map_err(|e| TerminalError::Io(e.to_string()))?;
+                    output.env_dropped = !env.is_empty() && vars.is_empty();
+                    return Ok(output);
+                }
             }
-            other => other?.0,
-        };
-        serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
+        }
+        Err(TerminalError::Io("the helper read no request".into()))
     }
 
     /// The answer of the command started with `run_id` (see
