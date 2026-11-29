@@ -60,6 +60,9 @@ an `app` section; the `runtime` section is optional:
   The window opens `{ path }` in the app, stores its saves (Save writes the
   open file; Save As and exports ask for a folder), and answers other apps'
   requests (`ctx.desktop.request`) through the app's page command API.
+  The page opens as `<page>?control`, the contract's opt-in for that API
+  (PdfCraft and FigCraft put `window.<app>` on the page only then; a page
+  that knows no such flag ignores it).
   Such a window may name the files it opens in `opens` (RAST 0.9.20 and
   later). Any web page app may follow the contract (RAST 0.9.21 and
   later): an element with an `id` and `data-rast-app` (the app's name,

@@ -9,6 +9,16 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **AI Agent can work in PdfCraft and FigCraft.** They put their page
+  command API (`window.pdfcraft`, `window.figcraft`) on the page only when
+  its address says `?control`, which RAST's web page windows never did, so
+  AI Agent's `use_app` found no commands there. RAST now opens every web
+  page window's page with `?control` (the Craft web host contract's
+  opt-in; pages that know no such flag ignore it), in the browser and in
+  AI Agent's windows on the server.
+
 ### Added
 
 - **Commands outlive a restart of RAST (host API 4).** A command an app

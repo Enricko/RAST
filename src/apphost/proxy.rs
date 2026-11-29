@@ -246,13 +246,23 @@ fn web_key(state: &AppState, app: &App) -> String {
 /// window is not a web page).
 pub(crate) fn web_page(state: &AppState, app: &App) -> Option<String> {
     let window = &app.spec.window;
-    window.is_web().then(|| {
-        let page = std::path::Path::new(&window.entry)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("index.html");
-        format!("/api/appweb/{}/{page}", web_key(state, app))
-    })
+    window
+        .is_web()
+        .then(|| web_page_path(&web_key(state, app), &window.entry))
+}
+
+/// `/api/appweb/{key}/{page}?control`: `?control` is the Craft web host
+/// contract's opt-in for the page command API (craft-web-api), which puts
+/// `window.<app>` on the page in the apps that wait for it (PdfCraft,
+/// FigCraft; the others put it there always), so other apps (AI Agent) can
+/// work in them through RAST's bridge. A page that knows no such flag
+/// ignores it.
+fn web_page_path(key: &str, entry: &str) -> String {
+    let page = std::path::Path::new(entry)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("index.html");
+    format!("/api/appweb/{key}/{page}?control")
 }
 
 /// The media type RAST serves an app's file as.
@@ -511,6 +521,18 @@ pub async fn files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn web_pages_open_with_the_craft_command_api_on() {
+        assert_eq!(
+            super::web_page_path("k3y", "web/index.html"),
+            "/api/appweb/k3y/index.html?control"
+        );
+        assert_eq!(
+            super::web_page_path("k", "app.html"),
+            "/api/appweb/k/app.html?control"
+        );
+    }
+
     use super::*;
 
     #[test]

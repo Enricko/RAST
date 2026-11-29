@@ -6,7 +6,8 @@
 //   canvas): it takes documents from RAST and hands it what it saves, in
 //   place of the browser's file dialogs and downloads;
 // - its page command API (`window.<app>.request`) answers RAST's requests,
-//   so other apps (AI Agent) can work in it.
+//   so other apps (AI Agent) can work in it (RAST opens the page with
+//   `?control`, which turns it on in the apps that wait for it).
 // Any web page app may follow the contract: its element with an id and
 // `data-rast-app` (the app's name, or the id) stands for the canvas, and
 // its `ready` event says it started (a Craft app's is Trunk's start event).
