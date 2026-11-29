@@ -9,6 +9,19 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.9.21] - 2026-11-29
+
 ### Fixed
 
 - **AI Agent can work in PdfCraft and FigCraft.** They put their page
@@ -21,6 +34,20 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Interactive crop dialog for custom wallpapers.** Choosing a custom image in
+  **Personalize** or **Control Panel → Appearance** now opens a crop modal with
+  **Match screen**, **16:9**, **21:9**, **4:3**, and **Original** presets, drag
+  repositioning with edge clamping, zoom controls, live output dimension
+  preview, and a **Use original** bypass option.
+- **Sandbox Studio and `/app/<slug>` deployments.** Run, preview, and deploy
+  web or desktop apps directly from Sandbox Studio, or package them as RAST
+  apps.
+- **App packages grouped under Apps in App Center.** Package apps (such as Code
+  Editor and Craft apps) now group alongside apps while language runtimes stay
+  under Runtimes.
+- **Refreshed README and daily repository activity badges.** Updated
+  documentation, refreshed clean screenshots, and added GitHub-native daily
+  download and view badges published to the `repo-stats` branch.
 - **Commands outlive a restart of RAST (host API 4).** A command an app
   sends with a `runId` (`/v1/terminal/run`, `/v1/sandbox/run`) runs to its
   end in the terminal helper while RAST restarts, and its answer is kept
@@ -65,17 +92,6 @@ this file by `scripts/changelog-section.sh`.
 
 - Apps writing a text file larger than 2 MB through the host API
   (`/v1/files/write`) were refused before RAST's own 10 MB limit applied.
-
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
 ## [0.9.20] - 2026-11-28
 
