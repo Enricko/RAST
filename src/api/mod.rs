@@ -21,6 +21,7 @@ pub mod host_terminal;
 pub mod jobs;
 pub mod logs;
 pub mod monitor;
+pub mod notifications;
 pub mod packages;
 pub mod settings;
 pub mod studio;
@@ -48,6 +49,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(files::routes())
         .merge(groups::routes())
         .merge(appearance::routes())
+        .merge(notifications::routes())
         .merge(desktop::routes())
         .merge(apps::routes())
         .merge(docker::routes())

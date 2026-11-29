@@ -1,8 +1,5 @@
-// In-desktop notifications: stacked, prioritised, deduplicated toasts.
-//
-// Errors and warnings are placed at the top of the stack so they are never
-// pushed out of view by a burst of informational messages. Identical messages
-// received in quick succession collapse into one toast with a counter.
+// In-desktop notifications: stacked, prioritised, deduplicated bottom-right toasts
+// wired into the persistent Notification Center.
 
 import { h } from "./dom";
 
@@ -10,15 +7,37 @@ export type ToastKind = "info" | "success" | "error" | "warning";
 
 export interface ToastOptions {
   kind?: ToastKind;
+  /** Optional bold heading; when omitted, `message` is shown as the main line. */
+  title?: string;
+  /** Originating app id/name shown as a subtle badge and recorded in history. */
+  appId?: string;
+  appName?: string;
+  /** Optional app to open when the user clicks the notification in history. */
+  actionApp?: string;
+  actionParams?: unknown;
+  /** Persist to the server Notification Center (default true for app/system toasts). */
+  persist?: boolean;
+  /** Show popup even when Do Not Disturb is active. */
+  forcePopup?: boolean;
   /** 0 keeps the toast until dismissed. */
   timeoutMs?: number;
   action?: { label: string; onClick: () => void };
 }
 
+export interface ToastSinkPayload {
+  appId: string;
+  appName: string;
+  kind: ToastKind;
+  title: string;
+  body: string;
+  actionApp?: string;
+  actionParams?: unknown;
+}
+
 interface ToastRecord {
   el: HTMLElement;
   kind: ToastKind;
-  message: string;
+  key: string;
   count: number;
   countEl: HTMLElement;
   timer: number | undefined;
@@ -35,6 +54,8 @@ export class ToastCenter {
   private readonly container: HTMLElement;
   private readonly records: ToastRecord[] = [];
   private readonly maxVisible: number;
+  private sink: ((payload: ToastSinkPayload) => void) | null = null;
+  private muted: () => boolean = () => false;
 
   constructor(parent: HTMLElement, options: { maxVisible?: number } = {}) {
     this.maxVisible = Math.max(1, options.maxVisible ?? 4);
@@ -47,10 +68,64 @@ export class ToastCenter {
     parent.appendChild(this.container);
   }
 
+  /** Connect the persistent Notification Center sink and Do Not Disturb check. */
+  setSink(sink: ((payload: ToastSinkPayload) => void) | null, isMuted?: () => boolean): void {
+    this.sink = sink;
+    if (isMuted) this.muted = isMuted;
+  }
+
+  /**
+   * Create a lightweight per-app view of this ToastCenter so every
+   * `ctx.toast.*` call from an app automatically carries its app identity
+   * into both the bottom-right popup and the Notification Center.
+   */
+  forApp(appId: string, appName: string): ToastCenter {
+    const parent = this;
+    const withApp = (options?: ToastOptions): ToastOptions => ({
+      ...options,
+      appId: options?.appId ?? appId,
+      appName: options?.appName ?? appName,
+      actionApp: options?.actionApp ?? appId,
+    });
+    return {
+      show: (message: string, options?: ToastOptions) => parent.show(message, withApp(options)),
+      info: (message: string, options?: ToastOptions) => parent.info(message, withApp(options)),
+      success: (message: string, options?: ToastOptions) => parent.success(message, withApp(options)),
+      error: (message: string, options?: ToastOptions) => parent.error(message, withApp(options)),
+      warning: (message: string, options?: ToastOptions) => parent.warning(message, withApp(options)),
+      clear: () => parent.clear(),
+      setSink: (s, m) => parent.setSink(s, m),
+      forApp: (id, name) => parent.forApp(id, name),
+    } as ToastCenter;
+  }
+
   show(message: string, options: ToastOptions = {}): () => void {
     const kind = options.kind ?? "info";
+    const title = options.title?.trim() || message;
+    const body = options.title?.trim() ? message : "";
+    const appId = options.appId ?? "system";
+    const appName = options.appName ?? (appId === "system" ? "RAST" : appId);
+
+    if (options.persist !== false && this.sink) {
+      this.sink({
+        appId,
+        appName,
+        kind,
+        title,
+        body,
+        ...(options.actionApp ? { actionApp: options.actionApp } : {}),
+        ...(options.actionParams !== undefined ? { actionParams: options.actionParams } : {}),
+      });
+    }
+
+    // Respect Do Not Disturb: keep recording in history, skip popup unless error/forced.
+    if (this.muted() && !options.forcePopup && kind !== "error") {
+      return () => undefined;
+    }
+
+    const dedupeKey = `${kind}|${appId}|${title}|${body}`;
     const existing = this.records.find(
-      (record) => record.message === message && record.kind === kind && !record.el.classList.contains("toast-leaving"),
+      (record) => record.key === dedupeKey && !record.el.classList.contains("toast-leaving"),
     );
     if (existing) {
       existing.count += 1;
@@ -61,8 +136,16 @@ export class ToastCenter {
     }
 
     const dot = h("div", { class: "toast-dot" });
-    const messageEl = h("div", { class: "toast-message" }, message);
     const countEl = h("span", { class: "toast-count", hidden: true });
+    const headerRow = h(
+      "div",
+      { class: "toast-head" },
+      h("span", { class: "toast-app" }, appName),
+      countEl,
+    );
+    const titleEl = h("div", { class: body ? "toast-title" : "toast-message" }, title);
+    const bodyEl = body ? h("div", { class: "toast-body" }, body) : null;
+    const content = h("div", { class: "toast-content" }, headerRow, titleEl, bodyEl);
     const toast = h(
       "div",
       {
@@ -70,18 +153,18 @@ export class ToastCenter {
         role: kind === "error" || kind === "warning" ? "alert" : "status",
       },
       dot,
-      h("div", { class: "toast-content" }, messageEl, countEl),
+      content,
     );
 
     let removed = false;
     const record: ToastRecord = {
       el: toast,
       kind,
-      message,
+      key: dedupeKey,
       count: 1,
       countEl,
       timer: undefined,
-      timeoutMs: options.timeoutMs ?? (kind === "error" ? 9000 : kind === "warning" ? 6500 : 4500),
+      timeoutMs: options.timeoutMs ?? (kind === "error" ? 9000 : kind === "warning" ? 6500 : 4800),
       startedAt: 0,
       remaining: 0,
       dismiss: () => dismiss(),
@@ -158,7 +241,6 @@ export class ToastCenter {
 
   private trim(): void {
     while (this.records.length > this.maxVisible) {
-      // Prefer dropping the oldest low-priority toast; never drop errors first.
       let victim = this.records.find((record) => record.kind === "info" || record.kind === "success");
       victim ??= this.records.find((record) => record.kind === "warning");
       victim ??= this.records[0];

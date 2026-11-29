@@ -55,12 +55,37 @@
     save: ["name", "bytes", "id", "saveAs"],
     dirty: ["dirty"],
     failed: ["error", "id"],
+    notify: ["title", "body", "kind", "persist", "actionParams"],
+  };
+
+  // Convenience helper for any web page app (including apps without custom
+  // canvas events) to post a RAST desktop notification.
+  window.rastNotify = (detail) => {
+    const payload =
+      typeof detail === "string"
+        ? { title: detail }
+        : detail && typeof detail === "object"
+          ? detail
+          : null;
+    if (!payload || !payload.title) return;
+    post({
+      kind: "notify",
+      title: String(payload.title),
+      body: payload.body ? String(payload.body) : "",
+      level: payload.kind ? String(payload.kind) : "info",
+      persist: payload.persist !== false,
+      ...(payload.actionParams !== undefined ? { actionParams: payload.actionParams } : {}),
+    });
   };
   for (const [kind, keys] of Object.entries(fields)) {
     canvas.addEventListener(`${app}:${kind}`, (event) => {
       const detail = event.detail || {};
       const message = { kind };
-      for (const key of keys) if (detail[key] !== undefined) message[key] = detail[key];
+      for (const key of keys) {
+        if (detail[key] === undefined) continue;
+        if (kind === "notify" && key === "kind") message.level = detail[key];
+        else message[key] = detail[key];
+      }
       if (kind === "ready") {
         ready = true;
         started = true;

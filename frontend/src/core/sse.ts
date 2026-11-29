@@ -32,6 +32,8 @@ const KNOWN_EVENTS = [
   "resync",
   "monitor",
   "notice",
+  "notification.created",
+  "notification.changed",
   "session.revoked",
   "job.queued",
   "job.start",

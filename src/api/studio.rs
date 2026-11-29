@@ -310,6 +310,19 @@ async fn package_app(
     let project = owned_project(&state.db, &user, &id).await?;
     let ver = body.and_then(|Json(b)| b.version);
     let result = package::package_as_rast_app(&state, &user, &project, ver.as_deref()).await?;
+    let _ = crate::notifications::create(
+        &state.db,
+        &state.events,
+        user.id,
+        crate::notifications::NewNotification::new(
+            "studio",
+            "Sandbox Studio",
+            "success",
+            format!("Packaged {} as RAST app", project.name),
+        )
+        .action("studio", None),
+    )
+    .await;
     let refreshed = owned_project(&state.db, &user, &id).await?;
     let view = build_view(&state, refreshed).await;
     Ok(Json(json!({ "package": result, "project": view })))

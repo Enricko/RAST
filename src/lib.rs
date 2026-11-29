@@ -18,6 +18,7 @@ pub mod error;
 pub mod events;
 pub mod jobs;
 pub mod monitor;
+pub mod notifications;
 pub mod packages;
 pub mod pty;
 pub mod realtime;
