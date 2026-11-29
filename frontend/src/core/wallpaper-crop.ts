@@ -1,220 +1,110 @@
-// Interactive crop modal for custom uploaded wallpapers.
-//
-// Lets the user pan, zoom, and pick an aspect ratio (Match screen, 16:9, 21:9,
-// 4:3, Original) before uploading, or bypass cropping and upload the original
-// image as-is.
+// Non-destructive display crop/framing modal for desktop wallpapers.
+// Adjusts focal point (cropX, cropY) and display zoom (cropZoom) without
+// modifying or re-uploading the stored image file.
 
-import { segmented } from "./components";
 import { h } from "./dom";
-import { formatBytes } from "./format";
 import { iconSvg } from "./icons";
 import { modal } from "./ui";
 import {
-  CROP_ASPECT_PRESETS,
+  DEFAULT_FRAMING,
+  MAX_CROP_ZOOM,
+  MIN_CROP_ZOOM,
   clamp,
-  computeCropGeometry,
-  computeSourceCropRect,
+  computePreviewFrame,
   describeAspectRatio,
-  panByPixels,
-  type CropAspectId,
-  type CropGeometry,
-  type CropState,
+  normalizeFraming,
+  panFramingByDrag,
+  round2,
   type Dimensions,
+  type WallpaperFraming,
 } from "./wallpaper-crop-math";
 
-export interface WallpaperCropOptions {
-  file: File;
-  maxBytes: number;
-  /** Opens the modal over the owner window when provided. */
+export interface WallpaperFrameDialogOptions {
+  imageUrl: string;
+  initial: WallpaperFraming;
+  imageSize?: Dimensions;
+  overlay?: number;
+  onPreview?: (framing: WallpaperFraming) => void;
   within?: HTMLElement;
 }
 
-export type WallpaperCropResult =
+export type WallpaperFrameDialogResult =
   | { kind: "cancel" }
-  | { kind: "upload"; file: File; cropped: boolean };
-
-const ACCEPTED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  | { kind: "apply"; framing: WallpaperFraming };
 
 function currentScreenSize(): Dimensions {
-  const sw = window.screen?.width ?? 0;
-  const sh = window.screen?.height ?? 0;
+  const sw = window.innerWidth || window.screen?.width || 1920;
+  const sh = window.innerHeight || window.screen?.height || 1080;
   if (sw >= 320 && sh >= 180) return { width: sw, height: sh };
-  return {
-    width: Math.max(320, window.innerWidth || 1920),
-    height: Math.max(180, window.innerHeight || 1080),
-  };
+  return { width: 1920, height: 1080 };
 }
 
-function loadImage(file: File): Promise<{ img: HTMLImageElement; url: string }> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.decoding = "async";
-    img.onload = () => resolve({ img, url });
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("Could not read image. Choose a valid JPEG, PNG, or WebP file."));
-    };
-    img.src = url;
-  });
-}
-
-function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality?: number): Promise<Blob | null> {
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => resolve(blob), mime, quality);
-  });
-}
-
-function extensionForMime(mime: string): string {
-  if (mime === "image/png") return "png";
-  if (mime === "image/webp") return "webp";
-  return "jpg";
-}
-
-function outputFileName(originalName: string, mime: string): string {
-  const stem = originalName.replace(/\.[^.]+$/, "").trim() || "wallpaper";
-  return `${stem}-cropped.${extensionForMime(mime)}`;
-}
-
-async function renderCroppedFile(
-  img: HTMLImageElement,
-  originalFile: File,
-  geometry: CropGeometry,
-  maxBytes: number,
-): Promise<File> {
-  const rect = computeSourceCropRect(geometry, {
-    width: img.naturalWidth,
-    height: img.naturalHeight,
-  });
-
-  const canvas = document.createElement("canvas");
-  canvas.width = rect.outWidth;
-  canvas.height = rect.outHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas rendering is not available in this browser.");
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(img, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, rect.outWidth, rect.outHeight);
-
-  const preferredMime = ACCEPTED_TYPES.has(originalFile.type) ? originalFile.type : "image/jpeg";
-  const attempts: Array<{ mime: string; quality?: number }> = [];
-  if (preferredMime === "image/png") {
-    attempts.push({ mime: "image/png" });
-    attempts.push({ mime: "image/webp", quality: 0.92 });
-    attempts.push({ mime: "image/jpeg", quality: 0.92 });
-    attempts.push({ mime: "image/jpeg", quality: 0.84 });
-  } else if (preferredMime === "image/webp") {
-    attempts.push({ mime: "image/webp", quality: 0.92 });
-    attempts.push({ mime: "image/webp", quality: 0.84 });
-    attempts.push({ mime: "image/jpeg", quality: 0.86 });
-  } else {
-    attempts.push({ mime: "image/jpeg", quality: 0.92 });
-    attempts.push({ mime: "image/jpeg", quality: 0.85 });
-    attempts.push({ mime: "image/jpeg", quality: 0.76 });
-  }
-
-  let fallbackBlob: Blob | null = null;
-  for (const attempt of attempts) {
-    const blob = await canvasToBlob(canvas, attempt.mime, attempt.quality);
-    if (!blob || !ACCEPTED_TYPES.has(blob.type)) continue;
-    fallbackBlob = blob;
-    if (blob.size <= maxBytes) {
-      return new File([blob], outputFileName(originalFile.name, blob.type), { type: blob.type });
-    }
-  }
-
-  if (!fallbackBlob) {
-    throw new Error("Could not encode cropped wallpaper.");
-  }
-  throw new Error(
-    `Cropped image is still too large (${formatBytes(fallbackBlob.size)}). Maximum is ${formatBytes(maxBytes)}.`,
-  );
-}
-
-/**
- * Open an interactive crop modal for a chosen wallpaper file.
- * Resolves with either the cropped file, the original file, or cancel.
- */
-export async function openWallpaperCropDialog(
-  options: WallpaperCropOptions,
-): Promise<WallpaperCropResult> {
-  const { img, url } = await loadImage(options.file);
-  const imageSize: Dimensions = { width: img.naturalWidth, height: img.naturalHeight };
-  if (imageSize.width <= 0 || imageSize.height <= 0) {
-    URL.revokeObjectURL(url);
-    throw new Error("Could not determine image dimensions.");
-  }
-
+export function openWallpaperFrameDialog(
+  options: WallpaperFrameDialogOptions,
+): Promise<WallpaperFrameDialogResult> {
   const screenSize = currentScreenSize();
   const screenRatioLabel = describeAspectRatio(screenSize.width, screenSize.height);
+  const initial = normalizeFraming(options.initial);
+  const overlayAlpha = clamp((options.overlay ?? 20) / 100, 0, 0.6);
 
-  return new Promise<WallpaperCropResult>((resolve) => {
+  return new Promise<WallpaperFrameDialogResult>((resolve) => {
     let settled = false;
-    let busy = false;
-    const state: CropState = {
-      aspect: "screen",
-      zoom: 1,
-      panX: 0,
-      panY: 0,
-    };
-    let latestGeometry: CropGeometry | null = null;
+    let state: WallpaperFraming = { ...initial };
+    let imageSize: Dimensions = options.imageSize ?? { width: 1920, height: 1080 };
 
-    const finish = (result: WallpaperCropResult) => {
+    const finish = (result: WallpaperFrameDialogResult) => {
       if (settled) return;
       settled = true;
-      URL.revokeObjectURL(url);
       resolve(result);
     };
 
-    const previewImg = h("img", { class: "wallpaper-crop-image" });
-    previewImg.src = url;
-    previewImg.alt = "Wallpaper preview to crop";
-    previewImg.draggable = false;
-    const frameEl = h(
+    const probe = new Image();
+    probe.decoding = "async";
+    probe.onload = () => {
+      if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+        imageSize = { width: probe.naturalWidth, height: probe.naturalHeight };
+        render(false);
+      }
+    };
+    probe.src = options.imageUrl;
+
+    const previewMedia = h("div", {
+      class: "wallpaper-frame-media",
+      style: `background-image:url("${options.imageUrl}")`,
+    });
+    const previewOverlay = h("div", {
+      class: "wallpaper-frame-overlay",
+      style: `background:rgba(10,15,22,${overlayAlpha})`,
+    });
+    const grid = h(
       "div",
-      { class: "wallpaper-crop-frame", ariaHidden: true },
+      { class: "wallpaper-crop-grid", ariaHidden: true },
       h("span", { class: "wallpaper-crop-grid-h1" }),
       h("span", { class: "wallpaper-crop-grid-h2" }),
       h("span", { class: "wallpaper-crop-grid-v1" }),
       h("span", { class: "wallpaper-crop-grid-v2" }),
     );
+    const screenBox = h("div", { class: "wallpaper-frame-screen" }, previewMedia, previewOverlay, grid);
     const stageEl = h(
       "div",
       {
-        class: "wallpaper-crop-stage",
+        class: "wallpaper-crop-stage wallpaper-frame-stage",
         tabIndex: 0,
         role: "application",
-        ariaLabel: "Wallpaper crop area. Drag to reposition, scroll or use +/- to zoom.",
+        ariaLabel: "Wallpaper framing area. Drag to reposition, scroll or use +/- to zoom.",
       },
-      previewImg,
-      frameEl,
+      screenBox,
     );
-
-    const aspectControl = segmented<CropAspectId>({
-      items: CROP_ASPECT_PRESETS.map((preset) => ({
-        value: preset.id,
-        label: preset.id === "screen" ? `${preset.label} (${screenRatioLabel})` : preset.label,
-      })),
-      value: state.aspect,
-      ariaLabel: "Crop aspect ratio",
-      onChange: (aspect) => {
-        state.aspect = aspect;
-        state.zoom = 1;
-        state.panX = 0;
-        state.panY = 0;
-        render();
-      },
-    });
 
     const zoomSlider = h("input", {
       type: "range",
-      min: "1",
-      max: "4",
+      min: String(MIN_CROP_ZOOM),
+      max: String(MAX_CROP_ZOOM),
       step: "0.02",
-      value: "1",
-      ariaLabel: "Zoom level",
+      value: String(state.cropZoom),
+      ariaLabel: "Display zoom",
     });
-    const zoomValue = h("span", { class: "wallpaper-crop-zoom-value" }, "100%");
+    const zoomValue = h("span", { class: "wallpaper-crop-zoom-value" }, `${Math.round(state.cropZoom * 100)}%`);
     const resetBtn = h(
       "button",
       {
@@ -222,10 +112,8 @@ export async function openWallpaperCropDialog(
         type: "button",
         title: "Center image and reset zoom",
         onClick: () => {
-          state.zoom = 1;
-          state.panX = 0;
-          state.panY = 0;
-          render();
+          state = { ...DEFAULT_FRAMING };
+          render(true);
         },
       },
       iconSvg("refresh", 14),
@@ -233,22 +121,13 @@ export async function openWallpaperCropDialog(
     );
 
     const metaEl = h("div", { class: "wallpaper-crop-meta" });
-    const errorEl = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
-
     const body = h(
       "div",
       { class: "wallpaper-crop" },
-      errorEl,
       stageEl,
       h(
         "div",
         { class: "wallpaper-crop-controls" },
-        h(
-          "div",
-          { class: "wallpaper-crop-row" },
-          h("span", { class: "appearance-field-label" }, "Aspect ratio"),
-          aspectControl.el,
-        ),
         h(
           "div",
           { class: "wallpaper-crop-row wallpaper-crop-zoom-row" },
@@ -261,69 +140,52 @@ export async function openWallpaperCropDialog(
       ),
     );
 
-    function setError(message: string | null): void {
-      errorEl.hidden = !message;
-      errorEl.textContent = message ?? "";
-    }
+    let frameSize: Dimensions = { width: 520, height: 325 };
 
-    function stageDimensions(): Dimensions {
+    function render(notifyPreview: boolean): void {
+      state = normalizeFraming(state);
       const rect = stageEl.getBoundingClientRect();
-      return {
+      const stage: Dimensions = {
         width: rect.width > 40 ? rect.width : 580,
-        height: rect.height > 40 ? rect.height : 330,
+        height: rect.height > 40 ? rect.height : 340,
       };
-    }
+      const frame = computePreviewFrame(stage, screenSize, 16);
+      frameSize = { width: frame.width, height: frame.height };
 
-    function render(): void {
-      const stage = stageDimensions();
-      const geom = computeCropGeometry(stage, imageSize, screenSize, state);
-      latestGeometry = geom;
-      state.zoom = geom.zoom;
-      state.panX = geom.panX;
-      state.panY = geom.panY;
+      screenBox.style.left = `${frame.x}px`;
+      screenBox.style.top = `${frame.y}px`;
+      screenBox.style.width = `${frame.width}px`;
+      screenBox.style.height = `${frame.height}px`;
 
-      previewImg.style.width = `${geom.imageWidth}px`;
-      previewImg.style.height = `${geom.imageHeight}px`;
-      previewImg.style.transform = `translate3d(${geom.imageX}px, ${geom.imageY}px, 0)`;
+      previewMedia.style.backgroundPosition = `${state.cropX}% ${state.cropY}%`;
+      previewMedia.style.transformOrigin = `${state.cropX}% ${state.cropY}%`;
+      previewMedia.style.transform = `scale(${state.cropZoom})`;
 
-      frameEl.style.left = `${geom.frame.x}px`;
-      frameEl.style.top = `${geom.frame.y}px`;
-      frameEl.style.width = `${geom.frame.width}px`;
-      frameEl.style.height = `${geom.frame.height}px`;
+      zoomSlider.value = String(state.cropZoom);
+      zoomValue.textContent = `${Math.round(state.cropZoom * 100)}%`;
 
-      zoomSlider.max = String(geom.maxZoom);
-      zoomSlider.disabled = geom.maxZoom <= 1.01;
-      zoomSlider.value = String(geom.zoom);
-      zoomValue.textContent = `${Math.round(geom.zoom * 100)}%`;
-
-      const out = computeSourceCropRect(geom, imageSize);
-      const ratioText = describeAspectRatio(out.outWidth, out.outHeight);
       metaEl.replaceChildren(
-        h("span", undefined, `Output: ${out.outWidth} × ${out.outHeight} (${ratioText})`),
+        h("span", undefined, `Screen: ${screenSize.width} × ${screenSize.height} (${screenRatioLabel})`),
         h("span", { class: "wallpaper-crop-dot" }, "·"),
-        h(
-          "span",
-          undefined,
-          `Original: ${imageSize.width} × ${imageSize.height} (${formatBytes(options.file.size)})`,
-        ),
+        h("span", undefined, `Focus: ${Math.round(state.cropX)}% × ${Math.round(state.cropY)}%`),
         h("span", { class: "wallpaper-crop-dot" }, "·"),
-        h("span", undefined, "Drag image to adjust framing"),
+        h("span", undefined, "Non-destructive — original image stays intact"),
       );
+      if (notifyPreview) options.onPreview?.({ ...state });
     }
 
     zoomSlider.addEventListener("input", () => {
-      state.zoom = Number(zoomSlider.value);
-      render();
+      state = { ...state, cropZoom: round2(Number(zoomSlider.value)) };
+      render(true);
     });
 
-    // Pointer dragging to pan the image inside the crop frame.
     let dragging = false;
     let activePointerId: number | null = null;
     let lastClientX = 0;
     let lastClientY = 0;
 
     stageEl.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || busy) return;
+      if (event.button !== 0) return;
       dragging = true;
       activePointerId = event.pointerId;
       lastClientX = event.clientX;
@@ -332,87 +194,52 @@ export async function openWallpaperCropDialog(
       stageEl.setPointerCapture(event.pointerId);
       event.preventDefault();
     });
-
     stageEl.addEventListener("pointermove", (event) => {
-      if (!dragging || event.pointerId !== activePointerId || !latestGeometry) return;
+      if (!dragging || event.pointerId !== activePointerId) return;
       const dx = event.clientX - lastClientX;
       const dy = event.clientY - lastClientY;
       lastClientX = event.clientX;
       lastClientY = event.clientY;
-      const next = panByPixels(latestGeometry, dx, dy);
-      state.panX = next.panX;
-      state.panY = next.panY;
-      render();
+      state = panFramingByDrag(state, dx, dy, frameSize, imageSize);
+      render(true);
     });
-
     const endDrag = (event: PointerEvent) => {
       if (!dragging || event.pointerId !== activePointerId) return;
       dragging = false;
       activePointerId = null;
       stageEl.classList.remove("is-dragging");
-      if (stageEl.hasPointerCapture(event.pointerId)) {
-        stageEl.releasePointerCapture(event.pointerId);
-      }
+      if (stageEl.hasPointerCapture(event.pointerId)) stageEl.releasePointerCapture(event.pointerId);
     };
     stageEl.addEventListener("pointerup", endDrag);
     stageEl.addEventListener("pointercancel", endDrag);
 
-    // Wheel zoom.
     stageEl.addEventListener(
       "wheel",
       (event) => {
-        if (busy || !latestGeometry) return;
         event.preventDefault();
         const step = event.deltaY < 0 ? 0.12 : -0.12;
-        state.zoom = clamp(state.zoom + step, 1, latestGeometry.maxZoom);
-        render();
+        state = { ...state, cropZoom: round2(clamp(state.cropZoom + step, MIN_CROP_ZOOM, MAX_CROP_ZOOM)) };
+        render(true);
       },
       { passive: false },
     );
 
-    // Keyboard nudging & zoom when stage has focus.
     stageEl.addEventListener("keydown", (event) => {
-      if (busy || !latestGeometry) return;
-      const step = event.shiftKey ? 28 : 10;
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        Object.assign(state, panByPixels(latestGeometry, -step, 0));
-        render();
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        Object.assign(state, panByPixels(latestGeometry, step, 0));
-        render();
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        Object.assign(state, panByPixels(latestGeometry, 0, -step));
-        render();
-      } else if (event.key === "ArrowDown") {
-        event.preventDefault();
-        Object.assign(state, panByPixels(latestGeometry, 0, step));
-        render();
-      } else if (event.key === "+" || event.key === "=") {
-        event.preventDefault();
-        state.zoom = clamp(state.zoom + 0.15, 1, latestGeometry.maxZoom);
-        render();
-      } else if (event.key === "-" || event.key === "_") {
-        event.preventDefault();
-        state.zoom = clamp(state.zoom - 0.15, 1, latestGeometry.maxZoom);
-        render();
-      } else if (event.key === "0") {
-        event.preventDefault();
-        state.zoom = 1;
-        state.panX = 0;
-        state.panY = 0;
-        render();
-      }
+      const step = event.shiftKey ? 8 : 2;
+      if (event.key === "ArrowLeft") { event.preventDefault(); state = { ...state, cropX: round2(clamp(state.cropX - step, 0, 100)) }; render(true); }
+      else if (event.key === "ArrowRight") { event.preventDefault(); state = { ...state, cropX: round2(clamp(state.cropX + step, 0, 100)) }; render(true); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); state = { ...state, cropY: round2(clamp(state.cropY - step, 0, 100)) }; render(true); }
+      else if (event.key === "ArrowDown") { event.preventDefault(); state = { ...state, cropY: round2(clamp(state.cropY + step, 0, 100)) }; render(true); }
+      else if (event.key === "+" || event.key === "=") { event.preventDefault(); state = { ...state, cropZoom: round2(clamp(state.cropZoom + 0.15, MIN_CROP_ZOOM, MAX_CROP_ZOOM)) }; render(true); }
+      else if (event.key === "-" || event.key === "_") { event.preventDefault(); state = { ...state, cropZoom: round2(clamp(state.cropZoom - 0.15, MIN_CROP_ZOOM, MAX_CROP_ZOOM)) }; render(true); }
+      else if (event.key === "0") { event.preventDefault(); state = { ...DEFAULT_FRAMING }; render(true); }
     });
 
-    const resizeObserver =
-      typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => render()) : null;
+    const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => render(false)) : null;
     resizeObserver?.observe(stageEl);
 
     modal({
-      title: "Crop wallpaper",
+      title: "Adjust wallpaper framing",
       body,
       wide: true,
       within: options.within,
@@ -420,54 +247,26 @@ export async function openWallpaperCropDialog(
         {
           label: "Cancel",
           variant: "ghost",
-          onClick: () => finish({ kind: "cancel" }),
-        },
-        {
-          label: "Use original",
-          keepOpen: true,
-          onClick: (close) => {
-            if (busy) return;
-            if (options.file.size > options.maxBytes) {
-              setError(
-                `Original image is too large (${formatBytes(options.file.size)}). Maximum is ${formatBytes(options.maxBytes)} — crop it to reduce the file size.`,
-              );
-              return;
-            }
-            finish({ kind: "upload", file: options.file, cropped: false });
-            close();
+          onClick: () => {
+            options.onPreview?.({ ...initial });
+            finish({ kind: "cancel" });
           },
         },
         {
-          label: "Crop & upload",
+          label: "Apply framing",
           variant: "primary",
-          keepOpen: true,
-          onClick: async (close) => {
-            if (busy || !latestGeometry) return;
-            busy = true;
-            setError(null);
-            try {
-              const croppedFile = await renderCroppedFile(
-                img,
-                options.file,
-                latestGeometry,
-                options.maxBytes,
-              );
-              finish({ kind: "upload", file: croppedFile, cropped: true });
-              close();
-            } catch (error) {
-              busy = false;
-              setError(error instanceof Error ? error.message : "Could not crop image.");
-            }
-          },
+          onClick: () => finish({ kind: "apply", framing: { ...state } }),
         },
       ],
       onClose: () => {
         resizeObserver?.disconnect();
-        finish({ kind: "cancel" });
+        if (!settled) {
+          options.onPreview?.({ ...initial });
+          finish({ kind: "cancel" });
+        }
       },
     });
 
-    // Layout is settled once the modal is attached to the DOM.
-    requestAnimationFrame(() => render());
+    requestAnimationFrame(() => render(false));
   });
 }
