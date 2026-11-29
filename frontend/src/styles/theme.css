@@ -1750,3 +1750,125 @@ pre.code {
   text-align: right;
   max-width: 55%;
 }
+
+/* ---------------------------------------------------------------------------
+ * Custom wallpaper crop dialog
+ * -------------------------------------------------------------------------*/
+.wallpaper-crop {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wallpaper-crop-stage {
+  position: relative;
+  width: 100%;
+  height: min(360px, 50vh);
+  min-height: 220px;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: #0d1117;
+  border: 1px solid var(--border-strong);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.wallpaper-crop-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.wallpaper-crop-stage:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.wallpaper-crop-image {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: none;
+  max-height: none;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.wallpaper-crop-frame {
+  position: absolute;
+  pointer-events: none;
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  border-radius: 2px;
+  box-shadow: 0 0 0 9999px rgba(8, 12, 18, 0.62);
+}
+
+.wallpaper-crop-grid-h1,
+.wallpaper-crop-grid-h2,
+.wallpaper-crop-grid-v1,
+.wallpaper-crop-grid-v2 {
+  position: absolute;
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.wallpaper-crop-grid-h1,
+.wallpaper-crop-grid-h2 {
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+
+.wallpaper-crop-grid-h1 { top: 33.333%; }
+.wallpaper-crop-grid-h2 { top: 66.666%; }
+
+.wallpaper-crop-grid-v1,
+.wallpaper-crop-grid-v2 {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+
+.wallpaper-crop-grid-v1 { left: 33.333%; }
+.wallpaper-crop-grid-v2 { left: 66.666%; }
+
+.wallpaper-crop-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wallpaper-crop-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wallpaper-crop-row .appearance-field-label {
+  min-width: 82px;
+}
+
+.wallpaper-crop-zoom-row input[type="range"] {
+  flex: 1;
+  min-width: 160px;
+  accent-color: var(--accent);
+}
+
+.wallpaper-crop-zoom-value {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  min-width: 42px;
+  text-align: right;
+}
+
+.wallpaper-crop-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.wallpaper-crop-dot {
+  opacity: 0.55;
+}
