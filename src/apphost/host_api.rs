@@ -103,6 +103,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/groups", get(groups))
         .route("/v1/events", post(events))
+        .route("/v1/notifications", post(notifications_push))
         .route("/v1/audit", post(audit_entry))
         .route("/v1/terminal/status", get(terminal_status))
         .route("/v1/terminal/run", post(terminal_run))
@@ -153,7 +154,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 4,
+        "hostApi": 5,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -484,6 +485,59 @@ async fn audit_entry(
     }
     audit::record_with_events(&state.db, &state.events, log).await;
     Ok(Json(json!({ "recorded": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostNotificationBody {
+    scope: Scope,
+    #[serde(default)]
+    kind: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    action_app: Option<String>,
+    #[serde(default)]
+    action_params: Option<Value>,
+}
+
+async fn notifications_push(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Json(body): Json<HostNotificationBody>,
+) -> AppResult<Json<Value>> {
+    let recipients = match body.scope {
+        Scope::All => crate::notifications::active_user_ids(&state.db).await?,
+        Scope::Admins => crate::notifications::active_admin_ids(&state.db).await?,
+        Scope::User { user_id } => vec![user_id],
+        Scope::UserAndAdmins { user_id } => {
+            let mut ids = crate::notifications::active_admin_ids(&state.db).await?;
+            ids.push(user_id);
+            ids
+        }
+        Scope::Users { user_ids } => user_ids,
+    };
+    let app_id = app.app_id.clone();
+    let app_name = app.name.clone();
+    let mut notif = crate::notifications::NewNotification::new(
+        app_id.clone(),
+        app_name,
+        if body.kind.trim().is_empty() {
+            "info".to_string()
+        } else {
+            body.kind
+        },
+        body.title,
+    )
+    .body(body.body);
+    let action_app = body.action_app.or(Some(app_id));
+    if let Some(target) = action_app {
+        notif = notif.action(target, body.action_params);
+    }
+    let delivered =
+        crate::notifications::create_for_users(&state.db, &state.events, recipients, notif).await;
+    Ok(Json(json!({ "delivered": delivered })))
 }
 
 // ------------------------------------------------------ window sessions

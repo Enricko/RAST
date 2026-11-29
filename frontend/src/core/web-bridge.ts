@@ -22,12 +22,22 @@ export interface WebSave {
   saveAs: boolean;
 }
 
+export interface WebNotification {
+  title: string;
+  body: string;
+  kind: "info" | "success" | "warning" | "error";
+  persist: boolean;
+  actionParams?: unknown;
+}
+
 export interface WebBridgeHooks {
   /** The app takes documents now. */
   ready?(): void;
   save?(save: WebSave): void;
   dirty?(dirty: boolean): void;
   failed?(error: string): void;
+  /** A desktop notification raised by the web app (`<app>:notify` or `window.rastNotify`). */
+  notify?(notification: WebNotification): void;
   /** What the page stores (`web-storage.ts`): the answer to send back. */
   storage?(request: Record<string, unknown>): Promise<unknown>;
 }
@@ -99,6 +109,24 @@ export class WebBridge {
       case "failed":
         this.hooks.failed?.(typeof data.error === "string" ? data.error : "");
         break;
+      case "notify": {
+        const title = typeof data.title === "string" ? data.title.trim() : "";
+        if (!title) break;
+        const body = typeof data.body === "string" ? data.body.trim() : "";
+        const rawLevel = typeof data.level === "string" ? data.level.toLowerCase() : "info";
+        const kind =
+          rawLevel === "success" || rawLevel === "warning" || rawLevel === "error" || rawLevel === "info"
+            ? rawLevel
+            : "info";
+        this.hooks.notify?.({
+          title,
+          body,
+          kind,
+          persist: data.persist !== false,
+          ...(data.actionParams !== undefined ? { actionParams: data.actionParams } : {}),
+        });
+        break;
+      }
       case "storage": {
         const id = typeof data.id === "number" ? data.id : null;
         const hook = this.hooks.storage;

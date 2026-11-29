@@ -3,7 +3,7 @@
 import type { ApiClient } from "./api";
 import type { EventStream } from "./sse";
 import type { Store } from "./store";
-import type { ToastCenter } from "./toast";
+import type { ToastCenter, ToastKind } from "./toast";
 import type { WindowHandle } from "./wm";
 import type { DialogSession } from "./ui";
 
@@ -39,6 +39,18 @@ export interface AppContext {
   store: Store;
   events: EventStream;
   toast: ToastCenter;
+  /**
+   * Send a structured bottom-right desktop notification (persisted to the
+   * Notification Center by default). Available to built-in apps and SDK v1 apps.
+   */
+  notify?(options: {
+    title: string;
+    body?: string;
+    kind?: ToastKind;
+    actionApp?: string;
+    actionParams?: unknown;
+    persist?: boolean;
+  }): void;
   window: WindowHandle;
   /** Content root inside the window (already scrollable). */
   root: HTMLElement;

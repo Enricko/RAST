@@ -1,3 +1,4 @@
+import type { NotificationItem, NotificationService } from "../core/notifications";
 // Start menu, user menu, connection-status panel and clock popover.
 
 import { appsForPermissions, isAppAllowed } from "../apps/registry";
@@ -528,4 +529,194 @@ export function buildClockPanel(ctx: PanelContext, onClose: () => void): HTMLEle
 export function optionalFeatureMessage(error: unknown, feature: string): string {
   if (error instanceof ApiError) return error.message;
   return `${feature} is not available: ${String(error)}`;
+}
+
+type NotificationFilter = "all" | "unread" | "alerts";
+
+
+export function buildNotificationsPanel(
+  ctx: PanelContext,
+  notifications: NotificationService,
+  onClose: () => void,
+): { el: HTMLElement; dispose: () => void } {
+  let filter: NotificationFilter = "all";
+
+  const countBadge = h("span", { class: "notif-panel-count" });
+  const dndBtn = h("button", {
+    class: "btn btn-sm btn-subtle notif-dnd-btn",
+    type: "button",
+    onClick: () => notifications.setDnd(!notifications.state.dnd),
+  });
+  const markAllBtn = h(
+    "button",
+    {
+      class: "btn btn-sm btn-subtle",
+      type: "button",
+      onClick: () => void notifications.markAllRead(),
+    },
+    "Mark all read",
+  );
+  const clearBtn = h(
+    "button",
+    {
+      class: "btn btn-sm btn-subtle",
+      type: "button",
+      onClick: () => void notifications.clearAll(),
+    },
+    "Clear",
+  );
+
+  const filterButtons = new Map<NotificationFilter, HTMLButtonElement>();
+  const makeFilter = (id: NotificationFilter, label: string) => {
+    const btn = h(
+      "button",
+      {
+        class: "notif-filter-btn",
+        type: "button",
+        onClick: () => {
+          filter = id;
+          render();
+        },
+      },
+      label,
+    );
+    filterButtons.set(id, btn);
+    return btn;
+  };
+
+  const filtersRow = h(
+    "div",
+    { class: "notif-panel-filters", role: "tablist", ariaLabel: "Filter notifications" },
+    makeFilter("all", "All"),
+    makeFilter("unread", "Unread"),
+    makeFilter("alerts", "Alerts"),
+  );
+
+  const listEl = h("div", { class: "notif-panel-list", role: "list" });
+
+  const header = h(
+    "div",
+    { class: "notif-panel-header" },
+    h("div", { class: "notif-panel-title-wrap" }, h("span", { class: "notif-panel-title" }, "Notifications"), countBadge),
+    h("div", { class: "notif-panel-actions" }, dndBtn, markAllBtn, clearBtn),
+  );
+
+  const el = h(
+    "div",
+    { class: "menu-panel notif-panel", role: "dialog", ariaLabel: "Notifications" },
+    header,
+    filtersRow,
+    listEl,
+  );
+
+  function matchesFilter(item: NotificationItem): boolean {
+    if (filter === "unread") return !item.read;
+    if (filter === "alerts") return item.kind === "warning" || item.kind === "error";
+    return true;
+  }
+
+  function render(): void {
+    const state = notifications.state;
+    countBadge.textContent = state.unreadCount > 0 ? `${state.unreadCount} unread` : "All caught up";
+    countBadge.classList.toggle("has-unread", state.unreadCount > 0);
+
+    dndBtn.replaceChildren(iconSvg(state.dnd ? "bell-off" : "bell", 14), state.dnd ? "DND on" : "DND");
+    dndBtn.classList.toggle("is-active", state.dnd);
+    dndBtn.setAttribute("aria-pressed", String(state.dnd));
+    dndBtn.title = state.dnd
+      ? "Do Not Disturb is on (popups muted except errors)"
+      : "Mute popups (notifications still saved here)";
+
+    markAllBtn.disabled = state.unreadCount === 0;
+    clearBtn.disabled = state.items.length === 0;
+
+    for (const [id, btn] of filterButtons) {
+      btn.classList.toggle("is-active", id === filter);
+      btn.setAttribute("aria-selected", String(id === filter));
+    }
+
+    const visible = state.items.filter(matchesFilter);
+    if (visible.length === 0) {
+      listEl.replaceChildren(
+        h(
+          "div",
+          { class: "notif-empty" },
+          iconSvg(state.dnd ? "bell-off" : "bell", 24),
+          h(
+            "div",
+            { class: "notif-empty-title" },
+            filter === "unread"
+              ? "No unread notifications"
+              : filter === "alerts"
+                ? "No warnings or errors"
+                : "No notifications yet",
+          ),
+          h(
+            "div",
+            { class: "notif-empty-sub" },
+            "Activity from RAST and your installed apps appears here.",
+          ),
+        ),
+      );
+      return;
+    }
+
+    listEl.replaceChildren(
+      ...visible.map((item) => {
+        const open = () => {
+          void notifications.markRead(item.id);
+          if (item.actionApp) {
+            onClose();
+            ctx.openApp(item.actionApp, item.actionParams ?? undefined);
+          }
+        };
+        const delBtn = h(
+          "button",
+          {
+            class: "notif-item-remove",
+            type: "button",
+            ariaLabel: "Remove notification",
+            title: "Remove",
+            onClick: (event: MouseEvent) => {
+              event.stopPropagation();
+              void notifications.remove(item.id);
+            },
+          },
+          "×",
+        );
+        return h(
+          "div",
+          {
+            class: `notif-item notif-kind-${item.kind}${item.read ? "" : " is-unread"}${item.actionApp ? " is-clickable" : ""}`,
+            role: "listitem",
+            tabIndex: 0,
+            onClick: () => open(),
+            onKeyDown: (event: KeyboardEvent) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                open();
+              }
+            },
+          },
+          h("span", { class: "notif-item-dot", ariaHidden: true }),
+          h(
+            "div",
+            { class: "notif-item-main" },
+            h(
+              "div",
+              { class: "notif-item-meta" },
+              h("span", { class: "notif-item-app" }, item.appName),
+              h("span", { class: "notif-item-time" }, relativeTime(item.createdAt)),
+            ),
+            h("div", { class: "notif-item-title" }, item.title),
+            item.body ? h("div", { class: "notif-item-body" }, item.body) : null,
+          ),
+          delBtn,
+        );
+      }),
+    );
+  }
+
+  const unsub = notifications.subscribe(() => render());
+  return { el, dispose: unsub };
 }

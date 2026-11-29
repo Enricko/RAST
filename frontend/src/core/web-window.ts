@@ -81,6 +81,28 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       failed: (error) => {
         if (error) ctx.toast.warning(`${window.name}: ${error}`);
       },
+      notify: (item) => {
+        if (ctx.notify) {
+          ctx.notify({
+            title: item.title,
+            body: item.body,
+            kind: item.kind,
+            actionApp: window.appId,
+            actionParams: item.actionParams,
+            persist: item.persist,
+          });
+        } else {
+          ctx.toast.show(item.body || item.title, {
+            title: item.body ? item.title : undefined,
+            kind: item.kind,
+            appId: window.appId,
+            appName: window.name,
+            actionApp: window.appId,
+            actionParams: item.actionParams,
+            persist: item.persist,
+          });
+        }
+      },
       storage: (request) => storage.handle(request),
     },
   );

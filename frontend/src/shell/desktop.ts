@@ -23,6 +23,7 @@ import {
   type ThemeSetting,
 } from "../core/appearance";
 import { ToastCenter } from "../core/toast";
+import { NotificationService } from "../core/notifications";
 import { confirmDialog, contextMenu, dialogOpen, errorMessage, type ContextMenuEntry } from "../core/ui";
 import { getRealtime } from "../core/realtime";
 import { WindowManager, type WindowInfo, type WindowPlacement } from "../core/wm";
@@ -30,6 +31,7 @@ import { setFavicon } from "./brand";
 import { forcePasswordChange, showAboutDialog, showShortcutsDialog } from "./dialogs";
 import {
   buildClockPanel,
+  buildNotificationsPanel,
   buildStartMenu,
   buildStatusPanel,
   buildUserMenu,
@@ -90,6 +92,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const windowsLayer = h("div", { class: "windows-layer" });
   const taskbar = h("div", { class: "taskbar", role: "toolbar", ariaLabel: "Taskbar" });
   const toast = new ToastCenter(desktop);
+  const notifications = new NotificationService(deps.api, deps.events, toast, (appId, params) => openApp(appId, params));
   desktop.append(wallpaperLayer, iconLayer, widgetLayer, windowsLayer, taskbar);
   if (options.solo) desktop.classList.add("desktop-solo");
   deps.root.appendChild(desktop);
@@ -98,6 +101,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   let pinned: string[] = [...DEFAULT_TASKBAR_PINS];
   let panel: HTMLElement | null = null;
   let panelKind: string | null = null;
+  let panelCleanup: (() => void) | null = null;
   let disposed = false;
   /** Where each window's app is (launch parameters, then `ctx.saveState`). */
   const windowParams = new Map<string, unknown>();
@@ -122,7 +126,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const windowViews = new Map<string, ViewTracker>();
   /** Dialogs each window keeps (AppContext.dialog). */
   const windowDialogs = new Map<string, WindowDialogs>();
-  const disposers: Array<() => void> = [];
+  const disposers: Array<() => void> = [() => notifications.dispose()];
 
   const wm = new WindowManager(windowsLayer, {
     taskbarHeight: options.solo ? 0 : 58,
@@ -317,7 +321,14 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           api: deps.api,
           store: deps.store,
           events: deps.events,
-          toast,
+          toast: toast.forApp(app.id, app.name),
+          notify: (options) =>
+            notifications.notify({
+              ...options,
+              appId: app.id,
+              appName: app.name,
+              actionApp: options.actionApp ?? app.id,
+            }),
           window: mount.window,
           root: appHost,
           params,
@@ -734,6 +745,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   // --------------------------------------------------------------- panels
   function closePanel(): void {
+    panelCleanup?.();
+    panelCleanup = null;
     if (panel) {
       panel.remove();
       panel = null;
@@ -772,6 +785,18 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   function toggleClockPanel(anchor: HTMLElement): void {
     showPanel("clock", () => buildClockPanel(panelContext, closePanel), anchor);
+  }
+
+  function toggleNotificationsPanel(anchor: HTMLElement): void {
+    showPanel(
+      "notifications",
+      () => {
+        const built = buildNotificationsPanel(panelContext, notifications, closePanel);
+        panelCleanup = built.dispose;
+        return built.el;
+      },
+      anchor,
+    );
   }
 
   function showShortcuts(): void {
@@ -965,10 +990,46 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     h("span", { class: "user-chip-text" }, userName, userRole),
   );
 
+  const notifIcon = h("span", { class: "tray-notif-icon" }, iconSvg("bell", 18));
+  const notifBadge = h("span", { class: "tray-notif-badge", hidden: true });
+  const notificationButton = h(
+    "button",
+    {
+      class: "tray-button tray-notifications",
+      type: "button",
+      ariaLabel: "Notifications",
+      ariaExpanded: false,
+      dataset: { panelTrigger: "notifications", tip: "Notifications" },
+      onClick: () => toggleNotificationsPanel(notificationButton),
+    },
+    notifIcon,
+    notifBadge,
+  );
+  disposers.push(
+    notifications.subscribe((state) => {
+      notifIcon.replaceChildren(iconSvg(state.dnd ? "bell-off" : "bell", 18));
+      notificationButton.classList.toggle("is-dnd", state.dnd);
+      if (state.unreadCount > 0) {
+        notifBadge.textContent = state.unreadCount > 99 ? "99+" : String(state.unreadCount);
+        notifBadge.hidden = false;
+      } else {
+        notifBadge.hidden = true;
+      }
+      const label = state.dnd
+        ? `Notifications (Do Not Disturb${state.unreadCount > 0 ? `, ${state.unreadCount} unread` : ""})`
+        : state.unreadCount > 0
+          ? `Notifications (${state.unreadCount} unread)`
+          : "Notifications";
+      notificationButton.setAttribute("aria-label", label);
+      notificationButton.dataset.tip = label;
+    }),
+  );
+  if (!options.solo) void notifications.refresh();
+
   taskbar.append(
     startButton,
     taskbarApps,
-    h("div", { class: "taskbar-tray" }, connectionButton, themeButton, fullscreenButton, clockButton, userButton),
+    h("div", { class: "taskbar-tray" }, connectionButton, notificationButton, themeButton, fullscreenButton, clockButton, userButton),
   );
 
   // ------------------------------------------------------ taskbar tooltips
