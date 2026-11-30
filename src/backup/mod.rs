@@ -633,6 +633,412 @@ pub async fn restore_database(cfg: &Config, archive: &Path) -> AppResult<Value> 
     }))
 }
 
+/// Run a full, non-destructive restore drill against `archive` in an isolated
+/// temporary directory. Live data, the live database and `rast.lock` are never
+/// touched.
+pub async fn test_restore(archive: &Path) -> AppResult<Value> {
+    if !archive.is_file() {
+        return Err(AppError::NotFound("backup archive not found"));
+    }
+    let started = std::time::Instant::now();
+    let sandbox_root = tempfile_dir()?;
+    let _guard = TempDirGuard(sandbox_root.clone());
+    let extract_dir = sandbox_root.join("extracted");
+    let restore_data_dir = sandbox_root.join("restore-data");
+    let restore_storage_dir = sandbox_root.join("restore-storage");
+    std::fs::create_dir_all(&extract_dir)?;
+    std::fs::create_dir_all(&restore_data_dir)?;
+    std::fs::create_dir_all(&restore_storage_dir)?;
+
+    let mut steps: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Extract the entire archive into the isolated sandbox while hashing
+    //    every entry and guarding against path traversal.
+    let mut manifest: Option<Manifest> = None;
+    let mut actual_entries: std::collections::HashMap<String, (u64, String)> =
+        std::collections::HashMap::new();
+    let mut user_files = 0u64;
+    let mut user_bytes = 0u64;
+    let mut config_files: Vec<String> = Vec::new();
+
+    let extract_result: Result<(), String> = (|| {
+        let file = File::open(archive).map_err(|e| format!("cannot open archive: {e}"))?;
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        let mut tar = tar::Archive::new(GzDecoder::new(reader));
+        let entries = tar
+            .entries()
+            .map_err(|e| format!("cannot read gzip/tar stream: {e}"))?;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| format!("corrupt tar entry: {e}"))?;
+            let rel = entry
+                .path()
+                .map_err(|e| format!("invalid entry path: {e}"))?
+                .into_owned();
+            let entry_path = rel.to_string_lossy().to_string();
+            // Reject absolute paths or parent traversal inside archive.
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!("unsafe archive path: {entry_path}"));
+            }
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let out_path = extract_dir.join(&rel);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create directory: {e}"))?;
+            }
+            let mut out =
+                File::create(&out_path).map_err(|e| format!("cannot extract {entry_path}: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut size = 0u64;
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("read error on {entry_path}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("write error on {entry_path}: {e}"))?;
+                hasher.update(&buf[..n]);
+                size += n as u64;
+            }
+            let digest = hex::encode(hasher.finalize());
+            if entry_path == "manifest.json" {
+                let raw = std::fs::read(&out_path)
+                    .map_err(|e| format!("cannot read manifest.json: {e}"))?;
+                manifest = serde_json::from_slice(&raw).ok();
+            } else {
+                actual_entries.insert(entry_path.clone(), (size, digest));
+                if entry_path.starts_with("users/") {
+                    user_files += 1;
+                    user_bytes += size;
+                } else if entry_path.starts_with("config/") {
+                    config_files.push(entry_path);
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_result {
+        steps.push(json!({
+            "id": "extract",
+            "label": "Archive extraction",
+            "ok": false,
+            "detail": err,
+        }));
+        return Ok(json!({
+            "ok": false,
+            "dryRun": true,
+            "durationMs": started.elapsed().as_millis() as u64,
+            "steps": steps,
+            "warnings": warnings,
+            "error": err,
+        }));
+    }
+    steps.push(json!({
+        "id": "extract",
+        "label": "Archive extraction",
+        "ok": true,
+        "detail": format!("Extracted {} file(s) to isolated sandbox", actual_entries.len()),
+    }));
+
+    // 2. Manifest & SHA-256 checksums.
+    let Some(manifest) = manifest else {
+        let msg = "manifest.json is missing or invalid".to_string();
+        steps.push(json!({
+            "id": "manifest",
+            "label": "Manifest & checksums",
+            "ok": false,
+            "detail": msg,
+        }));
+        return Ok(json!({
+            "ok": false,
+            "dryRun": true,
+            "durationMs": started.elapsed().as_millis() as u64,
+            "steps": steps,
+            "warnings": warnings,
+            "error": msg,
+        }));
+    };
+
+    let mut mismatches = Vec::new();
+    for expected in &manifest.entries {
+        match actual_entries.get(&expected.path) {
+            Some((size, sha)) if *size == expected.size && *sha == expected.sha256 => {}
+            _ => mismatches.push(expected.path.clone()),
+        }
+    }
+    let checksums_ok = mismatches.is_empty();
+    steps.push(json!({
+        "id": "manifest",
+        "label": "Manifest & SHA-256 checksums",
+        "ok": checksums_ok,
+        "detail": if checksums_ok {
+            format!(
+                "Verified all {} manifest entries (format v{}, RAST v{})",
+                manifest.entries.len(),
+                manifest.format,
+                manifest.app_version
+            )
+        } else {
+            format!("Checksum mismatch on: {}", mismatches.join(", "))
+        },
+    }));
+
+    // 3. Database restore simulation using the real `restore_database` routine
+    //    pointed at our isolated temporary Config (never touches live data).
+    let mut db_summary = Value::Null;
+    let mut db_ok = true;
+    let has_db_entry = extract_dir.join("db/rast.db").is_file();
+    if manifest.scopes.iter().any(|s| s == "db") || has_db_entry {
+        if !has_db_entry {
+            db_ok = false;
+            steps.push(json!({
+                "id": "database",
+                "label": "Database restore simulation",
+                "ok": false,
+                "detail": "Archive declares the db scope but db/rast.db is missing",
+            }));
+        } else {
+            let sandbox_cfg = Config::from_parts(
+                None,
+                crate::config::FileConfig {
+                    data_dir: Some(restore_data_dir.clone()),
+                    storage_dir: Some(restore_storage_dir.clone()),
+                    docker_enabled: Some(false),
+                    ..Default::default()
+                },
+                |_| None,
+            )
+            .map_err(|e| AppError::internal(format!("cannot create sandbox config: {e}")))?;
+            sandbox_cfg.ensure_dirs()?;
+
+            match restore_database(&sandbox_cfg, archive).await {
+                Ok(restored_info) => {
+                    let restored_db_path = sandbox_cfg.db_path();
+                    let inspect = inspect_restored_database(&restored_db_path).await;
+                    match inspect {
+                        Ok(info) => {
+                            let integrity_ok =
+                                restored_info["integrity"]["ok"].as_bool().unwrap_or(false);
+                            let schema_version = info["schemaVersion"].as_i64().unwrap_or(0);
+                            let current_schema = db::MIGRATOR
+                                .migrations
+                                .iter()
+                                .map(|m| m.version)
+                                .max()
+                                .unwrap_or(0);
+                            let schema_compatible = schema_version <= current_schema;
+                            if !schema_compatible {
+                                warnings.push(format!(
+                                    "Backup schema v{schema_version} is newer than this server (v{current_schema}); upgrade RAST before restoring."
+                                ));
+                            }
+                            let tables_ok = info["coreTablesReadable"].as_bool().unwrap_or(false);
+                            db_ok = integrity_ok && tables_ok;
+                            db_summary = info.clone();
+                            let detail = if db_ok {
+                                format!(
+                                    "Restored to sandbox, PRAGMA integrity_check passed (schema v{}, {} users, {} shares, {} apps)",
+                                    schema_version,
+                                    info["users"].as_i64().unwrap_or(0),
+                                    info["shares"].as_i64().unwrap_or(0),
+                                    info["apps"].as_i64().unwrap_or(0),
+                                )
+                            } else {
+                                "Database restored to sandbox but failed integrity or core-table checks".to_string()
+                            };
+                            steps.push(json!({
+                                "id": "database",
+                                "label": "Database restore simulation",
+                                "ok": db_ok,
+                                "detail": detail,
+                            }));
+                        }
+                        Err(err) => {
+                            db_ok = false;
+                            steps.push(json!({
+                                "id": "database",
+                                "label": "Database restore simulation",
+                                "ok": false,
+                                "detail": format!("Restored database could not be queried: {err}"),
+                            }));
+                        }
+                    }
+                }
+                Err(err) => {
+                    db_ok = false;
+                    steps.push(json!({
+                        "id": "database",
+                        "label": "Database restore simulation",
+                        "ok": false,
+                        "detail": format!("Restore routine failed: {err}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    // 4. Configuration scope check (if included).
+    let mut config_ok = true;
+    if manifest.scopes.iter().any(|s| s == "config") || !config_files.is_empty() {
+        let mut issues = Vec::new();
+        let toml_path = extract_dir.join("config/rast.toml");
+        if toml_path.is_file() {
+            match std::fs::read_to_string(&toml_path)
+                .ok()
+                .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+            {
+                Some(_) => {}
+                None => issues.push("config/rast.toml is not valid TOML"),
+            }
+        }
+        let secret_path = extract_dir.join("config/secret.key");
+        if !secret_path.is_file() {
+            warnings.push("config/secret.key not present in archive (2FA & app secrets require matching server key).".to_string());
+        }
+        config_ok = issues.is_empty();
+        steps.push(json!({
+            "id": "config",
+            "label": "Configuration files",
+            "ok": config_ok,
+            "detail": if config_ok {
+                format!("Validated {} configuration file(s)", config_files.len())
+            } else {
+                issues.join("; ")
+            },
+        }));
+    }
+
+    // 5. Apps scope check (if included).
+    let mut apps_ok = true;
+    let apps_json = extract_dir.join("apps/apps.json");
+    if manifest.scopes.iter().any(|s| s == "apps") || apps_json.is_file() {
+        if apps_json.is_file() {
+            match std::fs::read_to_string(&apps_json)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            {
+                Some(v) => {
+                    let count = v.as_array().map(|a| a.len()).unwrap_or(0);
+                    steps.push(json!({
+                        "id": "apps",
+                        "label": "Container apps metadata",
+                        "ok": true,
+                        "detail": format!("Parsed apps/apps.json ({count} managed app record(s))"),
+                    }));
+                }
+                None => {
+                    apps_ok = false;
+                    steps.push(json!({
+                        "id": "apps",
+                        "label": "Container apps metadata",
+                        "ok": false,
+                        "detail": "apps/apps.json is corrupt JSON",
+                    }));
+                }
+            }
+        } else {
+            steps.push(json!({
+                "id": "apps",
+                "label": "Container apps metadata",
+                "ok": true,
+                "detail": "No managed container apps recorded in this archive",
+            }));
+        }
+    }
+
+    // 6. User files scope check (if included).
+    if manifest.scopes.iter().any(|s| s == "users") || user_files > 0 {
+        steps.push(json!({
+            "id": "users",
+            "label": "User files extraction",
+            "ok": true,
+            "detail": format!("Extracted {user_files} file(s) ({user_bytes} bytes) cleanly"),
+        }));
+    }
+
+    let all_ok = checksums_ok && db_ok && config_ok && apps_ok;
+
+    Ok(json!({
+        "ok": all_ok,
+        "dryRun": true,
+        "durationMs": started.elapsed().as_millis() as u64,
+        "manifest": {
+            "format": manifest.format,
+            "appVersion": manifest.app_version,
+            "schemaVersion": manifest.schema_version,
+            "createdAt": manifest.created_at,
+            "hostname": manifest.hostname,
+            "scopes": manifest.scopes,
+            "note": manifest.note,
+            "entries": manifest.entries.len(),
+        },
+        "steps": steps,
+        "summary": {
+            "database": db_summary,
+            "configFiles": config_files.len(),
+            "userFiles": user_files,
+            "userBytes": user_bytes,
+        },
+        "mismatches": mismatches,
+        "warnings": warnings,
+        "sizeBytes": std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0),
+    }))
+}
+
+async fn inspect_restored_database(path: &Path) -> AppResult<Value> {
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .map_err(|e| AppError::internal(format!("cannot open restored database: {e}")))?;
+
+    let schema_version = db::schema_version(&pool).await;
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap_or(0);
+    let users = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(&pool)
+        .await;
+    let settings = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM settings")
+        .fetch_one(&pool)
+        .await;
+    let shares = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM shares")
+        .fetch_one(&pool)
+        .await;
+    let apps = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM apps")
+        .fetch_one(&pool)
+        .await;
+    pool.close().await;
+
+    let core_ok = users.is_ok() && settings.is_ok() && shares.is_ok() && apps.is_ok();
+    Ok(json!({
+        "coreTablesReadable": core_ok,
+        "schemaVersion": schema_version,
+        "tables": tables,
+        "users": users.unwrap_or(0),
+        "settings": settings.unwrap_or(0),
+        "shares": shares.unwrap_or(0),
+        "apps": apps.unwrap_or(0),
+    }))
+}
+
 /// Delete backups beyond `keep` newest archives (rows and files).
 pub async fn prune_retention(cfg: &Config, pool: &SqlitePool, keep: i64) -> AppResult<Vec<String>> {
     let keep = keep.max(1);
@@ -893,6 +1299,44 @@ mod tests {
             .await
             .map(|v| v["ok"].as_bool().unwrap_or(false))
             .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn test_restore_simulates_full_restore_without_touching_live_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        cfg.ensure_dirs().unwrap();
+        let pool = db::init(&cfg).await.unwrap();
+        sqlx::query("INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES ('alice','x','admin',1,1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let user_home = cfg.home_for("alice");
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::write(user_home.join("doc.txt"), b"important data").unwrap();
+
+        let meta = create(
+            &cfg,
+            Some(&pool),
+            &["db".into(), "config".into(), "users".into(), "apps".into()],
+            "drill test",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let archive = PathBuf::from(&meta.path);
+
+        // Even while the live server holds rast.lock, test_restore succeeds in its own sandbox.
+        let _live_lock = db::InstanceLock::try_acquire(&cfg)
+            .unwrap()
+            .expect("live lock");
+        let report = test_restore(&archive).await.unwrap();
+        assert_eq!(report["ok"], true, "test_restore failed: {report}");
+        assert_eq!(report["dryRun"], true);
+        assert_eq!(report["summary"]["database"]["coreTablesReadable"], true);
+        assert_eq!(report["summary"]["database"]["users"], 1);
+        assert_eq!(report["summary"]["userFiles"], 1);
     }
 
     #[tokio::test]

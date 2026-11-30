@@ -30,6 +30,7 @@ pub struct SettingsDto {
     pub audit_retention_days: i64,
     pub trash_retention_days: i64,
     pub default_quota_bytes: i64,
+    pub require_two_factor: String,
     pub config: Value,
 }
 
@@ -63,12 +64,18 @@ pub async fn get_settings(
     .parse()
     .unwrap_or(state.config.default_quota_bytes as i64);
 
+    let require_two_factor = crate::auth::totp::enforcement_policy(&state.db)
+        .await
+        .as_str()
+        .to_string();
+
     Ok(Json(SettingsDto {
         site_name,
         login_message,
         audit_retention_days,
         trash_retention_days,
         default_quota_bytes,
+        require_two_factor,
         config: json!({
             "bind": state.config.bind.to_string(),
             "publicUrl": state.config.public_url,
@@ -94,6 +101,7 @@ pub struct UpdateSettingsRequest {
     pub audit_retention_days: Option<i64>,
     pub trash_retention_days: Option<i64>,
     pub default_quota_bytes: Option<i64>,
+    pub require_two_factor: Option<String>,
 }
 
 /// PATCH /api/settings
@@ -144,6 +152,25 @@ pub async fn update_settings(
         }
         db::set_setting(&state.db, "defaultQuotaBytes", &quota.to_string()).await?;
         changed.push("defaultQuotaBytes");
+    }
+    if let Some(raw_policy) = body.require_two_factor {
+        let policy = crate::auth::totp::TwoFactorPolicy::parse(&raw_policy).ok_or_else(|| {
+            AppError::bad_request("requireTwoFactor must be one of: off, admins, all")
+        })?;
+        if policy.applies_to(admin.0.role)
+            && !crate::auth::totp::is_enabled(&state.db, admin.0.id).await?
+        {
+            return Err(AppError::bad_request(
+                "enable 2FA on your own administrator account first before enforcing 2FA",
+            ));
+        }
+        db::set_setting(
+            &state.db,
+            crate::auth::totp::TwoFactorPolicy::SETTING_KEY,
+            policy.as_str(),
+        )
+        .await?;
+        changed.push("requireTwoFactor");
     }
     state
         .events

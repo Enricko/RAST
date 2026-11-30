@@ -344,6 +344,10 @@ pub struct MeResponse {
     /// launcher/UI. Group policy can hide or read-only-limit an application.
     pub permissions: PermissionsDto,
     pub server_time: i64,
+    /// Active server-wide 2FA enforcement policy ("off" | "admins" | "all").
+    pub require_two_factor: String,
+    /// True when policy requires this signed-in account to enroll in 2FA before using RAST.
+    pub must_setup_two_factor: bool,
     /// A session of an app's window on the server (`session::WINDOW_SESSION_AGENT`):
     /// the page shows the one window its address names (`?window=<appId>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -411,6 +415,8 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
     }
     let allowed = |app: &str| apps.get(app).is_some_and(|entry| entry.allowed);
     let groups = access::group_refs_for_user(&state.db, user.id).await?;
+    let policy = totp::enforcement_policy(&state.db).await;
+    let must_setup_two_factor = policy.applies_to(record.role) && !record.two_factor_enabled;
     Ok(Json(MeResponse {
         csrf_token: csrf::token(&state.secrets, &user.session_id),
         session_expires_at: expires_at,
@@ -424,6 +430,8 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
         },
         permissions: PermissionsDto { apps, groups },
         server_time: db::now_ms(),
+        require_two_factor: policy.as_str().to_string(),
+        must_setup_two_factor,
         user: UserDto::from(record),
         window,
     }))
@@ -870,6 +878,8 @@ pub struct TwoFactorStatusResponse {
     pub enabled: bool,
     pub confirmed_at: Option<i64>,
     pub recovery_codes_remaining: i64,
+    pub required: bool,
+    pub policy: String,
 }
 
 /// GET /api/auth/2fa
@@ -878,10 +888,13 @@ pub async fn two_factor_status(
     user: AuthUser,
 ) -> AppResult<Json<TwoFactorStatusResponse>> {
     let st = totp::status(&state.db, user.id).await?;
+    let policy = totp::enforcement_policy(&state.db).await;
     Ok(Json(TwoFactorStatusResponse {
         enabled: st.enabled,
         confirmed_at: st.confirmed_at,
         recovery_codes_remaining: st.recovery_codes_remaining,
+        required: policy.applies_to(user.role),
+        policy: policy.as_str().to_string(),
     }))
 }
 
@@ -989,6 +1002,11 @@ pub async fn two_factor_disable(
     if !totp::is_enabled(&state.db, user.id).await? {
         return Err(AppError::bad_request(
             "two-factor authentication is not enabled",
+        ));
+    }
+    if totp::is_required_for(&state.db, user.role).await {
+        return Err(AppError::Forbidden(
+            "two-factor authentication is required by server policy and cannot be disabled",
         ));
     }
     if !users::verify_password(&state.db, user.id, &body.password).await? {
@@ -1203,6 +1221,182 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(me["user"]["username"], "alice");
         assert!(!csrf2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mandatory_2fa_policy_blocks_api_until_enrolled() {
+        let (_dir, app, state) = test_app().await;
+        users::create(
+            &state.db,
+            &state.config,
+            "bob",
+            "Sup3r-Secret-2!",
+            Role::User,
+            Some("Bob"),
+            Some(0),
+        )
+        .await
+        .unwrap();
+
+        // Admin logs in without 2FA and tries to enforce 2FA -> rejected so admin cannot lock out.
+        let (st, hdrs, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_cookie = extract_cookie(&hdrs);
+        let admin_csrf = body["csrfToken"].as_str().unwrap().to_string();
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/settings",
+            Some(serde_json::json!({"requireTwoFactor": "all"})),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Admin enrolls 2FA first.
+        let (st, _, setup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let secret_bytes = totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+        let code = totp::code_for_step(&secret_bytes, (db::now_secs() as u64) / 30);
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({"code": code})),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Now admin can enable mandatory 2FA for all accounts.
+        let (st, _, settings_resp) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/settings",
+            Some(serde_json::json!({"requireTwoFactor": "all"})),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(settings_resp["requireTwoFactor"], "all");
+
+        // Admin cannot self-disable 2FA while policy requires it.
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/disable",
+            Some(serde_json::json!({"password": "Sup3r-Secret-1!", "code": "000000"})),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Bob signs in without 2FA -> /api/auth/me reports mustSetupTwoFactor = true,
+        // and non-enrollment endpoints (e.g. /api/files) are blocked with 403.
+        let (st, bhdrs, bbody) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "bob", "password": "Sup3r-Secret-2!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let bob_cookie = extract_cookie(&bhdrs);
+        let bob_csrf = bbody["csrfToken"].as_str().unwrap().to_string();
+
+        let (st, _, me) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            None,
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(me["mustSetupTwoFactor"], true);
+        assert_eq!(me["requireTwoFactor"], "all");
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/files",
+            None,
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Bob completes 2FA enrollment -> access is unlocked.
+        let (st, _, bsetup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&bob_cookie),
+            Some(&bob_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let bbytes = totp::base32_decode(bsetup["secret"].as_str().unwrap()).unwrap();
+        let bcode = totp::code_for_step(&bbytes, (db::now_secs() as u64) / 30);
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({"code": bcode})),
+            Some(&bob_cookie),
+            Some(&bob_csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, me2) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            None,
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(me2["mustSetupTwoFactor"], false);
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/files",
+            None,
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
     }
 
     #[test]

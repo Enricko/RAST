@@ -534,6 +534,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
               "div",
               { class: "row wrap gap-sm" },
               badge("Enabled", "ok"),
+              status.required ? badge("Required by policy", "info") : null,
               status.confirmedAt
                 ? h("span", { class: "small muted" }, `Activated ${formatDateTime(status.confirmedAt)}`)
                 : null,
@@ -561,11 +562,17 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
                 iconSvg("refresh", 14),
                 "Regenerate recovery codes",
               ),
-              h(
-                "button",
-                { class: "btn btn-sm btn-danger", type: "button", onClick: () => openDisableTwoFactorModal() },
-                "Disable 2FA",
-              ),
+              status.required
+                ? h(
+                    "span",
+                    { class: "small muted" },
+                    "Required by server policy — contact an administrator to reset.",
+                  )
+                : h(
+                    "button",
+                    { class: "btn btn-sm btn-danger", type: "button", onClick: () => openDisableTwoFactorModal() },
+                    "Disable 2FA",
+                  ),
             ),
           ),
         );

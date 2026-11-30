@@ -29,12 +29,16 @@ export interface Features {
   fileStation: boolean;
 }
 
+export type TwoFactorPolicy = "off" | "admins" | "all";
+
 export interface MeResponse {
   user: User;
   csrfToken: string;
   sessionExpiresAt: number;
   features: Features;
   serverTime: number;
+  requireTwoFactor?: TwoFactorPolicy;
+  mustSetupTwoFactor?: boolean;
   /** Present when the groups backend is enabled; absent on older servers. */
   permissions?: Permissions;
   /** A session of an app's window on the server (host API 3). */
@@ -429,6 +433,7 @@ export interface Settings {
   auditRetentionDays: number;
   trashRetentionDays: number;
   defaultQuotaBytes: number;
+  requireTwoFactor?: TwoFactorPolicy;
   config: {
     bind: string;
     publicUrl: string | null;
@@ -546,6 +551,8 @@ export interface TwoFactorStatus {
   enabled: boolean;
   confirmedAt: number | null;
   recoveryCodesRemaining: number;
+  required?: boolean;
+  policy?: TwoFactorPolicy;
 }
 
 export interface TwoFactorSetupResponse {

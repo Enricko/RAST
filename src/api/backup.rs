@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/backups/{id}", axum::routing::delete(delete_backup))
         .route("/api/backups/{id}/download", get(download_backup))
         .route("/api/backups/{id}/verify", post(verify_backup))
+        .route("/api/backups/{id}/test-restore", post(test_restore_backup))
 }
 
 #[derive(Debug, Deserialize)]
@@ -453,6 +454,42 @@ pub async fn verify_backup(
     Ok(Json(result))
 }
 
+/// POST /api/backups/{id}/test-restore — non-destructive sandboxed restore drill.
+pub async fn test_restore_backup(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let row = sqlx::query("SELECT path FROM backups WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound("backup not found"))?;
+    let path: String = row.get("path");
+    let path_ref = PathBuf::from(&path);
+    if !path_ref.starts_with(state.config.backup_dir()) {
+        return Err(AppError::Forbidden("invalid backup path"));
+    }
+    let result = backup::test_restore(&path_ref).await?;
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("backup.test_restore")
+            .actor(&admin.0)
+            .object("backup", id)
+            .path(path)
+            .detail(if ok {
+                "sandboxed restore drill passed"
+            } else {
+                "sandboxed restore drill failed"
+            })
+            .success(),
+    )
+    .await;
+    Ok(Json(result))
+}
+
 /// GET /api/backups/restore-guide?backupId=...
 pub async fn restore_guide(
     State(state): State<AppState>,
@@ -670,7 +707,7 @@ mod access_policy_tests {
         seed_backup(&server).await;
         let session = server.login("alice", USER_PASSWORD).await;
 
-        let cases: [(&str, &str, Option<serde_json::Value>); 4] = [
+        let cases: [(&str, &str, Option<serde_json::Value>); 5] = [
             (
                 "POST",
                 "/api/backups",
@@ -678,6 +715,7 @@ mod access_policy_tests {
             ),
             ("DELETE", "/api/backups/b1", None),
             ("POST", "/api/backups/b1/verify", None),
+            ("POST", "/api/backups/b1/test-restore", None),
             (
                 "PUT",
                 "/api/backups/schedule",

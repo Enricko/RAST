@@ -54,6 +54,36 @@ interface VerifyResponse {
   sha256?: string;
 }
 
+interface TestRestoreStep {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+interface TestRestoreResponse {
+  ok: boolean;
+  dryRun?: boolean;
+  durationMs?: number;
+  error?: string;
+  warnings?: string[];
+  steps?: TestRestoreStep[];
+  summary?: {
+    database?: {
+      coreTablesReadable?: boolean;
+      schemaVersion?: number;
+      tables?: number;
+      users?: number;
+      settings?: number;
+      shares?: number;
+      apps?: number;
+    } | null;
+    configFiles?: number;
+    userFiles?: number;
+    userBytes?: number;
+  };
+}
+
 type RestoreStep = string | { title?: string; text?: string; message?: string; detail?: string; command?: string | null };
 
 interface RestoreGuideResponse {
@@ -718,6 +748,7 @@ class BackupCenterApp {
       actions.append(iconAction("download", "Download archive", () => this.download(backup), !done));
       if (!this.readOnly) {
         actions.append(iconAction("shield", "Verify integrity", () => void this.verify(backup), !done));
+        actions.append(iconAction("restore", "Test restore (sandboxed drill)", () => void this.testRestore(backup), !done));
       }
       actions.append(iconAction("info", "Restore guide", () => this.openRestoreGuide(backup)));
     }
@@ -794,6 +825,98 @@ class BackupCenterApp {
       status.textContent = `Verification failed: ${errorMessage(error)}`;
       status.className = "small backup-verify-fail";
       this.ctx.toast.error(`Verification failed: ${errorMessage(error)}`);
+    }
+  }
+
+
+  private async testRestore(backup: Backup): Promise<void> {
+    if (this.denied || this.readOnly) {
+      this.ctx.toast.warning(
+        this.denied ? "Your access to Backup Center was changed." : "You have read-only access to Backup Center.",
+      );
+      return;
+    }
+    const resultHost = h(
+      "div",
+      { class: "col" },
+      h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Running isolated restore drill…"),
+    );
+    const body = h(
+      "div",
+      { class: "col" },
+      h(
+        "p",
+        { class: "small muted" },
+        `Simulates restoring “${backup.fileName}” into a disposable temporary sandbox: extracts every entry, verifies SHA-256 checksums, restores the SQLite database, runs PRAGMA integrity_check, and reads core tables without touching live server data.`,
+      ),
+      resultHost,
+    );
+    const closeDialog = modal({
+      within: this.ctx.root,
+      title: "Test restore",
+      body,
+      wide: true,
+      actions: [{ label: "Close", variant: "primary", onClick: () => {} }],
+    });
+    this.lc.add(closeDialog);
+    try {
+      const report = await this.ctx.api.post<TestRestoreResponse>(
+        `/api/backups/${encodeURIComponent(backup.id)}/test-restore`,
+      );
+      if (this.disposed) return;
+      clear(resultHost);
+
+      const ok = Boolean(report?.ok);
+      const duration = typeof report?.durationMs === "number" ? ` in ${report.durationMs} ms` : "";
+      resultHost.appendChild(
+        banner(
+          ok ? "info" : "error",
+          ok ? `Restore drill passed${duration}` : "Restore drill failed",
+          ok
+            ? "This backup archive extracted cleanly and restored into an isolated sandbox with valid data. Live data was not modified."
+            : report?.error || "One or more checks failed during the isolated restore drill.",
+        ),
+      );
+
+      if (Array.isArray(report?.steps) && report.steps.length > 0) {
+        const list = h("div", { class: "backup-drill-steps" });
+        for (const step of report.steps) {
+          list.appendChild(
+            h(
+              "div",
+              { class: `backup-drill-step ${step.ok ? "is-ok" : "is-fail"}` },
+              h(
+                "span",
+                { class: "backup-drill-step-icon" },
+                iconSvg(step.ok ? "check" : "warning", 15),
+              ),
+              h(
+                "div",
+                { class: "backup-drill-step-body" },
+                h("div", { class: "backup-drill-step-label" }, step.label),
+                h("div", { class: "small muted" }, step.detail),
+              ),
+            ),
+          );
+        }
+        resultHost.appendChild(list);
+      }
+
+      if (Array.isArray(report?.warnings) && report.warnings.length > 0) {
+        for (const warning of report.warnings) {
+          resultHost.appendChild(banner("warning", "Warning", warning));
+        }
+      }
+
+      if (ok) this.ctx.toast.success("Test restore passed");
+      else this.ctx.toast.error("Test restore failed");
+    } catch (error) {
+      if (this.disposed) return;
+      clear(resultHost);
+      resultHost.appendChild(
+        banner("error", "Test restore failed", errorMessage(error)),
+      );
+      this.ctx.toast.error(`Test restore failed: ${errorMessage(error)}`);
     }
   }
 

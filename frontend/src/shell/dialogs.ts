@@ -7,8 +7,8 @@ import { formField, passwordField, validatePassword } from "../core/forms";
 import { iconSvg } from "../core/icons";
 import { osKeyLabel } from "../core/os-key";
 import type { ToastCenter } from "../core/toast";
-import type { MeResponse, User } from "../core/types";
-import { modal } from "../core/ui";
+import type { MeResponse, TwoFactorSetupResponse, User } from "../core/types";
+import { copyText, modal } from "../core/ui";
 import type { ShellDeps } from "./shared";
 
 /** Blocking dialog shown when the account has mustChangePassword set. */
@@ -107,6 +107,219 @@ export function forcePasswordChange(
     ],
   });
   window.setTimeout(() => current.focus(), 40);
+}
+
+
+/** Blocking dialog shown when server policy requires 2FA before using RAST. */
+export function forceTwoFactorSetup(
+  deps: ShellDeps,
+  toast: ToastCenter,
+  options: { onDone?: (user: User) => void; onSignOut?: () => void } = {},
+): void {
+  const stage = h(
+    "div",
+    { class: "twofa-modal-body" },
+    h("div", { class: "loading-block" }, h("span", { class: "spinner" }), "Preparing authenticator setup…"),
+  );
+  const alert = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
+  const body = h(
+    "div",
+    { class: "twofa-modal-body" },
+    h(
+      "p",
+      { class: "muted small" },
+      "Your server administrator requires two-factor authentication before you can access RAST. Scan the QR code with Google Authenticator, Microsoft Authenticator, or another TOTP app, then enter the 6-digit code below.",
+    ),
+    stage,
+    alert,
+  );
+
+  const codeInput = h("input", {
+    class: "input mono auth-otp-input",
+    type: "text",
+    inputMode: "numeric",
+    autocomplete: "one-time-code",
+    placeholder: "123 456",
+    ariaLabel: "6-digit authenticator code",
+  });
+  const codeField = formField({
+    label: "Enter 6-digit code to activate",
+    control: codeInput,
+    required: true,
+  });
+
+  let setupReady = false;
+  let completed = false;
+
+  const showRecoveryModal = (username: string, codes: string[], updatedUser: User) => {
+    const grid = h(
+      "div",
+      { class: "recovery-codes-grid" },
+      ...codes.map((c) => h("code", { class: "recovery-code-item mono" }, c)),
+    );
+    const downloadCodes = () => {
+      const text = [
+        `RAST Two-Factor Recovery Codes (@${username})`,
+        `Generated: ${new Date().toISOString()}`,
+        "Each code can be used once if you lose access to your authenticator app.",
+        "",
+        ...codes,
+        "",
+      ].join("\n");
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `rast-recovery-codes-${username}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    };
+
+    modal({
+      title: "Save your recovery codes",
+      dismissible: false,
+      body: h(
+        "div",
+        { class: "twofa-modal-body" },
+        h(
+          "div",
+          { class: "banner banner-warn" },
+          "Store these one-time recovery codes in a safe place. They will not be shown again.",
+        ),
+        grid,
+      ),
+      actions: [
+        {
+          label: "Copy all",
+          variant: "ghost",
+          keepOpen: true,
+          onClick: async () => {
+            await copyText(codes.join("\n"));
+            toast.success("Recovery codes copied");
+          },
+        },
+        {
+          label: "Download .txt",
+          variant: "ghost",
+          keepOpen: true,
+          onClick: () => {
+            downloadCodes();
+            toast.success("Recovery codes downloaded");
+          },
+        },
+        {
+          label: "Continue to RAST",
+          variant: "primary",
+          onClick: (closeRecovery) => {
+            closeRecovery();
+            options.onDone?.(updatedUser);
+          },
+        },
+      ],
+    });
+  };
+
+  modal({
+    title: "Two-factor authentication required",
+    body,
+    dismissible: false,
+    actions: [
+      ...(options.onSignOut
+        ? [
+            {
+              label: "Sign out",
+              variant: "ghost" as const,
+              onClick: (closeModal: () => void) => {
+                closeModal();
+                options.onSignOut?.();
+              },
+            },
+          ]
+        : []),
+      {
+        label: "Verify & activate 2FA",
+        variant: "primary",
+        keepOpen: true,
+        onClick: async (closeModal) => {
+          if (!setupReady || completed) return;
+          codeField.setError(null);
+          alert.hidden = true;
+          const code = codeInput.value.trim();
+          if (!code) {
+            codeField.setError("Enter the 6-digit code from your authenticator app");
+            codeInput.focus();
+            return;
+          }
+          try {
+            const res = await deps.api.post<{ enabled: boolean; recoveryCodes: string[] }>(
+              "/api/auth/2fa/confirm",
+              { code },
+            );
+            completed = true;
+            const me = await deps.api.get<MeResponse>("/api/auth/me");
+            deps.api.setCsrfToken(me.csrfToken);
+            deps.store.patch({
+              user: me.user,
+              features: me.features,
+              csrfToken: me.csrfToken,
+              sessionExpiresAt: me.sessionExpiresAt,
+            });
+            toast.success("Two-factor authentication enabled");
+            closeModal();
+            showRecoveryModal(me.user.username, res.recoveryCodes, me.user);
+          } catch (error) {
+            codeField.setError(apiErrorMessage(error));
+            codeInput.select();
+            codeInput.focus();
+          }
+        },
+      },
+    ],
+  });
+
+  void deps.api
+    .post<TwoFactorSetupResponse>("/api/auth/2fa/setup")
+    .then((setup) => {
+      setupReady = true;
+      const qrBox = h("div", { class: "twofa-qr-box" });
+      qrBox.innerHTML = setup.qrSvg;
+      const copyKeyBtn = h(
+        "button",
+        {
+          class: "btn btn-sm",
+          type: "button",
+          onClick: async () => {
+            await copyText(setup.secret);
+            toast.success("Setup key copied");
+          },
+        },
+        iconSvg("copy", 14),
+        "Copy key",
+      );
+      stage.replaceChildren(
+        qrBox,
+        h(
+          "div",
+          { class: "twofa-secret-row" },
+          h(
+            "div",
+            { class: "twofa-secret-text" },
+            h("span", { class: "small muted" }, "Manual setup key"),
+            h("code", { class: "mono small" }, setup.secret),
+          ),
+          copyKeyBtn,
+        ),
+        codeField.el,
+      );
+      window.setTimeout(() => codeInput.focus(), 50);
+    })
+    .catch((error) => {
+      alert.hidden = false;
+      alert.textContent = apiErrorMessage(error);
+      stage.replaceChildren();
+    });
 }
 
 const SHORTCUTS: Array<{ keys: string[]; label: string }> = [

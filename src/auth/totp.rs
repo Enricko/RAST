@@ -24,6 +24,60 @@ pub const RECOVERY_CODE_COUNT: usize = 8;
 pub const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
 pub const CHALLENGE_MAX_ATTEMPTS: i64 = 5;
 
+/// Server-wide two-factor enforcement policy stored in `settings` under
+/// `requireTwoFactor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoFactorPolicy {
+    /// 2FA is optional (users may still enable it themselves).
+    Off,
+    /// Administrators must have 2FA enabled before using RAST.
+    Admins,
+    /// Every account must have 2FA enabled before using RAST.
+    All,
+}
+
+impl TwoFactorPolicy {
+    pub const SETTING_KEY: &'static str = "requireTwoFactor";
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Some(Self::Off),
+            "admins" | "admin" => Some(Self::Admins),
+            "all" | "everyone" | "true" | "1" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Admins => "admins",
+            Self::All => "all",
+        }
+    }
+
+    pub fn applies_to(self, role: crate::auth::Role) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Admins => role == crate::auth::Role::Admin,
+            Self::All => true,
+        }
+    }
+}
+
+/// Read the active 2FA enforcement policy from the `settings` table.
+pub async fn enforcement_policy(pool: &SqlitePool) -> TwoFactorPolicy {
+    db::get_setting(pool, TwoFactorPolicy::SETTING_KEY)
+        .await
+        .and_then(|v| TwoFactorPolicy::parse(&v))
+        .unwrap_or(TwoFactorPolicy::Off)
+}
+
+/// Returns `true` if `role` is required by server policy to have 2FA enabled.
+pub async fn is_required_for(pool: &SqlitePool, role: crate::auth::Role) -> bool {
+    enforcement_policy(pool).await.applies_to(role)
+}
+
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// RFC 4648 Base32 encode (uppercase, no padding) for authenticator apps.

@@ -33,6 +33,23 @@ pub fn allowed_during_forced_password_change(path: &str) -> bool {
     PASSWORD_CHANGE_ALLOWED.contains(&path)
 }
 
+/// Endpoints an account required to enroll in 2FA may still use: identify
+/// itself, complete 2FA setup/confirmation, sign out, and keep its live
+/// connection open.
+const TWO_FACTOR_SETUP_ALLOWED: [&str; 6] = [
+    "/api/auth/me",
+    "/api/auth/logout",
+    "/api/auth/2fa",
+    "/api/auth/2fa/setup",
+    "/api/auth/2fa/confirm",
+    "/api/events",
+];
+
+/// Is this request permitted while mandatory 2FA enrollment is pending?
+pub fn allowed_during_forced_2fa_setup(path: &str) -> bool {
+    TWO_FACTOR_SETUP_ALLOWED.contains(&path)
+}
+
 /// Authentication + CSRF layer applied to all protected routes.
 pub async fn require_auth(
     State(state): State<AppState>,
@@ -86,6 +103,18 @@ pub async fn require_auth(
     if row.must_change_password && !allowed_during_forced_password_change(req.uri().path()) {
         return Err(AppError::Forbidden(
             "password change required before using RAST",
+        ));
+    }
+
+    // Server-wide mandatory 2FA policy: block all non-enrollment endpoints
+    // (including Terminal, Files, Docker, Backups, etc.) until the account
+    // finishes setting up an authenticator app.
+    if crate::auth::totp::is_required_for(&state.db, row.role).await
+        && !crate::auth::totp::is_enabled(&state.db, row.id).await?
+        && !allowed_during_forced_2fa_setup(req.uri().path())
+    {
+        return Err(AppError::Forbidden(
+            "two-factor authentication setup required before using RAST",
         ));
     }
 
@@ -289,6 +318,32 @@ mod forced_password_change_tests {
             "/api/auth/me/extra",
         ] {
             assert!(!allowed_during_forced_password_change(denied), "{denied}");
+        }
+    }
+
+    #[test]
+    fn only_identity_2fa_enrollment_logout_and_events_are_allowed_when_2fa_required() {
+        for allowed in [
+            "/api/auth/me",
+            "/api/auth/logout",
+            "/api/auth/2fa",
+            "/api/auth/2fa/setup",
+            "/api/auth/2fa/confirm",
+            "/api/events",
+        ] {
+            assert!(super::allowed_during_forced_2fa_setup(allowed), "{allowed}");
+        }
+        for denied in [
+            "/api/files",
+            "/api/terminal",
+            "/api/terminal/sessions",
+            "/api/users",
+            "/api/settings",
+            "/api/backups",
+            "/api/auth/2fa/disable",
+            "/api/auth/sessions",
+        ] {
+            assert!(!super::allowed_during_forced_2fa_setup(denied), "{denied}");
         }
     }
 }

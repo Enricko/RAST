@@ -28,7 +28,7 @@ import { confirmDialog, contextMenu, dialogOpen, errorMessage, type ContextMenuE
 import { getRealtime } from "../core/realtime";
 import { WindowManager, type WindowInfo, type WindowPlacement } from "../core/wm";
 import { setFavicon } from "./brand";
-import { forcePasswordChange, showAboutDialog, showShortcutsDialog } from "./dialogs";
+import { forcePasswordChange, forceTwoFactorSetup, showAboutDialog, showShortcutsDialog } from "./dialogs";
 import {
   buildClockPanel,
   buildNotificationsPanel,
@@ -1677,11 +1677,34 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   );
 
   // --------------------------------------------------- session-expiry flow
+  const runForcedTwoFactor = () => {
+    if (disposed) return;
+    forceTwoFactorSetup(deps, toast, {
+      onDone: () => {
+        window.location.reload();
+      },
+      onSignOut: () => {
+        void deps.api
+          .post("/api/auth/logout")
+          .catch(() => {})
+          .finally(() => {
+            options.onSignedOut("You signed out.");
+          });
+      },
+    });
+  };
+
   if (me.user.mustChangePassword) {
     window.setTimeout(() => {
       if (disposed) return;
-      forcePasswordChange(deps, toast);
+      forcePasswordChange(deps, toast, {
+        onDone: () => {
+          if (me.mustSetupTwoFactor) runForcedTwoFactor();
+        },
+      });
     }, 420);
+  } else if (me.mustSetupTwoFactor) {
+    window.setTimeout(runForcedTwoFactor, 420);
   }
 
   // Admin-only settings enrichment (site name shown in title/taskbar).
