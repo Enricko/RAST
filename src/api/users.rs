@@ -27,7 +27,10 @@ pub fn routes() -> Router<AppState> {
             patch(update_user).delete(deactivate_user),
         )
         .route("/api/users/{id}/password", post(admin_set_password))
-        .route("/api/users/{id}/2fa", axum::routing::delete(admin_reset_2fa))
+        .route(
+            "/api/users/{id}/2fa",
+            axum::routing::delete(admin_reset_2fa),
+        )
         .route(
             "/api/users/{id}/sessions",
             get(user_sessions).delete(revoke_user_sessions),
@@ -431,7 +434,6 @@ pub async fn revoke_user_sessions(
     .await;
     Ok(Json(serde_json::json!({"ok": true, "revoked": n})))
 }
-
 
 /// DELETE /api/users/{id}/2fa — administrator disables 2FA for a locked-out user.
 pub async fn admin_reset_2fa(

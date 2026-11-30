@@ -4,7 +4,7 @@ RAST itself is MIT licensed (see [LICENSE](../LICENSE)). This file lists the thi
 
 **Generated file — do not edit manually.** Regenerate with `scripts/generate-third-party-licenses.sh` after changing `Cargo.lock`.
 
-The locked dependency graph (`Cargo.lock`) contains 445 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
+The locked dependency graph (`Cargo.lock`) contains 446 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
 
 Frontend build tooling (Vite, TypeScript and their transitive dependencies) is used only to build `frontend/dist` and is not distributed inside the binary; their exact versions and licenses are pinned in `frontend/package-lock.json`.
 
@@ -19,7 +19,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 
 | License expression | Packages |
 | --- | ---: |
-| MIT OR Apache-2.0 | 236 |
+| MIT OR Apache-2.0 | 237 |
 | MIT | 64 |
 | Apache-2.0 OR MIT | 56 |
 | MIT/Apache-2.0 | 19 |
@@ -305,6 +305,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `ppv-lite86` | 0.2.21 | MIT OR Apache-2.0 | <https://github.com/cryptocorrosion/cryptocorrosion> |
 | `prefix-trie` | 0.10.2 | MIT OR Apache-2.0 | <https://github.com/tiborschneider/prefix-trie> |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | <https://github.com/dtolnay/proc-macro2> |
+| `qrcode` | 0.14.1 | MIT OR Apache-2.0 | <https://github.com/kennytm/qrcode-rust> |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | <https://github.com/dtolnay/quote> |
 | `quoted_printable` | 0.5.2 | 0BSD | <https://github.com/staktrace/quoted-printable> |
 | `r-efi` | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | <https://github.com/r-efi/r-efi> |

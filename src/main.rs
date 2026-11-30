@@ -383,9 +383,7 @@ enum UserCommand {
         password: Option<String>,
     },
     /// Disable two-factor authentication for an account (recovery path)
-    Reset2fa {
-        username: String,
-    },
+    Reset2fa { username: String },
 }
 
 fn main() -> ExitCode {
@@ -1354,9 +1352,15 @@ async fn user_command(
             )
             .await;
             if removed {
-                println!("Two-factor authentication disabled for '{}'.", user.username);
+                println!(
+                    "Two-factor authentication disabled for '{}'.",
+                    user.username
+                );
             } else {
-                println!("Two-factor authentication was not enabled for '{}'.", user.username);
+                println!(
+                    "Two-factor authentication was not enabled for '{}'.",
+                    user.username
+                );
             }
             Ok(ExitCode::SUCCESS)
         }

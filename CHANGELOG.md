@@ -20,6 +20,28 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+## [0.10.1] - 2026-11-30
+
+### Added
+
+- **Per-user Two-Factor Authentication (TOTP 2FA).** Every account can enable
+  RFC 6238 TOTP 2FA from **Control Panel → Profile → Two-factor
+  authentication** by scanning the setup QR code (or entering the Base32 key)
+  in Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden,
+  Authy, or Apple Passwords, with 8 single-use recovery codes. When enabled,
+  sign-in requires username and password first, followed by a 6-digit
+  authenticator code or recovery code (`/api/auth/login/2fa`). Administrators
+  can see 2FA status and reset 2FA for locked-out accounts.
+
+### Fixed
+
+- **Realtime re-subscription reliability.** `RealtimeStore` now cleans up and
+  re-attaches stream listeners cleanly when all subscribers for an event kind
+  leave and subscribe again (e.g., closing and reopening Mail).
+- **Mail viewer theme and refresh handling.** HTML messages without an explicit
+  light page canvas follow the active RAST theme instead of forcing a white
+  background, and concurrent mail refreshes are queued cleanly without racing.
+
 ## [0.10.0] - 2026-11-30
 
 ### Added

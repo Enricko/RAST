@@ -319,9 +319,7 @@ pub async fn confirm_enrollment(
         .bind(user_id)
         .fetch_optional(pool)
         .await?
-        .ok_or_else(|| {
-            AppError::bad_request("no pending 2FA setup found; start setup again")
-        })?;
+        .ok_or_else(|| AppError::bad_request("no pending 2FA setup found; start setup again"))?;
     if row.get::<i64, _>("enabled") != 0 {
         return Err(AppError::conflict(
             "two-factor authentication is already enabled",
@@ -357,12 +355,11 @@ pub async fn verify_user_second_factor(
     user_id: i64,
     code: &str,
 ) -> AppResult<Option<bool>> {
-    let row = sqlx::query(
-        "SELECT secret_enc, enabled, last_used_step FROM user_totp WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
+    let row =
+        sqlx::query("SELECT secret_enc, enabled, last_used_step FROM user_totp WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -461,10 +458,7 @@ pub async fn create_challenge(
     Ok(LoginChallenge { token, expires_at })
 }
 
-pub async fn lookup_challenge(
-    pool: &SqlitePool,
-    token: &str,
-) -> AppResult<Option<ChallengeRow>> {
+pub async fn lookup_challenge(pool: &SqlitePool, token: &str) -> AppResult<Option<ChallengeRow>> {
     let now = db::now_ms();
     let row = sqlx::query(
         "SELECT id, user_id, ip, user_agent, attempts, expires_at
@@ -597,7 +591,10 @@ mod tests {
             None
         );
         let st = status(&pool, 1).await.unwrap();
-        assert_eq!(st.recovery_codes_remaining, (RECOVERY_CODE_COUNT - 1) as i64);
+        assert_eq!(
+            st.recovery_codes_remaining,
+            (RECOVERY_CODE_COUNT - 1) as i64
+        );
 
         assert!(disable(&pool, 1).await.unwrap());
         assert!(!is_enabled(&pool, 1).await.unwrap());

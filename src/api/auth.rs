@@ -36,7 +36,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/auth/2fa", get(two_factor_status))
         .route("/api/auth/2fa/setup", post(two_factor_setup))
         .route("/api/auth/2fa/confirm", post(two_factor_confirm))
-        .route("/api/auth/2fa/recovery-codes", post(two_factor_regenerate_codes))
+        .route(
+            "/api/auth/2fa/recovery-codes",
+            post(two_factor_regenerate_codes),
+        )
         .route("/api/auth/2fa/disable", post(two_factor_disable))
 }
 
@@ -263,7 +266,16 @@ pub async fn login(
     state.login_user_limiter.reset(&user_key);
     state.login_ip_limiter.reset(&ip_str);
 
-    issue_login_session(&state, user_id, &username, &ip_str, &user_agent, "auth.login", None).await
+    issue_login_session(
+        &state,
+        user_id,
+        &username,
+        &ip_str,
+        &user_agent,
+        "auth.login",
+        None,
+    )
+    .await
 }
 
 async fn issue_login_session(
@@ -732,7 +744,6 @@ pub async fn issue_setup_token(pool: &sqlx::SqlitePool) -> AppResult<String> {
     Ok(token)
 }
 
-
 // ---------------------------------------------------------------------------
 // Two-factor authentication (TOTP + recovery codes)
 // ---------------------------------------------------------------------------
@@ -1002,11 +1013,9 @@ pub async fn two_factor_disable(
     Ok(Json(serde_json::json!({ "enabled": false })))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     use axum::{
         body::Body,
@@ -1182,7 +1191,15 @@ mod tests {
         let csrf2 = login2["csrfToken"].as_str().unwrap().to_string();
 
         // New session from 2FA works on /api/auth/me.
-        let (st, _, me) = send_json(&app, Method::GET, "/api/auth/me", None, Some(&cookie2), None).await;
+        let (st, _, me) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            None,
+            Some(&cookie2),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(me["user"]["username"], "alice");
         assert!(!csrf2.is_empty());
