@@ -1484,6 +1484,20 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       }, 250);
     }),
   );
+  // This account changed elsewhere (its name in another window or device,
+  // its quota or role by an administrator): the taskbar, Start and every
+  // window reading the store follow quietly.
+  disposers.push(
+    realtime.on<{ userId?: number; event?: string }>("user.changed", (data) => {
+      if (disposed || data?.event === "signed_in" || data?.event === "locked") return;
+      if (data?.userId !== store.get().user?.id) return;
+      if (accessRefreshTimer !== undefined) window.clearTimeout(accessRefreshTimer);
+      accessRefreshTimer = window.setTimeout(() => {
+        accessRefreshTimer = undefined;
+        void refreshAccess();
+      }, 250);
+    }),
+  );
   disposers.push(() => {
     if (accessRefreshTimer !== undefined) window.clearTimeout(accessRefreshTimer);
   });

@@ -134,6 +134,9 @@ pub enum WorkerOp {
     /// Interactive shell in one running container. After the success line
     /// the connection carries terminal frames ([`super::exec`]).
     ContainerExec,
+    /// Docker's change stream: after the success line, one line per
+    /// container, image or volume change until the client hangs up.
+    Events,
 }
 
 impl WorkerOp {
@@ -167,6 +170,7 @@ impl WorkerOp {
             Self::VolumeList => "volume-list",
             Self::VolumeRemove => "volume-remove",
             Self::ContainerExec => "container-exec",
+            Self::Events => "events",
         }
     }
 
@@ -187,7 +191,8 @@ impl WorkerOp {
             | Self::ImageList
             | Self::ImageInspect
             | Self::VolumeList
-            | Self::ContainerExec => TimeoutClass::Quick,
+            | Self::ContainerExec
+            | Self::Events => TimeoutClass::Quick,
             Self::ComposeUp
             | Self::ComposeDown
             | Self::ComposeStop
@@ -423,7 +428,8 @@ pub fn validate_request(req: &WorkerRequest, apps_dir: &Path) -> Result<Validate
         | WorkerOp::Stats
         | WorkerOp::ImageList
         | WorkerOp::ImagePrune
-        | WorkerOp::VolumeList => {
+        | WorkerOp::VolumeList
+        | WorkerOp::Events => {
             reject_extra_args(req)?;
             Ok(ValidatedAction::Plain(req.op))
         }

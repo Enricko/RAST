@@ -46,6 +46,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod events;
 pub(crate) mod sandbox;
 mod terminal;
 
@@ -375,6 +376,11 @@ async fn handle_connection(
             Ok(request) if request.op == WorkerOp::ContainerExec => {
                 // The connection now belongs to the terminal session.
                 terminal::serve(request, reader, write_half, &options, &terminals).await;
+                return;
+            }
+            Ok(request) if request.op == WorkerOp::Events => {
+                // The connection now belongs to Docker's change stream.
+                events::serve(request, reader, write_half, &options).await;
                 return;
             }
             Ok(request) => process_request(request, &options, &semaphore).await,
@@ -1651,6 +1657,10 @@ case "$1" in
     echo "2026-11-10T13:24:03.000000000Z err-two" >&2
     echo "2026-11-10T13:24:04.000000000Z out-three" ;;
   pull) printf 'alpine: Pulling from library/alpine\nDigest: sha256:abc\nStatus: Downloaded newer image for alpine:3.20\n' ;;
+  events)
+    echo '{"Type":"container","Action":"die","Actor":{"ID":"0123456789ab","Attributes":{"name":"shop-web-1"}}}'
+    echo '{"Type":"container","Action":"exec_start: sh -c env"}'
+    echo '{"Type":"image","Action":"pull","id":"alpine:3.20"}' ;;
   image)
     case "$2" in
       ls) echo '{"Containers":"1","CreatedAt":"2026-11-01 10:00:00 +0000 UTC","CreatedSince":"2 weeks ago","Digest":"<none>","ID":"sha256:713f","Repository":"nginx","Size":"94.5MB","Tag":"alpine"}' ;;
@@ -1990,6 +2000,49 @@ exit 0
             .call(WorkerRequest::new(WorkerOp::VolumeRemove).volume("../escape"))
             .await;
         assert_eq!(response.error.unwrap().code, "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn events_stream_passes_on_only_the_type_and_action() {
+        let env = TestEnv::start(OK_SCRIPT).await;
+        let request = WorkerRequest::new(WorkerOp::Events);
+        let (accepted, mut reader, _writer) = open_terminal(&env, request.clone()).await;
+        assert!(accepted.ok, "{accepted:?}");
+        assert_eq!(accepted.id, request.id);
+        assert_eq!(accepted.data, Some(json!({"watching": true})));
+        let mut seen = Vec::new();
+        let read = async {
+            while let Some(raw) = exec::read_line_capped(&mut reader, MAX_LINE_BYTES)
+                .await
+                .unwrap()
+            {
+                let response: WorkerResponse = serde_json::from_slice(&raw).unwrap();
+                assert!(response.ok);
+                assert_eq!(response.id, request.id);
+                seen.push(response.data.unwrap());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the stream ends with docker events");
+        assert_eq!(
+            seen,
+            vec![
+                json!({"type": "container", "action": "die"}),
+                json!({"type": "image", "action": "pull"}),
+            ]
+        );
+        let args = env.logged_args();
+        let events = args
+            .iter()
+            .find(|a| a.first().map(String::as_str) == Some("events"));
+        let events = events.expect("docker events ran");
+        assert!(events.iter().any(|a| a == "type=container"), "{events:?}");
+
+        // Extra arguments are refused before Docker runs.
+        let extra = WorkerRequest::new(WorkerOp::Events).slug("shop");
+        let (refused, _, _) = open_terminal(&env, extra).await;
+        assert!(!refused.ok);
     }
 
     /// Open a terminal session on the worker socket. Returns the handshake

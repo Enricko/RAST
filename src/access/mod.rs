@@ -1098,6 +1098,8 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
             Some("controlpanel")
         }
         "mail.changed" => Some("mail"),
+        "studio.changed" | "studio.logs" => Some("studio"),
+        "terminal.changed" => Some("terminal"),
         "ai.delta" | "ai.message" | "ai.conversation" | "ai.config" => Some("agent"),
         "job.queued" | "job.start" | "job.progress" | "job.done" | "job.failed"
         | "job.cancelled" => {
@@ -1324,6 +1326,13 @@ mod tests {
             Some("controlpanel")
         );
         assert_eq!(event_app("session.changed", &serde_json::json!({})), None);
+        for (kind, app) in [
+            ("studio.changed", "studio"),
+            ("studio.logs", "studio"),
+            ("terminal.changed", "terminal"),
+        ] {
+            assert_eq!(event_app(kind, &serde_json::json!({})), Some(app), "{kind}");
+        }
     }
 
     #[test]

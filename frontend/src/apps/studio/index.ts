@@ -5,6 +5,7 @@ import "./studio.css";
 import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
+import { debounceTask, getRealtime } from "../../core/realtime";
 import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { fullDeployUrl, STUDIO_COMMANDS, type ProjectView, type ViewportMode } from "./model";
 
@@ -20,8 +21,10 @@ export function mountStudio(ctx: AppContext): AppInstance {
   let bottomTab: "logs" | "settings" = "logs";
   let bottomCollapsed = false;
   let logLines: string[] = [];
-  let pollTimer = 0;
   let frameNonce = 1;
+  let frameReloadedAt = 0;
+  // The Settings form has edits not saved yet: a live redraw leaves it.
+  let settingsDirty = false;
 
   const newBtn = h("button", { class: "btn btn-primary btn-sm", type: "button", title: "New sandbox project" }, iconSvg("plus", 13), "New");
   const refreshBtn = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Refresh" }, iconSvg("refresh", 14));
@@ -63,6 +66,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
       return;
     }
     frameNonce++;
+    frameReloadedAt = Date.now();
     const sep = p.previewUrl.includes("?") ? "&" : "?";
     frame.src = `${p.previewUrl}${sep}_r=${frameNonce}`;
   }
@@ -183,6 +187,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
   }
 
   function renderBottom(): void {
+    settingsDirty = false;
     clear(bottom);
     bottom.classList.toggle("is-collapsed", bottomCollapsed);
     const p = selected();
@@ -300,15 +305,27 @@ export function mountStudio(ctx: AppContext): AppInstance {
     void fetchLogs();
   }
 
-  async function loadProjects(reloadFrame = false): Promise<void> {
+  /** `live`: a refresh from another window or the running process: it
+   * keeps the Settings form being edited and stays quiet when it fails. */
+  async function loadProjects(reloadFrame = false, live = false): Promise<void> {
     try {
       const res = await ctx.api.get<{ items: ProjectView[] }>("/api/studio/projects");
+      const before = selected()?.id ?? null;
       projects = res.items ?? [];
       if (!selectedId && projects.length) selectedId = projects[0]!.id;
       if (selectedId && !projects.some((p) => p.id === selectedId)) selectedId = projects[0]?.id ?? null;
-      renderAll(reloadFrame);
+      const after = selected();
+      if (!live || !after || after.id !== before) {
+        renderAll(reloadFrame);
+        return;
+      }
+      renderList();
+      renderToolbar();
+      if (!(bottomTab === "settings" && settingsDirty)) renderBottom();
+      if (reloadFrame) reloadPreview();
+      void fetchLogs();
     } catch (err) {
-      ctx.toast.error(errorMessage(err));
+      if (!live) ctx.toast.error(errorMessage(err));
     }
   }
 
@@ -579,13 +596,38 @@ export function mountStudio(ctx: AppContext): AppInstance {
   ctx.onReopen((p) => void applyParams(p));
   ctx.onPlace((p) => void applyParams(p));
 
-  pollTimer = window.setInterval(() => {
-    const p = selected();
-    if (p?.status.running) void fetchLogs();
-  }, 3000);
+  // Live: projects changed in another window or by an administrator, a
+  // project starting, stopping or ending by itself, and new console output.
+  const bottomEdited = (): void => {
+    if (bottomTab === "settings") settingsDirty = true;
+  };
+  bottom.addEventListener("input", bottomEdited);
+  bottom.addEventListener("change", bottomEdited);
+  const realtime = getRealtime(ctx.events);
+  let reloadFrameNext = false;
+  const refreshProjects = debounceTask(() => {
+    const reloadFrame = reloadFrameNext;
+    reloadFrameNext = false;
+    void loadProjects(reloadFrame, true);
+  }, 250);
+  const refreshLogs = debounceTask(() => void fetchLogs(), 100);
+  const stops = [
+    realtime.on<{ projectId?: string; reason?: string }>("studio.changed", (data) => {
+      // The open project was started again elsewhere: its preview reloads.
+      // (This window's own Start reloaded it a moment ago.)
+      if (data?.projectId && data.projectId === selected()?.id && data.reason === "started" && Date.now() - frameReloadedAt > 2000) reloadFrameNext = true;
+      refreshProjects.run();
+    }),
+    realtime.on<{ projectId?: string }>("studio.logs", (data) => {
+      if (data?.projectId === selected()?.id) refreshLogs.run();
+    }),
+    realtime.onResync(() => refreshProjects.run()),
+  ];
 
   ctx.onDispose(() => {
-    window.clearInterval(pollTimer);
+    refreshProjects.cancel();
+    refreshLogs.cancel();
+    for (const stop of stops) stop();
   });
 
   void loadProjects(true).then(() => applyParams(ctx.params));

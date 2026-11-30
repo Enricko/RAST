@@ -266,7 +266,16 @@ async fn close_session(
         .object("terminal", &id)
         .detail(mode.as_str());
     audit::record_with_events(&state.db, &state.events, entry.success()).await;
+    shells_changed(&state, user.id, "closed");
     Ok(Json(json!({"ok": true})))
+}
+
+/// The caller's shells changed (opened, closed, exited): every Terminal
+/// window of that account lists them again.
+fn shells_changed(state: &AppState, user_id: i64, reason: &str) {
+    state
+        .events
+        .publish_user("terminal.changed", user_id, json!({ "reason": reason }));
 }
 
 /// GET /api/terminal/ws — WebSocket upgrade.
@@ -381,6 +390,7 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser, mode: Mode)
             .object("terminal", &shell.info.id)
             .detail(mode.as_str());
         audit::record_with_events(&state.db, &state.events, entry.success()).await;
+        shells_changed(&state, user.id, "opened");
     }
     let ready = json!({"type": "ready", "session": shell.info, "created": created}).to_string();
     if socket.send(Message::Text(ready.into())).await.is_err() {
@@ -466,6 +476,7 @@ async fn bridge(
                     };
                     let exit = json!({"type": "exit", "code": code}).to_string();
                     let _ = socket.send(Message::Text(exit.into())).await;
+                    shells_changed(state, user.id, "exited");
                     break;
                 }
             },

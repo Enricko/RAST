@@ -68,6 +68,7 @@ async fn create(
     Json(input): Json<CreateProjectInput>,
 ) -> AppResult<Json<Value>> {
     let project = create_project(&state, &user, input).await?;
+    studio::changed(&state, &project, "created");
     let view = build_view(&state, project).await;
     Ok(Json(json!({ "project": view })))
 }
@@ -159,6 +160,7 @@ async fn update(
     .execute(&state.db)
     .await?;
 
+    studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await;
     Ok(Json(json!({ "project": view })))
 }
@@ -174,6 +176,7 @@ async fn remove(
         .bind(&project.id)
         .execute(&state.db)
         .await?;
+    studio::changed(&state, &project, "deleted");
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -187,8 +190,15 @@ async fn start(
     let detected = detect_project(&dir);
     let port = state
         .studio
-        .start(&state.config, &project, &dir, &detected)
+        .start(
+            &state.config,
+            &project,
+            &dir,
+            &detected,
+            studio::notifier(&state, &project),
+        )
         .await?;
+    studio::changed(&state, &project, "started");
     let view = build_view(&state, project).await;
     Ok(Json(json!({ "project": view, "port": port })))
 }
@@ -200,6 +210,7 @@ async fn stop(
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
     state.studio.stop(&project.id).await;
+    studio::changed(&state, &project, "stopped");
     let view = build_view(&state, project).await;
     Ok(Json(json!({ "project": view })))
 }
@@ -255,7 +266,13 @@ async fn deploy(
     if effective_mode == "server" && state.studio.active_port(&project.id).is_none() {
         let _ = state
             .studio
-            .start(&state.config, &project, &dir, &detected)
+            .start(
+                &state.config,
+                &project,
+                &dir,
+                &detected,
+                studio::notifier(&state, &project),
+            )
             .await?;
     }
     let now = now_ms();
@@ -273,6 +290,7 @@ async fn deploy(
     .execute(&state.db)
     .await?;
 
+    studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await;
     Ok(Json(json!({ "project": view })))
 }
@@ -291,6 +309,7 @@ async fn undeploy(
         .bind(&project.id)
         .execute(&state.db)
         .await?;
+    studio::changed(&state, &project, "undeployed");
     let view = build_view(&state, project).await;
     Ok(Json(json!({ "project": view })))
 }
@@ -324,6 +343,7 @@ async fn package_app(
     )
     .await;
     let refreshed = owned_project(&state.db, &user, &id).await?;
+    studio::changed(&state, &refreshed, "packaged");
     let view = build_view(&state, refreshed).await;
     Ok(Json(json!({ "package": result, "project": view })))
 }

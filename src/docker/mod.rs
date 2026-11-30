@@ -13,6 +13,7 @@ pub mod containers;
 pub mod exec;
 pub mod protocol;
 pub mod reconcile;
+pub mod watch;
 
 use std::{
     path::{Path, PathBuf},
@@ -345,6 +346,43 @@ impl DockerManager {
         }
     }
 
+    /// Follow Docker's change stream through the worker
+    /// ([`WorkerOp::Events`]); see [`watch`].
+    pub async fn watch_events(&self) -> Result<DockerEvents, DockerError> {
+        if !self.enabled {
+            return Err(DockerError::Disabled("RAST_DOCKER_ENABLED is false".into()));
+        }
+        let request = WorkerRequest::new(WorkerOp::Events);
+        validate_request(&request, &self.apps_dir).map_err(DockerError::BadRequest)?;
+        let handshake = async {
+            let stream = self.connect().await?;
+            let (read_half, mut write_half) = stream.into_split();
+            let mut line = serde_json::to_vec(&request)
+                .map_err(|e| DockerError::Protocol(format!("cannot encode request: {e}")))?;
+            line.push(b'\n');
+            write_half.write_all(&line).await.map_err(|e| {
+                DockerError::Unavailable(format!("cannot write to the worker socket: {e}"))
+            })?;
+            let mut reader = BufReader::new(read_half);
+            let raw = exec::read_line_capped(&mut reader, MAX_LINE_BYTES)
+                .await
+                .map_err(|e| {
+                    DockerError::Unavailable(format!("cannot read from the worker socket: {e}"))
+                })?
+                .unwrap_or_default();
+            parse_response(&request, &raw)?;
+            Ok(DockerEvents {
+                reader,
+                _writer: write_half,
+                request,
+            })
+        };
+        match tokio::time::timeout(self.quick_timeout, handshake).await {
+            Ok(result) => result,
+            Err(_) => Err(DockerError::Timeout(self.quick_timeout)),
+        }
+    }
+
     async fn roundtrip(&self, request: &WorkerRequest) -> Result<Value, DockerError> {
         let mut stream = self.connect().await?;
 
@@ -375,6 +413,32 @@ pub struct TerminalSession {
 }
 
 /// Decode one response line for `request` and map worker errors.
+/// Docker's change stream, open while this lives (dropping it hangs up and
+/// the worker ends `docker events`).
+pub struct DockerEvents {
+    reader: BufReader<OwnedReadHalf>,
+    _writer: OwnedWriteHalf,
+    request: WorkerRequest,
+}
+
+impl DockerEvents {
+    /// The next change as `(type, action)` (`("container", "die")`), or
+    /// `None` once the stream ended.
+    pub async fn next(&mut self) -> Option<(String, String)> {
+        loop {
+            let raw = exec::read_line_capped(&mut self.reader, MAX_LINE_BYTES)
+                .await
+                .ok()??;
+            let data = parse_response(&self.request, &raw).ok()?;
+            let kind = data.get("type").and_then(Value::as_str);
+            let action = data.get("action").and_then(Value::as_str);
+            if let (Some(kind), Some(action)) = (kind, action) {
+                return Some((kind.to_string(), action.to_string()));
+            }
+        }
+    }
+}
+
 fn parse_response(request: &WorkerRequest, raw: &[u8]) -> Result<Value, DockerError> {
     if raw.is_empty() {
         return Err(DockerError::Protocol(

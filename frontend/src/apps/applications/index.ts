@@ -191,6 +191,7 @@ class ApplicationsApp {
   private readonly syncApps: { run: () => void; cancel: () => void };
   private readonly syncContainers: { run: () => void; cancel: () => void };
   private readonly syncInventory: { run: () => void; cancel: () => void };
+  private readonly syncPage: { run: () => void; cancel: () => void };
   private detailChangedHook: ((data: AppChangedEvent) => void) | null = null;
   private readonly accessCheck: { run: () => void; cancel: () => void };
   private localPermissions: PermissionsState | null = null;
@@ -239,10 +240,12 @@ class ApplicationsApp {
     this.syncApps = debounceTask(() => void this.reloadAfterEvent(), 250);
     this.syncContainers = debounceTask(() => void this.loadContainers(), 400);
     this.syncInventory = debounceTask(() => void this.loadInventory(), 300);
+    this.syncPage = debounceTask(() => this.page?.refresh(), 300);
     this.lc.add(() => {
       this.syncApps.cancel();
       this.syncContainers.cancel();
       this.syncInventory.cancel();
+      this.syncPage.cancel();
     });
 
     this.statusBadge = h("span", { class: "dk-engine muted small" }, "Checking Docker…");
@@ -312,12 +315,15 @@ class ApplicationsApp {
       }),
     );
     this.lc.add(this.realtime.on("access.changed", () => this.accessCheck.run()));
-    // Containers change outside RAST too (crashes, other tools): keep the list
-    // and the usage numbers fresh while the window is in view.
+    // Containers changing outside RAST (crashes, other tools) arrive as
+    // `docker.inventory` the moment Docker reports them. Usage numbers are
+    // samples, so they refresh every 8 s while the window is in view; the list
+    // itself is read again every 32 s as well (an older Docker helper).
+    let tick = 0;
     this.lc.setInterval(() => {
       if (!this.visible()) return;
       if (this.view === "containers" && !this.page) {
-        void this.loadContainers();
+        if (++tick % 4 === 0) void this.loadContainers();
         void this.loadStats();
       }
     }, 8_000);
@@ -418,7 +424,13 @@ class ApplicationsApp {
   private subscribeRealtime(): void {
     this.lc.add(this.realtime.on<AppChangedEvent>("app.changed", (data) => this.onAppChanged(data)));
     this.lc.add(this.realtime.on<DockerChangedEvent>("docker.changed", (data) => this.onDockerChanged(data)));
-    this.lc.add(this.realtime.on("docker.inventory", () => this.syncInventory.run()));
+    this.lc.add(
+      this.realtime.on<{ kind?: string }>("docker.inventory", (data) => {
+        this.syncInventory.run();
+        // An open container page shows its state (running, stopped) too.
+        if (data?.kind === "containers") this.syncPage.run();
+      }),
+    );
     for (const kind of ["job.done", "job.failed", "job.cancelled"]) {
       this.lc.add(
         this.realtime.on<AppJobEvent>(kind, (data) => this.onAppJobEvent(kind, data)),

@@ -17,7 +17,36 @@ use crate::{
     storage::Access,
 };
 
-pub use runner::{RuntimeStatus, StudioManager};
+pub use runner::{Notify, RuntimeStatus, StudioManager};
+
+/// Tell the project's owner and administrators that it changed (Sandbox
+/// Studio reloads its list and the open project).
+pub fn changed(state: &AppState, project: &SandboxProject, reason: &str) {
+    state.events.publish_user_and_admin(
+        "studio.changed",
+        project.owner_id,
+        serde_json::json!({ "projectId": project.id, "reason": reason }),
+    );
+}
+
+/// What a running project tells its owner: new output (`studio.logs`) and
+/// that the process ended by itself (`studio.changed`, reason `exited`).
+pub fn notifier(state: &AppState, project: &SandboxProject) -> Notify {
+    let events = state.events.clone();
+    let owner = project.owner_id;
+    let id = project.id.clone();
+    std::sync::Arc::new(move |what: runner::Happened| {
+        let (kind, reason) = match what {
+            runner::Happened::Output => ("studio.logs", "output"),
+            runner::Happened::Exited => ("studio.changed", "exited"),
+        };
+        events.publish_user_and_admin(
+            kind,
+            owner,
+            serde_json::json!({ "projectId": id, "reason": reason }),
+        );
+    })
+}
 
 const MAX_PROJECTS_PER_USER: i64 = 50;
 const RESERVED_SLUGS: &[&str] = &[

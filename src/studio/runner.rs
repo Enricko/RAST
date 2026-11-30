@@ -29,6 +29,21 @@ use crate::{
 
 const MAX_LOG_LINES: usize = 300;
 
+/// How often a project's new output is announced at most.
+const OUTPUT_EVERY: Duration = Duration::from_millis(300);
+
+/// What a running project reports while it runs.
+#[derive(Debug, Clone, Copy)]
+pub enum Happened {
+    /// New lines in its log.
+    Output,
+    /// The process ended by itself.
+    Exited,
+}
+
+/// Where a running project reports to (see [`super::notifier`]).
+pub type Notify = Arc<dyn Fn(Happened) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
@@ -131,6 +146,7 @@ impl StudioManager {
         project: &SandboxProject,
         dir: &Path,
         detected: &DetectedProject,
+        notify: Notify,
     ) -> AppResult<u16> {
         self.stop(&project.id).await;
 
@@ -192,18 +208,35 @@ impl StudioManager {
         let last_error = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
 
+        // New output is announced at most every OUTPUT_EVERY: readers poke
+        // a one-slot channel (a full slot already covers them), and this
+        // task announces, waits, and takes the next poke. It ends when both
+        // readers have ended.
+        let (poke, mut poked) = tokio::sync::mpsc::channel::<()>(1);
+        {
+            let notify = notify.clone();
+            tokio::spawn(async move {
+                while poked.recv().await.is_some() {
+                    notify(Happened::Output);
+                    tokio::time::sleep(OUTPUT_EVERY).await;
+                }
+            });
+        }
         if let Some(out) = stdout {
             let logs_c = logs.clone();
+            let poke = poke.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     push_log(&logs_c, line);
+                    let _ = poke.try_send(());
                 }
             });
         }
         if let Some(err) = stderr {
             let logs_c = logs.clone();
             let err_c = last_error.clone();
+            let poke = poke.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -213,9 +246,11 @@ impl StudioManager {
                         }
                     }
                     push_log(&logs_c, format!("[stderr] {line}"));
+                    let _ = poke.try_send(());
                 }
             });
         }
+        drop(poke);
 
         let proc = Arc::new(RunningProc {
             child: AsyncMutex::new(child),
@@ -258,6 +293,7 @@ impl StudioManager {
                 };
                 if done {
                     proc_watch.exited.store(true, Ordering::Relaxed);
+                    notify(Happened::Exited);
                     break;
                 }
             }

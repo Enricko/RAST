@@ -116,12 +116,17 @@ export interface ShellView {
   reattach(): void;
   /** Close the connection; the shell keeps running on the server. */
   detach(): void;
+  /** The shell ended elsewhere (closed in another window, or it exited). */
+  markEnded(): void;
 }
 
 export interface ShellOptions {
   ctx: AppContext;
   /** Reattach to this shell; without it a new shell is started. */
   session?: ShellInfo;
+  /** Show `session` as open elsewhere until it is chosen (a shell another
+   * window or device opened: taking it over would move it here). */
+  detached?: boolean;
   onChange(view: ShellView): void;
 }
 
@@ -182,6 +187,13 @@ export function mountShell(options: ShellOptions): ShellView {
       if (phase !== "detached" && phase !== "failed") return;
       attempts = 0;
       connect();
+    },
+    markEnded() {
+      if (finished || disposed) return;
+      finished = true;
+      window.clearTimeout(retryTimer);
+      closeSocket();
+      setPhase("ended", { title: "This shell has ended", text: "It was closed on the server, or it exited." });
     },
     detach() {
       disposed = true;
@@ -265,11 +277,16 @@ export function mountShell(options: ShellOptions): ShellView {
       });
       observer = new ResizeObserver(() => fitSoon());
       observer.observe(screen);
-      connect();
+      if (options.detached && info) showDetached();
+      else connect();
     } catch (error) {
       if (disposed) return;
       setPhase("failed", { title: "Terminal unavailable", text: `The terminal could not be loaded: ${errorMessage(error)}` });
     }
+  }
+
+  function showDetached(): void {
+    setPhase("detached", { title: "Open in another window", text: "This shell is shown in another browser window or tab now.", action: "Show it here" });
   }
 
   function connect(): void {
@@ -312,7 +329,7 @@ export function mountShell(options: ShellOptions): ShellView {
           setPhase("ended");
           break;
         case "detached":
-          setPhase("detached", { title: "Open in another window", text: "This shell is shown in another browser window or tab now.", action: "Show it here" });
+          showDetached();
           break;
         case "error":
           if (/no longer open/i.test(message.message)) {

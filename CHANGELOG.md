@@ -21,6 +21,16 @@ this file by `scripts/changelog-section.sh`.
   membership. Profile and the Users sessions list follow sign-ins, sign-outs
   and revoked sessions (new `session.changed` event); Users shows sign-ins
   and lockouts as they happen.
+- **Every app updates live.** Applications hears Docker's own change stream
+  (a new `events` op of the Docker helper passes on `docker events` as type
+  and action only), so containers that crash, stop or start outside RAST,
+  and images or volumes other tools change, show at once, also on an open
+  container page; the container list poll drops from 8 s to a 32 s
+  fallback. Sandbox Studio follows projects changed, started, stopped or
+  ended elsewhere and new log output (`studio.changed`, `studio.logs`)
+  instead of polling logs every 3 s. Terminal lists shells opened, closed or
+  ended in another window or device (`terminal.changed`). The desktop's
+  taskbar and Start follow the signed-in account's own changes.
 
 ### Planned
 

@@ -5246,3 +5246,58 @@ async fn mail_services_post_to_a_webhook_with_a_key() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["fetch"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn studio_projects_are_announced_to_their_owner() {
+    use rast::events::EventScope;
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/site"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let mut rx = server.state.events.subscribe();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Site", "folder": "/site", "mode": "static"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let events = drain_events(&mut rx, std::time::Duration::from_millis(300)).await;
+    let created = events
+        .iter()
+        .find(|e| e.kind == "studio.changed")
+        .expect("studio.changed on create");
+    assert_eq!(created.data["projectId"], id.as_str());
+    assert_eq!(created.data["reason"], "created");
+    assert_eq!(created.scope, EventScope::UserAndAdmin(admin.user_id));
+
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            &format!("/api/studio/projects/{id}"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let events = drain_events(&mut rx, std::time::Duration::from_millis(300)).await;
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "studio.changed" && e.data["reason"] == "deleted"));
+}

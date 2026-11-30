@@ -8,6 +8,7 @@
 import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
+import { debounceTask, getRealtime } from "../../core/realtime";
 import { askAi, canAskAi, fenced, tailOf } from "../../core/ask-ai";
 import { confirmDialog, copyText, errorMessage } from "../../core/ui";
 import { isBusy, mountShell, parseShellList, sandboxSummary, tabLabel, type ShellInfo, type ShellView } from "./shell";
@@ -114,7 +115,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     tab?.view?.focus();
   }
 
-  function addTab(session?: ShellInfo): Tab {
+  function addTab(session?: ShellInfo, detached = false): Tab {
     const label = h("span", { class: "term-tab-label" }, "…");
     const close = h("span", { class: "term-tab-close", title: "Close shell", ariaHidden: true }, iconSvg("close", 11));
     const button = h("button", { class: "term-tab", type: "button", role: "tab" }, h("span", { class: "term-tab-dot", ariaHidden: true }), label, close) as HTMLButtonElement;
@@ -143,7 +144,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     });
     tabs.push(tab);
     tabsEl.append(button);
-    tab.view = mountShell({ ctx, ...(session ? { session } : {}), onChange: () => updateTab(tab) });
+    tab.view = mountShell({ ctx, ...(session ? { session, detached } : {}), onChange: () => updateTab(tab) });
     stage.append(tab.view.el);
     updateTab(tab);
     return tab;
@@ -233,8 +234,26 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     try {
       const overview = await ctx.api.get<Overview>("/api/terminal");
       if (disposed || !overview.available) return;
+      const shells = parseShellList(overview.sessions);
       programs.clear();
-      for (const shell of parseShellList(overview.sessions)) programs.set(shell.id, shell.program);
+      for (const shell of shells) programs.set(shell.id, shell.program);
+      const open = new Set(shells.map((shell) => shell.id));
+      // Shells closed or ended elsewhere end here too.
+      for (const tab of tabs) {
+        const id = tab.view?.info?.id;
+        if (id && !open.has(id) && tab.view?.phase !== "ready" && tab.view?.phase !== "ended") tab.view?.markEnded();
+      }
+      // Shells another window or device opened show up as tabs (open there
+      // until chosen here). A shell this window is still starting has no id
+      // yet: the next listing places it.
+      if (!tabs.some((tab) => !tab.view?.info)) {
+        const shown = new Set(tabs.map((tab) => tab.view?.info?.id).filter(Boolean));
+        for (const shell of shells) {
+          if (shown.has(shell.id) || tabs.length >= max) continue;
+          addTab(shell, true);
+        }
+        empty.classList.toggle("hidden", tabs.length > 0);
+      }
       for (const tab of tabs) updateTab(tab);
     } catch {
       /* the next poll tries again */
@@ -319,8 +338,18 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
         newShell();
       }
     }
+    placed = true;
     pollTimer = window.setTimeout(() => void poll(), POLL_MS);
   }
+
+  // Shells opened, closed or ended in another window or on another device
+  // (and after a lost connection) list again here at once.
+  let placed = false;
+  const realtime = getRealtime(ctx.events);
+  const relist = debounceTask(() => {
+    if (placed && !disposed) void poll();
+  }, 250);
+  const stopRealtime = [realtime.on("terminal.changed", () => relist.run()), realtime.onResync(() => relist.run())];
 
   ctx.setTitle("Terminal");
   void load();
@@ -348,6 +377,8 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
   return {
     destroy() {
       disposed = true;
+      relist.cancel();
+      for (const stop of stopRealtime) stop();
       window.clearTimeout(pollTimer);
       window.clearTimeout(setupTimer);
       // Closing the window only detaches: the shells keep running.
