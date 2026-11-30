@@ -367,7 +367,7 @@ pub async fn set_settings(
 ) -> AppResult<Value> {
     let settings = settings.checked().map_err(AppError::bad_request)?;
     let detail = format!(
-        "ssh {}, {} failures within {} min, ban {} , never ban {}",
+        "ssh {}, {} failures within {} min, ban {}, never ban {}",
         if settings.ssh { "on" } else { "off" },
         settings.max_retry,
         settings.find_minutes,

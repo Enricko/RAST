@@ -9,11 +9,25 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.11.0] - 2026-11-30
+
 ### Added
 
 - **Control Panel → Security**, laid out like a NAS control panel: tabs
-  Security, Account, Firewall, Protection, Certificate and Advanced, each with
-  blue section headings and Reset / Apply at the bottom.
+  Security, Account, Firewall, iptables, fail2ban, Protection, Certificate
+  and Advanced, each with blue section headings and Reset / Apply at the
+  bottom.
   - *Security*: sign out browsers after a period without activity (logout
     timer, shared by every RAST tab of a browser), sign everyone out when RAST
     restarts, the web protections RAST always sends (CSRF, CSP, frame
@@ -24,12 +38,11 @@ this file by `scripts/changelog-section.sh`.
   - *Firewall*: turn ufw on or off (with a check of open ports first),
     firewall notifications, and the rule list with Create and Delete (ufw
     rules written through the root helper, checked word by word and audited);
-    blocked packets per hour with top sources and ports, open ports and who
-    can reach them, and the raw ufw / iptables / nftables output.
+    blocked packets per hour with top sources and ports, and open ports and
+    who can reach them.
   - *Protection*: Auto Block turns away an address after too many failed
     sign-ins within some minutes (for a number of days or for good), with an
-    allow list and a block list (addresses or networks); fail2ban jails with
-    Unban; failed SSH sign-ins.
+    allow list and a block list (addresses or networks).
   - *Certificate*: the SSL certificates of this server's domains as a list,
     each with its expiry date in its status colour and details under its
     chevron. Domains of RAST's address, Cloudflare Tunnel, nginx, Apache and
@@ -39,6 +52,7 @@ this file by `scripts/changelog-section.sh`.
     days, when it expires and when a check keeps failing.
   - *Advanced*: how the CPU stands against Spectre, Meltdown and their kin,
     and whether the kernel starts with `mitigations=off`.
+  - *iptables* and *fail2ban*: see below.
   Administrators also get a notification when the firewall or fail2ban stops,
   and when Auto Block blocks an address. Every tab follows changes live.
 - **Control Panel → Security → iptables**: every iptables rule as a table
@@ -64,6 +78,26 @@ this file by `scripts/changelog-section.sh`.
   network and signal, hardware and live traffic; Docker networks and
   container links folded away) and *Static Route* (IPv4 and IPv6 routing
   table). It looks again every 5 seconds while open.
+- **Backup → full-server rollback snapshot**: besides RAST's database and
+  configuration, a backup can hold the server itself (`/etc`, `/srv`,
+  `/opt`, `/usr/local`, `/var/www`, `/home`, `/root`, cron, the package and
+  service lists), Docker volumes and dumps of PostgreSQL, MySQL/MariaDB,
+  MongoDB and Redis found on the host. Archives use pigz and stay on one
+  file system. `sudo rast restore --from … --system --yes` brings the whole
+  server back, optionally re-importing the databases and reinstalling the
+  packages.
+- **Backup → off-site copies** to S3-compatible storage (Cloudflare R2, AWS
+  S3, Backblaze B2, MinIO), with the secret key stored encrypted; old
+  copies there can be pruned along with the local ones.
+- **Backup → Test restore**: restores an archive into a throwaway folder and
+  checks it (database integrity, server snapshot, Docker volumes, database
+  dumps) without touching the live server; a button on the toolbar and on
+  every archive.
+- **Backup retention** of 1 to 7 days: older backups are removed by
+  themselves.
+- **Required 2-factor authentication**: when it is required for
+  administrators or everyone, an account without 2FA is asked to set it up
+  right after signing in, before anything else opens.
 
 ### Changed
 
@@ -71,20 +105,16 @@ this file by `scripts/changelog-section.sh`.
   Panel → Profile, Network and Security (a "Live" mark shows the last look),
   Mail, Studio and Docker. Terminal opens by itself once it is turned on.
   Open dialogs (Recently turned away, Allow/Block List) update live too.
-- Control Panel → Security → Protection now holds Auto Block; fail2ban and
-  SSH sign-ins moved to their own fail2ban tab, the raw firewall output to
-  the iptables tab.
+- Control Panel → Settings shows the 2FA requirement and links to Security
+  → Account, where it is set.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Database schema v31 (migration 0031, backup retention days). Going back to
+  0.10.x needs the backup `rast update` makes before it.
+- The firewall, iptables and fail2ban pages, the one-click installs and
+  full-server snapshots work through the root helper: turn it on once with
+  `sudo rast terminal enable` if Terminal is off.
 
 ## [0.10.1] - 2026-11-30
 
