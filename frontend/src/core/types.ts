@@ -526,6 +526,7 @@ export interface BackupSchedule {
   timeOfDay: string;
   weekday: number;
   retentionCount: number;
+  retentionDays?: number;
   scopes: string[];
   lastRunAt: number | null;
   nextRunAt: number;

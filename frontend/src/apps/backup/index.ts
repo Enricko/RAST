@@ -139,7 +139,15 @@ const SCOPES: Array<{ id: string; label: string; description: string }> = [
     label: "Container apps",
     description: "Docker apps: Compose definitions, environment and bind data.",
   },
+  {
+    id: "system",
+    label: "Full server (OS rollback)",
+    description: "Entire server snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs, package & service lists) so you can roll back the whole server if compromised.",
+  },
 ];
+
+const MAX_FREE_RETENTION_DAYS = 7;
+const MAX_FREE_RETENTION_COUNT = 14;
 
 const FREQUENCIES: Array<{ value: BackupSchedule["frequency"]; label: string }> = [
   { value: "hourly", label: "Hourly" },
@@ -613,9 +621,15 @@ class BackupCenterApp {
       if (schedule.frequency === "weekly") {
         kv.append(h("dt", {}, "Weekday"), h("dd", {}, weekDayLabel(schedule.weekday)));
       }
+      const days = Math.min(MAX_FREE_RETENTION_DAYS, Math.max(1, schedule.retentionDays ?? MAX_FREE_RETENTION_DAYS));
       kv.append(
-        h("dt", {}, "Retention"),
-        h("dd", {}, `${schedule.retentionCount} archive(s)`),
+        h("dt", {}, "Auto-delete after"),
+        h(
+          "dd",
+          {},
+          h("span", {}, `${days} day${days === 1 ? "" : "s"} `),
+          h("span", { class: "small muted" }, `(max ${schedule.retentionCount} archive${schedule.retentionCount === 1 ? "" : "s"} · free limit: ${MAX_FREE_RETENTION_DAYS} days)`),
+        ),
         h("dt", {}, "Scopes"),
         h("dd", { class: "backup-scope-list" }, ...scopeBadges(schedule.scopes)),
         h("dt", {}, "Last run"),
@@ -1035,7 +1049,7 @@ class BackupCenterApp {
       this.ctx.toast.warning("Backup creation is not available on this server yet.");
       return;
     }
-    const selected = new Set<string>(["db"]);
+    const selected = new Set<string>(["db", "config", "system"]);
     const scopeRows = SCOPES.map((scope) => {
       const checkbox = h("input", { type: "checkbox", ariaLabel: scope.label });
       checkbox.checked = selected.has(scope.id);
@@ -1177,7 +1191,32 @@ class BackupCenterApp {
       if (index === current.weekday) option.selected = true;
       weekday.appendChild(option);
     });
-    const retention = h("input", { class: "input", type: "number", min: "1", max: "365", step: "1", value: String(current.retentionCount || 7) });
+    const currentDays = Math.min(MAX_FREE_RETENTION_DAYS, Math.max(1, current.retentionDays ?? MAX_FREE_RETENTION_DAYS));
+    const retentionDays = h("select", { class: "select", ariaLabel: "Keep backups for (days)" });
+    for (let d = 1; d <= MAX_FREE_RETENTION_DAYS; d++) {
+      const label =
+        d === 1
+          ? "1 day (minimal storage)"
+          : d === 3
+            ? "3 days (recommended for small disks)"
+            : d === MAX_FREE_RETENTION_DAYS
+              ? `${d} days (maximum on standard plan)`
+              : `${d} days`;
+      const opt = h("option", { value: String(d) }, label);
+      if (d === currentDays) opt.selected = true;
+      retentionDays.appendChild(opt);
+    }
+    const proOption = h("option", { value: "pro", disabled: true }, "14 / 30 / 90 days — Subscription Plan");
+    retentionDays.appendChild(proOption);
+
+    const retention = h("input", {
+      class: "input",
+      type: "number",
+      min: "1",
+      max: String(MAX_FREE_RETENTION_COUNT),
+      step: "1",
+      value: String(Math.min(MAX_FREE_RETENTION_COUNT, Math.max(1, current.retentionCount || 7))),
+    });
     const scopeChecks = SCOPES.map((scope) => {
       const checkbox = h("input", { type: "checkbox", ariaLabel: scope.label });
       checkbox.checked = current.scopes.includes(scope.id);
@@ -1190,7 +1229,7 @@ class BackupCenterApp {
     const markDirty = (): void => {
       this.scheduleEditorDirty = true;
     };
-    for (const control of [enabled, frequency, time, weekday, retention, ...scopeChecks.map((entry) => entry.checkbox)]) {
+    for (const control of [enabled, frequency, time, weekday, retentionDays, retention, ...scopeChecks.map((entry) => entry.checkbox)]) {
       control.addEventListener("change", markDirty);
       control.addEventListener("input", markDirty);
     }
@@ -1222,9 +1261,20 @@ class BackupCenterApp {
         h(
           "label",
           { class: "field" },
-          h("span", { class: "field-label" }, "Retention count"),
+          h("span", { class: "field-label" }, "Keep backups for"),
+          retentionDays,
+          h(
+            "span",
+            { class: "field-hint" },
+            "Backups older than this are deleted automatically to protect disk space. Free limit: max 7 days (longer retention requires a Subscription Plan).",
+          ),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          h("span", { class: "field-label" }, "Max archives kept"),
           retention,
-          h("span", { class: "field-hint" }, "Keep this many archives; older scheduled archives are pruned."),
+          h("span", { class: "field-hint" }, `1–${MAX_FREE_RETENTION_COUNT} archives cap (prevents hourly/manual runs from filling storage).`),
         ),
       ),
       h(
@@ -1247,7 +1297,7 @@ class BackupCenterApp {
       h(
         "div",
         { class: "backup-retention-note small muted" },
-        "Scheduled backups run server-side. This page shows the next scheduled run after saving; RAST never triggers an online restore from the browser.",
+        "Scheduled backups and automatic expiry run server-side. Saving a shorter retention window (e.g. 3 days) immediately purges older archives to free disk space. Need > 7 days retention? Upgrade to a Subscription Plan.",
       ),
       conflict,
       validation,
@@ -1276,9 +1326,14 @@ class BackupCenterApp {
               validation.textContent = "Select at least one scope.";
               return;
             }
+            const retentionDaysValue = Number(retentionDays.value);
+            if (!Number.isInteger(retentionDaysValue) || retentionDaysValue < 1 || retentionDaysValue > MAX_FREE_RETENTION_DAYS) {
+              validation.textContent = `Retention period must be between 1 and ${MAX_FREE_RETENTION_DAYS} days (longer retention requires a Subscription Plan).`;
+              return;
+            }
             const retentionValue = Number(retention.value);
-            if (!Number.isInteger(retentionValue) || retentionValue < 1 || retentionValue > 365) {
-              validation.textContent = "Retention must be a whole number between 1 and 365.";
+            if (!Number.isInteger(retentionValue) || retentionValue < 1 || retentionValue > MAX_FREE_RETENTION_COUNT) {
+              validation.textContent = `Max archives must be between 1 and ${MAX_FREE_RETENTION_COUNT}.`;
               return;
             }
             const timeValue = frequency.value === "hourly" ? normalizeTime(time.value || "00:00") : time.value;
@@ -1291,6 +1346,7 @@ class BackupCenterApp {
               frequency: frequency.value,
               timeOfDay: timeValue,
               weekday: Number(weekday.value),
+              retentionDays: retentionDaysValue,
               retentionCount: retentionValue,
               scopes,
             };
@@ -1317,10 +1373,11 @@ class BackupCenterApp {
       h(
         "ul",
         { class: "backup-help-list" },
-        h("li", {}, "After each scheduled run, RAST counts the scheduled archives for the schedule."),
-        h("li", {}, "Archives beyond the retention count are deleted oldest-first."),
-        h("li", {}, "Manual backups created with “Create backup” are never pruned automatically."),
-        h("li", {}, "The download, verify and restore-guide actions are always read-only and never modify the server."),
+        h("li", {}, "Choose how many days to keep snapshots (1–7 days on the standard plan, e.g. 3 days to save disk space)."),
+        h("li", {}, "Archives older than your retention window—or exceeding the max archive cap—are deleted automatically."),
+        h("li", {}, "Retention longer than 7 days (14 / 30 / 90+ days) is reserved for Subscription Plans."),
+        h("li", {}, "Enable the “Full server (OS rollback)” scope to capture /etc, /var/www, /opt, /usr/local, /srv, /root, /home and crontabs so the entire server can be rolled back if compromised."),
+        h("li", {}, "Download, Verify, Test restore and Restore guide are strictly non-destructive and never modify live data."),
       ),
       h("p", { class: "small muted" }, "Keep at least two archives and copy important ones off the server."),
     );

@@ -66,8 +66,8 @@ enum Command {
         /// Output directory (default: <data_dir>/backups)
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// Comma separated scopes: db,config,users,apps (default: db,config)
-        #[arg(long, value_name = "SCOPES", default_value = "db,config")]
+        /// Comma separated scopes: db,config,users,apps,system (default: db,config,system)
+        #[arg(long, value_name = "SCOPES", default_value = "db,config,system")]
         scope: String,
         /// Free-form note stored with the backup
         #[arg(long, value_name = "TEXT", default_value = "")]
@@ -107,7 +107,7 @@ enum Command {
         #[command(subcommand)]
         cmd: TerminalCommand,
     },
-    /// Restore a database from a backup archive (offline operation)
+    /// Restore database (and optionally full server snapshot) from a backup archive (offline)
     Restore {
         /// Backup archive produced by `rast backup`
         #[arg(long, value_name = "FILE")]
@@ -115,6 +115,9 @@ enum Command {
         /// Verify the archive without changing anything
         #[arg(long)]
         dry_run: bool,
+        /// Also restore the full server snapshot (system/server.tar.gz) back onto / (requires root)
+        #[arg(long)]
+        system: bool,
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
@@ -496,7 +499,12 @@ async fn run(
                     println!("{}", serde_json::to_string_pretty(&meta)?);
                     Ok(ExitCode::SUCCESS)
                 }
-                Command::Restore { from, dry_run, yes } => restore(cfg, from, dry_run, yes).await,
+                Command::Restore {
+                    from,
+                    dry_run,
+                    system,
+                    yes,
+                } => restore(cfg, from, dry_run, system, yes).await,
                 Command::Update { version, check } => {
                     rast::update::run(cfg, version.as_deref(), check).await
                 }
@@ -1407,25 +1415,35 @@ async fn restore(
     cfg: Config,
     from: PathBuf,
     dry_run: bool,
+    system: bool,
     yes: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if !from.exists() {
         return Err(format!("backup archive {} not found", from.display()).into());
     }
-    let info = backup::verify(&from).await?;
+    let info = if dry_run {
+        backup::test_restore(&from).await?
+    } else {
+        backup::verify(&from).await?
+    };
     println!("{}", serde_json::to_string_pretty(&info)?);
     if dry_run {
-        println!("\ndry run: no changes made");
+        println!("\ndry run (sandboxed test restore): no live changes made");
         return Ok(ExitCode::SUCCESS);
     }
     if !yes {
         eprintln!(
-            "\nRestoring replaces the live database. Stop rast.service first, then re-run with --yes."
+            "\nRestoring replaces the live database{}. Stop rast.service first, then re-run with --yes.",
+            if system { " and extracts system/server.tar.gz onto /" } else { "" }
         );
         return Ok(ExitCode::FAILURE);
     }
     let restored = backup::restore_database(&cfg, &from).await?;
     println!("{}", serde_json::to_string_pretty(&restored)?);
+    if system {
+        let sys_restored = backup::restore_system_snapshot(&cfg, &from).await?;
+        println!("{}", serde_json::to_string_pretty(&sys_restored)?);
+    }
     Ok(ExitCode::SUCCESS)
 }
 

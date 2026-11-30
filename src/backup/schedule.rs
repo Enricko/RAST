@@ -28,6 +28,7 @@ pub struct Schedule {
     pub time_of_day: String,
     pub weekday: i64,
     pub retention_count: i64,
+    pub retention_days: i64,
     pub scopes: Vec<String>,
     pub last_run_at: Option<i64>,
     pub next_run_at: i64,
@@ -54,6 +55,10 @@ impl Schedule {
             time_of_day: row.get("time_of_day"),
             weekday: row.get("weekday"),
             retention_count: row.get("retention_count"),
+            retention_days: row
+                .try_get::<i64, _>("retention_days")
+                .unwrap_or(backup::DEFAULT_RETENTION_DAYS)
+                .clamp(1, backup::MAX_FREE_RETENTION_DAYS),
             scopes,
             last_run_at: row.get("last_run_at"),
             next_run_at: row.get("next_run_at"),
@@ -132,7 +137,7 @@ pub fn compute_next_run(frequency: &str, time_of_day: &str, weekday: i64, from_m
 /// Load all schedules.
 pub async fn list(pool: &SqlitePool) -> AppResult<Vec<Schedule>> {
     let rows = sqlx::query(
-        "SELECT id, enabled, frequency, time_of_day, weekday, retention_count, scopes, last_run_at, next_run_at
+        "SELECT id, enabled, frequency, time_of_day, weekday, retention_count, retention_days, scopes, last_run_at, next_run_at
          FROM backup_schedules ORDER BY id ASC",
     )
     .fetch_all(pool)
@@ -141,13 +146,16 @@ pub async fn list(pool: &SqlitePool) -> AppResult<Vec<Schedule>> {
 }
 
 /// Validate a schedule payload and return normalised values.
+pub type ValidatedSchedule = (String, String, i64, i64, i64, Vec<String>);
+
 pub fn validate(
     frequency: &str,
     time_of_day: &str,
     weekday: i64,
     retention: i64,
+    retention_days: i64,
     scopes: &[String],
-) -> Result<(String, String, i64, i64, Vec<String>), String> {
+) -> Result<ValidatedSchedule, String> {
     if !["hourly", "daily", "weekly"].contains(&frequency) {
         return Err("frequency must be hourly, daily or weekly".into());
     }
@@ -156,8 +164,17 @@ pub fn validate(
     if !(0..=6).contains(&weekday) {
         return Err("weekday must be between 0 (Sunday) and 6 (Saturday)".into());
     }
-    if !(1..=365).contains(&retention) {
-        return Err("retentionCount must be between 1 and 365".into());
+    if !(1..=backup::MAX_FREE_RETENTION_DAYS).contains(&retention_days) {
+        return Err(format!(
+            "retentionDays must be between 1 and {} days (longer retention requires a subscription plan)",
+            backup::MAX_FREE_RETENTION_DAYS
+        ));
+    }
+    if !(1..=backup::MAX_FREE_RETENTION_COUNT).contains(&retention) {
+        return Err(format!(
+            "retentionCount must be between 1 and {} archives on the standard plan",
+            backup::MAX_FREE_RETENTION_COUNT
+        ));
     }
     let scopes = backup::normalize_scopes(scopes).map_err(|e| e.public_message())?;
     Ok((
@@ -165,6 +182,7 @@ pub fn validate(
         normalized_time,
         weekday,
         retention,
+        retention_days,
         scopes,
     ))
 }
@@ -191,6 +209,24 @@ async fn tick(
 ) -> AppResult<()> {
     let schedules = list(pool).await?;
     let now = db::now_ms();
+
+    // Always enforce age-based retention (e.g. 3 days, max 7 days) so old
+    // backups are purged automatically even when scheduled runs are disabled.
+    if let Some(primary) = schedules.first() {
+        let removed = backup::prune_retention_policy(
+            cfg,
+            pool,
+            primary.retention_days,
+            primary.retention_count,
+        )
+        .await?;
+        if !removed.is_empty() {
+            events.publish_admin(
+                "backup.changed",
+                json!({"reason": "pruned", "removed": removed.len()}),
+            );
+        }
+    }
     for schedule in schedules {
         if !schedule.enabled {
             continue;
@@ -233,6 +269,7 @@ async fn tick(
         let db = pool.clone();
         let scopes = schedule.scopes.clone();
         let retention = schedule.retention_count;
+        let retention_days = schedule.retention_days;
         let events = events.clone();
         let note = format!("scheduled {} backup", schedule.frequency);
         let spec = JobSpec::new("backup.scheduled", move |ctx| async move {
@@ -254,7 +291,8 @@ async fn tick(
                 backup::create(&cfg, Some(&db), &scopes, &note, None, Some(progress)).await?;
             drop(tx);
             let _ = progress_task.await;
-            let removed = backup::prune_retention(&cfg, &db, retention).await?;
+            let removed =
+                backup::prune_retention_policy(&cfg, &db, retention_days, retention).await?;
             events.publish(
                 "backup.done",
                 json!({"file": result.file_name, "removed": removed.len()}),
@@ -277,8 +315,8 @@ pub async fn ensure_default(pool: &SqlitePool) -> AppResult<()> {
     if count == 0 {
         let next = compute_next_run("daily", "03:00", 0, db::now_ms());
         sqlx::query(
-            "INSERT INTO backup_schedules (enabled, frequency, time_of_day, weekday, retention_count, scopes, next_run_at)
-             VALUES (0, 'daily', '03:00', 0, 7, '[\"db\",\"config\"]', ?)",
+            "INSERT INTO backup_schedules (enabled, frequency, time_of_day, weekday, retention_count, retention_days, scopes, next_run_at)
+             VALUES (0, 'daily', '03:00', 0, 7, 7, '[\"db\",\"config\",\"system\"]', ?)",
         )
         .bind(next)
         .execute(pool)
@@ -329,11 +367,13 @@ mod tests {
 
     #[test]
     fn validation_rejects_bad_input() {
-        assert!(validate("never", "03:00", 0, 7, &[]).is_err());
-        assert!(validate("daily", "03:00", 9, 7, &[]).is_err());
-        assert!(validate("daily", "03:00", 0, 0, &[]).is_err());
-        assert!(validate("daily", "03:00", 0, 7, &["bogus".into()]).is_err());
-        assert!(validate("daily", "03:00", 0, 7, &["db".into()]).is_ok());
+        assert!(validate("never", "03:00", 0, 7, 7, &[]).is_err());
+        assert!(validate("daily", "03:00", 9, 7, 7, &[]).is_err());
+        assert!(validate("daily", "03:00", 0, 0, 7, &[]).is_err());
+        assert!(validate("daily", "03:00", 0, 7, 0, &["db".into()]).is_err());
+        assert!(validate("daily", "03:00", 0, 7, 8, &["db".into()]).is_err());
+        assert!(validate("daily", "03:00", 0, 7, 7, &["bogus".into()]).is_err());
+        assert!(validate("daily", "03:00", 0, 7, 3, &["db".into(), "system".into()]).is_ok());
     }
 
     #[tokio::test]

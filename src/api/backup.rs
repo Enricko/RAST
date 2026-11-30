@@ -137,6 +137,7 @@ pub async fn list_backups(
         })
         .collect();
     let schedule = schedule::list(&state.db).await?;
+    let retention_days = backup::active_retention_days(&state.db).await;
     Ok(Json(json!({
         "items": items,
         "page": page,
@@ -147,6 +148,13 @@ pub async fn list_backups(
             "description": backup::scope_description(scope),
         })),
         "schedule": schedule.first(),
+        "limits": {
+            "plan": "standard",
+            "retentionDays": retention_days,
+            "maxRetentionDays": backup::MAX_FREE_RETENTION_DAYS,
+            "maxRetentionCount": backup::MAX_FREE_RETENTION_COUNT,
+            "extendedRetentionRequiresSubscription": true,
+        },
     })))
 }
 
@@ -176,7 +184,9 @@ pub async fn create_backup(
     let retention = db::get_setting(&db, "backupRetentionCount")
         .await
         .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(7);
+        .unwrap_or(7)
+        .clamp(1, backup::MAX_FREE_RETENTION_COUNT);
+    let retention_days = backup::active_retention_days(&db).await;
     let scopes_for_job = scopes.clone();
     let note_for_job = note.clone();
     let spec = JobSpec::new("backup", move |ctx| async move {
@@ -205,7 +215,7 @@ pub async fn create_backup(
         .await?;
         drop(tx);
         let _ = progress_task.await;
-        backup::prune_retention(&cfg, &db, retention).await?;
+        backup::prune_retention_policy(&cfg, &db, retention_days, retention).await?;
         serde_json::to_value(result)
             .map_err(|e| AppError::internal(format!("cannot serialise result: {e}")))
     })
@@ -233,7 +243,15 @@ pub async fn create_backup(
 pub async fn get_schedule(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     access::app_surface(&state.db, &state, &user, "backup").await?;
     let schedules = schedule::list(&state.db).await?;
-    Ok(Json(json!({"schedule": schedules.first()})))
+    Ok(Json(json!({
+        "schedule": schedules.first(),
+        "limits": {
+            "plan": "standard",
+            "maxRetentionDays": backup::MAX_FREE_RETENTION_DAYS,
+            "maxRetentionCount": backup::MAX_FREE_RETENTION_COUNT,
+            "extendedRetentionRequiresSubscription": true,
+        },
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,9 +262,20 @@ pub struct UpdateScheduleRequest {
     pub time_of_day: String,
     #[serde(default)]
     pub weekday: i64,
+    #[serde(default = "default_retention_count")]
     pub retention_count: i64,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: i64,
     #[serde(default)]
     pub scopes: Vec<String>,
+}
+
+fn default_retention_count() -> i64 {
+    backup::DEFAULT_RETENTION_DAYS
+}
+
+fn default_retention_days() -> i64 {
+    backup::DEFAULT_RETENTION_DAYS
 }
 
 /// PUT /api/backups/schedule
@@ -255,11 +284,12 @@ pub async fn update_schedule(
     admin: AdminUser,
     Json(body): Json<UpdateScheduleRequest>,
 ) -> AppResult<Json<Value>> {
-    let (frequency, time_of_day, weekday, retention, scopes) = schedule::validate(
+    let (frequency, time_of_day, weekday, retention, retention_days, scopes) = schedule::validate(
         &body.frequency,
         &body.time_of_day,
         body.weekday,
         body.retention_count,
+        body.retention_days,
         &body.scopes,
     )
     .map_err(AppError::bad_request)?;
@@ -274,13 +304,14 @@ pub async fn update_schedule(
         Some(id) => {
             sqlx::query(
                 "UPDATE backup_schedules SET enabled = ?, frequency = ?, time_of_day = ?, weekday = ?,
-                        retention_count = ?, scopes = ?, next_run_at = ? WHERE id = ?",
+                        retention_count = ?, retention_days = ?, scopes = ?, next_run_at = ? WHERE id = ?",
             )
             .bind(if body.enabled { 1 } else { 0 })
             .bind(&frequency)
             .bind(&time_of_day)
             .bind(weekday)
             .bind(retention)
+            .bind(retention_days)
             .bind(&scopes_json)
             .bind(next)
             .bind(id)
@@ -289,14 +320,15 @@ pub async fn update_schedule(
         }
         None => {
             sqlx::query(
-                "INSERT INTO backup_schedules (enabled, frequency, time_of_day, weekday, retention_count, scopes, next_run_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO backup_schedules (enabled, frequency, time_of_day, weekday, retention_count, retention_days, scopes, next_run_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(if body.enabled { 1 } else { 0 })
             .bind(&frequency)
             .bind(&time_of_day)
             .bind(weekday)
             .bind(retention)
+            .bind(retention_days)
             .bind(&scopes_json)
             .bind(next)
             .execute(&state.db)
@@ -304,9 +336,20 @@ pub async fn update_schedule(
         }
     }
     db::set_setting(&state.db, "backupRetentionCount", &retention.to_string()).await?;
-    state
-        .events
-        .publish_admin("backup.changed", json!({"reason": "schedule"}));
+    db::set_setting(
+        &state.db,
+        "backupRetentionDays",
+        &retention_days.to_string(),
+    )
+    .await?;
+
+    // Immediately purge backups older than the newly configured retention window.
+    let removed =
+        backup::prune_retention_policy(&state.config, &state.db, retention_days, retention).await?;
+    state.events.publish_admin(
+        "backup.changed",
+        json!({"reason": "schedule", "pruned": removed.len()}),
+    );
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -314,7 +357,11 @@ pub async fn update_schedule(
             .actor(&admin.0)
             .object("schedule", frequency.clone())
             .success()
-            .detail(format!("enabled={}, retention={retention}", body.enabled)),
+            .detail(format!(
+                "enabled={}, retentionDays={retention_days}, retentionCount={retention}, pruned={}",
+                body.enabled,
+                removed.len()
+            )),
     )
     .await;
     get_schedule(State(state), admin.0).await
@@ -517,8 +564,10 @@ pub async fn restore_guide(
              "detail": "The database is replaced offline so no writes can race the restore."},
             {"title": "Check the archive", "command": format!("sudo -u rast rast restore --from {} --dry-run", archive.display()),
              "detail": "Verifies checksums, the manifest and SQLite integrity before touching anything."},
-            {"title": "Restore the database", "command": format!("sudo -u rast rast restore --from {} --yes", archive.display()),
+            {"title": "Restore the RAST database", "command": format!("sudo -u rast rast restore --from {} --yes", archive.display()),
              "detail": "The previous database is preserved under /var/lib/rast/backups/pre-restore-*."},
+            {"title": "Full server rollback (for archives with the system scope / hack recovery)", "command": format!("sudo rast restore --from {} --system --yes && sudo systemctl daemon-reload", archive.display()),
+             "detail": "Restores the full server snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs) back onto / to roll back after compromise or misconfiguration. Reboot afterwards to reload all services cleanly."},
             {"title": "Restart and verify", "command": "sudo systemctl start rast.service && rast status",
              "detail": "Sign in and check File Station, users and Activity Logs."},
             {"title": "Restore user files (optional)", "command": format!(
