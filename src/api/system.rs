@@ -11,12 +11,18 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 
-use crate::{auth::AdminUser, db, error::AppResult, state::AppState};
+use crate::{
+    auth::{AdminUser, AuthUser},
+    db,
+    error::AppResult,
+    state::AppState,
+};
 
 pub fn protected_routes() -> Router<AppState> {
     Router::new()
         .route("/api/system/info", get(system_info))
         .route("/api/system/components", get(components))
+        .route("/api/system/summary", get(system_summary))
 }
 
 /// GET /healthz — minimal liveness probe for reverse proxies/monitoring.
@@ -246,10 +252,10 @@ pub async fn system_info(
 }
 
 /// GET /api/system/components — health of internal components.
-pub async fn components(
-    State(state): State<AppState>,
-    _admin: AdminUser,
-) -> AppResult<Json<Value>> {
+/// Administrators see filesystem paths, DB ping details and global running jobs;
+/// regular accounts see component health statuses and only their own running jobs.
+pub async fn components(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    let is_admin = user.is_admin();
     let db_ok = sqlx::query("SELECT 1").fetch_one(&state.db).await.is_ok();
     let db_latency_ms = {
         let start = std::time::Instant::now();
@@ -261,30 +267,92 @@ pub async fn components(
             .map(|m| !m.permissions().readonly())
             .unwrap_or(false);
     let data_ok = state.config.data_dir.is_dir();
-    let monitor = state.monitor.latest();
+    let monitor = if is_admin {
+        state.monitor.latest()
+    } else {
+        None
+    };
     let monitor_fresh = state.monitor.is_fresh();
     let docker = state.docker.status().await;
-    let jobs_running: i64 =
+    let jobs_running: i64 = if is_admin {
         sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status = 'running'")
             .fetch_one(&state.db)
             .await
-            .unwrap_or(0);
+            .unwrap_or(0)
+    } else {
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status = 'running' AND user_id = ?")
+            .bind(user.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0)
+    };
+
+    let storage_detail = if is_admin {
+        state.config.storage_dir.display().to_string()
+    } else if storage_ok {
+        "available".to_string()
+    } else {
+        "unavailable".to_string()
+    };
+    let data_detail = if is_admin {
+        state.config.data_dir.display().to_string()
+    } else if data_ok {
+        "available".to_string()
+    } else {
+        "unavailable".to_string()
+    };
+    let docker_detail = if is_admin {
+        docker
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("optional")
+            .to_string()
+    } else if state.docker.enabled {
+        "enabled".to_string()
+    } else {
+        "disabled".to_string()
+    };
 
     Ok(Json(json!({
         "components": [
             {"id": "database", "name": "Database", "status": if db_ok { "ok" } else { "error" },
-             "detail": format!("SQLite, {db_latency_ms} ms ping")},
+             "detail": if is_admin { format!("SQLite, {db_latency_ms} ms ping") } else if db_ok { "healthy".to_string() } else { "unavailable".to_string() }},
             {"id": "storage", "name": "Storage", "status": if storage_ok { "ok" } else { "error" },
-             "detail": state.config.storage_dir.display().to_string()},
+             "detail": storage_detail},
             {"id": "data", "name": "Data directory", "status": if data_ok { "ok" } else { "error" },
-             "detail": state.config.data_dir.display().to_string()},
+             "detail": data_detail},
             {"id": "monitor", "name": "Resource monitor", "status": if monitor_fresh { "ok" } else { "warning" },
              "detail": if monitor_fresh { "sampling".to_string() } else { "no recent samples".to_string() },
              "latest": monitor},
             {"id": "docker", "name": "Docker worker", "status": if state.docker.enabled { "ok" } else { "disabled" },
-             "detail": docker.get("reason").and_then(|v| v.as_str()).unwrap_or("optional").to_string()},
+             "detail": docker_detail},
         ],
         "jobsRunning": jobs_running,
+        "serverTime": db::now_ms(),
+    })))
+}
+
+/// GET /api/system/summary — safe basic system summary for any signed-in user
+/// (Control Panel → Components read-only view). Never exposes server paths,
+/// bind/proxy config, user/admin counts or database file sizes.
+pub async fn system_summary(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> AppResult<Json<Value>> {
+    Ok(Json(json!({
+        "product": crate::NAME,
+        "description": crate::DESCRIPTION,
+        "version": crate::VERSION,
+        "host": {
+            "os": os_pretty_name(),
+            "arch": std::env::consts::ARCH,
+            "cpuCount": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            "uptimeSecs": uptime_secs(),
+        },
+        "server": {
+            "startedAt": state.started_at,
+            "dockerEnabled": state.config.docker_enabled,
+        },
         "serverTime": db::now_ms(),
     })))
 }

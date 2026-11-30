@@ -8,7 +8,7 @@
 import "../mail/mail.css";
 
 import { apiErrorMessage } from "../../core/api";
-import { card, codeValue, copyButton, segmented, switchControl } from "../../core/components";
+import { badge, card, codeValue, copyButton, segmented, switchControl } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatCount, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
@@ -155,7 +155,168 @@ const SECURITY_OPTIONS: Array<[Security, string]> = [
 
 type TileState = "ok" | "off" | "warn";
 
+interface UserMailOverview {
+  domain: string | null;
+  addresses: Array<{
+    id: number;
+    address: string;
+    kind: "personal" | "shared";
+    name: string;
+    counts?: { inbox?: number; spam?: number; drafts?: number };
+  }>;
+  sending: boolean;
+  receiving: boolean;
+  maxMessage: number;
+}
+
+async function renderUserMailTab(tab: TabRenderContext): Promise<() => void> {
+  const { ctx, host, actions } = tab;
+  host.replaceChildren();
+  actions.replaceChildren();
+
+  let disposed = false;
+  let loadToken = 0;
+
+  const content = h("div", { class: "cp-grid" });
+  host.append(
+    pageIntro(
+      "Your mail",
+      "Read-only status of your personal and shared email addresses. Mail server settings are managed by administrators.",
+    ),
+    content,
+  );
+
+  async function load(silent = false): Promise<void> {
+    const token = ++loadToken;
+    if (!silent) {
+      content.replaceChildren(
+        h("div", { class: "loading-block cp-span-2" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading mail status…")),
+      );
+    }
+    try {
+      const overview = await ctx.api.get<UserMailOverview>("/api/mail");
+      if (disposed || token !== loadToken) return;
+
+      const canOpenMail = ctx.store.get().permissions?.apps?.mail?.allowed !== false;
+      actions.replaceChildren();
+      if (canOpenMail) {
+        actions.appendChild(
+          h(
+            "button",
+            { class: "btn btn-sm", type: "button", onClick: () => ctx.openApp("mail") },
+            iconSvg("mail", 15),
+            "Open Mail",
+          ),
+        );
+      }
+
+      const addressBody: Array<Node> = [];
+      if (!overview.domain) {
+        addressBody.push(
+          h("div", { class: "muted small" }, "No mail domain is configured yet. An administrator sets up the domain in Control Panel → Mail."),
+        );
+      } else if (overview.addresses.length === 0) {
+        addressBody.push(h("div", { class: "muted small" }, "No email addresses are assigned to your account."));
+      } else {
+        const tbody = h("tbody");
+        for (const item of overview.addresses) {
+          const unread = item.counts?.inbox ?? 0;
+          tbody.appendChild(
+            h(
+              "tr",
+              {},
+              h("td", { class: "mono small" }, item.address),
+              h("td", {}, badge(item.kind === "shared" ? "Shared" : "Personal", item.kind === "shared" ? "info" : "neutral")),
+              h("td", { class: "num small muted" }, unread > 0 ? `${unread} unread` : "—"),
+              h("td", { class: "actions-col" }, copyButton(item.address, `Copy ${item.address}`)),
+            ),
+          );
+        }
+        addressBody.push(
+          h(
+            "div",
+            { class: "table-wrap" },
+            h(
+              "table",
+              { class: "table" },
+              h("thead", {}, h("tr", {}, h("th", {}, "Address"), h("th", {}, "Type"), h("th", { class: "num" }, "Inbox"), h("th", { class: "actions-col" }, ""))),
+              tbody,
+            ),
+          ),
+        );
+      }
+
+      content.replaceChildren(
+        card({
+          title: "Service status",
+          subtitle: overview.domain ? `Domain: ${overview.domain}` : "Domain not configured",
+          actions: badge("Read-only", "neutral"),
+          children: [
+            h(
+              "div",
+              { class: "stat-row" },
+              h(
+                "div",
+                { class: "stat-inline" },
+                h("div", { class: "stat-label" }, "Receiving"),
+                h("div", { class: "stat-value-sm" }, overview.receiving ? "Active" : "Not configured"),
+              ),
+              h(
+                "div",
+                { class: "stat-inline" },
+                h("div", { class: "stat-label" }, "Sending"),
+                h("div", { class: "stat-value-sm" }, overview.sending ? "Active" : "Disabled"),
+              ),
+              h(
+                "div",
+                { class: "stat-inline" },
+                h("div", { class: "stat-label" }, "Addresses"),
+                h("div", { class: "stat-value-sm" }, String(overview.addresses.length)),
+              ),
+            ),
+          ],
+        }),
+        card({
+          title: "Your addresses",
+          subtitle: "Personal address and shared mailboxes you can access",
+          children: addressBody,
+        }),
+      );
+    } catch (error) {
+      if (disposed || token !== loadToken) return;
+      const forbidden = Boolean(error && typeof error === "object" && "status" in error && (error as { status: number }).status === 403);
+      content.replaceChildren(
+        h(
+          "div",
+          { class: forbidden ? "empty-state cp-span-2" : "error-state cp-span-2" },
+          h("div", { class: forbidden ? "empty-title" : "error-title" }, forbidden ? "Mail access is restricted" : "Could not load mail status"),
+          h("div", { class: forbidden ? "empty-detail" : "error-detail" }, forbidden ? "Your account does not have permission to use Mail." : apiErrorMessage(error)),
+          forbidden ? null : h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
+        ),
+      );
+    }
+  }
+
+  await load();
+  const realtime = getRealtime(ctx.events);
+  const refresh = debounceTask(() => void load(true), 300);
+  const stops = [
+    realtime.on("mail.changed", () => refresh.run()),
+    realtime.on("access.changed", () => refresh.run()),
+    realtime.on("group.changed", () => refresh.run()),
+    realtime.onResync(() => refresh.run()),
+  ];
+  return () => {
+    disposed = true;
+    refresh.cancel();
+    for (const stop of stops) stop();
+  };
+}
+
 export async function renderMailTab(tab: TabRenderContext): Promise<(() => void) | void> {
+  if (!tab.ctx.store.isAdmin()) {
+    return renderUserMailTab(tab);
+  }
   const { ctx, host, actions } = tab;
   host.replaceChildren();
   actions.replaceChildren();

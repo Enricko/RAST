@@ -20,6 +20,7 @@ import { renderUsersTab } from "./users";
 interface TabDefinition {
   id: string;
   label: string;
+  userLabel?: string;
   icon: string;
   adminOnly: boolean;
   render: TabRenderer;
@@ -28,11 +29,11 @@ interface TabDefinition {
 const TABS: TabDefinition[] = [
   { id: "profile", label: "Profile", icon: "user", adminOnly: false, render: renderProfileTab },
   { id: "appearance", label: "Appearance", icon: "wallpaper", adminOnly: false, render: renderAppearanceTab },
-  { id: "users", label: "Users & Groups", icon: "users", adminOnly: true, render: renderUsersTab },
-  { id: "shares", label: "Shared folders", icon: "share", adminOnly: true, render: renderSharesTab },
-  { id: "storage", label: "Storage", icon: "disk", adminOnly: true, render: renderStorageTab },
-  { id: "mail", label: "Mail", icon: "mail", adminOnly: true, render: renderMailTab },
-  { id: "components", label: "Components", icon: "activity", adminOnly: true, render: renderComponentsTab },
+  { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", adminOnly: false, render: renderUsersTab },
+  { id: "shares", label: "Shared folders", icon: "share", adminOnly: false, render: renderSharesTab },
+  { id: "storage", label: "Storage", icon: "disk", adminOnly: false, render: renderStorageTab },
+  { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
+  { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },
   { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
   { id: "settings", label: "Settings", icon: "settings", adminOnly: true, render: renderSettingsTab },
 ];
@@ -69,7 +70,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
       h(
         "div",
         { class: "cp-nav-note small faint" },
-        "Administrator sections are hidden for this account.",
+        "System settings and updates require an administrator.",
       ),
     );
   }
@@ -86,13 +87,14 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     navList.replaceChildren();
     for (const [index, tab] of tabs.entries()) {
       const activeTab = tab.id === active;
+      const label = !isAdmin && tab.userLabel ? tab.userLabel : tab.label;
       const button = h(
         "button",
         {
           class: `cp-nav-item${activeTab ? " is-active" : ""}`,
           type: "button",
           // Tooltip for the narrow-window icon rail (the label stays the accessible name).
-          title: tab.label,
+          title: label,
           role: "tab",
           ariaSelected: activeTab,
           tabIndex: activeTab ? 0 : -1,
@@ -109,7 +111,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
           },
         },
         h("span", { class: "cp-nav-icon" }, iconSvg(tab.icon, 17)),
-        h("span", { class: "cp-nav-label" }, tab.label),
+        h("span", { class: "cp-nav-label" }, label),
       );
       navList.appendChild(button);
     }
@@ -124,10 +126,11 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   async function selectTab(tabId: string): Promise<void> {
     const tab = tabs.find((candidate) => candidate.id === tabId);
     if (!tab) return;
+    const label = !isAdmin && tab.userLabel ? tab.userLabel : tab.label;
     active = tab.id;
     ctx.saveState({ tab: tab.id });
     renderNav();
-    setHeader(tab.label, tabDescription(tab.id));
+    setHeader(label, tabDescription(tab.id, isAdmin));
     headerActions.replaceChildren();
     content.replaceChildren();
     cleanup?.();
@@ -171,18 +174,34 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   });
 }
 
-function tabDescription(tabId: string): string {
+function tabDescription(tabId: string, isAdmin: boolean): string {
   switch (tabId) {
     case "profile":
       return "Your account, password, appearance and active sessions";
+    case "appearance":
+      return "Theme, wallpaper, desktop layout and pinned apps";
     case "users":
-      return "Accounts, groups, quotas, sign-in activity and access rules";
+      return isAdmin
+        ? "Accounts, groups, quotas, sign-in activity and access rules"
+        : "Your group memberships and effective application access (read-only)";
     case "shares":
-      return "Shared folders and access permissions";
+      return isAdmin
+        ? "Shared folders and access permissions"
+        : "Shared folders available to your account (read-only)";
     case "storage":
-      return "Storage locations, capacity and per-user usage";
+      return isAdmin
+        ? "Storage locations, capacity and per-user usage"
+        : "Your storage quota and space usage (read-only)";
+    case "mail":
+      return isAdmin
+        ? "Mail domain, receiving, sending, DNS and addresses"
+        : "Your email addresses and mail service status (read-only)";
     case "components":
-      return "System health, host resources and database";
+      return isAdmin
+        ? "System health, host resources and database"
+        : "System status and basic server information (read-only)";
+    case "update":
+      return "RAST version and updates";
     case "settings":
       return "Server-wide preferences and read-only configuration";
     default:

@@ -5301,3 +5301,106 @@ async fn studio_projects_are_announced_to_their_owner() {
         .iter()
         .any(|e| e.kind == "studio.changed" && e.data["reason"] == "deleted"));
 }
+
+#[tokio::test]
+async fn control_panel_is_always_available_to_users_with_restricted_endpoints() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+
+    // Group or direct rule attempting to deny Control Panel is rejected.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({
+                "name": "NoControlPanel",
+                "appRules": [{"appId": "controlpanel", "rule": "none"}]
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", alice.user_id),
+            Some(json!({
+                "folderRules": [],
+                "appRules": [{"appId": "controlpanel", "rule": "none"}]
+            })),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Even if a legacy DB row denied controlpanel, app_access keeps it allowed.
+    sqlx::query(
+        "INSERT INTO user_app_rules (user_id, app_id, rule) VALUES (?, 'controlpanel', 'none')",
+    )
+    .bind(alice.user_id)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    rast::access::bump_generation();
+
+    let (status, _, me) = server
+        .request("GET", "/api/auth/me", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["permissions"]["apps"]["controlpanel"]["allowed"], true);
+
+    // Non-admin can read safe basic system summary and redacted component health.
+    let (status, _, summary) = server
+        .request("GET", "/api/system/summary", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["product"], "RAST");
+    assert!(summary.get("database").is_none());
+    assert!(summary.get("counts").is_none());
+    assert!(summary["server"].get("dataDir").is_none());
+    assert!(summary["server"].get("storageDir").is_none());
+
+    let (status, _, comps) = server
+        .request("GET", "/api/system/components", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{comps}");
+    let storage_comp = comps["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "storage")
+        .unwrap();
+    assert!(
+        !storage_comp["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&server.state.config.storage_dir.display().to_string()),
+        "non-admin must not see raw server paths: {storage_comp}"
+    );
+
+    // Admin-only Control Panel endpoints remain strictly forbidden to regular users.
+    for (method, path) in [
+        ("GET", "/api/system/info"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/settings/storage"),
+        ("GET", "/api/users"),
+        ("GET", "/api/groups"),
+        ("GET", "/api/shares"),
+        ("GET", "/api/system/update"),
+        ("GET", "/api/mail/admin"),
+    ] {
+        let (status, _, _) = server.request(method, path, None, alice.headers()).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "non-admin must stay forbidden from {method} {path}"
+        );
+    }
+}

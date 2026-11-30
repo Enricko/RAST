@@ -29,6 +29,7 @@ import type {
 import {
   APP_RULE_OPTIONS,
   FOLDER_RULE_OPTIONS,
+  ALWAYS_ALLOWED_APPS,
   RULE_APPS,
   appLabel,
   folderLevelLabel,
@@ -455,6 +456,18 @@ export function renderDirectRulesEditor(options: {
 
   const appBody = h("tbody");
   for (const app of RULE_APPS) {
+    if (ALWAYS_ALLOWED_APPS.has(app.id)) {
+      appRules.delete(app.id);
+      appBody.appendChild(
+        h(
+          "tr",
+          {},
+          h("td", {}, app.label),
+          h("td", { class: "rule-cell" }, h("span", { class: "small muted" }, "Always allowed (admin tabs stay role-gated)")),
+        ),
+      );
+      continue;
+    }
     const select = h(
       "select",
       { class: "select select-sm rule-select", ariaLabel: `Direct rule for ${app.label}` },
@@ -708,6 +721,8 @@ function fallbackLabel(fallback: string | null | undefined): string {
   switch (fallback) {
     case "admin":
       return "Administrator bypass";
+    case "always":
+      return "Always available";
     case "legacy-acl":
       return "Legacy share membership";
     case "explicit":

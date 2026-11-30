@@ -532,6 +532,24 @@ export interface LoginResponse {
   expiresAt: number;
 }
 
+/** GET /api/system/summary (read-only basic info for non-admin accounts) */
+export interface SystemSummary {
+  product: string;
+  description: string;
+  version: string;
+  host: {
+    os: string;
+    arch: string;
+    cpuCount: number;
+    uptimeSecs: number;
+  };
+  server: {
+    startedAt: number;
+    dockerEnabled: boolean;
+  };
+  serverTime: number;
+}
+
 /** GET /api/system/components */
 export interface ComponentStatusResponse {
   components: ComponentHealth[];

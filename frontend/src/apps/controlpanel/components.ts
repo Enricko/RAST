@@ -3,12 +3,12 @@
 // Refresh button or polling timer.
 
 import { apiErrorMessage } from "../../core/api";
-import { card, statusBadge, usageBar } from "../../core/components";
+import { badge, card, statusBadge, usageBar } from "../../core/components";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime, formatDuration, formatTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
-import type { ComponentStatusResponse, SystemInfo } from "../../core/types";
+import type { ComponentStatusResponse, SystemInfo, SystemSummary } from "../../core/types";
 import { pageIntro, scrollToSection, type TabRenderContext } from "./common";
 
 export async function renderComponentsTab(tab: TabRenderContext): Promise<(() => void) | void> {
@@ -20,8 +20,15 @@ export async function renderComponentsTab(tab: TabRenderContext): Promise<(() =>
   let loading = false;
   let disposed = false;
 
+  const isAdmin = ctx.store.isAdmin();
+
   // The Control Panel header already names the page; no second heading.
-  const intro = pageIntro(null, "Live health of RAST internals plus host resources and database footprint.");
+  const intro = pageIntro(
+    null,
+    isAdmin
+      ? "Live health of RAST internals plus host resources and database footprint."
+      : "Read-only health status of RAST services and basic server information.",
+  );
 
   const lastUpdatedLabel = h("span", { class: "small muted" });
   const toolbar = h(
@@ -40,13 +47,23 @@ export async function renderComponentsTab(tab: TabRenderContext): Promise<(() =>
       content.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading component health…")));
     }
     try {
-      const [components, info] = await Promise.all([
-        ctx.api.get<ComponentStatusResponse>("/api/system/components"),
-        ctx.api.get<SystemInfo>("/api/system/info"),
-      ]);
-      if (disposed) return;
-      render(components, info);
-      lastUpdated = Date.now();
+      if (isAdmin) {
+        const [components, info] = await Promise.all([
+          ctx.api.get<ComponentStatusResponse>("/api/system/components"),
+          ctx.api.get<SystemInfo>("/api/system/info"),
+        ]);
+        if (disposed) return;
+        lastUpdated = Date.now();
+        render(components, info);
+      } else {
+        const [components, summary] = await Promise.all([
+          ctx.api.get<ComponentStatusResponse>("/api/system/components"),
+          ctx.api.get<SystemSummary>("/api/system/summary"),
+        ]);
+        if (disposed) return;
+        lastUpdated = Date.now();
+        renderUser(components, summary);
+      }
       lastUpdatedLabel.textContent = `Updated ${formatTime(lastUpdated)}`;
     } catch (error) {
       if (disposed) return;
@@ -175,6 +192,87 @@ export async function renderComponentsTab(tab: TabRenderContext): Promise<(() =>
       h("div", { class: "small muted" }, `Updated ${lastUpdated ? formatDateTime(lastUpdated) : "—"}`),
     );
     grid.appendChild(summary);
+    content.appendChild(grid);
+  }
+
+  function renderUser(components: ComponentStatusResponse, summary: SystemSummary): void {
+    content.replaceChildren();
+    const grid = h("div", { class: "cp-grid" });
+
+    const healthList = h("div", { class: "component-list" });
+    const sorted = [...components.components].sort((a, b) => {
+      const weight: Record<string, number> = { error: 0, warning: 1, ok: 2, disabled: 3 };
+      return (weight[a.status] ?? 4) - (weight[b.status] ?? 4);
+    });
+    for (const component of sorted) {
+      healthList.appendChild(
+        h(
+          "div",
+          { class: `component-row component-${component.status}` },
+          h("span", { class: "component-dot", ariaHidden: true }),
+          h(
+            "div",
+            { class: "component-main" },
+            h("div", { class: "component-name" }, component.name),
+            h("div", { class: "component-detail small muted" }, component.detail || "—"),
+          ),
+          statusBadge(component.status),
+        ),
+      );
+    }
+    if (sorted.length === 0) {
+      healthList.appendChild(h("div", { class: "table-empty" }, "No components reported."));
+    }
+    grid.appendChild(
+      card({
+        title: "Component health",
+        subtitle: `${components.components.filter((component) => component.status === "ok").length} of ${components.components.length} healthy`,
+        actions: badge("Read-only", "neutral"),
+        children: [healthList],
+      }),
+    );
+
+    grid.appendChild(
+      card({
+        title: "System info",
+        subtitle: `${summary.product} ${summary.version}`,
+        children: [
+          h(
+            "div",
+            { class: "stat-row" },
+            statInline("Operating system", summary.host.os || "Linux"),
+            statInline("Architecture", summary.host.arch),
+            statInline("CPU cores", String(summary.host.cpuCount)),
+            statInline("Uptime", formatDuration(summary.host.uptimeSecs)),
+            statInline("Your active jobs", String(components.jobsRunning)),
+          ),
+          h(
+            "div",
+            { class: "small faint", style: "margin-top:10px" },
+            `Server time ${formatTime(summary.serverTime)}`,
+          ),
+        ],
+      }),
+    );
+
+    const failing = components.components.filter((component) => component.status === "error").length;
+    const warnings = components.components.filter((component) => component.status === "warning").length;
+    grid.appendChild(
+      h(
+        "div",
+        { class: "cp-span-2 component-summary" },
+        h(
+          "div",
+          { class: `summary-pill${failing > 0 ? " is-error" : warnings > 0 ? " is-warn" : " is-ok"}` },
+          failing > 0
+            ? `${failing} component${failing === 1 ? "" : "s"} failing`
+            : warnings > 0
+              ? `${warnings} warning${warnings === 1 ? "" : "s"}`
+              : "All components healthy",
+        ),
+        h("div", { class: "small muted" }, `Updated ${lastUpdated ? formatDateTime(lastUpdated) : "—"}`),
+      ),
+    );
     content.appendChild(grid);
   }
 

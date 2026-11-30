@@ -447,6 +447,9 @@ export const RULE_APPS: Array<{ id: string; label: string }> = [
   { id: "agent", label: "AI Agent" },
 ];
 
+/** Apps always open to every signed-in account (cannot be denied by policy). */
+export const ALWAYS_ALLOWED_APPS = new Set<string>(["controlpanel"]);
+
 export function appLabel(appId: string): string {
   return RULE_APPS.find((app) => app.id === appId)?.label ?? appId;
 }

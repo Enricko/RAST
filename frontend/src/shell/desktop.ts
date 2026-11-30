@@ -878,7 +878,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       { label: "Show desktop", icon: "monitor", onClick: () => wm.minimizeAll(), disabled: wm.list().length === 0 },
       ...fullscreenMenuItem(),
       "separator",
-      { label: "Open Control Panel", icon: "control", onClick: () => openAccount("profile"), disabled: !isAdmin },
+      { label: "Open Control Panel", icon: "control", onClick: () => openAccount("profile") },
       { label: "Open Activity Logs", icon: "logs", onClick: () => openApp("logs") },
       "separator",
       { label: "Keyboard shortcuts", icon: "grid", shortcut: "?", onClick: () => showShortcuts() },

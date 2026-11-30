@@ -17,6 +17,7 @@ import { contextMenu, modal } from "../../core/ui";
 import {
   APP_RULE_OPTIONS,
   FOLDER_RULE_OPTIONS,
+  ALWAYS_ALLOWED_APPS,
   RULE_APPS,
   createSaveWorkflow,
   pageIntro,
@@ -578,6 +579,18 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     // ---- app rules
     const appBody = h("tbody");
     for (const app of RULE_APPS) {
+      if (ALWAYS_ALLOWED_APPS.has(app.id)) {
+        appState.delete(app.id);
+        appBody.appendChild(
+          h(
+            "tr",
+            {},
+            h("td", {}, app.label),
+            h("td", { class: "rule-cell" }, h("span", { class: "small muted" }, "Always allowed (admin tabs stay role-gated)")),
+          ),
+        );
+        continue;
+      }
       const select = h(
         "select",
         { class: "select select-sm rule-select", ariaLabel: `Rule for ${app.label}` },

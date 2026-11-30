@@ -9,7 +9,7 @@ import { formatDateTime } from "../../core/format";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { formField, validateRequiredText } from "../../core/forms";
 import { iconSvg } from "../../core/icons";
-import type { Page, Share, ShareMember, User } from "../../core/types";
+import type { EffectiveAccess, Page, Share, ShareMember, User } from "../../core/types";
 import { confirmDialog, modal } from "../../core/ui";
 import { notifyError, type TabRenderContext } from "./common";
 
@@ -28,7 +28,148 @@ const PERMS: Array<{ value: Perm; label: string }> = [
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
+  const { ctx, host, actions } = tab;
+  host.replaceChildren();
+  actions.replaceChildren();
+
+  let disposed = false;
+  let loadToken = 0;
+
+  const intro = h(
+    "div",
+    { class: "cp-intro" },
+    h("h2", { class: "cp-intro-title" }, "Your shared folders"),
+    h(
+      "p",
+      { class: "cp-intro-detail muted" },
+      "Read-only list of shared folders granted to your account. Only administrators can create or edit shared folders.",
+    ),
+  );
+  const container = h("div", { class: "shares-container" });
+  host.append(intro, container);
+
+  const levelTone = (level: string): "ok" | "info" | "warn" | "neutral" => {
+    if (level === "admin") return "warn";
+    if (level === "write") return "info";
+    if (level === "read") return "ok";
+    return "neutral";
+  };
+  const levelText = (level: string): string => {
+    if (level === "admin") return "Admin";
+    if (level === "write") return "Read & write";
+    if (level === "read") return "Read only";
+    return level;
+  };
+
+  async function load(): Promise<void> {
+    const token = ++loadToken;
+    container.replaceChildren(
+      h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading shared folders…")),
+    );
+    try {
+      const access = await ctx.api.get<EffectiveAccess>("/api/access/me", { page: 1, perPage: 100 });
+      if (disposed || token !== loadToken) return;
+      const folders = (access.folders ?? []).filter((folder) => folder.level !== "none");
+      const canOpenFiles = ctx.store.get().permissions?.apps?.files?.allowed !== false;
+
+      container.replaceChildren();
+      container.appendChild(
+        h(
+          "div",
+          { class: "cp-toolbar" },
+          h(
+            "div",
+            { class: "small muted" },
+            folders.length === 0
+              ? "No shared folders assigned to your account"
+              : `${folders.length} shared folder${folders.length === 1 ? "" : "s"} available`,
+          ),
+          h("div", { class: "cp-toolbar-spacer" }),
+          badge("Read-only", "neutral"),
+        ),
+      );
+      if (folders.length === 0) {
+        container.appendChild(
+          h(
+            "div",
+            { class: "empty-state" },
+            h("div", { class: "empty-title" }, "No shared folders"),
+            h("div", { class: "empty-detail" }, "Shared folders granted to your account or groups will appear here."),
+          ),
+        );
+        return;
+      }
+
+      const grid = h("div", { class: "share-grid" });
+      for (const folder of folders) {
+        const openBtn = canOpenFiles
+          ? h(
+              "button",
+              {
+                class: "btn btn-sm",
+                type: "button",
+                onClick: () => ctx.openApp("files", { path: folder.path || `/shared/${folder.shareName}` }),
+              },
+              iconSvg("folder", 14),
+              "Open",
+            )
+          : null;
+        const sourceNames = (folder.sources ?? [])
+          .map((s) => (s.groupName ? `Group: ${s.groupName}` : "Direct rule"))
+          .filter((value, idx, arr) => arr.indexOf(value) === idx);
+        grid.appendChild(
+          card({
+            class: "share-card",
+            title: folder.shareName,
+            subtitle: folder.path || `/shared/${folder.shareName}`,
+            actions: h("div", { class: "row" }, badge(levelText(folder.level ?? "read"), levelTone(folder.level ?? "read")), openBtn),
+            children: [
+              sourceNames.length > 0
+                ? h(
+                    "div",
+                    { class: "chip-row" },
+                    ...sourceNames.map((label) => h("span", { class: "chip" }, label)),
+                  )
+                : h("div", { class: "small faint" }, "Granted directly to your account."),
+            ],
+          }),
+        );
+      }
+      container.appendChild(grid);
+    } catch (error) {
+      if (disposed || token !== loadToken) return;
+      container.replaceChildren(
+        h(
+          "div",
+          { class: "error-state" },
+          h("div", { class: "error-title" }, "Could not load shared folders"),
+          h("div", { class: "error-detail" }, apiErrorMessage(error)),
+          h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
+        ),
+      );
+    }
+  }
+
+  await load();
+  const realtime = getRealtime(ctx.events);
+  const reload = debounceTask(() => void load(), 300);
+  const stops = [
+    realtime.on("access.changed", () => reload.run()),
+    realtime.on("group.changed", () => reload.run()),
+    realtime.onResync(() => reload.run()),
+  ];
+  return () => {
+    disposed = true;
+    reload.cancel();
+    for (const stop of stops) stop();
+  };
+}
+
 export async function renderSharesTab(tab: TabRenderContext): Promise<() => void> {
+  if (!tab.ctx.store.isAdmin()) {
+    return renderUserSharesTab(tab);
+  }
   const { ctx, host, actions } = tab;
   host.replaceChildren();
   actions.replaceChildren();

@@ -2,7 +2,7 @@
 // content and per-user quota usage.
 
 import { apiErrorMessage } from "../../core/api";
-import { card, codeValue, usageBar } from "../../core/components";
+import { badge, card, codeValue, usageBar } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime } from "../../core/format";
 import { debounceTask, getRealtime } from "../../core/realtime";
@@ -48,7 +48,183 @@ function diskBar(
   );
 }
 
+interface OwnUsageResponse {
+  quotaBytes: number;
+  usedBytes: number;
+  trashBytes: number;
+  byType: Record<string, number>;
+}
+
+async function renderUserStorageTab(tab: TabRenderContext): Promise<() => void> {
+  const { ctx, host, actions } = tab;
+  host.replaceChildren();
+  actions.replaceChildren();
+
+  let disposed = false;
+  let loading = false;
+  const content = h("div", { class: "cp-grid" });
+  host.append(
+    pageIntro(
+      "Your storage",
+      "Read-only view of your personal storage quota, used space and file breakdown.",
+    ),
+    content,
+  );
+
+  async function load(silent = false): Promise<void> {
+    if (loading || disposed) return;
+    loading = true;
+    if (!silent) {
+      content.replaceChildren(
+        h("div", { class: "loading-block cp-span-2" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading storage usage…")),
+      );
+    }
+    try {
+      const me = ctx.store.get().user;
+      let usage: OwnUsageResponse | null = null;
+      let usageForbidden = false;
+      try {
+        usage = await ctx.api.get<OwnUsageResponse>("/api/files/usage");
+      } catch (err) {
+        if (err && typeof err === "object" && "status" in err && (err as { status: number }).status === 403) {
+          usageForbidden = true;
+        } else {
+          throw err;
+        }
+      }
+      if (disposed) return;
+
+      const usedBytes = usage?.usedBytes ?? me?.usedBytes ?? 0;
+      const quotaBytes = usage?.quotaBytes ?? me?.quotaBytes ?? 0;
+      const trashBytes = usage?.trashBytes ?? 0;
+      const unlimited = !quotaBytes || quotaBytes <= 0;
+      const remaining = unlimited ? null : Math.max(0, quotaBytes - usedBytes);
+
+      const quotaChildren: Array<Node | null> = [
+        h(
+          "div",
+          { class: "stat-row" },
+          h(
+            "div",
+            { class: "stat-inline" },
+            h("div", { class: "stat-label" }, "Used"),
+            h("div", { class: "stat-value-sm" }, formatBytes(usedBytes)),
+          ),
+          h(
+            "div",
+            { class: "stat-inline" },
+            h("div", { class: "stat-label" }, "Quota"),
+            h("div", { class: "stat-value-sm" }, unlimited ? "Unlimited" : formatBytes(quotaBytes)),
+          ),
+          remaining !== null
+            ? h(
+                "div",
+                { class: "stat-inline" },
+                h("div", { class: "stat-label" }, "Available"),
+                h("div", { class: "stat-value-sm" }, formatBytes(remaining)),
+              )
+            : null,
+          usage
+            ? h(
+                "div",
+                { class: "stat-inline" },
+                h("div", { class: "stat-label" }, "Recycle bin"),
+                h("div", { class: "stat-value-sm" }, formatBytes(trashBytes)),
+              )
+            : null,
+        ),
+        unlimited
+          ? h("div", { class: "small muted" }, "Your account has no storage limit set by an administrator.")
+          : usageBar(usedBytes, quotaBytes),
+      ];
+
+      const breakdownChildren: Array<Node> = [];
+      if (usageForbidden) {
+        breakdownChildren.push(
+          h("div", { class: "muted small" }, "Detailed file breakdown is unavailable because File Station access is disabled for your account."),
+        );
+      } else if (usage) {
+        const entries = Object.entries(usage.byType ?? {})
+          .filter(([, bytes]) => bytes > 0)
+          .sort((a, b) => b[1] - a[1]);
+        if (entries.length === 0) {
+          breakdownChildren.push(h("div", { class: "muted small" }, "No files in your home folder yet."));
+        } else {
+          const tbody = h("tbody");
+          for (const [kind, bytes] of entries) {
+            const label = kind.charAt(0).toUpperCase() + kind.slice(1);
+            tbody.appendChild(
+              h("tr", {}, h("td", {}, label), h("td", { class: "num small mono" }, formatBytes(bytes))),
+            );
+          }
+          breakdownChildren.push(
+            h(
+              "div",
+              { class: "table-wrap" },
+              h(
+                "table",
+                { class: "table" },
+                h("thead", {}, h("tr", {}, h("th", {}, "Category"), h("th", { class: "num" }, "Size"))),
+                tbody,
+              ),
+            ),
+          );
+        }
+      }
+
+      content.replaceChildren(
+        card({
+          title: "Quota & usage",
+          subtitle: "Personal home folder allocation",
+          actions: badge("Read-only", "neutral"),
+          children: quotaChildren,
+        }),
+        card({
+          title: "Breakdown by file type",
+          subtitle: "Files stored in your home folder",
+          children: breakdownChildren,
+        }),
+      );
+    } catch (error) {
+      if (disposed) return;
+      content.replaceChildren(
+        h(
+          "div",
+          { class: "error-state cp-span-2" },
+          h("div", { class: "error-title" }, "Could not load storage usage"),
+          h("div", { class: "error-detail" }, apiErrorMessage(error)),
+          h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
+        ),
+      );
+    } finally {
+      loading = false;
+    }
+  }
+
+  await load();
+  const realtime = getRealtime(ctx.events);
+  const refresh = debounceTask(() => void load(true), 800);
+  const userId = ctx.store.get().user?.id;
+  const stops = [
+    realtime.on<{ userId?: number }>("file.quota", (data) => {
+      if (!data?.userId || data.userId === userId) refresh.run();
+    }),
+    realtime.on<{ userId?: number }>("user.changed", (data) => {
+      if (!data?.userId || data.userId === userId) refresh.run();
+    }),
+    realtime.onResync(() => refresh.run()),
+  ];
+  return () => {
+    disposed = true;
+    refresh.cancel();
+    for (const stop of stops) stop();
+  };
+}
+
 export async function renderStorageTab(tab: TabRenderContext): Promise<() => void> {
+  if (!tab.ctx.store.isAdmin()) {
+    return renderUserStorageTab(tab);
+  }
   const { ctx, host, actions } = tab;
   host.replaceChildren();
   actions.replaceChildren();

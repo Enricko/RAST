@@ -405,6 +405,11 @@ pub(crate) fn validate_app_rules(rules: &[AppRuleInput]) -> AppResult<Vec<AppRul
                 input.rule
             ))
         })?;
+        if access::app_always_allowed(&app_id) && rule == AppRule::None {
+            return Err(AppError::bad_request(
+                "Control Panel is always available to every account and cannot be denied",
+            ));
+        }
         merged.insert(app_id, rule.as_str().to_string());
     }
     Ok(merged

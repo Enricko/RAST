@@ -9,6 +9,34 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.10.0] - 2026-11-30
+
+### Added
+
+- **Control Panel for every account (with restricted non-admin access).**
+  Control Panel is now always open to every signed-in user (cannot be denied
+  by group or direct policy, and the desktop context menu enables it for all
+  accounts). Non-administrators can manage their own **Profile** and
+  **Appearance**, and view read-only pages for **My Groups** (their own groups
+  and effective app access), **Shared folders** (only folders granted to them),
+  **Storage** (personal quota, used space and file breakdown), **Mail** (own
+  addresses and service status) and **Components** (service health status and
+  safe basic system info via `GET /api/system/summary`, without exposing
+  server paths, other users, database sizes or configuration). Administrator
+  sections (**Update**, **Settings**) remain hidden and all administrative
+  endpoints stay role-gated.
+
 ### Fixed
 
 - **Control Panel and Mail update live.** The browser listened only for a
@@ -31,17 +59,6 @@ this file by `scripts/changelog-section.sh`.
   instead of polling logs every 3 s. Terminal lists shells opened, closed or
   ended in another window or device (`terminal.changed`). The desktop's
   taskbar and Start follow the signed-in account's own changes.
-
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
 ## [0.9.24] - 2026-11-30
 

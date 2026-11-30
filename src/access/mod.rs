@@ -258,6 +258,13 @@ pub fn app_description(app_id: &str) -> String {
     description.to_string()
 }
 
+/// Applications that stay open to every authenticated account regardless of
+/// group or direct deny rules (account self-service; admin sections stay
+/// role-gated).
+pub fn app_always_allowed(app_id: &str) -> bool {
+    app_id == "controlpanel"
+}
+
 /// Applications allowed to every authenticated user by default.
 fn app_default_allowed(app_id: &str) -> bool {
     matches!(
@@ -706,6 +713,15 @@ pub async fn app_access(pool: &SqlitePool, user: &AuthUser, app_id: &str) -> App
             read_only: false,
             sources: Vec::new(),
             fallback: "admin".into(),
+        });
+    }
+    if app_always_allowed(app_id) {
+        return Ok(AppAccess {
+            app_id: app_id.to_string(),
+            allowed: true,
+            read_only: false,
+            sources: Vec::new(),
+            fallback: "always".into(),
         });
     }
     let key = app_cache_key(pool, app_id);
@@ -1373,6 +1389,8 @@ mod tests {
             let expected = matches!(*app, "files" | "monitor" | "logs" | "controlpanel" | "mail");
             assert_eq!(app_default_allowed(app), expected, "default for {app}");
         }
+        assert!(app_always_allowed("controlpanel"));
+        assert!(!app_always_allowed("files"));
         assert!(!APP_IDS.contains(&"admin"));
     }
 }
