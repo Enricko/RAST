@@ -16,7 +16,7 @@ evidence; where this audit contradicts it, this document wins.
 | Release | v0.2.0 (tag commit `7513dc7`) | **v0.3.0** (tag commit `12460eb`) |
 | `main` | `d436d53` | `7f0521b` + this handoff commit |
 | SQLite schema | v4 (`0004_groups`) | **v5** (`0005_share_rule_ids`) |
-| Production (desktop.lufria.tech) | `RAST 0.2.0 (7513dc7ecfe6)`, schema v4 | **`RAST 0.3.0 (12460ebd2045)`, schema v5** |
+| Production | `RAST 0.2.0 (7513dc7ecfe6)`, schema v4 | **`RAST 0.3.0 (12460ebd2045)`, schema v5** |
 | Tests | 284 lib + 22 e2e | **297 lib + 27 e2e** |
 
 Starting state was verified, not assumed: `git status` clean on `main`
@@ -202,7 +202,7 @@ New regression tests (fictional accounts):
 
 ### Production smoke (through Cloudflare + nginx)
 
-`tests/smoke.sh https://desktop.lufria.tech`:
+`tests/smoke.sh https://<public-url>`:
 - before deploy (v0.2.0, v0.2.0 script): **85 passed, 0 failed, 0 skipped**;
 - after deploy (v0.3.0, extended script): **91 passed, 0 failed, 0 skipped**,
   including the read-only Applications/Backup boundaries (archive download 403
@@ -322,7 +322,7 @@ artifacts with in-container attestation verification: **65/65**. Commits
 after the tag (`4b8dd23`, `7f0521b`, this handoff) change tests, installer
 diagnostics and docs only; they ship with the next release.
 
-**Deployment status (separate from push):** https://desktop.lufria.tech runs
+**Deployment status (separate from push):** production runs
 **RAST 0.3.0 (`12460ebd2045`)**, schema v5, `rast.service` and
 `rast-worker.service` active, `rast doctor` 0 warnings, public UI and
 `/healthz` 200, production smoke 91/91, browser workflow 38/38. The

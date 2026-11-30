@@ -342,7 +342,7 @@ Current tree: **284 lib tests + 22 HTTP end-to-end tests**, all passing, with
 - Push status: all commits above pushed to `origin/main` (HEAD == origin/main).
   Release workflow run `42952430209` and CI run `42952428565` for the tag
   commit both succeeded.
-- Deployment: **https://desktop.lufria.tech** runs **RAST 0.2.0**
+- Deployment: **production** runs **RAST 0.2.0**
   (`7513dc7`), schema **v4** (`1|init, 2|appearance, 3|appearance accent,
   4|groups`), `rast doctor` 0 warnings, `rast.service`/`rast-worker.service`
   active.

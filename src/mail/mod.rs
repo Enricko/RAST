@@ -802,8 +802,8 @@ mod tests {
     #[test]
     fn the_suggested_domain_drops_the_first_label() {
         assert_eq!(
-            suggested_domain(Some("https://desktop.lufria.tech")),
-            Some("lufria.tech".into())
+            suggested_domain(Some("https://rast.example.com")),
+            Some("example.com".into())
         );
         assert_eq!(
             suggested_domain(Some("https://example.com:8443/x")),

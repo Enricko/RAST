@@ -3,8 +3,8 @@ import test from "node:test";
 import { fullDeployUrl, STUDIO_COMMANDS } from "../src/apps/studio/index";
 
 test("Sandbox Studio formats /app/<slug> URLs and exposes AI control commands", () => {
-  assert.equal(fullDeployUrl("https://desktop.lufria.tech/", "/app/portfolio/"), "https://desktop.lufria.tech/app/portfolio/");
-  assert.equal(fullDeployUrl("https://desktop.lufria.tech", "app/demo/"), "https://desktop.lufria.tech/app/demo/");
+  assert.equal(fullDeployUrl("https://rast.example.com/", "/app/portfolio/"), "https://rast.example.com/app/portfolio/");
+  assert.equal(fullDeployUrl("https://rast.example.com", "app/demo/"), "https://rast.example.com/app/demo/");
   const ids = STUDIO_COMMANDS.map((c) => c.id);
   assert.ok(ids.includes("project.create"));
   assert.ok(ids.includes("project.start"));

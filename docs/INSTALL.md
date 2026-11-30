@@ -249,10 +249,10 @@ settings are:
 # /etc/nginx/sites-available/rast
 server {
     listen 443 ssl http2;
-    server_name desktop.lufria.tech;
+    server_name rast.example.com;
 
-    ssl_certificate     /etc/letsencrypt/live/desktop.lufria.tech/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/desktop.lufria.tech/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/rast.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/rast.example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 
     # Must be >= RAST max_upload_bytes. 0 disables the limit entirely.
@@ -293,7 +293,7 @@ server {
 Then configure RAST:
 
 ```toml
-public_url = "https://desktop.lufria.tech"
+public_url = "https://rast.example.com"
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 ```
 
@@ -307,7 +307,7 @@ honoured by RAST because the nginx peer is trusted.
 Caddy obtains and renews certificates automatically:
 
 ```caddyfile
-desktop.lufria.tech {
+rast.example.com {
     encode zstd gzip
     reverse_proxy 127.0.0.1:8720 {
         flush_interval -1          # disable response buffering (SSE)
@@ -323,7 +323,7 @@ desktop.lufria.tech {
 ```
 
 ```toml
-public_url = "https://desktop.lufria.tech"
+public_url = "https://rast.example.com"
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 ```
 
@@ -334,7 +334,7 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 ```bash
 sudo cloudflared tunnel login
 sudo cloudflared tunnel create rast
-sudo cloudflared tunnel route dns rast desktop.lufria.tech
+sudo cloudflared tunnel route dns rast rast.example.com
 ```
 
 `/etc/cloudflared/config.yml`:
@@ -344,7 +344,7 @@ tunnel: rast
 credentials-file: /etc/cloudflared/<tunnel-id>.json
 
 ingress:
-  - hostname: desktop.lufria.tech
+  - hostname: rast.example.com
     service: http://127.0.0.1:8720
   - service: http_status:404
 ```
@@ -356,7 +356,7 @@ sudo systemctl enable --now cloudflared
 RAST configuration:
 
 ```toml
-public_url = "https://desktop.lufria.tech"
+public_url = "https://rast.example.com"
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 ```
 

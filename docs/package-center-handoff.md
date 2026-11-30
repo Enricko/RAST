@@ -11,7 +11,7 @@ in a separate repository, and third parties start from a template repository.
 | | |
 | --- | --- |
 | Name | Shown as **App Center** since the rename after 0.8.0 (app id `packages`; this document keeps the old name "Package Center" in its history). The Docker app (formerly Container Manager, app id `applications`) is shown as **Docker**. |
-| Status | **v0.9.1** deployed to desktop.lufria.tech on 2026-11-12 (schema v9): the Docker helper is restarted on update and a stale one is reported. Before: v0.9.0 (Docker like Docker Desktop: containers, images, volumes, container terminal, Run image; the App Center/Docker rename), v0.8.0 (RAST's own apps in Package Center, movable desktop icons, the Applications folder), v0.7.0 (Uninstall, Cancel, system-wide defaults, group managers), v0.6.1 (calmer layout), v0.6.0 (system runtimes, shell PATH), v0.5.0 (first Package Center). See [Deploy of 0.9.1](#deploy-of-091-2026-11-12). |
+| Status | **v0.9.1** deployed to production on 2026-11-12 (schema v9): the Docker helper is restarted on update and a stale one is reported. Before: v0.9.0 (Docker like Docker Desktop: containers, images, volumes, container terminal, Run image; the App Center/Docker rename), v0.8.0 (RAST's own apps in Package Center, movable desktop icons, the Applications folder), v0.7.0 (Uninstall, Cancel, system-wide defaults, group managers), v0.6.1 (calmer layout), v0.6.0 (system runtimes, shell PATH), v0.5.0 (first Package Center). See [Deploy of 0.9.1](#deploy-of-091-2026-11-12). |
 | Catalog | Published by rast-packages CI and signed with `rast-official-2026-11`; sequence 8 on 2026-11-12, every version verified on x86_64 and aarch64. |
 
 ![Package Center, all packages](screenshots/package-center-all.jpg)
@@ -446,7 +446,7 @@ rast-package-template (pushed): `ce85da7` forkable template with a static Lua ex
   Verified afterwards:
   * `rast 0.5.0`; `rast doctor`: ok, schema v8, 0 warnings;
     `rast.service` and `rast-worker.service` active;
-  * `/healthz` 200 on loopback and on https://desktop.lufria.tech;
+  * `/healthz` 200 on loopback and on the public URL;
   * the served `index-CE-URyzn.js` is identical to the local build of the
     tagged commit and contains Package Center;
   * `/api/packages` answers 401 without a session;
@@ -528,7 +528,7 @@ Verified afterwards:
 
 * `rast 0.6.0`; `rast doctor`: ok, schema v8, 0 warnings; `rast.service` active
   with no restarts;
-* `/healthz` ok on loopback (127.0.0.1:8720) and on https://desktop.lufria.tech;
+* `/healthz` ok on loopback (127.0.0.1:8720) and on the public URL;
 * the served `index-RAPMKdfe.js` (sha256 `f57088dd…69195e0a56e01`) is
   identical to the local build of `v0.6.0`;
 * `/etc/profile.d/rast-packages.sh` is 0644 root:root, with the managed marker;
@@ -625,7 +625,7 @@ Verified afterwards:
 
 * `rast 0.6.1`; `rast doctor` ok (schema v8, 0 warnings); `rast.service`
   active with no restarts;
-* `/healthz` ok on loopback and on https://desktop.lufria.tech;
+* `/healthz` ok on loopback and on the public URL;
 * the served `index-DMyxYj8C.js` is identical to the local build of
   `v0.6.1`;
 * the terminal PATH is on, and the profile script is 0644 root;
@@ -700,7 +700,7 @@ Steps:
   8, and ran `rast packages path sync`.
 
 Verified afterwards: `rast 0.7.0`; `rast doctor` ok (schema v8, 0 warnings);
-`/healthz` ok on loopback and on https://desktop.lufria.tech; the served
+`/healthz` ok on loopback and on the public URL; the served
 `index-_P-eC2-R.js` is identical to the local build of `v0.7.0`;
 `/var/lib/rast` stays 0751 across the restart and CLI commands.
 
@@ -764,7 +764,7 @@ Steps:
   9, and printed no migration error.
 
 Verified afterwards: `rast 0.8.0`; `rast doctor` ok (schema v9, 0 warnings);
-`/healthz` ok on loopback and on https://desktop.lufria.tech; the served
+`/healthz` ok on loopback and on the public URL; the served
 `index-DFh1lX78.js` is identical to the local build of `v0.8.0`; the
 system-wide links are still in place; no errors in the journal.
 
@@ -785,7 +785,7 @@ annotated tag `v0.9.0` triggered release workflow 43181976819. Steps:
 
 Verified afterwards: `rast 0.9.0`; `rast doctor` ok (schema v9, 0 warnings,
 worker socket up); `/healthz` ok on loopback and on
-https://desktop.lufria.tech; the served `index-CyG7bcS0.js` is identical to
+the public URL; the served `index-CyG7bcS0.js` is identical to
 the local build of `v0.9.0`; the system-wide links are still in place; no
 warnings in the journal of `rast` or `rast-worker`.
 
@@ -813,7 +813,7 @@ Approved by the user ("deploy it"). Release-prep commit `6cd37eb` (CI
   0.9.1 on restart the worker themselves.
 
 Verified afterwards: `rast 0.9.1`; `rast doctor` ok (schema v9, 0 warnings,
-worker 0.9.1); `/healthz` ok on loopback and on https://desktop.lufria.tech;
+worker 0.9.1); `/healthz` ok on loopback and on the public URL;
 the served `index-Dnc-cuSb.js` is identical to the local build of `v0.9.1`;
 `image-list` through the worker socket returns 43 images; the system-wide links
 are in place; no warnings in the journal.

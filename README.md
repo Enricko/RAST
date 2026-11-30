@@ -6,7 +6,7 @@
 
 **Turn any Linux server into a fast, self-hosted web desktop — shipped as a single Rust binary.**
 
-Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-style permissions, open browser terminals, and install apps — all from one lightweight web UI (~18 MiB idle RAM) with no Node.js or external database required on the server.
+Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-style permissions, open browser terminals, and install apps — all from one lightweight web UI with no Node.js or external database required on the server.
 
 [![CI](https://github.com/Enricko/rast/actions/workflows/ci.yml/badge.svg)](https://github.com/Enricko/rast/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Enricko/rast?filter=v%2A&style=flat)](https://github.com/Enricko/rast/releases/latest)
@@ -17,7 +17,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 [![Tracked all-time downloads](https://raw.githubusercontent.com/Enricko/rast/repo-stats/downloads-total.svg)](https://github.com/Enricko/rast/releases)
 [![Repository views in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/views.svg)](#project-activity)
 
-[Live Deployment](https://desktop.lufria.tech) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
+[Website](https://rast.lufria.tech) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
 
 </div>
 
@@ -31,7 +31,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 
 ## Why RAST?
 
-- **Single binary, tiny footprint** — Written in Rust + Axum with embedded frontend assets and SQLite. Runs at **~18.3 MiB idle RAM** total (web server + Docker worker).
+- **Single binary, tiny footprint** — Written in Rust + Axum with embedded frontend assets and SQLite: the web server and the Docker worker are two small native processes.
 - **Real desktop workflow in the browser** — Multi-window workspace, taskbar, pinned apps, mobile layout, light/dark themes, custom wallpapers, and live SSE synchronization across tabs and sessions.
 - **NAS-grade access control** — Multi-group membership, shared-folder and app rules, per-user overrides with an **Effective Access** inspector, live revocation, and full audit logs.
 - **Extensible via App Center** — Install verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig, and more) plus optional apps like **AI Agent** and sandboxed web apps (e.g., Craft apps) with direct **Open with** support from File Station.
@@ -117,16 +117,6 @@ The installer creates the `rast` service account, `/etc/rast/`, `/var/lib/rast/`
 ---
 
 ## Lightweight & Hardened by Design
-
-### Reference Footprint
-
-Measured on the reference host (`Ubuntu x86_64`, 12 cores / 30 GiB RAM, v0.3.0 audit baseline, 60s idle window) — publicly reachable at <https://desktop.lufria.tech> behind Cloudflare Tunnel + nginx:
-
-| Process | CPU (idle) | RSS |
-| --- | :---: | :---: |
-| `rast.service` *(web + jobs + monitor + realtime + access policy + SQLite)* | 0.22% | 10.7 MiB |
-| `rast-worker.service` *(isolated Docker operations)* | 0.03% | 7.6 MiB |
-| **Total RAST** | **0.25%** | **18.3 MiB** |
 
 ### Security Model
 

@@ -23,7 +23,7 @@ neutral values, such as `rast-demo` and `/var/lib/rast`.
 | `main` | `878b042` | `e03fee4` + this handoff commit |
 | SQLite schema | v5 (`0005_share_rule_ids`) | **v6** (`0006_appearance_widgets`) |
 | Release | v0.3.0 | v0.3.0 (no new tag) |
-| Production (desktop.lufria.tech) | `rast 0.3.0` | **`rast 0.4.0`, schema v6** (2026-11-11 10:30 UTC; see §10) |
+| Production | `rast 0.3.0` | **`rast 0.4.0`, schema v6** (2026-11-11 10:30 UTC; see §10) |
 | Tests | 297 lib + 27 e2e | **305 lib + 30 e2e**, 18 frontend unit tests |
 
 | Commit | Change |
@@ -424,7 +424,7 @@ v0.4.1 deployment record:
   (`migration 7 was previously applied but is missing`);
 - verified: `rast 0.4.1`, `rast doctor` ok with schema v7 and 0 warnings,
   `/healthz` 200, and `index-pnDm9R34.js` served both locally and through
-  desktop.lufria.tech. The journal shows a clean start.
+  the production host. The journal shows a clean start.
 
 ## 11. Verification summary (final build `e03fee4`)
 
