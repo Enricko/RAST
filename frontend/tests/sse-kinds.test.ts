@@ -41,3 +41,26 @@ test("a kind outside the built-in list reaches its subscriber", async () => {
   assert.deepEqual(seen, ["mail.changed", "craft.saved"]);
   stream.dispose();
 });
+
+test("RealtimeStore re-subscribing a kind after all listeners leave delivers new events once", async () => {
+  const { EventStream } = await import("../src/core/sse");
+  const { getRealtime } = await import("../src/core/realtime");
+  const stream = new EventStream();
+  const realtime = getRealtime(stream);
+  const firstSeen: number[] = [];
+  const stop1 = realtime.on<{ id: number }>("mail.changed", (d) => firstSeen.push(d.id));
+  const source = FakeSource.last!;
+  source.fire("hello", { seq: 1 }, 1);
+  source.fire("mail.changed", { id: 1 }, 2);
+  stop1();
+
+  // Re-open Mail window and subscribe again.
+  const secondSeen: number[] = [];
+  const stop2 = realtime.on<{ id: number }>("mail.changed", (d) => secondSeen.push(d.id));
+  source.fire("mail.changed", { id: 2 }, 3);
+  assert.deepEqual(firstSeen, [1]);
+  assert.deepEqual(secondSeen, [2]);
+  stop2();
+  realtime.dispose();
+  stream.dispose();
+});

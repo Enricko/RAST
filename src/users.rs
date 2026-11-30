@@ -23,6 +23,7 @@ pub struct UserRecord {
     pub quota_bytes: i64,
     pub used_bytes: i64,
     pub must_change_password: bool,
+    pub two_factor_enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_login_at: Option<i64>,
@@ -241,8 +242,8 @@ pub async fn find_by_username(pool: &SqlitePool, username: &str) -> AppResult<Op
     let row = sqlx::query(
         "SELECT u.id, u.username, u.display_name, u.role, u.active, u.quota_bytes,
                 u.must_change_password, u.created_at, u.updated_at, u.last_login_at,
-                COALESCE(s.used_bytes, 0) AS used_bytes
-         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id
+                COALESCE(s.used_bytes, 0) AS used_bytes, COALESCE(t.enabled, 0) AS two_factor_enabled
+         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id LEFT JOIN user_totp t ON t.user_id = u.id
          WHERE u.username = ?",
     )
     .bind(username.trim())
@@ -255,8 +256,8 @@ pub async fn find_by_id(pool: &SqlitePool, id: i64) -> AppResult<Option<UserReco
     let row = sqlx::query(
         "SELECT u.id, u.username, u.display_name, u.role, u.active, u.quota_bytes,
                 u.must_change_password, u.created_at, u.updated_at, u.last_login_at,
-                COALESCE(s.used_bytes, 0) AS used_bytes
-         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id
+                COALESCE(s.used_bytes, 0) AS used_bytes, COALESCE(t.enabled, 0) AS two_factor_enabled
+         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id LEFT JOIN user_totp t ON t.user_id = u.id
          WHERE u.id = ?",
     )
     .bind(id)
@@ -350,8 +351,8 @@ pub async fn list_filtered(
     let rows_sql = format!(
         "SELECT u.id, u.username, u.display_name, u.role, u.active, u.quota_bytes,
                 u.must_change_password, u.created_at, u.updated_at, u.last_login_at,
-                COALESCE(s.used_bytes, 0) AS used_bytes
-         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id{where_sql}
+                COALESCE(s.used_bytes, 0) AS used_bytes, COALESCE(t.enabled, 0) AS two_factor_enabled
+         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id LEFT JOIN user_totp t ON t.user_id = u.id{where_sql}
          ORDER BY u.id ASC LIMIT ? OFFSET ?"
     );
     let mut rows = sqlx::query(sqlx::AssertSqlSafe(rows_sql));
@@ -396,8 +397,8 @@ pub async fn update(
     let current = sqlx::query(
         "SELECT u.id, u.username, u.display_name, u.role, u.active, u.quota_bytes,
                 u.must_change_password, u.created_at, u.updated_at, u.last_login_at,
-                COALESCE(s.used_bytes, 0) AS used_bytes
-         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id
+                COALESCE(s.used_bytes, 0) AS used_bytes, COALESCE(t.enabled, 0) AS two_factor_enabled
+         FROM users u LEFT JOIN storage_usage s ON s.user_id = u.id LEFT JOIN user_totp t ON t.user_id = u.id
          WHERE u.id = ?",
     )
     .bind(id)
@@ -533,6 +534,7 @@ fn map_user(row: sqlx::sqlite::SqliteRow) -> UserRecord {
         quota_bytes: row.get("quota_bytes"),
         used_bytes: row.get("used_bytes"),
         must_change_password: row.get("must_change_password"),
+        two_factor_enabled: row.try_get::<i64, _>("two_factor_enabled").unwrap_or(0) != 0,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
         last_login_at: row.get("last_login_at"),
@@ -551,6 +553,7 @@ pub struct UserDto {
     pub quota_bytes: i64,
     pub used_bytes: i64,
     pub must_change_password: bool,
+    pub two_factor_enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_login_at: Option<i64>,
@@ -571,6 +574,7 @@ impl From<UserRecord> for UserDto {
             quota_bytes: u.quota_bytes,
             used_bytes: u.used_bytes,
             must_change_password: u.must_change_password,
+            two_factor_enabled: u.two_factor_enabled,
             created_at: u.created_at,
             updated_at: u.updated_at,
             last_login_at: u.last_login_at,

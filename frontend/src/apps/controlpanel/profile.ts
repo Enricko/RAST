@@ -1,5 +1,5 @@
-// Control Panel → Profile: identity, display name, password, appearance and
-// active sessions.
+// Control Panel → Profile: identity, display name, password, two-factor
+// authentication, QR device linking, and active sessions.
 
 import { apiErrorMessage } from "../../core/api";
 import { badge, card, iconButton, usageBar } from "../../core/components";
@@ -7,13 +7,42 @@ import { h } from "../../core/dom";
 import { formatBytes, formatDateTime, relativeTime } from "../../core/format";
 import { formField, passwordField, validatePassword, validateRequiredText, withButtonBusy } from "../../core/forms";
 import { iconSvg } from "../../core/icons";
-import type { MeResponse, SessionInfo } from "../../core/types";
-import { confirmDialog, errorMessage } from "../../core/ui";
+import type {
+  MeResponse,
+  QrInspectResponse,
+  SessionInfo,
+  TwoFactorSetupResponse,
+  TwoFactorStatus,
+} from "../../core/types";
+import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { describeUserAgent, scrollToSection, type TabRenderContext } from "./common";
 
 /** Each Control Panel profile page's "Revoke session" reopener (see below). */
 const profileDialogs = new WeakMap<TabRenderContext, () => void>();
+
+function formatSixDigitCode(code: string): string {
+  const digits = code.replace(/\D/g, "");
+  return digits.length === 6 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : code;
+}
+
+function downloadRecoveryCodes(username: string, codes: string[]): void {
+  const text = [
+    `RAST Two-Factor Recovery Codes (@${username})`,
+    `Generated: ${new Date().toISOString()}`,
+    "Each code can be used once if you lose access to your authenticator app.",
+    "",
+    ...codes,
+    "",
+  ].join("\n");
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `rast-recovery-codes-${username}.txt`;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export async function renderProfileTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
@@ -26,7 +55,11 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     "div",
     { class: "cp-intro" },
     h("h2", { class: "cp-intro-title" }, "Your profile"),
-    h("p", { class: "cp-intro-detail muted" }, "Update how you appear on RAST, change your password and review where you are signed in. Wallpaper and theme live in the Appearance section."),
+    h(
+      "p",
+      { class: "cp-intro-detail muted" },
+      "Update how you appear on RAST, manage your password and two-factor authentication, link other devices with QR, and review where you are signed in.",
+    ),
   );
   host.appendChild(intro);
 
@@ -37,8 +70,6 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   );
 
   // ---------------------------------------------------------------- identity
-  // Identity and account details are redrawn when the account changes
-  // (another window, another device, an administrator).
   const identity = h("div", { class: "identity" });
   const details = h("dl", { class: "kv compact" });
   const drawAccount = (u: MeResponse["user"]): void => {
@@ -54,6 +85,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
           { class: "row wrap identity-badges" },
           badge(u.role === "admin" ? "Administrator" : "User", u.role === "admin" ? "info" : "neutral"),
           u.active ? badge("Active", "ok") : badge("Disabled", "neutral"),
+          u.twoFactorEnabled ? badge("2FA enabled", "ok") : null,
           u.mustChangePassword ? badge("Password change required", "warn") : null,
         ),
       ),
@@ -185,11 +217,535 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     ],
   });
 
+  // ------------------------------------------------ two-factor authentication
+  const twoFactorHost = h(
+    "div",
+    { class: "twofa-host" },
+    h("div", { class: "loading-block" }, h("span", { class: "spinner" })),
+  );
+  const twoFactorCard = card({
+    title: "Two-factor authentication (2FA)",
+    subtitle: "Protect your account with an authenticator app and one-time recovery codes",
+    children: [twoFactorHost],
+  });
+  twoFactorCard.id = "security";
+
+  function showRecoveryCodesModal(codes: string[], title = "Save your recovery codes"): void {
+    const grid = h("div", { class: "recovery-codes-grid" });
+    for (const code of codes) {
+      grid.appendChild(h("code", { class: "recovery-code-item mono" }, code));
+    }
+    const copyBtn = h(
+      "button",
+      {
+        class: "btn btn-sm",
+        type: "button",
+        onClick: () => {
+          void copyText(codes.join("\n")).then((ok) => {
+            ctx.toast[ok ? "success" : "error"](ok ? "Recovery codes copied" : "Copy failed");
+          });
+        },
+      },
+      iconSvg("copy", 14),
+      "Copy all",
+    );
+    const dlBtn = h(
+      "button",
+      {
+        class: "btn btn-sm",
+        type: "button",
+        onClick: () => downloadRecoveryCodes(user.username, codes),
+      },
+      iconSvg("download", 14),
+      "Download .txt",
+    );
+    modal({
+      within: ctx.root,
+      title,
+      body: h(
+        "div",
+        { class: "twofa-modal-body" },
+        h(
+          "p",
+          { class: "muted small" },
+          "Store these one-time codes somewhere safe (like a password manager). They will not be shown again.",
+        ),
+        grid,
+        h("div", { class: "row wrap gap-sm" }, copyBtn, dlBtn),
+      ),
+      actions: [{ label: "I saved them", variant: "primary", onClick: (close) => close() }],
+    });
+  }
+
+  async function openEnableTwoFactorModal(): Promise<void> {
+    let setup: TwoFactorSetupResponse;
+    try {
+      setup = await ctx.api.post<TwoFactorSetupResponse>("/api/auth/2fa/setup");
+    } catch (error) {
+      ctx.toast.error(apiErrorMessage(error));
+      return;
+    }
+
+    const qrBox = h("div", { class: "twofa-qr-box" });
+    qrBox.innerHTML = setup.qrSvg;
+
+    const copySecretBtn = h(
+      "button",
+      {
+        class: "btn btn-sm",
+        type: "button",
+        onClick: () => {
+          void copyText(setup.secret).then((ok) => {
+            ctx.toast[ok ? "success" : "error"](ok ? "Secret key copied" : "Copy failed");
+          });
+        },
+      },
+      iconSvg("copy", 14),
+      "Copy key",
+    );
+
+    const codeInput = h("input", {
+      class: "input mono auth-otp-input",
+      type: "text",
+      inputMode: "numeric",
+      autocomplete: "one-time-code",
+      placeholder: "123 456",
+      ariaLabel: "6-digit authenticator code",
+    });
+    const codeField = formField({
+      label: "Verify 6-digit code",
+      control: codeInput,
+      required: true,
+      hint: "Enter the current 6-digit code shown in your authenticator app.",
+    });
+
+    const body = h(
+      "div",
+      { class: "twofa-modal-body" },
+      h(
+        "p",
+        { class: "muted small" },
+        "Scan this QR code with Google Authenticator, 1Password, Bitwarden, Authy or Apple Passwords.",
+      ),
+      qrBox,
+      h(
+        "div",
+        { class: "twofa-secret-row" },
+        h(
+          "div",
+          { class: "twofa-secret-text" },
+          h("span", { class: "small muted" }, "Manual setup key"),
+          h("code", { class: "mono small" }, setup.secret),
+        ),
+        copySecretBtn,
+      ),
+      codeField.el,
+    );
+
+    modal({
+      within: ctx.root,
+      title: "Enable two-factor authentication",
+      body,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Activate 2FA",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            codeField.setError(null);
+            const code = codeInput.value.trim();
+            if (!code) {
+              codeField.setError("Enter the 6-digit code from your app");
+              codeInput.focus();
+              return;
+            }
+            try {
+              const res = await ctx.api.post<{ enabled: boolean; recoveryCodes: string[] }>(
+                "/api/auth/2fa/confirm",
+                { code },
+              );
+              close();
+              ctx.toast.success("Two-factor authentication enabled");
+              void reloadAll();
+              showRecoveryCodesModal(res.recoveryCodes);
+            } catch (error) {
+              codeField.setError(apiErrorMessage(error));
+              codeInput.select();
+              codeInput.focus();
+            }
+          },
+        },
+      ],
+    });
+    window.setTimeout(() => codeInput.focus(), 60);
+  }
+
+  function openRegenerateCodesModal(): void {
+    const pwInput = h("input", {
+      class: "input",
+      type: "password",
+      autocomplete: "current-password",
+      ariaLabel: "Current password",
+    });
+    const pwField = formField({
+      label: "Current password",
+      control: pwInput,
+      required: true,
+      hint: "Generating new recovery codes invalidates all previous unused codes.",
+    });
+    modal({
+      within: ctx.root,
+      title: "Regenerate recovery codes",
+      body: h("div", { class: "twofa-modal-body" }, pwField.el),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Regenerate codes",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            pwField.setError(null);
+            if (!pwInput.value) {
+              pwField.setError("Enter your current password");
+              pwInput.focus();
+              return;
+            }
+            try {
+              const res = await ctx.api.post<{ recoveryCodes: string[] }>(
+                "/api/auth/2fa/recovery-codes",
+                { password: pwInput.value },
+              );
+              close();
+              ctx.toast.success("New recovery codes generated");
+              void loadTwoFactor(true);
+              showRecoveryCodesModal(res.recoveryCodes, "Your new recovery codes");
+            } catch (error) {
+              pwField.setError(apiErrorMessage(error));
+              pwInput.focus();
+            }
+          },
+        },
+      ],
+    });
+    window.setTimeout(() => pwInput.focus(), 60);
+  }
+
+  function openDisableTwoFactorModal(): void {
+    const pwInput = h("input", {
+      class: "input",
+      type: "password",
+      autocomplete: "current-password",
+      ariaLabel: "Current password",
+    });
+    const pwField = formField({ label: "Current password", control: pwInput, required: true });
+    const codeInput = h("input", {
+      class: "input mono auth-otp-input",
+      type: "text",
+      autocomplete: "one-time-code",
+      placeholder: "123 456 or XXXX-XXXX",
+      ariaLabel: "Authenticator or recovery code",
+    });
+    const codeField = formField({
+      label: "Authenticator or recovery code",
+      control: codeInput,
+      required: true,
+    });
+    modal({
+      within: ctx.root,
+      title: "Disable two-factor authentication",
+      body: h(
+        "div",
+        { class: "twofa-modal-body" },
+        h("p", { class: "muted small" }, "Confirm your password and a valid 2FA code to turn off two-factor authentication."),
+        pwField.el,
+        codeField.el,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Disable 2FA",
+          variant: "danger",
+          keepOpen: true,
+          onClick: async (close) => {
+            pwField.setError(null);
+            codeField.setError(null);
+            if (!pwInput.value) {
+              pwField.setError("Enter your current password");
+              pwInput.focus();
+              return;
+            }
+            if (!codeInput.value.trim()) {
+              codeField.setError("Enter a 6-digit or recovery code");
+              codeInput.focus();
+              return;
+            }
+            try {
+              await ctx.api.post("/api/auth/2fa/disable", {
+                password: pwInput.value,
+                code: codeInput.value.trim(),
+              });
+              close();
+              ctx.toast.success("Two-factor authentication disabled");
+              void reloadAll();
+            } catch (error) {
+              codeField.setError(apiErrorMessage(error));
+            }
+          },
+        },
+      ],
+    });
+    window.setTimeout(() => pwInput.focus(), 60);
+  }
+
+  async function loadTwoFactor(quiet = false): Promise<void> {
+    if (!quiet) {
+      twoFactorHost.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" })));
+    }
+    try {
+      const status = await ctx.api.get<TwoFactorStatus>("/api/auth/2fa");
+      if (!status.enabled) {
+        twoFactorHost.replaceChildren(
+          h(
+            "div",
+            { class: "twofa-status-block" },
+            h(
+              "div",
+              { class: "row wrap gap-sm" },
+              badge("Not enabled", "neutral"),
+              h("span", { class: "small muted" }, "Adds a 6-digit code check when signing in with your password."),
+            ),
+            h(
+              "div",
+              { class: "row wrap form-actions" },
+              h(
+                "button",
+                {
+                  class: "btn btn-primary",
+                  type: "button",
+                  onClick: () => void openEnableTwoFactorModal(),
+                },
+                iconSvg("shield", 15),
+                "Enable 2FA",
+              ),
+            ),
+          ),
+        );
+      } else {
+        twoFactorHost.replaceChildren(
+          h(
+            "div",
+            { class: "twofa-status-block" },
+            h(
+              "div",
+              { class: "row wrap gap-sm" },
+              badge("Enabled", "ok"),
+              status.confirmedAt
+                ? h("span", { class: "small muted" }, `Activated ${formatDateTime(status.confirmedAt)}`)
+                : null,
+            ),
+            h(
+              "dl",
+              { class: "kv compact" },
+              h("dt", {}, "Method"),
+              h("dd", {}, "Authenticator app (TOTP)"),
+              h("dt", {}, "Recovery codes"),
+              h(
+                "dd",
+                {},
+                status.recoveryCodesRemaining > 0
+                  ? `${status.recoveryCodesRemaining} unused code${status.recoveryCodesRemaining === 1 ? "" : "s"} remaining`
+                  : badge("None left — regenerate now", "warn"),
+              ),
+            ),
+            h(
+              "div",
+              { class: "row wrap form-actions" },
+              h(
+                "button",
+                { class: "btn btn-sm", type: "button", onClick: () => openRegenerateCodesModal() },
+                iconSvg("refresh", 14),
+                "Regenerate recovery codes",
+              ),
+              h(
+                "button",
+                { class: "btn btn-sm btn-danger", type: "button", onClick: () => openDisableTwoFactorModal() },
+                "Disable 2FA",
+              ),
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (quiet) return;
+      twoFactorHost.replaceChildren(
+        h(
+          "div",
+          { class: "error-state inline-state" },
+          h("div", { class: "error-title" }, "Could not load 2FA status"),
+          h("div", { class: "error-detail" }, errorMessage(error)),
+          h("button", { class: "btn btn-sm", type: "button", onClick: () => void loadTwoFactor() }, "Retry"),
+        ),
+      );
+    }
+  }
+
+  // ------------------------------------------------ QR device sign-in helper
+  function openLinkDeviceModal(): void {
+    const codeInput = h("input", {
+      class: "input mono auth-otp-input",
+      type: "text",
+      inputMode: "numeric",
+      placeholder: "123 456",
+      ariaLabel: "6-digit code or scanned QR URL",
+    });
+    const codeField = formField({
+      label: "6-digit code from the other device",
+      control: codeInput,
+      required: true,
+      hint: "Open the RAST login page on the other device, choose “QR device login”, and enter its 6-digit code here (or paste the scanned URL).",
+    });
+    const preview = h("div", { class: "qr-link-preview", hidden: true });
+    let inspected: QrInspectResponse | null = null;
+
+    const inspectBtn = h(
+      "button",
+      {
+        class: "btn btn-secondary btn-sm",
+        type: "button",
+        onClick: () => void inspectInput(),
+      },
+      iconSvg("search", 14),
+      "Look up request",
+    );
+
+    async function inspectInput(): Promise<void> {
+      codeField.setError(null);
+      const raw = codeInput.value.trim();
+      if (!raw) {
+        codeField.setError("Enter the 6-digit code or paste the QR URL");
+        codeInput.focus();
+        return;
+      }
+      let query = "";
+      try {
+        if (/^https?:\/\//i.test(raw)) {
+          const parsed = new URL(raw);
+          const tok = parsed.searchParams.get("qr_login");
+          if (tok) query = `token=${encodeURIComponent(tok)}`;
+        }
+      } catch {
+        /* treat as code */
+      }
+      if (!query) {
+        const digits = raw.replace(/\D/g, "");
+        if (digits.length !== 6) {
+          codeField.setError("Enter a valid 6-digit code or QR approval link");
+          return;
+        }
+        query = `code=${encodeURIComponent(digits)}`;
+      }
+      await withButtonBusy(inspectBtn, "Checking…", async () => {
+        try {
+          const info = await ctx.api.get<QrInspectResponse>(`/api/auth/qr/inspect?${query}`);
+          inspected = info;
+          preview.hidden = false;
+          preview.replaceChildren(
+            h(
+              "div",
+              { class: "qr-approve-code-box" },
+              h("span", { class: "small muted" }, "Matched code"),
+              h("div", { class: "qr-approve-code mono" }, formatSixDigitCode(info.verificationCode)),
+            ),
+            h(
+              "dl",
+              { class: "kv compact" },
+              h("dt", {}, "Device"),
+              h("dd", {}, describeUserAgent(info.requesterUa)),
+              h("dt", {}, "IP address"),
+              h("dd", { class: "mono" }, info.requesterIp || "unknown"),
+            ),
+          );
+        } catch (error) {
+          inspected = null;
+          preview.hidden = true;
+          codeField.setError(apiErrorMessage(error));
+        }
+      });
+    }
+
+    codeInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void inspectInput();
+      }
+    });
+
+    modal({
+      within: ctx.root,
+      title: "Sign in another device",
+      body: h(
+        "div",
+        { class: "twofa-modal-body" },
+        codeField.el,
+        h("div", { class: "row wrap" }, inspectBtn),
+        preview,
+      ),
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        {
+          label: "Deny",
+          variant: "danger",
+          keepOpen: true,
+          onClick: async (close) => {
+            if (!inspected) {
+              codeField.setError("Look up a pending request first");
+              return;
+            }
+            try {
+              await ctx.api.post("/api/auth/qr/respond", { requestId: inspected.requestId, approve: false });
+              ctx.toast.success("Sign-in request denied");
+              close();
+            } catch (error) {
+              codeField.setError(apiErrorMessage(error));
+            }
+          },
+        },
+        {
+          label: "Approve sign-in",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            if (!inspected) {
+              await inspectInput();
+              if (!inspected) return;
+            }
+            try {
+              await ctx.api.post("/api/auth/qr/respond", { requestId: inspected.requestId, approve: true });
+              ctx.toast.success("Other device approved and signed in");
+              close();
+              void loadSessions(true);
+            } catch (error) {
+              codeField.setError(apiErrorMessage(error));
+            }
+          },
+        },
+      ],
+    });
+    window.setTimeout(() => codeInput.focus(), 60);
+  }
+
   // ---------------------------------------------------------------- sessions
   const sessionsCard = card({
     title: "Active sessions",
     subtitle: "Devices currently signed in to your account",
     actions: [
+      h(
+        "button",
+        { class: "btn btn-sm", type: "button", onClick: () => openLinkDeviceModal() },
+        iconSvg("qr", 14),
+        "Link a device",
+      ),
       iconButton("refresh", "Refresh sessions", () => void loadSessions(), { size: "sm" }),
       h(
         "button",
@@ -209,13 +765,12 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     accountCard,
     displayCard,
     passwordCard,
+    twoFactorCard,
     h("div", { class: "cp-span-2" }, sessionsCard),
   );
   host.appendChild(grid);
 
   // -------------------------------------------------------------- behaviour
-  /** `quiet`: a live refresh keeps the list in place while it loads, and
-   * keeps it when loading fails. */
   async function loadSessions(quiet = false): Promise<void> {
     if (!sessionsHost) return;
     if (!quiet) sessionsHost.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading sessions…")));
@@ -330,25 +885,20 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   async function reloadIdentity(): Promise<void> {
     try {
       const fresh = await ctx.api.get<MeResponse>("/api/auth/me");
-      // A name changed elsewhere fills the field unless it is being edited.
       if (displayInput.value === user.displayName && document.activeElement !== displayInput) {
         displayInput.value = fresh.user.displayName;
       }
       Object.assign(user, fresh.user);
       drawAccount(user);
     } catch {
-      /* the tray is already refreshed by ctx.refreshUser */
+      /* tray already refreshed */
     }
   }
 
   async function reloadAll(): Promise<void> {
-    await Promise.all([reloadIdentity(), loadSessions()]);
+    await Promise.all([reloadIdentity(), loadTwoFactor(true), loadSessions()]);
   }
 
-  // "Revoke session" opens again (a reload, another device) while that
-  // session still exists; on the device it names, confirming signs that
-  // device out, as asked. "Sign out other sessions" is not kept: on another
-  // device it would mean the other sessions of that device.
   profileDialogs.get(tab)?.();
   profileDialogs.set(
     tab,
@@ -365,11 +915,12 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     }),
   );
 
-  // Live: sessions signed in or out anywhere, and this account changed by
-  // another window, another device or an administrator.
   const realtime = getRealtime(ctx.events);
   const refreshSessions = debounceTask(() => void loadSessions(true), 300);
-  const refreshAccount = debounceTask(() => void reloadIdentity(), 300);
+  const refreshAccount = debounceTask(() => {
+    void reloadIdentity();
+    void loadTwoFactor(true);
+  }, 300);
   const mine = (data: { userId?: number } | null | undefined): boolean => !data?.userId || data.userId === user.id;
   const stops = [
     realtime.on<{ userId?: number }>("session.changed", (data) => {
@@ -387,7 +938,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     }),
   ];
 
-  await loadSessions();
+  await Promise.all([loadTwoFactor(), loadSessions()]);
   scrollToSection(host, tab.section);
   return () => {
     profileDialogs.get(tab)?.();
@@ -397,4 +948,3 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     for (const stop of stops) stop();
   };
 }
-

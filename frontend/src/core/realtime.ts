@@ -168,7 +168,7 @@ export class QueryCache {
  */
 export class RealtimeStore {
   readonly cache = new QueryCache();
-  private readonly unsubscribers: Array<() => void> = [];
+  private readonly streamUnsubs = new Map<string, () => void>();
   private readonly listeners = new Map<string, Set<EventHandler>>();
   private readonly resyncListeners = new Set<(reason: string) => void>();
 
@@ -180,7 +180,9 @@ export class RealtimeStore {
       set = new Set();
       this.listeners.set(kind, set);
       const unsubscribe = this.events.on(kind, (event) => {
-        for (const listener of set ?? []) {
+        const current = this.listeners.get(kind);
+        if (!current) return;
+        for (const listener of Array.from(current)) {
           try {
             listener(event.data as T, event as RastEvent<T>);
           } catch (error) {
@@ -188,14 +190,21 @@ export class RealtimeStore {
           }
         }
       });
-      this.unsubscribers.push(unsubscribe);
+      this.streamUnsubs.set(kind, unsubscribe);
     }
     set.add(handler as EventHandler);
     return () => {
       const current = this.listeners.get(kind);
       if (!current) return;
       current.delete(handler as EventHandler);
-      if (current.size === 0) this.listeners.delete(kind);
+      if (current.size === 0) {
+        this.listeners.delete(kind);
+        const unsub = this.streamUnsubs.get(kind);
+        if (unsub) {
+          this.streamUnsubs.delete(kind);
+          unsub();
+        }
+      }
     };
   }
 
@@ -234,13 +243,14 @@ export class RealtimeStore {
   }
 
   dispose(): void {
-    for (const unsubscribe of this.unsubscribers.splice(0)) {
+    for (const unsubscribe of this.streamUnsubs.values()) {
       try {
         unsubscribe();
       } catch {
         /* ignore */
       }
     }
+    this.streamUnsubs.clear();
     this.listeners.clear();
     this.resyncListeners.clear();
     this.cache.invalidateAll();

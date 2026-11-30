@@ -187,32 +187,49 @@ async function mountMail(ctx: AppContext): Promise<void> {
     void render();
   }
 
-  const refreshSoon = debounce(() => {
-    void (async () => {
-      try {
+  let refreshing = false;
+  let refreshQueued = false;
+
+  async function runRefresh(): Promise<void> {
+    if (disposed) return;
+    if (refreshing) {
+      refreshQueued = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      do {
+        refreshQueued = false;
         const hadDomain = Boolean(overview?.domain);
         await loadOverview();
+        if (disposed) return;
         if (!overview?.domain || !hadDomain) {
           // The domain was just set (or removed): the whole view changes.
           await render();
-          return;
+          continue;
         }
         if (place.thread !== null) {
           const before = threadKey(thread);
           await loadThread();
-          if (threadKey(thread) !== before) renderThread();
+          if (!disposed && threadKey(thread) !== before) renderThread();
         } else {
           await loadList();
-          renderList();
+          if (!disposed) renderList();
         }
-      } catch {
-        // The next change tries again.
-      }
-    })();
-  }, 300);
+      } while (refreshQueued && !disposed);
+    } catch {
+      // The next change tries again.
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  const refreshSoon = debounce(() => {
+    void runRefresh();
+  }, 200);
 
   function threadKey(t: MailThread | null): string {
-    return t ? t.messages.map((m) => `${m.id}:${m.status}:${m.starred}:${m.folder}`).join(",") : "";
+    return t ? t.messages.map((m) => `${m.id}:${m.status}:${m.starred}:${m.seen}:${m.folder}`).join(",") : "";
   }
 
   // ---- Side bar -----------------------------------------------------------
@@ -613,23 +630,166 @@ async function mountMail(ctx: AppContext): Promise<void> {
     return article;
   }
 
+  const frameThemeSyncs = new Set<() => void>();
+
+  function cssColorRgb(value: string): [number, number, number, number] | null {
+    const match = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(value.trim());
+    if (!match) return null;
+    return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
+  }
+
+  function hasExplicitLightPageCanvas(doc: Document): boolean {
+    const body = doc.body;
+    if (!body) return false;
+    const isLight = (value: string | null | undefined): boolean => {
+      if (!value) return false;
+      const rgba = cssColorRgb(value);
+      if (!rgba || rgba[3] < 0.2) return false;
+      const lum = (0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]) / 255;
+      return lum > 0.72;
+    };
+    // Check whether the email author set an explicit light background on body or its main table/wrapper.
+    if (body.hasAttribute("bgcolor") || body.style.backgroundColor || body.style.background) {
+      const bg = doc.defaultView?.getComputedStyle(body).backgroundColor;
+      if (isLight(bg)) return true;
+    }
+    const directBlocks = Array.from(body.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
+    // Single centered/table newsletter container with its own white canvas (e.g. verification emails).
+    if (directBlocks.length <= 2) {
+      for (const el of directBlocks) {
+        const candidate = el.tagName === "CENTER" ? (el.firstElementChild as HTMLElement | null) : el;
+        if (!candidate) continue;
+        if (candidate.tagName === "TABLE" || candidate.getAttribute("role") === "presentation") {
+          const bg = doc.defaultView?.getComputedStyle(candidate).backgroundColor;
+          if (isLight(bg)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasExplicitDarkPageCanvas(doc: Document): boolean {
+    const body = doc.body;
+    if (!body) return false;
+    const isDark = (value: string | null | undefined): boolean => {
+      if (!value) return false;
+      const rgba = cssColorRgb(value);
+      if (!rgba || rgba[3] < 0.2) return false;
+      const lum = (0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]) / 255;
+      return lum < 0.3;
+    };
+    const bg = doc.defaultView?.getComputedStyle(body).backgroundColor;
+    if (body.hasAttribute("bgcolor") || body.style.backgroundColor || body.style.background) {
+      if (isDark(bg)) return true;
+    }
+    const first = body.firstElementChild as HTMLElement | null;
+    if (first && isDark(doc.defaultView?.getComputedStyle(first).backgroundColor)) return true;
+    return false;
+  }
+
+  function applyFrameTheme(frame: HTMLIFrameElement, wrap: HTMLElement): void {
+    try {
+      const doc = frame.contentDocument;
+      if (!doc?.head || !doc.body) return;
+      const rootStyle = getComputedStyle(document.documentElement);
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const text = rootStyle.getPropertyValue("--text").trim() || (isDark ? "#e8edf3" : "#26323f");
+      const textDim = rootStyle.getPropertyValue("--text-dim").trim() || (isDark ? "#b3bdc9" : "#4e5a67");
+      const accent = rootStyle.getPropertyValue("--accent").trim() || (isDark ? "#7cb3f4" : "#2563eb");
+      const border = rootStyle.getPropertyValue("--border-strong").trim() || (isDark ? "#4a5563" : "#c7cfd8");
+
+      let styleEl = doc.getElementById("rast-mail-theme") as HTMLStyleElement | null;
+      if (!styleEl) {
+        styleEl = doc.createElement("style");
+        styleEl.id = "rast-mail-theme";
+        doc.head.appendChild(styleEl);
+      }
+
+      // Reset our override first so canvas detection reads the email's own styling.
+      styleEl.textContent = "html{background:transparent!important}body{background:transparent}";
+      const lightCanvas = hasExplicitLightPageCanvas(doc);
+      const darkCanvas = hasExplicitDarkPageCanvas(doc);
+
+      wrap.classList.toggle("is-light-canvas", isDark && lightCanvas && !darkCanvas);
+
+      if (isDark && lightCanvas && !darkCanvas) {
+        // Newsletter/transactional email explicitly authored on a white canvas:
+        // preserve its light canvas cleanly inside a rounded card so logos & dark text stay crisp.
+        styleEl.textContent = `
+          html { background: #ffffff !important; color: #202124 !important; color-scheme: light; }
+          body { margin: 0; padding: 14px 16px !important; background: #ffffff; color: #202124; }
+        `;
+      } else if (isDark) {
+        // Plain/reply HTML or dark-themed HTML: blend into RAST's dark surface with no white frame.
+        styleEl.textContent = `
+          html { background: transparent !important; color: ${text} !important; color-scheme: dark; }
+          body { margin: 0; padding: ${darkCanvas ? "0" : "2px 0 6px"} !important; background: transparent; color: ${text}; }
+          a { color: ${accent}; }
+          blockquote, .gmail_quote blockquote, .rast-quote blockquote {
+            border-left: 2px solid ${border} !important;
+            color: ${textDim};
+          }
+          .gmail_attr, .rast-quote { color: ${textDim}; }
+          hr { border: 0; border-top: 1px solid ${border}; }
+        `;
+      } else {
+        styleEl.textContent = `
+          html { background: transparent !important; color: ${text} !important; color-scheme: light; }
+          body { margin: 0; padding: ${darkCanvas ? "0" : "2px 0 6px"} !important; background: transparent; color: ${text}; }
+          a { color: ${accent}; }
+          blockquote, .gmail_quote blockquote, .rast-quote blockquote {
+            border-left: 2px solid ${border} !important;
+            color: ${textDim};
+          }
+          .gmail_attr, .rast-quote { color: ${textDim}; }
+        `;
+      }
+    } catch {
+      // Sandboxed/other-origin fallback: keep default rendering.
+    }
+  }
+
   function htmlBody(m: MailMessage): HTMLElement {
     const wrap = h("div", { class: "mail-html" });
     const frame = h("iframe", { class: "mail-frame", title: "Message" }) as HTMLIFrameElement;
     frame.setAttribute("sandbox", "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
     frame.setAttribute("referrerpolicy", "no-referrer");
+    let observer: ResizeObserver | null = null;
     const fit = (): void => {
       try {
         const doc = frame.contentDocument;
-        if (doc?.documentElement) frame.style.height = `${Math.min(20000, doc.documentElement.scrollHeight + 4)}px`;
+        if (!doc?.documentElement) return;
+        const bodyH = doc.body ? doc.body.scrollHeight : 0;
+        const docH = doc.documentElement.scrollHeight;
+        const next = Math.max(bodyH, docH, 40);
+        frame.style.height = `${Math.min(20000, next + 4)}px`;
       } catch {
         // Another origin: the frame keeps its height.
       }
     };
+    const syncTheme = (): void => {
+      if (!frame.isConnected) {
+        frameThemeSyncs.delete(syncTheme);
+        observer?.disconnect();
+        observer = null;
+        return;
+      }
+      applyFrameTheme(frame, wrap);
+      fit();
+    };
+    frameThemeSyncs.add(syncTheme);
     frame.addEventListener("load", () => {
+      applyFrameTheme(frame, wrap);
       fit();
       const doc = frame.contentDocument;
-      if (doc?.body) new ResizeObserver(fit).observe(doc.body);
+      observer?.disconnect();
+      if (doc?.body) {
+        observer = new ResizeObserver(fit);
+        observer.observe(doc.body);
+        for (const img of Array.from(doc.images)) {
+          if (!img.complete) img.addEventListener("load", fit, { once: true });
+        }
+      }
     });
     const load = (images: boolean): void => {
       frame.src = `/api/mail/messages/${m.id}/html${images ? "?images=1" : ""}`;
@@ -703,6 +863,9 @@ async function mountMail(ctx: AppContext): Promise<void> {
   // loses (shared addresses, group membership, a new name).
   const stops = [
     realtime.on("mail.changed", () => refreshSoon()),
+    realtime.on<{ notification?: { appId?: string } }>("notification.created", (data) => {
+      if (data?.notification?.appId === "mail") refreshSoon();
+    }),
     realtime.on("access.changed", () => refreshSoon()),
     realtime.on("group.changed", () => refreshSoon()),
     realtime.on<{ userId?: number }>("user.changed", (data) => {
@@ -710,9 +873,40 @@ async function mountMail(ctx: AppContext): Promise<void> {
     }),
     realtime.onResync(() => refreshSoon()),
   ];
+
+  // Refresh when the browser tab becomes visible or regains focus so mail
+  // received while backgrounded shows immediately without manual reload.
+  const onVisible = (): void => {
+    if (document.visibilityState === "visible") refreshSoon();
+  };
+  const onFocus = (): void => refreshSoon();
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("focus", onFocus);
+
+  // Fallback poll only while the SSE stream is not connected.
+  const fallbackTimer = window.setInterval(() => {
+    if (document.visibilityState === "visible" && realtime.status !== "connected") {
+      refreshSoon();
+    }
+  }, 15_000);
+
+  // Keep open HTML email iframes aligned when the user switches dark/light theme or accent.
+  const themeObserver = new MutationObserver(() => {
+    for (const sync of Array.from(frameThemeSyncs)) sync();
+  });
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme", "data-accent"],
+  });
+
   ctx.onDispose(() => {
     disposed = true;
     stops.forEach((stop) => stop());
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("focus", onFocus);
+    window.clearInterval(fallbackTimer);
+    themeObserver.disconnect();
+    frameThemeSyncs.clear();
   });
 }
 

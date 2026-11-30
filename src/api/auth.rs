@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -16,7 +16,7 @@ use sqlx::Row;
 use crate::{
     access::{self, app_label},
     audit::{self, AuditLog},
-    auth::{self, csrf, password, session, AuthUser, PeerAddr, Role},
+    auth::{self, csrf, password, qr_login, session, totp, AuthUser, PeerAddr, Role},
     db,
     error::{AppError, AppResult},
     state::AppState,
@@ -33,6 +33,13 @@ pub fn routes() -> Router<AppState> {
             get(list_sessions).delete(revoke_all_sessions),
         )
         .route("/api/auth/sessions/{id}", delete(revoke_session))
+        .route("/api/auth/2fa", get(two_factor_status))
+        .route("/api/auth/2fa/setup", post(two_factor_setup))
+        .route("/api/auth/2fa/confirm", post(two_factor_confirm))
+        .route("/api/auth/2fa/recovery-codes", post(two_factor_regenerate_codes))
+        .route("/api/auth/2fa/disable", post(two_factor_disable))
+        .route("/api/auth/qr/inspect", get(qr_inspect))
+        .route("/api/auth/qr/respond", post(qr_respond))
 }
 
 fn peer_ip(peer: PeerAddr) -> std::net::IpAddr {
@@ -202,7 +209,7 @@ pub async fn login(
         return Err(AppError::Unauthorized("invalid username or password"));
     }
 
-    // Success: reset counters, transparently upgrade weak hashes.
+    // Password verified: reset password failure counters and transparently upgrade weak hashes.
     let new_hash = if password::needs_rehash(&stored_hash) {
         password::hash_password_async(body.password.clone())
             .await
@@ -210,6 +217,34 @@ pub async fn login(
     } else {
         None
     };
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if totp::is_enabled(&state.db, user_id).await? {
+        sqlx::query(
+            "UPDATE users SET failed_attempts = 0, locked_until = 0,
+                    password_hash = COALESCE(?, password_hash) WHERE id = ?",
+        )
+        .bind(new_hash)
+        .bind(user_id)
+        .execute(&state.db)
+        .await?;
+        let challenge = totp::create_challenge(&state.db, user_id, &ip_str, &user_agent).await?;
+        let mut response = Json(serde_json::json!({
+            "twoFactorRequired": true,
+            "challengeToken": challenge.token,
+            "expiresAt": challenge.expires_at,
+        }))
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    }
+
     sqlx::query(
         "UPDATE users SET failed_attempts = 0, locked_until = 0, last_login_at = ?,
                 password_hash = COALESCE(?, password_hash) WHERE id = ?",
@@ -230,33 +265,39 @@ pub async fn login(
     state.login_user_limiter.reset(&user_key);
     state.login_ip_limiter.reset(&ip_str);
 
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    issue_login_session(&state, user_id, &username, &ip_str, &user_agent, "auth.login", None).await
+}
+
+async fn issue_login_session(
+    state: &AppState,
+    user_id: i64,
+    username: &str,
+    ip_str: &str,
+    user_agent: &str,
+    audit_action: &'static str,
+    detail: Option<&str>,
+) -> AppResult<Response> {
     let new_session = session::create(
         &state.db,
         user_id,
         state.config.session_ttl_hours,
-        &ip_str,
-        &user_agent,
+        ip_str,
+        user_agent,
     )
     .await?;
     let csrf_token = csrf::token(&state.secrets, &new_session.session_id);
-    sessions_changed(&state, user_id);
-    account_noted(&state, user_id, "signed_in", false);
+    sessions_changed(state, user_id);
+    account_noted(state, user_id, "signed_in", false);
 
-    audit::record_with_events(
-        &state.db,
-        &state.events,
-        AuditLog::new("auth.login")
-            .object("user", user_id.to_string())
-            .anonymous(&username)
-            .success()
-            .ip(&ip_str),
-    )
-    .await;
+    let mut log = AuditLog::new(audit_action)
+        .object("user", user_id.to_string())
+        .anonymous(username)
+        .success()
+        .ip(ip_str);
+    if let Some(d) = detail {
+        log = log.detail(d);
+    }
+    audit::record_with_events(&state.db, &state.events, log).await;
 
     let record = users::find_by_id(&state.db, user_id)
         .await?
@@ -693,9 +734,777 @@ pub async fn issue_setup_token(pool: &sqlx::SqlitePool) -> AppResult<String> {
     Ok(token)
 }
 
+
+// ---------------------------------------------------------------------------
+// Two-factor authentication (TOTP + recovery codes)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginTwoFactorRequest {
+    pub challenge_token: String,
+    pub code: String,
+}
+
+/// POST /api/auth/login/2fa — complete a password-verified login with a TOTP or recovery code.
+pub async fn login_2fa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    Json(body): Json<LoginTwoFactorRequest>,
+) -> AppResult<Response> {
+    let ip = auth::client_ip(&headers, peer_ip(peer), &state.config);
+    let ip_str = ip.to_string();
+    match state.login_ip_limiter.check(&ip_str) {
+        auth::rate_limit::Decision::Allowed => {}
+        auth::rate_limit::Decision::Limited { retry_after_secs } => {
+            return Err(AppError::TooManyRequests {
+                retry_after_secs,
+                message: "too many verification attempts, try again later",
+            });
+        }
+    }
+    let token = body.challenge_token.trim();
+    let code = body.code.trim();
+    if token.is_empty() || code.is_empty() || code.len() > 32 {
+        return Err(AppError::Unauthorized("invalid verification code"));
+    }
+    let Some(challenge) = totp::lookup_challenge(&state.db, token).await? else {
+        return Err(AppError::Unauthorized(
+            "verification session expired; sign in again",
+        ));
+    };
+    let Some(user) = users::find_by_id(&state.db, challenge.user_id).await? else {
+        let _ = totp::delete_challenge(&state.db, &challenge.id).await;
+        return Err(AppError::Unauthorized("account no longer exists"));
+    };
+    if !user.active {
+        let _ = totp::delete_challenge(&state.db, &challenge.id).await;
+        return Err(AppError::Unauthorized("account is disabled"));
+    }
+
+    match totp::verify_user_second_factor(&state.db, &state.secrets, user.id, code).await? {
+        Some(used_recovery) => {
+            totp::delete_challenge(&state.db, &challenge.id).await?;
+            let now = db::now_ms();
+            sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(user.id)
+                .execute(&state.db)
+                .await?;
+            sqlx::query(
+                "INSERT INTO login_attempts (username, ip, success, created_at) VALUES (?, ?, 1, ?)",
+            )
+            .bind(&user.username)
+            .bind(&ip_str)
+            .bind(now)
+            .execute(&state.db)
+            .await?;
+            state
+                .login_user_limiter
+                .reset(&user.username.to_ascii_lowercase());
+            state.login_ip_limiter.reset(&ip_str);
+            let ua = headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(&challenge.user_agent)
+                .to_string();
+            let detail = if used_recovery {
+                Some("signed in with 2FA recovery code")
+            } else {
+                Some("signed in with 2FA TOTP")
+            };
+            issue_login_session(
+                &state,
+                user.id,
+                &user.username,
+                &ip_str,
+                &ua,
+                "auth.login",
+                detail,
+            )
+            .await
+        }
+        None => {
+            let exhausted = totp::record_challenge_failure(&state.db, &challenge.id).await?;
+            audit::record_with_events(
+                &state.db,
+                &state.events,
+                AuditLog::new("auth.login_2fa")
+                    .object("user", user.id.to_string())
+                    .anonymous(&user.username)
+                    .failure()
+                    .detail(if exhausted {
+                        "invalid 2FA code; challenge expired after too many attempts"
+                    } else {
+                        "invalid 2FA code"
+                    })
+                    .ip(&ip_str),
+            )
+            .await;
+            if exhausted {
+                Err(AppError::Unauthorized(
+                    "too many invalid codes; please sign in again",
+                ))
+            } else {
+                Err(AppError::Unauthorized(
+                    "invalid verification code; try again or use a recovery code",
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoFactorStatusResponse {
+    pub enabled: bool,
+    pub confirmed_at: Option<i64>,
+    pub recovery_codes_remaining: i64,
+}
+
+/// GET /api/auth/2fa
+pub async fn two_factor_status(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<TwoFactorStatusResponse>> {
+    let st = totp::status(&state.db, user.id).await?;
+    Ok(Json(TwoFactorStatusResponse {
+        enabled: st.enabled,
+        confirmed_at: st.confirmed_at,
+        recovery_codes_remaining: st.recovery_codes_remaining,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoFactorSetupResponse {
+    pub secret: String,
+    pub otpauth_url: String,
+    pub qr_svg: String,
+    pub issuer: String,
+    pub account: String,
+}
+
+/// POST /api/auth/2fa/setup — start enrollment and return QR SVG + Base32 secret.
+pub async fn two_factor_setup(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<TwoFactorSetupResponse>> {
+    let secret = totp::begin_enrollment(&state.db, &state.secrets, user.id).await?;
+    let issuer = db::get_setting(&state.db, "siteName")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::NAME.to_string());
+    let otpauth_url = totp::otpauth_uri(&issuer, &user.username, &secret);
+    let qr_svg = totp::render_qr_svg(&otpauth_url)?;
+    Ok(Json(TwoFactorSetupResponse {
+        secret,
+        otpauth_url,
+        qr_svg,
+        issuer,
+        account: user.username,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TwoFactorConfirmRequest {
+    pub code: String,
+}
+
+/// POST /api/auth/2fa/confirm — verify one 6-digit code, activate 2FA, and return recovery codes.
+pub async fn two_factor_confirm(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<TwoFactorConfirmRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let recovery_codes =
+        totp::confirm_enrollment(&state.db, &state.secrets, user.id, body.code.trim()).await?;
+    account_noted(&state, user.id, "2fa_enabled", true);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.2fa_enable").actor(&user).success(),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "enabled": true,
+        "recoveryCodes": recovery_codes,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasswordOnlyRequest {
+    pub password: String,
+}
+
+/// POST /api/auth/2fa/recovery-codes — replace recovery codes after password check.
+pub async fn two_factor_regenerate_codes(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<PasswordOnlyRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !totp::is_enabled(&state.db, user.id).await? {
+        return Err(AppError::bad_request(
+            "two-factor authentication is not enabled",
+        ));
+    }
+    if !users::verify_password(&state.db, user.id, &body.password).await? {
+        return Err(AppError::Unauthorized("current password is incorrect"));
+    }
+    let codes = totp::replace_recovery_codes(&state.db, user.id).await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.2fa_recovery_regenerate")
+            .actor(&user)
+            .success(),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "recoveryCodes": codes })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TwoFactorDisableRequest {
+    pub password: String,
+    pub code: String,
+}
+
+/// POST /api/auth/2fa/disable — disable 2FA after verifying current password + 2FA code.
+pub async fn two_factor_disable(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<TwoFactorDisableRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !totp::is_enabled(&state.db, user.id).await? {
+        return Err(AppError::bad_request(
+            "two-factor authentication is not enabled",
+        ));
+    }
+    if !users::verify_password(&state.db, user.id, &body.password).await? {
+        return Err(AppError::Unauthorized("current password is incorrect"));
+    }
+    if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, body.code.trim())
+        .await?
+        .is_none()
+    {
+        return Err(AppError::Unauthorized(
+            "invalid 6-digit code or recovery code",
+        ));
+    }
+    totp::disable(&state.db, user.id).await?;
+    account_noted(&state, user.id, "2fa_disabled", true);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.2fa_disable").actor(&user).success(),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "enabled": false })))
+}
+
+// ---------------------------------------------------------------------------
+// QR Device Login
+// ---------------------------------------------------------------------------
+
+fn request_origin(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return origin.trim_end_matches('/').to_string();
+    }
+    if let Some(public) = state
+        .config
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return public.trim_end_matches('/').to_string();
+    }
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost:8720");
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(if state.config.secure_cookies {
+            "https"
+        } else {
+            "http"
+        });
+    format!("{proto}://{host}")
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrStartResponse {
+    pub request_id: String,
+    pub poll_secret: String,
+    pub verification_code: String,
+    pub approve_url: String,
+    pub qr_svg: String,
+    pub expires_at: i64,
+}
+
+/// POST /api/auth/qr/start — generate a short-lived QR code for device sign-in.
+pub async fn qr_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+) -> AppResult<Response> {
+    let ip = auth::client_ip(&headers, peer_ip(peer), &state.config).to_string();
+    match state.login_ip_limiter.check(&format!("qr:{ip}")) {
+        auth::rate_limit::Decision::Allowed => {}
+        auth::rate_limit::Decision::Limited { retry_after_secs } => {
+            return Err(AppError::TooManyRequests {
+                retry_after_secs,
+                message: "too many QR sign-in requests, wait a moment",
+            });
+        }
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let started = qr_login::start(&state.db, &ip, ua).await?;
+    let origin = request_origin(&state, &headers);
+    let approve_url = format!("{origin}/?qr_login={}", started.approve_token);
+    let qr_svg = totp::render_qr_svg(&approve_url)?;
+    let mut response = Json(QrStartResponse {
+        request_id: started.id,
+        poll_secret: started.poll_secret,
+        verification_code: started.verification_code,
+        approve_url,
+        qr_svg,
+        expires_at: started.expires_at,
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPollRequest {
+    pub request_id: String,
+    pub poll_secret: String,
+}
+
+/// POST /api/auth/qr/poll — polled by the requesting browser until approved/denied/expired.
+pub async fn qr_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: PeerAddr,
+    Json(body): Json<QrPollRequest>,
+) -> AppResult<Response> {
+    match qr_login::poll(&state.db, body.request_id.trim(), body.poll_secret.trim()).await? {
+        qr_login::PollOutcome::Pending { expires_at } => {
+            let mut resp = Json(serde_json::json!({
+                "status": "pending",
+                "expiresAt": expires_at,
+            }))
+            .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(resp)
+        }
+        qr_login::PollOutcome::Denied => {
+            let mut resp = Json(serde_json::json!({ "status": "denied" })).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(resp)
+        }
+        qr_login::PollOutcome::Expired => {
+            let mut resp = Json(serde_json::json!({ "status": "expired" })).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(resp)
+        }
+        qr_login::PollOutcome::Approved { user_id } => {
+            let Some(user) = users::find_by_id(&state.db, user_id).await? else {
+                return Err(AppError::Unauthorized("account no longer exists"));
+            };
+            if !user.active {
+                return Err(AppError::Unauthorized("account is disabled"));
+            }
+            let ip_str = auth::client_ip(&headers, peer_ip(peer), &state.config).to_string();
+            let ua = headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let now = db::now_ms();
+            sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(user.id)
+                .execute(&state.db)
+                .await?;
+            let new_session = session::create(
+                &state.db,
+                user.id,
+                state.config.session_ttl_hours,
+                &ip_str,
+                &ua,
+            )
+            .await?;
+            let csrf_token = csrf::token(&state.secrets, &new_session.session_id);
+            sessions_changed(&state, user.id);
+            account_noted(&state, user.id, "signed_in", false);
+            audit::record_with_events(
+                &state.db,
+                &state.events,
+                AuditLog::new("auth.qr_login")
+                    .object("user", user.id.to_string())
+                    .anonymous(&user.username)
+                    .success()
+                    .detail("signed in via approved QR device login")
+                    .ip(&ip_str),
+            )
+            .await;
+            let cookie = auth::session_cookie(
+                &new_session.token,
+                state.config.session_ttl_hours,
+                state.config.secure_cookies,
+            );
+            let mut response = Json(serde_json::json!({
+                "status": "approved",
+                "user": UserDto::from(user),
+                "csrfToken": csrf_token,
+                "expiresAt": new_session.expires_at,
+            }))
+            .into_response();
+            response.headers_mut().insert(
+                header::SET_COOKIE,
+                HeaderValue::from_str(&cookie)
+                    .map_err(|_| AppError::internal("invalid cookie"))?,
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(response)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QrInspectQuery {
+    pub token: Option<String>,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrInspectResponse {
+    pub request_id: String,
+    pub verification_code: String,
+    pub requester_ip: String,
+    pub requester_ua: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// GET /api/auth/qr/inspect — inspect a pending QR sign-in request from a signed-in device.
+pub async fn qr_inspect(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Query(q): Query<QrInspectQuery>,
+) -> AppResult<Json<QrInspectResponse>> {
+    let info = qr_login::inspect(&state.db, q.token.as_deref(), q.code.as_deref()).await?;
+    Ok(Json(QrInspectResponse {
+        request_id: info.id,
+        verification_code: info.verification_code,
+        requester_ip: info.requester_ip,
+        requester_ua: info.requester_ua,
+        created_at: info.created_at,
+        expires_at: info.expires_at,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrRespondRequest {
+    pub request_id: String,
+    pub approve: bool,
+}
+
+/// POST /api/auth/qr/respond — explicitly approve or deny a QR sign-in request.
+pub async fn qr_respond(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<QrRespondRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let info =
+        qr_login::respond(&state.db, body.request_id.trim(), user.id, body.approve).await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new(if body.approve {
+            "auth.qr_approve"
+        } else {
+            "auth.qr_deny"
+        })
+        .actor(&user)
+        .object("qr_login", &info.id)
+        .success()
+        .detail(format!("requester ip={}", info.requester_ip)),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "status": info.status,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    use axum::{
+        body::Body,
+        http::{Method, Request},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn test_app() -> (tempfile::TempDir, axum::Router, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::from_parts(
+            None,
+            crate::config::FileConfig {
+                data_dir: Some(dir.path().join("data")),
+                storage_dir: Some(dir.path().join("storage")),
+                docker_enabled: Some(false),
+                setup_token_required: Some(false),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        cfg.secure_cookies = false;
+        let state = AppState::new(cfg).await.unwrap();
+        users::create(
+            &state.db,
+            &state.config,
+            "alice",
+            "Sup3r-Secret-1!",
+            Role::Admin,
+            Some("Alice"),
+            Some(0),
+        )
+        .await
+        .unwrap();
+        let app = crate::api::router(state.clone());
+        (dir, app, state)
+    }
+
+    async fn send_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        if let Some(t) = csrf {
+            req = req.header("x-csrf-token", t);
+        }
+        let body = if let Some(b) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b.to_string())
+        } else {
+            Body::empty()
+        };
+        let mut request = req.body(body).unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let resp = app.clone().oneshot(request).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, headers, json)
+    }
+
+    fn extract_cookie(headers: &HeaderMap) -> String {
+        headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn full_2fa_and_qr_login_http_flow() {
+        let (_dir, app, _state) = test_app().await;
+
+        // 1. Password login before 2FA is enabled.
+        let (st, hdrs, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let cookie = extract_cookie(&hdrs);
+        let csrf = body["csrfToken"].as_str().unwrap().to_string();
+
+        // 2. Enroll 2FA (setup + confirm).
+        let (st, _, setup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let secret = setup["secret"].as_str().unwrap();
+        assert!(setup["qrSvg"].as_str().unwrap().contains("<svg"));
+
+        let secret_bytes = totp::base32_decode(secret).unwrap();
+        let step = (db::now_secs() as u64) / 30;
+        let code = totp::code_for_step(&secret_bytes, step);
+
+        let (st, _, confirm) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({"code": code})),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let recovery_code = confirm["recoveryCodes"][0].as_str().unwrap().to_string();
+
+        // 3. New login now requires 2FA challenge.
+        let (st, hdrs2, chal) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(chal["twoFactorRequired"], true);
+        assert!(hdrs2.get(header::SET_COOKIE).is_none());
+        let challenge_token = chal["challengeToken"].as_str().unwrap();
+
+        // Wrong code rejected.
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login/2fa",
+            Some(serde_json::json!({"challengeToken": challenge_token, "code": "000000"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Recovery code succeeds and issues a valid session cookie.
+        let (st, hdrs3, login2) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login/2fa",
+            Some(serde_json::json!({"challengeToken": challenge_token, "code": recovery_code})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(login2["user"]["twoFactorEnabled"], true);
+        let cookie2 = extract_cookie(&hdrs3);
+        let csrf2 = login2["csrfToken"].as_str().unwrap().to_string();
+
+        // 4. QR Device Login: unauthenticated browser starts -> signed-in device inspects & approves -> browser polls & gets session.
+        let (st, _, qr) = send_json(&app, Method::POST, "/api/auth/qr/start", None, None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(qr["qrSvg"].as_str().unwrap().contains("<svg"));
+        let req_id = qr["requestId"].as_str().unwrap();
+        let poll_secret = qr["pollSecret"].as_str().unwrap();
+        let vcode = qr["verificationCode"].as_str().unwrap();
+
+        let (st, _, poll1) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/qr/poll",
+            Some(serde_json::json!({"requestId": req_id, "pollSecret": poll_secret})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(poll1["status"], "pending");
+
+        // Signed-in device inspects by 6-digit code and approves.
+        let (st, _, inspected) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/auth/qr/inspect?code={vcode}"),
+            None,
+            Some(&cookie2),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(inspected["requestId"], req_id);
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/qr/respond",
+            Some(serde_json::json!({"requestId": req_id, "approve": true})),
+            Some(&cookie2),
+            Some(&csrf2),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Requesting browser polls again -> receives approved + session cookie!
+        let (st, hdrs4, poll2) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/qr/poll",
+            Some(serde_json::json!({"requestId": req_id, "pollSecret": poll_secret})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(poll2["status"], "approved");
+        let qr_cookie = extract_cookie(&hdrs4);
+
+        // New session from QR works on /api/auth/me.
+        let (st, _, me) = send_json(&app, Method::GET, "/api/auth/me", None, Some(&qr_cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(me["user"]["username"], "alice");
+    }
 
     #[test]
     fn setup_token_hash_is_not_reversible() {

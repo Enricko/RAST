@@ -1978,3 +1978,177 @@ body.app-ready #boot-splash {
 }
 .notif-item:hover .notif-item-remove, .notif-item:focus-within .notif-item-remove { opacity: 1; }
 .notif-item-remove:hover { background: var(--surface-3); color: var(--text); }
+
+/* ----------------------------------------------------- 2FA & QR device login */
+
+.auth-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 16px;
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+.auth-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--radius) - 3px);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.auth-mode-btn:hover {
+  color: var(--text);
+}
+
+.auth-mode-btn.is-active {
+  background: var(--surface-2);
+  color: var(--text);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+.auth-otp-input {
+  font-size: 17px;
+  letter-spacing: 0.14em;
+  text-align: center;
+  height: 44px;
+}
+
+.auth-back-btn {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.auth-qr-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.auth-qr-frame,
+.twofa-qr-box {
+  width: 224px;
+  height: 224px;
+  padding: 12px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
+  display: grid;
+  place-items: center;
+  margin: 0 auto;
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+
+.auth-qr-frame svg,
+.twofa-qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.auth-qr-frame.is-expired {
+  opacity: 0.32;
+  filter: grayscale(1);
+}
+
+.auth-qr-loading {
+  display: grid;
+  place-items: center;
+}
+
+.auth-qr-code-box,
+.qr-approve-code-box {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.auth-qr-code,
+.qr-approve-code {
+  font-size: 24px;
+  font-weight: 720;
+  letter-spacing: 0.22em;
+  padding-left: 0.22em;
+  color: var(--text);
+}
+
+.auth-qr-status {
+  font-variant-numeric: tabular-nums;
+}
+
+.auth-qr-steps {
+  line-height: 1.45;
+  max-width: 340px;
+}
+
+.twofa-status-block,
+.twofa-modal-body,
+.qr-approve-body,
+.qr-link-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.twofa-secret-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  border: 1px dashed var(--border-strong);
+}
+
+.twofa-secret-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.twofa-secret-text code {
+  word-break: break-all;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.recovery-codes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.recovery-code-item {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 620;
+  letter-spacing: 0.08em;
+}

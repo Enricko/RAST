@@ -104,6 +104,9 @@ fn public_routes() -> Router<AppState> {
         .route("/api/setup/status", get(auth::setup_status))
         .route("/api/setup", axum::routing::post(auth::setup))
         .route("/api/auth/login", axum::routing::post(auth::login))
+        .route("/api/auth/login/2fa", axum::routing::post(auth::login_2fa))
+        .route("/api/auth/qr/start", axum::routing::post(auth::qr_start))
+        .route("/api/auth/qr/poll", axum::routing::post(auth::qr_poll))
         // Web page windows' files: their pages run in an opaque origin, so
         // their requests carry no session; the address's key is the check.
         .route(

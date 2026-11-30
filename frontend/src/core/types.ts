@@ -11,6 +11,7 @@ export interface User {
   quotaBytes: number;
   usedBytes: number;
   mustChangePassword: boolean;
+  twoFactorEnabled?: boolean;
   createdAt: number;
   updatedAt: number;
   lastLoginAt: number | null;
@@ -526,9 +527,56 @@ export interface BackupSchedule {
 }
 
 /** POST /api/auth/login response (note: features arrive via /api/auth/me). */
-export interface LoginResponse {
+export interface LoginSuccessResponse {
+  twoFactorRequired?: false;
   user: User;
   csrfToken: string;
+  expiresAt: number;
+}
+
+export interface LoginTwoFactorChallengeResponse {
+  twoFactorRequired: true;
+  challengeToken: string;
+  expiresAt: number;
+}
+
+export type LoginResponse = LoginSuccessResponse | LoginTwoFactorChallengeResponse;
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  confirmedAt: number | null;
+  recoveryCodesRemaining: number;
+}
+
+export interface TwoFactorSetupResponse {
+  secret: string;
+  otpauthUrl: string;
+  qrSvg: string;
+  issuer: string;
+  account: string;
+}
+
+export interface QrStartResponse {
+  requestId: string;
+  pollSecret: string;
+  verificationCode: string;
+  approveUrl: string;
+  qrSvg: string;
+  expiresAt: number;
+}
+
+export type QrPollResponse =
+  | { status: "pending"; expiresAt: number }
+  | { status: "denied" }
+  | { status: "expired" }
+  | { status: "approved"; user: User; csrfToken: string; expiresAt: number };
+
+export interface QrInspectResponse {
+  requestId: string;
+  verificationCode: string;
+  requesterIp: string;
+  requesterUa: string;
+  createdAt: number;
   expiresAt: number;
 }
 

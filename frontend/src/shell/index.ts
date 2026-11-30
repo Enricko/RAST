@@ -8,8 +8,8 @@ import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps"
 import { setPackageApps } from "../apps/registry";
 import { EventStream } from "../core/sse";
 import { Store } from "../core/store";
-import { promptDialog } from "../core/ui";
-import type { Bootstrap, MeResponse } from "../core/types";
+import { modal, promptDialog } from "../core/ui";
+import type { Bootstrap, MeResponse, QrInspectResponse } from "../core/types";
 import type { ToastCenter } from "../core/toast";
 import type { AppDefinition } from "../core/app";
 import type { WindowHandle } from "../core/wm";
@@ -74,6 +74,7 @@ export async function boot(root: HTMLElement): Promise<void> {
       if (attempt !== signIn) return;
       setPackageApps((windows ?? []).map(packageAppDefinition));
       openDesktop(me);
+      void maybeHandleQrLogin(deps, me);
     });
   };
 
@@ -184,3 +185,117 @@ export function promptPasswordChange(deps: ShellDeps, toast: ToastCenter): void 
 
 export { promptDialog };
 export type { WindowHandle, AppDefinition, ShellDeps };
+
+function formatQrCode(code: string): string {
+  const d = code.replace(/\D/g, "");
+  return d.length === 6 ? `${d.slice(0, 3)} ${d.slice(3)}` : code;
+}
+
+function summarizeAgent(ua: string): string {
+  if (!ua.trim()) return "Unknown browser";
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /Firefox\//.test(ua)
+      ? "Firefox"
+      : /Chrome\//.test(ua)
+        ? "Chrome"
+        : /Safari\//.test(ua)
+          ? "Safari"
+          : "Browser";
+  const os = /Windows NT/.test(ua)
+    ? "Windows"
+    : /Android/.test(ua)
+      ? "Android"
+      : /iPhone|iPad|iOS/.test(ua)
+        ? "iOS"
+        : /Mac OS X|Macintosh/.test(ua)
+          ? "macOS"
+          : /Linux/.test(ua)
+            ? "Linux"
+            : "";
+  return os ? `${browser} · ${os}` : browser;
+}
+
+async function maybeHandleQrLogin(deps: ShellDeps, me: MeResponse): Promise<void> {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get("qr_login")?.trim();
+  if (!token) return;
+
+  // Strip the single-use token from the address bar immediately.
+  params.delete("qr_login");
+  const cleanSearch = params.toString();
+  const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}${window.location.hash}`;
+  window.history.replaceState(null, "", cleanUrl);
+
+  try {
+    const info = await deps.api.get<QrInspectResponse>(
+      `/api/auth/qr/inspect?token=${encodeURIComponent(token)}`,
+    );
+    const feedback = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
+    const body = h(
+      "div",
+      { class: "qr-approve-body" },
+      h(
+        "p",
+        { class: "muted small" },
+        `Another device is asking to sign in as @${me.user.username}. Confirm the 6-digit code matches what is shown on that screen before approving.`,
+      ),
+      h(
+        "div",
+        { class: "qr-approve-code-box" },
+        h("span", { class: "small muted" }, "Verification code"),
+        h("div", { class: "qr-approve-code mono" }, formatQrCode(info.verificationCode)),
+      ),
+      h(
+        "dl",
+        { class: "kv compact" },
+        h("dt", {}, "Device"),
+        h("dd", {}, summarizeAgent(info.requesterUa)),
+        h("dt", {}, "IP address"),
+        h("dd", { class: "mono" }, info.requesterIp || "unknown"),
+      ),
+      feedback,
+    );
+
+    modal({
+      title: "Approve device sign-in?",
+      body,
+      actions: [
+        {
+          label: "Deny",
+          variant: "danger",
+          keepOpen: true,
+          onClick: async (close) => {
+            try {
+              await deps.api.post("/api/auth/qr/respond", { requestId: info.requestId, approve: false });
+              close();
+            } catch (err) {
+              feedback.hidden = false;
+              feedback.textContent = apiErrorMessage(err);
+            }
+          },
+        },
+        {
+          label: "Approve sign-in",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            try {
+              await deps.api.post("/api/auth/qr/respond", { requestId: info.requestId, approve: true });
+              close();
+            } catch (err) {
+              feedback.hidden = false;
+              feedback.textContent = apiErrorMessage(err);
+            }
+          },
+        },
+      ],
+    });
+  } catch (err) {
+    modal({
+      title: "QR sign-in unavailable",
+      body: h("p", { class: "muted small" }, apiErrorMessage(err)),
+      actions: [{ label: "Close", variant: "primary", onClick: (close) => close() }],
+    });
+  }
+}

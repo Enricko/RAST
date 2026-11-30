@@ -382,6 +382,10 @@ enum UserCommand {
         #[arg(long, value_name = "PASSWORD", hide = true)]
         password: Option<String>,
     },
+    /// Disable two-factor authentication for an account (recovery path)
+    Reset2fa {
+        username: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1333,6 +1337,27 @@ async fn user_command(
                 "Password updated for '{}'. All sessions revoked.",
                 user.username
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        UserCommand::Reset2fa { username } => {
+            let user = users::find_by_username(&pool, &username)
+                .await?
+                .ok_or_else(|| format!("user {username:?} not found"))?;
+            let removed = rast::auth::totp::disable(&pool, user.id).await?;
+            rast::audit::record(
+                &pool,
+                rast::audit::AuditLog::new("user.2fa_reset_cli")
+                    .anonymous(&user.username)
+                    .object("user", user.id.to_string())
+                    .success()
+                    .detail("reset 2FA via CLI"),
+            )
+            .await;
+            if removed {
+                println!("Two-factor authentication disabled for '{}'.", user.username);
+            } else {
+                println!("Two-factor authentication was not enabled for '{}'.", user.username);
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

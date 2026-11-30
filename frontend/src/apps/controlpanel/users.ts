@@ -481,6 +481,9 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
           [
             { label: "Edit user", icon: "edit", onClick: () => openEditModal(user) },
             { label: "Reset password", icon: "key", onClick: () => openResetPasswordModal(user) },
+            ...(user.twoFactorEnabled
+              ? [{ label: "Reset 2FA", icon: "shield", danger: true, onClick: () => void resetUserTwoFactor(user) }]
+              : []),
             { label: "View sessions", icon: "sessions", onClick: () => openSessionsModal(user) },
             "separator",
             user.active
@@ -509,7 +512,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
             h(
               "span",
               { class: "user-cell-text" },
-              h("span", { class: "user-cell-name" }, user.displayName || user.username, isSelf ? h("span", { class: "badge badge-you" }, "you") : null),
+              h("span", { class: "user-cell-name" }, user.displayName || user.username, isSelf ? h("span", { class: "badge badge-you" }, "you") : null, user.twoFactorEnabled ? badge("2FA", "ok") : null),
               h("span", { class: "user-cell-id small faint" }, `@${user.username}`),
             ),
           ),
@@ -1207,6 +1210,24 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     };
     activeWorkflow.setDirty(false);
     window.setTimeout(() => displayInput.focus(), 40);
+  }
+
+  async function resetUserTwoFactor(user: User): Promise<void> {
+    const ok = await confirmDialog({
+      within: ctx.root,
+      title: `Reset 2FA — ${user.username}`,
+      message: `Disable two-factor authentication for @${user.username}? They will be able to sign in with their password only until they enroll again.`,
+      confirmLabel: "Disable 2FA",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await ctx.api.del(`/api/users/${user.id}/2fa`);
+      ctx.toast.success(`Two-factor authentication disabled for ${user.username}`);
+      reloadUsers.run();
+    } catch (error) {
+      ctx.toast.error(apiErrorMessage(error));
+    }
   }
 
   function openResetPasswordModal(user: User): void {

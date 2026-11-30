@@ -27,6 +27,7 @@ pub fn routes() -> Router<AppState> {
             patch(update_user).delete(deactivate_user),
         )
         .route("/api/users/{id}/password", post(admin_set_password))
+        .route("/api/users/{id}/2fa", axum::routing::delete(admin_reset_2fa))
         .route(
             "/api/users/{id}/sessions",
             get(user_sessions).delete(revoke_user_sessions),
@@ -429,4 +430,29 @@ pub async fn revoke_user_sessions(
     )
     .await;
     Ok(Json(serde_json::json!({"ok": true, "revoked": n})))
+}
+
+
+/// DELETE /api/users/{id}/2fa — administrator disables 2FA for a locked-out user.
+pub async fn admin_reset_2fa(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<serde_json::Value>> {
+    let target = users::find_by_id(&state.db, id)
+        .await?
+        .ok_or(AppError::NotFound("user not found"))?;
+    let removed = crate::auth::totp::disable(&state.db, id).await?;
+    crate::api::auth::account_noted(&state, id, "2fa_reset", true);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("user.2fa_reset")
+            .actor(&admin.0)
+            .object("user", id.to_string())
+            .success()
+            .detail(format!("reset 2FA for {}", target.username)),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
 }
