@@ -221,6 +221,7 @@ async fn tick(
         )
         .await?;
         if !removed.is_empty() {
+            backup::prune_remote_files(cfg, pool, &removed).await;
             events.publish_admin(
                 "backup.changed",
                 json!({"reason": "pruned", "removed": removed.len()}),
@@ -291,8 +292,10 @@ async fn tick(
                 backup::create(&cfg, Some(&db), &scopes, &note, None, Some(progress)).await?;
             drop(tx);
             let _ = progress_task.await;
+            let _ = backup::maybe_upload_to_remote(&cfg, &db, &result).await;
             let removed =
                 backup::prune_retention_policy(&cfg, &db, retention_days, retention).await?;
+            backup::prune_remote_files(&cfg, &db, &removed).await;
             events.publish(
                 "backup.done",
                 json!({"file": result.file_name, "removed": removed.len()}),

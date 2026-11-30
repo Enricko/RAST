@@ -107,17 +107,26 @@ enum Command {
         #[command(subcommand)]
         cmd: TerminalCommand,
     },
-    /// Restore database (and optionally full server snapshot) from a backup archive (offline)
+    /// Restore database (and optionally full server snapshot) from a local or S3/R2 backup archive (offline)
     Restore {
-        /// Backup archive produced by `rast backup`
+        /// Local backup archive produced by `rast backup`
         #[arg(long, value_name = "FILE")]
-        from: PathBuf,
-        /// Verify the archive without changing anything
+        from: Option<PathBuf>,
+        /// Download archive directly from off-site S3/R2 (filename or key; uses DB config or RAST_S3_* env vars)
+        #[arg(long, value_name = "OBJECT")]
+        from_s3: Option<String>,
+        /// Verify the archive in an isolated sandbox without changing anything
         #[arg(long)]
         dry_run: bool,
-        /// Also restore the full server snapshot (system/server.tar.gz) back onto / (requires root)
+        /// Restore full server snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, RAST config/users, Docker volumes)
         #[arg(long)]
         system: bool,
+        /// Also import extracted PostgreSQL/MySQL/MongoDB/Redis dumps automatically (requires --system)
+        #[arg(long)]
+        restore_databases: bool,
+        /// Also reinstall missing OS packages listed in system/packages.list on Debian/Ubuntu (requires --system)
+        #[arg(long)]
+        reinstall_packages: bool,
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
@@ -501,10 +510,25 @@ async fn run(
                 }
                 Command::Restore {
                     from,
+                    from_s3,
                     dry_run,
                     system,
+                    restore_databases,
+                    reinstall_packages,
                     yes,
-                } => restore(cfg, from, dry_run, system, yes).await,
+                } => {
+                    restore(
+                        cfg,
+                        from,
+                        from_s3,
+                        dry_run,
+                        system,
+                        restore_databases,
+                        reinstall_packages,
+                        yes,
+                    )
+                    .await
+                }
                 Command::Update { version, check } => {
                     rast::update::run(cfg, version.as_deref(), check).await
                 }
@@ -1411,38 +1435,93 @@ fn read_password(
     Ok(pw)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn restore(
     cfg: Config,
-    from: PathBuf,
+    from: Option<PathBuf>,
+    from_s3: Option<String>,
     dry_run: bool,
     system: bool,
+    restore_databases: bool,
+    reinstall_packages: bool,
     yes: bool,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    if !from.exists() {
-        return Err(format!("backup archive {} not found", from.display()).into());
+    let mut temp_download: Option<PathBuf> = None;
+    let archive_path = match (from, from_s3) {
+        (Some(p), _) => p,
+        (None, Some(object_key)) => {
+            let remote_cfg = if let Some(env_cfg) = backup::remote::RemoteConfig::from_env() {
+                env_cfg
+            } else {
+                let pool = db::init(&cfg).await?;
+                let secrets = rast::secrets::Secrets::load_or_create(&cfg.secret_path())?;
+                backup::remote::load(&pool, &secrets)
+                    .await
+                    .ok_or("no S3/R2 config found; pass RAST_S3_ENDPOINT, RAST_S3_BUCKET, RAST_S3_ACCESS_KEY, RAST_S3_SECRET_KEY")?
+            };
+            let dl_dir = cfg.data_dir.join("tmp");
+            std::fs::create_dir_all(&dl_dir)?;
+            let dl_path = dl_dir.join(format!("s3-restore-{}.tar.gz", uuid::Uuid::new_v4()));
+            eprintln!(
+                "downloading {object_key} from s3://{}...",
+                remote_cfg.bucket
+            );
+            let bytes = backup::remote::download_object(&remote_cfg, &object_key, &dl_path).await?;
+            eprintln!("downloaded {bytes} bytes to {}", dl_path.display());
+            temp_download = Some(dl_path.clone());
+            dl_path
+        }
+        (None, None) => {
+            return Err("provide --from <FILE> or --from-s3 <OBJECT>".into());
+        }
+    };
+
+    if !archive_path.exists() {
+        return Err(format!("backup archive {} not found", archive_path.display()).into());
     }
     let info = if dry_run {
-        backup::test_restore(&from).await?
+        backup::test_restore(&archive_path).await?
     } else {
-        backup::verify(&from).await?
+        backup::verify(&archive_path).await?
     };
     println!("{}", serde_json::to_string_pretty(&info)?);
     if dry_run {
+        if let Some(p) = temp_download {
+            let _ = std::fs::remove_file(p);
+        }
         println!("\ndry run (sandboxed test restore): no live changes made");
         return Ok(ExitCode::SUCCESS);
     }
     if !yes {
+        if let Some(p) = temp_download {
+            let _ = std::fs::remove_file(p);
+        }
         eprintln!(
             "\nRestoring replaces the live database{}. Stop rast.service first, then re-run with --yes.",
-            if system { " and extracts system/server.tar.gz onto /" } else { "" }
+            if system {
+                " and extracts full server snapshot, RAST config/users and Docker volumes"
+            } else {
+                ""
+            }
         );
         return Ok(ExitCode::FAILURE);
     }
-    let restored = backup::restore_database(&cfg, &from).await?;
+    let restored = backup::restore_database(&cfg, &archive_path).await?;
     println!("{}", serde_json::to_string_pretty(&restored)?);
     if system {
-        let sys_restored = backup::restore_system_snapshot(&cfg, &from).await?;
+        let sys_restored = backup::restore_system_snapshot(
+            &cfg,
+            &archive_path,
+            backup::FullRestoreOptions {
+                restore_databases,
+                reinstall_packages,
+            },
+        )
+        .await?;
         println!("{}", serde_json::to_string_pretty(&sys_restored)?);
+    }
+    if let Some(p) = temp_download {
+        let _ = std::fs::remove_file(p);
     }
     Ok(ExitCode::SUCCESS)
 }

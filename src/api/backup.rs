@@ -46,6 +46,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/backups/{id}/download", get(download_backup))
         .route("/api/backups/{id}/verify", post(verify_backup))
         .route("/api/backups/{id}/test-restore", post(test_restore_backup))
+        .route(
+            "/api/backups/{id}/upload-remote",
+            post(upload_backup_remote),
+        )
+        .route("/api/backups/remote", get(get_remote).put(update_remote))
+        .route("/api/backups/remote/test", post(test_remote))
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +161,11 @@ pub async fn list_backups(
             "maxRetentionCount": backup::MAX_FREE_RETENTION_COUNT,
             "extendedRetentionRequiresSubscription": true,
         },
+        "remote": if is_admin {
+            serde_json::to_value(backup::remote::load_public(&state.db).await).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
     })))
 }
 
@@ -215,7 +226,9 @@ pub async fn create_backup(
         .await?;
         drop(tx);
         let _ = progress_task.await;
-        backup::prune_retention_policy(&cfg, &db, retention_days, retention).await?;
+        let _ = backup::maybe_upload_to_remote(&cfg, &db, &result).await;
+        let removed = backup::prune_retention_policy(&cfg, &db, retention_days, retention).await?;
+        backup::prune_remote_files(&cfg, &db, &removed).await;
         serde_json::to_value(result)
             .map_err(|e| AppError::internal(format!("cannot serialise result: {e}")))
     })
@@ -346,6 +359,7 @@ pub async fn update_schedule(
     // Immediately purge backups older than the newly configured retention window.
     let removed =
         backup::prune_retention_policy(&state.config, &state.db, retention_days, retention).await?;
+    backup::prune_remote_files(&state.config, &state.db, &removed).await;
     state.events.publish_admin(
         "backup.changed",
         json!({"reason": "schedule", "pruned": removed.len()}),
@@ -566,8 +580,10 @@ pub async fn restore_guide(
              "detail": "Verifies checksums, the manifest and SQLite integrity before touching anything."},
             {"title": "Restore the RAST database", "command": format!("sudo -u rast rast restore --from {} --yes", archive.display()),
              "detail": "The previous database is preserved under /var/lib/rast/backups/pre-restore-*."},
-            {"title": "Full server rollback (for archives with the system scope / hack recovery)", "command": format!("sudo rast restore --from {} --system --yes && sudo systemctl daemon-reload", archive.display()),
-             "detail": "Restores the full server snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs) back onto / to roll back after compromise or misconfiguration. Reboot afterwards to reload all services cleanly."},
+            {"title": "Full server rollback (apps, files, config, Docker volumes & databases)", "command": format!("sudo rast restore --from {} --system --restore-databases --yes && sudo systemctl daemon-reload", archive.display()),
+             "detail": "Restores /etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs, RAST config & user files, Docker named volumes, and imports PostgreSQL/MySQL/MongoDB/Redis dumps. Add --reinstall-packages on a freshly installed server."},
+            {"title": "Bare-metal recovery from off-site S3 / Cloudflare R2 (if the whole server was wiped)", "command": "RAST_S3_ENDPOINT=https://<endpoint> RAST_S3_BUCKET=<bucket> RAST_S3_ACCESS_KEY=<key> RAST_S3_SECRET_KEY=<secret> sudo -E rast restore --from-s3 <archive.tar.gz> --system --restore-databases --reinstall-packages --yes".to_string(),
+             "detail": "Downloads the verified archive directly from your S3/R2 bucket onto a clean Linux server and restores everything automatically."},
             {"title": "Restart and verify", "command": "sudo systemctl start rast.service && rast status",
              "detail": "Sign in and check File Station, users and Activity Logs."},
             {"title": "Restore user files (optional)", "command": format!(
@@ -590,6 +606,158 @@ pub struct RestoreGuideQuery {
 }
 
 /// Group-policy enforcement tests for the Backup Center read surface.
+/// GET /api/backups/remote
+pub async fn get_remote(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<Value>> {
+    let remote = backup::remote::load_public(&state.db).await;
+    Ok(Json(json!({ "remote": remote })))
+}
+
+/// PUT /api/backups/remote
+pub async fn update_remote(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(body): Json<backup::remote::UpdateRemoteRequest>,
+) -> AppResult<Json<Value>> {
+    let saved = backup::remote::save(&state.db, &state.secrets, body).await?;
+    state
+        .events
+        .publish_admin("backup.changed", json!({"reason": "remote"}));
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("backup.remote_update")
+            .actor(&admin.0)
+            .object("remote", saved.bucket.clone())
+            .success()
+            .detail(format!(
+                "enabled={}, provider={}, autoUpload={}, pruneRemote={}",
+                saved.enabled, saved.provider, saved.auto_upload, saved.prune_remote
+            )),
+    )
+    .await;
+    Ok(Json(json!({ "remote": saved })))
+}
+
+/// POST /api/backups/remote/test
+pub async fn test_remote(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    body: Option<Json<backup::remote::UpdateRemoteRequest>>,
+) -> AppResult<Json<Value>> {
+    let cfg = if let Some(Json(req)) = body {
+        let existing = backup::remote::load(&state.db, &state.secrets).await;
+        let secret = req
+            .secret_access_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.secret_access_key))
+            .unwrap_or_default();
+        if req.endpoint.trim().is_empty()
+            || req.bucket.trim().is_empty()
+            || req.access_key_id.trim().is_empty()
+            || secret.is_empty()
+        {
+            return Err(AppError::bad_request(
+                "endpoint, bucket, accessKeyId and secretAccessKey are required to test S3/R2",
+            ));
+        }
+        backup::remote::RemoteConfig {
+            enabled: true,
+            provider: req.provider,
+            endpoint: req.endpoint.trim().trim_end_matches('/').to_string(),
+            region: if req.region.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                req.region.trim().to_string()
+            },
+            bucket: req.bucket.trim().to_string(),
+            prefix: req.prefix.trim().trim_matches('/').to_string(),
+            access_key_id: req.access_key_id.trim().to_string(),
+            secret_access_key: secret,
+            auto_upload: req.auto_upload,
+            prune_remote: req.prune_remote,
+            last_upload_at: None,
+            last_error: None,
+        }
+    } else {
+        backup::remote::load(&state.db, &state.secrets)
+            .await
+            .filter(|c| !c.endpoint.is_empty() && !c.bucket.is_empty())
+            .ok_or_else(|| AppError::bad_request("off-site S3/R2 backup is not configured yet"))?
+    };
+
+    let result = backup::remote::test_connection(&cfg).await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("backup.remote_test")
+            .actor(&admin.0)
+            .object("remote", cfg.bucket)
+            .success(),
+    )
+    .await;
+    Ok(Json(result))
+}
+
+/// POST /api/backups/{id}/upload-remote — upload an existing archive to S3/R2.
+pub async fn upload_backup_remote(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let remote_cfg = backup::remote::load(&state.db, &state.secrets)
+        .await
+        .filter(|c| c.enabled)
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "off-site S3/R2 backup is disabled; configure and enable it first",
+            )
+        })?;
+    let row = sqlx::query("SELECT file_name, path, status FROM backups WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound("backup not found"))?;
+    let status: String = row.get("status");
+    if status != "done" {
+        return Err(AppError::bad_request("backup archive is not finished yet"));
+    }
+    let file_name: String = row.get("file_name");
+    let path = PathBuf::from(row.get::<String, _>("path"));
+    if !path.is_file() || !path.starts_with(state.config.backup_dir()) {
+        return Err(AppError::NotFound("backup archive is missing on disk"));
+    }
+
+    match backup::remote::upload_file(&remote_cfg, &path, &file_name).await {
+        Ok(res) => {
+            backup::remote::record_status(&state.db, true, None).await;
+            audit::record_with_events(
+                &state.db,
+                &state.events,
+                AuditLog::new("backup.remote_upload")
+                    .actor(&admin.0)
+                    .object("backup", id)
+                    .success()
+                    .detail(format!("s3://{}/{}", res.bucket, res.key)),
+            )
+            .await;
+            state
+                .events
+                .publish_admin("backup.changed", json!({"reason": "remote_upload"}));
+            Ok(Json(json!({ "ok": true, "upload": res })))
+        }
+        Err(err) => {
+            backup::remote::record_status(&state.db, false, Some(err.public_message())).await;
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod access_policy_tests {
     use crate::api::apps::access_test_support::TestServer;

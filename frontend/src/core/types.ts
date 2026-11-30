@@ -520,6 +520,21 @@ export interface Backup {
   error: string;
 }
 
+export interface BackupRemoteConfig {
+  enabled: boolean;
+  provider: "r2" | "s3" | "b2" | "minio" | "custom" | string;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  accessKeyId: string;
+  hasSecretKey: boolean;
+  autoUpload: boolean;
+  pruneRemote: boolean;
+  lastUploadAt: number | null;
+  lastError: string | null;
+}
+
 export interface BackupSchedule {
   enabled: boolean;
   frequency: "hourly" | "daily" | "weekly";

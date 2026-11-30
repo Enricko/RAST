@@ -14,7 +14,7 @@ import {
   relativeTime,
 } from "../../core/format";
 import { iconSvg } from "../../core/icons";
-import type { Backup, BackupSchedule, Permissions } from "../../core/types";
+import type { Backup, BackupRemoteConfig, BackupSchedule, Permissions } from "../../core/types";
 import { confirmDialog, errorMessage, modal } from "../../core/ui";
 import { AppLifecycle, isAbortError } from "../../components/lifecycle";
 import { watchJob, jobProgressFraction, jobProgressLabel } from "../../components/jobs";
@@ -31,6 +31,7 @@ import {
 
 interface BackupListResponse {
   items?: BackupRow[];
+  remote?: BackupRemoteConfig | null;
   total?: number;
   page?: number;
   perPage?: number;
@@ -142,7 +143,7 @@ const SCOPES: Array<{ id: string; label: string; description: string }> = [
   {
     id: "system",
     label: "Full server (OS rollback)",
-    description: "Entire server snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs, package & service lists) so you can roll back the whole server if compromised.",
+    description: "Entire server rollback snapshot (/etc, /var/www, /opt, /usr/local, /srv, /root, /home, crontabs, package & service lists, auto-detected PostgreSQL/MySQL/MongoDB/Redis dumps, and Docker named volumes).",
   },
 ];
 
@@ -166,6 +167,7 @@ class BackupCenterApp {
   private readonly createButton: HTMLButtonElement;
   private readonly scheduleButton: HTMLButtonElement;
   private readonly testRestoreButton: HTMLButtonElement;
+  private readonly remoteButton: HTMLButtonElement;
   private readonly pager: Pager;
   private readonly contentEl: HTMLElement;
   private readonly jobStatusHost: HTMLElement;
@@ -182,6 +184,7 @@ class BackupCenterApp {
   private loading = true;
   private listError: unknown = null;
   private schedule: BackupSchedule | null = null;
+  private remote: BackupRemoteConfig | null = null;
   private scheduleError: unknown = null;
   private unavailable: unknown = null;
   private jobStatus: { jobId: string; progress: number; total: number; message: string } | null = null;
@@ -220,11 +223,19 @@ class BackupCenterApp {
       document.createTextNode("Test restore"),
     );
     this.testRestoreButton.addEventListener("click", () => void this.openTestRestorePicker());
+    this.remoteButton = h(
+      "button",
+      { class: "btn btn-ghost btn-sm", type: "button", title: "Configure off-site backup storage (Cloudflare R2, AWS S3, Backblaze B2, MinIO)" },
+      iconSvg("upload", 14),
+      document.createTextNode("Off-site S3 / R2"),
+    );
+    this.remoteButton.addEventListener("click", () => void this.openRemoteEditor());
     const toolbar = h(
       "div",
       { class: "app-toolbar", role: "toolbar", ariaLabel: "Backup actions" },
       this.createButton,
       this.scheduleButton,
+      this.remoteButton,
       this.testRestoreButton,
       h("div", { class: "app-toolbar-spacer" }),
       this.liveIndicator.el,
@@ -350,6 +361,7 @@ class BackupCenterApp {
     this.createButton.classList.add("hidden");
     this.scheduleButton.classList.add("hidden");
     this.testRestoreButton.classList.add("hidden");
+    this.remoteButton.classList.add("hidden");
     this.notice.show("Your access to Backup Center was changed.", { kind: "warning" });
     this.ctx.toast.warning("Your access to Backup Center was changed.");
   }
@@ -490,6 +502,9 @@ class BackupCenterApp {
         perPage: this.perPage,
       });
       if (this.disposed) return;
+      if (payload?.remote !== undefined) {
+        this.remote = payload.remote;
+      }
       const items = Array.isArray(payload?.items) ? payload.items : [];
       this.backups = items as BackupRow[];
       this.total = typeof payload?.total === "number" ? payload.total : items.length;
@@ -541,9 +556,11 @@ class BackupCenterApp {
     this.createButton.classList.toggle("hidden", this.readOnly);
     this.scheduleButton.classList.toggle("hidden", this.readOnly);
     this.testRestoreButton.classList.toggle("hidden", this.readOnly);
+    this.remoteButton.classList.toggle("hidden", this.readOnly);
     this.createButton.disabled = this.unavailable !== null;
     this.createButton.title = this.unavailable !== null ? "Backup creation is not available on this server yet" : "";
     this.scheduleButton.disabled = this.unavailable !== null;
+    this.remoteButton.disabled = this.unavailable !== null;
     this.testRestoreButton.disabled = this.unavailable !== null || !this.backups.some((b) => b.status === "done");
     if (this.contentEl) this.contentEl.scrollTop = scrollTop;
   }
@@ -632,6 +649,34 @@ class BackupCenterApp {
         ),
         h("dt", {}, "Scopes"),
         h("dd", { class: "backup-scope-list" }, ...scopeBadges(schedule.scopes)),
+      );
+      if (!this.readOnly) {
+        const r = this.remote;
+        let remoteSummary: HTMLElement;
+        if (r && r.enabled && r.bucket) {
+          const flags = [r.autoUpload ? "auto-upload" : "manual upload", r.pruneRemote ? "auto-prune" : "keep remote"].join(" · ");
+          const last = r.lastError
+            ? ` · last error: ${r.lastError}`
+            : r.lastUploadAt
+              ? ` · last upload ${relativeTime(r.lastUploadAt)}`
+              : "";
+          remoteSummary = h(
+            "dd",
+            {},
+            h("span", { class: `badge ${r.lastError ? "warn" : "ok"}` }, `${r.provider.toUpperCase()} active`),
+            document.createTextNode(` s3://${r.bucket}${r.prefix ? `/${r.prefix}` : ""} `),
+            h("span", { class: "small muted" }, `(${flags}${last})`),
+          );
+        } else {
+          remoteSummary = h(
+            "dd",
+            { class: "small muted" },
+            "Not configured (local disk only — configure S3 / Cloudflare R2 for anti-wipe protection)",
+          );
+        }
+        kv.append(h("dt", {}, "Off-site S3 / R2"), remoteSummary);
+      }
+      kv.append(
         h("dt", {}, "Last run"),
         h("dd", {}, schedule.lastRunAt ? `${formatDateTime(schedule.lastRunAt)} (${relativeTime(schedule.lastRunAt)})` : "never"),
         h("dt", {}, "Next run"),
@@ -788,6 +833,9 @@ class BackupCenterApp {
         );
         drillBtn.addEventListener("click", () => void this.testRestore(backup));
         actions.append(drillBtn);
+        if (this.remote?.enabled) {
+          actions.append(iconAction("upload", "Upload to off-site S3 / R2", () => void this.uploadRemote(backup), !done));
+        }
       }
       actions.append(iconAction("info", "Restore guide", () => this.openRestoreGuide(backup)));
     }
@@ -867,6 +915,215 @@ class BackupCenterApp {
     }
   }
 
+
+  private async openRemoteEditor(): Promise<void> {
+    if (this.denied || this.readOnly) {
+      this.ctx.toast.warning(
+        this.denied ? "Your access to Backup Center was changed." : "You have read-only access to Backup Center.",
+      );
+      return;
+    }
+    let current: BackupRemoteConfig = this.remote ?? {
+      enabled: false,
+      provider: "r2",
+      endpoint: "",
+      region: "auto",
+      bucket: "",
+      prefix: "rast-backups",
+      accessKeyId: "",
+      hasSecretKey: false,
+      autoUpload: true,
+      pruneRemote: true,
+      lastUploadAt: null,
+      lastError: null,
+    };
+    try {
+      const res = await this.ctx.api.get<{ remote: BackupRemoteConfig }>("/api/backups/remote");
+      if (res.remote) {
+        current = res.remote;
+        this.remote = res.remote;
+      }
+    } catch {
+      // Fall back to cached state.
+    }
+
+    const enabled = h("input", { type: "checkbox" });
+    enabled.checked = current.enabled;
+    const provider = h(
+      "select",
+      { class: "select" },
+      h("option", { value: "r2" }, "Cloudflare R2"),
+      h("option", { value: "s3" }, "AWS S3"),
+      h("option", { value: "b2" }, "Backblaze B2 (S3-compatible)"),
+      h("option", { value: "minio" }, "MinIO / Self-hosted S3"),
+      h("option", { value: "custom" }, "Other S3-compatible"),
+    );
+    provider.value = current.provider || "r2";
+    const endpoint = h("input", {
+      class: "input",
+      type: "url",
+      value: current.endpoint,
+      placeholder: "https://<account-id>.r2.cloudflarestorage.com",
+    });
+    const region = h("input", {
+      class: "input",
+      type: "text",
+      value: current.region || "auto",
+      placeholder: "auto",
+    });
+    const bucket = h("input", {
+      class: "input",
+      type: "text",
+      value: current.bucket,
+      placeholder: "my-server-backups",
+    });
+    const prefix = h("input", {
+      class: "input",
+      type: "text",
+      value: current.prefix,
+      placeholder: "rast-backups",
+    });
+    const accessKeyId = h("input", {
+      class: "input",
+      type: "text",
+      value: current.accessKeyId,
+      placeholder: "Access Key ID",
+      autocomplete: "off",
+    });
+    const secretAccessKey = h("input", {
+      class: "input",
+      type: "password",
+      value: "",
+      placeholder: current.hasSecretKey ? "Saved (leave blank to keep existing key)" : "Secret Access Key",
+      autocomplete: "new-password",
+    });
+    const autoUpload = h("input", { type: "checkbox" });
+    autoUpload.checked = current.autoUpload;
+    const pruneRemote = h("input", { type: "checkbox" });
+    pruneRemote.checked = current.pruneRemote;
+
+    provider.addEventListener("change", () => {
+      if (provider.value === "r2") {
+        endpoint.placeholder = "https://<account-id>.r2.cloudflarestorage.com";
+        if (!region.value) region.value = "auto";
+      } else if (provider.value === "s3") {
+        endpoint.placeholder = "https://s3.ap-southeast-1.amazonaws.com";
+        if (region.value === "auto") region.value = "ap-southeast-1";
+      } else if (provider.value === "b2") {
+        endpoint.placeholder = "https://s3.us-west-004.backblazeb2.com";
+      } else {
+        endpoint.placeholder = "https://minio.example.com:9000";
+      }
+    });
+
+    const statusLine = h("div", { class: "small", role: "status", style: "min-height:18px;" });
+    const buildPayload = () => ({
+      enabled: enabled.checked,
+      provider: provider.value,
+      endpoint: endpoint.value.trim(),
+      region: region.value.trim() || "auto",
+      bucket: bucket.value.trim(),
+      prefix: prefix.value.trim(),
+      accessKeyId: accessKeyId.value.trim(),
+      secretAccessKey: secretAccessKey.value.trim() || undefined,
+      autoUpload: autoUpload.checked,
+      pruneRemote: pruneRemote.checked,
+    });
+
+    const testBtn = h(
+      "button",
+      { class: "btn btn-ghost btn-sm", type: "button" },
+      iconSvg("check", 14),
+      document.createTextNode("Test connection"),
+    );
+    testBtn.addEventListener("click", async () => {
+      testBtn.disabled = true;
+      statusLine.className = "small muted";
+      statusLine.textContent = "Testing S3 / R2 connection…";
+      try {
+        const res = await this.ctx.api.post<{ ok: boolean; detail?: string }>("/api/backups/remote/test", buildPayload());
+        statusLine.className = "small";
+        statusLine.style.color = "var(--ok)";
+        statusLine.textContent = res.detail || "Connection succeeded.";
+      } catch (err) {
+        statusLine.className = "small";
+        statusLine.style.color = "var(--danger)";
+        statusLine.textContent = errorMessage(err);
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+
+    const body = h(
+      "div",
+      { class: "col" },
+      h(
+        "p",
+        { class: "small muted" },
+        "Replicate full-server backups off-site so snapshots survive total server wipe or ransomware. Secret Access Key is encrypted at rest with the server master key.",
+      ),
+      h("label", { class: "row", style: "gap:8px;align-items:center;" }, enabled, h("span", {}, "Enable off-site S3 / R2 backup")),
+      h(
+        "div",
+        { class: "backup-schedule-grid" },
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Provider"), provider),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Region"), region),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Endpoint URL"), endpoint),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Bucket name"), bucket),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Folder prefix (optional)"), prefix),
+        h("label", { class: "field" }, h("span", { class: "field-label" }, "Access Key ID"), accessKeyId),
+      ),
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Secret Access Key"), secretAccessKey),
+      h("label", { class: "row", style: "gap:8px;align-items:center;" }, autoUpload, h("span", { class: "small" }, "Automatically upload every new backup to S3 / R2")),
+      h("label", { class: "row", style: "gap:8px;align-items:center;" }, pruneRemote, h("span", { class: "small" }, "Automatically delete expired objects on S3 / R2 when retention (1–7 days) prunes them")),
+      h("div", { class: "row", style: "gap:10px;align-items:center;margin-top:4px;" }, testBtn, statusLine),
+    );
+
+    const close = modal({
+      within: this.ctx.root,
+      title: "Off-site backup (S3 / Cloudflare R2)",
+      body,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => {} },
+        {
+          label: "Save off-site target",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async () => {
+            try {
+              const res = await this.ctx.api.put<{ remote: BackupRemoteConfig }>("/api/backups/remote", buildPayload());
+              this.remote = res.remote;
+              close();
+              this.ctx.toast.success(res.remote.enabled ? "Off-site S3 / R2 backup saved and enabled" : "Off-site backup settings saved");
+              this.render();
+            } catch (err) {
+              statusLine.className = "small";
+              statusLine.style.color = "var(--danger)";
+              statusLine.textContent = errorMessage(err);
+            }
+          },
+        },
+      ],
+    });
+    this.lc.add(close);
+  }
+
+  private async uploadRemote(backup: Backup): Promise<void> {
+    if (this.denied || this.readOnly) return;
+    this.ctx.toast.info(`Uploading “${backup.fileName || backup.id}” to S3 / R2…`);
+    try {
+      const res = await this.ctx.api.post<{ ok: boolean; upload?: { bucket: string; key: string; sizeBytes: number } }>(
+        `/api/backups/${encodeURIComponent(backup.id)}/upload-remote`,
+      );
+      if (this.disposed) return;
+      const target = res.upload ? `s3://${res.upload.bucket}/${res.upload.key}` : "S3 / R2";
+      this.ctx.toast.success(`Uploaded to ${target}`);
+      void this.loadBackups();
+    } catch (err) {
+      if (this.disposed) return;
+      this.ctx.toast.error(`Off-site upload failed: ${errorMessage(err)}`);
+    }
+  }
 
   private async openTestRestorePicker(): Promise<void> {
     if (this.denied || this.readOnly) {
@@ -1050,13 +1307,15 @@ class BackupCenterApp {
       return;
     }
     const selected = new Set<string>(["db", "config", "system"]);
-    const scopeRows = SCOPES.map((scope) => {
+    const createChecks: { id: string; checkbox: HTMLInputElement }[] = [];
+    const scopeRows: HTMLElement[] = SCOPES.map((scope) => {
       const checkbox = h("input", { type: "checkbox", ariaLabel: scope.label });
       checkbox.checked = selected.has(scope.id);
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) selected.add(scope.id);
         else selected.delete(scope.id);
       });
+      createChecks.push({ id: scope.id, checkbox });
       return h(
         "label",
         { class: "backup-scope-option" },
@@ -1064,6 +1323,19 @@ class BackupCenterApp {
         h("span", {}, h("span", { class: "backup-scope-option-title" }, scope.label), h("span", { class: "small muted" }, scope.description)),
       );
     });
+    const fullDrBtn = h(
+      "button",
+      { class: "btn btn-ghost btn-xs", type: "button", style: "margin-bottom:6px;align-self:flex-start;" },
+      iconSvg("shield", 13),
+      document.createTextNode("Full Disaster Recovery (select all 5 scopes)"),
+    );
+    fullDrBtn.addEventListener("click", () => {
+      for (const entry of createChecks) {
+        entry.checkbox.checked = true;
+        selected.add(entry.id);
+      }
+    });
+    scopeRows.unshift(fullDrBtn);
     const noteInput = h("textarea", {
       class: "textarea backup-note-input",
       placeholder: "Optional note (e.g. before upgrading to 2.x)",
@@ -1281,6 +1553,20 @@ class BackupCenterApp {
         "div",
         { class: "field" },
         h("span", { class: "field-label" }, "Scopes"),
+        (() => {
+          const allBtn = h(
+            "button",
+            { class: "btn btn-ghost btn-xs", type: "button", style: "margin-bottom:6px;align-self:flex-start;" },
+            iconSvg("shield", 13),
+            document.createTextNode("Select Full Disaster Recovery (all 5 scopes)"),
+          );
+          allBtn.addEventListener("click", () => {
+            for (const entry of scopeChecks) entry.checkbox.checked = true;
+            this.scheduleEditorDirty = true;
+            validation.textContent = "";
+          });
+          return allBtn;
+        })(),
         h(
           "div",
           { class: "backup-scope-options" },

@@ -36,6 +36,7 @@ use crate::{
     error::{AppError, AppResult},
 };
 
+pub mod remote;
 pub mod schedule;
 
 pub const BACKUP_FORMAT: u32 = 1;
@@ -278,18 +279,22 @@ async fn create_inner(
         let sys_dir = work_dir.join("system");
         std::fs::create_dir_all(&sys_dir)?;
         capture_system_snapshot(cfg, &sys_dir).await?;
-        for name in [
-            "server.tar.gz",
-            "packages.list",
-            "services.list",
-            "cron.txt",
-            "meta.json",
-        ] {
-            let p = sys_dir.join(name);
-            if p.is_file() {
-                system_entries.push((p, format!("system/{name}")));
+        for entry in walkdir::WalkDir::new(&sys_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(&sys_dir) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() && !rel_str.ends_with(".stderr") {
+                    system_entries.push((entry.path().to_path_buf(), format!("system/{rel_str}")));
+                }
             }
         }
+        system_entries.sort_by(|a, b| a.1.cmp(&b.1));
         emit(
             progress,
             28,
@@ -1082,17 +1087,70 @@ pub async fn test_restore(archive: &Path) -> AppResult<Value> {
                         .ok()
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or(Value::Null);
+                    let mut db_dumps = Vec::new();
+                    let db_dir = extract_dir.join("system/databases");
+                    if db_dir.is_dir() {
+                        if let Ok(rd) = std::fs::read_dir(&db_dir) {
+                            for e in rd.flatten() {
+                                if e.path().is_file() {
+                                    db_dumps.push(e.file_name().to_string_lossy().to_string());
+                                }
+                            }
+                        }
+                    }
+                    let mut docker_vol_entries: Option<u64> = None;
+                    let docker_vol_tar = extract_dir.join("system/docker-volumes.tar.gz");
+                    if docker_vol_tar.is_file() {
+                        match File::open(&docker_vol_tar).and_then(|f| {
+                            let mut t = tar::Archive::new(GzDecoder::new(BufReader::new(f)));
+                            let mut n = 0u64;
+                            for entry in t.entries()? {
+                                let _ = entry?;
+                                n += 1;
+                            }
+                            Ok(n)
+                        }) {
+                            Ok(n) => docker_vol_entries = Some(n),
+                            Err(err) => {
+                                system_ok = false;
+                                steps.push(json!({
+                                    "id": "docker-volumes",
+                                    "label": "Docker named volumes snapshot",
+                                    "ok": false,
+                                    "detail": format!("Corrupt system/docker-volumes.tar.gz: {err}"),
+                                }));
+                            }
+                        }
+                    }
                     system_summary = json!({
                         "entries": entries_count,
                         "uncompressedBytes": total_bytes,
+                        "databases": db_dumps,
+                        "dockerVolumeEntries": docker_vol_entries,
                         "meta": meta_val,
                     });
+                    let mut extra = Vec::new();
+                    if !db_dumps.is_empty() {
+                        extra.push(format!(
+                            "{} DB dump(s): {}",
+                            db_dumps.len(),
+                            db_dumps.join(", ")
+                        ));
+                    }
+                    if let Some(n) = docker_vol_entries {
+                        extra.push(format!("Docker volumes ({n} entries)"));
+                    }
+                    let extra_note = if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" + {}", extra.join(" + "))
+                    };
                     steps.push(json!({
                         "id": "system",
                         "label": "Full server snapshot (rollback image)",
-                        "ok": true,
+                        "ok": system_ok,
                         "detail": format!(
-                            "Verified server.tar.gz stream ({entries_count} entries, {} uncompressed) — ready for full server rollback",
+                            "Verified server.tar.gz ({entries_count} entries, {} uncompressed){extra_note} — ready for full server rollback",
                             format_human_bytes(total_bytes)
                         ),
                     }));
@@ -1347,15 +1405,83 @@ if [ "$rc" -ge 2 ]; then
 fi
 rm -f "$OUT/tar.stderr"
 
+# ---- Auto-detect & dump external host databases (PostgreSQL, MySQL/MariaDB, MongoDB, Redis) ----
+mkdir -p "$OUT/databases"
+DBS_JSON=""
+add_db_tag() {{
+  if [ -z "$DBS_JSON" ]; then
+    DBS_JSON="\"$1\""
+  else
+    DBS_JSON="$DBS_JSON,\"$1\""
+  fi
+}}
+
+if command -v pg_dumpall >/dev/null 2>&1; then
+  if su - postgres -c "pg_dumpall" 2>/dev/null | gzip -c > "$OUT/databases/postgresql.sql.gz" && [ -s "$OUT/databases/postgresql.sql.gz" ]; then
+    add_db_tag "postgresql"
+  else
+    rm -f "$OUT/databases/postgresql.sql.gz"
+  fi
+fi
+
+if command -v mysqldump >/dev/null 2>&1; then
+  if mysqldump --all-databases --single-transaction --routines --triggers --events 2>/dev/null | gzip -c > "$OUT/databases/mysql.sql.gz" && [ -s "$OUT/databases/mysql.sql.gz" ]; then
+    add_db_tag "mysql"
+  else
+    rm -f "$OUT/databases/mysql.sql.gz"
+  fi
+elif command -v mariadb-dump >/dev/null 2>&1; then
+  if mariadb-dump --all-databases --single-transaction --routines --triggers --events 2>/dev/null | gzip -c > "$OUT/databases/mysql.sql.gz" && [ -s "$OUT/databases/mysql.sql.gz" ]; then
+    add_db_tag "mariadb"
+  else
+    rm -f "$OUT/databases/mysql.sql.gz"
+  fi
+fi
+
+if command -v mongodump >/dev/null 2>&1; then
+  if mongodump --quiet --archive="$OUT/databases/mongodb.archive.gz" --gzip 2>/dev/null && [ -s "$OUT/databases/mongodb.archive.gz" ]; then
+    add_db_tag "mongodb"
+  else
+    rm -f "$OUT/databases/mongodb.archive.gz"
+  fi
+fi
+
+if command -v redis-cli >/dev/null 2>&1; then
+  redis-cli BGSAVE >/dev/null 2>&1 || true
+  for rdb in /var/lib/redis/dump.rdb /var/lib/valkey/dump.rdb; do
+    if [ -f "$rdb" ]; then
+      cp -p "$rdb" "$OUT/databases/redis-dump.rdb" 2>/dev/null && add_db_tag "redis"
+      break
+    fi
+  done
+fi
+
+# ---- Docker named volumes & container inventory ----
+DOCKER_VOL_BYTES=0
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  docker volume ls --format '{{{{.Name}}}}' > "$OUT/docker-volumes.list" 2>/dev/null || true
+  docker ps -a --format '{{{{json .}}}}' > "$OUT/docker-containers.json" 2>/dev/null || true
+  if [ -d /var/lib/docker/volumes ] && [ -n "$(ls -A /var/lib/docker/volumes 2>/dev/null)" ]; then
+    vrc=0
+    tar --numeric-owner -czf "$OUT/docker-volumes.tar.gz" -C /var/lib/docker/volumes . 2>"$OUT/docker-vol.stderr" || vrc=$?
+    if [ "$vrc" -ge 2 ]; then
+      rm -f "$OUT/docker-volumes.tar.gz"
+    elif [ -f "$OUT/docker-volumes.tar.gz" ]; then
+      DOCKER_VOL_BYTES=$(stat -c '%s' "$OUT/docker-volumes.tar.gz" 2>/dev/null || wc -c < "$OUT/docker-volumes.tar.gz")
+    fi
+    rm -f "$OUT/docker-vol.stderr"
+  fi
+fi
+
 SIZE=$(stat -c '%s' "$OUT/server.tar.gz" 2>/dev/null || wc -c < "$OUT/server.tar.gz")
 HOST=$(hostname 2>/dev/null || echo unknown)
 KERNEL=$(uname -sr 2>/dev/null || echo unknown)
 cat > "$OUT/meta.json" <<EOF
-{{"hostname":"$HOST","kernel":"$KERNEL","archiveBytes":$SIZE,"includedPaths":["/etc","/var/www","/opt","/usr/local","/srv","/root","/home","/var/spool/cron"],"excluded":["node_modules",".git","target",".cache","var/log","var/lib/docker","rast-backups"]}}
+{{"hostname":"$HOST","kernel":"$KERNEL","archiveBytes":$SIZE,"dockerVolumesBytes":$DOCKER_VOL_BYTES,"databases":[$DBS_JSON],"includedPaths":["/etc","/var/www","/opt","/usr/local","/srv","/root","/home","/var/spool/cron"],"excluded":["node_modules",".git","target",".cache","var/log","var/lib/docker/overlay2","rast-backups"]}}
 EOF
 
-# Ensure the RAST service account can read the generated snapshot files.
-chmod 0644 "$OUT/server.tar.gz" "$OUT/meta.json" "$OUT/packages.list" "$OUT/services.list" "$OUT/cron.txt" 2>/dev/null || true
+# Ensure the RAST service account can read every generated snapshot file.
+chmod -R a+rX "$OUT" 2>/dev/null || true
 "##
     );
 
@@ -1409,9 +1535,22 @@ chmod 0644 "$OUT/server.tar.gz" "$OUT/meta.json" "$OUT/packages.list" "$OUT/serv
     Ok(())
 }
 
-/// Restore the full server snapshot (`system/server.tar.gz`) from a backup
-/// archive back onto `/`. Must be run offline as root (`sudo rast restore --from ... --system --yes`).
-pub async fn restore_system_snapshot(cfg: &Config, archive: &Path) -> AppResult<Value> {
+/// Options controlling a full-server disaster recovery restore.
+#[derive(Debug, Clone, Default)]
+pub struct FullRestoreOptions {
+    pub restore_databases: bool,
+    pub reinstall_packages: bool,
+}
+
+/// Restore the full server from a backup archive (`config/`, `users/`,
+/// `system/server.tar.gz`, `system/docker-volumes.tar.gz`, `system/databases/*`,
+/// and optionally re-import databases / reinstall OS packages).
+/// Must be run offline as root (`sudo rast restore --from ... --system --yes`).
+pub async fn restore_system_snapshot(
+    cfg: &Config,
+    archive: &Path,
+    opts: FullRestoreOptions,
+) -> AppResult<Value> {
     if unsafe { libc::geteuid() != 0 } {
         return Err(AppError::Forbidden(
             "full server rollback must be run as root (sudo rast restore --from ... --system --yes)",
@@ -1424,55 +1563,292 @@ pub async fn restore_system_snapshot(cfg: &Config, archive: &Path) -> AppResult<
     std::fs::create_dir_all(&tmp_dir)?;
     let _guard = TempDirGuard(tmp_dir.clone());
 
+    let db_restore_dir = cfg.data_dir.join("restored-databases");
     let file = File::open(archive)?;
     let reader = BufReader::with_capacity(256 * 1024, file);
     let mut tar = tar::Archive::new(GzDecoder::new(reader));
+
     let extracted_sys = tmp_dir.join("server.tar.gz");
-    let mut found = false;
+    let extracted_docker_vol = tmp_dir.join("docker-volumes.tar.gz");
+    let extracted_pkgs = tmp_dir.join("packages.list");
+    let mut found_sys = false;
+    let mut found_docker_vol = false;
+    let mut found_pkgs = false;
+    let mut restored_configs: Vec<String> = Vec::new();
+    let mut restored_user_files: u64 = 0;
+    let mut extracted_db_files: Vec<String> = Vec::new();
+
     for entry in tar
         .entries()
         .map_err(|e| AppError::internal(format!("cannot read archive: {e}")))?
     {
         let mut entry = entry.map_err(|e| AppError::internal(format!("corrupt archive: {e}")))?;
-        let path = entry
+        let rel = entry
             .path()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if path == "system/server.tar.gz" {
+            .map(|p| p.to_path_buf())
+            .map_err(|e| AppError::internal(format!("invalid archive path: {e}")))?;
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(AppError::bad_request(format!(
+                "unsafe path in backup archive: {}",
+                rel.display()
+            )));
+        }
+        let path_str = rel.to_string_lossy().to_string();
+
+        if path_str == "system/server.tar.gz" {
             let mut out = File::create(&extracted_sys)?;
             std::io::copy(&mut entry, &mut out)?;
             out.sync_all().ok();
-            found = true;
-            break;
+            found_sys = true;
+        } else if path_str == "system/docker-volumes.tar.gz" {
+            let mut out = File::create(&extracted_docker_vol)?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.sync_all().ok();
+            found_docker_vol = true;
+        } else if path_str == "system/packages.list" {
+            let mut out = File::create(&extracted_pkgs)?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.sync_all().ok();
+            found_pkgs = true;
+        } else if let Some(db_name) = path_str.strip_prefix("system/databases/") {
+            if !db_name.is_empty() && !db_name.contains('/') {
+                std::fs::create_dir_all(&db_restore_dir)?;
+                let dest = db_restore_dir.join(db_name);
+                let mut out = File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                out.sync_all().ok();
+                extracted_db_files.push(dest.display().to_string());
+            }
+        } else if let Some(cfg_name) = path_str.strip_prefix("config/") {
+            let dest = match cfg_name {
+                "rast.toml" => Some(PathBuf::from("/etc/rast/rast.toml")),
+                "rast.env" => Some(PathBuf::from("/etc/rast/rast.env")),
+                "secret.key" => Some(cfg.secret_path()),
+                _ => None,
+            };
+            if let Some(dest) = dest {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                out.sync_all().ok();
+                restored_configs.push(dest.display().to_string());
+            }
+        } else if let Some(rest) = path_str.strip_prefix("users/homes/") {
+            if !rest.is_empty() {
+                let dest = cfg.homes_dir().join(rest);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                restored_user_files += 1;
+            }
+        } else if let Some(rest) = path_str.strip_prefix("users/shared/") {
+            if !rest.is_empty() {
+                let dest = cfg.shared_dir().join(rest);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                restored_user_files += 1;
+            }
+        } else if let Some(rest) = path_str.strip_prefix("users/mail/") {
+            if !rest.is_empty() {
+                let dest = cfg.data_dir.join("mail").join(rest);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&dest)?;
+                std::io::copy(&mut entry, &mut out)?;
+                restored_user_files += 1;
+            }
         }
     }
-    if !found {
+
+    if found_sys {
+        let output = tokio::process::Command::new("tar")
+            .args(["--numeric-owner", "--xattrs", "--acls", "-xzf"])
+            .arg(&extracted_sys)
+            .args(["-C", "/"])
+            .output()
+            .await
+            .map_err(|e| {
+                AppError::internal(format!("failed to invoke tar for system rollback: {e}"))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::internal(format!(
+                "system rollback tar failed: {}",
+                stderr.trim()
+            )));
+        }
+    }
+
+    let mut docker_volumes_restored = false;
+    if found_docker_vol {
+        std::fs::create_dir_all("/var/lib/docker/volumes")?;
+        let output = tokio::process::Command::new("tar")
+            .args(["--numeric-owner", "-xzf"])
+            .arg(&extracted_docker_vol)
+            .args(["-C", "/var/lib/docker/volumes"])
+            .output()
+            .await
+            .map_err(|e| {
+                AppError::internal(format!("failed to invoke tar for Docker volumes: {e}"))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::internal(format!(
+                "Docker volumes restore failed: {}",
+                stderr.trim()
+            )));
+        }
+        docker_volumes_restored = true;
+    }
+
+    let mut databases_imported = Vec::new();
+    if !extracted_db_files.is_empty() {
+        let helper_script = db_restore_dir.join("restore-databases.sh");
+        let script_body = format!(
+            r##"#!/bin/sh
+set -eu
+DIR={dir}
+if [ -f "$DIR/postgresql.sql.gz" ] && command -v psql >/dev/null 2>&1; then
+  gunzip -c "$DIR/postgresql.sql.gz" | su - postgres -c "psql"
+fi
+if [ -f "$DIR/mysql.sql.gz" ] && command -v mysql >/dev/null 2>&1; then
+  gunzip -c "$DIR/mysql.sql.gz" | mysql
+fi
+if [ -f "$DIR/mongodb.archive.gz" ] && command -v mongorestore >/dev/null 2>&1; then
+  mongorestore --archive="$DIR/mongodb.archive.gz" --gzip --drop
+fi
+if [ -f "$DIR/redis-dump.rdb" ] && [ -d /var/lib/redis ]; then
+  systemctl stop redis-server 2>/dev/null || true
+  cp -p "$DIR/redis-dump.rdb" /var/lib/redis/dump.rdb
+  chown redis:redis /var/lib/redis/dump.rdb 2>/dev/null || true
+  systemctl start redis-server 2>/dev/null || true
+fi
+"##,
+            dir = shell_quote(&db_restore_dir.display().to_string())
+        );
+        std::fs::write(&helper_script, script_body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o700));
+        }
+
+        if opts.restore_databases {
+            let out = tokio::process::Command::new("/bin/sh")
+                .arg(&helper_script)
+                .output()
+                .await
+                .map_err(|e| AppError::internal(format!("database import failed: {e}")))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(AppError::internal(format!(
+                    "external database import failed: {}",
+                    stderr.trim()
+                )));
+            }
+            databases_imported = extracted_db_files.clone();
+        }
+    }
+
+    let mut packages_reinstalled = false;
+    if opts.reinstall_packages && found_pkgs {
+        let script = format!(
+            "if command -v apt-get >/dev/null 2>&1; then cut -d= -f1 {} | xargs -r env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade; fi",
+            shell_quote(&extracted_pkgs.display().to_string())
+        );
+        let out = tokio::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .await
+            .map_err(|e| AppError::internal(format!("package reinstall failed: {e}")))?;
+        packages_reinstalled = out.status.success();
+    }
+
+    if !found_sys && restored_configs.is_empty() && restored_user_files == 0 && !found_docker_vol {
         return Err(AppError::bad_request(
-            "archive does not contain system/server.tar.gz (was it created with the system scope?)",
+            "archive does not contain system, config, users or Docker volume data",
         ));
     }
 
-    let output = tokio::process::Command::new("tar")
-        .args(["--numeric-owner", "--xattrs", "--acls", "-xzf"])
-        .arg(&extracted_sys)
-        .args(["-C", "/"])
-        .output()
-        .await
-        .map_err(|e| {
-            AppError::internal(format!("failed to invoke tar for system rollback: {e}"))
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::internal(format!(
-            "system rollback tar failed: {}",
-            stderr.trim()
-        )));
-    }
-
     Ok(json!({
-        "systemRestored": true,
-        "message": "full server snapshot restored to /; reload systemd (systemctl daemon-reload) and reboot or restart services to complete rollback",
+        "systemRestored": found_sys,
+        "configsRestored": restored_configs,
+        "userFilesRestored": restored_user_files,
+        "dockerVolumesRestored": docker_volumes_restored,
+        "extractedDatabaseDumps": extracted_db_files,
+        "databasesImported": databases_imported,
+        "packagesReinstalled": packages_reinstalled,
+        "message": "Full disaster recovery restore complete. Run `systemctl daemon-reload` and reboot or restart services cleanly.",
     }))
+}
+
+/// If off-site S3/R2 auto-upload is enabled, upload the freshly created archive
+/// and record the outcome in settings. Errors are logged & recorded without
+/// failing the local backup itself.
+pub async fn maybe_upload_to_remote(
+    cfg: &Config,
+    pool: &SqlitePool,
+    meta: &BackupMeta,
+) -> Option<Result<remote::UploadResult, String>> {
+    let secrets = crate::secrets::Secrets::load_or_create(&cfg.secret_path()).ok()?;
+    let remote_cfg = remote::load(pool, &secrets).await?;
+    if !remote_cfg.enabled || !remote_cfg.auto_upload {
+        return None;
+    }
+    match remote::upload_file(&remote_cfg, Path::new(&meta.path), &meta.file_name).await {
+        Ok(res) => {
+            remote::record_status(pool, true, None).await;
+            tracing::info!(
+                bucket = %res.bucket,
+                key = %res.key,
+                bytes = res.size_bytes,
+                "uploaded backup archive off-site"
+            );
+            Some(Ok(res))
+        }
+        Err(err) => {
+            let msg = err.public_message();
+            remote::record_status(pool, false, Some(msg.clone())).await;
+            tracing::warn!(error = %msg, file = %meta.file_name, "off-site backup upload failed");
+            Some(Err(msg))
+        }
+    }
+}
+
+/// Delete pruned archive filenames from S3/R2 when `prune_remote` is enabled.
+pub async fn prune_remote_files(cfg: &Config, pool: &SqlitePool, removed_paths: &[String]) {
+    if removed_paths.is_empty() {
+        return;
+    }
+    let Ok(secrets) = crate::secrets::Secrets::load_or_create(&cfg.secret_path()) else {
+        return;
+    };
+    let Some(remote_cfg) = remote::load(pool, &secrets).await else {
+        return;
+    };
+    if !remote_cfg.enabled || !remote_cfg.prune_remote {
+        return;
+    }
+    for path in removed_paths {
+        if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+            if let Err(err) = remote::delete_object(&remote_cfg, name).await {
+                tracing::warn!(file = %name, error = %err, "failed to prune remote S3/R2 backup object");
+            }
+        }
+    }
 }
 
 fn shell_quote(s: &str) -> String {
