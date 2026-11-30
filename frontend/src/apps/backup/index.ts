@@ -645,7 +645,7 @@ class BackupCenterApp {
           "dd",
           {},
           h("span", {}, `${days} day${days === 1 ? "" : "s"} `),
-          h("span", { class: "small muted" }, `(max ${schedule.retentionCount} archive${schedule.retentionCount === 1 ? "" : "s"} · free limit: ${MAX_FREE_RETENTION_DAYS} days)`),
+          h("span", { class: "small muted" }, `(max ${schedule.retentionCount} archive${schedule.retentionCount === 1 ? "" : "s"})`),
         ),
         h("dt", {}, "Scopes"),
         h("dd", { class: "backup-scope-list" }, ...scopeBadges(schedule.scopes)),
@@ -1472,14 +1472,12 @@ class BackupCenterApp {
           : d === 3
             ? "3 days (recommended for small disks)"
             : d === MAX_FREE_RETENTION_DAYS
-              ? `${d} days (maximum on standard plan)`
+              ? `${d} days (maximum)`
               : `${d} days`;
       const opt = h("option", { value: String(d) }, label);
       if (d === currentDays) opt.selected = true;
       retentionDays.appendChild(opt);
     }
-    const proOption = h("option", { value: "pro", disabled: true }, "14 / 30 / 90 days — Subscription Plan");
-    retentionDays.appendChild(proOption);
 
     const retention = h("input", {
       class: "input",
@@ -1538,7 +1536,7 @@ class BackupCenterApp {
           h(
             "span",
             { class: "field-hint" },
-            "Backups older than this are deleted automatically to protect disk space. Free limit: max 7 days (longer retention requires a Subscription Plan).",
+            "Backups older than this are deleted automatically to protect disk space (up to 7 days).",
           ),
         ),
         h(
@@ -1583,7 +1581,7 @@ class BackupCenterApp {
       h(
         "div",
         { class: "backup-retention-note small muted" },
-        "Scheduled backups and automatic expiry run server-side. Saving a shorter retention window (e.g. 3 days) immediately purges older archives to free disk space. Need > 7 days retention? Upgrade to a Subscription Plan.",
+        "Scheduled backups and automatic expiry run server-side. Saving a shorter retention window (e.g. 3 days) immediately purges older archives to free disk space.",
       ),
       conflict,
       validation,
@@ -1614,7 +1612,7 @@ class BackupCenterApp {
             }
             const retentionDaysValue = Number(retentionDays.value);
             if (!Number.isInteger(retentionDaysValue) || retentionDaysValue < 1 || retentionDaysValue > MAX_FREE_RETENTION_DAYS) {
-              validation.textContent = `Retention period must be between 1 and ${MAX_FREE_RETENTION_DAYS} days (longer retention requires a Subscription Plan).`;
+              validation.textContent = `Retention period must be between 1 and ${MAX_FREE_RETENTION_DAYS} days.`;
               return;
             }
             const retentionValue = Number(retention.value);
@@ -1659,9 +1657,8 @@ class BackupCenterApp {
       h(
         "ul",
         { class: "backup-help-list" },
-        h("li", {}, "Choose how many days to keep snapshots (1–7 days on the standard plan, e.g. 3 days to save disk space)."),
+        h("li", {}, "Choose how many days to keep snapshots (1–7 days, e.g. 3 days to save disk space)."),
         h("li", {}, "Archives older than your retention window—or exceeding the max archive cap—are deleted automatically."),
-        h("li", {}, "Retention longer than 7 days (14 / 30 / 90+ days) is reserved for Subscription Plans."),
         h("li", {}, "Enable the “Full server (OS rollback)” scope to capture /etc, /var/www, /opt, /usr/local, /srv, /root, /home and crontabs so the entire server can be rolled back if compromised."),
         h("li", {}, "Download, Verify, Test restore and Restore guide are strictly non-destructive and never modify live data."),
       ),

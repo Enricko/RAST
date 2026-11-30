@@ -166,13 +166,13 @@ pub fn validate(
     }
     if !(1..=backup::MAX_FREE_RETENTION_DAYS).contains(&retention_days) {
         return Err(format!(
-            "retentionDays must be between 1 and {} days (longer retention requires a subscription plan)",
+            "retentionDays must be between 1 and {} days",
             backup::MAX_FREE_RETENTION_DAYS
         ));
     }
     if !(1..=backup::MAX_FREE_RETENTION_COUNT).contains(&retention) {
         return Err(format!(
-            "retentionCount must be between 1 and {} archives on the standard plan",
+            "retentionCount must be between 1 and {} archives",
             backup::MAX_FREE_RETENTION_COUNT
         ));
     }
