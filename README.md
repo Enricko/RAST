@@ -10,11 +10,16 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 
 [![CI](https://github.com/Enricko/rast/actions/workflows/ci.yml/badge.svg)](https://github.com/Enricko/rast/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Enricko/rast?filter=v%2A&style=flat)](https://github.com/Enricko/rast/releases/latest)
-[![Platforms](https://img.shields.io/badge/platforms-linux%20x86__64%20%7C%20aarch64-informational)](docs/COMPATIBILITY.md)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/platforms-linux%20x86__64%20%7C%20aarch64-informational?style=flat)](docs/COMPATIBILITY.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/Enricko/rast?style=flat&color=10b981)](https://github.com/Enricko/rast/commits/main)
 
-[![Downloads in the last 7 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/downloads-weekly.svg)](https://github.com/Enricko/rast/releases)
-[![Tracked all-time downloads](https://raw.githubusercontent.com/Enricko/rast/repo-stats/downloads-total.svg)](https://github.com/Enricko/rast/releases)
+[![Stars](https://img.shields.io/github/stars/Enricko/rast?style=flat&color=eab308)](https://github.com/Enricko/rast/stargazers)
+[![Forks](https://img.shields.io/github/forks/Enricko/rast?style=flat&color=3b82f6)](https://github.com/Enricko/rast/network/members)
+[![Watchers](https://img.shields.io/github/watchers/Enricko/rast?style=flat&color=6366f1)](https://github.com/Enricko/rast/watchers)
+[![Contributors](https://img.shields.io/github/contributors/Enricko/rast?style=flat&color=0ea5e9)](https://github.com/Enricko/rast/graphs/contributors)
+[![Downloads (all time)](https://img.shields.io/github/downloads/Enricko/rast/total?style=flat&color=1b6d43)](https://github.com/Enricko/rast/releases)
+[![Clones in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/clones.svg)](#project-activity)
 [![Repository views in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/views.svg)](#project-activity)
 
 [Website](https://runrast.com) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
@@ -132,11 +137,11 @@ See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and [docs/audit-har
 
 ## Project Activity
 
-The activity badges at the top of this README are updated daily by a GitHub Actions workflow using only GitHub's REST API — **no third-party analytics or visitor tracking pixels**:
+The activity badges at the top of this README combine live GitHub stats with daily GitHub Traffic snapshots — **no third-party analytics or visitor tracking pixels**:
 
-- **Downloads (7d):** Difference between UTC snapshots 7 days apart (shows `pending` until 7 days of snapshots are collected).
-- **Downloads (all time):** Cumulative GitHub download counts for the two core binaries (`rast-linux-x86_64`, `rast-linux-aarch64`) across published core releases. Excludes installers, checksums, optional app packages, and source archives.
-- **Repo views (14d):** GitHub Traffic's rolling 14-day repository view count (not unique visitors or RAST instance telemetry).
+- **Stars, Forks, Watchers, Contributors, Last commit, Downloads:** Live badges via Shields.io backed directly by GitHub's public API. **Downloads** reflects cumulative GitHub release asset downloads across all published releases.
+- **Clones (14d):** GitHub Traffic's rolling 14-day clone count (total and unique cloners), updated daily by GitHub Actions into the `repo-stats` branch.
+- **Repo views (14d):** GitHub Traffic's rolling 14-day repository view count (not RAST instance telemetry), updated daily by GitHub Actions into the `repo-stats` branch.
 
 See [docs/REPO-STATS.md](docs/REPO-STATS.md) for setup and exact definitions.
 
