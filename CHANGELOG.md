@@ -9,6 +9,24 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Control Panel → Security.** Firewall monitoring for administrators: which
+  firewall is in charge (ufw, firewalld, iptables or nftables) with its
+  policies and rules, packets it blocked in the last 24 hours (per hour, top
+  sources and ports, recent ones), failed SSH sign-ins, fail2ban jails with
+  their banned addresses (and Unban), and the ports open to other machines
+  with who can reach each one. Read through the root helper with one fixed
+  read-only script; the page follows changes live, and administrators get a
+  notification when the firewall or fail2ban stops.
+- **Control Panel → Certificates.** SSL certificate monitoring: the domains of
+  RAST's address, Cloudflare Tunnel, nginx, Apache and Caddy are found by
+  themselves, more can be added (any port), and each is checked with a TLS
+  handshake every 6 hours: issuer, names, dates, days left and whether
+  browsers trust it. Administrators get a notification before one expires
+  (14 days by default, adjustable), at 3 days, when it expires and when a
+  check keeps failing.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

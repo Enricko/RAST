@@ -393,6 +393,24 @@ installable). Manifest format: [`rast-package.schema.json`](rast-package.schema.
 | PATCH | `/api/settings` | `{siteName?, loginMessage?, auditRetentionDays?, trashRetentionDays?, defaultQuotaBytes?}` |
 | GET | `/api/settings/storage` | storage dirs, usage, shares |
 
+## Security and certificates (admin; Control Panel → Security / Certificates)
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/security/firewall?fresh=1` | through the root helper (one fixed read-only script): `{checkedAt, helper, helperError?, backend:"ufw"\|"firewalld"\|"iptables"\|"nftables"\|null, active, ufw:{active, incoming, outgoing, routed, logging, rules:[{to, action, from, comment, v6}]}, firewalld, iptables/ip6tables:{policies, rules, chains, raw}, nftables, fail2ban:{installed, running, jails:[{name, currentlyFailed, totalFailed, currentlyBanned, totalBanned, banned, bannedMore, bantime, findtime, maxretry}]}, blocked:{total, hours:[{ts, count}×24], sources, ports, recent}, ssh:{total, sources}, ports:[{proto, port, addresses, process, exposure:"open"\|"limited"\|"blocked"\|null, exposureDetail}], localPorts, truncated}`; answers within 10 s share one look unless `fresh=1` |
+| POST | `/api/security/fail2ban/unban` | `{jail, ip}` → the new report (audited as `security.fail2ban.unban`) |
+| GET | `/api/security/certificates` | `{warnDays, criticalDays, checkedAt, nextCheckAt, checking, items:[{key, host, port, sources, custom, hidden, status:"ok"\|"warning"\|"critical"\|"expired"\|"untrusted"\|"error"\|"pending", daysLeft, result:{checkedAt, address, error, trusted, trustError, subject, issuer, notBefore, notAfter, names, namesMore, serial, fingerprint, protocol}}], hidden:[…]}`; domains come from `public_url`, `/etc/cloudflared/config.yml`, nginx, Apache and Caddy, plus the ones added here |
+| POST | `/api/security/certificates` | `{host, port?}` (a domain, `domain:port`, an `https://` address or an IP) → added and checked, answers the view |
+| POST | `/api/security/certificates/check` | `{}` checks every domain in the background (`checking: true`, then `security.changed`); `{host, port}` checks one and answers when done |
+| POST | `/api/security/certificates/remove` · `/restore` | `{host, port}`: an added domain is removed, a detected one hidden · shown again |
+| PUT | `/api/security/certificates/settings` | `{warnDays}` (1–90, default 14) |
+
+RAST looks at the firewall every 5 minutes and tells administrators when it or
+fail2ban stops (and when it is back); it checks certificates every 6 hours and
+tells them once per step when one enters the warning window, 3 days, expires,
+is not trusted, or fails two checks in a row. Everything is kept in `settings`
+(`security.*` keys).
+
 ## Chunked uploads (large files behind proxies)
 
 Cloudflare and some reverse proxies cap a single request body (100 MB on the

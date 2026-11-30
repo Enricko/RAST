@@ -1110,9 +1110,8 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
         "backup.changed" | "backup.done" => Some("backup"),
         "package.changed" | "package.catalog" => Some("packages"),
         "audit.created" => Some("logs"),
-        "user.changed" | "settings.changed" | "group.changed" | "mail.admin" => {
-            Some("controlpanel")
-        }
+        "user.changed" | "settings.changed" | "group.changed" | "mail.admin"
+        | "security.changed" => Some("controlpanel"),
         "mail.changed" => Some("mail"),
         "studio.changed" | "studio.logs" => Some("studio"),
         "terminal.changed" => Some("terminal"),

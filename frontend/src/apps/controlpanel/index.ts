@@ -1,4 +1,5 @@
-// Control Panel: profile, appearance, users, shared folders, storage, mail, components, update, settings.
+// Control Panel: profile, appearance, users, shared folders, storage, mail,
+// components, security, certificates, update, settings.
 // Every value comes from the live API; unavailable endpoints render an explicit
 // "not available yet" state instead of placeholder numbers.
 
@@ -8,9 +9,11 @@ import { iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
 import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
+import { renderCertificatesTab } from "./certificates";
 import { renderComponentsTab } from "./components";
 import { renderMailTab } from "./mail";
 import { renderProfileTab } from "./profile";
+import { renderSecurityTab } from "./security";
 import { renderSettingsTab } from "./settings";
 import { renderSharesTab } from "./shares";
 import { renderStorageTab } from "./storage";
@@ -34,6 +37,8 @@ const TABS: TabDefinition[] = [
   { id: "storage", label: "Storage", icon: "disk", adminOnly: false, render: renderStorageTab },
   { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
   { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },
+  { id: "security", label: "Security", icon: "shield", adminOnly: true, render: renderSecurityTab },
+  { id: "certificates", label: "Certificates", icon: "lock", adminOnly: true, render: renderCertificatesTab },
   { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
   { id: "settings", label: "Settings", icon: "settings", adminOnly: true, render: renderSettingsTab },
 ];
@@ -200,6 +205,10 @@ function tabDescription(tabId: string, isAdmin: boolean): string {
       return isAdmin
         ? "System health, host resources and database"
         : "System status and basic server information (read-only)";
+    case "security":
+      return "Firewall, fail2ban, blocked connections and open ports";
+    case "certificates":
+      return "SSL certificates of this server's domains and when they expire";
     case "update":
       return "RAST version and updates";
     case "settings":

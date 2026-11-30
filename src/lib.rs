@@ -25,6 +25,7 @@ pub mod pty;
 pub mod realtime;
 pub mod sandbox;
 pub mod secrets;
+pub mod security;
 pub mod server;
 pub mod state;
 pub mod storage;

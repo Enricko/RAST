@@ -24,6 +24,7 @@ pub mod mail;
 pub mod monitor;
 pub mod notifications;
 pub mod packages;
+pub mod security;
 pub mod settings;
 pub mod studio;
 pub mod system;
@@ -60,6 +61,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(backup::routes())
+        .merge(security::routes())
         .merge(packages::routes())
         .merge(webstorage::routes())
         .merge(studio::routes())

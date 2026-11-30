@@ -2660,6 +2660,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "webpki-roots",
+ "x509-parser",
  "xz2",
  "zip",
 ]
