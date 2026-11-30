@@ -1512,7 +1512,8 @@ mod tests {
             .run_with(
                 1,
                 "alice",
-                "printf '%s|%s|' \"$GH_TOKEN\" \"$GIT_AUTHOR_NAME\"; tr '\\0' ' ' < /proc/$$/cmdline",
+                // The shell's own command line: /proc on Linux, ps elsewhere (macOS).
+                "printf '%s|%s|' \"$GH_TOKEN\" \"$GIT_AUTHOR_NAME\"; { tr '\\0' ' ' < /proc/$$/cmdline || ps -o args= -p $$; } 2>/dev/null",
                 10,
                 Some("env-1"),
                 &env,

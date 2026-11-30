@@ -318,9 +318,16 @@ jobs:
         # issue in WAL handling). sqlx 0.9.0 constrains libsqlite3-sys to
         # <0.38.0, so the patched >=0.39.0 is not yet usable; remove this
         # --ignore as soon as a compatible sqlx release is available.
+        # RUSTSEC-2023-0071 (rsa 0.9, Marvin timing side channel) comes in
+        # through mail-auth 0.16, which makes and uses the DKIM signing key;
+        # the patched rsa 0.10 is not usable from mail-auth yet. The key signs
+        # outgoing mail in the queue, so remote callers see no per-signature
+        # timing. Ignored by the maintainer's decision for v0.9.24; remove
+        # this --ignore once mail-auth moves to rsa >= 0.10.
         run: |
           echo "::warning title=cargo audit::Known advisory RUSTSEC-2026-0459 ignored pending a sqlx release compatible with libsqlite3-sys >= 0.39.0"
-          cargo audit --ignore RUSTSEC-2026-0459
+          echo "::warning title=cargo audit::Known advisory RUSTSEC-2023-0071 (rsa via mail-auth, DKIM signing) ignored pending a mail-auth release on rsa >= 0.10"
+          cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2023-0071
 
       - name: Duplicate dependency survey (informational)
         run: cargo tree -d || true
