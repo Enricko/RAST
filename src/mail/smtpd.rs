@@ -73,8 +73,14 @@ pub fn status(state: &AppState) -> Value {
     })
 }
 
-/// Start the server as the settings say (stopping a running one first).
+/// Start the server as the settings say (stopping a running one first),
+/// and tell Control Panel how it went.
 pub async fn restart(state: &AppState) {
+    start(state).await;
+    super::admin_changed(state);
+}
+
+async fn start(state: &AppState) {
     if let Some(handle) = state.mail.smtpd().handle.take() {
         handle.abort();
     }
@@ -616,7 +622,7 @@ async fn take(state: &AppState, context: &Context, session: &Session, data: Vec<
         .map(|a| a.address.clone())
         .unwrap_or_default();
     if let Some(why) = checked.refuse {
-        super::note_via(&state.db, Way::Smtp, &first, false, &why).await;
+        super::note_via(state, Way::Smtp, &first, false, &why).await;
         return format!("550 5.7.1 {why}");
     }
     let rdns = reverse_name(state, session.ip).await;
@@ -656,10 +662,10 @@ async fn take(state: &AppState, context: &Context, session: &Session, data: Vec<
         }
     }
     if delivered == 0 {
-        super::note_via(&state.db, Way::Smtp, &first, false, "could not be stored").await;
+        super::note_via(state, Way::Smtp, &first, false, "could not be stored").await;
         return "451 4.3.0 Could not store the message, try again later".into();
     }
-    super::note_via(&state.db, Way::Smtp, &first, true, "").await;
+    super::note_via(state, Way::Smtp, &first, true, "").await;
     format!("250 2.0.0 OK {id}")
 }
 

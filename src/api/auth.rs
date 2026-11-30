@@ -167,6 +167,9 @@ pub async fn login(
             .bind(user_id)
             .execute(&state.db)
             .await?;
+        if lock_until > 0 {
+            account_noted(&state, user_id, "locked", false);
+        }
         sqlx::query(
             "INSERT INTO login_attempts (username, ip, success, created_at) VALUES (?, ?, 0, ?)",
         )
@@ -241,6 +244,8 @@ pub async fn login(
     )
     .await?;
     let csrf_token = csrf::token(&state.secrets, &new_session.session_id);
+    sessions_changed(&state, user_id);
+    account_noted(&state, user_id, "signed_in", false);
 
     audit::record_with_events(
         &state.db,
@@ -374,8 +379,32 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
 }
 
 /// POST /api/auth/logout
+/// Tell the account (Control Panel → Profile) and administrators (Users)
+/// that its sessions changed.
+pub(crate) fn sessions_changed(state: &AppState, user_id: i64) {
+    state.events.publish_user_and_admin(
+        "session.changed",
+        user_id,
+        serde_json::json!({ "userId": user_id }),
+    );
+}
+
+/// Tell administrators (Users) about an account change that is no edit of
+/// its settings: a sign-in, a lockout, a new password.
+pub(crate) fn account_noted(state: &AppState, user_id: i64, event: &str, to_user: bool) {
+    let data = serde_json::json!({ "userId": user_id, "event": event });
+    if to_user {
+        state
+            .events
+            .publish_user_and_admin("user.changed", user_id, data);
+    } else {
+        state.events.publish_admin("user.changed", data);
+    }
+}
+
 pub async fn logout(State(state): State<AppState>, user: AuthUser) -> AppResult<Response> {
     session::revoke(&state.db, &user.session_id).await?;
+    sessions_changed(&state, user.id);
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -427,6 +456,8 @@ pub async fn change_password(
         Some(&user.session_id),
     )
     .await?;
+    sessions_changed(&state, user.id);
+    account_noted(&state, user.id, "password", true);
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -490,11 +521,12 @@ pub async fn revoke_session(
         .bind(&session_id)
         .fetch_optional(&state.db)
         .await?;
-    match owner {
-        Some(owner_id) if owner_id == user.id || user.is_admin() => {}
+    let owner_id = match owner {
+        Some(owner_id) if owner_id == user.id || user.is_admin() => owner_id,
         _ => return Err(AppError::NotFound("session not found")),
-    }
+    };
     session::revoke(&state.db, &session_id).await?;
+    sessions_changed(&state, owner_id);
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -513,6 +545,7 @@ pub async fn revoke_all_sessions(
     user: AuthUser,
 ) -> AppResult<Json<serde_json::Value>> {
     let n = session::revoke_all_for_user(&state.db, user.id, Some(&user.session_id)).await?;
+    sessions_changed(&state, user.id);
     audit::record_with_events(
         &state.db,
         &state.events,

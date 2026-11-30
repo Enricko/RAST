@@ -9,6 +9,7 @@ import { formField, passwordField, validatePassword, validateRequiredText, withB
 import { iconSvg } from "../../core/icons";
 import type { MeResponse, SessionInfo } from "../../core/types";
 import { confirmDialog, errorMessage } from "../../core/ui";
+import { debounceTask, getRealtime } from "../../core/realtime";
 import { describeUserAgent, scrollToSection, type TabRenderContext } from "./common";
 
 /** Each Control Panel profile page's "Revoke session" reopener (see below). */
@@ -36,43 +37,44 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   );
 
   // ---------------------------------------------------------------- identity
-  const identity = h(
-    "div",
-    { class: "identity" },
-    h("div", { class: "avatar avatar-xl" }, (user.displayName || user.username).slice(0, 1).toUpperCase()),
-    h(
-      "div",
-      { class: "identity-text" },
-      h("div", { class: "identity-name" }, user.displayName || user.username),
-      h("div", { class: "identity-meta small muted" }, `@${user.username} · ${user.role === "admin" ? "Administrator" : "User"}`),
+  // Identity and account details are redrawn when the account changes
+  // (another window, another device, an administrator).
+  const identity = h("div", { class: "identity" });
+  const details = h("dl", { class: "kv compact" });
+  const drawAccount = (u: MeResponse["user"]): void => {
+    identity.replaceChildren(
+      h("div", { class: "avatar avatar-xl" }, (u.displayName || u.username).slice(0, 1).toUpperCase()),
       h(
         "div",
-        { class: "row wrap identity-badges" },
-        badge(user.role === "admin" ? "Administrator" : "User", user.role === "admin" ? "info" : "neutral"),
-        user.active ? badge("Active", "ok") : badge("Disabled", "neutral"),
-        user.mustChangePassword ? badge("Password change required", "warn") : null,
+        { class: "identity-text" },
+        h("div", { class: "identity-name" }, u.displayName || u.username),
+        h("div", { class: "identity-meta small muted" }, `@${u.username} · ${u.role === "admin" ? "Administrator" : "User"}`),
+        h(
+          "div",
+          { class: "row wrap identity-badges" },
+          badge(u.role === "admin" ? "Administrator" : "User", u.role === "admin" ? "info" : "neutral"),
+          u.active ? badge("Active", "ok") : badge("Disabled", "neutral"),
+          u.mustChangePassword ? badge("Password change required", "warn") : null,
+        ),
       ),
-    ),
-  );
+    );
+    details.replaceChildren(
+      h("dt", {}, "Storage quota"),
+      h("dd", {}, usageBar(u.usedBytes, u.quotaBytes, { unlimitedLabel: "no quota" })),
+      h("dt", {}, "Last sign-in"),
+      h("dd", {}, u.lastLoginAt ? `${relativeTime(u.lastLoginAt)} (${formatDateTime(u.lastLoginAt)})` : "Never"),
+      h("dt", {}, "Account created"),
+      h("dd", {}, formatDateTime(u.createdAt)),
+      h("dt", {}, "Quota"),
+      h("dd", {}, u.quotaBytes > 0 ? formatBytes(u.quotaBytes) : "Unlimited"),
+    );
+  };
+  drawAccount(user);
 
   const accountCard = card({
     title: "Account",
     subtitle: "Read-only account details",
-    children: [
-      identity,
-      h(
-        "dl",
-        { class: "kv compact" },
-        h("dt", {}, "Storage quota"),
-        h("dd", {}, usageBar(user.usedBytes, user.quotaBytes, { unlimitedLabel: "no quota" })),
-        h("dt", {}, "Last sign-in"),
-        h("dd", {}, user.lastLoginAt ? `${relativeTime(user.lastLoginAt)} (${formatDateTime(user.lastLoginAt)})` : "Never"),
-        h("dt", {}, "Account created"),
-        h("dd", {}, formatDateTime(user.createdAt)),
-        h("dt", {}, "Quota"),
-        h("dd", {}, user.quotaBytes > 0 ? formatBytes(user.quotaBytes) : "Unlimited"),
-      ),
-    ],
+    children: [identity, details],
   });
 
   // ------------------------------------------------------------ display name
@@ -212,9 +214,11 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   host.appendChild(grid);
 
   // -------------------------------------------------------------- behaviour
-  async function loadSessions(): Promise<void> {
+  /** `quiet`: a live refresh keeps the list in place while it loads, and
+   * keeps it when loading fails. */
+  async function loadSessions(quiet = false): Promise<void> {
     if (!sessionsHost) return;
-    sessionsHost.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading sessions…")));
+    if (!quiet) sessionsHost.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading sessions…")));
     try {
       const sessions = await ctx.api.get<SessionInfo[]>("/api/auth/sessions");
       sessionsHost.replaceChildren();
@@ -235,6 +239,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
         ),
       );
     } catch (error) {
+      if (quiet) return;
       sessionsHost.replaceChildren(
         h(
           "div",
@@ -325,20 +330,19 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   async function reloadIdentity(): Promise<void> {
     try {
       const fresh = await ctx.api.get<MeResponse>("/api/auth/me");
-      if (fresh.user.displayName !== user.displayName) {
-        user.displayName = fresh.user.displayName;
-        const nameEl = identity.querySelector<HTMLElement>(".identity-name");
-        if (nameEl) nameEl.textContent = fresh.user.displayName;
-        const avatar = identity.querySelector<HTMLElement>(".avatar");
-        if (avatar) avatar.textContent = fresh.user.displayName.slice(0, 1).toUpperCase();
+      // A name changed elsewhere fills the field unless it is being edited.
+      if (displayInput.value === user.displayName && document.activeElement !== displayInput) {
+        displayInput.value = fresh.user.displayName;
       }
+      Object.assign(user, fresh.user);
+      drawAccount(user);
     } catch {
       /* the tray is already refreshed by ctx.refreshUser */
     }
   }
 
   async function reloadAll(): Promise<void> {
-    await renderProfileTab(tab);
+    await Promise.all([reloadIdentity(), loadSessions()]);
   }
 
   // "Revoke session" opens again (a reload, another device) while that
@@ -361,11 +365,36 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     }),
   );
 
+  // Live: sessions signed in or out anywhere, and this account changed by
+  // another window, another device or an administrator.
+  const realtime = getRealtime(ctx.events);
+  const refreshSessions = debounceTask(() => void loadSessions(true), 300);
+  const refreshAccount = debounceTask(() => void reloadIdentity(), 300);
+  const mine = (data: { userId?: number } | null | undefined): boolean => !data?.userId || data.userId === user.id;
+  const stops = [
+    realtime.on<{ userId?: number }>("session.changed", (data) => {
+      if (mine(data)) refreshSessions.run();
+    }),
+    realtime.on<{ userId?: number }>("user.changed", (data) => {
+      if (mine(data)) refreshAccount.run();
+    }),
+    realtime.on<{ userId?: number }>("file.quota", (data) => {
+      if (mine(data)) refreshAccount.run();
+    }),
+    realtime.onResync(() => {
+      refreshSessions.run();
+      refreshAccount.run();
+    }),
+  ];
+
   await loadSessions();
   scrollToSection(host, tab.section);
   return () => {
     profileDialogs.get(tab)?.();
     profileDialogs.delete(tab);
+    refreshSessions.cancel();
+    refreshAccount.cancel();
+    for (const stop of stops) stop();
   };
 }
 

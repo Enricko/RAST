@@ -240,8 +240,9 @@ New audit actions: `group.create`, `group.update`, `group.delete`,
 
 SSE (`/api/events`) filters event kinds by app access for the connected user
 (files→file.*/files.resync, monitor→monitor, applications→app.*/docker.changed,
-backup→backup.*, logs→audit.created, controlpanel→user/settings/group.changed;
-appearance.changed is always delivered to its owner). Access changes take effect
+backup→backup.*, logs→audit.created, controlpanel→user/settings/group.changed
+and mail.admin, mail→mail.changed; appearance.changed and session.changed are
+always delivered to their audience). Access changes take effect
 for deliveries immediately (generation cache) and the API emits
 `access.changed` so clients reauthorize open windows.
 

@@ -4827,6 +4827,75 @@ async fn smtp_talk(port: u16, commands: &[&str]) -> Vec<String> {
     replies
 }
 
+/// Control Panel and Mail update live: every change they show is announced
+/// on the event stream to the accounts that see it.
+#[tokio::test]
+async fn control_panel_and_mail_hear_their_changes() {
+    use rast::events::EventScope;
+    let server = TestServer::start().await;
+    let mut rx = server.state.events.subscribe();
+    let admin = mail_setup(&server).await;
+    let events = drain_events(&mut rx, std::time::Duration::from_millis(400)).await;
+    // The domain: Control Panel (administrators) and every Mail window.
+    let admin_event = events
+        .iter()
+        .find(|e| e.kind == "mail.admin")
+        .expect("mail.admin");
+    assert_eq!(admin_event.scope, EventScope::Admin);
+    let everyone = events
+        .iter()
+        .find(|e| e.kind == "mail.changed" && e.data["reason"] == "settings")
+        .expect("mail.changed for every account");
+    assert_eq!(everyone.scope, EventScope::Broadcast);
+    // Signing in: Profile's session list and Users' last sign-in.
+    let signed_in = events
+        .iter()
+        .find(|e| e.kind == "session.changed" && e.data["userId"] == admin.user_id)
+        .expect("session.changed on sign-in");
+    assert_eq!(signed_in.scope, EventScope::UserAndAdmin(admin.user_id));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "user.changed" && e.data["event"] == "signed_in"));
+
+    // A queue action or another admin setting announces mail.admin only.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"hostname": "mail.lufria.tech", "receive": false, "port": 2525, "bind": "", "certPath": "", "keyPath": ""})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = drain_events(&mut rx, std::time::Duration::from_millis(400)).await;
+    assert!(
+        events.iter().any(|e| e.kind == "mail.admin"),
+        "{:?}",
+        events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert!(!events.iter().any(|e| e.kind == "mail.changed"));
+    // Reading is no change.
+    let (status, _, _) = server
+        .request("GET", "/api/mail/admin", None, admin.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = drain_events(&mut rx, std::time::Duration::from_millis(300)).await;
+    assert!(!events.iter().any(|e| e.kind == "mail.admin"));
+
+    // Signing in and out elsewhere reaches Profile and Users.
+    let dana = server.login("dana", USER_PASSWORD).await;
+    let (status, _, body) = server
+        .request("POST", "/api/auth/logout", None, dana.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = drain_events(&mut rx, std::time::Duration::from_millis(400)).await;
+    let dana_sessions = events
+        .iter()
+        .filter(|e| e.kind == "session.changed" && e.data["userId"] == dana.user_id)
+        .count();
+    assert_eq!(dana_sessions, 2, "sign-in and sign-out");
+}
+
 async fn mail_setup(server: &TestServer) -> Session {
     server
         .create_user("admin", ADMIN_PASSWORD, Role::Admin)

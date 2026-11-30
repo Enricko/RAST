@@ -12,7 +12,7 @@ import { card, codeValue, copyButton, segmented, switchControl } from "../../cor
 import { h } from "../../core/dom";
 import { formatCount, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
-import { getRealtime } from "../../core/realtime";
+import { debounceTask, getRealtime } from "../../core/realtime";
 import type { GroupSummary, Page, User } from "../../core/types";
 import { confirmDialog, modal, promptDialog } from "../../core/ui";
 import { pageIntro, type TabRenderContext } from "./common";
@@ -161,14 +161,23 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   actions.replaceChildren();
   let view: MailAdmin | null = null;
   let disposed = false;
+  // Parts of open dialogs that show live state (the queue, the server, the
+  // last message each way brought in): every new view redraws them, and a
+  // part whose dialog closed drops out. Form fields being typed in stay.
+  const live = new Map<HTMLElement, (v: MailAdmin) => void>();
+  const keepLive = (el: HTMLElement, draw: (v: MailAdmin) => void): void => {
+    live.set(el, draw);
+  };
   const content = h("div", { class: "mail-admin" });
   host.append(pageIntro(null, "Email on your domain. Every account gets its own address; shared addresses go to accounts and groups."), content);
 
-  async function load(): Promise<void> {
+  /** `quiet`: a live refresh keeps what is shown when it fails. */
+  async function load(quiet = false): Promise<void> {
     try {
       view = await ctx.api.get<MailAdmin>("/api/mail/admin");
       if (!disposed) render();
     } catch (error) {
+      if (quiet && view) return;
       content.replaceChildren(h("div", { class: "error-state" }, h("div", { class: "error-title" }, "Could not load Mail"), h("div", { class: "error-detail" }, apiErrorMessage(error))));
     }
   }
@@ -279,6 +288,10 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     const blocks: HTMLElement[] = [tiles];
     if (v.domain) blocks.push(addressesCard(v));
     content.replaceChildren(...blocks);
+    for (const [el, draw] of live) {
+      if (el.isConnected) draw(v);
+      else live.delete(el);
+    }
   }
 
   function needDomain(): boolean {
@@ -309,10 +322,9 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     const v = view;
     if (!v || !needDomain()) return;
     let close: () => void = () => undefined;
-    const list = h(
-      "div",
-      { class: "mail-ways" },
-      ...ways(v).map((way) =>
+    const list = h("div", { class: "mail-ways" });
+    const drawWays = (current: MailAdmin): void => {
+      list.replaceChildren(...ways(current).map((way) =>
         h(
           "div",
           { class: `mail-way is-${way.state}` },
@@ -332,15 +344,22 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
             way.on ? "Manage" : "Set up",
           ),
         ),
-      ),
-    );
+      ));
+    };
+    drawWays(v);
     const body = h("div", { class: "mail-setup" }, note(`Mail for ${v.domain} can come in any of these ways, side by side. Mail between the server's own addresses always stays here.`), list);
     close = modal({ title: "Receiving mail", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
+    keepLive(list, drawWays);
   }
 
   function workerDialog(): void {
     const v = view;
     if (!v) return;
+    const lastBox = h("div", {});
+    const drawLast = (current: MailAdmin): void => {
+      lastBox.replaceChildren(...[lastLine(current.inbound.last, "mail")].filter((p): p is HTMLElement => p !== null));
+    };
+    drawLast(v);
     const secretHost = stepBody();
     const showSecret = (secret: string | null): void => {
       secretHost.replaceChildren(
@@ -385,9 +404,10 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         ),
         step(4, "Routing", stepBody(hint(`Cloudflare → ${v.domain} → Email → Email Routing → Routing rules: send the catch-all (or each address) to this Worker. Addresses with a rule of their own keep it.`))),
       ),
-      lastLine(v.inbound.last, "mail"),
+      lastBox,
     );
     modal({ title: "Cloudflare Email Routing", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
+    keepLive(lastBox, drawLast);
   }
 
   // ---- Receiving: this server -----------------------------------------------
@@ -478,6 +498,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         },
       ],
     });
+    keepLive(statusBox, showStatus);
   }
 
   // ---- Receiving: IMAP ------------------------------------------------------
@@ -485,7 +506,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     const v = view;
     if (!v) return;
     let close: () => void = () => undefined;
-    const rows = v.fetch.map((f) => {
+    const rowsFor = (current: MailAdmin): HTMLElement[] => current.fetch.map((f) => {
       const state = !f.enabled ? "Off" : f.lastError ? `Failing: ${f.lastError}` : f.lastOk ? `Checked ${relativeTime(f.lastOk)} · ${formatCount(f.fetched)} fetched` : "Not checked yet";
       return h(
         "div",
@@ -507,9 +528,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         const after = await ctx.api.post<FetchAccount>(`/api/mail/admin/fetch/${f.id}/check`);
         if (after.lastError) ctx.toast.error(after.lastError);
         else ctx.toast.success(`Checked: ${formatCount(after.fetched - f.fetched)} new.`);
-        close();
         await load();
-        fetchDialog();
       } catch (error) {
         ctx.toast.error(apiErrorMessage(error));
       }
@@ -517,16 +536,19 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     const removeFetch = async (f: FetchAccount): Promise<void> => {
       const ok = await confirmDialog({ title: `Stop fetching from ${f.username}`, message: "Mail already fetched stays in Mail.", confirmLabel: "Delete", danger: true, within: ctx.root });
       if (!ok) return;
-      if (await call(() => ctx.api.del<MailAdmin>(`/api/mail/admin/fetch/${f.id}`), "Mailbox removed.")) {
-        close();
-        fetchDialog();
-      }
+      await call(() => ctx.api.del<MailAdmin>(`/api/mail/admin/fetch/${f.id}`), "Mailbox removed.");
     };
+    const listBox = h("div", {});
+    const drawRows = (current: MailAdmin): void => {
+      const rows = rowsFor(current);
+      listBox.replaceChildren(rows.length ? h("div", { class: "mail-ways" }, ...rows) : note("No mailboxes yet."));
+    };
+    drawRows(v);
     const body = h(
       "div",
       { class: "mail-setup" },
       note("RAST signs in to these mailboxes every two minutes and brings their new mail here. Nothing changes in DNS."),
-      rows.length ? h("div", { class: "mail-ways" }, ...rows) : note("No mailboxes yet."),
+      listBox,
     );
     close = modal({
       title: "Mailboxes elsewhere",
@@ -538,6 +560,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         { label: "Done", variant: "primary", onClick: (c) => c() },
       ],
     });
+    keepLive(listBox, drawRows);
   }
 
   function fetchForm(saved: FetchAccount | null): void {
@@ -631,6 +654,11 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   function hookDialog(): void {
     const v = view;
     if (!v) return;
+    const lastBox = h("div", {});
+    const drawLast = (current: MailAdmin): void => {
+      lastBox.replaceChildren(...[lastLine(current.hook.last, "mail")].filter((p): p is HTMLElement => p !== null));
+    };
+    drawLast(v);
     const urlHost = stepBody();
     const showUrl = (url: string | null): void => {
       urlHost.replaceChildren(
@@ -674,9 +702,10 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
           ),
         ),
       ),
-      lastLine(v.hook.last, "mail"),
+      lastBox,
     );
     modal({ title: "Mail service webhook", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
+    keepLive(lastBox, drawLast);
   }
 
   // ---- Sending --------------------------------------------------------------
@@ -868,6 +897,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
       },
     });
     modal({ title: "Sending mail", body, wide: true, within: ctx.root, actions: actionsList });
+    keepLive(queueBox, showQueue);
   }
 
   // ---- DNS records ----------------------------------------------------------
@@ -1039,10 +1069,22 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   }
 
   await load();
+  // Live: settings changed by another administrator, the queue, mail coming
+  // in, mailboxes fetched elsewhere, the mail server, renamed accounts and
+  // groups (address members).
   const realtime = getRealtime(ctx.events);
-  const stop = realtime.onResync(() => void load());
+  const refresh = debounceTask(() => void load(true), 300);
+  const stops = [
+    realtime.on("mail.admin", () => refresh.run()),
+    realtime.on("mail.changed", () => refresh.run()),
+    realtime.on("user.changed", () => refresh.run()),
+    realtime.on("group.changed", () => refresh.run()),
+    realtime.onResync(() => refresh.run()),
+  ];
   return () => {
     disposed = true;
-    stop();
+    refresh.cancel();
+    for (const stop of stops) stop();
+    live.clear();
   };
 }

@@ -412,6 +412,7 @@ async fn fetch_one(state: &AppState, account: Account) {
     if let Err(error) = result {
         tracing::warn!(%error, "mail fetch: cannot record a check");
     }
+    super::admin_changed(state);
 }
 
 struct Target {

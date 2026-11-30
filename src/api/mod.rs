@@ -63,7 +63,10 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(packages::routes())
         .merge(webstorage::routes())
         .merge(studio::routes())
-        .merge(mail::routes())
+        .merge(mail::routes().route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            mail::announce_admin_changes,
+        )))
         .merge(extra)
         .route("/api/events", get(events::stream))
         // Package Center apps: their windows, and their APIs (any

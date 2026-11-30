@@ -272,7 +272,7 @@ pub async fn receive(
     }
     let first = posted.recipients.first().cloned().unwrap_or_default();
     if targets.is_empty() {
-        super::note_via(&state.db, Way::Hook, &first, false, "no such address").await;
+        super::note_via(state, Way::Hook, &first, false, "no such address").await;
         // 200 all the same: services retry anything else for days.
         return Ok(json!({ "delivered": 0 }));
     }
@@ -282,7 +282,7 @@ pub async fn receive(
         inbound::deliver(state, address, &posted.raw, None, Some(&verdict)).await?;
         delivered += 1;
     }
-    super::note_via(&state.db, Way::Hook, &targets[0].address, true, "").await;
+    super::note_via(state, Way::Hook, &targets[0].address, true, "").await;
     Ok(json!({ "delivered": delivered }))
 }
 

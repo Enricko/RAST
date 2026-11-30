@@ -65,6 +65,10 @@ const KNOWN_EVENTS = [
   "ai.message",
   "ai.conversation",
   "ai.config",
+  "mail.changed",
+  "mail.admin",
+  "system.update",
+  "session.changed",
 ];
 
 const IDLE_DISCONNECT_MS = 30_000;
@@ -76,6 +80,12 @@ const BACKOFF_MAX_MS = 30_000;
 
 export class EventStream {
   private source: EventSource | null = null;
+  /** Kinds the current connection listens for, and how to add one. An
+   * EventSource delivers a named event only to a listener for that name, so
+   * a kind outside KNOWN_EVENTS (a new server event, an app package's own)
+   * gets one as soon as something subscribes to it. */
+  private attached = new Set<string>();
+  private attach: ((kind: string) => void) | null = null;
   private readonly listeners = new Map<string, Set<Listener>>();
   private readonly statusListeners = new Set<StatusListener>();
   private readonly lifecycleListeners = new Set<LifecycleListener>();
@@ -101,6 +111,7 @@ export class EventStream {
       this.listeners.set(kind, set);
     }
     set.add(listener);
+    if (!this.attached.has(kind)) this.attach?.(kind);
     this.ensureConnected();
     return () => {
       const current = this.listeners.get(kind);
@@ -282,9 +293,16 @@ export class EventStream {
       this.emit(rastEvent);
     };
 
-    for (const kind of KNOWN_EVENTS) {
+    const attached = new Set<string>();
+    const attach = (kind: string): void => {
+      if (attached.has(kind) || kind === "message") return;
+      attached.add(kind);
       source.addEventListener(kind, dispatch(kind) as EventListener);
-    }
+    };
+    this.attached = attached;
+    this.attach = attach;
+    for (const kind of KNOWN_EVENTS) attach(kind);
+    for (const kind of this.listeners.keys()) attach(kind);
     source.onmessage = dispatch("message");
 
     // If the connection never opens (proxy/cookie problem), back off instead of
@@ -400,6 +418,8 @@ export class EventStream {
     if (this.source) {
       this.source.close();
       this.source = null;
+      this.attached = new Set();
+      this.attach = null;
     }
     if (this.reconnectTimer !== undefined) {
       window.clearTimeout(this.reconnectTimer);

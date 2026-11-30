@@ -77,7 +77,8 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `docker.inventory` | Admin | `{kind: "containers"\|"images"\|"volumes"}` after a container, image or volume change made in RAST |
 | `backup.changed` | Admin | `{reason, id?}` |
 | `system.update` | Admin | `{}` after an update check, an install starting or finishing (Control Panel → Update reloads `GET /api/system/update`) |
-| `mail.changed` | Users holding the address (its account; a shared address's accounts and group members) | `{addressId}` after mail arrives, is sent, read, moved or deleted, or the address changes (Mail reloads its lists) |
+| `mail.changed` | Users holding the address (its account; a shared address's accounts and group members) and administrators, app `mail`; Broadcast for settings every Mail window shows | `{addressId}` after mail arrives, is sent, read, moved or deleted, or the address changes; `{reason:"settings"}` after the domain, sending or the Worker secret changes (Mail reloads its lists, Control Panel → Mail its counts) |
+| `mail.admin` | Admin | `{}` after an administrator changes a Mail setting, and when the queue, a mailbox fetched elsewhere, the mail server or the last message a way brought in changes (Control Panel → Mail reloads `GET /api/mail/admin` and redraws open dialogs' status) |
 | `package.changed` | Accounts allowed to open App Center (admins, group `allow`) | `{packageId, version?, reason:"queued"\|"started"\|"installed"\|"failed"\|"default"\|"removed"\|"consumers", jobId?, error?}` |
 | `package.catalog` | Accounts allowed to open App Center | `{reason:"checking"}`, then `{reason:"checked", changed, sequence, error}` after every manual or automatic check |
 | `ai.delta` | User(owner), app `agent` | `{conversationId, messageId, seq, text, reasoning}`: text a running reply added to its current step (after its last tool block) since the previous delta (`seq` from 1 per run; a gap means: load the chat again) |
@@ -85,12 +86,17 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `ai.conversation` | UserAndAdmin(owner), app `agent` | `{conversation, deleted?}` |
 | `ai.config` | Broadcast, app `agent` | `{what:"providers"\|"agents"\|"skills"\|"limits"\|"search"}` after an administrator changes the setup |
 | `audit.created` | UserAndAdmin(actor) / Admin | audit row (already emitted by `audit::record`) |
-| `user.changed` | Admin | `{userId, event:"created"|"updated"|"deactivated"}` |
+| `user.changed` | Admin (and the account for its own edits and password) | `{userId, event:"created"|"updated"|"deactivated"|"signed_in"|"locked"|"password"}`; the last three are no edit of the account (an open access editor ignores them) |
+| `session.changed` | UserAndAdmin(account) | `{userId}` after the account signs in or out, or a session of it is revoked or ends with a new password (Profile and the Users sessions dialog reload their lists) |
 | `settings.changed` | Admin | `{keys:[...]}` |
 | `group.changed` | Admin | `{reason, groupId}` (group list/editor refresh) |
 | `access.changed` | User | `{reason, groupId?, userId, changedBy}` (launcher/File Station/apps reauthorize) |
 | `appearance.changed` | User | `{reason, originSessionId, appearance?}` (a change that only moves widgets is applied silently in other tabs) |
 | `session.revoked` | stream-local | `{reason}` (connection closes afterwards) |
+
+The browser client (`core/sse.ts`) listens for every kind something
+subscribes to, also kinds outside its built-in list (an EventSource hands a
+named event only to a listener for that name).
 
 Rules:
 

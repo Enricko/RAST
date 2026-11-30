@@ -31,6 +31,42 @@ use crate::{
     state::AppState,
 };
 
+/// Mail windows show these administrator settings (the domain, whether
+/// mail can be sent and received), so a change reaches every account.
+const SHOWN_TO_EVERYONE: [&str; 4] = [
+    "/api/mail/admin/domain",
+    "/api/mail/admin/smtp",
+    "/api/mail/admin/sending",
+    "/api/mail/admin/inbound/secret",
+];
+
+/// After an administrator changes something in Control Panel → Mail, tell
+/// every Control Panel showing it (`mail.admin`), and every Mail window
+/// when it is a setting they show (`mail.changed`).
+pub async fn announce_admin_changes(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let changes = !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) && request.uri().path().starts_with("/api/mail/admin/");
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    if changes && response.status().is_success() {
+        mail::admin_changed(&state);
+        if SHOWN_TO_EVERYONE.contains(&path.as_str()) {
+            state.events.publish_scoped(
+                "mail.changed",
+                crate::events::EventScope::Broadcast,
+                json!({ "reason": "settings" }),
+            );
+        }
+    }
+    response
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/mail", get(overview))

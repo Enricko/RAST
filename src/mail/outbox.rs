@@ -165,6 +165,7 @@ pub fn spawn(state: AppState) {
                             let state = state.clone();
                             tokio::spawn(async move {
                                 attempt(&state, row).await;
+                                super::admin_changed(&state);
                                 drop(permit);
                                 state.mail.wake_outbox();
                             });
@@ -397,6 +398,7 @@ pub async fn retry(state: &AppState, message_id: i64) -> AppResult<()> {
         ));
     }
     settle(state, message_id).await;
+    super::admin_changed(state);
     state.mail.wake_outbox();
     Ok(())
 }
@@ -435,6 +437,7 @@ pub async fn act(state: &AppState, id: i64, action: &str) -> AppResult<()> {
         return Err(AppError::conflict("this mail is not waiting any more"));
     }
     settle(state, message_id).await;
+    super::admin_changed(state);
     state.mail.wake_outbox();
     Ok(())
 }

@@ -524,11 +524,12 @@ pub async fn last_via(pool: &SqlitePool, way: Way) -> Option<LastInbound> {
         .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
-pub async fn note_inbound(pool: &SqlitePool, to: &str, ok: bool, detail: &str) {
-    note_via(pool, Way::Worker, to, ok, detail).await;
+pub async fn note_inbound(state: &AppState, to: &str, ok: bool, detail: &str) {
+    note_via(state, Way::Worker, to, ok, detail).await;
 }
 
-pub async fn note_via(pool: &SqlitePool, way: Way, to: &str, ok: bool, detail: &str) {
+/// Remember the last message a way brought in (shown in Control Panel).
+pub async fn note_via(state: &AppState, way: Way, to: &str, ok: bool, detail: &str) {
     let last = LastInbound {
         at: db::now_ms(),
         to: to.chars().take(320).collect(),
@@ -536,8 +537,9 @@ pub async fn note_via(pool: &SqlitePool, way: Way, to: &str, ok: bool, detail: &
         detail: detail.chars().take(300).collect(),
     };
     if let Ok(raw) = serde_json::to_string(&last) {
-        let _ = db::set_setting(pool, &way.key(), &raw).await;
+        let _ = db::set_setting(&state.db, &way.key(), &raw).await;
     }
+    admin_changed(state);
 }
 
 /// The enabled address mail for `full` goes to, if it is one of ours.
@@ -748,17 +750,23 @@ pub async fn sender_name(pool: &SqlitePool, address: &Address) -> String {
     }
 }
 
-/// Tell the accounts holding an address that its mail changed.
+/// Tell the accounts holding an address that its mail changed. The event
+/// reaches administrators too (Control Panel counts every address's mail),
+/// also for an address nobody holds.
 pub async fn changed(state: &AppState, address_id: i64) {
-    if let Ok(users) = holders(&state.db, address_id).await {
-        if !users.is_empty() {
-            state.events.publish_scoped(
-                "mail.changed",
-                EventScope::Users(users),
-                json!({ "addressId": address_id }),
-            );
-        }
-    }
+    let users = holders(&state.db, address_id).await.unwrap_or_default();
+    state.events.publish_scoped(
+        "mail.changed",
+        EventScope::Users(users),
+        json!({ "addressId": address_id }),
+    );
+}
+
+/// Tell administrators that Control Panel → Mail shows something new: a
+/// setting, the queue, a mailbox fetched elsewhere, the mail server, the
+/// last message a way brought in.
+pub fn admin_changed(state: &AppState) {
+    state.events.publish_admin("mail.admin", json!({}));
 }
 
 #[cfg(test)]

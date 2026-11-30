@@ -190,7 +190,13 @@ async function mountMail(ctx: AppContext): Promise<void> {
   const refreshSoon = debounce(() => {
     void (async () => {
       try {
+        const hadDomain = Boolean(overview?.domain);
         await loadOverview();
+        if (!overview?.domain || !hadDomain) {
+          // The domain was just set (or removed): the whole view changes.
+          await render();
+          return;
+        }
         if (place.thread !== null) {
           const before = threadKey(thread);
           await loadThread();
@@ -692,7 +698,18 @@ async function mountMail(ctx: AppContext): Promise<void> {
   ctx.onReopen(apply);
   ctx.onPlace(apply);
   const realtime = getRealtime(ctx.events);
-  const stops = [realtime.on("mail.changed", () => refreshSoon()), realtime.onResync(() => refreshSoon())];
+  // Live: new mail and every change to it (other windows, other devices,
+  // the queue), administrator settings, and addresses an account gains or
+  // loses (shared addresses, group membership, a new name).
+  const stops = [
+    realtime.on("mail.changed", () => refreshSoon()),
+    realtime.on("access.changed", () => refreshSoon()),
+    realtime.on("group.changed", () => refreshSoon()),
+    realtime.on<{ userId?: number }>("user.changed", (data) => {
+      if (!data?.userId || data.userId === ctx.store.get().user?.id) refreshSoon();
+    }),
+    realtime.onResync(() => refreshSoon()),
+  ];
   ctx.onDispose(() => {
     disposed = true;
     stops.forEach((stop) => stop());

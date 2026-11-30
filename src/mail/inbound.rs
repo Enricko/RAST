@@ -119,15 +119,15 @@ pub async fn receive(state: &AppState, posted: Posted<'_>) -> AppResult<i64> {
         return Err(AppError::Unauthorized("bad signature"));
     }
     let Some(address) = super::find(&state.db, posted.to).await? else {
-        super::note_inbound(&state.db, posted.to, false, "no such address").await;
+        super::note_inbound(state, posted.to, false, "no such address").await;
         return Err(AppError::NotFound("no such address"));
     };
     if !address.enabled {
-        super::note_inbound(&state.db, posted.to, false, "the address is turned off").await;
+        super::note_inbound(state, posted.to, false, "the address is turned off").await;
         return Err(AppError::NotFound("no such address"));
     }
     let id = deliver(state, &address, posted.body, Some(posted.from), None).await?;
-    super::note_inbound(&state.db, &address.address, true, "").await;
+    super::note_inbound(state, &address.address, true, "").await;
     Ok(id)
 }
 

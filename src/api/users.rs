@@ -360,6 +360,8 @@ pub async fn admin_set_password(
         None,
     )
     .await?;
+    crate::api::auth::sessions_changed(&state, id);
+    crate::api::auth::account_noted(&state, id, "password", true);
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -414,6 +416,7 @@ pub async fn revoke_user_sessions(
         .await?
         .ok_or(AppError::NotFound("user not found"))?;
     let n = crate::auth::session::revoke_all_for_user(&state.db, id, None).await?;
+    crate::api::auth::sessions_changed(&state, id);
     audit::record_with_events(
         &state.db,
         &state.events,

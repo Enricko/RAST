@@ -1094,7 +1094,10 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
         "backup.changed" | "backup.done" => Some("backup"),
         "package.changed" | "package.catalog" => Some("packages"),
         "audit.created" => Some("logs"),
-        "user.changed" | "settings.changed" | "group.changed" => Some("controlpanel"),
+        "user.changed" | "settings.changed" | "group.changed" | "mail.admin" => {
+            Some("controlpanel")
+        }
+        "mail.changed" => Some("mail"),
         "ai.delta" | "ai.message" | "ai.conversation" | "ai.config" => Some("agent"),
         "job.queued" | "job.start" | "job.progress" | "job.done" | "job.failed"
         | "job.cancelled" => {
@@ -1110,8 +1113,8 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
             }
         }
         // Ownership-scoped administrative events are delivered to their audience.
-        "access.changed" | "appearance.changed" | "desktop.session" | "notice" | "hello"
-        | "ping" | "resync" => None,
+        "access.changed" | "appearance.changed" | "desktop.session" | "session.changed"
+        | "notice" | "hello" | "ping" | "resync" => None,
         _ => None,
     }
 }
@@ -1312,6 +1315,15 @@ mod tests {
             Some("logs")
         );
         assert_eq!(event_app("access.changed", &serde_json::json!({})), None);
+        assert_eq!(
+            event_app("mail.changed", &serde_json::json!({})),
+            Some("mail")
+        );
+        assert_eq!(
+            event_app("mail.admin", &serde_json::json!({})),
+            Some("controlpanel")
+        );
+        assert_eq!(event_app("session.changed", &serde_json::json!({})), None);
     }
 
     #[test]

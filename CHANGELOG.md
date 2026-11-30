@@ -9,6 +9,19 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Control Panel and Mail update live.** The browser listened only for a
+  fixed list of event names, so `mail.changed` and `system.update` never
+  reached Mail or Control Panel → Update; it now listens for every kind an
+  app subscribes to. Control Panel → Mail follows other administrators'
+  changes, the queue, mailboxes fetched elsewhere, the mail server and
+  incoming mail (new `mail.admin` event), and redraws the status inside its
+  open dialogs. Mail follows settings, new shared addresses and group
+  membership. Profile and the Users sessions list follow sign-ins, sign-outs
+  and revoked sessions (new `session.changed` event); Users shows sign-ins
+  and lockouts as they happen.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

@@ -1143,8 +1143,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
 
   function openSessionsModal(user: User): void {
     const hostEl = h("div", { class: "modal-loading" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading sessions…"));
-    const refresh = async (): Promise<void> => {
-      hostEl.replaceChildren(h("div", { class: "modal-loading" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading sessions…")));
+    const refresh = async (quiet = false): Promise<void> => {
+      if (!quiet) hostEl.replaceChildren(h("div", { class: "modal-loading" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading sessions…")));
       try {
         const response = await ctx.api.get<UserSessionList | SessionInfo[]>(`/api/users/${user.id}/sessions`);
         const sessions = Array.isArray(response) ? response : response.items;
@@ -1175,6 +1175,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
         }
         hostEl.appendChild(list);
       } catch (error) {
+        if (quiet) return;
         hostEl.replaceChildren(
           h(
             "div",
@@ -1208,11 +1209,20 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     const stopRevoke = ctx.onDialog("user-sessions-revoke", (params) => {
       if (((params ?? {}) as { userId?: unknown }).userId === user.id) void revokeAll();
     });
+    // Live: this account signing in or out anywhere.
+    const liveRefresh = debounceTask(() => void refresh(true), 300);
+    const stopLive = getRealtime(ctx.events).on<{ userId?: number }>("session.changed", (data) => {
+      if (data?.userId === user.id) liveRefresh.run();
+    });
     modal({
       title: `Active sessions — ${user.username}`,
       body: hostEl,
       session: ctx.dialog("user-sessions", { userId: user.id, username: user.username }),
-      onClose: stopRevoke,
+      onClose: () => {
+        stopRevoke();
+        liveRefresh.cancel();
+        stopLive();
+      },
       actions: [
         {
           label: "Revoke all sessions",
@@ -1259,9 +1269,12 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     void refreshAdminCount();
     void load();
   }, 350);
+  // Sign-ins, lockouts and new passwords refresh the table; they are no
+  // edit of the account, so an open access editor keeps quiet about them.
+  const PASSIVE = new Set(["signed_in", "locked", "password"]);
   const unsubscribeUsers = realtime.on<{ userId: number; event: string }>("user.changed", (data) => {
     reloadUsers.run();
-    if (data && openAccessEditor && !openAccessEditor.busy() && data.userId === openAccessEditor.userId) {
+    if (data && !PASSIVE.has(data.event) && openAccessEditor && !openAccessEditor.busy() && data.userId === openAccessEditor.userId) {
       openAccessEditor.notifyExternalChange("This account was changed in another session.");
     }
   });
