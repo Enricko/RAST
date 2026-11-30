@@ -22,7 +22,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 [![Clones in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/clones.svg)](#project-activity)
 [![Repository views in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/views.svg)](#project-activity)
 
-[Website](https://runrast.com) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
+[Website](https://runrast.com) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Support](#support) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
 
 </div>
 
@@ -185,6 +185,18 @@ cargo build --release --locked --bin rast
 | **Administration** | [Users & Groups](docs/user-groups-handoff.md) · [Terminal](docs/TERMINAL.md) · [App Center](docs/package-center-handoff.md) · [Wallpapers & Licenses](docs/WALLPAPERS.md) |
 | **Architecture & API** | [Architecture](docs/ARCHITECTURE.md) · [API Reference](docs/API.md) · [Realtime Sync Contract](docs/REALTIME.md) · [Repository Stats](docs/REPO-STATS.md) |
 | **Security & Releases** | [Security Policy](SECURITY.md) · [Audit & Hardening Report](docs/audit-hardening-handoff.md) · [Changelog](CHANGELOG.md) |
+
+---
+
+## Support
+
+RAST core is free and open source (MIT). If RAST saves you time on your server or homelab, you can support ongoing development via:
+
+[![Saweria](https://img.shields.io/badge/Saweria-Lufria-faae2b?style=for-the-badge)](https://saweria.co/Lufria)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-enrickoputw-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/enrickoputw)
+
+- **Indonesia (QRIS / GoPay / OVO / DANA / LinkAja):** [saweria.co/Lufria](https://saweria.co/Lufria)
+- **International:** [buymeacoffee.com/enrickoputw](https://buymeacoffee.com/enrickoputw)
 
 ---
 
