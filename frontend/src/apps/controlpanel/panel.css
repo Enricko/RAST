@@ -491,3 +491,21 @@
   flex: 1;
   min-width: 0;
 }
+
+/* Control Panel → Network */
+.net-lines {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.net-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 6px;
+}
+
+.syn-table tr.is-dim td {
+  color: var(--text-dim);
+}

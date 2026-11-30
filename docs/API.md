@@ -427,6 +427,18 @@ the audit log, this machine is never blocked, and the allow list wins over the
 block list. `GET /api/auth/me` carries `idleLogoutMinutes` (0 for app windows
 on the server): the desktop signs out after that long without input.
 
+## Network (admin; Control Panel → Network)
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/network` | read-only: `{checkedAt, hostname, searchDomains, gateways:[{family:"ipv4"\|"ipv6", address, interface, metric, protocol}], dns:[{address, interface, source}], dnsSource, proxy:[{name, value, from}], manager:"netplan"\|"NetworkManager"\|"systemd-networkd"\|null, configFiles, interfaces:[{name, kind:"ethernet"\|"wifi"\|"vpn"\|"bridge"\|"bond"\|"vlan"\|"docker"\|"container"\|"virtual"\|"loopback", state:"connected"\|"disconnected"\|"off", operstate, mac, mtu, speedMbps, addresses:[{family, address, prefix, dynamic, scope}], dhcp, master, altNames, driver, vendor, model, networkFile, wifi:{ssid, signalDbm, frequencyMhz, rxBitrate, txBitrate}, rxBytes, txBytes}], routes, routes6:[{destination, gateway, interface, protocol, scope, metric, source, linkDown, kind}], problems}`; answers within 2 s share one look |
+
+RAST reads `/sys/class/net`, resolv.conf, `/etc/environment` and
+`networkctl` itself; addresses, routes and Wi-Fi come from `ip -j` and `iw`,
+through the root helper (one fixed read-only script) where `rast.service`
+keeps netlink closed. The netplan files are listed by name only. Proxy
+passwords show as `•••`.
+
 ## Chunked uploads (large files behind proxies)
 
 Cloudflare and some reverse proxies cap a single request body (100 MB on the

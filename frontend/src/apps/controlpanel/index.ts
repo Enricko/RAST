@@ -1,5 +1,5 @@
 // Control Panel: profile, appearance, users, shared folders, storage, mail,
-// components, security (with its Certificate tab), update, settings.
+// components, network, security (with its Certificate tab), update, settings.
 // Every value comes from the live API; unavailable endpoints render an explicit
 // "not available yet" state instead of placeholder numbers.
 
@@ -12,6 +12,7 @@ import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
 import { renderMailTab } from "./mail";
 import { renderProfileTab } from "./profile";
+import { renderNetworkTab } from "./network";
 import { renderSecurityTab } from "./security";
 import { renderSettingsTab } from "./settings";
 import { renderSharesTab } from "./shares";
@@ -36,6 +37,7 @@ const TABS: TabDefinition[] = [
   { id: "storage", label: "Storage", icon: "disk", adminOnly: false, render: renderStorageTab },
   { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
   { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },
+  { id: "network", label: "Network", icon: "network", adminOnly: true, render: renderNetworkTab },
   { id: "security", label: "Security", icon: "shield", adminOnly: true, render: renderSecurityTab },
   { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
   { id: "settings", label: "Settings", icon: "settings", adminOnly: true, render: renderSettingsTab },
@@ -228,6 +230,8 @@ function tabDescription(tabId: string, isAdmin: boolean): string {
       return isAdmin
         ? "System health, host resources and database"
         : "System status and basic server information (read-only)";
+    case "network":
+      return "Server name, gateway, DNS, network interfaces and routes";
     case "security":
       return "Sign-in protection, firewall, auto block and SSL certificates";
     case "update":

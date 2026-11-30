@@ -41,6 +41,13 @@ this file by `scripts/changelog-section.sh`.
     and whether the kernel starts with `mitigations=off`.
   Administrators also get a notification when the firewall or fail2ban stops,
   and when Auto Block blocks an address. Every tab follows changes live.
+- **Control Panel → Network** (read-only), in the same style: *General*
+  (server name, default gateway, DNS servers, search domains, proxy, and the
+  netplan files that set the network up), *Network Interface* (every
+  interface with its state, addresses, DHCP, MAC, MTU, link speed, Wi-Fi
+  network and signal, hardware and live traffic; Docker networks and
+  container links folded away) and *Static Route* (IPv4 and IPv6 routing
+  table). It looks again every 5 seconds while open.
 
 ### Planned
 

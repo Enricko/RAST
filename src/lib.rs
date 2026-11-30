@@ -19,6 +19,7 @@ pub mod events;
 pub mod jobs;
 pub mod mail;
 pub mod monitor;
+pub mod network;
 pub mod notifications;
 pub mod packages;
 pub mod pty;
