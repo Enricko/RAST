@@ -339,7 +339,12 @@ async fn create_inner(
     {
         let file = File::create(&tmp_archive)?;
         let writer = BufWriter::with_capacity(256 * 1024, file);
-        let encoder = GzEncoder::new(writer, Compression::new(6));
+        let compression = if scopes.iter().any(|s| s == "system") {
+            Compression::none()
+        } else {
+            Compression::fast()
+        };
+        let encoder = GzEncoder::new(writer, compression);
         let mut builder = tar::Builder::new(encoder);
         let mut entries: Vec<ManifestEntry> = Vec::new();
 
@@ -1389,14 +1394,27 @@ fi
 
 # tar exits 1 on "file changed as we read it" which is normal on a live server;
 # treat exit codes 0 and 1 as success, >= 2 as fatal error.
+GZIP_BIN="gzip -1"
+if command -v pigz >/dev/null 2>&1; then
+  GZIP_BIN="pigz -1"
+fi
+
+# --one-file-system avoids swallowing separately-mounted bulk data drives
+# (e.g. /srv/drive, NFS/SMB mounts, external USB disks) while preserving the
+# full root OS, configs, web roots, apps and home directories.
 rc=0
-tar --numeric-owner --xattrs --acls -czf "$OUT/server.tar.gz" -C / \
+tar --one-file-system --numeric-owner --xattrs --acls -I "$GZIP_BIN" -cf "$OUT/server.tar.gz" -C / \
   --exclude='proc/*' --exclude='sys/*' --exclude='dev/*' --exclude='run/*' \
   --exclude='tmp/*' --exclude='var/tmp/*' --exclude='var/cache/*' \
   --exclude='var/log/*' --exclude='var/lib/docker/*' --exclude='var/lib/containerd/*' \
   --exclude={backup_exclude} --exclude={tmp_exclude} --exclude={rast_storage_exclude} \
-  --exclude='*/node_modules' --exclude='*/.git' --exclude='*/target' \
+  --exclude='root/rast-backups' --exclude='root/rast-deploy-backup' --exclude='root/backups' \
+  --exclude='root/windows-vm-storage' --exclude='home/*/backups' \
+  --exclude='home/*/*-backups' --exclude='home/*/tmp' \
+  --exclude='*/node_modules' --exclude='*/.git' --exclude='*/target' --exclude='*/*-target' \
   --exclude='*/.cache' --exclude='*/__pycache__' --exclude='*/.venv' \
+  --exclude='*/.cargo/registry' --exclude='*/.rustup' --exclude='*/.npm' --exclude='*/.gradle' \
+  --exclude='*.img' --exclude='*.qcow2' --exclude='*.vmdk' --exclude='*.iso' \
   --exclude='*.sock' --exclude='*.pid' \
   $PATHS 2>"$OUT/tar.stderr" || rc=$?
 if [ "$rc" -ge 2 ]; then
@@ -1463,7 +1481,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   docker ps -a --format '{{{{json .}}}}' > "$OUT/docker-containers.json" 2>/dev/null || true
   if [ -d /var/lib/docker/volumes ] && [ -n "$(ls -A /var/lib/docker/volumes 2>/dev/null)" ]; then
     vrc=0
-    tar --numeric-owner -czf "$OUT/docker-volumes.tar.gz" -C /var/lib/docker/volumes . 2>"$OUT/docker-vol.stderr" || vrc=$?
+    tar --numeric-owner -I "$GZIP_BIN" -cf "$OUT/docker-volumes.tar.gz" -C /var/lib/docker/volumes . 2>"$OUT/docker-vol.stderr" || vrc=$?
     if [ "$vrc" -ge 2 ]; then
       rm -f "$OUT/docker-volumes.tar.gz"
     elif [ -f "$OUT/docker-volumes.tar.gz" ]; then

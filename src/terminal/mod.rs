@@ -62,7 +62,7 @@ pub(crate) const MAX_LINE: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest a `run` command may take.
-pub const MAX_RUN_SECS: u32 = 600;
+pub const MAX_RUN_SECS: u32 = 1800;
 /// Longest `run` command line.
 pub const MAX_RUN_COMMAND: usize = 32 * 1024;
 /// At most this many environment variables go with one `run`.
