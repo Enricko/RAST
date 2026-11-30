@@ -43,6 +43,7 @@ pub const APP_IDS: &[&str] = &[
     "terminal",
     "studio",
     "agent",
+    "mail",
 ];
 
 /// The "Applications" folder on the desktop: lists every installed app the
@@ -217,6 +218,7 @@ pub fn app_label(app_id: &str) -> String {
         "terminal" => "Terminal",
         "studio" => "Sandbox Studio",
         "agent" => "AI Agent",
+        "mail" => "Mail",
         _ => {
             return package_app(app_id)
                 .map(|app| app.name)
@@ -243,6 +245,7 @@ pub fn app_description(app_id: &str) -> String {
         "studio" => {
             "Run, preview and deploy web or desktop apps to /app/<name>, or package them as RAST apps."
         }
+        "mail" => "Email on the server's domain: your own address and the shared ones you hold.",
         "agent" => {
             "Chat with AI agents on the models your administrator sets up: Claude, GPT, DeepSeek, OpenRouter, local models and more."
         }
@@ -257,8 +260,10 @@ pub fn app_description(app_id: &str) -> String {
 
 /// Applications allowed to every authenticated user by default.
 fn app_default_allowed(app_id: &str) -> bool {
-    matches!(app_id, "files" | "monitor" | "logs" | "controlpanel")
-        || package_app(app_id).is_some_and(|app| app.window_only)
+    matches!(
+        app_id,
+        "files" | "monitor" | "logs" | "controlpanel" | "mail"
+    ) || package_app(app_id).is_some_and(|app| app.window_only)
 }
 
 fn app_default_read_only(_app_id: &str) -> bool {
@@ -1344,7 +1349,7 @@ mod tests {
     #[test]
     fn app_defaults_only_expected_apps_are_open() {
         for app in APP_IDS {
-            let expected = matches!(*app, "files" | "monitor" | "logs" | "controlpanel");
+            let expected = matches!(*app, "files" | "monitor" | "logs" | "controlpanel" | "mail");
             assert_eq!(app_default_allowed(app), expected, "default for {app}");
         }
         assert!(!APP_IDS.contains(&"admin"));

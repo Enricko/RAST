@@ -929,6 +929,10 @@ async fn serve(
     rast::apphost::AppHost::spawn(state.clone());
     // Control Panel → Update: look for new releases, finish an install.
     rast::update_center::spawn(state.clone());
+    {
+        let state = state.clone();
+        tokio::spawn(async move { rast::mail::send::recover(&state).await });
+    }
     let app = rast::api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {

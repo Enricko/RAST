@@ -4,7 +4,7 @@ RAST itself is MIT licensed (see [LICENSE](../LICENSE)). This file lists the thi
 
 **Generated file — do not edit manually.** Regenerate with `scripts/generate-third-party-licenses.sh` after changing `Cargo.lock`.
 
-The locked dependency graph (`Cargo.lock`) contains 337 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
+The locked dependency graph (`Cargo.lock`) contains 346 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
 
 Frontend build tooling (Vite, TypeScript and their transitive dependencies) is used only to build `frontend/dist` and is not distributed inside the binary; their exact versions and licenses are pinned in `frontend/package-lock.json`.
 
@@ -19,9 +19,9 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 
 | License expression | Packages |
 | --- | ---: |
-| MIT OR Apache-2.0 | 185 |
-| MIT | 56 |
-| Apache-2.0 OR MIT | 24 |
+| MIT OR Apache-2.0 | 188 |
+| MIT | 59 |
+| Apache-2.0 OR MIT | 26 |
 | Unicode-3.0 | 18 |
 | MIT/Apache-2.0 | 10 |
 | Zlib OR Apache-2.0 OR MIT | 6 |
@@ -33,6 +33,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | Unlicense/MIT | 2 |
 | Zlib | 2 |
+| 0BSD | 1 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
 | Apache-2.0 | 1 |
 | Apache-2.0 AND ISC | 1 |
@@ -118,6 +119,8 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `displaydoc` | 0.2.7 | MIT OR Apache-2.0 | <https://github.com/yaahc/displaydoc> |
 | `dotenvy` | 0.15.7 | MIT | <https://github.com/allan2/dotenvy> |
 | `either` | 1.19.0 | MIT OR Apache-2.0 | <https://github.com/rayon-rs/either> |
+| `email-encoding` | 0.4.3 | MIT OR Apache-2.0 | <https://github.com/lettre/email-encoding> |
+| `email_address` | 0.2.10 | MIT OR Apache-2.0 | <https://github.com/johnstonskj/rust-email_address.git> |
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT | <https://github.com/indexmap-rs/equivalent> |
 | `errno` | 0.3.14 | MIT OR Apache-2.0 | <https://github.com/lambda-fairy/rust-errno> |
 | `etcetera` | 0.11.0 | MIT OR Apache-2.0 | <https://github.com/lunacookies/etcetera> |
@@ -147,12 +150,14 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `globset` | 0.4.21 | Unlicense OR MIT | <https://github.com/BurntSushi/ripgrep/tree/master/crates/globset> |
 | `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | <https://github.com/rust-lang/hashbrown> |
 | `hashbrown` | 0.17.1 | MIT OR Apache-2.0 | <https://github.com/rust-lang/hashbrown> |
+| `hashify` | 0.2.9 | Apache-2.0 OR MIT | <https://github.com/stalwartlabs/hashify> |
 | `hashlink` | 0.11.1 | MIT OR Apache-2.0 | <https://github.com/djc/hashlink> |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 | <https://github.com/withoutboats/heck> |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 | <https://github.com/KokaKiwi/rust-hex> |
 | `hkdf` | 0.13.0 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/KDFs> |
 | `hmac` | 0.12.1 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/MACs> |
 | `hmac` | 0.13.0 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/MACs> |
+| `hostname` | 0.4.2 | MIT | <https://github.com/djc/hostname> |
 | `http` | 1.5.0 | MIT OR Apache-2.0 | <https://github.com/hyperium/http> |
 | `http-body` | 1.1.0 | MIT | <https://github.com/hyperium/http-body> |
 | `http-body-util` | 0.1.5 | MIT | <https://github.com/hyperium/http-body> |
@@ -183,6 +188,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `kqueue` | 1.2.1 | MIT | <https://crates.io/crates/kqueue/1.2.1> |
 | `kqueue-sys` | 1.1.2 | MIT | <https://crates.io/crates/kqueue-sys/1.1.2> |
 | `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | <https://github.com/rust-lang-nursery/lazy-static.rs> |
+| `lettre` | 0.11.24 | MIT | <https://github.com/lettre/lettre> |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | <https://github.com/rust-lang/libc> |
 | `libsqlite3-sys` | 0.37.0 | MIT | <https://github.com/rusqlite/rusqlite> |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | <https://github.com/sunfishcode/linux-raw-sys> |
@@ -190,6 +196,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 | <https://github.com/Amanieu/parking_lot> |
 | `log` | 0.4.35 | MIT OR Apache-2.0 | <https://github.com/rust-lang/log> |
 | `lzma-sys` | 0.1.20 | MIT/Apache-2.0 | <https://github.com/alexcrichton/xz2-rs> |
+| `mail-parser` | 0.11.9 | Apache-2.0 OR MIT | <https://github.com/stalwartlabs/mail-parser> |
 | `matchers` | 0.2.0 | MIT | <https://github.com/hawkw/matchers> |
 | `matchit` | 0.8.4 | MIT AND BSD-3-Clause | <https://github.com/ibraheemdev/matchit> |
 | `md-5` | 0.11.0 | MIT OR Apache-2.0 | <https://github.com/RustCrypto/hashes> |
@@ -199,6 +206,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | <https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide> |
 | `mio` | 1.2.4 | MIT | <https://github.com/tokio-rs/mio> |
 | `nix` | 0.32.0 | MIT | <https://github.com/nix-rust/nix> |
+| `nom` | 8.0.0 | MIT | <https://github.com/rust-bakery/nom> |
 | `notify` | 8.2.2 | CC0-1.0 | <https://github.com/notify-rs/notify.git> |
 | `notify-types` | 2.3.0 | MIT OR Apache-2.0 | <https://github.com/notify-rs/notify.git> |
 | `ntapi` | 0.4.3 | Apache-2.0 OR MIT | <https://github.com/MSxDOS/ntapi> |
@@ -227,6 +235,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `ppv-lite86` | 0.2.21 | MIT OR Apache-2.0 | <https://github.com/cryptocorrosion/cryptocorrosion> |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | <https://github.com/dtolnay/proc-macro2> |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | <https://github.com/dtolnay/quote> |
+| `quoted_printable` | 0.5.2 | 0BSD | <https://github.com/staktrace/quoted-printable> |
 | `r-efi` | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | <https://github.com/r-efi/r-efi> |
 | `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | <https://github.com/r-efi/r-efi> |
 | `rand` | 0.10.3 | MIT OR Apache-2.0 | <https://github.com/rust-random/rand> |
@@ -294,6 +303,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT | <https://github.com/Lokathor/tinyvec> |
 | `tokio` | 1.54.1 | MIT | <https://github.com/tokio-rs/tokio> |
 | `tokio-macros` | 2.7.2 | MIT | <https://github.com/tokio-rs/tokio> |
+| `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 | <https://github.com/rustls/tokio-rustls> |
 | `tokio-stream` | 0.1.19 | MIT | <https://github.com/tokio-rs/tokio> |
 | `tokio-tungstenite` | 0.29.0 | MIT | <https://github.com/snapview/tokio-tungstenite> |
 | `tokio-util` | 0.7.20 | MIT | <https://github.com/tokio-rs/tokio> |

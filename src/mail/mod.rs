@@ -1,0 +1,534 @@
+//! Mail: addresses on the server's mail domain and their messages.
+//!
+//! Every account gets `username@domain` by itself (made the first time it
+//! is needed); administrators make shared addresses (`dev@domain`) and give
+//! them to accounts and groups, so one account may hold several. Mail
+//! arrives through a Cloudflare Email Worker that posts each message,
+//! signed, to `POST /api/mail/inbound` ([`inbound`]); it leaves over SMTP
+//! (Cloudflare Email Sending or any other provider, [`send`]). Mail between
+//! the server's own addresses stays on the server. Raw messages are files
+//! under `<data_dir>/mail`; the database keeps what lists and search need
+//! ([`store`]).
+
+pub mod inbound;
+pub mod send;
+pub mod store;
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{FromRow, SqlitePool};
+
+use crate::{
+    db,
+    error::{AppError, AppResult},
+    events::EventScope,
+    state::AppState,
+};
+
+/// Settings: the mail domain.
+const DOMAIN: &str = "mail.domain";
+/// Settings: the SMTP server mail leaves through ([`Smtp`], password sealed).
+const SMTP: &str = "mail.smtp";
+/// Settings: the secret the inbound Worker signs with (sealed).
+const INBOUND_SECRET: &str = "mail.inbound_secret";
+/// Settings: the last message the Worker posted ([`LastInbound`]).
+const INBOUND_LAST: &str = "mail.inbound_last";
+
+/// The largest message RAST takes in or sends (what Cloudflare carries).
+pub const MAX_MESSAGE: usize = 25 * 1024 * 1024;
+/// Recipients of one message, To, Cc and Bcc together.
+pub const MAX_RECIPIENTS: usize = 50;
+
+/// Where mail lives: `<data_dir>/mail`.
+pub fn root(state: &AppState) -> std::path::PathBuf {
+    state.config.data_dir.join("mail")
+}
+
+// ---------------------------------------------------------------------------
+// The domain
+// ---------------------------------------------------------------------------
+
+/// The mail domain, once an administrator set it.
+pub async fn domain(pool: &SqlitePool) -> Option<String> {
+    db::get_setting(pool, DOMAIN)
+        .await
+        .filter(|domain| !domain.is_empty())
+}
+
+/// A domain RAST suggests: the public address's domain without its first
+/// label when it has three or more (`desktop.example.com` → `example.com`).
+pub fn suggested_domain(public_url: Option<&str>) -> Option<String> {
+    let host = public_url?
+        .split("://")
+        .nth(1)?
+        .split(['/', ':'])
+        .next()?
+        .to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let domain = if labels.len() >= 3 {
+        labels[1..].join(".")
+    } else {
+        host.clone()
+    };
+    valid_domain(&domain).then_some(domain)
+}
+
+/// A domain name: labels of letters, digits and dashes, two or more.
+pub fn valid_domain(domain: &str) -> bool {
+    let labels: Vec<&str> = domain.split('.').collect();
+    domain.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+/// The part before `@`: letters, digits, dots, dashes and underscores (no
+/// dot first, last or twice in a row), up to 64.
+pub fn valid_local_part(local: &str) -> bool {
+    !local.is_empty()
+        && local.len() <= 64
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
+
+pub async fn set_domain(pool: &SqlitePool, domain: &str) -> AppResult<String> {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !valid_domain(&domain) {
+        return Err(AppError::bad_request(
+            "enter a domain name such as example.com",
+        ));
+    }
+    db::set_setting(pool, DOMAIN, &domain).await?;
+    sync_personal(pool).await?;
+    Ok(domain)
+}
+
+// ---------------------------------------------------------------------------
+// Sending: the SMTP server
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Security {
+    /// TLS from the first byte (port 465).
+    #[default]
+    Tls,
+    /// Plain first, then STARTTLS (port 587).
+    Starttls,
+    /// No TLS (a relay on this machine or a test server).
+    None,
+}
+
+/// The SMTP server mail leaves through.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub security: Security,
+    #[serde(default)]
+    pub username: String,
+    /// Sealed with RAST's key ([`crate::secrets::Secrets`]).
+    #[serde(default)]
+    pub password: String,
+}
+
+impl Smtp {
+    /// Cloudflare Email Sending: the password is an API token that may send
+    /// email ("Email Sending: Edit").
+    pub const CLOUDFLARE_HOST: &'static str = "smtp.mx.cloudflare.net";
+    pub const CLOUDFLARE_USER: &'static str = "api_token";
+
+    pub fn view(&self) -> Value {
+        json!({
+            "host": self.host,
+            "port": self.port,
+            "security": self.security,
+            "username": self.username,
+            "hasPassword": !self.password.is_empty(),
+            "cloudflare": self.host.eq_ignore_ascii_case(Self::CLOUDFLARE_HOST),
+        })
+    }
+}
+
+pub async fn smtp(pool: &SqlitePool) -> Option<Smtp> {
+    db::get_setting(pool, SMTP)
+        .await
+        .and_then(|raw| serde_json::from_str::<Smtp>(&raw).ok())
+        .filter(|smtp| !smtp.host.is_empty())
+}
+
+/// Save the SMTP server; an empty `password` keeps the saved one.
+pub async fn set_smtp(state: &AppState, mut next: Smtp) -> AppResult<Smtp> {
+    next.host = next.host.trim().trim_end_matches('.').to_ascii_lowercase();
+    next.username = next.username.trim().to_string();
+    if next.host.is_empty() {
+        db::set_setting(&state.db, SMTP, "").await?;
+        return Ok(Smtp::default());
+    }
+    if next.host.len() > 253
+        || !next
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(AppError::bad_request("enter the SMTP server's host name"));
+    }
+    if next.port == 0 {
+        next.port = match next.security {
+            Security::Tls => 465,
+            Security::Starttls => 587,
+            Security::None => 25,
+        };
+    }
+    if next.username.len() > 256 || next.password.len() > 4096 {
+        return Err(AppError::bad_request(
+            "the user name or password is too long",
+        ));
+    }
+    if next.password.is_empty() {
+        next.password = smtp(&state.db)
+            .await
+            .map(|saved| saved.password)
+            .unwrap_or_default();
+    } else {
+        next.password = state
+            .secrets
+            .encrypt_str(&next.password)
+            .map_err(|e| AppError::internal(format!("cannot seal the password: {e}")))?;
+    }
+    let raw = serde_json::to_string(&next).map_err(|e| AppError::internal(e.to_string()))?;
+    db::set_setting(&state.db, SMTP, &raw).await?;
+    Ok(next)
+}
+
+// ---------------------------------------------------------------------------
+// Receiving: the Worker's secret
+// ---------------------------------------------------------------------------
+
+/// The secret the inbound Worker signs with, when one was made.
+pub async fn inbound_secret(state: &AppState) -> Option<String> {
+    let sealed = db::get_setting(&state.db, INBOUND_SECRET).await?;
+    state.secrets.decrypt_string(&sealed).ok()
+}
+
+/// Make a new secret for the Worker (the old one stops working).
+pub async fn new_inbound_secret(state: &AppState) -> AppResult<String> {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let secret = hex::encode(bytes);
+    let sealed = state
+        .secrets
+        .encrypt_str(&secret)
+        .map_err(|e| AppError::internal(format!("cannot seal the secret: {e}")))?;
+    db::set_setting(&state.db, INBOUND_SECRET, &sealed).await?;
+    Ok(secret)
+}
+
+/// The last message the Worker posted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastInbound {
+    pub at: i64,
+    pub to: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+pub async fn last_inbound(pool: &SqlitePool) -> Option<LastInbound> {
+    db::get_setting(pool, INBOUND_LAST)
+        .await
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+pub async fn note_inbound(pool: &SqlitePool, to: &str, ok: bool, detail: &str) {
+    let last = LastInbound {
+        at: db::now_ms(),
+        to: to.chars().take(320).collect(),
+        ok,
+        detail: detail.chars().take(300).collect(),
+    };
+    if let Ok(raw) = serde_json::to_string(&last) {
+        let _ = db::set_setting(pool, INBOUND_LAST, &raw).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Address {
+    pub id: i64,
+    pub address: String,
+    pub local_part: String,
+    pub domain: String,
+    pub kind: String,
+    pub user_id: Option<i64>,
+    pub display_name: String,
+    pub enabled: bool,
+}
+
+const ADDRESS_COLUMNS: &str =
+    "a.id, a.address, a.local_part, a.domain, a.kind, a.user_id, a.display_name, a.enabled";
+
+impl Address {
+    pub fn is_shared(&self) -> bool {
+        self.kind == "shared"
+    }
+}
+
+pub async fn address(pool: &SqlitePool, id: i64) -> AppResult<Option<Address>> {
+    Ok(sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+        "SELECT {ADDRESS_COLUMNS} FROM mail_addresses a WHERE a.id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The address for `local@domain` (ignoring `+tag` after the local part).
+pub async fn find(pool: &SqlitePool, full: &str) -> AppResult<Option<Address>> {
+    let Some((local, domain)) = split(full) else {
+        return Ok(None);
+    };
+    let found = sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+        "SELECT {ADDRESS_COLUMNS} FROM mail_addresses a WHERE a.address = ?"
+    )))
+    .bind(format!("{local}@{domain}"))
+    .fetch_optional(pool)
+    .await?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    // username@domain before anyone opened Mail: made now.
+    if Some(domain.as_str()) != self::domain(pool).await.as_deref() {
+        return Ok(None);
+    }
+    let user: Option<(i64, String)> =
+        sqlx::query_as("SELECT id, username FROM users WHERE username = ? AND active = 1")
+            .bind(&local)
+            .fetch_optional(pool)
+            .await?;
+    match user {
+        Some((id, username)) => ensure_personal(pool, id, &username, &domain).await,
+        None => Ok(None),
+    }
+}
+
+/// `Local+tag@Domain` → (`local`, `domain`), in lower case.
+pub fn split(full: &str) -> Option<(String, String)> {
+    let full = full.trim().trim_start_matches('<').trim_end_matches('>');
+    let (local, domain) = full.rsplit_once('@')?;
+    let local = local.split('+').next()?.to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    (valid_local_part(&local) && valid_domain(&domain)).then_some((local, domain))
+}
+
+/// The account's own address on `domain`, made when missing (and when the
+/// name is not already a shared address).
+pub async fn ensure_personal(
+    pool: &SqlitePool,
+    user_id: i64,
+    username: &str,
+    domain: &str,
+) -> AppResult<Option<Address>> {
+    let existing = sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+        "SELECT {ADDRESS_COLUMNS} FROM mail_addresses a
+         WHERE a.kind = 'personal' AND a.user_id = ? AND a.domain = ?"
+    )))
+    .bind(user_id)
+    .bind(domain)
+    .fetch_optional(pool)
+    .await?;
+    if existing.is_some() {
+        return Ok(existing);
+    }
+    let local = username.to_ascii_lowercase();
+    if !valid_local_part(&local) {
+        return Ok(None);
+    }
+    let now = db::now_ms();
+    sqlx::query(
+        "INSERT INTO mail_addresses
+           (address, local_part, domain, kind, user_id, display_name, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 'personal', ?, '', 1, ?, ?)
+         ON CONFLICT(address) DO NOTHING",
+    )
+    .bind(format!("{local}@{domain}"))
+    .bind(&local)
+    .bind(domain)
+    .bind(user_id)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+        "SELECT {ADDRESS_COLUMNS} FROM mail_addresses a
+         WHERE a.kind = 'personal' AND a.user_id = ? AND a.domain = ?"
+    )))
+    .bind(user_id)
+    .bind(domain)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Give every active account its address on the mail domain.
+pub async fn sync_personal(pool: &SqlitePool) -> AppResult<()> {
+    let Some(domain) = domain(pool).await else {
+        return Ok(());
+    };
+    let users: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, username FROM users WHERE active = 1 ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    for (id, username) in users {
+        ensure_personal(pool, id, &username, &domain).await?;
+    }
+    Ok(())
+}
+
+/// The addresses an account holds: its own and the shared ones given to it
+/// or to one of its groups (enabled ones only).
+pub async fn holdings(pool: &SqlitePool, user_id: i64) -> AppResult<Vec<Address>> {
+    Ok(sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+        "SELECT {ADDRESS_COLUMNS} FROM mail_addresses a
+         WHERE a.enabled = 1 AND (
+           (a.kind = 'personal' AND a.user_id = ?1)
+           OR a.id IN (SELECT address_id FROM mail_address_members WHERE user_id = ?1)
+           OR a.id IN (SELECT m.address_id FROM mail_address_members m
+                       JOIN group_members gm ON gm.group_id = m.group_id
+                       WHERE gm.user_id = ?1))
+         ORDER BY a.kind = 'shared', a.address"
+    )))
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The address `id` when the account holds it.
+pub async fn held(pool: &SqlitePool, user_id: i64, id: i64) -> AppResult<Address> {
+    holdings(pool, user_id)
+        .await?
+        .into_iter()
+        .find(|address| address.id == id)
+        .ok_or(AppError::NotFound("mailbox not found"))
+}
+
+/// The active accounts that hold an address.
+pub async fn holders(pool: &SqlitePool, address_id: i64) -> AppResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT u.id FROM users u
+         WHERE u.active = 1
+           AND EXISTS (SELECT 1 FROM mail_addresses a WHERE a.id = ?1 AND a.enabled = 1)
+           AND (u.id = (SELECT user_id FROM mail_addresses WHERE id = ?1 AND kind = 'personal')
+             OR u.id IN (SELECT user_id FROM mail_address_members
+                         WHERE address_id = ?1 AND user_id IS NOT NULL)
+             OR u.id IN (SELECT gm.user_id FROM group_members gm
+                         JOIN mail_address_members m ON m.group_id = gm.group_id
+                         WHERE m.address_id = ?1))
+         ORDER BY u.id",
+    )
+    .bind(address_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The name mail from an address carries: its own, or (personal ones) the
+/// account's display name.
+pub async fn sender_name(pool: &SqlitePool, address: &Address) -> String {
+    if !address.display_name.is_empty() {
+        return address.display_name.clone();
+    }
+    match address.user_id {
+        Some(id) => sqlx::query_scalar::<_, String>(
+            "SELECT CASE WHEN display_name <> '' THEN display_name ELSE username END
+             FROM users WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+/// Tell the accounts holding an address that its mail changed.
+pub async fn changed(state: &AppState, address_id: i64) {
+    if let Ok(users) = holders(&state.db, address_id).await {
+        if !users.is_empty() {
+            state.events.publish_scoped(
+                "mail.changed",
+                EventScope::Users(users),
+                json!({ "addressId": address_id }),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domains_and_local_parts_are_checked() {
+        assert!(valid_domain("lufria.tech"));
+        assert!(valid_domain("mail.example.co.id"));
+        assert!(!valid_domain("localhost"));
+        assert!(!valid_domain("Example.com"));
+        assert!(!valid_domain("-a.com"));
+        assert!(!valid_domain("1.2.3.4"));
+        assert!(valid_local_part("enricko"));
+        assert!(valid_local_part("dev.team_1-x"));
+        assert!(!valid_local_part(".dev"));
+        assert!(!valid_local_part("a..b"));
+        assert!(!valid_local_part("Dev"));
+        assert!(!valid_local_part("a+b"));
+    }
+
+    #[test]
+    fn addresses_split_without_their_tag() {
+        assert_eq!(
+            split("Dev+Alerts@Lufria.Tech"),
+            Some(("dev".into(), "lufria.tech".into()))
+        );
+        assert_eq!(split("<x@a.com>"), Some(("x".into(), "a.com".into())));
+        assert_eq!(split("nobody"), None);
+    }
+
+    #[test]
+    fn the_suggested_domain_drops_the_first_label() {
+        assert_eq!(
+            suggested_domain(Some("https://desktop.lufria.tech")),
+            Some("lufria.tech".into())
+        );
+        assert_eq!(
+            suggested_domain(Some("https://example.com:8443/x")),
+            Some("example.com".into())
+        );
+        assert_eq!(suggested_domain(Some("http://192.168.1.6:8080")), None);
+        assert_eq!(suggested_domain(None), None);
+    }
+}

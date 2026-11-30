@@ -17,6 +17,7 @@ pub mod docker;
 pub mod error;
 pub mod events;
 pub mod jobs;
+pub mod mail;
 pub mod monitor;
 pub mod notifications;
 pub mod packages;

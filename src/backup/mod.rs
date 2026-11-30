@@ -9,7 +9,7 @@
 //! config/rast.env    environment file (if present)
 //! config/secret.key  server master key (needed to decrypt app secrets)
 //! apps/apps.json     managed deployment metadata (compose + encrypted env)
-//! users/...          optional copy of user homes and shared folders
+//! users/...          optional copy of user homes, shared folders and mail
 //! ```
 //!
 //! The live database is never copied directly: `VACUUM INTO` produces a
@@ -265,6 +265,8 @@ async fn create_inner(
         for (root, prefix) in [
             (cfg.homes_dir(), "users/homes"),
             (cfg.shared_dir(), "users/shared"),
+            // Mail's raw messages (the database lists them).
+            (cfg.data_dir.join("mail"), "users/mail"),
         ] {
             if !root.is_dir() {
                 continue;
@@ -799,7 +801,7 @@ pub fn scope_description(scope: &str) -> &'static str {
             "Accounts, sessions, settings, audit logs, job history (consistent SQLite snapshot)"
         }
         "config" => "Configuration file, environment file and server secret key",
-        "users" => "User home directories and shared folders (file data)",
+        "users" => "User home directories, shared folders and mail (file data)",
         "apps" => "Managed application definitions and encrypted environment variables",
         _ => "Unknown scope",
     }

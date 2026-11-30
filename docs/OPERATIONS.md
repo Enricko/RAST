@@ -77,7 +77,7 @@ version, schema version, scope, per-file SHA-256) and, depending on `--scope`:
 | --- | --- |
 | `db` | Consistent SQLite snapshot (`VACUUM INTO`, includes committed WAL data) |
 | `config` | `/etc/rast/rast.toml`, `/etc/rast/rast.env` (if present) and `secret.key` |
-| `users` | Copy of user homes and shared folders |
+| `users` | Copy of user homes, shared folders and Mail's messages (`<data_dir>/mail`) |
 | `apps` | Managed application definitions (compose files + encrypted env metadata) |
 
 Default scopes: `db,config`. Default output directory: `/var/lib/rast/backups`.
@@ -189,8 +189,9 @@ with any of their links in `/var/lib/rast/packages/bin`.
 
 `rast restore` replaces the **database** only. A `users`-scope archive also
 contains the raw user files, stored as `users/homes/<username>/...` and
-`users/shared/<name>/...`. They must be extracted into the configured
-`storage_dir` subdirectories — never into `/`.
+`users/shared/<name>/...`, and Mail's messages as `users/mail/...`. They must
+be extracted into the configured `storage_dir` subdirectories (Mail's into
+`<data_dir>/mail`, by default `/var/lib/rast/mail`) — never into `/`.
 
 With the default `storage_dir = /srv/rast`:
 
@@ -211,7 +212,9 @@ diff -r "$scratch/homes/<username>" /srv/rast/homes/<username> | head
 # 3. Extract into storage_dir (NOT into /).
 sudo tar -xzf "$archive" -C /srv/rast/homes --strip-components=2 users/homes
 sudo tar -xzf "$archive" -C /srv/rast/shared --strip-components=2 users/shared
-sudo chown -R rast:rast /srv/rast/homes /srv/rast/shared
+sudo install -d -o rast -g rast -m 0700 /var/lib/rast/mail
+sudo tar -xzf "$archive" -C /var/lib/rast/mail --strip-components=2 users/mail
+sudo chown -R rast:rast /srv/rast/homes /srv/rast/shared /var/lib/rast/mail
 # Per-user homes stay private; shared folders follow their share policy.
 sudo chmod 0700 /srv/rast/homes/*
 

@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=26).collect::<Vec<i64>>(),
-        "0004 to 0026 are the new migrations"
+        (1..=27).collect::<Vec<i64>>(),
+        "0004 to 0027 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -2527,8 +2527,8 @@ async fn effective_access_matches_api_decisions_for_every_account() {
     assert_eq!(page["folders"][0]["level"], "write");
     assert_eq!(
         page["apps"].as_array().unwrap().len(),
-        10,
-        "apps always complete (Sandbox Studio is the tenth)"
+        11,
+        "apps always complete (Mail is the eleventh)"
     );
     let (_, _, none_only) = server
         .request(
@@ -4093,4 +4093,700 @@ async fn update_center_shows_releases_and_needs_the_root_helper() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A signed post from the Cloudflare Email Worker.
+async fn post_inbound(
+    server: &TestServer,
+    secret: &str,
+    from: &str,
+    to: &str,
+    raw: &[u8],
+) -> (StatusCode, Value) {
+    let time = (rast::db::now_ms() / 1000).to_string();
+    let signature = rast::mail::inbound::sign(secret, &time, from, to, raw);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-rast-mail-from", from.parse().unwrap());
+    headers.insert("x-rast-mail-to", to.parse().unwrap());
+    headers.insert("x-rast-mail-time", time.parse().unwrap());
+    headers.insert("x-rast-mail-signature", signature.parse().unwrap());
+    let (status, bytes) = server
+        .request_raw(
+            "POST",
+            "/api/mail/inbound",
+            raw.to_vec(),
+            "message/rfc822",
+            headers,
+        )
+        .await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn mail_keeps_personal_and_shared_addresses() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+
+    // Before a domain: no addresses; the settings are administrators'.
+    let (status, _, body) = server
+        .request("GET", "/api/mail", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["domain"], Value::Null);
+    assert_eq!(body["addresses"], json!([]));
+    let (status, _, _) = server
+        .request("GET", "/api/mail/admin", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/domain",
+            Some(json!({"domain": "Lufria.Tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["domain"], "lufria.tech");
+    let made: Vec<&str> = body["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["address"].as_str().unwrap())
+        .collect();
+    for address in ["admin@lufria.tech", "alice@lufria.tech", "bob@lufria.tech"] {
+        assert!(made.contains(&address), "{made:?}");
+    }
+
+    // dev@ for the DEV group (alice is in it).
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (name, description, created_at, updated_at) VALUES ('DEV', '', 0, 0) RETURNING id",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES (?, ?, 0)")
+        .bind(group)
+        .bind(alice.user_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/addresses",
+            Some(json!({"localPart": "dev", "displayName": "Dev Team",
+                        "members": [{"kind": "group", "id": group}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/addresses",
+            Some(json!({"localPart": "alice"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, alice.headers())
+        .await;
+    let held: Vec<(String, i64)> = body["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["address"].as_str().unwrap().to_string(),
+                a["id"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        held.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+        vec!["alice@lufria.tech", "dev@lufria.tech"]
+    );
+    let alice_box = held[0].1;
+    let dev_box = held[1].1;
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, bob.headers())
+        .await;
+    assert_eq!(body["addresses"].as_array().unwrap().len(), 1);
+    let bob_box = body["addresses"][0]["id"].as_i64().unwrap();
+
+    // Receiving: off until a secret is made; signed posts only.
+    let raw = "Message-ID: <abc@example.com>\r\n\
+From: \"Sari W\" <sari@example.com>\r\n\
+To: dev@lufria.tech\r\n\
+Subject: Server plan\r\n\
+Date: Sat, 28 Nov 2026 10:00:00 +0700\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b1\"\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>The plan is <b>ready</b>.</p><script>alert(1)</script><img src=\"https://tracker.example/p.png\">\r\n\
+--b1\r\n\
+Content-Type: application/pdf; name=\"plan.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"plan.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0xLjQK\r\n\
+--b1--\r\n";
+    let (status, _) = post_inbound(
+        &server,
+        "nothing yet",
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let (status, _) = post_inbound(
+        &server,
+        "wrong",
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "nobody@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "Dev+alerts@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = body["id"].as_i64().unwrap();
+    // The Worker posting again keeps one copy.
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!((status, body["id"].as_i64()), (StatusCode::OK, Some(first)));
+
+    let (status, _, body) = server
+        .request(
+            "GET",
+            "/api/mail/threads?box=all&folder=inbox",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1, "{body}");
+    let listed = &body["threads"][0];
+    assert_eq!(listed["subject"], "Server plan");
+    assert_eq!(listed["unread"], 1);
+    assert_eq!(listed["hasAttachments"], true);
+    assert_eq!(listed["participants"][0]["name"], "Sari W");
+    let thread = listed["threadId"].as_i64().unwrap();
+    let (_, _, body) = server
+        .request(
+            "GET",
+            "/api/mail/threads?box=all&folder=inbox",
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 0);
+    let (_, _, body) = server
+        .request("GET", "/api/notifications?limit=5", None, alice.headers())
+        .await;
+    let items = body["items"].as_array().cloned().unwrap_or_default();
+    assert!(
+        items
+            .iter()
+            .any(|n| n["appId"] == "mail" && n["title"] == "Sari W"),
+        "{body}"
+    );
+
+    // Reading it.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"][0]["hasHtml"], true);
+    assert_eq!(body["messages"][0]["attachments"][0]["name"], "plan.pdf");
+    let index = body["messages"][0]["attachments"][0]["index"]
+        .as_i64()
+        .unwrap();
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, alice.headers())
+        .await;
+    assert_eq!(body["addresses"][1]["counts"].get("inbox"), None, "{body}");
+    let (status, headers, page) = server
+        .request(
+            "GET",
+            &format!("/api/mail/messages/{first}/html"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(
+        policy.contains("script-src 'none'") && policy.contains("img-src data:;"),
+        "{policy}"
+    );
+    assert!(!policy.contains("allow-scripts"));
+    assert_eq!(headers["x-rast-remote-images"], "1");
+    assert!(page.as_str().unwrap().contains("The plan is <b>ready</b>"));
+    let (_, headers, _) = server
+        .request(
+            "GET",
+            &format!("/api/mail/messages/{first}/html?images=1"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert!(headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains("img-src data: https: http:"));
+    let (status, bytes) = server
+        .request_raw(
+            "GET",
+            &format!("/api/mail/messages/{first}/attachments/{index}"),
+            Vec::new(),
+            "text/plain",
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"%PDF-1.4\n");
+
+    // Mail to other domains waits for sending to be set up; the server's
+    // own addresses get theirs right away.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(json!({"from": dev_box, "to": ["sari@example.com"], "subject": "Re: Server plan", "text": "Thanks", "replyTo": first})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("Control Panel"), "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(json!({"from": bob_box, "to": ["bob@lufria.tech"], "subject": "x", "text": "x"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, bytes) = server
+        .request_raw(
+            "POST",
+            "/api/mail/uploads?name=notes.txt",
+            b"hello".to_vec(),
+            "text/plain",
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload: Value = serde_json::from_slice(&bytes).unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(json!({"from": dev_box, "to": ["Bob <bob@lufria.tech>"], "subject": "Re: Server plan",
+                        "text": "Looks good", "html": "<p>Looks <b>good</b></p>", "replyTo": first,
+                        "attachments": [upload]})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["threadId"], thread,
+        "the answer joins the conversation"
+    );
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["direction"], "out");
+    assert_eq!(messages[1]["status"], "sent");
+    assert_eq!(messages[1]["from"]["name"], "Dev Team");
+    assert_eq!(messages[1]["sentBy"]["me"], true);
+    assert_eq!(messages[1]["attachments"][0]["name"], "notes.txt");
+    let (_, _, body) = server
+        .request(
+            "GET",
+            "/api/mail/threads?box=all&folder=inbox",
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 1, "{body}");
+    let bob_thread = body["threads"][0]["threadId"].as_i64().unwrap();
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{bob_thread}?folder=inbox"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    let to_bob = body["messages"][0]["id"].as_i64().unwrap();
+    assert_eq!(body["messages"][0]["from"]["address"], "dev@lufria.tech");
+
+    // Bob answers; it lands in dev@'s conversation.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(json!({"from": bob_box, "to": ["dev@lufria.tech"], "subject": "Re: Server plan", "text": "Great", "replyTo": to_bob})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["messages"].as_array().unwrap().len(), 3, "{body}");
+    assert_eq!(body["messages"][2]["from"]["address"], "bob@lufria.tech");
+
+    // Search.
+    for (query, total) in [
+        ("from:sari", 1),
+        ("plan", 1),
+        ("has:attachment", 1),
+        ("nothing-here", 0),
+    ] {
+        let (_, _, body) = server
+            .request(
+                "GET",
+                &format!("/api/mail/threads?box={dev_box}&folder=all&q={query}"),
+                None,
+                alice.headers(),
+            )
+            .await;
+        assert_eq!(body["total"], total, "{query}: {body}");
+    }
+
+    // Archive, Trash, delete for good.
+    let act = |action: &str, folder: &str| json!({"threadIds": [thread], "folder": folder, "action": action});
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/messages/action",
+            Some(act("archive", "inbox")),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads?box={dev_box}&folder=inbox"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 0);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/messages/action",
+            Some(act("delete", "all")),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    server
+        .request(
+            "POST",
+            "/api/mail/messages/action",
+            Some(act("trash", "all")),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads?box={dev_box}&folder=trash"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 1);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/messages/action",
+            Some(act("delete", "trash")),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], 3);
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/mail/messages/{first}/raw"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Drafts.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": alice_box, "to": ["x@example.com"], "subject": "Later", "text": "half"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let (_, _, body) = server
+        .request(
+            "GET",
+            "/api/mail/threads?box=all&folder=drafts",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["threads"][0]["participants"][0]["name"], "Draft");
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/mail/drafts/{draft}"),
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, body) = server
+        .request(
+            "GET",
+            "/api/mail/threads?box=all&folder=drafts",
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 0);
+
+    // Turning dev@ off takes it from alice.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/mail/admin/addresses/{dev_box}"),
+            Some(json!({"enabled": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, alice.headers())
+        .await;
+    assert_eq!(body["addresses"].as_array().unwrap().len(), 1);
+    let (status, _) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        b"Subject: x\r\n\r\ny",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A small SMTP server: takes one message and hands back what it got.
+async fn fake_smtp() -> (u16, tokio::task::JoinHandle<(Vec<String>, String)>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut commands = Vec::new();
+        let mut data = String::new();
+        write.write_all(b"220 fake ESMTP\r\n").await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let upper = line.to_ascii_uppercase();
+            commands.push(line.clone());
+            let answer: &[u8] = if upper.starts_with("EHLO") {
+                b"250-fake\r\n250 8BITMIME\r\n"
+            } else if upper.starts_with("DATA") {
+                write.write_all(b"354 go on\r\n").await.unwrap();
+                while let Ok(Some(body)) = lines.next_line().await {
+                    if body == "." {
+                        break;
+                    }
+                    data.push_str(&body);
+                    data.push('\n');
+                }
+                b"250 queued\r\n"
+            } else if upper.starts_with("QUIT") {
+                write.write_all(b"221 bye\r\n").await.unwrap();
+                break;
+            } else {
+                b"250 ok\r\n"
+            };
+            write.write_all(answer).await.unwrap();
+        }
+        (commands, data)
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn mail_to_other_domains_goes_out_over_smtp() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    server
+        .request(
+            "PUT",
+            "/api/mail/admin/domain",
+            Some(json!({"domain": "lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    let (port, smtp) = fake_smtp().await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/smtp",
+            Some(json!({"host": "127.0.0.1", "port": port, "security": "none"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["smtp"]["port"], port);
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, admin.headers())
+        .await;
+    assert_eq!(body["sending"], true);
+    let from = body["addresses"][0]["id"].as_i64().unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(
+                json!({"from": from, "to": ["Sari <sari@example.com>"], "bcc": ["boss@example.com"],
+                        "subject": "Hello from RAST", "text": "Hi Sari"}),
+            ),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_i64().unwrap();
+    let (commands, data) = tokio::time::timeout(std::time::Duration::from_secs(20), smtp)
+        .await
+        .expect("the message reached the SMTP server")
+        .unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("MAIL FROM:<admin@lufria.tech>")),
+        "{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("RCPT TO:<sari@example.com>")),
+        "{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("RCPT TO:<boss@example.com>")),
+        "{commands:?}"
+    );
+    assert!(data.contains("Subject: Hello from RAST"), "{data}");
+    assert!(data.contains("Hi Sari"), "{data}");
+    assert!(
+        !data.to_ascii_lowercase().contains("bcc:"),
+        "Bcc stays out of the message: {data}"
+    );
+    // The sent copy says it went.
+    let mut status = String::new();
+    for _ in 0..50 {
+        status = sqlx::query_scalar("SELECT status FROM mail_messages WHERE id = ?")
+            .bind(id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        if status != "sending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "sent");
 }

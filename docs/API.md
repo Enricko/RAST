@@ -253,6 +253,33 @@ releases live in the package repository:
 <https://github.com/Enricko/rast-packages/tree/main/apps/ai-agent>. RAST
 hands `/api/ai/*` to the package's server while it runs.
 
+## Mail (app id `mail`)
+
+Every account gets `username@<domain>` once an administrator sets the mail
+domain; shared addresses go to accounts and groups. Setup:
+[MAIL.md](MAIL.md).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/mail` | `{domain, addresses:[{id, address, kind, name, counts:{inbox?, spam?, drafts?}}], sending, receiving, maxMessage}` (makes the account's own address when missing) |
+| GET | `/api/mail/threads?box=all\|<addressId>&folder=inbox\|starred\|sent\|drafts\|all\|spam\|trash&q=&page=` | 50 conversations a page: `{threads:[{threadId, addressId, latestId, subject, snippet, participants, count, unread, starred, hasAttachments, drafts, failed, folders, date}], total, page, pageSize}`. `q` understands `from:`, `to:`, `subject:`, `has:attachment`, `is:unread\|read\|starred`, `before:`/`after:YYYY-MM-DD` and words |
+| GET | `/api/mail/threads/{threadId}?folder=` | the conversation's messages (marks them read) |
+| GET | `/api/mail/messages/{id}` | `{id, threadId, addressId, folder}` |
+| GET | `/api/mail/messages/{id}/html[?images=1]` | the HTML body as a page with no scripts (`sandbox`, `script-src 'none'`); pictures from the web only with `images=1`; header `x-rast-remote-images: 1` when it has some |
+| GET | `/api/mail/messages/{id}/attachments/{index}` · `/raw` | an attachment · the whole message (`.eml`), as downloads |
+| POST | `/api/mail/messages/action` | `{threadIds?, ids?, folder, action}`; `action` = `read`, `unread`, `star`, `unstar`, `archive`, `inbox`/`restore`/`notspam`, `trash`, `spam`, `delete` (from Trash and Spam only) |
+| POST | `/api/mail/trash/empty` | `{box, folder:"trash"\|"spam"}` |
+| POST | `/api/mail/send` | `{from:addressId, to[], cc[], bcc[], subject, text, html?, attachments:[upload], replyTo?, forwardOf?, draftId?}` → `{id, threadId}`; 50 recipients, 25 MB. The server's own addresses get it at once; others through SMTP (`status` `sending` → `sent`/`failed`) |
+| POST | `/api/mail/messages/{id}/retry` | send a failed message again |
+| POST · DELETE | `/api/mail/drafts` · `/api/mail/drafts/{id}` | keep the compose window (`draftId` updates) · throw a draft away |
+| POST · DELETE | `/api/mail/uploads?name=` · `/api/mail/uploads/{token}` | a file for the compose window (raw body, `Content-Type`) → `{token, name, type, size}` |
+| GET | `/api/mail/admin` | admin: domain, SMTP (no password), receiving (Worker address, code, last mail), every address with holders and message counts |
+| PUT | `/api/mail/admin/domain` · `/api/mail/admin/smtp` | admin: `{domain}` · `{host, port, security:"tls"\|"starttls"\|"none", username, password}` (empty host turns sending off; empty password keeps it) |
+| POST | `/api/mail/admin/smtp/test` | admin: `{to?}` → `{ok, detail}` |
+| POST | `/api/mail/admin/inbound/secret` | admin: a new secret for the Worker, shown once |
+| POST · PUT · DELETE | `/api/mail/admin/addresses[/{id}]` | admin: `{localPart, displayName, members:[{kind:"user"\|"group", id}]}`; PUT also takes `enabled`; DELETE removes a shared address (or one whose account is gone) with its mail |
+| POST | `/api/mail/inbound` | **public**, for the Cloudflare Email Worker: raw message body with `x-rast-mail-from`, `x-rast-mail-to`, `x-rast-mail-time`, `x-rast-mail-signature` (HMAC-SHA256 of `time\nfrom\nto\n` + body); 404 for an unknown address |
+
 ## Resource monitor
 
 | Method | Path | Notes |

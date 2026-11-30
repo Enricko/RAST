@@ -76,6 +76,8 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `docker.changed` | Admin | `{available, version, reason}` |
 | `docker.inventory` | Admin | `{kind: "containers"\|"images"\|"volumes"}` after a container, image or volume change made in RAST |
 | `backup.changed` | Admin | `{reason, id?}` |
+| `system.update` | Admin | `{}` after an update check, an install starting or finishing (Control Panel → Update reloads `GET /api/system/update`) |
+| `mail.changed` | Users holding the address (its account; a shared address's accounts and group members) | `{addressId}` after mail arrives, is sent, read, moved or deleted, or the address changes (Mail reloads its lists) |
 | `package.changed` | Accounts allowed to open App Center (admins, group `allow`) | `{packageId, version?, reason:"queued"\|"started"\|"installed"\|"failed"\|"default"\|"removed"\|"consumers", jobId?, error?}` |
 | `package.catalog` | Accounts allowed to open App Center | `{reason:"checking"}`, then `{reason:"checked", changed, sequence, error}` after every manual or automatic check |
 | `ai.delta` | User(owner), app `agent` | `{conversationId, messageId, seq, text, reasoning}`: text a running reply added to its current step (after its last tool block) since the previous delta (`seq` from 1 per run; a gap means: load the chat again) |

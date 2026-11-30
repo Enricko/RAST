@@ -11,6 +11,22 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Mail** (new app, migration 0027, [docs/MAIL.md](docs/MAIL.md)): email
+  on the server's domain in a Gmail-like window. Every account gets
+  `username@domain` by itself; administrators make shared addresses
+  (`dev@domain`) for accounts and groups, and one account may hold many.
+  Inbox, Starred, Sent, Drafts, All mail, Spam and Trash per address or all
+  together; conversations; Gmail-style search (`from:`, `has:attachment`,
+  `is:unread`, …); compose with Cc/Bcc, attachments, formatting and drafts
+  kept while typing; replies, reply all and forwards; HTML mail in a
+  sandboxed frame without scripts and with web pictures on request; a
+  notification for new mail. Mail between the server's addresses stays on
+  the server; mail from outside arrives through a Cloudflare Email Worker
+  that signs what it posts to `POST /api/mail/inbound`; mail to outside
+  leaves through Cloudflare Email Sending or any SMTP server.
+  **Control Panel → Mail** sets the domain, receiving (secret, Worker code,
+  steps), sending (Cloudflare token or SMTP, Test) and the addresses.
+  `users`-scope backups include the messages (`users/mail/`).
 - **Control Panel → Update**. RAST looks for a new release on GitHub
   (90 s after it starts, then every 6 hours, or on **Check now**), and
   tells administrators once per version in Notification Center. The page
