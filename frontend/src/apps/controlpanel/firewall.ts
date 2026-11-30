@@ -1,22 +1,25 @@
-// Control Panel → Security → Firewall and Protection. Both read the firewall
+// Control Panel → Security → Firewall and Protection. Firewall reads the
 // report the root helper makes (GET /api/security/firewall): ufw and its
-// rules (Edit Rules changes them), packets refused in the last 24 hours, the
-// ports open to other machines, fail2ban and failed SSH sign-ins. Protection
-// also holds Auto Block (addresses that keep failing to sign in to RAST).
-// Pages ask again every 30 seconds while visible and at once on
-// `security.changed`.
+// rules (Create / Delete change them; Install adds ufw), packets refused in
+// the last 24 hours and the ports open to other machines. The iptables and
+// fail2ban tabs read the same report (iptables.ts, fail2ban.ts). Protection
+// holds Auto Block (addresses that keep failing to sign in to RAST).
+// Everything is live: pages look again every 15 seconds while visible and at
+// once on `security.changed`, and open dialogs redraw with them.
 
 import { apiErrorMessage } from "../../core/api";
-import { badge, banner, codeValue, kvList, type Tone } from "../../core/components";
+import { badge, banner, codeValue, type Tone } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatCount, formatDateTime, formatTime, relativeTime } from "../../core/format";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { confirmDialog, modal } from "../../core/ui";
+import { installBox, jobTracker } from "./installer";
 import {
   applyBar,
   checkOption,
   emptyList,
   hint,
+  liveLabel,
   numberField,
   panelSection,
   toolbar,
@@ -26,9 +29,9 @@ import {
 import type { PanelContext, PolicyView } from "./security";
 
 /** How often an open tab asks again. */
-const POLL_MS = 30_000;
+const POLL_MS = 15_000;
 
-interface Count {
+export interface Count {
   value: string;
   count: number;
 }
@@ -58,14 +61,50 @@ interface Ufw {
   error?: string;
 }
 
-interface Iptables {
+export interface IptRule {
+  spec: string;
+  target: string | null;
+  jump: boolean;
+  protocol: string | null;
+  source: string | null;
+  destination: string | null;
+  inInterface: string | null;
+  outInterface: string | null;
+  ports: string | null;
+  sourcePorts: string | null;
+  states: string | null;
+  comment: string | null;
+  extra: string[];
+}
+
+export interface IptChain {
+  name: string;
+  policy: string | null;
+  builtin: boolean;
+  owner: string | null;
+  rules: IptRule[];
+  references: number;
+}
+
+export interface Iptables {
   policies: Record<string, string>;
   rules: number;
   chains: number;
   raw: string;
+  filter: IptChain[];
+  nat: IptChain[];
+  natRaw: string;
 }
 
-interface Jail {
+export interface Fail2banSettings {
+  ssh: boolean;
+  maxRetry: number;
+  findMinutes: number;
+  banMinutes: number;
+  ignore: string[];
+}
+
+export interface Jail {
   name: string;
   currentlyFailed: number;
   totalFailed: number;
@@ -76,6 +115,7 @@ interface Jail {
   bantime: number | null;
   findtime: number | null;
   maxretry: number | null;
+  ignoreip: string[];
 }
 
 interface BlockedPacket {
@@ -104,7 +144,7 @@ interface Listener {
   exposureDetail: string | null;
 }
 
-interface FirewallReport {
+export interface FirewallReport {
   checkedAt: number;
   helper: boolean;
   helperError?: string;
@@ -115,12 +155,14 @@ interface FirewallReport {
   iptables: Iptables | null;
   ip6tables: Iptables | null;
   nftables: string | null;
-  fail2ban: { installed: boolean; running: boolean; jails: Jail[] };
+  fail2ban: { installed: boolean; running: boolean; enabled: boolean | null; jails: Jail[]; settings: Fail2banSettings; managed: boolean };
   blocked: Blocked | null;
   ssh: { total: number; sources: Count[] } | null;
   ports: Listener[];
   localPorts: number;
   truncated: boolean;
+  /** Server components installing now (their job ids). */
+  installing?: { fail2ban: string | null; ufw: string | null };
 }
 
 interface BlockEntry {
@@ -137,13 +179,13 @@ interface BlockLists {
   allow: BlockEntry[];
 }
 
-const plural = (n: number, one: string, many = `${one}s`): string => `${formatCount(n)} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`): string => `${formatCount(n)} ${n === 1 ? one : many}`;
 
 /**
  * The live firewall report for one tab: first load, a poll while visible,
  * `security.changed` and resyncs. `draw` runs on every new report.
  */
-async function liveReport(
+export async function liveReport(
   p: PanelContext,
   draw: (v: FirewallReport) => void,
 ): Promise<{ get: () => FirewallReport; set: (v: FirewallReport) => void; reload: (fresh?: boolean) => Promise<void>; stop: () => void }> {
@@ -151,27 +193,24 @@ async function liveReport(
   let view = await ctx.api.get<FirewallReport>("/api/security/firewall");
   let disposed = false;
   let loading = false;
-  const checked = h("span", { class: "small muted" });
-  const refreshButton = toolButton("Refresh", () => void reload(true), { icon: "refresh" });
-  actions.replaceChildren(checked, refreshButton);
+  const checked = liveLabel();
+  actions.replaceChildren(checked);
   const set = (next: FirewallReport): void => {
     view = next;
-    checked.textContent = `Checked ${formatTime(next.checkedAt)}`;
-    checked.title = formatDateTime(next.checkedAt);
+    checked.lastChild!.textContent = `Live · ${formatTime(next.checkedAt)}`;
+    checked.title = `Updates by itself. Last look: ${formatDateTime(next.checkedAt)}`;
     draw(next);
   };
   async function reload(fresh = false): Promise<void> {
     if (loading || disposed) return;
     loading = true;
-    refreshButton.disabled = true;
     try {
       const next = await ctx.api.get<FirewallReport>("/api/security/firewall", fresh ? { fresh: 1 } : undefined);
       if (!disposed) set(next);
-    } catch (error) {
-      if (fresh && !disposed) ctx.toast.error(apiErrorMessage(error));
+    } catch {
+      /* the page keeps its last look; the next one comes soon */
     } finally {
       loading = false;
-      refreshButton.disabled = false;
     }
   }
   set(view);
@@ -199,7 +238,7 @@ async function liveReport(
   };
 }
 
-function helperBanner(v: FirewallReport): HTMLElement {
+export function helperBanner(v: FirewallReport): HTMLElement {
   return h(
     "div",
     { class: "sec-helper" },
@@ -212,7 +251,7 @@ function helperBanner(v: FirewallReport): HTMLElement {
   );
 }
 
-function countTable(title: string, rows: Count[], empty: string, format: (value: string) => string = (value) => value): HTMLElement {
+export function countTable(title: string, rows: Count[], empty: string, format: (value: string) => string = (value) => value): HTMLElement {
   return h(
     "div",
     { class: "sec-counts" },
@@ -238,7 +277,7 @@ function hourChart(blocked: Blocked): HTMLElement {
   return h("div", { class: "sec-chart", role: "img", ariaLabel: `${plural(blocked.total, "blocked packet")} in the last 24 hours` }, ...bars);
 }
 
-function rawBlock(title: string, text: string): HTMLElement {
+export function rawBlock(title: string, text: string): HTMLElement {
   return h("details", { class: "sec-raw" }, h("summary", {}, title), h("pre", {}, text));
 }
 
@@ -276,7 +315,6 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
   const rules = h("div", {});
   const blockedBox = h("div", {});
   const portsBox = h("div", {});
-  const details = h("div", {});
   let baseline = { enabled: false, notify: true };
   const readGeneral = () => ({ enabled: enable.input.checked, notify: notify.input.checked });
   const sameGeneral = (): boolean => JSON.stringify(readGeneral()) === JSON.stringify(baseline);
@@ -293,7 +331,6 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
     panelSection("Firewall Rules", [rules]),
     panelSection("Blocked Connections", [blockedBox], { aside: h("span", { class: "small muted" }, "last 24 hours") }),
     panelSection("Open Ports", [portsBox]),
-    panelSection("Details", [details], { collapsible: true, open: false }),
     h("div", { class: "syn-spacer" }),
     bar.el,
   );
@@ -362,12 +399,21 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
     } else {
       enable.input.disabled = true;
       const other = v.firewalld?.running
-        ? `firewalld runs this server's firewall${v.firewalld.zone ? ` (zone ${v.firewalld.zone})` : ""}; manage it with firewall-cmd.`
+        ? `firewalld runs this server's firewall${v.firewalld.zone ? ` (zone ${v.firewalld.zone})` : ""}; the iptables tab shows its rules.`
         : v.active
-          ? `${v.backend ?? "iptables"} rules filter incoming traffic; the Details section lists them.`
-          : "ufw makes this page's firewall switch and Edit Rules work. Install it in Terminal:";
+          ? `${v.backend ?? "iptables"} rules filter incoming traffic; the iptables tab lists them.`
+          : "ufw gives this page its firewall switch and rule list. Install adds it, turned off until you turn it on here.";
       parts.push(valueRow("Firewall", v.active ? `${v.backend ?? "Firewall"} · on` : "Off"), hint(other));
-      if (!v.firewalld?.running && !v.active) parts.push(codeValue("sudo apt install ufw"));
+      if (!v.firewalld?.running && !v.active) {
+        parts.push(
+          installBox(p, jobs, {
+            component: "ufw",
+            label: "Install ufw",
+            jobId: v.installing?.ufw ?? null,
+            onStarted: () => void report.reload(),
+          }),
+        );
+      }
     }
     parts.push(notify.el);
     if (v.ufw?.error) parts.push(hint(v.ufw.error));
@@ -381,7 +427,7 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
       return;
     }
     if (!v.ufw) {
-      rules.replaceChildren(hint(v.firewalld?.running || v.active ? "Rules of this firewall are in the Details section." : "Install ufw to edit rules here."));
+      rules.replaceChildren(hint(v.firewalld?.running || v.active ? "The iptables tab lists this firewall's rules." : "Once ufw is installed (General, above), its rules are listed and changed here."));
       return;
     }
     const added = v.ufw.added.filter((rule) => rule.direction === "in" && !rule.route);
@@ -434,7 +480,7 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
           )
         : emptyList("No rules yet: the default policy decides."),
       v.ufw.active ? null : hint("These rules take effect when the firewall is on."),
-      outRules ? hint(`${plural(outRules, "outgoing or routed rule")} more; the Details section lists every rule.`) : null,
+      outRules ? hint(`${plural(outRules, "outgoing or routed rule")} more; the iptables tab lists every rule.`) : null,
       hint("Each rule covers IPv4 and IPv6. Rules apply in this order; the first one that matches decides."),
       ].filter((node): node is HTMLElement => node !== null),
     );
@@ -562,24 +608,23 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
     );
   }
 
+  /** Open dialogs that redraw with each new report. */
+  const liveDialogs = new Set<(v: FirewallReport) => void>();
+
   function recentDialog(): void {
-    const b = report.get().blocked;
-    if (!b) return;
-    modal({
-      title: "Recently turned away",
-      wide: true,
-      within: ctx.root,
-      body: h(
-        "div",
-        { class: "syn-table-wrap" },
-        h(
-          "table",
-          { class: "syn-table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "From"), h("th", {}, "To port"), h("th", {}, "Interface"), h("th", {}, "Rule"))),
-          h(
-            "tbody",
-            {},
-            ...b.recent.map((packet) =>
+    const body = h("div", { class: "syn-table-wrap" });
+    const draw = (v: FirewallReport): void => {
+      const b = v.blocked;
+      body.replaceChildren(
+        b?.recent.length
+          ? h(
+              "table",
+              { class: "syn-table" },
+              h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "From"), h("th", {}, "To port"), h("th", {}, "Interface"), h("th", {}, "Rule"))),
+              h(
+                "tbody",
+                {},
+                ...b.recent.map((packet) =>
               h(
                 "tr",
                 {},
@@ -587,12 +632,22 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
                 h("td", {}, h("code", {}, packet.src ?? "?")),
                 h("td", {}, packet.port ? `${packet.port}${packet.proto ? ` / ${packet.proto}` : ""}` : packet.proto ?? "—"),
                 h("td", { class: "small muted" }, packet.iface ?? "—"),
-                h("td", { class: "small muted" }, packet.label || "—"),
+                  h("td", { class: "small muted" }, packet.label || "—"),
+                  ),
+                ),
               ),
-            ),
-          ),
-        ),
-      ),
+            )
+          : emptyList("Nothing turned away lately."),
+      );
+    };
+    draw(report.get());
+    liveDialogs.add(draw);
+    modal({
+      title: "Recently turned away",
+      wide: true,
+      within: ctx.root,
+      body,
+      onClose: () => liveDialogs.delete(draw),
       actions: [{ label: "Done", variant: "primary", onClick: (close) => close() }],
     });
   }
@@ -640,39 +695,13 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
     );
   }
 
-  function drawDetails(v: FirewallReport): void {
-    if (!v.helper) {
-      details.replaceChildren(hint("Shown once the root helper runs."));
-      return;
-    }
-    const policyLine = (ipt: Iptables): string => `${["INPUT", "FORWARD", "OUTPUT"].map((chain) => `${chain} ${ipt.policies[chain] ?? "?"}`).join(" · ")} · ${plural(ipt.rules, "rule")}`;
-    const rows: Array<[string, string | Node | null]> = [];
-    if (v.ufw) rows.push(["ufw", `${v.ufw.active ? "on" : "off"} · logging ${v.ufw.logging ?? "?"} · routed ${v.ufw.routed ?? "?"}`]);
-    if (v.firewalld) rows.push(["firewalld", v.firewalld.running ? `running${v.firewalld.zone ? ` · zone ${v.firewalld.zone}` : ""}` : "not running"]);
-    if (v.iptables) rows.push(["iptables (IPv4)", policyLine(v.iptables)]);
-    if (v.ip6tables) rows.push(["iptables (IPv6)", policyLine(v.ip6tables)]);
-    const status = v.ufw?.rules.length
-      ? rawBlock(`ufw status (${formatCount(v.ufw.rules.length)} lines)`, v.ufw.rules.map((rule) => `${rule.to.padEnd(28)} ${rule.action.padEnd(10)} ${rule.from}${rule.comment ? `  # ${rule.comment}` : ""}`).join("\n"))
-      : null;
-    details.replaceChildren(
-      ...[
-        rows.length ? kvList(rows) : null,
-        status,
-        v.firewalld?.detail ? rawBlock("firewalld zone", v.firewalld.detail) : null,
-        v.iptables?.raw ? rawBlock(`iptables rules, IPv4 (${formatCount(v.iptables.rules)})`, v.iptables.raw) : null,
-        v.ip6tables?.raw ? rawBlock(`iptables rules, IPv6 (${formatCount(v.ip6tables.rules)})`, v.ip6tables.raw) : null,
-        v.nftables ? rawBlock("nftables ruleset", v.nftables) : null,
-        v.truncated ? hint("The answer was long, so the last lists are shortened.") : null,
-      ].filter((node): node is HTMLElement => node !== null),
-    );
-  }
-
+  const jobs = jobTracker(p, () => void report.reload(true));
   const report = await liveReport(p, (v) => {
     drawGeneral(v);
     drawRules(v);
     drawBlocked(v);
     drawPorts(v);
-    drawDetails(v);
+    for (const draw of liveDialogs) draw(v);
   });
   fillGeneral(report.get());
   const realtime = getRealtime(ctx.events);
@@ -685,7 +714,9 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
   });
   return () => {
     report.stop();
+    jobs.stop();
     stopPolicy();
+    liveDialogs.clear();
   };
 }
 
@@ -756,8 +787,6 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
     bar.setDirty(JSON.stringify(read()) !== baseline);
   };
 
-  const fail2banBox = h("div", {});
-  const sshBox = h("div", {});
   const autoSection = panelSection("Auto Block", [
     auto.el,
     h("div", { class: "syn-indent" }, attempts.el, within.el, expire.el, h("div", { class: "syn-indent" }, days.el)),
@@ -768,8 +797,7 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
   autoSection.addEventListener("change", changed);
   host.append(
     autoSection,
-    panelSection("fail2ban", [fail2banBox]),
-    panelSection("SSH Sign-ins", [sshBox], { aside: h("span", { class: "small muted" }, "last 24 hours") }),
+    hint("Auto Block guards RAST's own sign-in page. SSH and other services: the fail2ban tab."),
     h("div", { class: "syn-spacer" }),
     bar.el,
   );
@@ -925,107 +953,6 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
     window.setTimeout(() => value.focus(), 50);
   }
 
-  // ---- fail2ban and SSH ----------------------------------------------------------------
-  const duration = (seconds: number | null): string => {
-    if (seconds === null) return "?";
-    if (seconds < 0) return "for good";
-    if (seconds % 86400 === 0) return plural(seconds / 86400, "day");
-    if (seconds % 3600 === 0) return plural(seconds / 3600, "hour");
-    if (seconds % 60 === 0) return plural(seconds / 60, "minute");
-    return plural(seconds, "second");
-  };
-
-  async function unban(jail: string, ip: string): Promise<void> {
-    const ok = await confirmDialog({
-      title: `Unban ${ip}`,
-      message: `${ip} may connect again. fail2ban bans it again if it keeps failing to sign in (jail ${jail}).`,
-      confirmLabel: "Unban",
-      within: ctx.root,
-    });
-    if (!ok) return;
-    try {
-      report.set(await ctx.api.post<FirewallReport>("/api/security/fail2ban/unban", { jail, ip }));
-      ctx.toast.success(`${ip} is unbanned.`);
-    } catch (error) {
-      ctx.toast.error(apiErrorMessage(error));
-    }
-  }
-
-  function jailCard(jail: Jail): HTMLElement {
-    const rule =
-      jail.maxretry !== null
-        ? `Bans ${jail.bantime !== null && jail.bantime < 0 ? "for good" : `for ${duration(jail.bantime)}`} after ${plural(jail.maxretry, "failure")} within ${duration(jail.findtime)}.`
-        : "";
-    return h(
-      "section",
-      { class: "sec-jail" },
-      h("div", { class: "sec-jail-head" }, h("strong", {}, jail.name), badge(`${formatCount(jail.currentlyBanned)} banned`, jail.currentlyBanned ? "warn" : "ok")),
-      h("div", { class: "small muted" }, `${formatCount(jail.totalBanned)} banned in total · ${formatCount(jail.currentlyFailed)} failing now · ${formatCount(jail.totalFailed)} failures in total`),
-      rule ? h("div", { class: "small muted" }, rule) : null,
-      jail.banned.length
-        ? h(
-            "ul",
-            { class: "sec-ban-list" },
-            ...jail.banned.map((ip) => h("li", { class: "sec-ban" }, h("code", {}, ip), h("button", { class: "btn btn-sm btn-ghost", type: "button", onClick: () => void unban(jail.name, ip) }, "Unban"))),
-          )
-        : null,
-      jail.bannedMore ? hint(`${plural(jail.bannedMore, "more address", "more addresses")} banned; Terminal lists them all: sudo fail2ban-client status ${jail.name}`) : null,
-    );
-  }
-
-  function drawFail2ban(v: FirewallReport): void {
-    const f = v.fail2ban;
-    if (!v.helper) {
-      fail2banBox.replaceChildren(helperBanner(v));
-      return;
-    }
-    if (!f.installed) {
-      fail2banBox.replaceChildren(
-        valueRow("Status", h("span", { class: "syn-status" }, h("span", { class: "syn-dot" }), "Not installed")),
-        hint("fail2ban watches the server's sign-in logs (SSH and more) and bans addresses that keep failing at the firewall. Install it in Terminal; its sshd jail works right away:"),
-        codeValue("sudo apt install fail2ban"),
-      );
-      return;
-    }
-    if (!f.running) {
-      fail2banBox.replaceChildren(
-        valueRow("Status", h("span", { class: "syn-status" }, h("span", { class: "syn-dot is-warn" }), "Stopped")),
-        hint("Start it in Terminal:"),
-        codeValue("sudo systemctl enable --now fail2ban"),
-      );
-      return;
-    }
-    const banned = f.jails.reduce((sum, jail) => sum + jail.currentlyBanned, 0);
-    fail2banBox.replaceChildren(
-      valueRow("Status", h("span", { class: "syn-status" }, h("span", { class: "syn-dot is-ok" }), `Running · ${plural(f.jails.length, "jail")} · ${formatCount(banned)} banned`)),
-      ...(f.jails.length ? f.jails.map(jailCard) : [hint("fail2ban runs without jails. Turn one on in /etc/fail2ban/jail.local, for example [sshd] with enabled = true.")]),
-    );
-  }
-
-  function drawSsh(v: FirewallReport): void {
-    if (!v.helper) {
-      sshBox.replaceChildren(hint("Shown once the root helper runs."));
-      return;
-    }
-    const ssh = v.ssh;
-    if (!ssh) {
-      sshBox.replaceChildren(hint("The system journal is not available here, so SSH sign-ins are not counted."));
-      return;
-    }
-    sshBox.replaceChildren(
-      ...[
-      h("div", { class: "sec-big" }, h("strong", {}, formatCount(ssh.total)), h("span", { class: "muted" }, ssh.total === 1 ? " failed SSH sign-in" : " failed SSH sign-ins")),
-      ssh.sources.length ? countTable("Top sources", ssh.sources, "Nobody tried") : null,
-      hint(v.fail2ban.installed && v.fail2ban.running ? "fail2ban bans addresses that keep failing." : "fail2ban can ban addresses that keep failing (see above)."),
-      ].filter((node): node is HTMLElement => node !== null),
-    );
-  }
-
-  const report = await liveReport(p, (v) => {
-    drawFail2ban(v);
-    drawSsh(v);
-  });
-
   const realtime = getRealtime(ctx.events);
   const reloadLists = debounceTask(() => {
     void ctx.api.get<BlockLists>("/api/security/autoblock").then((next) => {
@@ -1050,7 +977,6 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
     }),
   ];
   return () => {
-    report.stop();
     reloadLists.cancel();
     reloadPolicy.cancel();
     for (const stop of stops) stop();

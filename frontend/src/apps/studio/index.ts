@@ -27,12 +27,11 @@ export function mountStudio(ctx: AppContext): AppInstance {
   let settingsDirty = false;
 
   const newBtn = h("button", { class: "btn btn-primary btn-sm", type: "button", title: "New sandbox project" }, iconSvg("plus", 13), "New");
-  const refreshBtn = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Refresh" }, iconSvg("refresh", 14));
   const listEl = h("div", { class: "st-list", role: "listbox", ariaLabel: "Projects" });
   const side = h(
     "aside",
     { class: "st-side" },
-    h("div", { class: "st-side-head" }, h("span", { class: "st-side-title" }, "Projects"), h("div", { class: "st-bar-group" }, refreshBtn, newBtn)),
+    h("div", { class: "st-side-head" }, h("span", { class: "st-side-title" }, "Projects"), h("div", { class: "st-bar-group" }, newBtn)),
     listEl,
   );
 
@@ -466,7 +465,6 @@ export function mountStudio(ctx: AppContext): AppInstance {
   }
 
   newBtn.addEventListener("click", () => openCreateDialog());
-  refreshBtn.addEventListener("click", () => void loadProjects(true));
 
   ctx.onRequest(async (method, rawParams) => {
     const p = (rawParams && typeof rawParams === "object" ? rawParams : {}) as Record<string, unknown>;

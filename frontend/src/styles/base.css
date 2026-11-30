@@ -2570,7 +2570,96 @@ kbd {
 .cp-nav-list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+}
+
+/* Search at the top of the sidebar: finds pages and the tabs inside them. */
+.cp-nav-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+
+.cp-nav-search > svg {
+  position: absolute;
+  left: 9px;
+  pointer-events: none;
+}
+
+.cp-nav-search .cp-nav-search-input {
+  width: 100%;
+  height: 30px;
+  padding-left: 29px;
+  font-size: 12.8px;
+}
+
+/* A group: its heading folds the pages under it away. */
+.cp-nav-section {
+  display: flex;
+  flex-direction: column;
   gap: 2px;
+}
+
+.cp-nav-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm, 6px);
+  background: none;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.cp-nav-group:hover {
+  color: var(--text-dim);
+}
+
+.cp-nav-group:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: -2px;
+}
+
+.cp-nav-group > svg {
+  transition: transform 0.15s ease;
+}
+
+.cp-nav-group.is-closed > svg {
+  transform: rotate(-90deg);
+}
+
+.cp-nav-group-items,
+.cp-nav-results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cp-nav-group-items[hidden] {
+  display: none;
+}
+
+.cp-nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cp-nav-sub {
+  color: var(--text-faint);
+  font-weight: 500;
+}
+
+.cp-nav-empty {
+  margin: 4px 10px;
 }
 
 .cp-nav-item {

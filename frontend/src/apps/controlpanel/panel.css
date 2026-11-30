@@ -509,3 +509,97 @@
 .syn-table tr.is-dim td {
   color: var(--text-dim);
 }
+
+/* "● Live · 17:05" in a page header: the page updates by itself. */
+.syn-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.syn-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 45%, transparent);
+  animation: syn-live-pulse 2.4s ease-out infinite;
+}
+
+@keyframes syn-live-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 45%, transparent);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--ok) 0%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syn-live-dot {
+    animation: none;
+  }
+}
+
+/* One-click install: a button, then apt's progress in its place. */
+.syn-install {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 8px 0 4px;
+}
+
+.syn-install .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.syn-install-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.syn-install-text .small {
+  overflow: hidden;
+  max-width: 60ch;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.syn-field.is-top {
+  align-items: start;
+}
+
+.syn-textarea {
+  width: min(100%, 360px);
+  min-height: 84px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--font-size-sm, 13px);
+  resize: vertical;
+}
+
+.syn-table td.syn-cell-end {
+  text-align: right;
+}
+
+/* iptables: IPv4/IPv6 and table switches side by side. */
+.ipt-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 36px;
+  margin: 0 0 12px;
+}
+
+.ipt-table td {
+  vertical-align: top;
+}
+
+.ipt-table td:nth-child(8) {
+  max-width: 260px;
+  overflow-wrap: anywhere;
+}

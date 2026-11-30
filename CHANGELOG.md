@@ -41,6 +41,22 @@ this file by `scripts/changelog-section.sh`.
     and whether the kernel starts with `mitigations=off`.
   Administrators also get a notification when the firewall or fail2ban stops,
   and when Auto Block blocks an address. Every tab follows changes live.
+- **Control Panel → Security → iptables**: every iptables rule as a table
+  per chain (IPv4 and IPv6, Filter and NAT), with each chain's policy, the
+  program that made it (ufw, Docker, fail2ban, Tailscale…) and a click from a
+  rule to the chain it jumps to; the raw `iptables -S` output below.
+- **Control Panel → Security → fail2ban**: install fail2ban with one click,
+  turn it on or off, set SSH protection (failed sign-ins within minutes ban
+  an address for some minutes or for good, addresses never banned), see each
+  jail with its banned addresses (Ban / Unban) and failed SSH sign-ins.
+  RAST writes its settings to `/etc/fail2ban/jail.d/rast.local` and checks
+  them with `fail2ban-client -t` before reloading.
+- **One-click installs** from Control Panel → Security: fail2ban, ufw (on the
+  Firewall tab when the server has no firewall yet) and the CPU's microcode
+  package (Advanced), with apt's progress live in place of the button.
+- **Control Panel sidebar** in groups (Personal, File Sharing, Connectivity,
+  System) that fold away and stay folded, with a search box that finds pages
+  and the tabs inside them (for example "iptables", "2fa", "dns").
 - **Control Panel → Network** (read-only), in the same style: *General*
   (server name, default gateway, DNS servers, search domains, proxy, and the
   netplan files that set the network up), *Network Interface* (every
@@ -48,6 +64,16 @@ this file by `scripts/changelog-section.sh`.
   network and signal, hardware and live traffic; Docker networks and
   container links folded away) and *Static Route* (IPv4 and IPv6 routing
   table). It looks again every 5 seconds while open.
+
+### Changed
+
+- Pages update by themselves, so their Refresh buttons are gone: Control
+  Panel → Profile, Network and Security (a "Live" mark shows the last look),
+  Mail, Studio and Docker. Terminal opens by itself once it is turned on.
+  Open dialogs (Recently turned away, Allow/Block List) update live too.
+- Control Panel → Security → Protection now holds Auto Block; fail2ban and
+  SSH sign-ins moved to their own fail2ban tab, the raw firewall output to
+  the iptables tab.
 
 ### Planned
 

@@ -1,7 +1,9 @@
 // Control Panel → Security, laid out like a NAS control panel: tabs for
 // Security (sign-in and web protections), Account (2-factor authentication
-// and account protection), Firewall, Protection (auto block, fail2ban, SSH),
-// Certificate and Advanced (CPU vulnerability protection). Settings tabs end
+// and account protection), Firewall (ufw), iptables (every rule), fail2ban
+// (bans after failed SSH sign-ins), Protection (auto block), Certificate and
+// Advanced (CPU vulnerability protection). Missing tools install with one
+// click. Settings tabs end
 // with Reset / Apply; every tab follows `security.changed` live.
 
 import "./security.css";
@@ -12,7 +14,10 @@ import { h } from "../../core/dom";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
 import { renderCertificatePanel } from "./certificates";
+import { renderFail2banPanel } from "./fail2ban";
 import { renderFirewallPanel, renderProtectionPanel } from "./firewall";
+import { installBox, jobTracker } from "./installer";
+import { renderIptablesPanel } from "./iptables";
 import {
   applyBar,
   checkOption,
@@ -60,6 +65,8 @@ export interface PolicyView {
   trustForwardedHeaders: boolean;
   cpu: Array<{ name: string; status: string; tone: "ok" | "warn" | "error" }>;
   kernelMitigations: string;
+  /** This CPU's microcode package (Intel or AMD), when the server knows it. */
+  microcode: { component: string; installed: boolean; jobId: string | null } | null;
 }
 
 export type PolicyPatch = Partial<Policy> & { requireTwoFactor?: string };
@@ -68,6 +75,8 @@ const TABS: PanelTab[] = [
   { id: "security", label: "Security" },
   { id: "account", label: "Account" },
   { id: "firewall", label: "Firewall" },
+  { id: "iptables", label: "iptables" },
+  { id: "fail2ban", label: "fail2ban" },
   { id: "protection", label: "Protection" },
   { id: "certificate", label: "Certificate" },
   { id: "advanced", label: "Advanced" },
@@ -77,6 +86,8 @@ const RENDERERS: Record<string, PanelRenderer> = {
   security: renderSecurityPanel,
   account: renderAccountPanel,
   firewall: renderFirewallPanel,
+  iptables: renderIptablesPanel,
+  fail2ban: renderFail2banPanel,
   protection: renderProtectionPanel,
   certificate: renderCertificatePanel,
   advanced: renderAdvancedPanel,
@@ -87,7 +98,6 @@ function tabFor(section: string | undefined): string {
   switch (section) {
     case "certificates":
       return "certificate";
-    case "fail2ban":
     case "autoblock":
       return "protection";
     default:
@@ -394,6 +404,28 @@ async function renderAdvancedPanel(p: PanelContext): Promise<() => void> {
   const { ctx, host } = p;
   const box = h("div", {});
   host.append(box);
+  let view = await ctx.api.get<PolicyView>("/api/security/policy");
+  const reload = debounceTask(() => {
+    void ctx.api
+      .get<PolicyView>("/api/security/policy")
+      .then((next) => {
+        view = next;
+        draw(next);
+      })
+      .catch(() => undefined);
+  }, 250);
+  const jobs = jobTracker(p, () => reload.run());
+  const microcodeAdvice = (v: PolicyView): Node | string => {
+    const m = v.microcode;
+    if (!m) return "A BIOS update from the computer's maker brings newer CPU microcode; a newer kernel can help too.";
+    if (m.installed) return "The CPU microcode package is installed: a restart loads it. Flaws still listed after that need a BIOS update from the computer's maker or a newer kernel.";
+    return h(
+      "span",
+      {},
+      `The ${m.component} package brings newer CPU microcode; a restart loads it.`,
+      installBox(p, jobs, { component: m.component, label: `Install ${m.component}`, jobId: m.jobId, onStarted: () => reload.run() }),
+    );
+  };
   const draw = (view: PolicyView): void => {
     const vulnerable = view.cpu.filter((issue) => issue.tone === "error").length;
     const mitigations = view.kernelMitigations;
@@ -412,9 +444,10 @@ async function renderAdvancedPanel(p: PanelContext): Promise<() => void> {
               message:
                 mitigations === "off"
                   ? "Turn it on by removing mitigations=off from GRUB_CMDLINE_LINUX in /etc/default/grub, then sudo update-grub and a restart."
-                  : "The kernel needs newer CPU microcode for these: install intel-microcode or amd64-microcode (sudo apt install intel-microcode) and restart the server. A newer kernel can help too.",
+                  : "The kernel needs newer CPU microcode for these.",
             })
           : null,
+        vulnerable && mitigations !== "off" ? h("div", { class: "syn-hint" }, microcodeAdvice(view)) : null,
         view.cpu.length
           ? h(
               "div",
@@ -438,14 +471,21 @@ async function renderAdvancedPanel(p: PanelContext): Promise<() => void> {
               ),
             )
           : hint("The kernel lists no CPU flaws here."),
-        hint("Read from /sys/devices/system/cpu/vulnerabilities each time this tab opens."),
+        hint("Read from /sys/devices/system/cpu/vulnerabilities, the kernel's own list."),
       ]),
     );
   };
-  draw(await ctx.api.get<PolicyView>("/api/security/policy"));
+  draw(view);
   const realtime = getRealtime(ctx.events);
-  const stop = realtime.onResync(() => {
-    void ctx.api.get<PolicyView>("/api/security/policy").then(draw).catch(() => undefined);
-  });
-  return stop;
+  const stops = [
+    realtime.on<{ part?: string }>("security.changed", (data) => {
+      if (data?.part === "policy") reload.run();
+    }),
+    realtime.onResync(() => reload.run()),
+  ];
+  return () => {
+    reload.cancel();
+    jobs.stop();
+    for (const stop of stops) stop();
+  };
 }

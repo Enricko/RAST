@@ -1,6 +1,8 @@
 //! Server components: parts of the operating system that RAST's apps use and
-//! an administrator adds from App Center with one click (today: LibreOffice,
-//! which AI Agent uses to show Word, Excel and PowerPoint files as pages).
+//! an administrator adds with one click, from App Center or the page that
+//! needs them: LibreOffice (AI Agent shows Word, Excel and PowerPoint files
+//! as pages), fail2ban and ufw (Control Panel → Security), and the CPU's
+//! microcode (Security → Advanced).
 //!
 //! * Each component is a fixed list of Ubuntu packages, installed with apt
 //!   from the server's own (signed) package sources; nothing else is ever
@@ -51,6 +53,33 @@ struct Component {
     parts: &'static [Part],
     /// The package that says which build is installed, and its headless one.
     core: (&'static str, &'static str),
+    /// Fits this server (microcode: the CPU's maker).
+    applies: fn() -> bool,
+    /// The Control Panel → Security part that shows it (live while it
+    /// installs).
+    security_part: Option<&'static str>,
+}
+
+fn always() -> bool {
+    true
+}
+
+fn cpu_vendor(vendor: &str) -> bool {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .map(|info| {
+            info.lines()
+                .find(|line| line.starts_with("vendor_id"))
+                .is_some_and(|line| line.contains(vendor))
+        })
+        .unwrap_or(false)
+}
+
+fn intel_cpu() -> bool {
+    cpu_vendor("GenuineIntel")
+}
+
+fn amd_cpu() -> bool {
+    cpu_vendor("AuthenticAMD")
 }
 
 const COMPONENTS: &[Component] = &[Component {
@@ -83,7 +112,99 @@ const COMPONENTS: &[Component] = &[Component {
         },
     ],
     core: ("libreoffice-core", "libreoffice-core-nogui"),
+    applies: always,
+    security_part: None,
+}, Component {
+    id: "fail2ban",
+    name: "fail2ban",
+    summary: "Bans addresses that keep failing to sign in over SSH",
+    about: "fail2ban watches the server's sign-in logs and bans an address at the firewall after too many failed sign-ins. It watches SSH from the start; Control Panel → Security → fail2ban sets how strict it is.",
+    used_by: "Control Panel → Security → fail2ban",
+    parts: &[Part {
+        id: "fail2ban",
+        label: "fail2ban: watches sign-in logs and bans at the firewall",
+        package: "fail2ban",
+        headless: None,
+        marker: "/usr/bin/fail2ban-client",
+    }],
+    core: ("fail2ban", "fail2ban"),
+    applies: always,
+    security_part: Some("firewall"),
+}, Component {
+    id: "ufw",
+    name: "ufw",
+    summary: "The firewall Control Panel → Security turns on and edits",
+    about: "ufw (Uncomplicated Firewall) filters incoming connections with rules. It arrives turned off; Control Panel → Security → Firewall turns it on and adds the rules.",
+    used_by: "Control Panel → Security → Firewall",
+    parts: &[Part {
+        id: "ufw",
+        label: "ufw: firewall rules for incoming connections",
+        package: "ufw",
+        headless: None,
+        marker: "/usr/sbin/ufw",
+    }],
+    core: ("ufw", "ufw"),
+    applies: always,
+    security_part: Some("firewall"),
+}, Component {
+    id: "intel-microcode",
+    name: "Intel CPU microcode",
+    summary: "CPU fixes against Spectre, Meltdown and their kin",
+    about: "Intel's microcode updates close CPU flaws the kernel cannot close alone. They take effect after the server restarts.",
+    used_by: "Control Panel → Security → Advanced",
+    parts: &[Part {
+        id: "intel-microcode",
+        label: "intel-microcode: Intel's CPU fixes",
+        package: "intel-microcode",
+        headless: None,
+        marker: "/var/lib/dpkg/info/intel-microcode.list",
+    }],
+    core: ("intel-microcode", "intel-microcode"),
+    applies: intel_cpu,
+    security_part: Some("policy"),
+}, Component {
+    id: "amd64-microcode",
+    name: "AMD CPU microcode",
+    summary: "CPU fixes against Spectre, Meltdown and their kin",
+    about: "AMD's microcode updates close CPU flaws the kernel cannot close alone. They take effect after the server restarts.",
+    used_by: "Control Panel → Security → Advanced",
+    parts: &[Part {
+        id: "amd64-microcode",
+        label: "amd64-microcode: AMD's CPU fixes",
+        package: "amd64-microcode",
+        headless: None,
+        marker: "/var/lib/dpkg/info/amd64-microcode.list",
+    }],
+    core: ("amd64-microcode", "amd64-microcode"),
+    applies: amd_cpu,
+    security_part: Some("policy"),
 }];
+
+/// The job installing component `id` right now.
+pub fn running_job(id: &str) -> Option<String> {
+    RUNNING
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(running, job)| running == id && !job.is_empty())
+        .map(|(_, job)| job.clone())
+}
+
+/// Whether component `id` is all there (and fits this server).
+pub fn installed(id: &str) -> bool {
+    COMPONENTS
+        .iter()
+        .find(|c| c.id == id)
+        .is_some_and(|c| c.parts.iter().all(|p| Path::new(p.marker).exists()))
+}
+
+/// The microcode component for this server's CPU, if there is one.
+pub fn microcode() -> Option<&'static str> {
+    COMPONENTS
+        .iter()
+        .find(|c| c.id.ends_with("-microcode") && (c.applies)())
+        .map(|c| c.id)
+}
 
 /// The install that is running, by component (one at a time).
 static RUNNING: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -120,7 +241,7 @@ pub struct ComponentView {
 pub async fn list(user: &AuthUser) -> Vec<ComponentView> {
     let running = RUNNING.lock().map(|r| r.clone()).unwrap_or(None);
     let mut views = Vec::new();
-    for component in COMPONENTS {
+    for component in COMPONENTS.iter().filter(|c| (c.applies)()) {
         let parts: Vec<PartView> = component
             .parts
             .iter()
@@ -228,7 +349,7 @@ pub async fn install(state: &AppState, user: &AuthUser, id: &str) -> AppResult<S
     }
     let component = COMPONENTS
         .iter()
-        .find(|c| c.id == id)
+        .find(|c| c.id == id && (c.applies)())
         .ok_or(AppError::NotFound("server component not found"))?;
     let packages = missing_packages(component, headless_build(component));
     if packages.is_empty() {
@@ -251,10 +372,23 @@ pub async fn install(state: &AppState, user: &AuthUser, id: &str) -> AppResult<S
     let actor = user.clone();
     let name = component.name;
     let component_id = component.id;
+    let security_part = component.security_part;
+    let job_state = state.clone();
     let spec = JobSpec::new("package.component", move |ctx: JobContext| async move {
         let result = run_install(&ctx, &actor, component_id, name, &packages).await;
         if let Ok(mut running) = RUNNING.lock() {
             *running = None;
+        }
+        // Control Panel → Security shows the component from now on.
+        if let Some(part) = security_part {
+            if part == "firewall" {
+                crate::security::firewall::report(&job_state, true).await;
+            }
+            crate::security::changed(
+                &job_state,
+                part,
+                json!({ "component": component_id, "installed": result.is_ok() }),
+            );
         }
         result
     })
@@ -280,6 +414,13 @@ pub async fn install(state: &AppState, user: &AuthUser, id: &str) -> AppResult<S
         "package.changed",
         json!({"packageId": format!("component:{}", component.id), "reason": "queued", "jobId": job_id}),
     );
+    if let Some(part) = component.security_part {
+        crate::security::changed(
+            state,
+            part,
+            json!({ "component": component.id, "installing": job_id }),
+        );
+    }
     Ok(job_id)
 }
 

@@ -367,7 +367,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
       "div",
       { class: "mail-toolbar" },
       check,
-      ...(ids.length ? selectionActions(ids) : [toolbarButton("refresh", "Refresh", () => refreshSoon())]),
+      ...(ids.length ? selectionActions(ids) : []),
       place.folder === "trash" || place.folder === "spam"
         ? h("button", { class: "btn btn-ghost btn-sm", type: "button", disabled: !p.total, onClick: () => void emptyFolder() }, place.folder === "trash" ? "Empty Trash" : "Delete all spam")
         : null,

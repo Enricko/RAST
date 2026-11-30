@@ -313,6 +313,12 @@ pub async fn view(state: &AppState) -> Value {
         "trustForwardedHeaders": cfg.trust_forwarded_headers,
         "cpu": cpu_issues(std::path::Path::new("/sys/devices/system/cpu/vulnerabilities")),
         "kernelMitigations": kernel_mitigations(&cmdline),
+        // The CPU maker's microcode (a server component Advanced installs).
+        "microcode": crate::packages::components::microcode().map(|id| json!({
+            "component": id,
+            "installed": crate::packages::components::installed(id),
+            "jobId": crate::packages::components::running_job(id),
+        })),
     })
 }
 

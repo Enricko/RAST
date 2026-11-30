@@ -268,13 +268,10 @@ class ApplicationsApp {
       h("span", { class: "dk-btn-label" }, "Pull image"),
     );
     this.pullButton.addEventListener("click", () => this.openPullDialog());
-    const refresh = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Refresh", ariaLabel: "Refresh" }, iconSvg("refresh", 16));
-    refresh.addEventListener("click", () => void this.refreshAll(true));
 
     const toolbar = h(
       "div",
       { class: "app-toolbar dk-toolbar", role: "toolbar", ariaLabel: "Docker" },
-      refresh,
       this.search,
       h("div", { class: "app-toolbar-spacer" }),
       this.liveIndicator.el,

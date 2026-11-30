@@ -17,7 +17,9 @@
 
 pub mod autoblock;
 pub mod certs;
+pub mod fail2ban;
 pub mod firewall;
+pub mod iptables;
 pub mod policy;
 
 use serde_json::{json, Value};

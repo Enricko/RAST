@@ -62,6 +62,8 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
   let max = 8;
   let pollTimer = 0;
   let setupTimer = 0;
+  /** While Terminal is off or not answering, it looks again by itself. */
+  let waitTimer = 0;
   const tabs: Tab[] = [];
   let active: Tab | null = null;
   /** Foreground program per shell, from the last poll. */
@@ -195,7 +197,9 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     panel.classList.remove("hidden");
     panel.replaceChildren();
     const command = overview?.enableCommand ?? "sudo rast terminal enable";
-    const again = h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void load() }, iconSvg("refresh", 13), h("span", {}, "Check again"));
+    window.clearTimeout(waitTimer);
+    waitTimer = window.setTimeout(() => void load(), 5_000);
+    const again = h("p", { class: "term-panel-live small faint", role: "status" }, h("span", { class: "spinner spinner-sm" }), " Opens by itself once it is ready.");
     if (overview?.reason === "docker") {
       panel.append(
         h("span", { class: "term-panel-icon" }, iconSvg("terminal", 30)),
@@ -300,6 +304,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
 
   async function load(): Promise<void> {
     window.clearTimeout(setupTimer);
+    window.clearTimeout(waitTimer);
     let overview: Overview;
     try {
       overview = await ctx.api.get<Overview>("/api/terminal");
@@ -347,7 +352,9 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
   let placed = false;
   const realtime = getRealtime(ctx.events);
   const relist = debounceTask(() => {
-    if (placed && !disposed) void poll();
+    if (disposed) return;
+    if (placed) void poll();
+    else if (!panel.classList.contains("hidden")) void load();
   }, 250);
   const stopRealtime = [realtime.on("terminal.changed", () => relist.run()), realtime.onResync(() => relist.run())];
 
@@ -380,6 +387,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
       relist.cancel();
       for (const stop of stopRealtime) stop();
       window.clearTimeout(pollTimer);
+      window.clearTimeout(waitTimer);
       window.clearTimeout(setupTimer);
       // Closing the window only detaches: the shells keep running.
       for (const tab of tabs) tab.view?.detach();

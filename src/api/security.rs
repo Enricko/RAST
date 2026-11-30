@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::{
     auth::{AdminUser, ClientIp},
     error::AppResult,
-    security::{autoblock, certs, firewall, policy},
+    security::{autoblock, certs, fail2ban, firewall, policy},
     state::AppState,
 };
 
@@ -19,6 +19,9 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/security/firewall", get(get_firewall))
         .route("/api/security/fail2ban/unban", post(unban))
+        .route("/api/security/fail2ban/ban", post(ban))
+        .route("/api/security/fail2ban/service", post(fail2ban_service))
+        .route("/api/security/fail2ban/settings", put(fail2ban_settings))
         .route("/api/security/firewall/enable", post(firewall_enable))
         .route("/api/security/firewall/rules", post(firewall_add_rule))
         .route(
@@ -65,7 +68,7 @@ async fn get_firewall(
 ) -> Json<Value> {
     let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
     let report = firewall::report(&state, fresh).await;
-    Json(serde_json::to_value(&*report).unwrap_or(Value::Null))
+    Json(firewall::report_json(&report))
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +86,43 @@ async fn unban(
 ) -> AppResult<Json<Value>> {
     Ok(Json(
         firewall::unban(&state, &admin.0, &ip.as_string(), &body.jail, &body.ip).await?,
+    ))
+}
+
+/// POST /api/security/fail2ban/ban — `{jail, ip}`: ban an address by hand.
+async fn ban(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<UnbanBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        fail2ban::ban(&state, &admin.0, Some(ip.0), &body.jail, &body.ip).await?,
+    ))
+}
+
+/// POST /api/security/fail2ban/service — `{enabled}`: turn fail2ban on
+/// (now and at start) or off.
+async fn fail2ban_service(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<EnableBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        fail2ban::set_service(&state, &admin.0, &ip.as_string(), body.enabled).await?,
+    ))
+}
+
+/// PUT /api/security/fail2ban/settings — the fail2ban tab's settings.
+async fn fail2ban_settings(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<fail2ban::Settings>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        fail2ban::set_settings(&state, &admin.0, &ip.as_string(), body).await?,
     ))
 }
 

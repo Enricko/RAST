@@ -2,7 +2,7 @@
 // authentication, and active sessions.
 
 import { apiErrorMessage } from "../../core/api";
-import { badge, card, iconButton, usageBar } from "../../core/components";
+import { badge, card, usageBar } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime, relativeTime } from "../../core/format";
 import { formField, passwordField, validatePassword, validateRequiredText, withButtonBusy } from "../../core/forms";
@@ -56,12 +56,6 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     ),
   );
   host.appendChild(intro);
-
-  actions.appendChild(
-    iconButton("refresh", "Refresh", () => {
-      void reloadAll();
-    }, { title: "Refresh profile" }),
-  );
 
   // ---------------------------------------------------------------- identity
   const identity = h("div", { class: "identity" });
@@ -596,7 +590,6 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     title: "Active sessions",
     subtitle: "Devices currently signed in to your account",
     actions: [
-      iconButton("refresh", "Refresh sessions", () => void loadSessions(), { size: "sm" }),
       h(
         "button",
         { class: "btn btn-sm btn-danger", type: "button", onClick: () => void revokeOtherSessions() },
@@ -787,6 +780,11 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       refreshAccount.run();
     }),
   ];
+  // "Last active" times move without an event: look again each minute.
+  const tick = window.setInterval(() => {
+    if (!document.hidden && host.isConnected) refreshSessions.run();
+  }, 60_000);
+  stops.push(() => window.clearInterval(tick));
 
   await Promise.all([loadTwoFactor(), loadSessions()]);
   scrollToSection(host, tab.section);

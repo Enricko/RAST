@@ -5,14 +5,13 @@
 // again every 5 seconds while it is visible, so cables, Wi-Fi and addresses
 // show their changes, and each interface its live traffic.
 
-import { apiErrorMessage } from "../../core/api";
 import { banner, kvList } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime, formatSpeed, formatTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
-import { emptyList, expandRow, hint, panelSection, tabStrip, toolbar, toolButton, valueRow } from "./panel";
+import { emptyList, expandRow, hint, liveLabel, panelSection, tabStrip, toolbar, valueRow } from "./panel";
 
 interface Gateway {
   family: "ipv4" | "ipv6";
@@ -185,11 +184,8 @@ export async function renderNetworkTab(tab: TabRenderContext): Promise<() => voi
   let disposed = false;
   let loading = false;
 
-  const checked = h("span", { class: "small muted" });
-  const refreshButton = toolButton("Refresh", () => void reload(true), {
-    icon: "refresh",
-  });
-  actions.replaceChildren(checked, refreshButton);
+  const checked = liveLabel();
+  actions.replaceChildren(checked);
   const body = h("div", { class: "syn-body" });
   const strip = tabStrip(TABS, current, (id) => {
     current = id;
@@ -214,27 +210,25 @@ export async function renderNetworkTab(tab: TabRenderContext): Promise<() => voi
     previous = { at: next.checkedAt, bytes };
   }
 
-  async function reload(byHand = false): Promise<void> {
+  async function reload(): Promise<void> {
     if (loading || disposed) return;
     loading = true;
-    refreshButton.disabled = true;
     try {
       const next = await ctx.api.get<NetworkView>("/api/network");
       if (disposed) return;
       takeRates(next);
       view = next;
       draw();
-    } catch (error) {
-      if (byHand && !disposed) ctx.toast.error(apiErrorMessage(error));
+    } catch {
+      /* the page keeps its last look; the next one comes in a few seconds */
     } finally {
       loading = false;
-      refreshButton.disabled = false;
     }
   }
 
   function draw(): void {
-    checked.textContent = `Checked ${formatTime(view.checkedAt)}`;
-    checked.title = formatDateTime(view.checkedAt);
+    checked.lastChild!.textContent = `Live · ${formatTime(view.checkedAt)}`;
+    checked.title = `Updates by itself. Last look: ${formatDateTime(view.checkedAt)}`;
     const scroller = host.closest<HTMLElement>(".cp-content");
     const top = scroller?.scrollTop ?? 0;
     const problems = view.problems.length

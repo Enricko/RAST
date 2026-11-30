@@ -76,6 +76,11 @@ export function panelSection(
 }
 
 /** A line of grey text under an option. */
+/** "● Live · 17:05:14" in a page's header: the page updates by itself. */
+export function liveLabel(): HTMLElement {
+  return h("span", { class: "syn-live small muted" }, h("span", { class: "syn-live-dot" }), h("span", {}, "Live"));
+}
+
 export function hint(...text: Array<string | Node>): HTMLElement {
   return h("p", { class: "syn-hint" }, ...text);
 }

@@ -42,8 +42,21 @@
     white-space: nowrap;
   }
 
-  .cp-nav-note {
+  .cp-nav-note,
+  .cp-nav-search,
+  .cp-nav-group,
+  .cp-nav-sub {
     display: none;
+  }
+
+  /* Groups stay apart with a thin line; folded groups open in the rail. */
+  .cp-nav-group-items[hidden] {
+    display: flex;
+  }
+
+  .cp-nav-section + .cp-nav-section {
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
   }
 }
 

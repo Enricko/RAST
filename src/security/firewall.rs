@@ -71,6 +71,7 @@ fi
 if have fail2ban-client; then
   sec fail2ban
   if fail2ban-client ping >/dev/null 2>&1; then echo running; else echo stopped; fi
+  echo "@enabled $(systemctl is-enabled fail2ban 2>/dev/null | head -n 1)"
   jails=$(fail2ban-client status 2>/dev/null | sed -n 's/.*Jail list:[[:space:]]*//p' | tr ',' ' ')
   n=0
   for j in $jails; do
@@ -81,7 +82,12 @@ if have fail2ban-client; then
     echo "@bantime $(fail2ban-client get "$j" bantime 2>/dev/null | head -n 1)"
     echo "@findtime $(fail2ban-client get "$j" findtime 2>/dev/null | head -n 1)"
     echo "@maxretry $(fail2ban-client get "$j" maxretry 2>/dev/null | head -n 1)"
+    echo "@ignoreip $(fail2ban-client get "$j" ignoreip 2>/dev/null | sed -n 's/^[|`]- //p' | head -n 60 | tr '\n' ' ')"
   done
+  if [ -f /etc/fail2ban/jail.d/rast.local ]; then
+    sec fail2ban-rast
+    head -n 40 /etc/fail2ban/jail.d/rast.local | cut -c1-2000
+  fi
 fi
 if have journalctl; then
   T=$(mktemp 2>/dev/null) || T=""
@@ -114,6 +120,8 @@ fi
 if have iptables; then
   sec iptables
   iptables -S 2>/dev/null | head -n 300 | cut -c1-300
+  sec iptables-nat
+  iptables -t nat -S 2>/dev/null | head -n 150 | cut -c1-300
 fi
 if have ip6tables; then
   sec ip6tables
@@ -226,6 +234,11 @@ pub struct Iptables {
     pub rules: usize,
     pub chains: usize,
     pub raw: String,
+    /// The filter table, chain by chain (Security → iptables).
+    pub filter: Vec<super::iptables::Chain>,
+    /// The nat table (port forwarding, Docker's published ports).
+    pub nat: Vec<super::iptables::Chain>,
+    pub nat_raw: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -233,7 +246,13 @@ pub struct Iptables {
 pub struct Fail2ban {
     pub installed: bool,
     pub running: bool,
+    /// Starts with the server (`systemctl is-enabled`).
+    pub enabled: Option<bool>,
     pub jails: Vec<Jail>,
+    /// What Security → fail2ban → Settings shows.
+    pub settings: super::fail2ban::Settings,
+    /// The settings come from RAST's own file.
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -251,6 +270,8 @@ pub struct Jail {
     pub bantime: Option<i64>,
     pub findtime: Option<i64>,
     pub maxretry: Option<i64>,
+    /// Addresses and networks this jail never bans.
+    pub ignoreip: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -395,6 +416,22 @@ pub async fn report(state: &AppState, fresh: bool) -> Arc<FirewallReport> {
     report
 }
 
+/// A report as the API answers it: with the server components (fail2ban,
+/// ufw) being installed right now, so every open page shows the install.
+pub fn report_json(report: &FirewallReport) -> Value {
+    let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "installing".into(),
+            json!({
+                "fail2ban": crate::packages::components::running_job("fail2ban"),
+                "ufw": crate::packages::components::running_job("ufw"),
+            }),
+        );
+    }
+    value
+}
+
 /// The parts of a report whose change open pages should hear about at once
 /// (not the packet counters: pages poll those while open).
 fn signature(report: &FirewallReport) -> String {
@@ -405,15 +442,22 @@ fn signature(report: &FirewallReport) -> String {
         .map(|jail| format!("{}={}", jail.name, jail.currently_banned))
         .collect();
     format!(
-        "{}|{}|{:?}|{}|{}|{}|{}|{}",
+        "{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{}",
         report.helper,
         report.active,
         report.backend,
         report.ufw.as_ref().map(|ufw| ufw.rules.len()).unwrap_or(0),
         report.fail2ban.installed,
         report.fail2ban.running,
+        report.fail2ban.enabled,
+        report.fail2ban.settings,
         jails.join(","),
         report.ports.len(),
+        report
+            .iptables
+            .as_ref()
+            .map(|ipt| ipt.rules + ipt.nat.iter().map(|c| c.rules.len()).sum::<usize>())
+            .unwrap_or(0),
     )
 }
 
@@ -518,7 +562,14 @@ pub fn parse_report(stdout: &str, now: i64) -> FirewallReport {
                 .join("\n"),
         }
     });
-    report.iptables = section(&all, "iptables").map(parse_iptables);
+    report.iptables = section(&all, "iptables").map(|lines| {
+        let mut ipt = parse_iptables(lines);
+        if let Some(nat) = section(&all, "iptables-nat") {
+            ipt.nat = super::iptables::parse_chains(nat);
+            ipt.nat_raw = nat.join("\n");
+        }
+        ipt
+    });
     report.ip6tables = section(&all, "ip6tables").map(parse_iptables);
     report.nftables = section(&all, "nft").map(|lines| lines.join("\n"));
 
@@ -526,12 +577,35 @@ pub fn parse_report(stdout: &str, now: i64) -> FirewallReport {
     if let Some(lines) = section(&all, "fail2ban") {
         report.fail2ban.installed = true;
         report.fail2ban.running = lines.first().is_some_and(|line| line.trim() == "running");
+        report.fail2ban.enabled = match tagged(lines, "enabled") {
+            Some("enabled" | "enabled-runtime" | "static" | "alias") => Some(true),
+            Some("disabled" | "masked" | "masked-runtime") => Some(false),
+            _ => None,
+        };
     }
     for (name, lines) in &all {
         if let Some(jail) = name.strip_prefix("jail ") {
             report.fail2ban.jails.push(parse_jail(jail.trim(), lines));
         }
     }
+    let own = section(&all, "fail2ban-rast")
+        .map(|lines| lines.join("\n"))
+        .and_then(|text| super::fail2ban::parse_file(&text));
+    report.fail2ban.managed = own.is_some();
+    report.fail2ban.settings = match own {
+        // While fail2ban runs, whether SSH is watched is what it does now.
+        Some(mut settings) => {
+            if report.fail2ban.running {
+                settings.ssh = report.fail2ban.jails.iter().any(|j| j.name == "sshd");
+            }
+            settings
+        }
+        None => {
+            let sshd = report.fail2ban.jails.iter().find(|j| j.name == "sshd");
+            let ignore = sshd.map(|j| j.ignoreip.clone()).unwrap_or_default();
+            super::fail2ban::from_jail(sshd, &ignore, report.fail2ban.running)
+        }
+    };
 
     if let Some(lines) = section(&all, "blocked") {
         report.blocked = Some(Blocked {
@@ -984,6 +1058,7 @@ fn ufw_exposure(ufw: &Ufw, proto: &str, port: u16) -> (&'static str, String) {
 fn parse_iptables(lines: &[String]) -> Iptables {
     let mut out = Iptables {
         raw: lines.join("\n"),
+        filter: super::iptables::parse_chains(lines),
         ..Iptables::default()
     };
     for line in lines {
@@ -1008,6 +1083,11 @@ fn parse_jail(name: &str, lines: &[String]) -> Jail {
         bantime: tagged(lines, "bantime").and_then(|v| v.parse().ok()),
         findtime: tagged(lines, "findtime").and_then(|v| v.parse().ok()),
         maxretry: tagged(lines, "maxretry").and_then(|v| v.parse().ok()),
+        ignoreip: tagged(lines, "ignoreip")
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
         ..Jail::default()
     };
     for line in lines {
@@ -1249,7 +1329,7 @@ pub async fn unban(
     }
     let report = report(state, true).await;
     super::changed(state, "firewall", json!({ "unbanned": ip.to_string() }));
-    Ok(serde_json::to_value(&*report).unwrap_or(Value::Null))
+    Ok(report_json(&report))
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,7 +1390,7 @@ async fn change_ufw(
     }
     let report = report(state, true).await;
     super::changed(state, "firewall", json!({}));
-    Ok(serde_json::to_value(&*report).unwrap_or(Value::Null))
+    Ok(report_json(&report))
 }
 
 /// Turn ufw on or off.
@@ -1528,7 +1608,9 @@ async fn watch_once(state: &AppState) {
     }
     let seen = Watch {
         firewall: Some(report.active),
-        fail2ban: report.fail2ban.installed.then_some(report.fail2ban.running),
+        // Turned off on purpose (Security → fail2ban): nothing to tell.
+        fail2ban: (report.fail2ban.installed && report.fail2ban.enabled != Some(false))
+            .then_some(report.fail2ban.running),
     };
     let before: Watch = db::get_setting(&state.db, WATCH_KEY)
         .await
@@ -1565,7 +1647,7 @@ async fn watch_once(state: &AppState) {
         (Some(true), Some(false)) => notes.push((
             "warning",
             "fail2ban stopped".to_string(),
-            "Repeated failed sign-ins are no longer banned. Start it with `sudo systemctl start fail2ban`."
+            "Repeated failed sign-ins are no longer banned. Control Panel → Security → fail2ban turns it on again."
                 .to_string(),
         )),
         (Some(false), Some(true)) => notes.push((
@@ -1582,11 +1664,16 @@ async fn watch_once(state: &AppState) {
         .await
         .unwrap_or_default();
     for (kind, title, body) in notes {
+        let section = if title.starts_with("fail2ban") {
+            "fail2ban"
+        } else {
+            "firewall"
+        };
         let note = NewNotification::new("controlpanel", "Control Panel", kind, title)
             .body(body)
             .action(
                 "controlpanel",
-                Some(json!({ "tab": "security", "section": "firewall" })),
+                Some(json!({ "tab": "security", "section": section })),
             );
         notifications::create_for_users(&state.db, &state.events, admins.clone(), note).await;
     }
