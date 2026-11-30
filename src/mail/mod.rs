@@ -3,16 +3,35 @@
 //! Every account gets `username@domain` by itself (made the first time it
 //! is needed); administrators make shared addresses (`dev@domain`) and give
 //! them to accounts and groups, so one account may hold several. Mail
-//! arrives through a Cloudflare Email Worker that posts each message,
-//! signed, to `POST /api/mail/inbound` ([`inbound`]); it leaves over SMTP
-//! (Cloudflare Email Sending or any other provider, [`send`]). Mail between
-//! the server's own addresses stays on the server. Raw messages are files
-//! under `<data_dir>/mail`; the database keeps what lists and search need
-//! ([`store`]).
+//! between the server's own addresses stays on the server.
+//!
+//! Mail arrives any of these ways, side by side:
+//! - a Cloudflare Email Worker posts each message, signed, to
+//!   `POST /api/mail/inbound` ([`inbound`]);
+//! - RAST's own SMTP server on port 25, for a server with a public address
+//!   ([`smtpd`], which checks SPF, DKIM and DMARC);
+//! - RAST fetches it from mailboxes elsewhere over IMAP ([`fetch`]);
+//! - a mail service (Mailgun, SendGrid, Postmark, …) posts it to a webhook
+//!   ([`hooks`]).
+//!
+//! Mail to other domains waits in a queue ([`outbox`]) and leaves through an
+//! SMTP service (Cloudflare Email Sending or any other) or straight to each
+//! domain's mail servers, signed with the domain's DKIM key ([`dkim`]).
+//! [`dns`] lists and checks the DNS records each way needs. Raw messages
+//! are files under `<data_dir>/mail`; the database keeps what lists and
+//! search need ([`store`]).
 
+pub mod dkim;
+pub mod dns;
+pub mod fetch;
+pub mod hooks;
 pub mod inbound;
+pub mod outbox;
 pub mod send;
+pub mod smtpd;
 pub mod store;
+
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -32,8 +51,13 @@ const DOMAIN: &str = "mail.domain";
 const SMTP: &str = "mail.smtp";
 /// Settings: the secret the inbound Worker signs with (sealed).
 const INBOUND_SECRET: &str = "mail.inbound_secret";
-/// Settings: the last message the Worker posted ([`LastInbound`]).
+/// Settings: the last message the Worker posted ([`LastInbound`]); other
+/// ways keep theirs under `mail.inbound_last.<way>`.
 const INBOUND_LAST: &str = "mail.inbound_last";
+/// Settings: RAST's own mail server ([`Server`]).
+const SERVER: &str = "mail.server";
+/// Settings: how mail to other domains leaves ([`SendMode`]).
+const SEND_MODE: &str = "mail.send_mode";
 
 /// The largest message RAST takes in or sends (what Cloudflare carries).
 pub const MAX_MESSAGE: usize = 25 * 1024 * 1024;
@@ -43,6 +67,89 @@ pub const MAX_RECIPIENTS: usize = 50;
 /// Where mail lives: `<data_dir>/mail`.
 pub fn root(state: &AppState) -> std::path::PathBuf {
     state.config.data_dir.join("mail")
+}
+
+/// What Mail keeps running while RAST runs: the queue's and the fetcher's
+/// wake-up calls, the SMTP server, and a DNS resolver.
+#[derive(Clone, Default)]
+pub struct Runtime {
+    inner: Arc<RuntimeInner>,
+}
+
+#[derive(Default)]
+struct RuntimeInner {
+    outbox: tokio::sync::Notify,
+    fetch: tokio::sync::Notify,
+    smtpd: Mutex<smtpd::Listener>,
+    resolver: OnceLock<Option<mail_auth::MessageAuthenticator>>,
+    direct_override: Mutex<Option<(String, u16)>>,
+}
+
+impl Runtime {
+    /// Something waits in the queue: try it now.
+    pub fn wake_outbox(&self) {
+        self.inner.outbox.notify_one();
+    }
+
+    pub(crate) async fn outbox_woken(&self) {
+        self.inner.outbox.notified().await;
+    }
+
+    /// Fetch from the other mailboxes now.
+    pub fn wake_fetch(&self) {
+        self.inner.fetch.notify_one();
+    }
+
+    pub(crate) async fn fetch_woken(&self) {
+        self.inner.fetch.notified().await;
+    }
+
+    pub(crate) fn smtpd(&self) -> std::sync::MutexGuard<'_, smtpd::Listener> {
+        self.inner
+            .smtpd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The DNS resolver SPF, DKIM, DMARC and MX lookups use: the system's,
+    /// or Cloudflare's when the system's configuration cannot be read.
+    pub fn resolver(&self) -> Option<&mail_auth::MessageAuthenticator> {
+        self.inner
+            .resolver
+            .get_or_init(|| {
+                mail_auth::MessageAuthenticator::new_system_conf()
+                    .or_else(|_| mail_auth::MessageAuthenticator::new_cloudflare())
+                    .map_err(|error| tracing::warn!(%error, "mail: no DNS resolver"))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Tests: deliver mail "to other domains" to this host and port instead
+    /// of each domain's mail servers.
+    pub fn set_direct_override(&self, target: Option<(String, u16)>) {
+        *self
+            .inner
+            .direct_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = target;
+    }
+
+    pub(crate) fn direct_override(&self) -> Option<(String, u16)> {
+        self.inner
+            .direct_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Start what Mail runs in the background (after the database is ready).
+pub fn start(state: &AppState) {
+    outbox::spawn(state.clone());
+    fetch::spawn(state.clone());
+    let state = state.clone();
+    tokio::spawn(async move { smtpd::restart(&state).await });
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +290,9 @@ pub async fn set_smtp(state: &AppState, mut next: Smtp) -> AppResult<Smtp> {
     next.username = next.username.trim().to_string();
     if next.host.is_empty() {
         db::set_setting(&state.db, SMTP, "").await?;
+        if send_mode(&state.db).await != SendMode::Direct {
+            db::set_setting(&state.db, SEND_MODE, SendMode::Off.as_str()).await?;
+        }
         return Ok(Smtp::default());
     }
     if next.host.len() > 253
@@ -218,7 +328,139 @@ pub async fn set_smtp(state: &AppState, mut next: Smtp) -> AppResult<Smtp> {
     }
     let raw = serde_json::to_string(&next).map_err(|e| AppError::internal(e.to_string()))?;
     db::set_setting(&state.db, SMTP, &raw).await?;
+    db::set_setting(&state.db, SEND_MODE, SendMode::Relay.as_str()).await?;
     Ok(next)
+}
+
+/// How mail to other domains leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendMode {
+    /// It does not: mail stays between the server's own addresses.
+    Off,
+    /// Through the SMTP service in [`Smtp`].
+    Relay,
+    /// Straight to each domain's mail servers (needs outgoing port 25).
+    Direct,
+}
+
+impl SendMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SendMode::Off => "off",
+            SendMode::Relay => "relay",
+            SendMode::Direct => "direct",
+        }
+    }
+}
+
+pub async fn send_mode(pool: &SqlitePool) -> SendMode {
+    match db::get_setting(pool, SEND_MODE).await.as_deref() {
+        Some("direct") => SendMode::Direct,
+        Some("relay") if smtp(pool).await.is_some() => SendMode::Relay,
+        Some("relay" | "off") => SendMode::Off,
+        // Before there was a choice: the SMTP service when one is saved.
+        _ if smtp(pool).await.is_some() => SendMode::Relay,
+        _ => SendMode::Off,
+    }
+}
+
+pub async fn set_send_mode(pool: &SqlitePool, mode: SendMode) -> AppResult<()> {
+    if mode == SendMode::Relay && smtp(pool).await.is_none() {
+        return Err(AppError::bad_request("set up the SMTP service first"));
+    }
+    db::set_setting(pool, SEND_MODE, mode.as_str()).await
+}
+
+// ---------------------------------------------------------------------------
+// RAST's own mail server
+// ---------------------------------------------------------------------------
+
+/// RAST's own mail server: its name, and whether it takes mail in on port
+/// 25 ([`smtpd`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Server {
+    /// The server's name, such as `mail.example.com`: what it greets with,
+    /// what MX records point at and what its certificate is for. Empty =
+    /// `mail.<domain>`.
+    pub hostname: String,
+    /// Take mail in over SMTP.
+    pub receive: bool,
+    pub port: u16,
+    /// The address to listen on; empty = every address.
+    pub bind: String,
+    /// A certificate and key (PEM) for STARTTLS; empty = one RAST makes.
+    pub cert_path: String,
+    pub key_path: String,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            hostname: String::new(),
+            receive: false,
+            port: 25,
+            bind: String::new(),
+            cert_path: String::new(),
+            key_path: String::new(),
+        }
+    }
+}
+
+pub async fn server(pool: &SqlitePool) -> Server {
+    db::get_setting(pool, SERVER)
+        .await
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub async fn set_server(pool: &SqlitePool, mut next: Server) -> AppResult<Server> {
+    next.hostname = next
+        .hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !next.hostname.is_empty() && !valid_domain(&next.hostname) {
+        return Err(AppError::bad_request(
+            "enter the mail server's name, such as mail.example.com",
+        ));
+    }
+    next.bind = next.bind.trim().to_string();
+    if !next.bind.is_empty() && next.bind.parse::<std::net::IpAddr>().is_err() {
+        return Err(AppError::bad_request(
+            "enter an IP address to listen on, or leave it empty for all of them",
+        ));
+    }
+    next.cert_path = next.cert_path.trim().to_string();
+    next.key_path = next.key_path.trim().to_string();
+    if next.cert_path.is_empty() != next.key_path.is_empty() {
+        return Err(AppError::bad_request(
+            "enter both the certificate and the key file, or neither",
+        ));
+    }
+    for path in [&next.cert_path, &next.key_path] {
+        if !path.is_empty() && (!path.starts_with('/') || path.len() > 1024) {
+            return Err(AppError::bad_request(
+                "certificate and key files need full paths",
+            ));
+        }
+    }
+    let raw = serde_json::to_string(&next).map_err(|e| AppError::internal(e.to_string()))?;
+    db::set_setting(pool, SERVER, &raw).await?;
+    Ok(next)
+}
+
+/// The mail server's name: the one set, else `mail.<domain>`.
+pub async fn hostname(pool: &SqlitePool) -> String {
+    let set = server(pool).await.hostname;
+    if !set.is_empty() {
+        return set;
+    }
+    match domain(pool).await {
+        Some(domain) => format!("mail.{domain}"),
+        None => "localhost".to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,13 +496,39 @@ pub struct LastInbound {
     pub detail: String,
 }
 
+/// The ways mail comes in that remember their last message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    Worker,
+    Smtp,
+    Hook,
+}
+
+impl Way {
+    fn key(self) -> String {
+        match self {
+            Way::Worker => INBOUND_LAST.to_string(),
+            Way::Smtp => format!("{INBOUND_LAST}.smtp"),
+            Way::Hook => format!("{INBOUND_LAST}.hook"),
+        }
+    }
+}
+
 pub async fn last_inbound(pool: &SqlitePool) -> Option<LastInbound> {
-    db::get_setting(pool, INBOUND_LAST)
+    last_via(pool, Way::Worker).await
+}
+
+pub async fn last_via(pool: &SqlitePool, way: Way) -> Option<LastInbound> {
+    db::get_setting(pool, &way.key())
         .await
         .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
 pub async fn note_inbound(pool: &SqlitePool, to: &str, ok: bool, detail: &str) {
+    note_via(pool, Way::Worker, to, ok, detail).await;
+}
+
+pub async fn note_via(pool: &SqlitePool, way: Way, to: &str, ok: bool, detail: &str) {
     let last = LastInbound {
         at: db::now_ms(),
         to: to.chars().take(320).collect(),
@@ -268,8 +536,13 @@ pub async fn note_inbound(pool: &SqlitePool, to: &str, ok: bool, detail: &str) {
         detail: detail.chars().take(300).collect(),
     };
     if let Ok(raw) = serde_json::to_string(&last) {
-        let _ = db::set_setting(pool, INBOUND_LAST, &raw).await;
+        let _ = db::set_setting(pool, &way.key(), &raw).await;
     }
+}
+
+/// The enabled address mail for `full` goes to, if it is one of ours.
+pub async fn recipient(pool: &SqlitePool, full: &str) -> AppResult<Option<Address>> {
+    Ok(find(pool, full).await?.filter(|address| address.enabled))
 }
 
 // ---------------------------------------------------------------------------

@@ -571,7 +571,7 @@ async function mountMail(ctx: AppContext): Promise<void> {
       if (filled || !article.classList.contains("is-open")) return;
       filled = true;
       const parts: Node[] = [];
-      if (m.direction === "out" && m.status === "sending") parts.push(h("div", { class: "mail-status is-busy small" }, h("span", { class: "spinner" }), "Sending…"));
+      if (m.direction === "out" && m.status === "sending") parts.push(h("div", { class: "mail-status is-busy small" }, h("span", { class: "spinner" }), m.statusDetail ? `Sending… ${m.statusDetail}` : "Sending…"));
       if (m.status === "failed")
         parts.push(
           h("div", { class: "mail-status is-failed small" }, iconSvg("warning", 14), h("span", {}, `Not sent: ${m.statusDetail}`),

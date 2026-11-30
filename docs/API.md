@@ -273,11 +273,21 @@ domain; shared addresses go to accounts and groups. Setup:
 | POST | `/api/mail/messages/{id}/retry` | send a failed message again |
 | POST · DELETE | `/api/mail/drafts` · `/api/mail/drafts/{id}` | keep the compose window (`draftId` updates) · throw a draft away |
 | POST · DELETE | `/api/mail/uploads?name=` · `/api/mail/uploads/{token}` | a file for the compose window (raw body, `Content-Type`) → `{token, name, type, size}` |
-| GET | `/api/mail/admin` | admin: domain, SMTP (no password), receiving (Worker address, code, last mail), every address with holders and message counts |
-| PUT | `/api/mail/admin/domain` · `/api/mail/admin/smtp` | admin: `{domain}` · `{host, port, security:"tls"\|"starttls"\|"none", username, password}` (empty host turns sending off; empty password keeps it) |
-| POST | `/api/mail/admin/smtp/test` | admin: `{to?}` → `{ok, detail}` |
+| GET | `/api/mail/admin` | admin: domain, `sending` (`mode`: `off`\|`relay`\|`direct`, `queue`), `dkim`, `server` (settings, listener status, last mail, helper), `fetch` (IMAP mailboxes, no passwords), `hook`, SMTP (no password), receiving (Worker address, code, last mail), every address with holders and message counts |
+| PUT | `/api/mail/admin/domain` · `/api/mail/admin/smtp` | admin: `{domain}` · `{host, port, security:"tls"\|"starttls"\|"none", username, password}` (saving chooses the SMTP service for sending; empty host turns it off; empty password keeps it) |
+| PUT | `/api/mail/admin/sending` | admin: `{mode:"off"\|"relay"\|"direct"}`; `direct` makes a DKIM key when there is none |
+| POST | `/api/mail/admin/sending/test` (also `/smtp/test`) | admin: `{to?}`: signs in to the SMTP service or checks outgoing port 25, then sends a test to `to` → `{ok, detail}` |
+| POST | `/api/mail/admin/queue/{id}/now` · `/cancel` | admin: try a waiting message now, or stop trying |
+| POST | `/api/mail/admin/dkim` | admin: a new DKIM key for the domain |
+| GET | `/api/mail/admin/dns` | admin: `{domain, hostname, resolver, records:[{kind, name, value, purpose, found, state:"ok"\|"missing"\|"different"\|"info", note}]}` |
+| PUT | `/api/mail/admin/server` | admin: RAST's SMTP server `{hostname, receive, port, bind, certPath, keyPath}`; restarts the listener |
+| POST | `/api/mail/admin/server/port` | admin: allow ports below 1024 through the terminal helper (RAST restarts) |
+| POST · PUT · DELETE | `/api/mail/admin/fetch[/{id}]` | admin: IMAP mailboxes `{host, port, security, username, password, folder, addressId, keepCopy, enabled, existing}` |
+| POST | `/api/mail/admin/fetch/test` · `/fetch/{id}/check` | admin: sign in without saving (`{…, id?}` → `{ok, detail}`) · fetch now (→ the mailbox) |
+| POST | `/api/mail/admin/hook/key` | admin: a new webhook key → `{key, url}`, shown once |
 | POST | `/api/mail/admin/inbound/secret` | admin: a new secret for the Worker, shown once |
 | POST · PUT · DELETE | `/api/mail/admin/addresses[/{id}]` | admin: `{localPart, displayName, members:[{kind:"user"\|"group", id}]}`; PUT also takes `enabled`; DELETE removes a shared address (or one whose account is gone) with its mail |
+| POST | `/api/mail/inbound/hook/{key}` | **public**, for mail services: a raw message (`message/rfc822`), multipart or urlencoded form (Mailgun `body-mime`, SendGrid `email` + `envelope`) or JSON (Postmark `RawEmail`); `?to=` names the recipient when the body does not; `401` for a wrong key, `200 {delivered}` otherwise |
 | POST | `/api/mail/inbound` | **public**, for the Cloudflare Email Worker: raw message body with `x-rast-mail-from`, `x-rast-mail-to`, `x-rast-mail-time`, `x-rast-mail-signature` (HMAC-SHA256 of `time\nfrom\nto\n` + body); 404 for an unknown address |
 
 ## Resource monitor

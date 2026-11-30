@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=27).collect::<Vec<i64>>(),
-        "0004 to 0027 are the new migrations"
+        (1..=28).collect::<Vec<i64>>(),
+        "0004 to 0028 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -4789,4 +4789,391 @@ async fn mail_to_other_domains_goes_out_over_smtp() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(status, "sent");
+}
+
+/// Talk SMTP: the greeting, then one reply per command (a whole multi-line
+/// reply each).
+async fn smtp_talk(port: u16, commands: &[&str]) -> Vec<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut replies = Vec::new();
+    async fn reply(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    ) -> String {
+        let mut text = String::new();
+        loop {
+            let Ok(Some(line)) = lines.next_line().await else {
+                return text;
+            };
+            text.push_str(&line);
+            text.push('\n');
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return text;
+            }
+        }
+    }
+    replies.push(reply(&mut lines).await);
+    for command in commands {
+        write
+            .write_all(format!("{command}\r\n").as_bytes())
+            .await
+            .unwrap();
+        replies.push(reply(&mut lines).await);
+    }
+    replies
+}
+
+async fn mail_setup(server: &TestServer) -> Session {
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("dana", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/domain",
+            Some(json!({"domain": "lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    admin
+}
+
+async fn wait_for_status(server: &TestServer, id: i64, not: &str) -> (String, String) {
+    let mut found = (String::new(), String::new());
+    for _ in 0..200 {
+        found = sqlx::query_as("SELECT status, status_detail FROM mail_messages WHERE id = ?")
+            .bind(id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        if found.0 != not {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    found
+}
+
+#[tokio::test]
+async fn mail_server_takes_mail_for_its_own_addresses_only() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["server"]["status"]["running"], true, "{body}");
+    assert_eq!(body["server"]["status"]["tls"], true, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+    assert_ne!(port, 0);
+
+    let message = "From: Sari <sari@sender.invalid>\r\nTo: dana@lufria.tech\r\nSubject: Over SMTP\r\nMessage-ID: <smtp-1@sender.invalid>\r\n\r\nHello Dana\r\n..dot line\r\n.";
+    let replies = smtp_talk(
+        port,
+        &[
+            "EHLO sender.invalid",
+            "MAIL FROM:<sari@sender.invalid> SIZE=200",
+            "RCPT TO:<nobody@lufria.tech>",
+            "RCPT TO:<someone@gmail.com>",
+            "RCPT TO:<Dana@Lufria.tech>",
+            "DATA",
+            message,
+            "QUIT",
+        ],
+    )
+    .await;
+    assert!(
+        replies[0].starts_with("220 mail.lufria.tech"),
+        "{replies:?}"
+    );
+    assert!(
+        replies[1].contains("STARTTLS") && replies[1].contains("SIZE"),
+        "{replies:?}"
+    );
+    assert!(replies[2].starts_with("250"), "{replies:?}");
+    assert!(replies[3].starts_with("550 5.1.1"), "{replies:?}");
+    assert!(
+        replies[4].starts_with("550 5.7.1"),
+        "never a relay: {replies:?}"
+    );
+    assert!(replies[5].starts_with("250"), "{replies:?}");
+    assert!(replies[6].starts_with("354"), "{replies:?}");
+    assert!(replies[7].starts_with("250 2.0.0"), "{replies:?}");
+    assert!(replies[8].starts_with("221"), "{replies:?}");
+
+    // Over STARTTLS too, with the certificate RAST made for itself.
+    let tls = lettre::transport::smtp::client::TlsParameters::builder("mail.lufria.tech".into())
+        .dangerous_accept_invalid_certs(true)
+        .build_rustls()
+        .unwrap();
+    let mailer =
+        lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(port)
+            .tls(lettre::transport::smtp::client::Tls::Required(tls))
+            .build();
+    let email = lettre::Message::builder()
+        .from("Rina <rina@sender.invalid>".parse().unwrap())
+        .to("dana@lufria.tech".parse().unwrap())
+        .subject("Over TLS")
+        .body("Hi again".to_string())
+        .unwrap();
+    use lettre::AsyncTransport;
+    mailer.send(email).await.expect("sent over STARTTLS");
+
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT m.subject, m.folder, m.file FROM mail_messages m
+           JOIN mail_addresses a ON a.id = m.address_id
+         WHERE a.address = 'dana@lufria.tech' ORDER BY m.id",
+    )
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "Over SMTP");
+    assert_eq!(rows[0].1, "inbox");
+    assert_eq!(rows[1].0, "Over TLS");
+    let raw = std::fs::read_to_string(server.state.config.data_dir.join("mail").join(&rows[0].2))
+        .unwrap();
+    assert!(
+        raw.starts_with("Authentication-Results: mail.lufria.tech"),
+        "{raw}"
+    );
+    assert!(raw.contains("Received: from sender.invalid"), "{raw}");
+    assert!(raw.contains("with ESMTP id"), "{raw}");
+    assert!(
+        raw.contains("\r\n.dot line\r\n"),
+        "dots are unstuffed: {raw}"
+    );
+    let raw = std::fs::read_to_string(server.state.config.data_dir.join("mail").join(&rows[1].2))
+        .unwrap();
+    assert!(raw.contains("with ESMTPS id"), "{raw}");
+
+    // Turning it off stops it.
+    let (_, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": false, "port": 0})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(body["server"]["status"]["running"], false, "{body}");
+}
+
+#[tokio::test]
+async fn mail_goes_straight_to_other_servers_signed_and_retries_through_a_queue() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/sending",
+            Some(json!({"mode": "direct"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sending"]["mode"], "direct");
+    let record = body["dkim"]["recordValue"].as_str().unwrap().to_string();
+    assert!(record.starts_with("v=DKIM1; k=rsa; p=MIIB"), "{record}");
+
+    let (port, smtp) = fake_smtp().await;
+    server
+        .state
+        .mail
+        .set_direct_override(Some(("127.0.0.1".into(), port)));
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, admin.headers())
+        .await;
+    assert_eq!(body["sending"], true);
+    let from = body["addresses"][0]["id"].as_i64().unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(json!({"from": from, "to": ["sari@example.com"], "subject": "Direct", "text": "Hi"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_i64().unwrap();
+    let (commands, data) = tokio::time::timeout(std::time::Duration::from_secs(20), smtp)
+        .await
+        .expect("the message reached the other server")
+        .unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.to_ascii_uppercase().starts_with("EHLO MAIL.LUFRIA.TECH")),
+        "{commands:?}"
+    );
+    assert!(
+        data.starts_with("DKIM-Signature: v=1; a=rsa-sha256;"),
+        "{data}"
+    );
+    assert!(data.contains("d=lufria.tech"), "{data}");
+    assert_eq!(wait_for_status(&server, id, "sending").await.0, "sent");
+
+    // A server that refuses for good: the message fails and says why.
+    let (_, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    let own = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+    server
+        .state
+        .mail
+        .set_direct_override(Some(("127.0.0.1".into(), own)));
+    let (_, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/send",
+            Some(json!({"from": from, "to": ["x@elsewhere.test"], "subject": "Refused", "text": "Hi"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    let id = body["id"].as_i64().unwrap();
+    let (status, detail) = wait_for_status(&server, id, "sending").await;
+    assert_eq!(status, "failed");
+    assert!(detail.contains("Relaying denied"), "{detail}");
+    let (_, _, body) = server
+        .request("GET", "/api/mail/admin", None, admin.headers())
+        .await;
+    assert_eq!(body["sending"]["queue"]["waiting"], 0, "{body}");
+    assert_eq!(
+        body["sending"]["queue"]["items"][0]["status"], "failed",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn mail_services_post_to_a_webhook_with_a_key() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/hook/key",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let key = body["key"].as_str().unwrap().to_string();
+    let raw = b"From: Mailgun Test <t@sender.invalid>\r\nTo: dana@lufria.tech\r\nSubject: Via hook\r\nMessage-ID: <hook-1@sender.invalid>\r\n\r\nHi\r\n";
+    let (status, _) = server
+        .request_raw(
+            "POST",
+            "/api/mail/inbound/hook/not-the-key",
+            raw.to_vec(),
+            "message/rfc822",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, bytes) = server
+        .request_raw(
+            "POST",
+            &format!("/api/mail/inbound/hook/{key}?to=dana@lufria.tech"),
+            raw.to_vec(),
+            "message/rfc822",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(answer["delivered"], 1);
+    // Postmark's JSON, and a recipient the server does not have.
+    let postmark = json!({
+        "OriginalRecipient": "dana@lufria.tech",
+        "RawEmail": "From: p@sender.invalid\r\nTo: dana@lufria.tech\r\nSubject: Postmark\r\n\r\nHi\r\n",
+    });
+    let (_, bytes) = server
+        .request_raw(
+            "POST",
+            &format!("/api/mail/inbound/hook/{key}"),
+            serde_json::to_vec(&postmark).unwrap(),
+            "application/json",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["delivered"],
+        1
+    );
+    let (status, bytes) = server
+        .request_raw(
+            "POST",
+            &format!("/api/mail/inbound/hook/{key}?to=nobody@lufria.tech"),
+            raw.to_vec(),
+            "message/rfc822",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["delivered"],
+        0
+    );
+    let subjects: Vec<String> = sqlx::query_scalar(
+        "SELECT m.subject FROM mail_messages m JOIN mail_addresses a ON a.id = m.address_id
+         WHERE a.address = 'dana@lufria.tech' ORDER BY m.id",
+    )
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(subjects, vec!["Via hook", "Postmark"]);
+
+    // IMAP mailboxes: a sign-in test that cannot connect says so.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/fetch/test",
+            Some(json!({"host": "127.0.0.1", "port": port, "security": "none", "username": "me", "password": "pw"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/fetch",
+            Some(json!({"host": "imap.example.com", "username": "me", "password": "pw", "enabled": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetch"][0]["port"], 993, "{body}");
+    assert!(body["fetch"][0].get("password").is_none());
+    let id = body["fetch"][0]["id"].as_i64().unwrap();
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            &format!("/api/mail/admin/fetch/{id}"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetch"].as_array().unwrap().len(), 0);
 }

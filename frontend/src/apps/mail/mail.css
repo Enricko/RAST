@@ -869,7 +869,7 @@ select.mail-compose-input {
 
 .mail-tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 12px;
 }
 
@@ -1104,4 +1104,175 @@ select.mail-compose-input {
 
 .mail-pick-item .faint {
   margin-left: auto;
+}
+
+/* Receiving ways, mailboxes and the sending queue: one row each. */
+.mail-ways,
+.mail-queue {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.mail-way,
+.mail-queue-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mail-queue-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
+}
+
+.mail-way:last-child,
+.mail-queue-row:last-child {
+  border-bottom: 0;
+}
+
+.mail-way .mail-tile-icon {
+  grid-row: auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+}
+
+.mail-way.is-off .mail-tile-icon {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text-dim);
+}
+
+.mail-way.is-warn .mail-tile-icon {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.mail-way-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mail-way-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-way-status,
+.mail-queue-state {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+
+.mail-way.is-ok .mail-way-status {
+  color: var(--ok);
+}
+
+.mail-way.is-warn .mail-way-status,
+.mail-queue-row.is-failed .mail-queue-state {
+  color: var(--danger);
+}
+
+.mail-advanced summary {
+  cursor: pointer;
+  color: var(--text-dim);
+}
+
+.mail-advanced[open] summary {
+  margin-bottom: 10px;
+}
+
+.mail-server-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.mail-server-status:empty {
+  display: none;
+}
+
+.mail-test .small {
+  align-self: center;
+}
+
+/* DNS records */
+.mail-dns {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mail-dns-row {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.mail-dns-state {
+  display: inline-flex;
+  align-items: center;
+  align-self: start;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text-dim);
+}
+
+.mail-dns-state.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.mail-dns-state.is-missing,
+.mail-dns-state.is-different {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.mail-dns-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mail-dns-main .code-value {
+  max-width: 100%;
+}
+
+.mail-dns-main .code-value code {
+  overflow-wrap: anywhere;
+}
+
+.mail-dns-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.mail-dns-kind {
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.mail-dns-head code {
+  overflow-wrap: anywhere;
 }

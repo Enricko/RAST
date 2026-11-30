@@ -126,22 +126,28 @@ pub async fn receive(state: &AppState, posted: Posted<'_>) -> AppResult<i64> {
         super::note_inbound(&state.db, posted.to, false, "the address is turned off").await;
         return Err(AppError::NotFound("no such address"));
     }
-    let id = deliver(state, &address, posted.body, Some(posted.from)).await?;
+    let id = deliver(state, &address, posted.body, Some(posted.from), None).await?;
     super::note_inbound(&state.db, &address.address, true, "").await;
     Ok(id)
 }
 
 /// Put a message in an address's inbox (or spam), tell its holders.
+/// `auth` is the DMARC verdict ("pass", "fail" or "") when the way it came
+/// in checked it; otherwise Cloudflare's Authentication-Results counts.
 pub async fn deliver(
     state: &AppState,
     address: &super::Address,
     raw: &[u8],
     envelope_from: Option<&str>,
+    auth: Option<&str>,
 ) -> AppResult<i64> {
     if raw.len() > super::MAX_MESSAGE {
         return Err(AppError::PayloadTooLarge("message too large"));
     }
     let mut parsed = store::parse(raw);
+    if let Some(verdict) = auth {
+        parsed.auth = verdict.to_string();
+    }
     if parsed.from.address.is_empty() {
         parsed.from.address = envelope_from.unwrap_or_default().to_string();
     }

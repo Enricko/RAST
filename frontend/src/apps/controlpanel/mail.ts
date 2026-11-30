@@ -1,7 +1,9 @@
-// Control Panel → Mail: the mail domain, receiving (the Cloudflare Email
-// Worker), sending (Cloudflare Email Sending or another SMTP server) and
-// the addresses: one per account by itself, shared ones for accounts and
-// groups.
+// Control Panel → Mail: the mail domain; the ways mail comes in (Cloudflare
+// Email Routing, RAST's own SMTP server, mailboxes elsewhere over IMAP, a
+// mail service's webhook); how it leaves (Cloudflare Email Sending, an SMTP
+// service, or straight to other servers with DKIM); the DNS records all of
+// it needs; and the addresses: one per account by itself, shared ones for
+// accounts and groups.
 
 import "../mail/mail.css";
 
@@ -32,19 +34,126 @@ interface AdminAddress {
   members: Member[];
 }
 
+interface Last {
+  at: number;
+  to: string;
+  ok: boolean;
+  detail: string;
+}
+
+type Security = "tls" | "starttls" | "none";
+
+interface QueueItem {
+  id: number;
+  messageId: number;
+  domain: string;
+  recipients: string[];
+  attempts: number;
+  nextAt: number;
+  status: "queued" | "working" | "failed" | "sent";
+  detail: string;
+  createdAt: number;
+  subject: string;
+}
+
+interface ServerSettings {
+  hostname: string;
+  receive: boolean;
+  port: number;
+  bind: string;
+  certPath: string;
+  keyPath: string;
+}
+
+interface FetchAccount {
+  id: number;
+  addressId: number | null;
+  address: string | null;
+  host: string;
+  port: number;
+  security: Security;
+  username: string;
+  folder: string;
+  keepCopy: boolean;
+  enabled: boolean;
+  fetched: number;
+  lastCheck: number | null;
+  lastOk: number | null;
+  lastError: string;
+}
+
+interface DnsRecord {
+  kind: string;
+  name: string;
+  value: string;
+  purpose: string;
+  found: string[];
+  state: "ok" | "missing" | "different" | "info";
+  note: string;
+}
+
 interface MailAdmin {
   domain: string | null;
   suggestedDomain: string | null;
-  smtp: { host: string; port: number; security: "tls" | "starttls" | "none"; username: string; hasPassword: boolean; cloudflare: boolean } | null;
-  cloudflareSmtp: { host: string; port: number; security: "tls"; username: string };
-  inbound: {
-    url: string | null;
-    secretSet: boolean;
-    last: { at: number; to: string; ok: boolean; detail: string } | null;
-    worker: string;
+  sending: { mode: "off" | "relay" | "direct"; queue: { waiting: number; items: QueueItem[] } };
+  dkim: { selector: string; recordName: string; recordValue: string; createdAt: number } | null;
+  server: {
+    hostname: string;
+    settings: ServerSettings;
+    status: { running: boolean; port: number; tls: boolean; detail: string };
+    last: Last | null;
+    helper: boolean;
+    allowCommands: string;
   };
+  fetch: FetchAccount[];
+  hook: { keySet: boolean; last: Last | null; publicUrl: boolean };
+  smtp: { host: string; port: number; security: Security; username: string; hasPassword: boolean; cloudflare: boolean } | null;
+  cloudflareSmtp: { host: string; port: number; security: "tls"; username: string };
+  inbound: { url: string | null; secretSet: boolean; last: Last | null; worker: string };
   addresses: AdminAddress[];
 }
+
+interface Preset {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  security: Security;
+  user?: string;
+  hint: string;
+}
+
+/** SMTP services mail can leave through. */
+const SMTP_PRESETS: Preset[] = [
+  { id: "gmail", label: "Gmail / Google Workspace", host: "smtp.gmail.com", port: 587, security: "starttls", hint: "User name: the Gmail address. Password: an app password." },
+  { id: "microsoft", label: "Microsoft 365 / Outlook", host: "smtp.office365.com", port: 587, security: "starttls", hint: "User name: the mailbox address." },
+  { id: "ses", label: "Amazon SES", host: "email-smtp.us-east-1.amazonaws.com", port: 587, security: "starttls", hint: "SMTP credentials from SES. Put your region in the server name." },
+  { id: "mailgun", label: "Mailgun", host: "smtp.mailgun.org", port: 587, security: "starttls", hint: "User name: an SMTP login such as postmaster@your domain." },
+  { id: "sendgrid", label: "SendGrid", host: "smtp.sendgrid.net", port: 587, security: "starttls", user: "apikey", hint: "Password: a SendGrid API key." },
+  { id: "brevo", label: "Brevo", host: "smtp-relay.brevo.com", port: 587, security: "starttls", hint: "User name and password: Brevo's SMTP login and key." },
+  { id: "postmark", label: "Postmark", host: "smtp.postmarkapp.com", port: 587, security: "starttls", hint: "User name and password: the server API token." },
+  { id: "resend", label: "Resend", host: "smtp.resend.com", port: 465, security: "tls", user: "resend", hint: "Password: a Resend API key." },
+  { id: "zoho", label: "Zoho Mail", host: "smtp.zoho.com", port: 465, security: "tls", hint: "User name: the Zoho address." },
+  { id: "other", label: "Another SMTP server", host: "", port: 587, security: "starttls", hint: "" },
+];
+
+/** Mailboxes mail can be fetched from. */
+const IMAP_PRESETS: Preset[] = [
+  { id: "gmail", label: "Gmail / Google Workspace", host: "imap.gmail.com", port: 993, security: "tls", hint: "Password: an app password." },
+  { id: "microsoft", label: "Microsoft 365 / Outlook", host: "outlook.office365.com", port: 993, security: "tls", hint: "" },
+  { id: "zoho", label: "Zoho Mail", host: "imap.zoho.com", port: 993, security: "tls", hint: "" },
+  { id: "yahoo", label: "Yahoo Mail", host: "imap.mail.yahoo.com", port: 993, security: "tls", hint: "Password: an app password." },
+  { id: "icloud", label: "iCloud Mail", host: "imap.mail.me.com", port: 993, security: "tls", hint: "Password: an app-specific password." },
+  { id: "other", label: "Another IMAP server (cPanel, hosting, …)", host: "", port: 993, security: "tls", hint: "" },
+];
+
+const SECURITY_OPTIONS: Array<[Security, string]> = [
+  ["tls", "TLS"],
+  ["starttls", "STARTTLS"],
+  ["none", "None"],
+];
+
+type TileState = "ok" | "off" | "warn";
 
 export async function renderMailTab(tab: TabRenderContext): Promise<(() => void) | void> {
   const { ctx, host, actions } = tab;
@@ -76,41 +185,109 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     }
   }
 
-  // ---- Tiles --------------------------------------------------------------
-  function tile(icon: string, label: string, value: string, state: "ok" | "off" | "warn", action: string, onClick: () => void): HTMLElement {
+  // ---- Small pieces ---------------------------------------------------------
+  const field = (label: string, input: HTMLElement, hint?: string | HTMLElement): HTMLElement =>
+    h("label", { class: "field" }, h("span", { class: "field-label" }, label), input, hint ? h("span", { class: "field-hint" }, hint) : null);
+  const input = (attrs: Record<string, unknown>): HTMLInputElement => h("input", { class: "input", type: "text", spellcheck: false, autocomplete: "off", ...attrs }) as HTMLInputElement;
+  const select = <T extends string>(options: Array<[T, string]>, value: T): HTMLSelectElement =>
+    h("select", { class: "input" }, ...options.map(([v, label]) => h("option", { value: v, selected: v === value }, label))) as HTMLSelectElement;
+  const note = (text: string, tone: "muted" | "ok" | "warn" = "muted"): HTMLElement => h("p", { class: `small ${tone === "muted" ? "muted" : tone === "ok" ? "mail-ok" : "mail-warn"}` }, text);
+  const lastLine = (last: Last | null, what: string): HTMLElement | null =>
+    last ? note(last.ok ? `Last ${what}: ${relativeTime(last.at)} for ${last.to}.` : `Last refused: ${last.to || "?"} (${last.detail}), ${relativeTime(last.at)}.`, last.ok ? "muted" : "warn") : null;
+  const codeBlock = (text: string, label: string): HTMLElement => h("div", { class: "mail-code" }, h("pre", {}, text), copyButton(text, label));
+  const step = (n: number, title: string, body: Node): HTMLElement => h("li", { class: "mail-step" }, h("span", { class: "mail-step-n" }, String(n)), h("div", {}, h("strong", {}, title), body));
+  const stepBody = (...children: Array<Node | string | null>): HTMLElement => h("div", { class: "mail-step-body" }, ...children);
+  const hint = (text: string): HTMLElement => h("span", { class: "small muted" }, text);
+
+  // ---- Tiles ----------------------------------------------------------------
+  function tile(icon: string, label: string, value: string, state: TileState, action: string, onClick: () => void): HTMLElement {
     return h(
       "section",
       { class: `mail-tile is-${state}` },
       h("span", { class: "mail-tile-icon" }, iconSvg(icon, 20)),
       h("span", { class: "mail-tile-label small muted" }, label),
-      h("strong", { class: "mail-tile-value" }, value),
+      h("strong", { class: "mail-tile-value", title: value }, value),
       h("button", { class: "btn btn-sm", type: "button", onClick }, action),
     );
+  }
+
+  interface Way {
+    id: "worker" | "server" | "fetch" | "hook";
+    icon: string;
+    name: string;
+    about: string;
+    on: boolean;
+    status: string;
+    state: TileState;
+    open: () => void;
+  }
+
+  function ways(v: MailAdmin): Way[] {
+    const worker = v.inbound;
+    const server = v.server;
+    const fetchOn = v.fetch.filter((f) => f.enabled);
+    const fetchErrors = fetchOn.filter((f) => f.lastError);
+    const lastText = (last: Last | null, waiting: string): [string, TileState] =>
+      last ? (last.ok ? [`Mail ${relativeTime(last.at)}`, "ok"] : [`Refused mail ${relativeTime(last.at)}`, "warn"]) : [waiting, "warn"];
+    const [workerStatus, workerState] = worker.secretSet ? lastText(worker.last, "Waiting for mail") : ["Off", "off" as TileState];
+    const [serverStatus, serverState]: [string, TileState] = !server.settings.receive
+      ? ["Off", "off"]
+      : server.status.running
+        ? [`Port ${server.status.port}${server.last ? ` · mail ${relativeTime(server.last.at)}` : ""}`, "ok"]
+        : ["Not running", "warn"];
+    const [hookStatus, hookState] = v.hook.keySet ? lastText(v.hook.last, "Waiting for mail") : ["Off", "off" as TileState];
+    return [
+      { id: "worker", icon: "inbox", name: "Cloudflare Email Routing", about: "Free; needs the domain's DNS on Cloudflare.", on: worker.secretSet, status: workerStatus, state: workerState, open: () => workerDialog() },
+      { id: "server", icon: "monitor", name: "This server", about: "Needs a public IP address with port 25 open.", on: server.settings.receive, status: serverStatus, state: serverState, open: () => serverDialog() },
+      {
+        id: "fetch",
+        icon: "download",
+        name: "Mailboxes elsewhere (IMAP)",
+        about: "Fetches from a hosting provider, Gmail, Outlook, …",
+        on: fetchOn.length > 0,
+        status: fetchOn.length ? `${fetchOn.length} mailbox${fetchOn.length === 1 ? "" : "es"}${fetchErrors.length ? ` · ${fetchErrors.length} failing` : ""}` : "Off",
+        state: fetchOn.length ? (fetchErrors.length ? "warn" : "ok") : "off",
+        open: () => fetchDialog(),
+      },
+      { id: "hook", icon: "link", name: "Mail service webhook", about: "Mailgun, SendGrid, Postmark, …", on: v.hook.keySet, status: hookStatus, state: hookState, open: () => hookDialog() },
+    ];
   }
 
   function render(): void {
     if (!view) return;
     const v = view;
-    const last = v.inbound.last;
-    const receiving = !v.inbound.secretSet
-      ? { value: "Off", state: "off" as const }
-      : last
-        ? { value: last.ok ? `On · mail ${relativeTime(last.at)}` : `Refused mail ${relativeTime(last.at)}`, state: last.ok ? ("ok" as const) : ("warn" as const) }
-        : { value: "Waiting for mail", state: "warn" as const };
-    const sending = v.smtp ? { value: v.smtp.cloudflare ? "Cloudflare" : v.smtp.host, state: "ok" as const } : { value: "On this server only", state: "off" as const };
+    const on = ways(v).filter((w) => w.on);
+    const short = (w: Way): string => (w.id === "worker" ? "Cloudflare" : w.id === "server" ? "This server" : w.id === "fetch" ? "IMAP" : "Webhook");
+    const receiving: [string, TileState] = on.length
+      ? [on.length === 1 ? short(on[0]!) : `${on.length} ways`, on.some((w) => w.state === "warn") ? "warn" : "ok"]
+      : ["Off", "off"];
+    const queue = v.sending.queue;
+    const failing = queue.items.filter((i) => i.status === "failed").length;
+    const sendingName = v.sending.mode === "direct" ? "This server" : v.sending.mode === "relay" ? (v.smtp?.cloudflare ? "Cloudflare" : (v.smtp?.host ?? "SMTP")) : "On this server only";
+    const sending: [string, TileState] = [
+      queue.waiting ? `${sendingName} · ${queue.waiting} waiting` : sendingName,
+      v.sending.mode === "off" ? "off" : failing || queue.waiting ? "warn" : "ok",
+    ];
     const tiles = h(
       "div",
       { class: "mail-tiles" },
       tile("mail", "Domain", v.domain ?? "Not set", v.domain ? "ok" : "off", v.domain ? "Change" : "Set domain", () => void editDomain()),
-      tile("inbox", "Receiving", receiving.value, receiving.state, "Set up", () => receivingDialog()),
-      tile("send", "Sending", sending.value, sending.state, "Set up", () => sendingDialog()),
+      tile("inbox", "Receiving", receiving[0], v.domain ? receiving[1] : "off", "Set up", () => receivingDialog()),
+      tile("send", "Sending", sending[0], v.domain ? sending[1] : "off", "Set up", () => sendingDialog()),
+      tile("network", "DNS records", v.domain ? "MX · SPF · DKIM" : "Set the domain first", v.domain ? "ok" : "off", "Check", () => dnsDialog()),
     );
     const blocks: HTMLElement[] = [tiles];
     if (v.domain) blocks.push(addressesCard(v));
     content.replaceChildren(...blocks);
   }
 
-  // ---- Domain -------------------------------------------------------------
+  function needDomain(): boolean {
+    if (view?.domain) return true;
+    ctx.toast.error("Set the mail domain first.");
+    return false;
+  }
+
+  // ---- Domain ---------------------------------------------------------------
   async function editDomain(): Promise<void> {
     const v = view;
     if (!v) return;
@@ -127,27 +304,55 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     await call(() => ctx.api.put<MailAdmin>("/api/mail/admin/domain", { domain: value.trim() }), "Every account now has an address on this domain.");
   }
 
-  // ---- Receiving ----------------------------------------------------------
+  // ---- Receiving: the ways --------------------------------------------------
   function receivingDialog(): void {
     const v = view;
+    if (!v || !needDomain()) return;
+    let close: () => void = () => undefined;
+    const list = h(
+      "div",
+      { class: "mail-ways" },
+      ...ways(v).map((way) =>
+        h(
+          "div",
+          { class: `mail-way is-${way.state}` },
+          h("span", { class: "mail-tile-icon" }, iconSvg(way.icon, 18)),
+          h("div", { class: "mail-way-text" }, h("strong", {}, way.name), h("span", { class: "small muted" }, way.about)),
+          h("span", { class: "mail-way-status small" }, way.status),
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              onClick: () => {
+                close();
+                way.open();
+              },
+            },
+            way.on ? "Manage" : "Set up",
+          ),
+        ),
+      ),
+    );
+    const body = h("div", { class: "mail-setup" }, note(`Mail for ${v.domain} can come in any of these ways, side by side. Mail between the server's own addresses always stays here.`), list);
+    close = modal({ title: "Receiving mail", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
+  }
+
+  function workerDialog(): void {
+    const v = view;
     if (!v) return;
-    const secretHost = h("div", { class: "mail-step-body" });
+    const secretHost = stepBody();
     const showSecret = (secret: string | null): void => {
       secretHost.replaceChildren(
         secret
-          ? h("div", { class: "mail-secret" }, codeValue(secret, { copyLabel: "Copy secret" }), h("span", { class: "small muted" }, "Shown once: paste it into the Worker now."))
-          : h("span", { class: "small muted" }, v.inbound.secretSet ? "A secret is set." : "Make a secret for the Worker."),
+          ? h("div", { class: "mail-secret" }, codeValue(secret, { copyLabel: "Copy secret" }), hint("Shown once: paste it into the Worker now."))
+          : hint(v.inbound.secretSet ? "A secret is set." : "Make a secret for the Worker."),
         h("button", { class: "btn btn-sm", type: "button", onClick: () => void newSecret() }, v.inbound.secretSet || secret ? "Make a new secret" : "Make a secret"),
       );
     };
     const newSecret = async (): Promise<void> => {
       if (v.inbound.secretSet) {
-        const ok = await confirmDialog({
-          title: "Make a new secret",
-          message: "Mail stops arriving until the Worker has the new secret.",
-          confirmLabel: "Make a new secret",
-          within: ctx.root,
-        });
+        const ok = await confirmDialog({ title: "Make a new secret", message: "Mail stops arriving until the Worker has the new secret.", confirmLabel: "Make a new secret", within: ctx.root });
         if (!ok) return;
       }
       try {
@@ -160,121 +365,238 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
       }
     };
     showSecret(null);
-    const step = (n: number, title: string, body: Node): HTMLElement =>
-      h("li", { class: "mail-step" }, h("span", { class: "mail-step-n" }, String(n)), h("div", {}, h("strong", {}, title), body));
-    const last = v.inbound.last;
     const body = h(
       "div",
       { class: "mail-setup" },
-      h("p", { class: "muted small" }, `Cloudflare Email Routing receives mail for ${v.domain ?? "the domain"} and a small Worker passes it to RAST.`),
+      note(`Cloudflare Email Routing receives mail for ${v.domain} and a small Worker passes it to RAST. The domain's DNS must be on Cloudflare.`),
       h(
         "ol",
         { class: "mail-steps" },
         step(1, "Secret", secretHost),
-        step(
-          2,
-          "Worker",
-          h(
-            "div",
-            { class: "mail-step-body" },
-            h("span", { class: "small muted" }, "Cloudflare → Workers & Pages → Create → Worker. Paste this code and deploy."),
-            h("div", { class: "mail-code" }, h("pre", {}, v.inbound.worker), copyButton(v.inbound.worker, "Copy code")),
-          ),
-        ),
+        step(2, "Worker", stepBody(hint("Cloudflare → Workers & Pages → Create → Worker. Paste this code and deploy."), codeBlock(v.inbound.worker, "Copy code"))),
         step(
           3,
           "Variables",
-          h(
-            "div",
-            { class: "mail-step-body" },
-            h("span", { class: "small muted" }, "In the Worker's Settings → Variables and Secrets:"),
-            h("div", { class: "mail-var" }, h("code", {}, "RAST_MAIL_URL"), v.inbound.url ? codeValue(v.inbound.url) : h("span", { class: "small muted" }, "Set public_url in rast.toml first.")),
-            h("div", { class: "mail-var" }, h("code", {}, "RAST_MAIL_SECRET"), h("span", { class: "small muted" }, "the secret from step 1 (type: Secret)")),
+          stepBody(
+            hint("In the Worker's Settings → Variables and Secrets:"),
+            h("div", { class: "mail-var" }, h("code", {}, "RAST_MAIL_URL"), v.inbound.url ? codeValue(v.inbound.url) : hint("Set public_url in rast.toml first.")),
+            h("div", { class: "mail-var" }, h("code", {}, "RAST_MAIL_SECRET"), hint("the secret from step 1 (type: Secret)")),
           ),
         ),
-        step(
-          4,
-          "Routing",
-          h("div", { class: "mail-step-body" }, h("span", { class: "small muted" }, `Cloudflare → ${v.domain ?? "your domain"} → Email → Email Routing → Routing rules: send the catch-all (or each address) to this Worker. Addresses with a rule of their own keep it.`)),
-        ),
+        step(4, "Routing", stepBody(hint(`Cloudflare → ${v.domain} → Email → Email Routing → Routing rules: send the catch-all (or each address) to this Worker. Addresses with a rule of their own keep it.`))),
       ),
-      last
-        ? h("p", { class: `small ${last.ok ? "muted" : "mail-warn"}` }, last.ok ? `Last mail: ${relativeTime(last.at)} for ${last.to}.` : `Last refused: ${last.to} (${last.detail}), ${relativeTime(last.at)}.`)
-        : null,
+      lastLine(v.inbound.last, "mail"),
     );
-    modal({ title: "Receiving mail", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (close) => close() }] });
+    modal({ title: "Cloudflare Email Routing", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
   }
 
-  // ---- Sending ------------------------------------------------------------
-  function sendingDialog(): void {
+  // ---- Receiving: this server -----------------------------------------------
+  function serverDialog(): void {
     const v = view;
     if (!v) return;
-    const saved = v.smtp;
-    let mode: "cloudflare" | "smtp" = !saved || saved.cloudflare ? "cloudflare" : "smtp";
-    const token = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: saved?.cloudflare && saved.hasPassword ? "Saved (leave empty to keep)" : "API token" }) as HTMLInputElement;
-    const hostInput = h("input", { class: "input", type: "text", value: saved && !saved.cloudflare ? saved.host : "", placeholder: "smtp.example.com", spellcheck: false }) as HTMLInputElement;
-    const port = h("input", { class: "input", type: "number", value: String(saved && !saved.cloudflare ? saved.port : 587), min: "1", max: "65535" }) as HTMLInputElement;
-    const security = h(
-      "select",
-      { class: "input" },
-      ...[["tls", "TLS (465)"], ["starttls", "STARTTLS (587)"], ["none", "None"]].map(([value, label]) =>
-        h("option", { value, selected: (saved && !saved.cloudflare ? saved.security : "starttls") === value }, label),
-      ),
-    ) as HTMLSelectElement;
-    const user = h("input", { class: "input", type: "text", value: saved && !saved.cloudflare ? saved.username : "", autocomplete: "off", spellcheck: false }) as HTMLInputElement;
-    const password = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: saved && !saved.cloudflare && saved.hasPassword ? "Saved (leave empty to keep)" : "" }) as HTMLInputElement;
-    const testTo = h("input", { class: "input", type: "email", placeholder: "Send a test to… (optional)" }) as HTMLInputElement;
-    const result = h("div", { class: "small" });
-    const row = (label: string, input: HTMLElement, hint?: string): HTMLElement =>
-      h("label", { class: "field" }, h("span", { class: "field-label" }, label), input, hint ? h("span", { class: "field-hint" }, hint) : null);
-    const cloudflare = h(
-      "div",
-      { class: "mail-form" },
-      h("p", { class: "small muted" }, `Onboard ${v.domain ?? "the domain"} in Cloudflare → Email Service → Email Sending, then make an API token that may send email ("Email Sending: Edit").`),
-      row("API token", token),
+    const s = v.server.settings;
+    const receive = switchControl({ label: "Take mail in on this server", checked: s.receive });
+    const name = input({ value: s.hostname, placeholder: v.server.hostname || `mail.${v.domain}` });
+    const port = input({ type: "number", value: String(s.port || 25), min: "1", max: "65535" });
+    const bind = input({ value: s.bind, placeholder: "Every address" });
+    const cert = input({ value: s.certPath, placeholder: "/etc/letsencrypt/live/…/fullchain.pem" });
+    const key = input({ value: s.keyPath, placeholder: "/etc/letsencrypt/live/…/privkey.pem" });
+    const statusBox = h("div", { class: "mail-server-status" });
+    const showStatus = (current: MailAdmin): void => {
+      const st = current.server.status;
+      const parts: Array<HTMLElement | null> = [];
+      if (current.server.settings.receive && st.running) parts.push(note(`Listening on port ${st.port}${st.tls ? " with STARTTLS" : ""}.`, "ok"));
+      if (current.server.settings.receive && !st.running && st.detail) parts.push(note(st.detail, "warn"));
+      if (st.detail.includes("CAP_NET_BIND_SERVICE")) {
+        parts.push(
+          current.server.helper
+            ? h("div", { class: "mail-var" }, h("button", { class: "btn btn-sm", type: "button", onClick: () => void allowPort() }, "Allow ports below 1024"), hint("RAST restarts once."))
+            : h("div", { class: "mail-step-body" }, hint("Run these as root on the server:"), codeBlock(current.server.allowCommands, "Copy commands")),
+        );
+      }
+      parts.push(lastLine(current.server.last, "mail"));
+      statusBox.replaceChildren(...parts.filter((p): p is HTMLElement => p !== null));
+    };
+    showStatus(v);
+    const allowPort = async (): Promise<void> => {
+      const ok = await confirmDialog({
+        title: "Allow ports below 1024",
+        message: "RAST gets the right to listen on ports such as 25 (a systemd drop-in) and restarts. Open windows reconnect by themselves.",
+        confirmLabel: "Allow and restart",
+        within: ctx.root,
+      });
+      if (!ok) return;
+      try {
+        await ctx.api.post("/api/mail/admin/server/port");
+        ctx.toast.success("RAST is restarting with port 25 allowed.");
+      } catch (error) {
+        ctx.toast.error(apiErrorMessage(error));
+      }
+    };
+    const advanced = h(
+      "details",
+      { class: "mail-advanced" },
+      h("summary", { class: "small" }, "Address and certificate"),
+      h("div", { class: "mail-form" }, field("Listen on", bind, "An IP address of this server; empty = all of them."), field("Certificate (PEM)", cert), field("Key (PEM)", key, "Empty: RAST makes a certificate for the server's name.")),
     );
-    const other = h(
-      "div",
-      { class: "mail-form" },
-      row("Server", hostInput),
-      h("div", { class: "mail-form-pair" }, row("Port", port), row("Security", security)),
-      row("User name", user),
-      row("Password", password),
-    );
-    const switcher = segmented<"cloudflare" | "smtp">({
-      items: [
-        { value: "cloudflare", label: "Cloudflare" },
-        { value: "smtp", label: "Other SMTP server" },
-      ],
-      value: mode,
-      ariaLabel: "Sending service",
-      onChange: (value) => {
-        mode = value;
-        cloudflare.hidden = value !== "cloudflare";
-        other.hidden = value !== "smtp";
-      },
-    });
-    cloudflare.hidden = mode !== "cloudflare";
-    other.hidden = mode !== "smtp";
+    (advanced as HTMLDetailsElement).open = Boolean(s.certPath || s.bind);
     const body = h(
       "div",
       { class: "mail-setup" },
-      h("p", { class: "small muted" }, `Mail between ${v.domain ?? "your"} addresses stays on this server. Mail to other domains leaves through this service.`),
-      switcher.el,
-      cloudflare,
-      other,
-      h("div", { class: "mail-test" }, testTo, h("button", { class: "btn btn-sm", type: "button", disabled: !saved, onClick: () => void test() }, "Test")),
-      result,
+      note(`Other mail servers hand mail for ${v.domain} straight to RAST. This needs a public IP address, port 25 open to the internet (on a home connection: forward port 25 of the router to this server), and an MX record pointing at the server's name. DNS records lists them.`),
+      receive.el,
+      h("div", { class: "mail-form-pair" }, field("Server name", name, "Its A record holds the public IP."), field("Port", port, "25 for mail from the internet.")),
+      advanced,
+      statusBox,
     );
-    const payload = (): Record<string, unknown> =>
-      mode === "cloudflare"
-        ? { ...v.cloudflareSmtp, password: token.value }
-        : { host: hostInput.value.trim(), port: Number(port.value) || 0, security: security.value, username: user.value.trim(), password: password.value };
+    modal({
+      title: "Receive on this server",
+      body,
+      wide: true,
+      within: ctx.root,
+      actions: [
+        {
+          label: "Save",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async () => {
+            const ok = await call(() =>
+              ctx.api.put<MailAdmin>("/api/mail/admin/server", {
+                hostname: name.value.trim(),
+                receive: receive.input.checked,
+                port: Number(port.value) || 25,
+                bind: bind.value.trim(),
+                certPath: cert.value.trim(),
+                keyPath: key.value.trim(),
+              }),
+            );
+            if (ok && view) {
+              showStatus(view);
+              ctx.toast.success(view.server.status.running ? "The mail server is running." : "Saved.");
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  // ---- Receiving: IMAP ------------------------------------------------------
+  function fetchDialog(): void {
+    const v = view;
+    if (!v) return;
+    let close: () => void = () => undefined;
+    const rows = v.fetch.map((f) => {
+      const state = !f.enabled ? "Off" : f.lastError ? `Failing: ${f.lastError}` : f.lastOk ? `Checked ${relativeTime(f.lastOk)} · ${formatCount(f.fetched)} fetched` : "Not checked yet";
+      return h(
+        "div",
+        { class: `mail-way is-${!f.enabled ? "off" : f.lastError ? "warn" : "ok"}` },
+        h("span", { class: "mail-tile-icon" }, iconSvg("download", 18)),
+        h("div", { class: "mail-way-text" }, h("strong", {}, `${f.username} · ${f.host}`), h("span", { class: "small muted" }, `${f.folder} → ${f.address ?? "the address each message was sent to"}`)),
+        h("span", { class: "mail-way-status small", title: state }, state),
+        h(
+          "span",
+          { class: "mail-row-actions" },
+          h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void checkNow(f) }, "Check now"),
+          h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => { close(); fetchForm(f); } }, "Edit"),
+          h("button", { class: "btn btn-ghost btn-sm mail-danger", type: "button", onClick: () => void removeFetch(f) }, "Delete"),
+        ),
+      );
+    });
+    const checkNow = async (f: FetchAccount): Promise<void> => {
+      try {
+        const after = await ctx.api.post<FetchAccount>(`/api/mail/admin/fetch/${f.id}/check`);
+        if (after.lastError) ctx.toast.error(after.lastError);
+        else ctx.toast.success(`Checked: ${formatCount(after.fetched - f.fetched)} new.`);
+        close();
+        await load();
+        fetchDialog();
+      } catch (error) {
+        ctx.toast.error(apiErrorMessage(error));
+      }
+    };
+    const removeFetch = async (f: FetchAccount): Promise<void> => {
+      const ok = await confirmDialog({ title: `Stop fetching from ${f.username}`, message: "Mail already fetched stays in Mail.", confirmLabel: "Delete", danger: true, within: ctx.root });
+      if (!ok) return;
+      if (await call(() => ctx.api.del<MailAdmin>(`/api/mail/admin/fetch/${f.id}`), "Mailbox removed.")) {
+        close();
+        fetchDialog();
+      }
+    };
+    const body = h(
+      "div",
+      { class: "mail-setup" },
+      note("RAST signs in to these mailboxes every two minutes and brings their new mail here. Nothing changes in DNS."),
+      rows.length ? h("div", { class: "mail-ways" }, ...rows) : note("No mailboxes yet."),
+    );
+    close = modal({
+      title: "Mailboxes elsewhere",
+      body,
+      wide: true,
+      within: ctx.root,
+      actions: [
+        { label: "Add mailbox", variant: "ghost", onClick: (c) => { c(); fetchForm(null); } },
+        { label: "Done", variant: "primary", onClick: (c) => c() },
+      ],
+    });
+  }
+
+  function fetchForm(saved: FetchAccount | null): void {
+    const v = view;
+    if (!v) return;
+    const preset = select(IMAP_PRESETS.map((p) => [p.id, p.label] as [string, string]), saved ? (IMAP_PRESETS.find((p) => p.host === saved.host)?.id ?? "other") : "gmail");
+    const hostInput = input({ value: saved?.host ?? "imap.gmail.com", placeholder: "imap.example.com" });
+    const port = input({ type: "number", value: String(saved?.port ?? 993), min: "1", max: "65535" });
+    const security = select(SECURITY_OPTIONS, saved?.security ?? "tls");
+    const user = input({ value: saved?.username ?? "", placeholder: "name@example.com" });
+    const password = input({ type: "password", autocomplete: "new-password", placeholder: saved ? "Saved (leave empty to keep)" : "" });
+    const folder = input({ value: saved?.folder ?? "INBOX" });
+    const target = select<string>(
+      [["", "The address each message was sent to"], ...v.addresses.filter((a) => a.enabled).map((a) => [String(a.id), a.address] as [string, string])],
+      saved?.addressId ? String(saved.addressId) : "",
+    );
+    const keep = switchControl({ label: "Leave the mail in that mailbox too", checked: saved?.keepCopy ?? true });
+    const existing = switchControl({ label: "Also bring the mail already there", checked: false });
+    const enabled = switchControl({ label: "Fetch from this mailbox", checked: saved?.enabled ?? true });
+    const presetHint = h("span", { class: "field-hint" }, IMAP_PRESETS.find((p) => p.id === preset.value)?.hint ?? "");
+    preset.addEventListener("change", () => {
+      const p = IMAP_PRESETS.find((x) => x.id === preset.value);
+      if (!p) return;
+      if (p.host) hostInput.value = p.host;
+      port.value = String(p.port);
+      security.value = p.security;
+      presetHint.textContent = p.hint;
+    });
+    const result = h("div", { class: "small" });
+    const payload = (): Record<string, unknown> => ({
+      host: hostInput.value.trim(),
+      port: Number(port.value) || 0,
+      security: security.value,
+      username: user.value.trim(),
+      password: password.value,
+      folder: folder.value.trim(),
+      addressId: target.value ? Number(target.value) : null,
+      keepCopy: keep.input.checked,
+      enabled: enabled.input.checked,
+      existing: existing.input.checked,
+    });
+    const body = h(
+      "div",
+      { class: "mail-form" },
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Provider"), preset, presetHint),
+      field("IMAP server", hostInput),
+      h("div", { class: "mail-form-pair" }, field("Port", port), field("Security", security)),
+      h("div", { class: "mail-form-pair" }, field("User name", user), field("Password", password)),
+      h("div", { class: "mail-form-pair" }, field("Folder", folder), field("Put the mail in", target)),
+      keep.el,
+      saved ? null : existing.el,
+      enabled.el,
+      h("div", { class: "mail-test" }, h("button", { class: "btn btn-sm", type: "button", onClick: () => void test() }, "Test sign-in"), result),
+    );
     const test = async (): Promise<void> => {
-      result.textContent = "Testing…";
+      result.textContent = "Signing in…";
       result.className = "small muted";
       try {
-        const answer = await ctx.api.post<{ ok: boolean; detail: string }>("/api/mail/admin/smtp/test", { to: testTo.value.trim() || null });
+        const answer = await ctx.api.post<{ ok: boolean; detail: string }>("/api/mail/admin/fetch/test", { ...payload(), id: saved?.id ?? null });
         result.textContent = answer.ok ? `Works: ${answer.detail}.` : `Failed: ${answer.detail}`;
         result.className = answer.ok ? "small mail-ok" : "small mail-warn";
       } catch (error) {
@@ -282,15 +604,255 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         result.className = "small mail-warn";
       }
     };
+    modal({
+      title: saved ? "Edit mailbox" : "Add a mailbox",
+      body,
+      within: ctx.root,
+      actions: [
+        {
+          label: "Save",
+          variant: "primary",
+          keepOpen: true,
+          onClick: async (close) => {
+            const ok = saved
+              ? await call(() => ctx.api.put<MailAdmin>(`/api/mail/admin/fetch/${saved.id}`, payload()), "Saved.")
+              : await call(() => ctx.api.post<MailAdmin>("/api/mail/admin/fetch", payload()), "Mailbox added: RAST checks it now.");
+            if (ok) {
+              close();
+              fetchDialog();
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  // ---- Receiving: webhook ---------------------------------------------------
+  function hookDialog(): void {
+    const v = view;
+    if (!v) return;
+    const urlHost = stepBody();
+    const showUrl = (url: string | null): void => {
+      urlHost.replaceChildren(
+        url
+          ? h("div", { class: "mail-secret" }, codeValue(url, { copyLabel: "Copy address" }), hint("Shown once: give it to the mail service now. Mailgun: add /mime at the end."))
+          : hint(v.hook.keySet ? "A webhook address is set." : "Make the address the service posts to."),
+        h("button", { class: "btn btn-sm", type: "button", onClick: () => void newKey() }, v.hook.keySet || url ? "Make a new address" : "Make the address"),
+      );
+    };
+    const newKey = async (): Promise<void> => {
+      if (v.hook.keySet) {
+        const ok = await confirmDialog({ title: "Make a new address", message: "The old address stops working.", confirmLabel: "Make a new address", within: ctx.root });
+        if (!ok) return;
+      }
+      try {
+        const { url } = await ctx.api.post<{ key: string; url: string | null }>("/api/mail/admin/hook/key");
+        v.hook.keySet = true;
+        showUrl(url ?? "Set public_url in rast.toml to see the address.");
+        render();
+      } catch (error) {
+        ctx.toast.error(apiErrorMessage(error));
+      }
+    };
+    showUrl(null);
+    const body = h(
+      "div",
+      { class: "mail-setup" },
+      note(`A mail service receives mail for ${v.domain} (its MX records) and posts each message to RAST.`),
+      h(
+        "ol",
+        { class: "mail-steps" },
+        step(1, "Webhook address", urlHost),
+        step(
+          2,
+          "The service",
+          stepBody(
+            hint("Mailgun: Receiving → Create route → Forward to the address with /mime at the end."),
+            hint('SendGrid: Settings → Inbound Parse → add the address and tick "POST the raw, full MIME message".'),
+            hint('Postmark: the inbound stream\'s webhook, with "Include raw email content in JSON payload" on.'),
+            hint("Anything else: POST the raw message (message/rfc822), adding ?to=address when the headers do not say."),
+          ),
+        ),
+      ),
+      lastLine(v.hook.last, "mail"),
+    );
+    modal({ title: "Mail service webhook", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
+  }
+
+  // ---- Sending --------------------------------------------------------------
+  function sendingDialog(): void {
+    const v = view;
+    if (!v || !needDomain()) return;
+    const saved = v.smtp;
+    type Mode = "cloudflare" | "smtp" | "direct";
+    let mode: Mode = v.sending.mode === "direct" ? "direct" : saved && !saved.cloudflare ? "smtp" : "cloudflare";
+    const token = input({ type: "password", autocomplete: "new-password", placeholder: saved?.cloudflare && saved.hasPassword ? "Saved (leave empty to keep)" : "API token" });
+    const presetId = saved && !saved.cloudflare ? (SMTP_PRESETS.find((p) => p.host === saved.host)?.id ?? "other") : "gmail";
+    const preset = select(SMTP_PRESETS.map((p) => [p.id, p.label] as [string, string]), presetId);
+    const startPreset = SMTP_PRESETS.find((p) => p.id === presetId);
+    const hostInput = input({ value: saved && !saved.cloudflare ? saved.host : (startPreset?.host ?? ""), placeholder: "smtp.example.com" });
+    const port = input({ type: "number", value: String(saved && !saved.cloudflare ? saved.port : (startPreset?.port ?? 587)), min: "1", max: "65535" });
+    const security = select(SECURITY_OPTIONS, saved && !saved.cloudflare ? saved.security : (startPreset?.security ?? "starttls"));
+    const user = input({ value: saved && !saved.cloudflare ? saved.username : (startPreset?.user ?? "") });
+    const password = input({ type: "password", autocomplete: "new-password", placeholder: saved && !saved.cloudflare && saved.hasPassword ? "Saved (leave empty to keep)" : "" });
+    const presetHint = h("span", { class: "field-hint" }, startPreset?.hint ?? "");
+    preset.addEventListener("change", () => {
+      const p = SMTP_PRESETS.find((x) => x.id === preset.value);
+      if (!p) return;
+      hostInput.value = p.host;
+      port.value = String(p.port);
+      security.value = p.security;
+      if (p.user) user.value = p.user;
+      presetHint.textContent = p.hint;
+    });
+    const serverName = input({ value: v.server.settings.hostname, placeholder: v.server.hostname });
+    const dkimBox = h("div", { class: "mail-step-body" });
+    const showDkim = (current: MailAdmin): void => {
+      dkimBox.replaceChildren(
+        current.dkim ? hint(`DKIM key ${current.dkim.selector}, made ${relativeTime(current.dkim.createdAt)}. Its DNS record is under DNS records.`) : hint("A DKIM key is made when you save."),
+      );
+      if (current.dkim) dkimBox.append(h("button", { class: "btn btn-sm", type: "button", onClick: () => void newDkim() }, "Make a new key"));
+    };
+    showDkim(v);
+    const newDkim = async (): Promise<void> => {
+      const ok = await confirmDialog({ title: "Make a new DKIM key", message: "Mail is signed with the new key at once: publish its DNS record right away.", confirmLabel: "Make a new key", within: ctx.root });
+      if (ok && (await call(() => ctx.api.post<MailAdmin>("/api/mail/admin/dkim"), "New DKIM key made.")) && view) showDkim(view);
+    };
+    const testTo = input({ type: "email", placeholder: "Send a test to… (optional)" });
+    const result = h("div", { class: "small" });
+    const cloudflare = h(
+      "div",
+      { class: "mail-form" },
+      note(`Onboard ${v.domain} in Cloudflare → Email Service → Email Sending, then make an API token that may send email ("Email Sending: Edit"). Sending to anyone needs Workers Paid.`),
+      field("API token", token),
+    );
+    const other = h(
+      "div",
+      { class: "mail-form" },
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Service"), preset, presetHint),
+      field("Server", hostInput),
+      h("div", { class: "mail-form-pair" }, field("Port", port), field("Security", security)),
+      h("div", { class: "mail-form-pair" }, field("User name", user), field("Password", password)),
+    );
+    const direct = h(
+      "div",
+      { class: "mail-form" },
+      note("RAST hands each message straight to the recipient's mail servers, signed with the domain's DKIM key. This needs outgoing port 25 (many home and cloud networks block it: Test checks), a PTR record for the IP address, and SPF, DKIM and DMARC records."),
+      field("Server name", serverName, "What RAST greets other servers with; its PTR record should name it."),
+      dkimBox,
+    );
+    const sections: Record<Mode, HTMLElement> = { cloudflare, smtp: other, direct };
+    const showMode = (value: Mode): void => {
+      for (const [key, el] of Object.entries(sections)) el.hidden = key !== value;
+    };
+    const switcher = segmented<Mode>({
+      items: [
+        { value: "cloudflare", label: "Cloudflare" },
+        { value: "smtp", label: "SMTP service" },
+        { value: "direct", label: "This server" },
+      ],
+      value: mode,
+      ariaLabel: "How mail leaves",
+      onChange: (value) => {
+        mode = value;
+        showMode(value);
+      },
+    });
+    showMode(mode);
+    const queueBox = h("div", {});
+    const showQueue = (current: MailAdmin): void => {
+      const items = current.sending.queue.items;
+      if (!items.length) {
+        queueBox.replaceChildren();
+        return;
+      }
+      queueBox.replaceChildren(
+        h("strong", { class: "small" }, "On the way"),
+        h(
+          "div",
+          { class: "mail-queue" },
+          ...items.map((item) =>
+            h(
+              "div",
+              { class: `mail-queue-row is-${item.status}` },
+              h("div", { class: "mail-way-text" }, h("strong", { class: "small" }, item.subject || "(no subject)"), h("span", { class: "small muted" }, `to ${item.recipients.join(", ")}`)),
+              h(
+                "span",
+                { class: "small mail-queue-state", title: item.detail },
+                item.status === "failed" ? `Not sent: ${item.detail}` : item.attempts ? `Try ${item.attempts + 1} ${relativeTime(item.nextAt)}: ${item.detail}` : "Sending now",
+              ),
+              item.status === "queued"
+                ? h(
+                    "span",
+                    { class: "mail-row-actions" },
+                    h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void queueAct(item, "now") }, "Try now"),
+                    h("button", { class: "btn btn-ghost btn-sm mail-danger", type: "button", onClick: () => void queueAct(item, "cancel") }, "Stop"),
+                  )
+                : null,
+            ),
+          ),
+        ),
+      );
+    };
+    const queueAct = async (item: QueueItem, action: "now" | "cancel"): Promise<void> => {
+      if (await call(() => ctx.api.post<MailAdmin>(`/api/mail/admin/queue/${item.id}/${action}`)) && view) showQueue(view);
+    };
+    showQueue(v);
+    const test = async (): Promise<void> => {
+      result.textContent = "Testing…";
+      result.className = "small muted";
+      try {
+        const answer = await ctx.api.post<{ ok: boolean; detail: string }>("/api/mail/admin/sending/test", { to: testTo.value.trim() || null });
+        result.textContent = answer.ok ? `Works: ${answer.detail}.` : `Failed: ${answer.detail}`;
+        result.className = answer.ok ? "small mail-ok" : "small mail-warn";
+      } catch (error) {
+        result.textContent = apiErrorMessage(error);
+        result.className = "small mail-warn";
+      }
+    };
+    const testButton = h("button", { class: "btn btn-sm", type: "button", disabled: v.sending.mode === "off", onClick: () => void test() }, "Test") as HTMLButtonElement;
+    const body = h(
+      "div",
+      { class: "mail-setup" },
+      note(`Mail between ${v.domain} addresses stays on this server. Mail to other domains leaves this way, and waits in a queue (tried again for up to three days) when the other side is busy.`),
+      switcher.el,
+      cloudflare,
+      other,
+      direct,
+      h("div", { class: "mail-test" }, testTo, testButton),
+      result,
+      queueBox,
+    );
+    const save = async (): Promise<boolean> => {
+      if (mode === "cloudflare") {
+        if (!token.value && !(saved?.cloudflare && saved.hasPassword)) {
+          ctx.toast.error("Paste the API token.");
+          return false;
+        }
+        return call(() => ctx.api.put<MailAdmin>("/api/mail/admin/smtp", { ...v.cloudflareSmtp, password: token.value }), "Saved.");
+      }
+      if (mode === "smtp") {
+        return call(
+          () => ctx.api.put<MailAdmin>("/api/mail/admin/smtp", { host: hostInput.value.trim(), port: Number(port.value) || 0, security: security.value, username: user.value.trim(), password: password.value }),
+          "Saved.",
+        );
+      }
+      const current = view?.server.settings ?? v.server.settings;
+      if (serverName.value.trim() !== current.hostname) {
+        const ok = await call(() => ctx.api.put<MailAdmin>("/api/mail/admin/server", { ...current, hostname: serverName.value.trim() }));
+        if (!ok) return false;
+      }
+      return call(() => ctx.api.put<MailAdmin>("/api/mail/admin/sending", { mode: "direct" }), "Saved: mail leaves straight from this server.");
+    };
     const actionsList: Parameters<typeof modal>[0]["actions"] = [];
-    if (saved) {
+    if (v.sending.mode !== "off") {
       actionsList.push({
         label: "Turn off",
         variant: "ghost",
-        onClick: async (close) => {
-          if (await call(() => ctx.api.put<MailAdmin>("/api/mail/admin/smtp", { host: "" }), "Mail to other domains is off.")) close();
-        },
         keepOpen: true,
+        onClick: async (close) => {
+          if (await call(() => ctx.api.put<MailAdmin>("/api/mail/admin/sending", { mode: "off" }), "Mail to other domains is off.")) close();
+        },
       });
     }
     actionsList.push({
@@ -298,20 +860,62 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
       variant: "primary",
       keepOpen: true,
       onClick: async () => {
-        if (mode === "cloudflare" && !token.value && !(saved?.cloudflare && saved.hasPassword)) {
-          ctx.toast.error("Paste the API token.");
-          return;
-        }
-        if (await call(() => ctx.api.put<MailAdmin>("/api/mail/admin/smtp", payload()), "Saved.")) {
-          (body.querySelector(".mail-test .btn") as HTMLButtonElement | null)?.removeAttribute("disabled");
-          await test();
-        }
+        if (!(await save()) || !view) return;
+        testButton.disabled = false;
+        showDkim(view);
+        showQueue(view);
+        await test();
       },
     });
-    modal({ title: "Sending mail", body, within: ctx.root, actions: actionsList });
+    modal({ title: "Sending mail", body, wide: true, within: ctx.root, actions: actionsList });
   }
 
-  // ---- Addresses ----------------------------------------------------------
+  // ---- DNS records ----------------------------------------------------------
+  function dnsDialog(): void {
+    if (!needDomain()) return;
+    const table = h("div", { class: "mail-dns" }, h("span", { class: "spinner" }));
+    const check = async (): Promise<void> => {
+      table.replaceChildren(h("span", { class: "spinner" }));
+      try {
+        const answer = await ctx.api.get<{ domain: string; hostname: string; resolver: boolean; records: DnsRecord[] }>("/api/mail/admin/dns");
+        const label: Record<DnsRecord["state"], string> = { ok: "OK", missing: "Missing", different: "Check", info: "Info" };
+        table.replaceChildren(
+          ...(answer.resolver ? [] : [note("RAST cannot reach a DNS server, so nothing was checked.", "warn")]),
+          ...answer.records.map((r) =>
+            h(
+              "div",
+              { class: `mail-dns-row is-${r.state}` },
+              h("span", { class: `mail-dns-state is-${r.state}` }, r.state === "ok" ? iconSvg("check", 14) : r.state === "info" ? iconSvg("info", 14) : iconSvg("warning", 14), label[r.state]),
+              h(
+                "div",
+                { class: "mail-dns-main" },
+                h("div", { class: "mail-dns-head" }, h("span", { class: "mail-dns-kind" }, r.kind), h("code", {}, r.name), h("span", { class: "small muted" }, r.purpose)),
+                r.value.includes(" ") && !r.value.startsWith("v=") && r.kind !== "MX" ? hint(r.value) : codeValue(r.value),
+                r.found.length ? hint(`Now: ${r.found.join(" · ")}`) : null,
+                r.note ? note(r.note, "warn") : null,
+              ),
+            ),
+          ),
+        );
+      } catch (error) {
+        table.replaceChildren(note(apiErrorMessage(error), "warn"));
+      }
+    };
+    void check();
+    const body = h("div", { class: "mail-setup" }, note("The records the ways you chose need, and what DNS holds now. Changes can take a while to show."), table);
+    modal({
+      title: "DNS records",
+      body,
+      wide: true,
+      within: ctx.root,
+      actions: [
+        { label: "Check again", variant: "ghost", keepOpen: true, onClick: () => void check() },
+        { label: "Done", variant: "primary", onClick: (c) => c() },
+      ],
+    });
+  }
+
+  // ---- Addresses ------------------------------------------------------------
   function addressesCard(v: MailAdmin): HTMLElement {
     const rows = v.addresses.map((a) => {
       const holder =
@@ -361,8 +965,8 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     const v = view;
     if (!v) return;
     const shared = !address || address.kind === "shared";
-    const local = h("input", { class: "input", type: "text", placeholder: "dev", spellcheck: false, autocomplete: "off" }) as HTMLInputElement;
-    const name = h("input", { class: "input", type: "text", value: address?.displayName ?? "", placeholder: shared ? "Dev Team" : "The account's name" }) as HTMLInputElement;
+    const local = input({ placeholder: "dev" });
+    const name = input({ value: address?.displayName ?? "", placeholder: shared ? "Dev Team" : "The account's name", spellcheck: true });
     const chosen = new Set((address?.members ?? []).map((m) => `${m.kind}:${m.id}`));
     const list = h("div", { class: "mail-pick" }, h("span", { class: "spinner" }));
     const body = h(
@@ -371,7 +975,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
       address
         ? h("p", {}, h("strong", {}, address.address))
         : h("label", { class: "field" }, h("span", { class: "field-label" }, "Address"), h("span", { class: "mail-local" }, local, h("span", { class: "muted" }, `@${v.domain}`))),
-      h("label", { class: "field" }, h("span", { class: "field-label" }, "Name on mail"), name),
+      field("Name on mail", name),
       shared ? h("div", { class: "field" }, h("span", { class: "field-label" }, "Held by"), list) : null,
     );
     if (shared) {
@@ -381,11 +985,11 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
             ctx.api.get<Page<GroupSummary>>("/api/groups", { page: 1, perPage: 200 }),
             ctx.api.get<Page<User>>("/api/users", { page: 1, perPage: 200 }),
           ]);
-          const item = (kind: "group" | "user", id: number, label: string, hint: string): HTMLElement => {
+          const item = (kind: "group" | "user", id: number, label: string, detail: string): HTMLElement => {
             const key = `${kind}:${id}`;
             const box = h("input", { type: "checkbox", checked: chosen.has(key) }) as HTMLInputElement;
             box.addEventListener("change", () => (box.checked ? chosen.add(key) : chosen.delete(key)));
-            return h("label", { class: "mail-pick-item" }, box, iconSvg(kind === "group" ? "users" : "user", 14), h("span", {}, label), h("span", { class: "small faint" }, hint));
+            return h("label", { class: "mail-pick-item" }, box, iconSvg(kind === "group" ? "users" : "user", 14), h("span", {}, label), h("span", { class: "small faint" }, detail));
           };
           list.replaceChildren(
             ...groups.items.map((g) => item("group", g.id, g.name, `${g.memberCount} member${g.memberCount === 1 ? "" : "s"}`)),

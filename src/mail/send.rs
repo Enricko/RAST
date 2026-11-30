@@ -6,7 +6,7 @@ use std::time::Duration;
 use lettre::{
     message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart},
     transport::smtp::{authentication::Credentials, extension::ClientId},
-    AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
+    AsyncSmtpTransport, Tokio1Executor,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,6 @@ use crate::{
     auth::AuthUser,
     db,
     error::{AppError, AppResult},
-    notifications::{self, NewNotification},
     state::AppState,
 };
 
@@ -387,8 +386,7 @@ pub async fn send(
         return Err(AppError::PayloadTooLarge("the message is too long"));
     }
     let (local, external) = route(state, &all).await?;
-    let smtp = super::smtp(&state.db).await;
-    if !external.is_empty() && smtp.is_none() {
+    if !external.is_empty() && super::send_mode(&state.db).await == super::SendMode::Off {
         return Err(AppError::bad_request(format!(
             "mail to other domains goes out once an administrator sets up sending in Control Panel → Mail; {} stays on this server",
             address.domain
@@ -494,7 +492,7 @@ pub async fn send(
         builder.multipart(mixed)
     }
     .map_err(|e| AppError::bad_request(format!("cannot write this message: {e}")))?;
-    let raw = message.formatted();
+    let raw = super::dkim::sign(state, &address.domain, message.formatted()).await;
     if raw.len() > super::MAX_MESSAGE {
         return Err(AppError::PayloadTooLarge(
             "the message is larger than 25 MB",
@@ -535,7 +533,9 @@ pub async fn send(
         drop_upload(state, user.id, &upload.token).await?;
     }
     for target in &local {
-        if let Err(error) = inbound::deliver(state, target, &raw, Some(&address.address)).await {
+        if let Err(error) =
+            inbound::deliver(state, target, &raw, Some(&address.address), None).await
+        {
             tracing::warn!(to = %target.address, error = %error, "local mail delivery failed");
         }
     }
@@ -554,13 +554,9 @@ pub async fn send(
             )),
     )
     .await;
-    if let (Some(smtp), false) = (smtp, external.is_empty()) {
-        let state = state.clone();
-        let from = address.address.clone();
-        tokio::spawn(async move {
-            let outcome = deliver(&state, &smtp, &from, &external, &raw).await;
-            finish(&state, id, outcome).await;
-        });
+    if !external.is_empty() {
+        super::outbox::enqueue(&state.db, id, &address.address, &external).await?;
+        state.mail.wake_outbox();
     }
     let thread_id: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
         .bind(id)
@@ -569,45 +565,18 @@ pub async fn send(
     Ok(json!({ "id": id, "threadId": thread_id }))
 }
 
-/// Hand a message to the SMTP server.
-pub async fn deliver(
-    state: &AppState,
-    smtp: &Smtp,
-    from: &str,
-    to: &[String],
-    raw: &[u8],
-) -> Result<(), String> {
-    let password = if smtp.password.is_empty() {
-        String::new()
-    } else {
-        state
-            .secrets
-            .decrypt_string(&smtp.password)
-            .map_err(|_| "the saved SMTP password cannot be read; enter it again".to_string())?
-    };
-    let envelope = lettre::address::Envelope::new(
-        Some(
-            from.parse()
-                .map_err(|_| format!("{from} is not an address"))?,
-        ),
-        to.iter()
-            .map(|address| {
-                address
-                    .parse()
-                    .map_err(|_| format!("{address} is not an address"))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    )
-    .map_err(|e| e.to_string())?;
-    let transport = transport(state, smtp, &password).await?;
-    transport
-        .send_raw(&envelope, raw)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+/// The SMTP service's password, unsealed.
+pub fn smtp_password(state: &AppState, smtp: &Smtp) -> Result<String, String> {
+    if smtp.password.is_empty() {
+        return Ok(String::new());
+    }
+    state
+        .secrets
+        .decrypt_string(&smtp.password)
+        .map_err(|_| "the saved SMTP password cannot be read; enter it again".to_string())
 }
 
-async fn transport(
+pub(crate) async fn transport(
     state: &AppState,
     smtp: &Smtp,
     password: &str,
@@ -636,54 +605,12 @@ async fn transport(
 
 /// Check that RAST can sign in to the SMTP server.
 pub async fn test_connection(state: &AppState, smtp: &Smtp) -> Result<(), String> {
-    let password = if smtp.password.is_empty() {
-        String::new()
-    } else {
-        state
-            .secrets
-            .decrypt_string(&smtp.password)
-            .map_err(|_| "the saved SMTP password cannot be read; enter it again".to_string())?
-    };
+    let password = smtp_password(state, smtp)?;
     let transport = transport(state, smtp, &password).await?;
     match transport.test_connection().await {
         Ok(true) => Ok(()),
         Ok(false) => Err("the SMTP server did not answer".into()),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-/// Record how sending went; tell the sender when it failed.
-async fn finish(state: &AppState, id: i64, outcome: Result<(), String>) {
-    let (status, detail) = match &outcome {
-        Ok(()) => ("sent", String::new()),
-        Err(error) => ("failed", store::cut(error, 500)),
-    };
-    let _ = sqlx::query("UPDATE mail_messages SET status = ?, status_detail = ? WHERE id = ?")
-        .bind(status)
-        .bind(&detail)
-        .bind(id)
-        .execute(&state.db)
-        .await;
-    let Ok(Some(row)) = store::row(&state.db, id).await else {
-        return;
-    };
-    super::changed(state, row.address_id).await;
-    if let (Err(error), Some(user)) = (outcome, row.sent_by) {
-        tracing::warn!(message = id, error = %error, "sending mail failed");
-        let subject = if row.subject.is_empty() {
-            "(no subject)".to_string()
-        } else {
-            row.subject.clone()
-        };
-        let _ = notifications::create(
-            &state.db,
-            &state.events,
-            user,
-            NewNotification::new("mail", "Mail", "error", format!("Not sent: {subject}"))
-                .body(store::cut(&error, 300))
-                .action("mail", Some(json!({ "message": id }))),
-        )
-        .await;
     }
 }
 
@@ -695,9 +622,19 @@ pub async fn retry(state: &AppState, user: &AuthUser, id: i64) -> AppResult<()> 
             "only a message that was not sent can be sent again",
         ));
     }
-    let smtp = super::smtp(&state.db)
-        .await
-        .ok_or_else(|| AppError::bad_request("sending is not set up in Control Panel → Mail"))?;
+    if super::send_mode(&state.db).await == super::SendMode::Off {
+        return Err(AppError::bad_request(
+            "sending is not set up in Control Panel → Mail",
+        ));
+    }
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mail_outbox WHERE message_id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    if queued > 0 {
+        return super::outbox::retry(state, id).await;
+    }
+    // From before the queue: work out who it was for.
     let people: Vec<Person> = row
         .to()
         .into_iter()
@@ -706,42 +643,26 @@ pub async fn retry(state: &AppState, user: &AuthUser, id: i64) -> AppResult<()> 
         .collect();
     let mut external = Vec::new();
     for person in people {
-        let local = super::find(&state.db, &person.address)
+        let local = super::recipient(&state.db, &person.address)
             .await?
-            .is_some_and(|address| address.enabled);
+            .is_some();
         let lower = person.address.to_ascii_lowercase();
         if !local && !external.contains(&lower) {
             external.push(lower);
         }
     }
     if external.is_empty() {
-        finish(state, id, Ok(())).await;
+        sqlx::query("UPDATE mail_messages SET status = 'sent', status_detail = '' WHERE id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await?;
+        super::changed(state, row.address_id).await;
         return Ok(());
     }
-    let raw = store::read_raw(state, &row).await?;
-    sqlx::query("UPDATE mail_messages SET status = 'sending', status_detail = '' WHERE id = ?")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    super::changed(state, row.address_id).await;
-    let state = state.clone();
-    tokio::spawn(async move {
-        let outcome = deliver(&state, &smtp, &row.from_address, &external, &raw).await;
-        finish(&state, id, outcome).await;
-    });
+    super::outbox::enqueue(&state.db, id, &row.from_address, &external).await?;
+    super::outbox::settle(state, id).await;
+    state.mail.wake_outbox();
     Ok(())
-}
-
-/// After a restart: messages that were on their way are marked not sent.
-pub async fn recover(state: &AppState) {
-    let _ = sqlx::query(
-        "UPDATE mail_messages SET status = 'failed',
-           status_detail = 'RAST restarted while this was being sent; send it again'
-         WHERE status = 'sending'",
-    )
-    .execute(&state.db)
-    .await;
-    sweep_uploads(state).await;
 }
 
 #[cfg(test)]

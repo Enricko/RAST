@@ -142,6 +142,25 @@ pub fn snippet(text: &str) -> String {
     out.chars().take(SNIPPET).collect()
 }
 
+/// The DMARC verdict of the newest Authentication-Results header (the one
+/// the last receiving server added): "pass", "fail" or "".
+pub fn top_auth_verdict(raw: &[u8]) -> String {
+    let Some(message) = MessageParser::default().parse_headers(raw) else {
+        return String::new();
+    };
+    let Some(value) = message.header_raw("Authentication-Results") else {
+        return String::new();
+    };
+    let value = value.to_ascii_lowercase();
+    if value.contains("dmarc=fail") {
+        "fail".into()
+    } else if value.contains("dmarc=pass") {
+        "pass".into()
+    } else {
+        String::new()
+    }
+}
+
 /// Elements that start a new line when an HTML message is read as text.
 const BLOCKS: &[&str] = &[
     "address",

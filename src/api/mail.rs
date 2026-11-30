@@ -1,7 +1,9 @@
 //! Mail's API: the account's mailboxes, conversations, sending and drafts;
 //! administrators set the domain, sending and receiving and the shared
-//! addresses (Control Panel → Mail). `POST /api/mail/inbound` is public:
-//! the Cloudflare Email Worker signs what it posts ([`crate::mail::inbound`]).
+//! addresses (Control Panel → Mail). Two routes are public: `POST
+//! /api/mail/inbound` (the Cloudflare Email Worker signs what it posts,
+//! [`crate::mail::inbound`]) and `POST /api/mail/inbound/hook/{key}` (mail
+//! services, [`crate::mail::hooks`]).
 
 use axum::{
     body::Bytes,
@@ -20,10 +22,11 @@ use crate::{
     db,
     error::{AppError, AppResult},
     mail::{
-        self, inbound,
+        self, dkim, dns, fetch, hooks, inbound, outbox,
         send::{self, Compose},
+        smtpd,
         store::{self, Search},
-        Security, Smtp,
+        Security, SendMode, Server, Smtp,
     },
     state::AppState,
 };
@@ -54,7 +57,22 @@ pub fn routes() -> Router<AppState> {
         .route("/api/mail/admin", get(admin_view))
         .route("/api/mail/admin/domain", put(admin_domain))
         .route("/api/mail/admin/smtp", put(admin_smtp))
-        .route("/api/mail/admin/smtp/test", post(admin_smtp_test))
+        .route("/api/mail/admin/smtp/test", post(admin_sending_test))
+        .route("/api/mail/admin/sending", put(admin_sending))
+        .route("/api/mail/admin/sending/test", post(admin_sending_test))
+        .route("/api/mail/admin/queue/{id}/{action}", post(admin_queue))
+        .route("/api/mail/admin/dkim", post(admin_dkim))
+        .route("/api/mail/admin/dns", get(admin_dns))
+        .route("/api/mail/admin/server", put(admin_server))
+        .route("/api/mail/admin/server/port", post(admin_port))
+        .route("/api/mail/admin/fetch", post(admin_fetch_create))
+        .route("/api/mail/admin/fetch/test", post(admin_fetch_test))
+        .route(
+            "/api/mail/admin/fetch/{id}",
+            put(admin_fetch_update).delete(admin_fetch_delete),
+        )
+        .route("/api/mail/admin/fetch/{id}/check", post(admin_fetch_check))
+        .route("/api/mail/admin/hook/key", post(admin_hook_key))
         .route("/api/mail/admin/inbound/secret", post(admin_secret))
         .route("/api/mail/admin/addresses", post(admin_create_address))
         .route(
@@ -64,10 +82,39 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub fn public_routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/mail/inbound",
-        post(inbound_post).layer(DefaultBodyLimit::max(mail::MAX_MESSAGE + 64 * 1024)),
-    )
+    Router::new()
+        .route(
+            "/api/mail/inbound",
+            post(inbound_post).layer(DefaultBodyLimit::max(mail::MAX_MESSAGE + 64 * 1024)),
+        )
+        .route(
+            "/api/mail/inbound/hook/{key}",
+            // Form encodings make the message up to a third larger.
+            post(hook_post).layer(DefaultBodyLimit::max(mail::MAX_MESSAGE * 3 / 2)),
+        )
+}
+
+#[derive(Deserialize)]
+struct HookQuery {
+    #[serde(default)]
+    to: Option<String>,
+}
+
+/// POST /api/mail/inbound/hook/{key} — a message from a mail service.
+async fn hook_post(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Query(query): Query<HookQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("message/rfc822");
+    Ok(Json(
+        hooks::receive(&state, &key, content_type, query.to.as_deref(), &body).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +183,7 @@ async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     Ok(Json(json!({
         "domain": domain,
         "addresses": list,
-        "sending": mail::smtp(&state.db).await.is_some(),
+        "sending": mail::send_mode(&state.db).await != SendMode::Off,
         "receiving": mail::inbound_secret(&state).await.is_some(),
         "maxMessage": mail::MAX_MESSAGE,
     })))
@@ -672,9 +719,38 @@ async fn admin_json(state: &AppState) -> AppResult<Value> {
         }));
     }
     let public = state.config.public_url.clone();
+    let server = mail::server(&state.db).await;
+    let helper = crate::terminal::TerminalClient::default()
+        .status()
+        .await
+        .is_ok();
     Ok(json!({
         "domain": domain,
         "suggestedDomain": mail::suggested_domain(public.as_deref()),
+        "sending": {
+            "mode": mail::send_mode(&state.db).await.as_str(),
+            "queue": outbox::view(&state.db).await?,
+        },
+        "dkim": dkim::get(&state.db).await.map(|key| json!({
+            "selector": key.selector,
+            "recordName": key.record_name(),
+            "recordValue": key.record_value(),
+            "createdAt": key.created_at,
+        })),
+        "server": {
+            "hostname": mail::hostname(&state.db).await,
+            "settings": server,
+            "status": smtpd::status(state),
+            "last": mail::last_via(&state.db, mail::Way::Smtp).await,
+            "helper": helper,
+            "allowCommands": smtpd::ALLOW_LOW_PORTS,
+        },
+        "fetch": fetch::list(&state.db).await?,
+        "hook": {
+            "keySet": hooks::key(state).await.is_some(),
+            "last": mail::last_via(&state.db, mail::Way::Hook).await,
+            "publicUrl": public.is_some(),
+        },
         "smtp": mail::smtp(&state.db).await.map(|s| s.view()),
         "cloudflareSmtp": { "host": Smtp::CLOUDFLARE_HOST, "port": 465, "security": "tls", "username": Smtp::CLOUDFLARE_USER },
         "inbound": {
@@ -779,26 +855,40 @@ async fn admin_smtp(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SmtpTestBody {
+struct SendingTestBody {
     /// Also send a short message here (from the administrator's address).
     #[serde(default)]
     to: Option<String>,
 }
 
-/// POST /api/mail/admin/smtp/test — sign in to the SMTP server (and send).
-async fn admin_smtp_test(
+/// POST /api/mail/admin/sending/test — check the way mail leaves: sign in
+/// to the SMTP service, or reach other servers on port 25 (and send a test
+/// message when `to` is given).
+async fn admin_sending_test(
     State(state): State<AppState>,
     admin: AdminUser,
-    Json(body): Json<SmtpTestBody>,
+    Json(body): Json<SendingTestBody>,
 ) -> AppResult<Json<Value>> {
-    let smtp = mail::smtp(&state.db)
-        .await
-        .ok_or_else(|| AppError::bad_request("save the SMTP server first"))?;
-    if let Err(error) = send::test_connection(&state, &smtp).await {
-        return Ok(Json(json!({ "ok": false, "detail": error })));
-    }
+    let first = match mail::send_mode(&state.db).await {
+        SendMode::Off => {
+            return Err(AppError::bad_request("choose how mail leaves first"));
+        }
+        SendMode::Relay => {
+            let smtp = mail::smtp(&state.db)
+                .await
+                .ok_or_else(|| AppError::bad_request("save the SMTP server first"))?;
+            send::test_connection(&state, &smtp)
+                .await
+                .map(|()| "signed in".to_string())
+        }
+        SendMode::Direct => outbox::probe_port_25(&state).await,
+    };
+    let checked = match first {
+        Ok(detail) => detail,
+        Err(error) => return Ok(Json(json!({ "ok": false, "detail": error }))),
+    };
     let Some(to) = body.to.filter(|to| !to.trim().is_empty()) else {
-        return Ok(Json(json!({ "ok": true, "detail": "signed in" })));
+        return Ok(Json(json!({ "ok": true, "detail": checked })));
     };
     let to = send::recipient(&to)?;
     let domain = mail::domain(&state.db)
@@ -823,18 +913,239 @@ async fn admin_smtp_test(
         .date_now()
         .body("This message came from RAST Mail: sending is set up.\n".to_string())
         .map_err(|e| AppError::bad_request(e.to_string()))?;
-    let outcome = send::deliver(
+    let raw = dkim::sign(&state, &domain, message.formatted()).await;
+    let recipient = to.email.to_string();
+    let to_domain = recipient
+        .rsplit_once('@')
+        .map(|(_, d)| d.to_ascii_lowercase())
+        .unwrap_or_default();
+    let outcome = outbox::deliver(
         &state,
-        &smtp,
+        &to_domain,
         &from.address,
-        &[to.email.to_string()],
-        &message.formatted(),
+        std::slice::from_ref(&recipient),
+        &raw,
     )
     .await;
     Ok(Json(match outcome {
-        Ok(()) => json!({ "ok": true, "detail": format!("sent to {}", to.email) }),
-        Err(error) => json!({ "ok": false, "detail": error }),
+        Ok(taken) => json!({ "ok": true, "detail": format!("sent to {recipient} ({taken})") }),
+        Err(failure) => json!({ "ok": false, "detail": failure.detail }),
     }))
+}
+
+#[derive(Deserialize)]
+struct SendingBody {
+    mode: SendMode,
+}
+
+/// PUT /api/mail/admin/sending — how mail to other domains leaves. Sending
+/// straight to other servers makes a DKIM key when there is none.
+async fn admin_sending(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<SendingBody>,
+) -> AppResult<Json<Value>> {
+    mail::set_send_mode(&state.db, body.mode).await?;
+    if body.mode == SendMode::Direct && dkim::get(&state.db).await.is_none() {
+        dkim::generate(&state).await?;
+    }
+    state.mail.wake_outbox();
+    admin_audit(
+        &state,
+        &admin.0,
+        &ip,
+        "mail.sending",
+        body.mode.as_str().into(),
+    )
+    .await;
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// POST /api/mail/admin/queue/{id}/{action} — `now` tries a waiting message
+/// now, `cancel` stops trying.
+async fn admin_queue(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path((id, action)): Path<(i64, String)>,
+) -> AppResult<Json<Value>> {
+    outbox::act(&state, id, &action).await?;
+    if action == "cancel" {
+        admin_audit(
+            &state,
+            &admin.0,
+            &ip,
+            "mail.queue.cancel",
+            format!("queue row {id}"),
+        )
+        .await;
+    }
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// POST /api/mail/admin/dkim — a new DKIM key for the domain.
+async fn admin_dkim(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+) -> AppResult<Json<Value>> {
+    let key = dkim::generate(&state).await?;
+    admin_audit(&state, &admin.0, &ip, "mail.dkim", key.record_name()).await;
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// GET /api/mail/admin/dns — the records the setup needs, checked.
+async fn admin_dns(State(state): State<AppState>, _admin: AdminUser) -> AppResult<Json<Value>> {
+    Ok(Json(dns::records(&state).await?))
+}
+
+/// PUT /api/mail/admin/server — RAST's own mail server (name, port 25).
+async fn admin_server(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<Server>,
+) -> AppResult<Json<Value>> {
+    let saved = mail::set_server(&state.db, body).await?;
+    smtpd::restart(&state).await;
+    admin_audit(
+        &state,
+        &admin.0,
+        &ip,
+        "mail.server",
+        format!(
+            "{} on port {}",
+            if saved.receive {
+                "receiving"
+            } else {
+                "not receiving"
+            },
+            saved.port
+        ),
+    )
+    .await;
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// POST /api/mail/admin/server/port — let RAST listen on ports below 1024
+/// (through the root terminal helper); RAST restarts.
+async fn admin_port(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+) -> AppResult<Json<Value>> {
+    smtpd::allow_low_ports(admin.0.id, &admin.0.username)
+        .await
+        .map_err(AppError::bad_request)?;
+    admin_audit(
+        &state,
+        &admin.0,
+        &ip,
+        "mail.port",
+        "ports below 1024 allowed".into(),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "restarting": true })))
+}
+
+/// POST /api/mail/admin/fetch — a mailbox elsewhere to fetch mail from.
+async fn admin_fetch_create(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<fetch::Input>,
+) -> AppResult<Json<Value>> {
+    let label = format!("{}@{}", body.username, body.host);
+    fetch::create(&state, admin.0.id, body).await?;
+    admin_audit(&state, &admin.0, &ip, "mail.fetch.create", label).await;
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// PUT /api/mail/admin/fetch/{id}
+async fn admin_fetch_update(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<i64>,
+    Json(body): Json<fetch::Input>,
+) -> AppResult<Json<Value>> {
+    let label = format!("{}@{}", body.username, body.host);
+    fetch::update(&state, id, body).await?;
+    admin_audit(&state, &admin.0, &ip, "mail.fetch.update", label).await;
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// DELETE /api/mail/admin/fetch/{id}
+async fn admin_fetch_delete(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    fetch::delete(&state, id).await?;
+    admin_audit(
+        &state,
+        &admin.0,
+        &ip,
+        "mail.fetch.delete",
+        format!("mailbox {id}"),
+    )
+    .await;
+    Ok(Json(admin_json(&state).await?))
+}
+
+/// POST /api/mail/admin/fetch/{id}/check — fetch now.
+async fn admin_fetch_check(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(fetch::check_now(&state, id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchTestBody {
+    #[serde(flatten)]
+    input: fetch::Input,
+    /// The saved account whose password an empty one stands for.
+    #[serde(default)]
+    id: Option<i64>,
+}
+
+/// POST /api/mail/admin/fetch/test — sign in without saving.
+async fn admin_fetch_test(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Json(body): Json<FetchTestBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(match fetch::test(&state, body.input, body.id).await {
+        Ok(detail) => json!({ "ok": true, "detail": detail }),
+        Err(detail) => json!({ "ok": false, "detail": detail }),
+    }))
+}
+
+/// POST /api/mail/admin/hook/key — a new webhook key (its URL is shown
+/// once; the old one stops working).
+async fn admin_hook_key(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+) -> AppResult<Json<Value>> {
+    let key = hooks::new_key(&state).await?;
+    admin_audit(
+        &state,
+        &admin.0,
+        &ip,
+        "mail.hook_key",
+        "new webhook key".into(),
+    )
+    .await;
+    Ok(Json(json!({
+        "key": key,
+        "url": hooks::url(state.config.public_url.as_deref(), &key),
+    })))
 }
 
 /// POST /api/mail/admin/inbound/secret — a new secret for the Worker

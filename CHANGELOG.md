@@ -11,6 +11,20 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Mail: every way in and out** (migration 0028, [docs/MAIL.md](docs/MAIL.md)).
+  Receiving now also works through RAST's own SMTP server on port 25
+  (STARTTLS with your certificate or one RAST makes, SPF/DKIM/DMARC checks,
+  never a relay), mailboxes elsewhere fetched over IMAP every two minutes
+  (Gmail, Outlook, hosting providers, …), and a webhook for Mailgun,
+  SendGrid, Postmark or anything that posts the raw message: side by side
+  with Cloudflare Email Routing. Sending goes through Cloudflare, any SMTP
+  service (with presets), or straight from this server to the recipients'
+  servers, signed with a DKIM key RAST makes: a public IP address is enough.
+  Mail to other domains waits in a queue and is tried again for up to three
+  days. **Control Panel → Mail → DNS records** lists and checks MX, A, SPF,
+  DKIM, DMARC and PTR. **Allow ports below 1024** adds the systemd drop-in
+  for port 25 through the terminal helper.
+
 - **Mail** (new app, migration 0027, [docs/MAIL.md](docs/MAIL.md)): email
   on the server's domain in a Gmail-like window. Every account gets
   `username@domain` by itself; administrators make shared addresses
