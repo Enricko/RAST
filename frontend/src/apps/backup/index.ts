@@ -157,6 +157,7 @@ class BackupCenterApp {
   private readonly listHost: HTMLElement;
   private readonly createButton: HTMLButtonElement;
   private readonly scheduleButton: HTMLButtonElement;
+  private readonly testRestoreButton: HTMLButtonElement;
   private readonly pager: Pager;
   private readonly contentEl: HTMLElement;
   private readonly jobStatusHost: HTMLElement;
@@ -204,11 +205,19 @@ class BackupCenterApp {
     this.createButton.addEventListener("click", () => void this.openCreateDialog());
     this.scheduleButton = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, iconSvg("clock", 14), document.createTextNode("Schedule"));
     this.scheduleButton.addEventListener("click", () => void this.openScheduleEditor());
+    this.testRestoreButton = h(
+      "button",
+      { class: "btn btn-ghost btn-sm", type: "button", title: "Simulate restoring a backup into an isolated sandbox without touching live data" },
+      iconSvg("restore", 14),
+      document.createTextNode("Test restore"),
+    );
+    this.testRestoreButton.addEventListener("click", () => void this.openTestRestorePicker());
     const toolbar = h(
       "div",
       { class: "app-toolbar", role: "toolbar", ariaLabel: "Backup actions" },
       this.createButton,
       this.scheduleButton,
+      this.testRestoreButton,
       h("div", { class: "app-toolbar-spacer" }),
       this.liveIndicator.el,
     );
@@ -332,6 +341,7 @@ class BackupCenterApp {
     );
     this.createButton.classList.add("hidden");
     this.scheduleButton.classList.add("hidden");
+    this.testRestoreButton.classList.add("hidden");
     this.notice.show("Your access to Backup Center was changed.", { kind: "warning" });
     this.ctx.toast.warning("Your access to Backup Center was changed.");
   }
@@ -522,9 +532,11 @@ class BackupCenterApp {
     this.renderList();
     this.createButton.classList.toggle("hidden", this.readOnly);
     this.scheduleButton.classList.toggle("hidden", this.readOnly);
+    this.testRestoreButton.classList.toggle("hidden", this.readOnly);
     this.createButton.disabled = this.unavailable !== null;
     this.createButton.title = this.unavailable !== null ? "Backup creation is not available on this server yet" : "";
     this.scheduleButton.disabled = this.unavailable !== null;
+    this.testRestoreButton.disabled = this.unavailable !== null || !this.backups.some((b) => b.status === "done");
     if (this.contentEl) this.contentEl.scrollTop = scrollTop;
   }
 
@@ -641,6 +653,7 @@ class BackupCenterApp {
   }
 
   private renderList(): void {
+    this.testRestoreButton.disabled = this.unavailable !== null || !this.backups.some((b) => b.status === "done");
     clear(this.listHost);
     const head = h(
       "div",
@@ -748,7 +761,19 @@ class BackupCenterApp {
       actions.append(iconAction("download", "Download archive", () => this.download(backup), !done));
       if (!this.readOnly) {
         actions.append(iconAction("shield", "Verify integrity", () => void this.verify(backup), !done));
-        actions.append(iconAction("restore", "Test restore (sandboxed drill)", () => void this.testRestore(backup), !done));
+        const drillBtn = h(
+          "button",
+          {
+            class: "btn btn-ghost btn-xs backup-drill-btn",
+            type: "button",
+            title: "Run isolated test restore without modifying live data",
+            disabled: !done,
+          },
+          iconSvg("restore", 13),
+          document.createTextNode("Test restore"),
+        );
+        drillBtn.addEventListener("click", () => void this.testRestore(backup));
+        actions.append(drillBtn);
       }
       actions.append(iconAction("info", "Restore guide", () => this.openRestoreGuide(backup)));
     }
@@ -828,6 +853,58 @@ class BackupCenterApp {
     }
   }
 
+
+  private async openTestRestorePicker(): Promise<void> {
+    if (this.denied || this.readOnly) {
+      this.ctx.toast.warning(
+        this.denied ? "Your access to Backup Center was changed." : "You have read-only access to Backup Center.",
+      );
+      return;
+    }
+    const completed = this.backups.filter((b) => b.status === "done");
+    if (completed.length === 0) {
+      this.ctx.toast.warning("No completed backup archives are available to test yet.");
+      return;
+    }
+    const first = completed[0];
+    if (!first) return;
+    if (completed.length === 1) {
+      await this.testRestore(first);
+      return;
+    }
+    const select = h("select", { class: "select", ariaLabel: "Select backup archive to test" });
+    for (const item of completed) {
+      const label = `${item.fileName || item.id} (${formatBytes(item.sizeBytes)} · ${formatDateTime(item.createdAt)})`;
+      select.appendChild(h("option", { value: item.id }, label));
+    }
+    const body = h(
+      "div",
+      { class: "col" },
+      h(
+        "p",
+        { class: "small muted" },
+        "Choose a backup archive to run an isolated restore drill. RAST extracts the archive to a temporary sandbox, verifies every SHA-256 checksum, restores the SQLite database, and checks table integrity without touching live data.",
+      ),
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Backup archive"), select),
+    );
+    const close = modal({
+      within: this.ctx.root,
+      title: "Test restore",
+      body,
+      actions: [
+        { label: "Cancel", variant: "ghost", onClick: () => {} },
+        {
+          label: "Run test restore",
+          variant: "primary",
+          onClick: () => {
+            const chosen = completed.find((b) => b.id === select.value) ?? first;
+            void this.testRestore(chosen);
+          },
+        },
+      ],
+    });
+    this.lc.add(close);
+  }
 
   private async testRestore(backup: Backup): Promise<void> {
     if (this.denied || this.readOnly) {
