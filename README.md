@@ -17,7 +17,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 [![Tracked all-time downloads](https://raw.githubusercontent.com/Enricko/rast/repo-stats/downloads-total.svg)](https://github.com/Enricko/rast/releases)
 [![Repository views in the last 14 days](https://raw.githubusercontent.com/Enricko/rast/repo-stats/views.svg)](#project-activity)
 
-[Website](https://rast.lufria.tech) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
+[Website](https://runrast.com) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#built-in-apps--capabilities) · [Changelog](CHANGELOG.md) · [Report an Issue](https://github.com/Enricko/rast/issues/new/choose)
 
 </div>
 
