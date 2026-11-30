@@ -963,8 +963,9 @@ async fn serve(
     rast::apphost::AppHost::spawn(state.clone());
     // Control Panel → Update: look for new releases, finish an install.
     rast::update_center::spawn(state.clone());
-    // Control Panel → Security / Certificates: watch the firewall and check
-    // certificates in the background.
+    // Control Panel → Security: its settings and block lists (before any
+    // request), the firewall watch, certificate checks and block expiry.
+    rast::security::load(&state.db).await;
     rast::security::spawn(state.clone());
     let app = rast::api::router(state.clone());
 

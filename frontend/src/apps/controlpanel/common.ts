@@ -23,6 +23,8 @@ export interface TabRenderContext {
   actions: HTMLElement;
   /** Deep-link target requested via ctx.params.section. */
   section?: string;
+  /** Show another Control Panel page (and section). */
+  open?: (tab: string, section?: string) => void;
 }
 
 export type TabRenderer = (tab: TabRenderContext) => Promise<(() => void) | void> | (() => void) | void;

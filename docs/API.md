@@ -393,7 +393,7 @@ installable). Manifest format: [`rast-package.schema.json`](rast-package.schema.
 | PATCH | `/api/settings` | `{siteName?, loginMessage?, auditRetentionDays?, trashRetentionDays?, defaultQuotaBytes?}` |
 | GET | `/api/settings/storage` | storage dirs, usage, shares |
 
-## Security and certificates (admin; Control Panel → Security / Certificates)
+## Security (admin; Control Panel → Security)
 
 | Method | Path | Notes |
 | --- | --- | --- |
@@ -404,12 +404,28 @@ installable). Manifest format: [`rast-package.schema.json`](rast-package.schema.
 | POST | `/api/security/certificates/check` | `{}` checks every domain in the background (`checking: true`, then `security.changed`); `{host, port}` checks one and answers when done |
 | POST | `/api/security/certificates/remove` · `/restore` | `{host, port}`: an added domain is removed, a detected one hidden · shown again |
 | PUT | `/api/security/certificates/settings` | `{warnDays}` (1–90, default 14) |
+| POST | `/api/security/firewall/enable` | `{enabled}`: `ufw --force enable` / `ufw disable` through the root helper → the new report (audited as `security.firewall.enable`) |
+| POST | `/api/security/firewall/rules` | `{action:"allow"\|"deny"\|"reject"\|"limit", port?, proto?:"any"\|"tcp"\|"udp", from?, interface?, comment?}` → an inbound ufw rule (`ufw <action> in [on IFACE] from FROM to any [port P] [proto X] [comment C]`); ports `22`, `80,443`, `8000:8100` (a list or range needs tcp or udp), `from` an address or network; comment ≤ 80 characters without quotes → the new report |
+| POST | `/api/security/firewall/rules/delete` | `{spec}` as in `ufw.added[].spec` (a line of `ufw show added` without `ufw `); deleted only when that exact rule still exists (else 400 "That rule changed meanwhile") → the new report; rules are audited as `security.firewall.rule.add` / `.delete` |
+| GET | `/api/security/policy` | `{policy:{idleLogoutMinutes, clearSessionsOnStart, lockoutEnabled, lockoutAttempts, lockoutMinutes, autoBlock, blockAttempts, blockWindowMinutes, blockDays, firewallNotify}, requireTwoFactor, sessionTtlHours, secureCookies, publicUrl, trustedProxies, trustForwardedHeaders, cpu:[{name, status, tone}], kernelMitigations}` |
+| PUT | `/api/security/policy` | any of the policy fields, plus `requireTwoFactor:"off"\|"admins"\|"all"` (requiring it needs 2FA on your own account first) → the view; limits: idle 0–1440 min (0 = never), lockout 3–50 attempts / 1–1440 min, auto block 3–100 attempts within 1–1440 min for 0–365 days (0 = for good) |
+| GET | `/api/security/autoblock` | `{blocked:[{value, addedAt, expiresAt, source:"auto"\|"manual", note, addedBy}], allow:[…]}` |
+| POST | `/api/security/autoblock` | `{list:"block"\|"allow", value, note?, days?}` (an address or a network up to /8 or /16 for IPv6; your own address and this machine are refused for the block list) → the lists |
+| POST | `/api/security/autoblock/remove` | `{list, value}` → the lists |
 
 RAST looks at the firewall every 5 minutes and tells administrators when it or
 fail2ban stops (and when it is back); it checks certificates every 6 hours and
 tells them once per step when one enters the warning window, 3 days, expires,
 is not trusted, or fails two checks in a row. Everything is kept in `settings`
 (`security.*` keys).
+
+Auto Block counts failed sign-ins (unknown account, wrong password, wrong
+2-factor code) per address; once an address reaches the limit within the
+window, every request from it gets `403 {"error":{"code":"blocked"}}` until the
+block runs out. Addresses come from `trusted_proxies` / `X-Forwarded-For` like
+the audit log, this machine is never blocked, and the allow list wins over the
+block list. `GET /api/auth/me` carries `idleLogoutMinutes` (0 for app windows
+on the server): the desktop signs out after that long without input.
 
 ## Chunked uploads (large files behind proxies)
 

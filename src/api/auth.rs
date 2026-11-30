@@ -132,6 +132,7 @@ pub async fn login(
                 .ip(&ip_str),
         )
         .await;
+        crate::security::autoblock::failed_sign_in(&state, ip).await;
         return Err(AppError::Unauthorized("invalid username or password"));
     };
 
@@ -167,8 +168,13 @@ pub async fn login(
 
     let ok = password::verify_password_async(body.password.clone(), stored_hash.clone()).await?;
     if !ok {
+        let lockout = crate::security::policy::current();
         let attempts = failed_attempts + 1;
-        let lock_until = if attempts >= 5 { now + 15 * 60_000 } else { 0 };
+        let lock_until = if lockout.lockout_enabled && attempts >= lockout.lockout_attempts {
+            now + lockout.lockout_minutes * 60_000
+        } else {
+            0
+        };
         sqlx::query("UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?")
             .bind(if lock_until > 0 { 0 } else { attempts })
             .bind(lock_until)
@@ -194,16 +200,20 @@ pub async fn login(
                 .anonymous(&username)
                 .failure()
                 .detail(if lock_until > 0 {
-                    "invalid password; account locked for 15 minutes"
+                    format!(
+                        "invalid password; account locked for {} minutes",
+                        lockout.lockout_minutes
+                    )
                 } else {
-                    "invalid password"
+                    "invalid password".to_string()
                 })
                 .ip(&ip_str),
         )
         .await;
+        crate::security::autoblock::failed_sign_in(&state, ip).await;
         if lock_until > 0 {
             return Err(AppError::TooManyRequests {
-                retry_after_secs: 900,
+                retry_after_secs: (lockout.lockout_minutes * 60) as u64,
                 message: "account temporarily locked after too many failed attempts",
             });
         }
@@ -265,6 +275,7 @@ pub async fn login(
     .await?;
     state.login_user_limiter.reset(&user_key);
     state.login_ip_limiter.reset(&ip_str);
+    crate::security::autoblock::signed_in(ip);
 
     issue_login_session(
         &state,
@@ -348,6 +359,9 @@ pub struct MeResponse {
     pub require_two_factor: String,
     /// True when policy requires this signed-in account to enroll in 2FA before using RAST.
     pub must_setup_two_factor: bool,
+    /// Sign the browser out after this many minutes without input (0 = never;
+    /// Control Panel → Security).
+    pub idle_logout_minutes: i64,
     /// A session of an app's window on the server (`session::WINDOW_SESSION_AGENT`):
     /// the page shows the one window its address names (`?window=<appId>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -432,6 +446,11 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
         server_time: db::now_ms(),
         require_two_factor: policy.as_str().to_string(),
         must_setup_two_factor,
+        idle_logout_minutes: if window {
+            0
+        } else {
+            crate::security::policy::current().idle_logout_minutes
+        },
         user: UserDto::from(record),
         window,
     }))
@@ -821,6 +840,7 @@ pub async fn login_2fa(
                 .login_user_limiter
                 .reset(&user.username.to_ascii_lowercase());
             state.login_ip_limiter.reset(&ip_str);
+            crate::security::autoblock::signed_in(ip);
             let ua = headers
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
@@ -859,6 +879,7 @@ pub async fn login_2fa(
                     .ip(&ip_str),
             )
             .await;
+            crate::security::autoblock::failed_sign_in(&state, ip).await;
             if exhausted {
                 Err(AppError::Unauthorized(
                     "too many invalid codes; please sign in again",

@@ -11,21 +11,36 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
-- **Control Panel → Security.** Firewall monitoring for administrators: which
-  firewall is in charge (ufw, firewalld, iptables or nftables) with its
-  policies and rules, packets it blocked in the last 24 hours (per hour, top
-  sources and ports, recent ones), failed SSH sign-ins, fail2ban jails with
-  their banned addresses (and Unban), and the ports open to other machines
-  with who can reach each one. Read through the root helper with one fixed
-  read-only script; the page follows changes live, and administrators get a
-  notification when the firewall or fail2ban stops.
-- **Control Panel → Certificates.** SSL certificate monitoring: the domains of
-  RAST's address, Cloudflare Tunnel, nginx, Apache and Caddy are found by
-  themselves, more can be added (any port), and each is checked with a TLS
-  handshake every 6 hours: issuer, names, dates, days left and whether
-  browsers trust it. Administrators get a notification before one expires
-  (14 days by default, adjustable), at 3 days, when it expires and when a
-  check keeps failing.
+- **Control Panel → Security**, laid out like a NAS control panel: tabs
+  Security, Account, Firewall, Protection, Certificate and Advanced, each with
+  blue section headings and Reset / Apply at the bottom.
+  - *Security*: sign out browsers after a period without activity (logout
+    timer, shared by every RAST tab of a browser), sign everyone out when RAST
+    restarts, the web protections RAST always sends (CSRF, CSP, frame
+    ancestors, secure cookies) and the trusted proxies.
+  - *Account*: enforce 2-factor authentication for administrators or all
+    users (moved here from Settings), and account lockout with its number of
+    failed sign-ins and lock time.
+  - *Firewall*: turn ufw on or off (with a check of open ports first),
+    firewall notifications, and the rule list with Create and Delete (ufw
+    rules written through the root helper, checked word by word and audited);
+    blocked packets per hour with top sources and ports, open ports and who
+    can reach them, and the raw ufw / iptables / nftables output.
+  - *Protection*: Auto Block turns away an address after too many failed
+    sign-ins within some minutes (for a number of days or for good), with an
+    allow list and a block list (addresses or networks); fail2ban jails with
+    Unban; failed SSH sign-ins.
+  - *Certificate*: the SSL certificates of this server's domains as a list,
+    each with its expiry date in its status colour and details under its
+    chevron. Domains of RAST's address, Cloudflare Tunnel, nginx, Apache and
+    Caddy are found by themselves, more can be added (any port), and each is
+    checked with a TLS handshake every 6 hours. Administrators get a
+    notification before one expires (14 days by default, adjustable), at 3
+    days, when it expires and when a check keeps failing.
+  - *Advanced*: how the CPU stands against Spectre, Meltdown and their kin,
+    and whether the kernel starts with `mitigations=off`.
+  Administrators also get a notification when the firewall or fail2ban stops,
+  and when Auto Block blocks an address. Every tab follows changes live.
 
 ### Planned
 

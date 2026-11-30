@@ -1,628 +1,451 @@
-// Control Panel → Security: the firewall, fail2ban, blocked connections,
-// failed SSH sign-ins and the ports open to other machines. Everything comes
-// from the root helper (GET /api/security/firewall); the page asks again every
-// 30 seconds while it is open and at once when `security.changed` says the
-// firewall changed. Tiles show one line each; details open in dialogs that
-// follow the live data.
+// Control Panel → Security, laid out like a NAS control panel: tabs for
+// Security (sign-in and web protections), Account (2-factor authentication
+// and account protection), Firewall, Protection (auto block, fail2ban, SSH),
+// Certificate and Advanced (CPU vulnerability protection). Settings tabs end
+// with Reset / Apply; every tab follows `security.changed` live.
 
 import "./security.css";
 import { apiErrorMessage } from "../../core/api";
-import { badge, banner, codeValue, kvList, type Tone } from "../../core/components";
+import type { AppContext } from "../../core/app";
+import { banner } from "../../core/components";
 import { h } from "../../core/dom";
-import { formatCount, formatDateTime, formatTime, relativeTime } from "../../core/format";
-import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
-import { confirmDialog, modal } from "../../core/ui";
-import { pageIntro, type TabRenderContext } from "./common";
+import type { TabRenderContext } from "./common";
+import { renderCertificatePanel } from "./certificates";
+import { renderFirewallPanel, renderProtectionPanel } from "./firewall";
+import {
+  applyBar,
+  checkOption,
+  hint,
+  numberField,
+  panelSection,
+  radioGroup,
+  tabStrip,
+  valueRow,
+  type PanelTab,
+} from "./panel";
 
-/** How often an open page asks again. */
-const POLL_MS = 30_000;
-
-interface Count {
-  value: string;
-  count: number;
+/** What a tab of the Security page gets. */
+export interface PanelContext {
+  ctx: AppContext;
+  host: HTMLElement;
+  /** The Control Panel header's action slot. */
+  actions: HTMLElement;
+  /** Show another Control Panel page. */
+  open: (tab: string, section?: string) => void;
 }
 
-interface UfwRule {
-  to: string;
-  action: string;
-  from: string;
-  comment: string | null;
-  v6: boolean;
+export type PanelRenderer = (p: PanelContext) => Promise<(() => void) | void>;
+
+export interface Policy {
+  idleLogoutMinutes: number;
+  clearSessionsOnStart: boolean;
+  lockoutEnabled: boolean;
+  lockoutAttempts: number;
+  lockoutMinutes: number;
+  autoBlock: boolean;
+  blockAttempts: number;
+  blockWindowMinutes: number;
+  blockDays: number;
+  firewallNotify: boolean;
 }
 
-interface Ufw {
-  active: boolean;
-  logging: string | null;
-  incoming: string | null;
-  outgoing: string | null;
-  routed: string | null;
-  rules: UfwRule[];
-  error?: string;
+export interface PolicyView {
+  policy: Policy;
+  requireTwoFactor: "off" | "admins" | "all";
+  sessionTtlHours: number;
+  secureCookies: boolean;
+  publicUrl: string | null;
+  trustedProxies: string[];
+  trustForwardedHeaders: boolean;
+  cpu: Array<{ name: string; status: string; tone: "ok" | "warn" | "error" }>;
+  kernelMitigations: string;
 }
 
-interface Iptables {
-  policies: Record<string, string>;
-  rules: number;
-  chains: number;
-  raw: string;
-}
+export type PolicyPatch = Partial<Policy> & { requireTwoFactor?: string };
 
-interface Jail {
-  name: string;
-  currentlyFailed: number;
-  totalFailed: number;
-  currentlyBanned: number;
-  totalBanned: number;
-  banned: string[];
-  bannedMore: number;
-  bantime: number | null;
-  findtime: number | null;
-  maxretry: number | null;
-}
+const TABS: PanelTab[] = [
+  { id: "security", label: "Security" },
+  { id: "account", label: "Account" },
+  { id: "firewall", label: "Firewall" },
+  { id: "protection", label: "Protection" },
+  { id: "certificate", label: "Certificate" },
+  { id: "advanced", label: "Advanced" },
+];
 
-interface BlockedPacket {
-  ts: number;
-  label: string;
-  iface: string | null;
-  src: string | null;
-  proto: string | null;
-  port: number | null;
-}
-
-interface Blocked {
-  total: number;
-  hours: Array<{ ts: number; count: number }>;
-  sources: Count[];
-  ports: Count[];
-  recent: BlockedPacket[];
-}
-
-interface Listener {
-  proto: string;
-  port: number;
-  addresses: string[];
-  process: string | null;
-  exposure: "open" | "limited" | "blocked" | null;
-  exposureDetail: string | null;
-}
-
-interface FirewallReport {
-  checkedAt: number;
-  helper: boolean;
-  helperError?: string;
-  backend: string | null;
-  active: boolean;
-  ufw: Ufw | null;
-  firewalld: { running: boolean; zone: string | null; detail: string } | null;
-  iptables: Iptables | null;
-  ip6tables: Iptables | null;
-  nftables: string | null;
-  fail2ban: { installed: boolean; running: boolean; jails: Jail[] };
-  blocked: Blocked | null;
-  ssh: { total: number; sources: Count[] } | null;
-  ports: Listener[];
-  localPorts: number;
-  truncated: boolean;
-}
-
-type TileState = "ok" | "warn" | "off";
-
-const BACKEND_NAMES: Record<string, string> = {
-  ufw: "ufw",
-  firewalld: "firewalld",
-  iptables: "iptables",
-  nftables: "nftables",
+const RENDERERS: Record<string, PanelRenderer> = {
+  security: renderSecurityPanel,
+  account: renderAccountPanel,
+  firewall: renderFirewallPanel,
+  protection: renderProtectionPanel,
+  certificate: renderCertificatePanel,
+  advanced: renderAdvancedPanel,
 };
 
-export async function renderSecurityTab(tab: TabRenderContext): Promise<(() => void) | void> {
+/** Older links name these tabs differently. */
+function tabFor(section: string | undefined): string {
+  switch (section) {
+    case "certificates":
+      return "certificate";
+    case "fail2ban":
+    case "autoblock":
+      return "protection";
+    default:
+      return section && RENDERERS[section] ? section : "security";
+  }
+}
+
+export async function renderSecurityTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
   host.replaceChildren();
   actions.replaceChildren();
-  let view: FirewallReport | null = null;
-  let disposed = false;
-  let loading = false;
-  // Parts of open dialogs that follow the live data.
-  const live = new Map<HTMLElement, (v: FirewallReport) => void>();
-  const keepLive = (el: HTMLElement, draw: (v: FirewallReport) => void): void => {
-    live.set(el, draw);
-    if (view) draw(view);
-  };
+  let current = tabFor(tab.section);
+  let cleanup: (() => void) | void;
+  let token = 0;
+  const body = h("div", { class: "syn-body" });
+  const strip = tabStrip(TABS, current, (id) => void show(id));
+  host.append(h("div", { class: "syn-page" }, strip.el, body));
 
-  const checked = h("span", { class: "small muted" });
-  const refreshButton = h(
-    "button",
-    { class: "btn btn-sm", type: "button", onClick: () => void load({ fresh: true }) },
-    iconSvg("refresh", 14),
-    "Refresh",
-  ) as HTMLButtonElement;
-  actions.append(checked, refreshButton);
-  const content = h("div", { class: "sec-page" }, h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Asking the firewall…")));
-  host.append(pageIntro(null, "The firewall, fail2ban and the connections the server turned away. This page follows changes as they happen."), content);
-
-  async function load(options: { fresh?: boolean; quiet?: boolean } = {}): Promise<void> {
-    if (loading || disposed) return;
-    loading = true;
-    refreshButton.disabled = true;
+  async function show(id: string): Promise<void> {
+    current = id;
+    strip.set(id);
+    ctx.saveState({ tab: "security", section: id });
+    cleanup?.();
+    cleanup = undefined;
+    const mine = ++token;
+    actions.replaceChildren();
+    body.replaceChildren(h("div", { class: "cp-loading", role: "status" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading…")));
+    const panelHost = h("div", { class: "syn-body" });
     try {
-      view = await ctx.api.get<FirewallReport>("/api/security/firewall", options.fresh ? { fresh: 1 } : undefined);
-      if (!disposed) render();
+      const done = await RENDERERS[id]!({ ctx, host: panelHost, actions, open: tab.open ?? (() => undefined) });
+      if (mine !== token) {
+        if (typeof done === "function") done();
+        return;
+      }
+      body.replaceChildren(panelHost);
+      cleanup = done;
     } catch (error) {
-      if (disposed) return;
-      if (options.quiet && view) return;
-      content.replaceChildren(
+      if (mine !== token) return;
+      body.replaceChildren(
         h(
           "div",
           { class: "error-state" },
-          h("div", { class: "error-title" }, "Could not load Security"),
+          h("div", { class: "error-title" }, "Could not load this tab"),
           h("div", { class: "error-detail" }, apiErrorMessage(error)),
-          h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
+          h("button", { class: "btn btn-sm", type: "button", onClick: () => void show(id) }, "Retry"),
         ),
       );
-    } finally {
-      loading = false;
-      refreshButton.disabled = false;
     }
   }
 
-  // ---- Pieces ---------------------------------------------------------------
+  await show(current);
+  return () => {
+    token++;
+    cleanup?.();
+  };
+}
 
-  const note = (text: string, tone: "muted" | "warn" = "muted"): HTMLElement => h("p", { class: `small ${tone === "warn" ? "sec-warn" : "muted"}` }, text);
-  const plural = (n: number, one: string, many = `${one}s`): string => `${formatCount(n)} ${n === 1 ? one : many}`;
+// ---------------------------------------------------------------------------
+// Settings tabs: one form over /api/security/policy
+// ---------------------------------------------------------------------------
 
-  function tile(icon: string, label: string, value: string, state: TileState, action: string, onClick: () => void): HTMLElement {
-    return h(
-      "section",
-      { class: `sec-tile is-${state}` },
-      h("span", { class: "sec-tile-icon" }, iconSvg(icon, 20)),
-      h("span", { class: "sec-tile-label small muted" }, label),
-      h("strong", { class: "sec-tile-value", title: value }, value),
-      h("button", { class: "btn btn-sm", type: "button", onClick }, action),
-    );
-  }
+interface PolicyForm {
+  /** The page's sections. */
+  nodes: Node[];
+  /** Put the server's values into the inputs. */
+  fill: (view: PolicyView) => void;
+  /** What the inputs say now, as a change to send. */
+  read: () => PolicyPatch;
+  /** Enable or disable dependent inputs. */
+  sync?: () => void;
+}
 
-  function firewallLine(v: FirewallReport): [string, TileState] {
-    if (!v.helper) return ["Needs the root helper", "off"];
-    const name = v.backend ? BACKEND_NAMES[v.backend] ?? v.backend : "Firewall";
-    if (!v.active) return [v.backend ? `${name} is off` : "No firewall", "warn"];
-    return [`${name} · on`, "ok"];
-  }
+/**
+ * A settings tab: build its inputs, keep Apply enabled while they differ from
+ * the server, send the change, and take changes made elsewhere while
+ * nothing is being edited here.
+ */
+export async function policyPanel(
+  p: PanelContext,
+  build: (view: PolicyView) => PolicyForm,
+  options: { onSaved?: (view: PolicyView) => void } = {},
+): Promise<() => void> {
+  const { ctx, host } = p;
+  let view = await ctx.api.get<PolicyView>("/api/security/policy");
+  const form = build(view);
+  let baseline = "";
+  const snapshot = (): string => JSON.stringify(form.read());
+  const fill = (next: PolicyView): void => {
+    view = next;
+    form.fill(next);
+    form.sync?.();
+    baseline = snapshot();
+    bar.setDirty(false);
+  };
+  const changed = (): void => {
+    form.sync?.();
+    bar.setDirty(snapshot() !== baseline);
+  };
+  const bar = applyBar({
+    onReset: () => fill(view),
+    onApply: async () => {
+      try {
+        const next = await ctx.api.put<PolicyView>("/api/security/policy", form.read());
+        fill(next);
+        options.onSaved?.(next);
+      } catch (error) {
+        ctx.toast.error(apiErrorMessage(error));
+      }
+    },
+  });
+  const page = h("div", { class: "syn-form" }, ...form.nodes);
+  page.addEventListener("input", changed);
+  page.addEventListener("change", changed);
+  host.append(page, h("div", { class: "syn-spacer" }), bar.el);
+  fill(view);
 
-  function fail2banLine(v: FirewallReport): [string, TileState] {
-    const f = v.fail2ban;
-    if (!v.helper) return ["Needs the root helper", "off"];
-    if (!f.installed) return ["Not installed", "off"];
-    if (!f.running) return ["Stopped", "warn"];
-    const banned = f.jails.reduce((sum, jail) => sum + jail.currentlyBanned, 0);
-    return [`${plural(f.jails.length, "jail")} · ${formatCount(banned)} banned`, "ok"];
-  }
+  const realtime = getRealtime(ctx.events);
+  const reload = debounceTask(() => {
+    void ctx.api
+      .get<PolicyView>("/api/security/policy")
+      .then((next) => {
+        if (snapshot() === baseline) fill(next);
+        else view = next;
+      })
+      .catch(() => undefined);
+  }, 250);
+  const stops = [
+    realtime.on<{ part?: string }>("security.changed", (data) => {
+      if (data?.part === "policy") reload.run();
+    }),
+    realtime.on<{ keys?: string[] }>("settings.changed", (data) => {
+      if (data?.keys?.includes("requireTwoFactor")) reload.run();
+    }),
+    realtime.onResync(() => reload.run()),
+  ];
+  return () => {
+    reload.cancel();
+    for (const stop of stops) stop();
+  };
+}
 
-  function portsLine(v: FirewallReport): [string, TileState] {
-    if (!v.helper) return ["Needs the root helper", "off"];
-    const open = v.ports.filter((p) => p.exposure === "open").length;
-    const limited = v.ports.filter((p) => p.exposure === "limited").length;
-    if (!v.ports.length) return ["Nothing listens outside", "ok"];
-    if (v.ports.every((p) => p.exposure === null)) return [plural(v.ports.length, "port"), "ok"];
-    const parts = [`${formatCount(open)} open`];
-    if (limited) parts.push(`${formatCount(limited)} limited`);
-    return [parts.join(" · "), open > 0 && !v.active ? "warn" : "ok"];
-  }
+// ---- Security ------------------------------------------------------------------
 
-  // ---- Blocked chart ------------------------------------------------------------
-
-  function hourChart(blocked: Blocked, tall = false): HTMLElement {
-    const max = Math.max(1, ...blocked.hours.map((hour) => hour.count));
-    const bars = blocked.hours.map((hour, index) => {
-      const label = `${formatTime(hour.ts).slice(0, 5)} · ${plural(hour.count, "blocked packet")}`;
-      const height = hour.count ? Math.max(4, Math.round((hour.count / max) * 100)) : 0;
-      return h(
-        "div",
-        { class: "sec-bar", title: label, ariaLabel: label },
-        h("span", { class: `sec-bar-fill${hour.count ? "" : " is-empty"}`, style: `height:${height}%` }),
-        index % 6 === 0 ? h("span", { class: "sec-bar-tick" }, formatTime(hour.ts).slice(0, 5)) : null,
-      );
+function renderSecurityPanel(p: PanelContext): Promise<() => void> {
+  return policyPanel(p, (first) => {
+    const idle = checkOption({
+      label: "Sign out browsers after a period without activity",
+      hint: "Each open desktop counts keyboard, mouse and touch input. App windows that RAST runs on the server stay signed in.",
     });
-    return h("div", { class: `sec-chart${tall ? " is-tall" : ""}`, role: "img", ariaLabel: `${plural(blocked.total, "blocked packet")} in the last 24 hours` }, ...bars);
-  }
-
-  function countTable(title: string, rows: Count[], empty: string, format: (value: string) => string = (value) => value): HTMLElement {
-    return h(
-      "div",
-      { class: "sec-counts" },
-      h("div", { class: "sec-counts-title small muted" }, title),
-      rows.length
-        ? h(
-            "ul",
-            { class: "sec-count-list" },
-            ...rows.map((row) => h("li", {}, h("code", {}, format(row.value)), h("span", { class: "small muted" }, formatCount(row.count)))),
-          )
-        : h("div", { class: "small faint" }, empty),
-    );
-  }
-
-  // ---- Dialogs ----------------------------------------------------------------
-
-  function firewallDialog(): void {
-    const box = h("div", { class: "sec-dialog" });
-    keepLive(box, (v) => {
-      const parts: Array<HTMLElement | null> = [];
-      if (!v.helper) {
-        parts.push(helperBanner(v));
-        box.replaceChildren(...parts.filter((p): p is HTMLElement => p !== null));
-        return;
-      }
-      const [line] = firewallLine(v);
-      const ufw = v.ufw;
-      const rows: Array<[string, string | Node | null]> = [["Firewall", v.active && ufw?.incoming ? `${line} · ${ufw.incoming} incoming` : line]];
-      if (ufw) {
-        rows.push(["Incoming", ufw.incoming], ["Outgoing", ufw.outgoing], ["Routed", ufw.routed], ["Logging", ufw.logging]);
-      }
-      if (v.firewalld) rows.push(["firewalld", v.firewalld.running ? `running${v.firewalld.zone ? ` · zone ${v.firewalld.zone}` : ""}` : "not running"]);
-      if (v.iptables) rows.push(["iptables (IPv4)", policyLine(v.iptables)]);
-      if (v.ip6tables) rows.push(["iptables (IPv6)", policyLine(v.ip6tables)]);
-      parts.push(kvList(rows));
-      if (ufw?.error) parts.push(note(ufw.error, "warn"));
-      if (ufw) {
-        parts.push(
-          ufw.rules.length
-            ? h(
-                "div",
-                { class: "cp-table-wrap" },
-                h(
-                  "table",
-                  { class: "table sec-table" },
-                  h("thead", {}, h("tr", {}, h("th", {}, "To"), h("th", {}, "Action"), h("th", {}, "From"), h("th", {}, "Note"))),
-                  h(
-                    "tbody",
-                    {},
-                    ...ufw.rules.map((rule) =>
-                      h(
-                        "tr",
-                        {},
-                        h("td", {}, h("code", {}, rule.to.replace(" (v6)", "")), rule.v6 ? badge("IPv6", "neutral") : null),
-                        h("td", {}, badge(rule.action, rule.action.startsWith("ALLOW") ? "ok" : rule.action.startsWith("LIMIT") ? "info" : "error")),
-                        h("td", {}, h("code", {}, rule.from.replace(" (v6)", ""))),
-                        h("td", { class: "small muted" }, rule.comment ?? ""),
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            : note("ufw has no rules of its own: its default policies decide."),
-        );
-        parts.push(h("div", { class: "sec-hint small muted" }, "Change rules in Terminal, for example ", h("code", {}, "sudo ufw allow 443/tcp"), ". This page shows the change by itself."));
-      }
-      if (v.firewalld?.detail) parts.push(rawBlock("firewalld zone", v.firewalld.detail, true));
-      if (v.iptables?.raw) parts.push(rawBlock(`iptables rules, IPv4 (${formatCount(v.iptables.rules)})`, v.iptables.raw));
-      if (v.ip6tables?.raw) parts.push(rawBlock(`iptables rules, IPv6 (${formatCount(v.ip6tables.rules)})`, v.ip6tables.raw));
-      if (v.nftables) parts.push(rawBlock("nftables ruleset", v.nftables));
-      box.replaceChildren(...parts.filter((p): p is HTMLElement => p !== null));
+    const idleMinutes = numberField({ label: "Logout timer", value: first.policy.idleLogoutMinutes || 15, min: 1, max: 1440, unit: "minutes" });
+    const clear = checkOption({
+      label: "Sign everyone out when RAST restarts",
+      hint: "After a restart or an update, every account signs in again.",
     });
-    openDialog("Firewall", box, box);
-  }
+    const lifetime = h("span", {});
+    const cookies = checkOption({ label: "Send the sign-in cookie over HTTPS only (Secure cookies)", disabled: true });
+    const proxies = h("div", { class: "syn-field-value" });
+    const forwarded = h("span", {});
 
-  function policyLine(ipt: Iptables): string {
-    const policy = ["INPUT", "FORWARD", "OUTPUT"].map((chain) => `${chain} ${ipt.policies[chain] ?? "?"}`).join(" · ");
-    return `${policy} · ${plural(ipt.rules, "rule")}`;
-  }
+    return {
+      nodes: [
+        panelSection("Login Settings", [
+          idle.el,
+          h("div", { class: "syn-indent" }, idleMinutes.el),
+          valueRow("Session lifetime", lifetime),
+          hint("Activity extends a session up to this long. Set in the server configuration as session_ttl_hours."),
+          clear.el,
+        ]),
+        panelSection("Web Protections", [
+          checkOption({
+            label: "Protect against cross-site request forgery (CSRF)",
+            hint: "Always on: every change carries a token tied to its session.",
+            checked: true,
+            disabled: true,
+          }).el,
+          checkOption({
+            label: "Send a Content Security Policy (CSP) header",
+            hint: "Always on: pages load scripts from RAST only.",
+            checked: true,
+            disabled: true,
+          }).el,
+          checkOption({
+            label: "Keep other websites from embedding RAST in a frame",
+            hint: "Always on (frame-ancestors 'none'), which guards against clickjacking.",
+            checked: true,
+            disabled: true,
+          }).el,
+          cookies.el,
+        ]),
+        panelSection("Trusted Proxies", [
+          hint("When RAST runs behind a proxy (Cloudflare Tunnel, nginx), it takes the visitor's address from the proxies listed here. Sign-in limits, Auto Block and the activity log use that address."),
+          valueRow("Trusted proxies", proxies),
+          valueRow("Forwarded addresses", forwarded),
+          hint("Set in the server configuration as trusted_proxies."),
+        ]),
+      ],
+      fill: (view) => {
+        idle.input.checked = view.policy.idleLogoutMinutes > 0;
+        idleMinutes.input.value = String(view.policy.idleLogoutMinutes || Number(idleMinutes.input.value) || 15);
+        clear.input.checked = view.policy.clearSessionsOnStart;
+        lifetime.textContent = `${view.sessionTtlHours} hours`;
+        cookies.input.checked = view.secureCookies;
+        const cookieHint = cookies.el.querySelector(".syn-hint") ?? cookies.el.appendChild(h("p", { class: "syn-hint is-under" }));
+        cookieHint.textContent = view.secureCookies
+          ? "On, from the server configuration (secure_cookies)."
+          : "Off in the server configuration (secure_cookies). Turn it on when RAST is reached over HTTPS.";
+        proxies.replaceChildren(...(view.trustedProxies.length ? view.trustedProxies.map((net) => h("code", { class: "syn-chip" }, net)) : [h("span", { class: "muted" }, "None: RAST uses the connecting address")]));
+        forwarded.textContent = view.trustForwardedHeaders ? "Read from CF-Connecting-IP and X-Forwarded-For" : "Ignored";
+      },
+      sync: () => idleMinutes.setDisabled(!idle.input.checked),
+      read: () => ({
+        idleLogoutMinutes: idle.input.checked ? idleMinutes.value() : 0,
+        clearSessionsOnStart: clear.input.checked,
+      }),
+    };
+  });
+}
 
-  function rawBlock(title: string, text: string, open = false): HTMLElement {
-    const details = h("details", { class: "sec-raw" }, h("summary", {}, title), h("pre", {}, text)) as HTMLDetailsElement;
-    details.open = open;
-    return details;
-  }
+// ---- Account ------------------------------------------------------------------
 
-  function blockedDialog(): void {
-    const box = h("div", { class: "sec-dialog" });
-    keepLive(box, (v) => {
-      const b = v.blocked;
-      if (!v.helper) {
-        box.replaceChildren(helperBanner(v));
-        return;
-      }
-      if (!b) {
-        box.replaceChildren(note("The kernel log is not available here, so blocked connections are not counted."));
-        return;
-      }
-      box.replaceChildren(
-        h("div", { class: "sec-big" }, h("strong", {}, formatCount(b.total)), h("span", { class: "muted" }, " blocked in the last 24 hours")),
-        hourChart(b, true),
-        h(
-          "div",
-          { class: "sec-count-grid" },
-          countTable("Top sources", b.sources, "Nobody yet"),
-          countTable("Top ports", b.ports, "Nothing yet", (value) => value.replace("/", " / ")),
+function renderAccountPanel(p: PanelContext): Promise<() => void> {
+  return policyPanel(p, (first) => {
+    const enforce = checkOption({ label: "Enforce 2-factor authentication for the following users" });
+    const who = radioGroup({
+      name: "sec-2fa-who",
+      value: first.requireTwoFactor === "all" ? "all" : "admins",
+      choices: [
+        { value: "admins", label: "Administrators" },
+        { value: "all", label: "All users" },
+      ],
+    });
+    const lockout = checkOption({
+      label: "Lock an account after repeated failed sign-ins",
+      hint: "Wrong passwords in a row lock the account for a while, whatever address they come from.",
+    });
+    const attempts = numberField({ label: "Failed sign-ins in a row", value: first.policy.lockoutAttempts, min: 3, max: 50 });
+    const minutes = numberField({ label: "Lock the account for", value: first.policy.lockoutMinutes, min: 1, max: 1440, unit: "minutes" });
+    const profileLink = h(
+      "button",
+      { class: "syn-link", type: "button", onClick: () => p.open("profile", "security") },
+      "Profile",
+    );
+    return {
+      nodes: [
+        panelSection("2-Factor Authentication", [
+          enforce.el,
+          h("div", { class: "syn-indent" }, who.el),
+          hint("Accounts without 2-factor authentication set it up the next time they sign in."),
+          h("p", { class: "syn-note" }, h("strong", {}, "Note: "), "You can set up 2-factor authentication for your own account in ", profileLink, "."),
+        ], { collapsible: true }),
+        panelSection("Account Protection", [
+          lockout.el,
+          h("div", { class: "syn-indent" }, attempts.el, minutes.el),
+          hint("Auto Block in the Protection tab turns away addresses that keep failing, across all accounts."),
+        ], { collapsible: true }),
+      ],
+      fill: (view) => {
+        enforce.input.checked = view.requireTwoFactor !== "off";
+        who.set(view.requireTwoFactor === "all" ? "all" : "admins");
+        lockout.input.checked = view.policy.lockoutEnabled;
+        attempts.input.value = String(view.policy.lockoutAttempts);
+        minutes.input.value = String(view.policy.lockoutMinutes);
+      },
+      sync: () => {
+        who.setDisabled(!enforce.input.checked);
+        attempts.setDisabled(!lockout.input.checked);
+        minutes.setDisabled(!lockout.input.checked);
+      },
+      read: () => ({
+        requireTwoFactor: enforce.input.checked ? who.value() : "off",
+        lockoutEnabled: lockout.input.checked,
+        lockoutAttempts: attempts.value(),
+        lockoutMinutes: minutes.value(),
+      }),
+    };
+  });
+}
+
+// ---- Advanced ------------------------------------------------------------------
+
+const CPU_NAMES: Record<string, string> = {
+  meltdown: "Meltdown",
+  spectre_v1: "Spectre variant 1",
+  spectre_v2: "Spectre variant 2",
+  spec_store_bypass: "Speculative Store Bypass",
+  l1tf: "L1 Terminal Fault",
+  mds: "Microarchitectural Data Sampling",
+  tsx_async_abort: "TSX Asynchronous Abort",
+  itlb_multihit: "iTLB multihit",
+  srbds: "Special Register Buffer Data Sampling",
+  mmio_stale_data: "MMIO Stale Data",
+  retbleed: "Retbleed",
+  spec_rstack_overflow: "Speculative Return Stack Overflow",
+  gather_data_sampling: "Gather Data Sampling (Downfall)",
+  reg_file_data_sampling: "Register File Data Sampling",
+  its: "Indirect Target Selection",
+  tsa: "Transient Scheduler Attacks",
+  vmscape: "VMScape",
+  old_microcode: "Old microcode",
+  indirect_target_selection: "Indirect Target Selection",
+};
+
+async function renderAdvancedPanel(p: PanelContext): Promise<() => void> {
+  const { ctx, host } = p;
+  const box = h("div", {});
+  host.append(box);
+  const draw = (view: PolicyView): void => {
+    const vulnerable = view.cpu.filter((issue) => issue.tone === "error").length;
+    const mitigations = view.kernelMitigations;
+    box.replaceChildren(
+      panelSection("Spectre and Meltdown Protection", [
+        hint(
+          "The Linux kernel guards against CPU flaws such as Spectre and Meltdown. ",
+          mitigations === "off"
+            ? "This server starts with mitigations=off, so the protection is off for speed."
+            : `This server starts with mitigations=${mitigations}.`,
         ),
-        ...(b.recent.length
-          ? [h(
-              "div",
-              { class: "cp-table-wrap" },
-              h(
-                "table",
-                { class: "table sec-table" },
-                h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "From"), h("th", {}, "To port"), h("th", {}, "Interface"), h("th", {}, "Rule"))),
-                h(
-                  "tbody",
-                  {},
-                  ...b.recent.map((packet) =>
-                    h(
-                      "tr",
-                      {},
-                      h("td", { class: "small", title: formatDateTime(packet.ts) }, relativeTime(packet.ts)),
-                      h("td", {}, h("code", {}, packet.src ?? "?")),
-                      h("td", {}, packet.port ? `${packet.port}${packet.proto ? ` / ${packet.proto}` : ""}` : packet.proto ?? "—"),
-                      h("td", { class: "small muted" }, packet.iface ?? "—"),
-                      h("td", { class: "small muted" }, packet.label || "—"),
-                    ),
-                  ),
-                ),
-              ),
-            )]
-          : []),
-        note(v.ufw ? "Counted from the kernel log. ufw logs a few packets a minute per rule, so busy hours show a sample." : "Counted from the kernel log entries the firewall writes for refused packets."),
-      );
-    });
-    openDialog("Blocked connections", box, box);
-  }
-
-  function fail2banDialog(): void {
-    const box = h("div", { class: "sec-dialog" });
-    keepLive(box, (v) => {
-      const f = v.fail2ban;
-      if (!v.helper) {
-        box.replaceChildren(helperBanner(v));
-        return;
-      }
-      if (!f.installed) {
-        box.replaceChildren(
-          h("p", {}, "fail2ban watches sign-in logs and bans addresses that keep failing (SSH and more). Install it in Terminal; its sshd jail works right away:"),
-          codeValue("sudo apt install fail2ban"),
-          note("This page lists its jails and banned addresses as soon as it runs."),
-        );
-        return;
-      }
-      if (!f.running) {
-        box.replaceChildren(
-          banner({ kind: "warn", title: "fail2ban is stopped", message: "Addresses that keep failing to sign in are not banned while it is stopped. Start it in Terminal:" }),
-          codeValue("sudo systemctl enable --now fail2ban"),
-        );
-        return;
-      }
-      if (!f.jails.length) {
-        box.replaceChildren(note("fail2ban runs without jails. Turn one on in /etc/fail2ban/jail.local, for example [sshd] with enabled = true."));
-        return;
-      }
-      box.replaceChildren(...f.jails.map((jail) => jailCard(jail)));
-    });
-    openDialog("fail2ban", box, box);
-  }
-
-  function duration(seconds: number | null): string {
-    if (seconds === null) return "?";
-    if (seconds < 0) return "for good";
-    if (seconds % 86400 === 0) return plural(seconds / 86400, "day");
-    if (seconds % 3600 === 0) return plural(seconds / 3600, "hour");
-    if (seconds % 60 === 0) return plural(seconds / 60, "minute");
-    return plural(seconds, "second");
-  }
-
-  function jailCard(jail: Jail): HTMLElement {
-    const rule =
-      jail.maxretry !== null
-        ? `Bans ${jail.bantime !== null && jail.bantime < 0 ? "for good" : `for ${duration(jail.bantime)}`} after ${plural(jail.maxretry, "failure")} within ${duration(jail.findtime)}.`
-        : "";
-    const ips = jail.banned.map((ip) =>
-      h(
-        "li",
-        { class: "sec-ban" },
-        h("code", {}, ip),
-        h("button", { class: "btn btn-sm btn-ghost", type: "button", onClick: () => void unban(jail.name, ip) }, "Unban"),
-      ),
-    );
-    return h(
-      "section",
-      { class: "sec-jail" },
-      h(
-        "div",
-        { class: "sec-jail-head" },
-        h("strong", {}, jail.name),
-        badge(`${formatCount(jail.currentlyBanned)} banned`, jail.currentlyBanned ? "warn" : "ok"),
-      ),
-      h("div", { class: "small muted" }, `${formatCount(jail.totalBanned)} banned in total · ${formatCount(jail.currentlyFailed)} failing now · ${formatCount(jail.totalFailed)} failures in total`),
-      rule ? h("div", { class: "small muted" }, rule) : null,
-      ips.length ? h("ul", { class: "sec-ban-list" }, ...ips) : null,
-      jail.bannedMore ? note(`${plural(jail.bannedMore, "more address", "more addresses")} banned; Terminal lists them all: sudo fail2ban-client status ${jail.name}`) : null,
-    );
-  }
-
-  async function unban(jail: string, ip: string): Promise<void> {
-    const ok = await confirmDialog({
-      title: `Unban ${ip}`,
-      message: `${ip} may connect again. fail2ban bans it again if it keeps failing to sign in (jail ${jail}).`,
-      confirmLabel: "Unban",
-      within: ctx.root,
-    });
-    if (!ok) return;
-    try {
-      view = await ctx.api.post<FirewallReport>("/api/security/fail2ban/unban", { jail, ip });
-      render();
-      ctx.toast.success(`${ip} is unbanned.`);
-    } catch (error) {
-      ctx.toast.error(apiErrorMessage(error));
-    }
-  }
-
-  function portsDialog(): void {
-    const box = h("div", { class: "sec-dialog" });
-    keepLive(box, (v) => {
-      if (!v.helper) {
-        box.replaceChildren(helperBanner(v));
-        return;
-      }
-      const tone: Record<string, Tone> = { open: "warn", limited: "info", blocked: "ok" };
-      const label: Record<string, string> = { open: "Open", limited: "Limited", blocked: "Blocked" };
-      const showAddress = (address: string): string => (address === "0.0.0.0" || address === "::" || address === "*" ? "all addresses" : address);
-      box.replaceChildren(
-        v.ports.length
+        mitigations === "off" || vulnerable
+          ? banner({
+              kind: "warn",
+              title: vulnerable ? `${vulnerable} flaw${vulnerable === 1 ? "" : "s"} without protection` : "Protection is off",
+              message:
+                mitigations === "off"
+                  ? "Turn it on by removing mitigations=off from GRUB_CMDLINE_LINUX in /etc/default/grub, then sudo update-grub and a restart."
+                  : "The kernel needs newer CPU microcode for these: install intel-microcode or amd64-microcode (sudo apt install intel-microcode) and restart the server. A newer kernel can help too.",
+            })
+          : null,
+        view.cpu.length
           ? h(
               "div",
-              { class: "cp-table-wrap" },
+              { class: "syn-table-wrap" },
               h(
                 "table",
-                { class: "table sec-table" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Port"), h("th", {}, "Program"), h("th", {}, "Listens on"), h("th", {}, "Reachable"))),
+                { class: "syn-table" },
+                h("thead", {}, h("tr", {}, h("th", {}, "CPU flaw"), h("th", {}, "Status"))),
                 h(
                   "tbody",
                   {},
-                  ...v.ports.map((port) =>
+                  ...view.cpu.map((issue) =>
                     h(
                       "tr",
                       {},
-                      h("td", { class: "sec-nowrap" }, h("code", {}, `${port.port}`), h("span", { class: "small muted" }, ` ${port.proto}`)),
-                      h("td", {}, port.process ?? "—"),
-                      h("td", { class: "small" }, [...new Set(port.addresses.map(showAddress))].join(", ")),
-                      h(
-                        "td",
-                        {},
-                        port.exposure ? badge(label[port.exposure] ?? port.exposure, tone[port.exposure] ?? "neutral") : h("span", { class: "small muted" }, "—"),
-                        port.exposureDetail ? h("div", { class: "small muted" }, port.exposureDetail) : null,
-                      ),
+                      h("td", {}, CPU_NAMES[issue.name] ?? issue.name.replace(/_/g, " ")),
+                      h("td", {}, h("span", { class: "syn-status" }, h("span", { class: `syn-dot is-${issue.tone}` }), h("span", { class: "small" }, issue.status))),
                     ),
                   ),
                 ),
               ),
             )
-          : note("Nothing listens beyond this machine."),
-        note(`${plural(v.localPorts, "more service")} listen on this machine only (localhost). "Reachable" reads ufw's rules as a guide; rule order and Docker can change the picture.`),
-      );
-    });
-    openDialog("Open ports", box, box);
-  }
-
-  function sshDialog(): void {
-    const box = h("div", { class: "sec-dialog" });
-    keepLive(box, (v) => {
-      if (!v.helper) {
-        box.replaceChildren(helperBanner(v));
-        return;
-      }
-      const ssh = v.ssh;
-      if (!ssh) {
-        box.replaceChildren(note("The system journal is not available here, so SSH sign-ins are not counted."));
-        return;
-      }
-      box.replaceChildren(
-        h("div", { class: "sec-big" }, h("strong", {}, formatCount(ssh.total)), h("span", { class: "muted" }, " failed SSH sign-ins in the last 24 hours")),
-        countTable("Top sources", ssh.sources, "Nobody tried"),
-        note(
-          v.fail2ban.installed && v.fail2ban.running
-            ? "fail2ban bans addresses that keep failing."
-            : "fail2ban can ban addresses that keep failing: see the fail2ban tile.",
-        ),
-      );
-    });
-    openDialog("SSH sign-ins", box, box);
-  }
-
-  function openDialog(title: string, body: HTMLElement, liveEl: HTMLElement): void {
-    modal({
-      title,
-      body,
-      wide: true,
-      within: ctx.root,
-      onClose: () => live.delete(liveEl),
-      actions: [
-        { label: "Refresh", variant: "ghost", keepOpen: true, onClick: () => void load({ fresh: true }) },
-        { label: "Done", variant: "primary", onClick: (close) => close() },
-      ],
-    });
-  }
-
-  function helperBanner(v: FirewallReport): HTMLElement {
-    return h(
-      "div",
-      { class: "sec-helper" },
-      banner({
-        kind: "info",
-        title: "Firewall details come from the root helper",
-        message: v.helperError ?? "Turn it on once in Terminal on the server:",
-      }),
-      codeValue("sudo rast terminal enable"),
+          : hint("The kernel lists no CPU flaws here."),
+        hint("Read from /sys/devices/system/cpu/vulnerabilities each time this tab opens."),
+      ]),
     );
-  }
-
-  // ---- Page ---------------------------------------------------------------------
-
-  function render(): void {
-    if (!view) return;
-    const v = view;
-    checked.textContent = `Checked ${formatTime(v.checkedAt)}`;
-    checked.title = formatDateTime(v.checkedAt);
-    const [firewall, firewallState] = firewallLine(v);
-    const [f2b, f2bState] = fail2banLine(v);
-    const [ports, portsState] = portsLine(v);
-    const blocked = v.blocked;
-    const ssh = v.ssh;
-    const tiles = h(
-      "div",
-      { class: "sec-tiles" },
-      tile("shield", "Firewall", firewall, firewallState, "Rules", firewallDialog),
-      tile("activity", "Blocked today", v.helper ? (blocked ? plural(blocked.total, "packet") : "Not counted") : "Needs the root helper", v.helper && blocked ? "ok" : "off", "Details", blockedDialog),
-      tile("lock", "fail2ban", f2b, f2bState, v.fail2ban.installed ? "Jails" : "Set up", fail2banDialog),
-      tile("network", "Open ports", ports, portsState, "Ports", portsDialog),
-      tile("terminal", "SSH sign-ins", v.helper ? (ssh ? `${formatCount(ssh.total)} failed today` : "Not counted") : "Needs the root helper", v.helper && ssh ? (ssh.total > 0 && !(v.fail2ban.running) ? "warn" : "ok") : "off", "Details", sshDialog),
-    );
-    const blocks: HTMLElement[] = [];
-    if (!v.helper) blocks.push(helperBanner(v));
-    else if (!v.active) {
-      blocks.push(
-        banner({
-          kind: "warn",
-          title: "No firewall is filtering incoming traffic",
-          message: h("div", {}, "Every port in Open ports is reachable from other machines. ufw turns on with: ", h("code", {}, "sudo ufw allow OpenSSH && sudo ufw enable")),
-        }),
-      );
-    }
-    blocks.push(tiles);
-    if (v.helper && blocked) {
-      blocks.push(
-        h(
-          "section",
-          { class: "card sec-chart-card" },
-          h(
-            "div",
-            { class: "card-head" },
-            h("div", { class: "card-heading" }, h("h3", { class: "card-title" }, "Blocked connections · last 24 hours"), h("div", { class: "card-subtitle" }, blocked.sources[0] ? `Most from ${blocked.sources[0].value} (${formatCount(blocked.sources[0].count)})` : "Quiet so far")),
-          ),
-          h("div", { class: "card-body" }, hourChart(blocked)),
-        ),
-      );
-    }
-    if (v.truncated) blocks.push(note("The answer was long, so the last lists are shortened.", "muted"));
-    content.replaceChildren(...blocks);
-    for (const [el, draw] of live) {
-      if (el.isConnected) draw(v);
-      else live.delete(el);
-    }
-  }
-
-  await load();
-  const realtime = getRealtime(ctx.events);
-  const refresh = debounceTask(() => void load({ quiet: true }), 300);
-  const poll = window.setInterval(() => {
-    if (document.visibilityState === "visible") void load({ quiet: true });
-  }, POLL_MS);
-  const stops = [
-    realtime.on<{ part?: string }>("security.changed", (data) => {
-      if (!data || data.part === "firewall") refresh.run();
-    }),
-    realtime.onResync(() => refresh.run()),
-  ];
-  return () => {
-    disposed = true;
-    window.clearInterval(poll);
-    refresh.cancel();
-    for (const stop of stops) stop();
-    live.clear();
   };
+  draw(await ctx.api.get<PolicyView>("/api/security/policy"));
+  const realtime = getRealtime(ctx.events);
+  const stop = realtime.onResync(() => {
+    void ctx.api.get<PolicyView>("/api/security/policy").then(draw).catch(() => undefined);
+  });
+  return stop;
 }

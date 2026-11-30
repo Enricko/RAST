@@ -56,6 +56,8 @@ done
 if have ufw; then
   sec ufw
   ufw status verbose 2>&1 | head -n 250 | cut -c1-300
+  sec ufw-added
+  ufw show added 2>&1 | head -n 250 | cut -c1-400
 fi
 if have firewall-cmd; then
   sec firewalld
@@ -168,8 +170,34 @@ pub struct Ufw {
     pub outgoing: Option<String>,
     pub routed: Option<String>,
     pub rules: Vec<UfwRule>,
+    /// The rules as added (`ufw show added`): listed whether or not ufw is
+    /// on, one per rule for IPv4 and IPv6 together; what Edit Rules changes.
+    pub added: Vec<AddedRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// One line of `ufw show added`, e.g. `allow from 10.0.0.0/8 to any port 22 proto tcp`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedRule {
+    /// The line without its leading `ufw `: what deleting it names.
+    pub spec: String,
+    /// `allow`, `deny`, `reject` or `limit`.
+    pub action: String,
+    /// `in` or `out`.
+    pub direction: String,
+    /// A routed (forwarded) rule.
+    pub route: bool,
+    pub interface: Option<String>,
+    /// `any` or an address/network.
+    pub from: String,
+    pub to: String,
+    pub port: Option<String>,
+    pub proto: Option<String>,
+    /// An application profile (`OpenSSH`, `Nginx Full`).
+    pub app: Option<String>,
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -471,6 +499,13 @@ pub fn parse_report(stdout: &str, now: i64) -> FirewallReport {
     };
 
     report.ufw = section(&all, "ufw").map(parse_ufw);
+    if let (Some(ufw), Some(lines)) = (report.ufw.as_mut(), section(&all, "ufw-added")) {
+        ufw.added = lines
+            .iter()
+            .filter_map(|line| line.trim().strip_prefix("ufw "))
+            .filter_map(parse_added_rule)
+            .collect();
+    }
     report.firewalld = section(&all, "firewalld").map(|lines| {
         let running = lines.first().is_some_and(|line| line.trim() == "running");
         Firewalld {
@@ -619,6 +654,119 @@ fn parse_ufw(lines: &[String]) -> Ufw {
         }
     }
     ufw
+}
+
+/// Split a ufw command line into words; `'quoted text'` stays one word.
+fn ufw_words(spec: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in spec.chars() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
+}
+
+const RULE_ACTIONS: &[&str] = &["allow", "deny", "reject", "limit"];
+
+/// `allow in on tailscale0`, `limit 22/tcp comment 'ssh'`,
+/// `allow from 192.168.1.0/24 to any port 8090 proto tcp` → rule.
+fn parse_added_rule(spec: &str) -> Option<AddedRule> {
+    let spec = spec.trim();
+    let words = ufw_words(spec)?;
+    let mut rule = AddedRule {
+        spec: spec.to_string(),
+        direction: "in".into(),
+        from: "any".into(),
+        to: "any".into(),
+        ..AddedRule::default()
+    };
+    let mut i = 0;
+    let word = |i: usize| words.get(i).map(String::as_str);
+    if word(i) == Some("route") {
+        rule.route = true;
+        i += 1;
+    }
+    let action = word(i)?;
+    if !RULE_ACTIONS.contains(&action) {
+        return None;
+    }
+    rule.action = action.to_string();
+    i += 1;
+    if let Some(direction @ ("in" | "out")) = word(i) {
+        rule.direction = direction.to_string();
+        i += 1;
+    }
+    if word(i) == Some("on") {
+        rule.interface = Some(word(i + 1)?.to_string());
+        i += 2;
+    }
+    if let Some("log" | "log-all") = word(i) {
+        i += 1;
+    }
+    // The short form: one port[/proto] or application profile.
+    if let Some(target) = word(i) {
+        if !matches!(target, "from" | "to" | "proto" | "comment" | "port" | "app") {
+            if target.starts_with(|c: char| c.is_ascii_digit()) {
+                match target.split_once('/') {
+                    Some((port, proto)) => {
+                        rule.port = Some(port.to_string());
+                        rule.proto = Some(proto.to_string());
+                    }
+                    None => rule.port = Some(target.to_string()),
+                }
+            } else {
+                rule.app = Some(target.to_string());
+            }
+            i += 1;
+        }
+    }
+    let mut side = "";
+    while let Some(key) = word(i) {
+        let value = word(i + 1);
+        match key {
+            "from" | "to" => {
+                side = key;
+                let value = value?.to_string();
+                if key == "from" {
+                    rule.from = value;
+                } else {
+                    rule.to = value;
+                }
+            }
+            "port" if side == "to" || side.is_empty() => rule.port = Some(value?.to_string()),
+            "port" => rule.from = format!("{} port {}", rule.from, value?),
+            "app" if side == "to" || side.is_empty() => rule.app = Some(value?.to_string()),
+            "app" => rule.from = format!("{} ({})", rule.from, value?),
+            "proto" => rule.proto = Some(value?.to_string()),
+            "comment" => rule.comment = Some(value?.to_string()),
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some(rule)
 }
 
 const UFW_ACTIONS: &[&str] = &["ALLOW", "DENY", "REJECT", "LIMIT"];
@@ -1105,6 +1253,252 @@ pub async fn unban(
 }
 
 // ---------------------------------------------------------------------------
+// Changing ufw (Control Panel → Security → Firewall)
+// ---------------------------------------------------------------------------
+
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Run a ufw change through the root helper, keep it in the audit log and
+/// answer with a fresh report.
+async fn change_ufw(
+    state: &AppState,
+    user: &AuthUser,
+    client_ip: &str,
+    action: &str,
+    detail: String,
+    script: String,
+) -> AppResult<Value> {
+    let script = format!(
+        "export LC_ALL=C\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+         command -v ufw >/dev/null 2>&1 || {{ echo 'ufw is not installed'; exit 4; }}\n{script}"
+    );
+    let run = run_root(&script, 60).await.map_err(AppError::unavailable)?;
+    let ok = run.exit_code == Some(0);
+    let output = [run.stdout.trim(), run.stderr.trim()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    audit::record_with_events(&state.db, &state.events, {
+        let log = AuditLog::new(action)
+            .actor(user)
+            .ip(client_ip)
+            .object("firewall", "ufw")
+            .detail(detail);
+        if ok {
+            log.success()
+        } else {
+            log.failure()
+        }
+    })
+    .await;
+    if !ok {
+        let message: String = if output.contains("@@gone") {
+            "That rule changed meanwhile. The list now shows the current rules.".into()
+        } else {
+            output.chars().take(400).collect()
+        };
+        report(state, true).await;
+        super::changed(state, "firewall", json!({}));
+        return Err(AppError::bad_request(if message.is_empty() {
+            "ufw did not accept the change".to_string()
+        } else {
+            format!("ufw: {message}")
+        }));
+    }
+    let report = report(state, true).await;
+    super::changed(state, "firewall", json!({}));
+    Ok(serde_json::to_value(&*report).unwrap_or(Value::Null))
+}
+
+/// Turn ufw on or off.
+pub async fn set_enabled(
+    state: &AppState,
+    user: &AuthUser,
+    client_ip: &str,
+    enabled: bool,
+) -> AppResult<Value> {
+    let (script, detail) = if enabled {
+        ("ufw --force enable 2>&1", "turned the firewall on")
+    } else {
+        ("ufw disable 2>&1", "turned the firewall off")
+    };
+    change_ufw(
+        state,
+        user,
+        client_ip,
+        "security.firewall.enable",
+        detail.into(),
+        script.into(),
+    )
+    .await
+}
+
+/// A rule from Edit Rules → Create.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleInput {
+    /// `allow`, `deny`, `reject` or `limit`.
+    pub action: String,
+    /// Empty for every port; `22`, `8000:8100` or `80,443`.
+    #[serde(default)]
+    pub port: String,
+    /// `tcp`, `udp` or `any`.
+    #[serde(default)]
+    pub proto: String,
+    /// Empty or `any` for everywhere; an address or a network.
+    #[serde(default)]
+    pub from: String,
+    /// Only traffic arriving over this network interface.
+    #[serde(default)]
+    pub interface: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn valid_ports(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(',').collect();
+    !parts.is_empty()
+        && parts.len() <= 15
+        && parts.iter().all(|part| {
+            let number = |n: &str| n.parse::<u16>().ok().filter(|n| *n > 0);
+            match part.split_once(':') {
+                Some((a, b)) => matches!((number(a), number(b)), (Some(a), Some(b)) if a < b),
+                None => number(part).is_some(),
+            }
+        })
+}
+
+fn valid_interface(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
+}
+
+/// The ufw words for a new rule, checked.
+pub fn rule_words(input: &RuleInput) -> Result<Vec<String>, String> {
+    let action = input.action.trim().to_ascii_lowercase();
+    if !RULE_ACTIONS.contains(&action.as_str()) {
+        return Err("the action is allow, deny, reject or limit".into());
+    }
+    let port = input.port.replace(' ', "");
+    if !port.is_empty() && !valid_ports(&port) {
+        return Err("ports are numbers 1–65535: 22, 8000:8100 or 80,443".into());
+    }
+    let proto = match input.proto.trim().to_ascii_lowercase().as_str() {
+        "" | "any" | "all" => None,
+        p @ ("tcp" | "udp") => Some(p.to_string()),
+        _ => return Err("the protocol is TCP, UDP or both".into()),
+    };
+    if (port.contains(',') || port.contains(':')) && proto.is_none() {
+        return Err("choose TCP or UDP for a port range or a list of ports".into());
+    }
+    if port.is_empty() && proto.is_some() && action == "limit" {
+        return Err("rate limiting needs a port".into());
+    }
+    let from = match input.from.trim() {
+        "" | "any" | "Anywhere" | "anywhere" => "any".to_string(),
+        raw => {
+            let net = super::autoblock::parse_net(raw)
+                .ok_or("the source is an IP address or a network like 192.168.1.0/24")?;
+            if net.prefix_len() == net.max_prefix_len() {
+                net.addr().to_string()
+            } else {
+                net.to_string()
+            }
+        }
+    };
+    let interface = input.interface.trim();
+    if !interface.is_empty() && !valid_interface(interface) {
+        return Err("unknown network interface".into());
+    }
+    let comment = input.comment.trim();
+    if comment.chars().count() > 80
+        || comment
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\'))
+    {
+        return Err("the description is up to 80 characters without quotes".into());
+    }
+    let mut words = vec![action, "in".to_string()];
+    if !interface.is_empty() {
+        words.extend(["on".to_string(), interface.to_string()]);
+    }
+    words.extend([
+        "from".to_string(),
+        from,
+        "to".to_string(),
+        "any".to_string(),
+    ]);
+    if !port.is_empty() {
+        words.extend(["port".to_string(), port]);
+    }
+    if let Some(proto) = proto {
+        words.extend(["proto".to_string(), proto]);
+    }
+    if !comment.is_empty() {
+        words.extend(["comment".to_string(), comment.to_string()]);
+    }
+    Ok(words)
+}
+
+pub async fn add_rule(
+    state: &AppState,
+    user: &AuthUser,
+    client_ip: &str,
+    input: &RuleInput,
+) -> AppResult<Value> {
+    let words = rule_words(input).map_err(AppError::bad_request)?;
+    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    let script = format!("ufw {} 2>&1", quoted.join(" "));
+    change_ufw(
+        state,
+        user,
+        client_ip,
+        "security.firewall.rule.add",
+        format!("ufw {}", words.join(" ")),
+        script,
+    )
+    .await
+}
+
+/// Delete a rule named by its `ufw show added` line, if it is still there.
+pub async fn delete_rule(
+    state: &AppState,
+    user: &AuthUser,
+    client_ip: &str,
+    spec: &str,
+) -> AppResult<Value> {
+    let spec = spec.trim();
+    let rule = parse_added_rule(spec).ok_or_else(|| AppError::bad_request("unknown rule"))?;
+    let words = ufw_words(&rule.spec).ok_or_else(|| AppError::bad_request("unknown rule"))?;
+    if words.iter().any(|w| w.chars().any(char::is_control)) || spec.len() > 400 {
+        return Err(AppError::bad_request("unknown rule"));
+    }
+    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    let script = format!(
+        "if ! ufw show added 2>/dev/null | grep -Fxq -- {line}; then echo '@@gone'; exit 3; fi\n\
+         ufw --force delete {words} 2>&1",
+        line = sh_quote(&format!("ufw {spec}")),
+        words = quoted.join(" "),
+    );
+    change_ufw(
+        state,
+        user,
+        client_ip,
+        "security.firewall.rule.delete",
+        format!("ufw delete {spec}"),
+        script,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
 // Watching
 // ---------------------------------------------------------------------------
 
@@ -1181,7 +1575,7 @@ async fn watch_once(state: &AppState) {
         )),
         _ => {}
     }
-    if notes.is_empty() {
+    if notes.is_empty() || !super::policy::current().firewall_notify {
         return;
     }
     let admins = notifications::active_admin_ids(&state.db)
@@ -1190,7 +1584,10 @@ async fn watch_once(state: &AppState) {
     for (kind, title, body) in notes {
         let note = NewNotification::new("controlpanel", "Control Panel", kind, title)
             .body(body)
-            .action("controlpanel", Some(json!({ "tab": "security" })));
+            .action(
+                "controlpanel",
+                Some(json!({ "tab": "security", "section": "firewall" })),
+            );
         notifications::create_for_users(&state.db, &state.events, admins.clone(), note).await;
     }
 }
@@ -1198,6 +1595,95 @@ async fn watch_once(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_added_rules() {
+        let lines = [
+            "Added user rules (see 'ufw status' for running firewall):",
+            "ufw allow 22/tcp comment 'SSH (key-only)'",
+            "ufw allow in on tailscale0 comment 'Tailscale mesh'",
+            "ufw allow from 192.168.1.0/24 to any port 8090 proto tcp comment 'monitor (LAN)'",
+            "ufw limit OpenSSH",
+            "ufw deny out 25",
+            "ufw route allow in on wg0 out on eth0",
+            "ufw allow 'Nginx Full'",
+        ];
+        let rules: Vec<AddedRule> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("ufw "))
+            .filter_map(parse_added_rule)
+            .collect();
+        assert_eq!(rules.len(), 6, "{rules:#?}");
+        assert_eq!(rules[0].port.as_deref(), Some("22"));
+        assert_eq!(rules[0].proto.as_deref(), Some("tcp"));
+        assert_eq!(rules[0].comment.as_deref(), Some("SSH (key-only)"));
+        assert_eq!(rules[0].spec, "allow 22/tcp comment 'SSH (key-only)'");
+        assert_eq!(rules[1].interface.as_deref(), Some("tailscale0"));
+        assert_eq!(rules[1].port, None);
+        assert_eq!(rules[2].from, "192.168.1.0/24");
+        assert_eq!(rules[2].port.as_deref(), Some("8090"));
+        assert_eq!(rules[3].action, "limit");
+        assert_eq!(rules[3].app.as_deref(), Some("OpenSSH"));
+        assert_eq!(rules[4].direction, "out");
+        assert_eq!(rules[5].app.as_deref(), Some("Nginx Full"));
+        // A routed rule with two interfaces is shown in the status list only.
+        assert!(parse_added_rule("route allow in on wg0 out on eth0").is_none());
+    }
+
+    #[test]
+    fn new_rules_are_checked() {
+        let input = |action: &str, port: &str, proto: &str, from: &str| RuleInput {
+            action: action.into(),
+            port: port.into(),
+            proto: proto.into(),
+            from: from.into(),
+            ..RuleInput::default()
+        };
+        assert_eq!(
+            rule_words(&input("allow", "22", "tcp", "")).unwrap(),
+            vec!["allow", "in", "from", "any", "to", "any", "port", "22", "proto", "tcp"]
+        );
+        assert_eq!(
+            rule_words(&RuleInput {
+                interface: "tailscale0".into(),
+                comment: "VPN".into(),
+                ..input("allow", "", "", "10.1.2.3/8")
+            })
+            .unwrap(),
+            vec![
+                "allow",
+                "in",
+                "on",
+                "tailscale0",
+                "from",
+                "10.0.0.0/8",
+                "to",
+                "any",
+                "comment",
+                "VPN"
+            ]
+        );
+        assert!(rule_words(&input("allow", "8000:8100", "tcp", "")).is_ok());
+        assert!(rule_words(&input("allow", "8000:8100", "", "")).is_err());
+        assert!(rule_words(&input("allow", "80,443", "any", "")).is_err());
+        assert!(rule_words(&input("allow", "0", "tcp", "")).is_err());
+        assert!(rule_words(&input("allow", "70000", "tcp", "")).is_err());
+        assert!(rule_words(&input("allow", "9000:8000", "tcp", "")).is_err());
+        assert!(rule_words(&input("accept", "22", "tcp", "")).is_err());
+        assert!(rule_words(&input("allow", "22", "icmp", "")).is_err());
+        assert!(rule_words(&input("allow", "22", "tcp", "example.com")).is_err());
+        assert!(rule_words(&RuleInput {
+            interface: "eth0; reboot".into(),
+            ..input("allow", "22", "tcp", "")
+        })
+        .is_err());
+        assert!(rule_words(&RuleInput {
+            comment: "it's".into(),
+            ..input("allow", "22", "tcp", "")
+        })
+        .is_err());
+        assert_eq!(sh_quote("a 'b' c"), "'a '\\''b'\\'' c'");
+    }
 
     const NOW: i64 = 1_796_054_400_000; // an exact hour
 

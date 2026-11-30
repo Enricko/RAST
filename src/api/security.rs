@@ -1,5 +1,4 @@
-//! Control Panel → Security and Certificates (see [`crate::security`]):
-//! administrators only.
+//! Control Panel → Security (see [`crate::security`]): administrators only.
 
 use axum::{
     extract::{Query, State},
@@ -12,7 +11,7 @@ use serde_json::Value;
 use crate::{
     auth::{AdminUser, ClientIp},
     error::AppResult,
-    security::{certs, firewall},
+    security::{autoblock, certs, firewall, policy},
     state::AppState,
 };
 
@@ -20,6 +19,18 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/security/firewall", get(get_firewall))
         .route("/api/security/fail2ban/unban", post(unban))
+        .route("/api/security/firewall/enable", post(firewall_enable))
+        .route("/api/security/firewall/rules", post(firewall_add_rule))
+        .route(
+            "/api/security/firewall/rules/delete",
+            post(firewall_delete_rule),
+        )
+        .route("/api/security/policy", get(get_policy).put(put_policy))
+        .route(
+            "/api/security/autoblock",
+            get(get_autoblock).post(autoblock_add),
+        )
+        .route("/api/security/autoblock/remove", post(autoblock_remove))
         .route(
             "/api/security/certificates",
             get(get_certificates).post(add_certificate),
@@ -72,6 +83,105 @@ async fn unban(
 ) -> AppResult<Json<Value>> {
     Ok(Json(
         firewall::unban(&state, &admin.0, &ip.as_string(), &body.jail, &body.ip).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnableBody {
+    pub enabled: bool,
+}
+
+/// POST /api/security/firewall/enable — `{enabled}`: turn ufw on or off.
+async fn firewall_enable(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<EnableBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        firewall::set_enabled(&state, &admin.0, &ip.as_string(), body.enabled).await?,
+    ))
+}
+
+/// POST /api/security/firewall/rules — add a ufw rule
+/// (`{action, port, proto, from, interface, comment}`).
+async fn firewall_add_rule(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<firewall::RuleInput>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        firewall::add_rule(&state, &admin.0, &ip.as_string(), &body).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteRuleBody {
+    /// The rule's `spec` from the report (`ufw show added`).
+    pub spec: String,
+}
+
+/// POST /api/security/firewall/rules/delete — `{spec}`.
+async fn firewall_delete_rule(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<DeleteRuleBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        firewall::delete_rule(&state, &admin.0, &ip.as_string(), &body.spec).await?,
+    ))
+}
+
+/// GET /api/security/policy — the Security, Account, Protection and
+/// Advanced settings plus what the server configuration fixes.
+async fn get_policy(State(state): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    Json(policy::view(&state).await)
+}
+
+/// PUT /api/security/policy — change some of them (absent fields stay).
+async fn put_policy(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<policy::PolicyPatch>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        policy::update(&state, &admin.0, &ip.as_string(), body).await?,
+    ))
+}
+
+/// GET /api/security/autoblock — blocked and allowed addresses.
+async fn get_autoblock(_admin: AdminUser) -> Json<Value> {
+    Json(autoblock::view())
+}
+
+/// POST /api/security/autoblock — `{list: "block"|"allow", value, note, days}`.
+async fn autoblock_add(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<autoblock::AddressBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(autoblock::add(&state, &admin.0, ip.0, body).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoveAddressBody {
+    pub list: String,
+    pub value: String,
+}
+
+/// POST /api/security/autoblock/remove — `{list, value}`.
+async fn autoblock_remove(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<RemoveAddressBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(
+        autoblock::remove(&state, &admin.0, &ip.as_string(), &body.list, &body.value).await?,
     ))
 }
 

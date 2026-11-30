@@ -68,6 +68,7 @@ const KNOWN_EVENTS = [
   "mail.changed",
   "mail.admin",
   "security.changed",
+  "security.idle",
   "system.update",
   "session.changed",
 ];

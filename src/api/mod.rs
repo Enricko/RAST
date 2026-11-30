@@ -96,6 +96,11 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(public_routes())
         .merge(protected)
         .fallback(server::static_files)
+        // Control Panel → Security → Protection: blocked addresses get 403.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::security::autoblock::guard,
+        ))
         .with_state(state)
 }
 

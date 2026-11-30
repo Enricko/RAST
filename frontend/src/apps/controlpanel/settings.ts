@@ -108,19 +108,26 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     control: defaultQuota,
     hint: "0 means unlimited.",
   });
-  const requireTwoFactor = h(
-    "select",
-    { class: "select", ariaLabel: "Two-factor authentication policy" },
-    h("option", { value: "off" }, "Optional (users choose in Profile)"),
-    h("option", { value: "admins" }, "Required for administrators"),
-    h("option", { value: "all" }, "Required for all accounts"),
-  );
-  requireTwoFactor.value = settings.requireTwoFactor ?? "off";
-  const requireTwoFactorField = formField({
-    label: "Mandatory two-factor authentication (2FA)",
-    control: requireTwoFactor,
-    hint: "Enforced server-side for every API and browser terminal session. Accounts without 2FA must scan an authenticator QR code before using RAST. Enable 2FA on your own admin account first.",
-  });
+  // 2FA enforcement lives in Security → Account now; this row points there.
+  const TWO_FACTOR_LABEL: Record<string, string> = {
+    off: "Optional (users choose in Profile)",
+    admins: "Required for administrators",
+    all: "Required for all accounts",
+  };
+  const twoFactorValue = h("span", {}, TWO_FACTOR_LABEL[settings.requireTwoFactor ?? "off"] ?? "Optional");
+  const requireTwoFactorField = {
+    el: h(
+      "div",
+      { class: "field" },
+      h("span", { class: "field-label" }, "Two-factor authentication (2FA)"),
+      h(
+        "div",
+        { class: "row wrap" },
+        twoFactorValue,
+        h("button", { class: "btn btn-sm", type: "button", onClick: () => tab.open?.("security", "account") }, "Change in Security → Account"),
+      ),
+    ),
+  };
   const alert = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
   const savedNote = h("span", { class: "saved-note small", ariaLive: "polite" });
   const saveButton = h("button", { class: "btn btn-primary", type: "button" }, iconSvg("check", 16), "Save settings");
@@ -131,20 +138,18 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     auditRetentionDays: settings.auditRetentionDays,
     trashRetentionDays: settings.trashRetentionDays,
     defaultQuotaBytes: settings.defaultQuotaBytes,
-    requireTwoFactor: settings.requireTwoFactor ?? "off",
   };
   const isDirty = (): boolean =>
     siteName.value.trim() !== snapshot.siteName ||
     loginMessage.value.trim() !== snapshot.loginMessage ||
     Number(auditDays.value) !== snapshot.auditRetentionDays ||
     Number(trashDays.value) !== snapshot.trashRetentionDays ||
-    gibToBytes(parseGib(defaultQuota.value)) !== snapshot.defaultQuotaBytes ||
-    requireTwoFactor.value !== snapshot.requireTwoFactor;
+    gibToBytes(parseGib(defaultQuota.value)) !== snapshot.defaultQuotaBytes;
   const refreshDirty = (): void => {
     saveButton.disabled = !isDirty();
     resetButton.disabled = !isDirty();
   };
-  [siteName, loginMessage, auditDays, trashDays, defaultQuota, requireTwoFactor].forEach((input) => {
+  [siteName, loginMessage, auditDays, trashDays, defaultQuota].forEach((input) => {
     input.addEventListener("input", refreshDirty);
     input.addEventListener("change", refreshDirty);
   });
@@ -156,7 +161,6 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     auditDays.value = String(snapshot.auditRetentionDays);
     trashDays.value = String(snapshot.trashRetentionDays);
     defaultQuota.value = String(bytesToGib(snapshot.defaultQuotaBytes));
-    requireTwoFactor.value = snapshot.requireTwoFactor;
     alert.hidden = true;
     refreshDirty();
   });
@@ -203,7 +207,6 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
           auditRetentionDays: auditValue,
           trashRetentionDays: trashValue,
           defaultQuotaBytes: gibToBytes(parseGib(defaultQuota.value)),
-          requireTwoFactor: requireTwoFactor.value,
         });
         snapshot = {
           siteName: updated.siteName,
@@ -211,7 +214,6 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
           auditRetentionDays: updated.auditRetentionDays,
           trashRetentionDays: updated.trashRetentionDays,
           defaultQuotaBytes: updated.defaultQuotaBytes,
-          requireTwoFactor: updated.requireTwoFactor ?? "off",
         };
         ctx.store.patch({ siteName: updated.siteName, loginMessage: updated.loginMessage });
         savedNote.textContent = "Saved";
@@ -240,14 +242,13 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
       auditRetentionDays: fresh.auditRetentionDays,
       trashRetentionDays: fresh.trashRetentionDays,
       defaultQuotaBytes: fresh.defaultQuotaBytes,
-      requireTwoFactor: fresh.requireTwoFactor ?? "off",
     };
     siteName.value = fresh.siteName;
     loginMessage.value = fresh.loginMessage;
     auditDays.value = String(fresh.auditRetentionDays);
     trashDays.value = String(fresh.trashRetentionDays);
     defaultQuota.value = String(bytesToGib(fresh.defaultQuotaBytes));
-    requireTwoFactor.value = fresh.requireTwoFactor ?? "off";
+    twoFactorValue.textContent = TWO_FACTOR_LABEL[fresh.requireTwoFactor ?? "off"] ?? "Optional";
     ctx.store.patch({ siteName: fresh.siteName, loginMessage: fresh.loginMessage });
     conflictHost.hidden = true;
     alert.hidden = true;
@@ -365,7 +366,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   const unsubscribe = realtime.on<{ keys?: string[] }>("settings.changed", (data) => {
     if (saving) return;
     const keys = Array.isArray(data?.keys) ? data.keys : [];
-    const relevant = ["siteName", "loginMessage", "auditRetentionDays", "trashRetentionDays", "defaultQuotaBytes"];
+    const relevant = ["siteName", "loginMessage", "auditRetentionDays", "trashRetentionDays", "defaultQuotaBytes", "requireTwoFactor"];
     if (keys.length > 0 && !keys.some((key) => relevant.includes(key))) return;
     void (async () => {
       try {

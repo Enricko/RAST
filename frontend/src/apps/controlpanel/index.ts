@@ -1,5 +1,5 @@
 // Control Panel: profile, appearance, users, shared folders, storage, mail,
-// components, security, certificates, update, settings.
+// components, security (with its Certificate tab), update, settings.
 // Every value comes from the live API; unavailable endpoints render an explicit
 // "not available yet" state instead of placeholder numbers.
 
@@ -9,7 +9,6 @@ import { iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
 import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
-import { renderCertificatesTab } from "./certificates";
 import { renderComponentsTab } from "./components";
 import { renderMailTab } from "./mail";
 import { renderProfileTab } from "./profile";
@@ -38,7 +37,6 @@ const TABS: TabDefinition[] = [
   { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
   { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },
   { id: "security", label: "Security", icon: "shield", adminOnly: true, render: renderSecurityTab },
-  { id: "certificates", label: "Certificates", icon: "lock", adminOnly: true, render: renderCertificatesTab },
   { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
   { id: "settings", label: "Settings", icon: "settings", adminOnly: true, render: renderSettingsTab },
 ];
@@ -57,10 +55,11 @@ export const controlPanelApp: AppDefinition = {
 };
 
 async function mountControlPanel(ctx: AppContext): Promise<void> {
-  const params = (ctx.params ?? {}) as { tab?: string; section?: string };
+  const params = placeOf(ctx.params);
   const isAdmin = ctx.store.isAdmin();
   const tabs = TABS.filter((tab) => !tab.adminOnly || isAdmin);
   let active = tabs.find((tab) => tab.id === params.tab)?.id ?? "profile";
+  let section = params.section;
   let cleanup: (() => void) | void;
   let renderToken = 0;
 
@@ -128,12 +127,13 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     ctx.setTitle(`Control Panel — ${title}`);
   };
 
-  async function selectTab(tabId: string): Promise<void> {
+  async function selectTab(tabId: string, nextSection?: string): Promise<void> {
     const tab = tabs.find((candidate) => candidate.id === tabId);
     if (!tab) return;
     const label = !isAdmin && tab.userLabel ? tab.userLabel : tab.label;
     active = tab.id;
-    ctx.saveState({ tab: tab.id });
+    section = nextSection;
+    ctx.saveState(nextSection ? { tab: tab.id, section: nextSection } : { tab: tab.id });
     renderNav();
     setHeader(label, tabDescription(tab.id, isAdmin));
     headerActions.replaceChildren();
@@ -144,7 +144,13 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     const loading = h("div", { class: "cp-loading", role: "status" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading…"));
     content.appendChild(loading);
     try {
-      const result = await tab.render({ ctx, host: content, actions: headerActions, section: params.section });
+      const result = await tab.render({
+        ctx,
+        host: content,
+        actions: headerActions,
+        section,
+        open: (next, nextSection) => void selectTab(next, nextSection),
+      });
       if (token !== renderToken) {
         // A newer tab render superseded this one; discard its cleanup.
         if (typeof result === "function") result();
@@ -166,17 +172,34 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   }
 
   renderNav();
-  // The same window on another page (tab, device) switched tabs.
-  ctx.onPlace((next) => {
-    const tab = (next ?? {}) as { tab?: unknown };
-    if (typeof tab.tab === "string" && tab.tab !== active) void selectTab(tab.tab);
-  });
-  await selectTab(active);
+  // The same window on another page (tab, device) switched tabs, or a
+  // notification opened the Control Panel at a page.
+  const goTo = (next: unknown): void => {
+    const place = placeOf(next);
+    if (place.tab && (place.tab !== active || (place.section && place.section !== section))) {
+      void selectTab(place.tab, place.section);
+    }
+  };
+  ctx.onPlace(goTo);
+  ctx.onReopen(goTo);
+  await selectTab(active, section);
 
   ctx.onDispose(() => {
     cleanup?.();
     cleanup = undefined;
   });
+}
+
+/** `{tab, section}` from launch parameters; older names lead to their new place. */
+function placeOf(raw: unknown): { tab?: string; section?: string } {
+  const value = (raw ?? {}) as { tab?: unknown; section?: unknown };
+  let tab = typeof value.tab === "string" ? value.tab : undefined;
+  let section = typeof value.section === "string" ? value.section : undefined;
+  if (tab === "certificates") {
+    tab = "security";
+    section = "certificate";
+  }
+  return { tab, section };
 }
 
 function tabDescription(tabId: string, isAdmin: boolean): string {
@@ -206,9 +229,7 @@ function tabDescription(tabId: string, isAdmin: boolean): string {
         ? "System health, host resources and database"
         : "System status and basic server information (read-only)";
     case "security":
-      return "Firewall, fail2ban, blocked connections and open ports";
-    case "certificates":
-      return "SSL certificates of this server's domains and when they expire";
+      return "Sign-in protection, firewall, auto block and SSL certificates";
     case "update":
       return "RAST version and updates";
     case "settings":

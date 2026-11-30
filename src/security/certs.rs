@@ -965,7 +965,7 @@ async fn tell(state: &AppState, targets: &[Target], results: &Results) {
     let admins = notifications::active_admin_ids(&state.db)
         .await
         .unwrap_or_default();
-    let action = json!({ "tab": "certificates" });
+    let action = json!({ "tab": "security", "section": "certificate" });
     if !expiring.is_empty() {
         let worst = expiring
             .iter()
@@ -1202,7 +1202,7 @@ pub async fn set_warn_days(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1374,7 +1374,7 @@ mod tests {
         assert_eq!(status(Some(&result), db::now_ms(), 30), "warning");
     }
 
-    async fn test_state(dir: &std::path::Path) -> AppState {
+    pub(crate) async fn test_state(dir: &std::path::Path) -> AppState {
         let mut cfg =
             crate::config::Config::from_parts(None, crate::config::FileConfig::default(), |_| None)
                 .unwrap();

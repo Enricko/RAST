@@ -1331,6 +1331,86 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   // --------------------------------------------------------- realtime stream
   const realtime = getRealtime(deps.events);
+
+  // ------------------------------------- idle sign-out (Control Panel → Security)
+  // After the logout timer passes without keyboard, mouse or touch input on
+  // any of this browser's RAST pages, sign out. Pages share the last input
+  // time through localStorage.
+  const IDLE_KEY = "rast.lastActivity";
+  let idleMinutes = options.solo ? 0 : Math.max(0, me.idleLogoutMinutes ?? 0);
+  let lastActivity = Date.now();
+  let idleWarned = false;
+  const storeActivity = (at: number): void => {
+    try {
+      localStorage.setItem(IDLE_KEY, String(at));
+    } catch {
+      /* private mode: this page counts on its own */
+    }
+  };
+  storeActivity(lastActivity);
+  const markActive = (): void => {
+    const at = Date.now();
+    if (at - lastActivity < 5_000) return;
+    lastActivity = at;
+    idleWarned = false;
+    storeActivity(at);
+  };
+  const activityEvents = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
+  for (const name of activityEvents) document.addEventListener(name, markActive, { passive: true, capture: true });
+  disposers.push(() => {
+    for (const name of activityEvents) document.removeEventListener(name, markActive, { capture: true });
+  });
+  const onActivityElsewhere = (event: StorageEvent): void => {
+    if (event.key !== IDLE_KEY || !event.newValue) return;
+    const at = Number(event.newValue);
+    if (at > lastActivity) {
+      lastActivity = at;
+      idleWarned = false;
+    }
+  };
+  window.addEventListener("storage", onActivityElsewhere);
+  disposers.push(() => window.removeEventListener("storage", onActivityElsewhere));
+  const idleTimer = window.setInterval(() => {
+    if (!idleMinutes || disposed) return;
+    let last = lastActivity;
+    try {
+      last = Math.max(last, Number(localStorage.getItem(IDLE_KEY)) || 0);
+    } catch {
+      /* keep this page's own time */
+    }
+    const limit = idleMinutes * 60_000;
+    const idleFor = Date.now() - last;
+    if (idleFor >= limit) {
+      void idleSignOut();
+    } else if (!idleWarned && limit - idleFor <= 60_000) {
+      idleWarned = true;
+      toast.warning("You will be signed out in a minute. Move the mouse or press a key to stay signed in.");
+    }
+  }, 10_000);
+  disposers.push(() => window.clearInterval(idleTimer));
+  disposers.push(
+    realtime.on<{ idleLogoutMinutes?: number }>("security.idle", (data) => {
+      idleMinutes = options.solo ? 0 : Math.max(0, Number(data?.idleLogoutMinutes) || 0);
+      lastActivity = Date.now();
+      storeActivity(lastActivity);
+    }),
+  );
+
+  async function idleSignOut(): Promise<void> {
+    if (disposed || !idleMinutes) return;
+    idleMinutes = 0;
+    if (sessionReady) await sessionSaver.flush().catch(() => undefined);
+    try {
+      await deps.api.post("/api/auth/logout");
+    } catch {
+      /* the session may already be gone */
+    }
+    appearance.clear();
+    applyAppearance(DEFAULT_APPEARANCE);
+    dispose();
+    store.patch({ user: null, csrfToken: "" });
+    options.onSignedOut("You were signed out after a period without activity.");
+  }
   // The account's other pages saved their windows: show them here too.
   if (!options.solo) {
     disposers.push(realtime.on<SessionUpdate>("desktop.session", (data) => sessionSaver.receive(data)));

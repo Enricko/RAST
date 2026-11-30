@@ -43,6 +43,8 @@ export interface MeResponse {
   permissions?: Permissions;
   /** A session of an app's window on the server (host API 3). */
   window?: boolean;
+  /** Sign out after this many minutes without input; 0 = never (Control Panel → Security). */
+  idleLogoutMinutes?: number;
 }
 
 // ---------------------------------------------------------------------------
