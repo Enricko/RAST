@@ -9,6 +9,19 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.9.24] - 2026-11-30
+
 ### Added
 
 - **Mail: every way in and out** (migration 0028, [docs/MAIL.md](docs/MAIL.md)).
@@ -65,16 +78,17 @@ this file by `scripts/changelog-section.sh`.
 - Host API 7: `GET /v1/groups` tells each group's shared workspace folder
   (AI Agent gives such a group a space of its own).
 
-### Planned
+### Fixed
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- The terminal helper's environment test reads the shell's command line
+  with `ps` where `/proc` is missing, so the macOS build passes again.
+
+### Security
+
+- `cargo audit` in CI ignores RUSTSEC-2023-0071 (Marvin timing side
+  channel in `rsa` 0.9, pulled in by `mail-auth` for the DKIM signing key)
+  until `mail-auth` moves to the patched `rsa` 0.10. The key signs outgoing
+  mail in the queue, so no per-signature timing is visible from outside.
 
 ## [0.9.23] - 2026-11-29
 
