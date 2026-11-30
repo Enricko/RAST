@@ -556,30 +556,6 @@ export interface TwoFactorSetupResponse {
   account: string;
 }
 
-export interface QrStartResponse {
-  requestId: string;
-  pollSecret: string;
-  verificationCode: string;
-  approveUrl: string;
-  qrSvg: string;
-  expiresAt: number;
-}
-
-export type QrPollResponse =
-  | { status: "pending"; expiresAt: number }
-  | { status: "denied" }
-  | { status: "expired" }
-  | { status: "approved"; user: User; csrfToken: string; expiresAt: number };
-
-export interface QrInspectResponse {
-  requestId: string;
-  verificationCode: string;
-  requesterIp: string;
-  requesterUa: string;
-  createdAt: number;
-  expiresAt: number;
-}
-
 /** GET /api/system/summary (read-only basic info for non-admin accounts) */
 export interface SystemSummary {
   product: string;

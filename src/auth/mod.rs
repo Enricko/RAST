@@ -6,7 +6,6 @@ pub mod middleware;
 pub mod password;
 pub mod rate_limit;
 pub mod session;
-pub mod qr_login;
 pub mod totp;
 
 use std::net::IpAddr;

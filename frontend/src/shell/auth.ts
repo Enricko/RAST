@@ -1,4 +1,4 @@
-// Login (password + 2FA + QR device sign-in) and first-run setup screens.
+// Login (password + 2FA) and first-run setup screens.
 
 import { ApiError, apiErrorMessage } from "../core/api";
 import { h } from "../core/dom";
@@ -17,8 +17,6 @@ import type {
   LoginResponse,
   LoginSuccessResponse,
   MeResponse,
-  QrPollResponse,
-  QrStartResponse,
 } from "../core/types";
 import { copyText } from "../core/ui";
 import type { AuthOptions, ShellDeps } from "./shared";
@@ -177,23 +175,13 @@ function alertBox(message?: string): HTMLElement {
   return alert;
 }
 
-function formatCodeSpaced(code: string): string {
-  const clean = code.replace(/\D/g, "");
-  return clean.length === 6 ? `${clean.slice(0, 3)} ${clean.slice(3)}` : code;
-}
-
 // ---------------------------------------------------------------------------
-// Login (Password + 2FA + QR Device Sign-In)
+// Login (Password + 2FA)
 // ---------------------------------------------------------------------------
 
 export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
   const version = deps.store.get().version || VERSION_FALLBACK;
-  const hasQrApprovalParam = Boolean(new URLSearchParams(window.location.search).get("qr_login"));
-  const notice =
-    options.notice ??
-    (hasQrApprovalParam
-      ? "Sign in on this device first to review and approve the QR device sign-in request."
-      : undefined);
+  const notice = options.notice;
 
   const titleEl = h("h1", { class: "auth-title" }, "Welcome back");
   const subtitleEl = h("div", { class: "auth-subtitle" }, "Sign in to your server workspace.");
@@ -205,23 +193,7 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
     alert.textContent = notice;
   }
 
-  // Mode switcher: Password | QR Code
-  let mode: "password" | "qr" | "2fa" = "password";
   let pendingChallenge: { token: string; expiresAt: number; username: string } | null = null;
-
-  const tabPassword = h(
-    "button",
-    { class: "auth-mode-btn is-active", type: "button", role: "tab", ariaSelected: true },
-    iconSvg("key", 15),
-    "Password",
-  );
-  const tabQr = h(
-    "button",
-    { class: "auth-mode-btn", type: "button", role: "tab", ariaSelected: false },
-    iconSvg("qr", 15),
-    "QR device login",
-  );
-  const modeTabs = h("div", { class: "auth-mode-tabs", role: "tablist" }, tabPassword, tabQr);
 
   // ---------------- Password form ----------------
   const usernameInput = h("input", {
@@ -325,10 +297,9 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
                 username: usernameInput.value.trim(),
               };
               password.input.value = "";
-              switchMode("2fa");
+              switchStep("2fa");
               return;
             }
-            stopQrPolling();
             options.onAuthenticated(result.me);
           } catch (error) {
             if (error instanceof ApiError && error.isRateLimited) {
@@ -386,7 +357,7 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
         totpInput.value = "";
         totpField.setError(null);
         alert.hidden = true;
-        switchMode("password");
+        switchStep("password");
       },
     },
     iconSvg("arrowLeft", 15),
@@ -412,7 +383,6 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
         await withButtonBusy(verifyBtn, "Verifying…", async () => {
           try {
             const me = await loginStepTwo(deps, pendingChallenge!.token, code);
-            stopQrPolling();
             options.onAuthenticated(me);
           } catch (error) {
             if (error instanceof ApiError && error.isRateLimited) {
@@ -427,7 +397,7 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
               if (/expired|too many invalid|sign in again/i.test(msg)) {
                 pendingChallenge = null;
                 totpInput.value = "";
-                switchMode("password");
+                switchStep("password");
                 alert.className = "auth-alert auth-alert-warn";
                 alert.hidden = false;
                 alert.textContent = msg;
@@ -445,181 +415,22 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
     backToPasswordBtn,
   );
 
-  // ---------------- QR device login panel ----------------
-  const qrFrame = h("div", { class: "auth-qr-frame" });
-  const qrCodeValue = h("div", { class: "auth-qr-code mono" }, "— — —");
-  const qrCountdown = h("div", { class: "auth-qr-status small muted" }, "Generating QR code…");
-  const qrRefreshBtn = h(
-    "button",
-    {
-      class: "btn btn-secondary auth-qr-refresh",
-      type: "button",
-      hidden: true,
-      onClick: () => void startQrSession(),
-    },
-    iconSvg("refresh", 15),
-    "Generate new QR code",
-  );
-  const qrPanel = h(
-    "div",
-    { class: "auth-qr-panel", hidden: true },
-    qrFrame,
-    h(
-      "div",
-      { class: "auth-qr-code-box" },
-      h("span", { class: "small muted" }, "Verification code"),
-      qrCodeValue,
-    ),
-    qrCountdown,
-    qrRefreshBtn,
-    h(
-      "div",
-      { class: "auth-qr-steps small muted" },
-      "Scan with a phone already signed in to RAST, or open Control Panel → Profile → Link a device and enter the 6-digit code.",
-    ),
-  );
-
-  let qrActive: QrStartResponse | null = null;
-  let qrPollTimer: number | undefined;
-  let qrTickTimer: number | undefined;
-  let qrInFlight = false;
-
-  function stopQrPolling(): void {
-    if (qrPollTimer !== undefined) {
-      window.clearInterval(qrPollTimer);
-      qrPollTimer = undefined;
-    }
-    if (qrTickTimer !== undefined) {
-      window.clearInterval(qrTickTimer);
-      qrTickTimer = undefined;
-    }
-    qrActive = null;
-    qrInFlight = false;
-  }
-
-  function updateQrCountdown(): void {
-    if (!qrActive) return;
-    if (!qrPanel.isConnected || mode !== "qr") {
-      stopQrPolling();
-      return;
-    }
-    const leftSecs = Math.max(0, Math.ceil((qrActive.expiresAt - Date.now()) / 1000));
-    if (leftSecs <= 0) {
-      qrCountdown.textContent = "QR code expired.";
-      qrRefreshBtn.hidden = false;
-      qrFrame.classList.add("is-expired");
-      stopQrPolling();
-      return;
-    }
-    qrCountdown.textContent = `Waiting for approval · expires in ${formatDuration(leftSecs)}`;
-  }
-
-  async function pollQrOnce(): Promise<void> {
-    if (!qrActive || qrInFlight || mode !== "qr" || !qrPanel.isConnected) return;
-    qrInFlight = true;
-    const current = qrActive;
-    try {
-      const res = await deps.api.post<QrPollResponse>(
-        "/api/auth/qr/poll",
-        { requestId: current.requestId, pollSecret: current.pollSecret },
-        { allowUnauthorized: true },
-      );
-      if (qrActive?.requestId !== current.requestId) return;
-      if (res.status === "approved") {
-        stopQrPolling();
-        qrCountdown.textContent = "Approved! Signing you in…";
-        const me = await finishAuthenticated(deps, res.csrfToken);
-        options.onAuthenticated(me);
-        return;
-      }
-      if (res.status === "denied") {
-        stopQrPolling();
-        qrFrame.classList.add("is-expired");
-        qrCountdown.textContent = "Sign-in request was denied on the other device.";
-        qrRefreshBtn.hidden = false;
-        return;
-      }
-      if (res.status === "expired") {
-        stopQrPolling();
-        qrFrame.classList.add("is-expired");
-        qrCountdown.textContent = "QR code expired.";
-        qrRefreshBtn.hidden = false;
-      }
-    } catch {
-      // Transient network hiccup — keep polling until expiry.
-    } finally {
-      qrInFlight = false;
-    }
-  }
-
-  async function startQrSession(): Promise<void> {
-    stopQrPolling();
-    alert.hidden = true;
-    qrRefreshBtn.hidden = true;
-    qrFrame.classList.remove("is-expired");
-    qrFrame.replaceChildren(h("div", { class: "auth-qr-loading" }, h("span", { class: "spinner" })));
-    qrCodeValue.textContent = "— — —";
-    qrCountdown.textContent = "Generating QR code…";
-    try {
-      const started = await deps.api.post<QrStartResponse>("/api/auth/qr/start", undefined, {
-        allowUnauthorized: true,
-      });
-      if (mode !== "qr" || !qrPanel.isConnected) return;
-      qrActive = started;
-      qrFrame.innerHTML = started.qrSvg;
-      qrCodeValue.textContent = formatCodeSpaced(started.verificationCode);
-      updateQrCountdown();
-      qrTickTimer = window.setInterval(updateQrCountdown, 1000);
-      qrPollTimer = window.setInterval(() => void pollQrOnce(), 2000);
-    } catch (error) {
-      qrFrame.replaceChildren();
-      qrCountdown.textContent = apiErrorMessage(error);
-      qrRefreshBtn.hidden = false;
-    }
-  }
-
-  function switchMode(next: "password" | "qr" | "2fa"): void {
-    mode = next;
-    modeTabs.hidden = next === "2fa";
-    tabPassword.classList.toggle("is-active", next === "password");
-    tabPassword.setAttribute("aria-selected", String(next === "password"));
-    tabQr.classList.toggle("is-active", next === "qr");
-    tabQr.setAttribute("aria-selected", String(next === "qr"));
-
+  function switchStep(next: "password" | "2fa"): void {
     passwordForm.hidden = next !== "password";
     twoFactorForm.hidden = next !== "2fa";
-    qrPanel.hidden = next !== "qr";
 
     if (next === "password") {
-      stopQrPolling();
       titleEl.textContent = "Welcome back";
       subtitleEl.textContent = "Sign in to your server workspace.";
       window.setTimeout(() => usernameInput.focus(), 30);
-    } else if (next === "2fa") {
-      stopQrPolling();
+    } else {
       titleEl.textContent = "Two-factor verification";
       subtitleEl.textContent = pendingChallenge
         ? `Confirm sign-in for @${pendingChallenge.username}.`
         : "Confirm your second factor.";
       window.setTimeout(() => totpInput.focus(), 30);
-    } else {
-      titleEl.textContent = "Sign in with QR";
-      subtitleEl.textContent = "Approve from a device already signed in to RAST.";
-      void startQrSession();
     }
   }
-
-  tabPassword.addEventListener("click", () => {
-    if (mode !== "password") {
-      alert.hidden = true;
-      switchMode("password");
-    }
-  });
-  tabQr.addEventListener("click", () => {
-    if (mode !== "qr") {
-      switchMode("qr");
-    }
-  });
 
   const content = h(
     "div",
@@ -627,11 +438,9 @@ export function renderLogin(deps: ShellDeps, options: AuthOptions): void {
     h("div", { class: "auth-card-brand" }, brandLockup(true)),
     titleEl,
     subtitleEl,
-    modeTabs,
     alert,
     passwordForm,
     twoFactorForm,
-    qrPanel,
     h(
       "div",
       { class: "auth-hint small muted" },

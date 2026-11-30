@@ -1,5 +1,5 @@
 // Control Panel → Profile: identity, display name, password, two-factor
-// authentication, QR device linking, and active sessions.
+// authentication, and active sessions.
 
 import { apiErrorMessage } from "../../core/api";
 import { badge, card, iconButton, usageBar } from "../../core/components";
@@ -9,7 +9,6 @@ import { formField, passwordField, validatePassword, validateRequiredText, withB
 import { iconSvg } from "../../core/icons";
 import type {
   MeResponse,
-  QrInspectResponse,
   SessionInfo,
   TwoFactorSetupResponse,
   TwoFactorStatus,
@@ -20,11 +19,6 @@ import { describeUserAgent, scrollToSection, type TabRenderContext } from "./com
 
 /** Each Control Panel profile page's "Revoke session" reopener (see below). */
 const profileDialogs = new WeakMap<TabRenderContext, () => void>();
-
-function formatSixDigitCode(code: string): string {
-  const digits = code.replace(/\D/g, "");
-  return digits.length === 6 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : code;
-}
 
 function downloadRecoveryCodes(username: string, codes: string[]): void {
   const text = [
@@ -58,7 +52,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     h(
       "p",
       { class: "cp-intro-detail muted" },
-      "Update how you appear on RAST, manage your password and two-factor authentication, link other devices with QR, and review where you are signed in.",
+      "Update how you appear on RAST, manage your password and two-factor authentication, and review where you are signed in.",
     ),
   );
   host.appendChild(intro);
@@ -325,7 +319,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       h(
         "p",
         { class: "muted small" },
-        "Scan this QR code with Google Authenticator, 1Password, Bitwarden, Authy or Apple Passwords.",
+        "Scan this QR code with Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden, Authy, or Apple Passwords.",
       ),
       qrBox,
       h(
@@ -590,162 +584,11 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     }
   }
 
-  // ------------------------------------------------ QR device sign-in helper
-  function openLinkDeviceModal(): void {
-    const codeInput = h("input", {
-      class: "input mono auth-otp-input",
-      type: "text",
-      inputMode: "numeric",
-      placeholder: "123 456",
-      ariaLabel: "6-digit code or scanned QR URL",
-    });
-    const codeField = formField({
-      label: "6-digit code from the other device",
-      control: codeInput,
-      required: true,
-      hint: "Open the RAST login page on the other device, choose “QR device login”, and enter its 6-digit code here (or paste the scanned URL).",
-    });
-    const preview = h("div", { class: "qr-link-preview", hidden: true });
-    let inspected: QrInspectResponse | null = null;
-
-    const inspectBtn = h(
-      "button",
-      {
-        class: "btn btn-secondary btn-sm",
-        type: "button",
-        onClick: () => void inspectInput(),
-      },
-      iconSvg("search", 14),
-      "Look up request",
-    );
-
-    async function inspectInput(): Promise<void> {
-      codeField.setError(null);
-      const raw = codeInput.value.trim();
-      if (!raw) {
-        codeField.setError("Enter the 6-digit code or paste the QR URL");
-        codeInput.focus();
-        return;
-      }
-      let query = "";
-      try {
-        if (/^https?:\/\//i.test(raw)) {
-          const parsed = new URL(raw);
-          const tok = parsed.searchParams.get("qr_login");
-          if (tok) query = `token=${encodeURIComponent(tok)}`;
-        }
-      } catch {
-        /* treat as code */
-      }
-      if (!query) {
-        const digits = raw.replace(/\D/g, "");
-        if (digits.length !== 6) {
-          codeField.setError("Enter a valid 6-digit code or QR approval link");
-          return;
-        }
-        query = `code=${encodeURIComponent(digits)}`;
-      }
-      await withButtonBusy(inspectBtn, "Checking…", async () => {
-        try {
-          const info = await ctx.api.get<QrInspectResponse>(`/api/auth/qr/inspect?${query}`);
-          inspected = info;
-          preview.hidden = false;
-          preview.replaceChildren(
-            h(
-              "div",
-              { class: "qr-approve-code-box" },
-              h("span", { class: "small muted" }, "Matched code"),
-              h("div", { class: "qr-approve-code mono" }, formatSixDigitCode(info.verificationCode)),
-            ),
-            h(
-              "dl",
-              { class: "kv compact" },
-              h("dt", {}, "Device"),
-              h("dd", {}, describeUserAgent(info.requesterUa)),
-              h("dt", {}, "IP address"),
-              h("dd", { class: "mono" }, info.requesterIp || "unknown"),
-            ),
-          );
-        } catch (error) {
-          inspected = null;
-          preview.hidden = true;
-          codeField.setError(apiErrorMessage(error));
-        }
-      });
-    }
-
-    codeInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        void inspectInput();
-      }
-    });
-
-    modal({
-      within: ctx.root,
-      title: "Sign in another device",
-      body: h(
-        "div",
-        { class: "twofa-modal-body" },
-        codeField.el,
-        h("div", { class: "row wrap" }, inspectBtn),
-        preview,
-      ),
-      actions: [
-        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
-        {
-          label: "Deny",
-          variant: "danger",
-          keepOpen: true,
-          onClick: async (close) => {
-            if (!inspected) {
-              codeField.setError("Look up a pending request first");
-              return;
-            }
-            try {
-              await ctx.api.post("/api/auth/qr/respond", { requestId: inspected.requestId, approve: false });
-              ctx.toast.success("Sign-in request denied");
-              close();
-            } catch (error) {
-              codeField.setError(apiErrorMessage(error));
-            }
-          },
-        },
-        {
-          label: "Approve sign-in",
-          variant: "primary",
-          keepOpen: true,
-          onClick: async (close) => {
-            if (!inspected) {
-              await inspectInput();
-              if (!inspected) return;
-            }
-            try {
-              await ctx.api.post("/api/auth/qr/respond", { requestId: inspected.requestId, approve: true });
-              ctx.toast.success("Other device approved and signed in");
-              close();
-              void loadSessions(true);
-            } catch (error) {
-              codeField.setError(apiErrorMessage(error));
-            }
-          },
-        },
-      ],
-    });
-    window.setTimeout(() => codeInput.focus(), 60);
-  }
-
   // ---------------------------------------------------------------- sessions
   const sessionsCard = card({
     title: "Active sessions",
     subtitle: "Devices currently signed in to your account",
     actions: [
-      h(
-        "button",
-        { class: "btn btn-sm", type: "button", onClick: () => openLinkDeviceModal() },
-        iconSvg("qr", 14),
-        "Link a device",
-      ),
       iconButton("refresh", "Refresh sessions", () => void loadSessions(), { size: "sm" }),
       h(
         "button",

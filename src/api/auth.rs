@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -16,7 +16,7 @@ use sqlx::Row;
 use crate::{
     access::{self, app_label},
     audit::{self, AuditLog},
-    auth::{self, csrf, password, qr_login, session, totp, AuthUser, PeerAddr, Role},
+    auth::{self, csrf, password, session, totp, AuthUser, PeerAddr, Role},
     db,
     error::{AppError, AppResult},
     state::AppState,
@@ -38,8 +38,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/auth/2fa/confirm", post(two_factor_confirm))
         .route("/api/auth/2fa/recovery-codes", post(two_factor_regenerate_codes))
         .route("/api/auth/2fa/disable", post(two_factor_disable))
-        .route("/api/auth/qr/inspect", get(qr_inspect))
-        .route("/api/auth/qr/respond", post(qr_respond))
 }
 
 fn peer_ip(peer: PeerAddr) -> std::net::IpAddr {
@@ -1004,265 +1002,6 @@ pub async fn two_factor_disable(
     Ok(Json(serde_json::json!({ "enabled": false })))
 }
 
-// ---------------------------------------------------------------------------
-// QR Device Login
-// ---------------------------------------------------------------------------
-
-fn request_origin(state: &AppState, headers: &HeaderMap) -> String {
-    if let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-    {
-        return origin.trim_end_matches('/').to_string();
-    }
-    if let Some(public) = state
-        .config
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return public.trim_end_matches('/').to_string();
-    }
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8720");
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(if state.config.secure_cookies {
-            "https"
-        } else {
-            "http"
-        });
-    format!("{proto}://{host}")
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrStartResponse {
-    pub request_id: String,
-    pub poll_secret: String,
-    pub verification_code: String,
-    pub approve_url: String,
-    pub qr_svg: String,
-    pub expires_at: i64,
-}
-
-/// POST /api/auth/qr/start — generate a short-lived QR code for device sign-in.
-pub async fn qr_start(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    peer: PeerAddr,
-) -> AppResult<Response> {
-    let ip = auth::client_ip(&headers, peer_ip(peer), &state.config).to_string();
-    match state.login_ip_limiter.check(&format!("qr:{ip}")) {
-        auth::rate_limit::Decision::Allowed => {}
-        auth::rate_limit::Decision::Limited { retry_after_secs } => {
-            return Err(AppError::TooManyRequests {
-                retry_after_secs,
-                message: "too many QR sign-in requests, wait a moment",
-            });
-        }
-    }
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let started = qr_login::start(&state.db, &ip, ua).await?;
-    let origin = request_origin(&state, &headers);
-    let approve_url = format!("{origin}/?qr_login={}", started.approve_token);
-    let qr_svg = totp::render_qr_svg(&approve_url)?;
-    let mut response = Json(QrStartResponse {
-        request_id: started.id,
-        poll_secret: started.poll_secret,
-        verification_code: started.verification_code,
-        approve_url,
-        qr_svg,
-        expires_at: started.expires_at,
-    })
-    .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrPollRequest {
-    pub request_id: String,
-    pub poll_secret: String,
-}
-
-/// POST /api/auth/qr/poll — polled by the requesting browser until approved/denied/expired.
-pub async fn qr_poll(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    peer: PeerAddr,
-    Json(body): Json<QrPollRequest>,
-) -> AppResult<Response> {
-    match qr_login::poll(&state.db, body.request_id.trim(), body.poll_secret.trim()).await? {
-        qr_login::PollOutcome::Pending { expires_at } => {
-            let mut resp = Json(serde_json::json!({
-                "status": "pending",
-                "expiresAt": expires_at,
-            }))
-            .into_response();
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            Ok(resp)
-        }
-        qr_login::PollOutcome::Denied => {
-            let mut resp = Json(serde_json::json!({ "status": "denied" })).into_response();
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            Ok(resp)
-        }
-        qr_login::PollOutcome::Expired => {
-            let mut resp = Json(serde_json::json!({ "status": "expired" })).into_response();
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            Ok(resp)
-        }
-        qr_login::PollOutcome::Approved { user_id } => {
-            let Some(user) = users::find_by_id(&state.db, user_id).await? else {
-                return Err(AppError::Unauthorized("account no longer exists"));
-            };
-            if !user.active {
-                return Err(AppError::Unauthorized("account is disabled"));
-            }
-            let ip_str = auth::client_ip(&headers, peer_ip(peer), &state.config).to_string();
-            let ua = headers
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let now = db::now_ms();
-            sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
-                .bind(now)
-                .bind(user.id)
-                .execute(&state.db)
-                .await?;
-            let new_session = session::create(
-                &state.db,
-                user.id,
-                state.config.session_ttl_hours,
-                &ip_str,
-                &ua,
-            )
-            .await?;
-            let csrf_token = csrf::token(&state.secrets, &new_session.session_id);
-            sessions_changed(&state, user.id);
-            account_noted(&state, user.id, "signed_in", false);
-            audit::record_with_events(
-                &state.db,
-                &state.events,
-                AuditLog::new("auth.qr_login")
-                    .object("user", user.id.to_string())
-                    .anonymous(&user.username)
-                    .success()
-                    .detail("signed in via approved QR device login")
-                    .ip(&ip_str),
-            )
-            .await;
-            let cookie = auth::session_cookie(
-                &new_session.token,
-                state.config.session_ttl_hours,
-                state.config.secure_cookies,
-            );
-            let mut response = Json(serde_json::json!({
-                "status": "approved",
-                "user": UserDto::from(user),
-                "csrfToken": csrf_token,
-                "expiresAt": new_session.expires_at,
-            }))
-            .into_response();
-            response.headers_mut().insert(
-                header::SET_COOKIE,
-                HeaderValue::from_str(&cookie)
-                    .map_err(|_| AppError::internal("invalid cookie"))?,
-            );
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            Ok(response)
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct QrInspectQuery {
-    pub token: Option<String>,
-    pub code: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrInspectResponse {
-    pub request_id: String,
-    pub verification_code: String,
-    pub requester_ip: String,
-    pub requester_ua: String,
-    pub created_at: i64,
-    pub expires_at: i64,
-}
-
-/// GET /api/auth/qr/inspect — inspect a pending QR sign-in request from a signed-in device.
-pub async fn qr_inspect(
-    State(state): State<AppState>,
-    _user: AuthUser,
-    Query(q): Query<QrInspectQuery>,
-) -> AppResult<Json<QrInspectResponse>> {
-    let info = qr_login::inspect(&state.db, q.token.as_deref(), q.code.as_deref()).await?;
-    Ok(Json(QrInspectResponse {
-        request_id: info.id,
-        verification_code: info.verification_code,
-        requester_ip: info.requester_ip,
-        requester_ua: info.requester_ua,
-        created_at: info.created_at,
-        expires_at: info.expires_at,
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrRespondRequest {
-    pub request_id: String,
-    pub approve: bool,
-}
-
-/// POST /api/auth/qr/respond — explicitly approve or deny a QR sign-in request.
-pub async fn qr_respond(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Json(body): Json<QrRespondRequest>,
-) -> AppResult<Json<serde_json::Value>> {
-    let info =
-        qr_login::respond(&state.db, body.request_id.trim(), user.id, body.approve).await?;
-    audit::record_with_events(
-        &state.db,
-        &state.events,
-        AuditLog::new(if body.approve {
-            "auth.qr_approve"
-        } else {
-            "auth.qr_deny"
-        })
-        .actor(&user)
-        .object("qr_login", &info.id)
-        .success()
-        .detail(format!("requester ip={}", info.requester_ip)),
-    )
-    .await;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "status": info.status,
-    })))
-}
 
 #[cfg(test)]
 mod tests {
@@ -1353,7 +1092,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_2fa_and_qr_login_http_flow() {
+    async fn full_2fa_http_flow() {
         let (_dir, app, _state) = test_app().await;
 
         // 1. Password login before 2FA is enabled.
@@ -1442,68 +1181,11 @@ mod tests {
         let cookie2 = extract_cookie(&hdrs3);
         let csrf2 = login2["csrfToken"].as_str().unwrap().to_string();
 
-        // 4. QR Device Login: unauthenticated browser starts -> signed-in device inspects & approves -> browser polls & gets session.
-        let (st, _, qr) = send_json(&app, Method::POST, "/api/auth/qr/start", None, None, None).await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(qr["qrSvg"].as_str().unwrap().contains("<svg"));
-        let req_id = qr["requestId"].as_str().unwrap();
-        let poll_secret = qr["pollSecret"].as_str().unwrap();
-        let vcode = qr["verificationCode"].as_str().unwrap();
-
-        let (st, _, poll1) = send_json(
-            &app,
-            Method::POST,
-            "/api/auth/qr/poll",
-            Some(serde_json::json!({"requestId": req_id, "pollSecret": poll_secret})),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(poll1["status"], "pending");
-
-        // Signed-in device inspects by 6-digit code and approves.
-        let (st, _, inspected) = send_json(
-            &app,
-            Method::GET,
-            &format!("/api/auth/qr/inspect?code={vcode}"),
-            None,
-            Some(&cookie2),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(inspected["requestId"], req_id);
-
-        let (st, _, _) = send_json(
-            &app,
-            Method::POST,
-            "/api/auth/qr/respond",
-            Some(serde_json::json!({"requestId": req_id, "approve": true})),
-            Some(&cookie2),
-            Some(&csrf2),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-
-        // Requesting browser polls again -> receives approved + session cookie!
-        let (st, hdrs4, poll2) = send_json(
-            &app,
-            Method::POST,
-            "/api/auth/qr/poll",
-            Some(serde_json::json!({"requestId": req_id, "pollSecret": poll_secret})),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(poll2["status"], "approved");
-        let qr_cookie = extract_cookie(&hdrs4);
-
-        // New session from QR works on /api/auth/me.
-        let (st, _, me) = send_json(&app, Method::GET, "/api/auth/me", None, Some(&qr_cookie), None).await;
+        // New session from 2FA works on /api/auth/me.
+        let (st, _, me) = send_json(&app, Method::GET, "/api/auth/me", None, Some(&cookie2), None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(me["user"]["username"], "alice");
+        assert!(!csrf2.is_empty());
     }
 
     #[test]
