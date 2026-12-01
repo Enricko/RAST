@@ -56,7 +56,7 @@ pub async fn forward(
     to_app(&state, &app, &user, ip, request).await
 }
 
-/// Routes mounted beside RAST's own (AI Agent's `/api/ai` in its tests, see
+/// Routes mounted beside RAST's own (RAST AI's `/api/ai` in its tests, see
 /// [`crate::api::router_with`]) hand their requests to the app package
 /// that serves the same paths while it runs; otherwise they answer them.
 pub async fn hand_to_app(
@@ -254,7 +254,7 @@ pub(crate) fn web_page(state: &AppState, app: &App) -> Option<String> {
 /// `/api/appweb/{key}/{page}?control`: `?control` is the Craft web host
 /// contract's opt-in for the page command API (craft-web-api), which puts
 /// `window.<app>` on the page in the apps that wait for it (PdfCraft,
-/// FigCraft; the others put it there always), so other apps (AI Agent) can
+/// FigCraft; the others put it there always), so other apps (RAST AI) can
 /// work in them through RAST's bridge. A page that knows no such flag
 /// ignores it.
 fn web_page_path(key: &str, entry: &str) -> String {

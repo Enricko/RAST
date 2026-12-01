@@ -66,7 +66,7 @@ function pkg(id: string, extra: Partial<PackageView> = {}): PackageView {
 }
 
 test("an app's package shows on the app's tile", () => {
-  const agent: AppPackage = { id: "agent", name: "AI Agent", description: "", installed: true, removable: true };
+  const agent: AppPackage = { id: "agent", name: "RAST AI", description: "", installed: true, removable: true };
   const files: AppPackage = { id: "files", name: "File Station", description: "", installed: true, removable: false };
   const available = pkg("ai-agent", { packageType: "app", appId: "agent", versions: [choice("1.0.0")] });
   const runtime = pkg("go");
@@ -279,9 +279,9 @@ test("package icons become safe data URLs and reject untrusted payloads", () => 
 });
 
 test("app packages (Code Editor, Craft apps) group with Apps while runtimes stay in Runtimes", () => {
-  const agent: AppPackage = { id: "agent", name: "AI Agent", description: "", installed: true, removable: true };
+  const agent: AppPackage = { id: "agent", name: "RAST AI", description: "", installed: true, removable: true };
   const files: AppPackage = { id: "files", name: "File Station", description: "", installed: true, removable: false };
-  const aiPkg = pkg("ai-agent", { packageType: "app", appId: "agent", name: "AI Agent", installed: [{ version: "1.9.0" } as never], updateState: "ready", updates: [{ channel: "stable", from: "1.9.0", to: "1.10.0", revision: 1, replacesDefault: true, fromSystem: false }] });
+  const aiPkg = pkg("ai-agent", { packageType: "app", appId: "agent", name: "RAST AI", installed: [{ version: "1.9.0" } as never], updateState: "ready", updates: [{ channel: "stable", from: "1.9.0", to: "1.10.0", revision: 1, replacesDefault: true, fromSystem: false }] });
   const codeEditor = pkg("code-editor", { packageType: "app", appId: "code", name: "Code Editor", versions: [choice("1.0.0")] });
   const wordcraft = pkg("wordcraft", { packageType: "app", appId: "wordcraft", name: "WordCraft", installed: [{ version: "0.19.1" } as never] });
   const go = pkg("go", { packageType: "runtime", name: "Go", installed: [{ version: "1.27.4" } as never] });
@@ -291,7 +291,7 @@ test("app packages (Code Editor, Craft apps) group with Apps while runtimes stay
   assert.equal(isAppPackage(codeEditor), true);
   assert.equal(isAppPackage(go), false);
 
-  // All Packages: AI Agent stays on its RAST app tile; WordCraft + Code Editor go to appPackages; Go + PHP go to runtimes.
+  // All Packages: RAST AI stays on its RAST app tile; WordCraft + Code Editor go to appPackages; Go + PHP go to runtimes.
   const allSplit = splitPackages([agent, files], all, "all", "");
   assert.deepEqual(allSplit.appPackages.map((p) => p.id), ["wordcraft", "code-editor"]);
   assert.deepEqual(allSplit.runtimes.map((p) => p.id), ["go", "php"]);

@@ -39,7 +39,7 @@ Manage files, monitor live metrics, run Docker Compose stacks, configure NAS-sty
 - **Single binary, tiny footprint** — Written in Rust + Axum with embedded frontend assets and SQLite: the web server and the Docker worker are two small native processes.
 - **Real desktop workflow in the browser** — Multi-window workspace, taskbar, pinned apps, mobile layout, light/dark themes, custom wallpapers, and live SSE synchronization across tabs and sessions.
 - **NAS-grade access control** — Multi-group membership, shared-folder and app rules, per-user overrides with an **Effective Access** inspector, live revocation, and full audit logs.
-- **Extensible via App Center** — Install verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig, and more) plus optional apps like **AI Agent** and sandboxed web apps (e.g., Craft apps) with direct **Open with** support from File Station.
+- **Extensible via App Center** — Install verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig, and more) plus optional apps like **RAST AI** and sandboxed web apps (e.g., Craft apps) with direct **Open with** support from File Station.
 - **Security-first defaults** — No default password, Argon2id hashing, isolated Docker worker process, and Sigstore keyless build-provenance attestations on every release.
 
 ---

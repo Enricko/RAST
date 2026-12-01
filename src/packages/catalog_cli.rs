@@ -93,7 +93,7 @@ const ADOPTIUM_AVAILABLE: &str = "https://api.adoptium.net/v3/info/available_rel
 const ADOPTIUM_LATEST: &str = "https://api.adoptium.net/v3/assets/latest/{feature}/hotspot?architecture={arch}&image_type=jdk&os=linux&vendor=eclipse";
 /// GitHub repositories whose stable releases provide self-contained binaries.
 const BUN_REPO: &str = "oven-sh/bun";
-/// Where AI Agent's App Center package was released before its source moved
+/// Where RAST AI's App Center package was released before its source moved
 /// to the package repository (`ai-agent-v<version>`); the default of
 /// `packages.ai-agent.releaseRepos`.
 const RAST_REPO: &str = "Enricko/rast";
@@ -493,7 +493,7 @@ struct PackageConfig {
     min_rast_version: Option<String>,
     /// GitHub repositories (`owner/name`) whose releases provide an app
     /// package's versions, newest home first; a version found in several is
-    /// taken from the first. AI Agent: default [`RAST_REPO`].
+    /// taken from the first. RAST AI: default [`RAST_REPO`].
     #[serde(default)]
     release_repos: Vec<String>,
     channels: Vec<Value>,
@@ -2115,7 +2115,7 @@ fn bun_plan_from_release(cfg: &Config, release: &Value) -> Result<Option<PlanIte
     }))
 }
 
-/// An app package (AI Agent, Code Editor, …): its own workflow publishes
+/// An app package (RAST AI, Code Editor, …): its own workflow publishes
 /// releases tagged `<id>-v<version>` with one `<id>-<version>-<target>.tar.gz`
 /// per target and SHA256SUMS.
 fn discover_app(
@@ -2142,7 +2142,7 @@ fn discover_app(
     app_plan_from_releases(cfg, id, package, &releases, held)
 }
 
-/// The repositories an app package's releases come from (AI Agent's
+/// The repositories an app package's releases come from (RAST AI's
 /// default: RAST's own).
 fn app_repos(id: &str, package: &PackageConfig) -> Result<Vec<String>, String> {
     if !package.release_repos.is_empty() {
@@ -6210,7 +6210,7 @@ fn build_manifest(
         ),
         "cmake" => notes.push("cmake, ctest and cpack are in bin/.".into()),
         "ai-agent" => notes.push(
-            "On its first start AI Agent takes the chats, providers, agents, skills, limits and chat files RAST kept for it (RAST keeps its copy). Its data then lives in the app's own folder."
+            "On its first start RAST AI takes the chats, providers, agents, skills, limits and chat files RAST kept for it (RAST keeps its copy). Its data then lives in the app's own folder."
                 .into(),
         ),
         "gradle" => notes.push(
@@ -9397,14 +9397,14 @@ hash = "41920025e43c858e777177468698a88fc270bcceb6ba61059aac1dfee4da1d37"
     fn ai_agent_config() -> Config {
         let mut cfg = providers_config();
         let package: PackageConfig = serde_json::from_value(json!({
-            "name": "AI Agent", "description": "Chat with AI agents", "homepage": "https://github.com/Enricko/rast",
+            "name": "RAST AI", "description": "Chat with AI agents", "homepage": "https://github.com/Enricko/rast",
             "license": "MIT", "keepPatches": 2, "githubAttestations": true, "minRastVersion": "0.9.17",
             "app": {
                 "id": "agent",
                 "window": {"entry": "ui/app.js", "styles": ["ui/app.css"], "sdk": 1, "singleton": true, "defaultSize": {"w": 1080, "h": 720}},
                 "server": {"executable": "bin/rast-ai-agent", "hostApi": 1, "apiPrefix": "/api/ai", "eventPrefix": "ai."}
             },
-            "channels": [{"id": "stable", "label": "AI Agent", "status": "stable"}]
+            "channels": [{"id": "stable", "label": "RAST AI", "status": "stable"}]
         }))
         .unwrap();
         cfg.packages.entries.push(("ai-agent".into(), package));
@@ -9436,7 +9436,7 @@ hash = "41920025e43c858e777177468698a88fc270bcceb6ba61059aac1dfee4da1d37"
         let package = package_config(&cfg, "ai-agent").unwrap().clone();
         let releases = [
             ai_agent_release("ai-agent-v1.0.0", "1.0.0"),
-            // RAST's own releases are not AI Agent's.
+            // RAST's own releases are not RAST AI's.
             ai_agent_release("v0.9.17", "0.9.17"),
             ai_agent_release("ai-agent-v1.1.0-rc.1", "1.1.0-rc.1"),
         ];

@@ -1425,14 +1425,14 @@ pub(crate) mod tests {
         assert!(err.contains("not supported yet"), "{err}");
     }
 
-    /// An app package like AI Agent: a window and a server.
+    /// An app package like RAST AI: a window and a server.
     pub fn sample_app() -> serde_json::Value {
         let mut v = sample();
         let obj = v.as_object_mut().unwrap();
         obj.remove("runtime");
         obj.insert("id".into(), "ai-agent".into());
         obj.insert("type".into(), "app".into());
-        obj.insert("name".into(), "AI Agent".into());
+        obj.insert("name".into(), "RAST AI".into());
         obj.insert("version".into(), "1.0.0".into());
         obj.insert(
             "app".into(),

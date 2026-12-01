@@ -74,7 +74,7 @@ across renames.
 | `backup` | Backup Center | **denied** (admin-only) | read-only status metadata: list (no file name/checksum/note, `downloadable:false`) and schedule. Archive download, restore guide, create/delete/verify/schedule-write remain admin-only (archives contain the account DB, the master key and possibly every user's files) |
 | `packages` | App Center | **denied** (admin-only) | manage packages: check the catalog, install, update, change the default, remove versions, uninstall, cancel package jobs, edit consumers. Approving a new GitHub source stays admin-only. With `packages_system_wide`, what they install runs for `sudo` and services too, so grant it only to people you would trust with root on runtimes |
 | `terminal` | Terminal | **denied** (administrators get root shells) | shells in the account's own sandbox container: only its home folder, no network, no privileges, memory/CPU/process limits ([TERMINAL.md](TERMINAL.md)). Never a shell on the server itself |
-| `agent` | AI Agent | **denied** (admin-only; the app starts uninstalled) | chat in the account's own conversations with the providers its AI limits allow. Setting up providers, agents, skills and limits, and reading others' chats, remain admin-only |
+| `agent` | RAST AI | **denied** (admin-only; the app starts uninstalled) | chat in the account's own conversations with the providers its AI limits allow. Setting up providers, agents, skills and limits, and reading others' chats, remain admin-only |
 
 Explicit `none` always wins and blocks the API prefix + live events + launcher.
 

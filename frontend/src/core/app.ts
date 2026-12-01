@@ -22,7 +22,7 @@ export interface DesktopActions {
   pin(appId: string): void;
   unpin(appId: string): void;
   /**
-   * Ask an app's window to do something (AI Agent working in an app): the
+   * Ask an app's window to do something (RAST AI working in an app): the
    * topmost window of `appId` that answers requests (see
    * `AppContext.onRequest`) gets `method` and `params`, and the promise
    * settles with its answer. The app opens first when no window of it is

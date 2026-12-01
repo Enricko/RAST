@@ -117,7 +117,7 @@ class MonitorApp {
     this.staleBadge = h("span", { class: "badge mon-stale hidden" }, "stale");
     this.pauseButton = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, iconSvg("stop", 13), document.createTextNode("Pause"));
     this.pauseButton.addEventListener("click", () => this.togglePause());
-    const ask = h("button", { class: "btn btn-ghost btn-sm", type: "button", title: "Ask AI Agent about the server's load" }, iconSvg("sparkle", 13), document.createTextNode("Ask AI"));
+    const ask = h("button", { class: "btn btn-ghost btn-sm", type: "button", title: "Ask RAST AI about the server's load" }, iconSvg("sparkle", 13), document.createTextNode("Ask AI"));
     ask.addEventListener("click", () => askAi(ctx, this.describeForAi()));
     if (!canAskAi(ctx)) ask.classList.add("hidden");
     const toolbar = h(

@@ -44,7 +44,7 @@ pub async fn connect(path: &Path, max_connections: u32) -> AppResult<SqlitePool>
 }
 
 /// [`connect`], applying `migrator`'s migrations (another program's
-/// database, such as AI Agent's `agent.db`).
+/// database, such as RAST AI's `agent.db`).
 pub async fn connect_with(
     path: &Path,
     max_connections: u32,

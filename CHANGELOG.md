@@ -9,6 +9,12 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Changed
+
+- AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel
+  app list, Ask AI, groups, docs). Its package id `ai-agent`, app id `agent`
+  and `/api/ai/*` stay the same, so installs, data and updates carry on.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

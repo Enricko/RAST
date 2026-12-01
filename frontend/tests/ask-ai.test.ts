@@ -1,4 +1,4 @@
-// "Ask AI" hands AI Agent text: code and output go in a fence that their own
+// "Ask AI" hands RAST AI text: code and output go in a fence that their own
 // backticks cannot close, and long output keeps its end.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,7 +16,7 @@ test("tailOf keeps the end, from a line start when it can", () => {
   assert.equal(tailOf("x".repeat(30), 10), "x".repeat(10));
 });
 
-test("AI Agent opens with the text, for accounts that may open it", () => {
+test("RAST AI opens with the text, for accounts that may open it", () => {
   const opened: Array<[string, unknown]> = [];
   const ctx = (apps: string[]) =>
     ({

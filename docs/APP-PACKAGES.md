@@ -2,7 +2,7 @@
 
 An `app` package is a desktop app that App Center installs from the official
 catalog: a window, and optionally a server program RAST runs next to itself.
-AI Agent is the first (package `ai-agent`, app id `agent`), so it updates
+RAST AI is the first (package `ai-agent`, app id `agent`), so it updates
 through App Center instead of RAST releases.
 
 ## Manifest
@@ -104,7 +104,7 @@ cleared environment and restarts (1 s up to 60 s apart) when it stops:
 | `RAST_APP_TOKEN` | this start's secret: RAST sends it as `X-Rast-Token`, the app as `Authorization: Bearer` |
 | `RAST_APP_DATA` | the app's own folder (0700), kept across updates |
 | `RAST_APP_ID`, `RAST_APP_VERSION`, `RAST_VERSION`, `RAST_HOST_API` | what runs |
-| `RAST_<NAME>_CLIENT_ID`, `RAST_<NAME>_CLIENT_SECRET` | passed on from RAST's own environment when set there (e.g. `/etc/rast/rast.env`): OAuth clients for the app's sign-ins, such as AI Agent's `RAST_ANTIGRAVITY_CLIENT_*`, `RAST_GEMINI_CLI_CLIENT_*` and `RAST_IFLOW_CLIENT_*`. Nothing else of RAST's environment reaches the app; restart `rast.service` after changing them |
+| `RAST_<NAME>_CLIENT_ID`, `RAST_<NAME>_CLIENT_SECRET` | passed on from RAST's own environment when set there (e.g. `/etc/rast/rast.env`): OAuth clients for the app's sign-ins, such as RAST AI's `RAST_ANTIGRAVITY_CLIENT_*`, `RAST_GEMINI_CLI_CLIENT_*` and `RAST_IFLOW_CLIENT_*`. Nothing else of RAST's environment reaches the app; restart `rast.service` after changing them |
 
 Requests below `apiPrefix` reach the app after RAST's sign-in, CSRF and access
 checks, without cookies or `Authorization`, with `X-Rast-Token`,
@@ -119,12 +119,12 @@ app's folders, RAST's private paths), accounts, groups, an account's app
 access, live events (`{events:[…]}` keeps their order), audit entries, File
 Station operations as an account (list, read, search, write, mkdir; File
 Station's checks, quota and live updates), commands (as root through the
-Terminal helper, or in an account's sandbox), and AI Agent's one-time data
+Terminal helper, or in an account's sandbox), and RAST AI's one-time data
 handover (`src/apphost/migrate.rs`). A version's routes never change meaning;
 new routes come with later versions.
 
 `hostApi` 2 (in `/v1/info`) adds what a window of a web page app on the
-server needs (AI Agent's app windows, which keep working in WordCraft when
+server needs (RAST AI's app windows, which keep working in WordCraft when
 the person closes RAST): RAST's own address on the server (`localUrl`), a
 web page app's page for an account that may open it (`web` in
 `/v1/users/{id}/apps/{appId}`; RAST serves its files by the key in that
@@ -133,7 +133,7 @@ path alone), an account's files as bytes (`POST /v1/files/bytes` to read,
 account's storage of a web page app (`/v1/users/{id}/webstorage/{appId}/…`,
 the same as the account's own `/api/webstorage/{appId}/…`).
 
-`hostApi` 3 adds windows of RAST's own window code on the server (AI Agent
+`hostApi` 3 adds windows of RAST's own window code on the server (RAST AI
 works in Code Editor, File Station and every other app there): a session
 of an account for such a window (`POST /v1/users/{id}/window-sessions`, 12
 hours at most, shown in the account's Sessions as "RAST app window on the
@@ -154,8 +154,8 @@ helper even when RAST stops meanwhile, and its answer waits there for an
 hour: `POST /v1/terminal/run-result` (or `/v1/sandbox/run-result`) with
 `{userId, runId, waitSecs}` answers `{state: "done", …}` with the command's
 output, `{state: "running"}`, or 409 `refused` with `detail` `unknown_run`.
-AI Agent takes its replies up this way after RAST restarts (a deploy run
-from AI Agent included). The root helper keeps answers once it runs this
+RAST AI takes its replies up this way after RAST restarts (a deploy run
+from RAST AI included). The root helper keeps answers once it runs this
 RAST (`sudo systemctl restart rast-terminal` after updating; open Terminal
 shells end then); a helper from before answers as it did, without keeping.
 
@@ -166,7 +166,7 @@ everyone).
 `hostApi` 6 gives a command on `/v1/terminal/run` environment variables
 (`env`: `{NAME: value}`, at most 32 names of letters, digits and `_`, 16 KiB
 in all) besides its login shell's own, kept out of the command's text,
-which `ps` shows every account on the server. AI Agent gives an
+which `ps` shows every account on the server. RAST AI gives an
 administrator's commands their own GitHub sign-in this way (`GH_TOKEN` and
 git's credentials). As with `hostApi` 4, the root helper takes them once it
 runs this RAST (`sudo systemctl restart rast-terminal`); a helper from
@@ -177,7 +177,7 @@ Sandbox commands take none (400).
 /v1/groups`: its folder, like `/shared/DEVELOPER`, or null). An
 administrator turns it on in Control Panel → Groups: the group gets a
 shared folder every member reads and writes, first in their File Station.
-AI Agent gives such a group a space of its own whose chats every member
+RAST AI gives such a group a space of its own whose chats every member
 shares.
 
 ## Window SDK v1
@@ -191,14 +191,14 @@ one disappears.
 `frontend/scripts/build-app.mjs <entry.ts> <out dir>` bundles a window
 (`app.js` + `app.css`), pointing imports of those core modules at the SDK.
 
-## AI Agent
+## RAST AI
 
-AI Agent's source lives in the package repository
+RAST AI's source lives in the package repository
 (<https://github.com/Enricko/rast-packages/tree/main/apps/ai-agent>): a Rust
 crate built against a pinned RAST commit (RAST's library gives it accounts,
 the audit log, the sandbox and the host API) and a window built with
 `frontend/scripts/build-app.mjs` from a RAST checkout. Its workflow there
-releases `ai-agent-v<version>`; the catalog takes AI Agent's versions from
+releases `ai-agent-v<version>`; the catalog takes RAST AI's versions from
 `packages.ai-agent.releaseRepos` (newest home first). RAST hands `/api/ai/*`
 to the package's server while it runs; on its first start the package takes
-the AI Agent data an older RAST kept (`apphost::migrate`).
+RAST AI data an older RAST kept (`apphost::migrate`).

@@ -505,7 +505,7 @@ async fn finish(app: &App, host: Option<tokio::task::JoinHandle<()>>) {
 
 /// The settings in RAST's own environment an app package gets too: the
 /// OAuth clients of its sign-ins, `RAST_<NAME>_CLIENT_ID` and
-/// `RAST_<NAME>_CLIENT_SECRET` (AI Agent's Antigravity, Gemini CLI and iFlow
+/// `RAST_<NAME>_CLIENT_SECRET` (RAST AI's Antigravity, Gemini CLI and iFlow
 /// sign-ins, set in /etc/rast/rast.env). Nothing else of RAST's environment
 /// (its config, catalog keys, GitHub token) reaches an app.
 fn passed_on(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {

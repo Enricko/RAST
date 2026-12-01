@@ -259,7 +259,7 @@ class PackageCenterApp {
   /**
    * `{ view }` opens a list, `{ app }` an app's page (Applications, the
    * launcher), `{ package }` a package's page (a reopened window),
-   * `{ component }` a server component's page (AI Agent's "install it").
+   * `{ component }` a server component's page (RAST AI's "install it").
    * A component's page is kept as the app `component:<id>`.
    */
   private applyParams(params: unknown): void {

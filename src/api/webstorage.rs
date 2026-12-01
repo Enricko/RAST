@@ -30,7 +30,7 @@
 //! `localStorage` (as browsers allow); past that a write is refused (413).
 //!
 //! An app's server reaches the same routes for an account through the host
-//! API (`/v1/users/{id}/webstorage/{app}/…`, [`host_routes`]): AI Agent's
+//! API (`/v1/users/{id}/webstorage/{app}/…`, [`host_routes`]): RAST AI's
 //! windows of an app on the server keep what the account's own do.
 
 use axum::{

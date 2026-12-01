@@ -200,9 +200,9 @@ Environment variables have higher precedence than the TOML file, which is handy
 for secrets-free deployment automation. Do not put secrets in this file — RAST
 has no configuration-time secrets beyond the generated `secret.key`.
 
-### AI Agent plan sign-in clients
+### RAST AI plan sign-in clients
 
-Three AI Agent subscription sign-ins use an OAuth **application** credential
+Three RAST AI subscription sign-ins use an OAuth **application** credential
 (not a person's): Google Antigravity and Gemini CLI use a Google OAuth desktop
 client, and iFlow uses its own client id and secret. RAST reads them from the
 server's environment so no credential lives in the repository, and so a
@@ -216,7 +216,7 @@ deployment can choose its own app instead of the public one:
 
 Set them in `/etc/rast/rast.env` (or the unit's environment) and restart
 `rast.service`; the file stays outside the repository and is mode `0640`
-`root:rast`, so the AI Agent can read it. Use the OAuth client the provider's
+`root:rast`, so RAST AI can read it. Use the OAuth client the provider's
 own CLI ships (Antigravity, Gemini CLI and iFlow are all public desktop/CLI
 applications) or your own Google OAuth desktop client with the Cloud Code API
 enabled. A missing pair only disables that one provider: starting its sign-in

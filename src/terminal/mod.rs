@@ -120,7 +120,7 @@ pub enum Request {
         user_name: String,
     },
     /// Run one command for the account in a fresh login shell without a
-    /// terminal (the AI Agent's shell tool) and answer [`RunOutput`] when it
+    /// terminal (RAST AI's shell tool) and answer [`RunOutput`] when it
     /// ends; it is stopped after `timeoutSecs`.
     Run {
         user: i64,

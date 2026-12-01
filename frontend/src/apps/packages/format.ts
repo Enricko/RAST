@@ -21,7 +21,7 @@ export function filterApps(apps: AppPackage[], view: PackageFilter, query: strin
   );
 }
 
-/** The catalog package that provides an app (AI Agent's `ai-agent`), if any. */
+/** The catalog package that provides an app (RAST AI's `ai-agent`), if any. */
 export function packageOfApp(app: AppPackage, packages: PackageView[]): PackageView | undefined {
   return packages.find((p) => p.appId === app.id);
 }
@@ -40,7 +40,7 @@ export function isAppPackage(p: Pick<PackageView, "packageType">): boolean {
 /**
  * Split visible packages into desktop app packages (Code Editor, Craft apps,
  * …) and runtimes/other packages. Packages already represented on a RAST app
- * tile (such as AI Agent) are excluded from both.
+ * tile (such as RAST AI) are excluded from both.
  */
 export function splitPackages(
   apps: AppPackage[],

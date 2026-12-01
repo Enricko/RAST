@@ -3,7 +3,7 @@
 // contract works with the person's RAST files through the window (see
 // `web-bridge.ts`): the window opens `{ path }` in it, stores what it saves
 // (Save writes the open file; Save As and exports ask for a folder), and
-// answers other apps' requests (AI Agent working in it) through its page
+// answers other apps' requests (RAST AI working in it) through its page
 // command API. What the page stores (its localStorage and IndexedDB) the
 // window keeps for the account (see `web-storage.ts`).
 

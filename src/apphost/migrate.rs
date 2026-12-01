@@ -1,4 +1,4 @@
-//! Handing AI Agent's data to its Package Center app, once: dump and
+//! Handing RAST AI's data to its Package Center app, once: dump and
 //! restore, never a copy of database files. The app (app id `agent`) reads
 //! the rows of RAST's `ai_*` tables and its two settings
 //! (`GET /v1/migrate/ai`), asks RAST to decrypt the values RAST encrypted
@@ -20,7 +20,7 @@ use crate::{
     state::AppState,
 };
 
-/// RAST's AI Agent tables, parents first.
+/// RAST's RAST AI tables, parents first.
 pub const AI_TABLES: [&str; 8] = [
     "ai_providers",
     "ai_skills",
@@ -39,7 +39,7 @@ fn only_agent(app: &App) -> AppResult<()> {
     if app.app_id == "agent" {
         Ok(())
     } else {
-        Err(AppError::Forbidden("only AI Agent takes this data"))
+        Err(AppError::Forbidden("only RAST AI takes this data"))
     }
 }
 
@@ -129,7 +129,7 @@ pub async fn decrypt(
     only_agent(&app)?;
     if handed_over(&state).await.is_some() {
         return Err(AppError::conflict(
-            "AI Agent's data was handed over already",
+            "RAST AI's data was handed over already",
         ));
     }
     let values: Vec<Value> = body
@@ -154,6 +154,6 @@ pub async fn done(
     only_agent(&app)?;
     let at = db::now_ms().to_string();
     db::set_setting(&state.db, HANDED_OVER, &at).await?;
-    tracing::info!("AI Agent's data was handed to its Package Center app");
+    tracing::info!("RAST AI's data was handed to its Package Center app");
     Ok(Json(json!({ "handedOverAt": at })))
 }

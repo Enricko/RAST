@@ -41,7 +41,7 @@ pub fn router(state: AppState) -> Router {
 
 /// The router with more signed-in routes, behind the same sign-in and app
 /// access checks as RAST's own: an app package's API served in the same
-/// program (AI Agent's tests mount `/api/ai/*` this way).
+/// program (RAST AI's tests mount `/api/ai/*` this way).
 pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
     let protected: Router<AppState> = Router::new()
         .merge(auth::routes())

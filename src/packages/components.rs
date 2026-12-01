@@ -1,6 +1,6 @@
 //! Server components: parts of the operating system that RAST's apps use and
 //! an administrator adds with one click, from App Center or the page that
-//! needs them: LibreOffice (AI Agent shows Word, Excel and PowerPoint files
+//! needs them: LibreOffice (RAST AI shows Word, Excel and PowerPoint files
 //! as pages), fail2ban and ufw (Control Panel → Security), and the CPU's
 //! microcode (Security → Advanced).
 //!
@@ -86,8 +86,8 @@ const COMPONENTS: &[Component] = &[Component {
     id: "libreoffice",
     name: "LibreOffice",
     summary: "Shows Word, Excel and PowerPoint files as pages",
-    about: "AI Agent turns Word, Excel, PowerPoint, OpenDocument and RTF files into pages with LibreOffice, in a locked unit without network or access to the server's files.",
-    used_by: "AI Agent: documents as pages",
+    about: "RAST AI turns Word, Excel, PowerPoint, OpenDocument and RTF files into pages with LibreOffice, in a locked unit without network or access to the server's files.",
+    used_by: "RAST AI: documents as pages",
     parts: &[
         Part {
             id: "writer",

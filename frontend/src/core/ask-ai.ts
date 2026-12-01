@@ -1,15 +1,15 @@
-// "Ask AI": an app hands AI Agent something to talk about. AI Agent opens on
+// "Ask AI": an app hands RAST AI something to talk about. RAST AI opens on
 // a new chat with the text in its message box, for the person to finish and
 // send (the window parameter `{ ask }`); nothing is sent by itself.
 
 import type { AppContext } from "./app";
 
-/** Whether this account may open AI Agent now. */
+/** Whether this account may open RAST AI now. */
 export function canAskAi(ctx: AppContext): boolean {
   return ctx.desktop.apps().some((app) => app.id === "agent");
 }
 
-/** Open AI Agent on a new chat with `text` in its message box. */
+/** Open RAST AI on a new chat with `text` in its message box. */
 export function askAi(ctx: AppContext, text: string): void {
   ctx.openApp("agent", { ask: text });
 }

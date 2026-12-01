@@ -71,7 +71,7 @@ pub struct GroupSummary {
 
 /// A group's shared workspace: a shared folder every member reads and
 /// writes (`/shared/<name>`), shown first in their File Station and as the
-/// group's space in AI Agent.
+/// group's space in RAST AI.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupWorkspace {

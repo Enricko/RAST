@@ -26,9 +26,9 @@ test("a Package Center app takes the place of a built-in app with its id", () =>
   assert.equal(findApp("terminal"), builtIn);
 });
 
-test("AI Agent comes from App Center only", () => {
+test("RAST AI comes from App Center only", () => {
   assert.equal(findApp("agent"), undefined);
-  const agent = { id: "agent", name: "AI Agent", icon: "package", description: "", packageVersion: "1.4.0", mount() {} };
+  const agent = { id: "agent", name: "RAST AI", icon: "package", description: "", packageVersion: "1.4.0", mount() {} };
   assert.equal(setPackageApps([agent]), true);
   assert.equal(findApp("agent")?.packageVersion, "1.4.0");
   assert.equal(setPackageApps([]), true);

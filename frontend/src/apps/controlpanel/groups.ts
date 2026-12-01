@@ -622,18 +622,18 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       : null;
 
     // One switch: members share a folder (first in their File Station) and
-    // one space in AI Agent.
+    // one space in RAST AI.
     const workspaceSwitch = switchControl({
       label: "Shared workspace",
       checked: Boolean(initial.workspace),
-      hint: "Members share one folder (read & write) and one AI Agent space with the same chats.",
+      hint: "Members share one folder (read & write) and one RAST AI space with the same chats.",
     });
     const workspaceNote = h("p", { class: "section-note muted" });
     function paintWorkspace(): void {
       const on = workspaceSwitch.isChecked();
       const folder = initial.workspace?.path ?? `/shared/${nameInput.value.trim() || "…"}`;
       workspaceNote.textContent = on
-        ? `Folder ${folder}: first in every member's File Station. In AI Agent the group has its own space beside each member's own chats.`
+        ? `Folder ${folder}: first in every member's File Station. In RAST AI the group has its own space beside each member's own chats.`
         : initial.workspace
           ? `Turning it off keeps ${initial.workspace.path} and its files; only the shared space closes.`
           : "Off: members keep only their own files and chats.";

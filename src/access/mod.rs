@@ -71,7 +71,7 @@ async fn app_list_setting(pool: &SqlitePool, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// An installed App Center app with a window (other than AI Agent, which
+/// An installed App Center app with a window (other than RAST AI, which
 /// the policy knows as `agent`): its access rules work like a built-in
 /// app's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +217,7 @@ pub fn app_label(app_id: &str) -> String {
         "controlpanel" => "Control Panel",
         "terminal" => "Terminal",
         "studio" => "Sandbox Studio",
-        "agent" => "AI Agent",
+        "agent" => "RAST AI",
         "mail" => "Mail",
         _ => {
             return package_app(app_id)
@@ -1361,8 +1361,8 @@ mod tests {
         set_package_apps(vec![
             app("zz-server-app", "Zeta", false),
             app("zz-window-app", "Alpha", true),
-            // AI Agent keeps its built-in rules.
-            app("agent", "AI Agent", false),
+            // RAST AI keeps its built-in rules.
+            app("agent", "RAST AI", false),
         ]);
         assert!(is_app_id("zz-window-app") && is_app_id("zz-server-app"));
         assert!(is_desktop_app("zz-window-app"));
@@ -1371,7 +1371,7 @@ mod tests {
         assert_eq!(&ids[APP_IDS.len()..], ["zz-window-app", "zz-server-app"]);
         assert_eq!(app_label("zz-window-app"), "Alpha");
         assert_eq!(app_description("zz-server-app"), "Zeta does things");
-        assert_eq!(app_label("agent"), "AI Agent");
+        assert_eq!(app_label("agent"), "RAST AI");
         // A window does only what the person could do anyway: open to all.
         assert!(app_default_allowed("zz-window-app"));
         // A server program needs a grant, and a grant is a full one.

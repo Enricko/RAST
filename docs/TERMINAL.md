@@ -73,7 +73,7 @@ with a clean environment (`HOME=/root`, a standard `PATH`, `TERM`,
 `RAST_USER=<who opened it>`), so `/etc/profile`, `/etc/profile.d` (including
 App Center's runtimes) and root's own profile apply.
 
-The AI Agent's `run_command` tool uses the same helper through a one-off
+RAST AI's `run_command` tool uses the same helper through a one-off
 `run` request (for accounts that are not administrators, wrapped in a
 read-only `systemd-run` sandbox as `nobody`, see
 [API.md](API.md#ai-agent-app-id-agent); with that turned off, their Terminal sandbox
