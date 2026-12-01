@@ -20,7 +20,7 @@ use crate::{
     state::AppState,
 };
 
-/// RAST's RAST AI tables, parents first.
+/// The RAST AI tables RAST kept, parents first.
 pub const AI_TABLES: [&str; 8] = [
     "ai_providers",
     "ai_skills",
