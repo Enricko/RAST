@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="202" height="20" role="img" aria-label="clones (14d): 2,778 (517 unique)">
-  <title>clones (14d): 2,778 (517 unique)</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="202" height="20" role="img" aria-label="clones (14d): 2,825 (503 unique)">
+  <title>clones (14d): 2,825 (503 unique)</title>
   <linearGradient id="s" x2="0" y2="100%">
     <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
     <stop offset="1" stop-opacity=".1"/>
@@ -15,7 +15,7 @@
   <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
     <text aria-hidden="true" x="420" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)">clones (14d)</text>
     <text x="420" y="140" fill="#fff" transform="scale(.1)">clones (14d)</text>
-    <text aria-hidden="true" x="1430" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)">2,778 (517 unique)</text>
-    <text x="1430" y="140" fill="#fff" transform="scale(.1)">2,778 (517 unique)</text>
+    <text aria-hidden="true" x="1430" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)">2,825 (503 unique)</text>
+    <text x="1430" y="140" fill="#fff" transform="scale(.1)">2,825 (503 unique)</text>
   </g>
 </svg>
