@@ -301,8 +301,11 @@ only).
     runtimes/<id>/<version>/         one directory per installed version (readable by all
                                      users with packages_shell_path; 0750 otherwise)
     runtimes/<id>/current            symlink to the RAST default version
-    bin/<executable>                 shims that follow `current`; first on every login
-                                     shell's PATH via /etc/profile.d/rast-packages.sh
+    bin/<executable>                 shims of official packages that follow `current`;
+                                     first on every login shell's PATH via
+                                     /etc/profile.d/rast-packages.sh
+    imported-bin/<executable>        shims of imported (third-party) packages: after the
+                                     system's own directories, never on root's PATH
     catalog/catalog.json(.sig)       last verified catalog (used when offline)
     .staging/  .trash/               install staging and removal, cleaned at start
                                      (a replaced version tree waits in .trash/displaced.*

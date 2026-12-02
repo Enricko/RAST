@@ -451,7 +451,11 @@ sudo rast packages path links    # re-link /usr/local/bin now (the watcher does 
 else wrote is never replaced or removed), and sets the permissions that let
 other users run the installed runtimes. The installer and `rast update` run it.
 New login shells pick it up; an open shell can run
-`. /etc/profile.d/rast-packages.sh`.
+`. /etc/profile.d/rast-packages.sh`. Commands of imported (third-party)
+packages live in `<data_dir>/packages/imported-bin` and come after the
+system's own commands; root's login shells leave them out. After updating
+from a RAST that kept them in `packages/bin`, RAST moves them when it starts;
+run `sudo rast packages path sync` so the profile script matches.
 
 With `packages_system_wide = true`, `sync` also installs and starts
 `rast-packages-links.path`: a root systemd path unit that watches
