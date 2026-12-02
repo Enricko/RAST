@@ -3,20 +3,21 @@
 - **Audit and triage:** `~/security-audit-skill/RAST/run-1/` (`findings.json`, `TRIAGE.md`; `#` below is the record index used there)
 - **Branch:** `security/audit-fixes` in the worktree `/home/lufria/RAST-security-fixes`, based on `ef26a25` (main)
 - **Scope of this pass:** code and tests in the worktree, plus the read-only server checks the owner approved on 2026-12-02 (results under [Server checks](#server-checks-2026-12-02)). Nothing was pushed, deployed, restarted, rotated or reconfigured; the developer instance and the network were left as they were.
-- **Second round (2026-12-02):** the owner decided B1, B2 and B3 (built, with the owner's conditions), asked for the deferred #30 and #38 (built), and did not accept the triage's rejection of #4: window sessions get the scoped design under [B4](#b4-scoped-window-sessions-plan), and the deploy waits for it.
+- **Second round (2026-12-02):** the owner decided B1, B2 and B3 (built, with the owner's conditions), asked for the deferred #30 and #38 (built), and did not accept the triage's rejection of #4: window sessions get the scoped design under [B4](#b4-scoped-window-sessions-as-built), and the deploy waits for it.
+- **Third round (2026-12-02):** the owner chose the two B4 options (sensitive apps excluded entirely; consent per calling app and window app). B4 is built in `1616a99`, the schema 31 → 33 upgrade was tested on a copy of the production database including restore ([Migration test](#migration-test-on-a-copy-of-the-production-database)), and every high maps to a commit and a passing test ([Six highs](#six-highs-fingerprint--commit--test)).
 
 ## How each fix was checked
 
 Every `fix(security)` commit carries its audit fingerprint in an `Audit:` line and adds a regression test. Each test was run against the code before the fix (fix reverted, test kept) and failed there, then passed with the fix. Where a fix has two layers, a mutation run (one layer put back) confirmed the test pins each layer.
 
-Gates at the head of the branch (re-run 2026-12-02 after the second round):
+Gates at `1616a99` (B4), re-run 2026-12-02; the record commit after it changes only this file:
 
 | Gate | Result |
 | --- | --- |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --all-targets -- -D warnings` | clean |
-| `cargo test --lib` | 615 passed, 4 ignored |
-| `cargo test --test api_e2e` / `event_kinds` / `packages_e2e` | 66 / 2 / 9 passed |
+| `cargo test --lib` | 617 passed, 4 ignored |
+| `cargo test --test api_e2e` / `event_kinds` / `packages_e2e` | 71 / 2 / 9 passed |
 | `frontend`: `tsc --noEmit` | clean |
 | `frontend`: `npm test` | 154 / 154 passed |
 | `frontend`: `RAST_BROWSER_TESTS=1 npm run test:browser` (headless Chrome) | 20 / 20 passed |
@@ -42,7 +43,7 @@ Status legend:
 | 27 | `src/mail/smtpd.rs:serve:data-buffer-aggregate-exhaustion` | fixed | `e681e81`: at most 4 messages in DATA at once (process-wide), 10-minute DATA deadline, others get `452 4.3.1` before sending; `a47a15d`: a 512 MiB disk reserve, so mail is refused (`452`) or not stored when the disk is short of room | `api_e2e::smtp_messages_arriving_at_once_are_bounded`, `api_e2e::mail_is_not_stored_when_the_disk_is_short_of_room` | Peak inbound heap ≈ 4 × 25 MiB plus parsing. Recipient fan-out stays at the existing `MAX_RCPT = 100`, deduplicated per address. A per-account mail quota is not part of this pass; the disk reserve protects the host as a whole. |
 | 28 | `src/packages/shell.rs:root-login-shell-path:unfiltered-packages-bin` | fixed | `7a7d75d`: imported (`github`) package shims live in `packages/imported-bin`. The profile script appends that directory after the system's for non-root users, and root never gets it. Official shims stay in `packages/bin`; the `/usr/local/bin` allowlist is unchanged. `start()` moves existing imported shims over. | `packages::install::tests::imported_commands_never_shadow_the_system_or_reach_root` | Non-root users still run imported commands by name when no system command has that name, which is the intended use. **Deployment:** see owner actions 1 and 2. |
 | 35 | `studio-runner-spawn-inherits-service-uid-data-dir-secrets` | fixed (admin-only) | `284dd8c`: `access::app_admin_only("studio")`. A direct or group `allow` rule no longer grants Studio to a non-admin, and Studio left the grantable apps. | `api_e2e::studio_is_for_administrators_whatever_a_rule_says` | An administrator's Studio code still runs as uid `rast` and can read `secret.key` and `rast.db`. Administrators already hold root through the Terminal, so per-project uid, namespace or Landlock confinement is future work. |
-| 4 | `apphost/window-session-unbound-user` | **open**: partly hardened; scoped design planned (B4); **deploy held** | `9260810`: the account must be one that may open the calling app (`proxy::may_open`), and the cookie signs in only requests from this server; `dc1ca2c` (#3): it ends 12 h after it starts | `api_e2e::window_sessions_follow_the_app_grant_and_stay_on_the_server`, `auth::session::tests::window_sessions_never_outlive_their_hours` | It is still a **full session** of the account: the window can call every API the account can (an administrator's reaches `/api/users`, `/api/security`, `/api/terminal`), and nothing from the account itself agrees to the app acting as it. The triage rated the root cause a trust-boundary false positive (an official app server runs as uid `rast` and can write session rows directly); the owner keeps the audit's high rating. Plan: [B4](#b4-scoped-window-sessions-plan). |
+| 4 | `apphost/window-session-unbound-user` | fixed (owner decision B4) | `9260810`: the account must be one that may open the calling app, and the cookie signs in only requests from this server; `dc1ca2c` (#3): 12 h from its start; `1616a99`: host API 8 binds the session to one window app, the calling app and the role, with the account's consent; scoped routes and events; checked on every request | `api_e2e::{window_sessions_open_only_with_consent_for_that_app, a_window_session_reaches_only_its_own_app, an_administrators_window_reaches_no_administration, a_window_event_stream_carries_its_own_app_only, window_sessions_end_when_consent_role_access_or_account_change, window_sessions_last_twelve_hours_from_their_start, window_sessions_show_one_window_and_end}`, `auth::window::tests::*`, `auth::session::tests::window_sessions_never_outlive_their_hours` | **Breaking (host API 8):** `{"app"}` is required, so RAST AI 1.17.2 opens no RAST-app windows until its patch is released and each person consents; web page app windows are unchanged. The calling app's server still runs as uid `rast` and can write the database (the triage's trust-boundary point); B4 closes the API path. See [B4](#b4-scoped-window-sessions-as-built). |
 
 ### Medium
 
@@ -64,7 +65,7 @@ Status legend:
 
 | # | Fingerprint | Status | Commit | Tests | Residual risk |
 | --- | --- | --- | --- | --- | --- |
-| 3 | `apphost/window-session-ttl-not-capped` | fixed | `dc1ca2c`: a window session ends 12 h after it starts, whatever the sliding expiry | `auth::session::tests::window_sessions_never_outlive_their_hours` | None noted. |
+| 3 | `apphost/window-session-ttl-not-capped` | fixed | `dc1ca2c`: a window session ends 12 h after it starts, whatever the sliding expiry; `1616a99`: its expiry is never moved by use at all | `auth::session::tests::window_sessions_never_outlive_their_hours`, `api_e2e::window_sessions_last_twelve_hours_from_their_start` | None noted. |
 | 13 | `src/api/auth.rs:login:account-wide-lockout` | fixed (owner decision B3) | `5ba27c9`: lockout per name and address (`src/auth/lockout.rs`, migration `0032_login_lockouts`). Only wrong passwords count; a right one from an address that is not locked signs in. Names without an account lock the same way, and a disabled account checks the password first, so answers are the same for every name. The per-account limit (10 tries in 15 minutes, all addresses) is unchanged. A new password ends the account's lockouts. | `api_e2e::failed_sign_ins_lock_only_their_own_address` (5 failures from one address leave the owner free elsewhere; 10 spread failures → 429; same answers for unknown and disabled names), `auth::lockout::tests::*` | Guessing spread over many addresses is held by the per-account limiter, which is in memory (a restart clears it). Schema 31 → 32: back up `rast.db` before deploying. `users.failed_attempts`/`locked_until` stay in the table, unread. |
 | 14 | `src/api/auth.rs:login:success-resets-ip-limiter` | fixed | `8d03d7a`: a successful sign-in takes back only its own attempt (`RateLimiter::forget_one`); earlier failures still count | `api_e2e::signing_in_never_forgives_an_addresss_failures` | None noted. |
 | 29 | `src/security/autoblock.rs:signed_in-address-failure-budget-reset` | fixed | `8d03d7a`: Auto Block keeps an address's failures after a sign-in (`autoblock::signed_in` removed) | same test (mutation-checked) | None noted. |
@@ -98,36 +99,109 @@ Paths below assume the defaults (`/var/lib/rast`, `/etc/rast`); every command on
 - **B2 (#17):** go, built in `ee1c921`.
 - **B3 (#13):** go with conditions (failures only; the per-account 10/15 min limit stays; uniform answers that reveal no names), built in `5ba27c9`.
 - **#30, #38:** go, built in `c34d764` and `14a73ec`.
-- **B4 (#4):** "leave as is" was not accepted. The owner asked for a scoped window session (bound to app + account + grant, reaching only that window's endpoints, 12 h absolute, never a full browser session; one-time consent instead of 2FA per window is fine; a full session only with 2FA or explicit approval). The plan is below; nothing of it is built yet, and the deploy waits for it (or for the owner's explicit risk acceptance).
+- **B4 (#4):** "leave as is" was not accepted. The owner asked for a scoped window session (bound to app + account + grant, reaching only that window's endpoints, 12 h absolute, never a full browser session; one-time consent instead of 2FA per window). Choices, round 3: **sensitive apps excluded entirely** (Control Panel, Terminal, Sandbox Studio, Backup, App Center and Docker are refused at creation, with no per-window approval path), and **consent per calling app and window app** (consent for (RAST AI, X) opens no Y). Built in `1616a99`.
 
-A note for B1/B2: the desktop's API client treats every 401 as a lost session and shows the sign-in page (`frontend/src/core/api.ts:167`). The new step-up checks answer 403 for that reason. The older "current password is incorrect" answers of password change, recovery codes and 2FA-off are still 401, so a typo there signs the desktop out; changing them to 403 is a small follow-up.
+A note for B1/B2 (accepted by the owner): the desktop's API client treats every 401 as a lost session and shows the sign-in page (`frontend/src/core/api.ts:167`). The new step-up checks (B1, B2 and the B4 consent) answer 403 for that reason. The older "current password is incorrect" answers of password change, recovery codes and 2FA-off are still 401, so a typo there signs the desktop out. Making those 403 too is a **separate follow-up**, outside this branch.
 
-## B4: scoped window sessions (plan)
+## B4: scoped window sessions (as built)
 
-**Today, on this branch.** RAST AI asks `POST /v1/users/{id}/window-sessions` (host API 3) for a session of the account, then opens `localUrl/?window=<appId>` in a headless Chrome on the server, for RAST's own (desktop) apps only; web page apps use `/api/appweb` and take no session. `9260810` requires that the account may open the calling app and accepts the cookie only from this server; `dc1ca2c` ends the session 12 h after it starts (it is minted with a 12 h expiry and never extended past that). What remains open: the session is the account's full session, it is not tied to the window's app, and the account never agreed.
+`1616a99`, host API 8 (`src/auth/window.rs`, migration `0033_window_sessions.sql`).
 
-**Design.**
-1. **Bound at mint (host API 8).** The request names the window: `{"app": "<appId>"}`. RAST mints only when (a) `<appId>` is a desktop app the account may open now (`access::app_access`; admin-only apps for administrators only); (b) the account may open the calling app (as today); (c) the account has consented (point 4). The session row records `window_app` and `window_minted_by` (migration). No `app` → 400.
-2. **Scoped on every request** (`require_auth`). A window session reaches only:
-   - routes whose `access::middleware::app_for_path` is its app, plus that app's extra areas from the frontend inventory (Monitor: `/api/system`; Control Panel would add `/api/access`, `/api/network`, `/api/security`, `/api/system`, but see point 5);
-   - the window frame's own reads: `GET /api/auth/me`, `GET /api/bootstrap`, `/api/appearance`, `/api/desktop` window state, `/api/notifications`, and `GET /api/events` filtered to its app's event kinds and the session kinds.
+- **Creation** (`POST /v1/users/{id}/window-sessions`, body `{"app": "<id>"}`):
+  - no `app` → 400;
+  - `app` outside File Station, Mail, Resource Monitor and Activity Logs → 403. Control Panel, Terminal, Sandbox Studio, Backup, App Center and Docker are refused here, whatever the database says;
+  - the account may not open `app` now, or may not open the calling app → 403;
+  - no consent row for (account, calling app, `app`) → 403 `consent_required`.
 
-   Everything else answers 403 "this window's session reaches only <App>". Always refused, whatever the app: every other `/api/auth/*` route (password, 2FA, sessions, sign-out-all), `/api/terminal`, `/api/update`, `/api/packages`.
-3. **Lifetime.** 12 h from creation, never touched or extended (validate skips the sliding update for these rows). The session also ends when consent is withdrawn, the app grant goes, the role changes, the account is disabled, or the calling app is uninstalled; the event stream closes with it (`66bf3be`).
-4. **Consent instead of 2FA per window.** Once per calling app and target app, the account allows it from its own signed-in browser session: Control Panel → Profile → "Apps that open windows as you", or a desktop prompt the first time RAST AI asks. Giving consent asks for the password, and the 2FA code when 2FA is on (the same step-up as B1/B2). Withdrawing it ends those windows at once. Table: `window_consents(user_id, minted_by, app_id, created_at)`.
-5. **No full sessions from the host API.** Sensitive desktop apps (Control Panel, Terminal, Sandbox Studio, Backup, App Center, Applications/Docker) get no window sessions in this design. If one is wanted later: approval per window, from the account's own session, with the 2FA code.
-6. **Visibility.** The Sessions list shows "RAST AI window: File Station, until 18:00" and can end it; the audit entry `auth.window_session` names the calling app, the window app and the consent.
+  The row records `window_app`, `window_caller` and `window_role`, and `expires_at` = creation + 12 h.
+- **Consent** (`/api/auth/window-consents`, Control Panel → Profile → Apps that open windows as you):
+  - It is given from the account's own session, with the current password (the rate-limited check of #12) and, when 2FA is on, a 6-digit or recovery code. A wrong or missing answer gets 403, and no consent is stored.
+  - Withdrawing it revokes the window sessions it covered.
+  - A window session itself cannot reach these routes.
+- **Every request** (`require_auth`):
+  - RAST checks that the consent still exists, the role is unchanged, the account may still open the app, and the calling app is still installed and open to the account. Otherwise the session is revoked and the answer is 401.
+  - Then the route must be the app's own or one of the frame's reads; otherwise 403. Allowed routes:
+    - File Station: `/api/files*`.
+    - Mail: `/api/mail*` except `/api/mail/admin*`.
+    - Resource Monitor: `GET /api/monitor*` and `GET /api/system/components`.
+    - Activity Logs: `GET /api/logs*`.
+    - All four: `GET /api/auth/me`, `/api/events`, `/api/appearance`, `/api/appearance/wallpapers*` and `/api/appfiles`.
+  - CSRF and Origin run after the scope check, unchanged. The CSRF token from `/api/auth/me` therefore works only where the scope allows.
+  - Studio `/app/<slug>` pages take no window session.
+  - An older window session without a scope is refused, and the migration deletes those rows (2 on production on 2026-12-02).
+- **Lifetime:** 12 h from creation. `validate` only stamps `last_seen_at` for window sessions and never moves `expires_at`.
+- **Event stream:**
+  - A window session receives only events whose `access::event_app` is its app.
+  - `session.changed`, `user.changed` and `access.changed` make every stream check its session at once (window sessions also re-run the checks above), instead of at the next 20-second check.
+- **Frontend:**
+  - `/api/auth/me` gives `windowApp`, and lists the other apps as not allowed.
+  - The solo page opens `windowApp` whatever `?window=` says.
+  - Control Panel → Profile shows the consents (allow, withdraw) and refreshes live.
 
-**Rollout without breaking RAST AI.**
-1. RAST AI release (rast-packages `ai-agent`): send `{"app": app.id}` when opening a desktop window, and on 403 "consent needed" tell the person where to allow it. An older RAST ignores the body.
-2. RAST release (this branch plus B4): host API 8 with mint rules, scoping, lifetime and the consent UI. Until a person consents, RAST AI opens no RAST-app windows for them; web page app windows are unaffected.
+**Tests and mutation checks.** The seven `api_e2e` window tests and the unit tests cover every item the owner listed:
+- the cookie for X cannot reach Y;
+- 403 on `/api/users`, `/api/auth/password`, `/api/auth/2fa*`, `/api/auth/sessions*`, `/api/terminal*`, `/api/system/update`, `/api/packages*`;
+- `/api/auth/me` works, and its CSRF token works only on allowed routes;
+- the event stream carries only X's events of the account;
+- 12 h absolute, with no extension;
+- no consent means no session, and a wrong password or 2FA code means no consent;
+- consent for (RAST AI, X) opens no Y, and opens nothing for another calling app;
+- withdrawal, a role change, an access change or disabling the account ends the session at once (the stream within 5 s);
+- an administrator with 2FA reaches no administration;
+- sensitive apps are refused at creation even with a consent row;
+- CSRF and Origin are still enforced.
 
-**Tests to add.**
-- Mint: without consent → 403; with consent → 200 and scoped; a sensitive app → 403; no `app` → 400.
-- A File Station window session: `GET /api/files` → 200; `GET /api/users`, `GET /api/mail/…`, `POST /api/auth/password`, `GET /api/terminal/…` → 403.
-- After 12 h → 401 and no extension on use; consent withdrawn or grant removed → 401 or 403, and the event stream ends; from a non-local address → 401 (as today).
+These tests do not compile against the code before B4 (the host API took no body). In place of a revert, each control was disabled on its own, and the matching test failed every time:
 
-**Choices for the owner.** (1) Sensitive apps: excluded (recommended) or approval per window with 2FA. (2) Consent per calling app and target app (recommended) or per calling app for every app.
+| Mutation | Failing test(s) |
+| --- | --- |
+| scope check off | `a_window_session_reaches_only_its_own_app` (`GET /api/mail` 200), `an_administrators_window_reaches_no_administration` (`GET /api/users` 200) |
+| consent check off | `window_sessions_open_only_with_consent_for_that_app` |
+| sensitive-app refusal off | `window_sessions_open_only_with_consent_for_that_app` (Control Panel window minted), `an_administrators_window_reaches_no_administration` |
+| event filter off | `a_window_event_stream_carries_its_own_app_only` |
+| per-request recheck off | `window_sessions_end_when_consent_role_access_or_account_change` |
+| immediate stream recheck off | `window_sessions_end_when_consent_role_access_or_account_change` (no `session.revoked` within 5 s) |
+| window lifetime rule off | `window_sessions_last_twelve_hours_from_their_start` |
+| consent password check off | `window_sessions_open_only_with_consent_for_that_app` |
+| consent 2FA check off | `an_administrators_window_reaches_no_administration` |
+
+**RAST AI.**
+- The ai-agent change is two lines: it sends `{"app": app.id}`, and RAST's `consent_required` message tells the person where to allow it. The patch is prepared, not applied: `ai-agent-window-scope.patch` (session scratchpad).
+- An older RAST ignores the body.
+- It reaches production only through an ai-agent release, which needs the owner's approval.
+- Until then, and until each person consents, RAST AI opens no RAST-app windows. Web page app windows (Craft and the others) are unaffected.
+
+## Six highs (fingerprint → commit → test)
+
+All in the full gate run listed above (pass):
+
+- `frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address` → `215a11c`, `f401b6e`, `ab126d1` → `api_e2e::shared_mailbox_drafts_stay_with_their_author`, `api_e2e::mail_drafts_keep_only_inert_html`, `api_e2e::mail_attachments_are_sent_as_plain_bytes`, `mail::safe_html::tests::{editor_formatting_stays,active_content_is_refused}`, `frontend/tests/browser/mail-sanitize.browser.ts`: pass
+- `src/packages/shell.rs:root-login-shell-path:unfiltered-packages-bin` → `7a7d75d` → `packages::install::tests::imported_commands_never_shadow_the_system_or_reach_root`: pass
+- `studio-runner-spawn-inherits-service-uid-data-dir-secrets` → `284dd8c` → `api_e2e::studio_is_for_administrators_whatever_a_rule_says`: pass
+- `packages/sandbox.rs:run-output-reopen-follows-check-symlink` → `3c06224` → `packages::sandbox::tests::{a_check_cannot_swap_its_output_for_a_link,a_check_cannot_hold_the_job_with_a_fifo}`: pass
+- `apphost/window-session-unbound-user` → `9260810`, `dc1ca2c`, `1616a99` → the seven `api_e2e` window tests and `auth::window::tests::*`, `auth::session::tests::window_sessions_never_outlive_their_hours`: pass
+- `src/mail/smtpd.rs:serve:data-buffer-aggregate-exhaustion` → `e681e81`, `a47a15d` → `api_e2e::smtp_messages_arriving_at_once_are_bounded`, `api_e2e::mail_is_not_stored_when_the_disk_is_short_of_room`: pass
+
+## Migration test on a copy of the production database
+
+2026-12-02, on a copy taken with `VACUUM INTO` from a read-only connection to `/var/lib/rast/rast.db`. Everything ran with temporary configs and data directories in the session scratchpad; nothing touched `/var/lib/rast` or `/etc/rast`.
+
+| Step | Result |
+| --- | --- |
+| Copy | schema 31/31, integrity ok; 5 users, 10 sessions (2 of them window sessions), 6306 audit rows |
+| Backup with the installed binary (`RAST 0.11.0 (edfc7a907dee)`), `--scope db` | `rast-20261202-074702-db.tar.gz` = `db/rast.db` + `manifest.json` |
+| Branch binary opens the copy | schema 33/33, integrity ok; `login_lockouts`, `window_consents` and the three `window_*` columns present; the 2 window sessions are deleted; the other 8 sessions and all 5 users are byte-for-byte unchanged; audit, settings and groups counts unchanged |
+| Installed binary on the migrated copy | refuses: "migration 32 was previously applied but is missing" |
+| Rollback: the installed binary restores the backup over the migrated copy | schema 31/31, integrity ok, counts as before, and the installed binary runs on it |
+| Forward: the branch binary restores the same backup, then opens it | 31/31 restored, then 33/33, integrity ok |
+
+**Rollback after the deploy therefore needs the database too.** `deploy-build.sh` puts the previous binary back on a failed health check but not the database, and that binary refuses schema 33. The full rollback is:
+1. stop rast;
+2. `rast restore --from <the pre-deploy backup> --yes` with the previous binary;
+3. put that binary back;
+4. start rast.
+
+This loses only what changed after the deploy (lockout rows, consents and new sessions).
 
 ## Owner actions after deploying this branch
 
@@ -136,8 +210,8 @@ A note for B1/B2: the desktop's API client treats every 401 as a lost session an
 3. Studio is for active administrators only. A non-admin's projects are stopped and shown as "Owner Not Administrator"; an administrator can recreate them if they are still wanted.
 4. Mail fetch accounts set to "the address each message was sent to": confirm the provider adds `Delivered-To` or `X-Original-To`. Otherwise give the account a fixed address.
 5. SMTP receiving: messages with more than 8 DKIM signatures are refused, sender checks that run past 30 s defer the message, and at most 4 messages are in DATA at once. After deploying, Control Panel → Mail shows the last message each way brought in, with its outcome.
-6. App window sessions work only from this server and for 12 hours. After deploying, open an app window through RAST AI once to confirm. (B4 changes this; see its rollout.)
-7. Schema 31 → 32 (`login_lockouts`): back up `rast.db`, `secret.key` and `/etc/rast` before deploying. Existing account-wide lockouts end with the upgrade.
+6. App window sessions (B4) are scoped. RAST AI's RAST-app windows open again after the ai-agent patch is released and each person allows it in Control Panel → Profile → Apps that open windows as you (password, plus a 2FA code when 2FA is on). The 2 window sessions open on production end with the upgrade.
+7. Schema 31 → 33 (`login_lockouts`, then window scopes and `window_consents`): back up `rast.db`, `secret.key` and `/etc/rast` before deploying. Existing account-wide lockouts end with the upgrade. A rollback needs that backup restored as well as the previous binary (see the migration test).
 8. Enabling 2FA now asks for the password, and new recovery codes ask for a 2FA code (Control Panel → Profile, and the policy-required enrolment dialog). Scripts that call those two endpoints need the new fields.
 9. Lockout is per address: Control Panel → Security describes it, and someone locked out at one address still signs in from another.
 
@@ -175,8 +249,9 @@ These queries show the current state; a rule granted and later removed would not
 - Mail compose: the allowlist parity between `sanitize.ts` and `safe_html.rs` (mXSS corpus), the draft scoping, and attachment headers.
 - SMTP listener under load: the DATA slots, the disk reserve, and the DKIM cap and deferral.
 - The package shim split: the profile script for root, sudo, non-root users and services; the sandbox image `PATH`; `separate_imported_shims` on upgrade.
-- Window sessions: binding to the app grant and the server, the 12-hour cap, and the proxy/`trusted_proxies` interplay with `from_this_server`.
+- Window sessions: the proxy/`trusted_proxies` interplay with `from_this_server`.
 - Studio: the admin-only enforcement across every route and the owner checks; then #30/#38 and `env_clear` (#36).
 - The host API file readers: parent-directory swaps (all of `safe_path`'s callers).
-- B1–B3 as built (the step-up answers and the per-address lockout, including the in-memory per-account limiter across restarts); B4 once built.
+- B1–B3 as built (the step-up answers and the per-address lockout, including the in-memory per-account limiter across restarts).
+- B4 as built: the per-app route allowlist (each new route under an allowed prefix joins the window's reach), the consent step-up, the event filter and the immediate recheck.
 - The needs-deployment leads still unchecked: #8, #15 (proxy side), #23, #24, #31, #33, #39.
