@@ -607,7 +607,17 @@ async fn place(state: &AppState, account: &Account, raw: &[u8]) -> Result<bool, 
             .filter(|address| address.enabled)
             .into_iter()
             .collect(),
-        None => addressed_to(state, raw).await,
+        // Without a fixed address, only the provider's own envelope
+        // header decides (see `delivered_to`); otherwise the message stays
+        // on the provider.
+        None => match delivered_to(raw) {
+            Some(to) => super::recipient(&state.db, &to)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect(),
+            None => Vec::new(),
+        },
     };
     let mut placed = false;
     for address in targets {
@@ -633,17 +643,31 @@ pub async fn addressed_to(state: &AppState, raw: &[u8]) -> Vec<super::Address> {
     found
 }
 
-/// Addresses in a message's envelope headers first, then To and Cc: at
-/// most [`super::MAX_RECIPIENTS`] of each kind (the sender writes these
-/// headers, and each address found costs a lookup).
-pub fn recipients_in_headers(raw: &[u8]) -> Vec<String> {
+/// The address a provider delivered a fetched message to: the first
+/// address of the topmost envelope header (`Delivered-To`, `X-Original-To`,
+/// …). A provider adds that header above everything the sender wrote; the
+/// sender's own envelope headers further down, and To/Cc, route nothing.
+pub fn delivered_to(raw: &[u8]) -> Option<String> {
+    header_lines(raw).iter().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let name = name.trim().to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "delivered-to" | "x-original-to" | "x-envelope-to" | "envelope-to" | "x-forwarded-to"
+        )
+        .then(|| addresses_in(value).into_iter().next())
+        .flatten()
+    })
+}
+
+/// A message's header fields, continuation lines unfolded.
+fn header_lines(raw: &[u8]) -> Vec<String> {
     let end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
         .unwrap_or(raw.len());
     let head = String::from_utf8_lossy(&raw[..end]);
-    // Unfold continuation lines.
     let mut lines: Vec<String> = Vec::new();
     for line in head.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -656,6 +680,14 @@ pub fn recipients_in_headers(raw: &[u8]) -> Vec<String> {
             lines.push(line.to_string());
         }
     }
+    lines
+}
+
+/// Addresses in a message's envelope headers first, then To and Cc: at
+/// most [`super::MAX_RECIPIENTS`] of each kind (the sender writes these
+/// headers, and each address found costs a lookup).
+pub fn recipients_in_headers(raw: &[u8]) -> Vec<String> {
+    let lines = header_lines(raw);
     let mut envelope = Vec::new();
     let mut visible = Vec::new();
     let mut seen_envelope = std::collections::HashSet::new();
@@ -703,6 +735,22 @@ fn addresses_in(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit: mail.fetch.recipient-headers-sender-controlled-routing
+    /// Only the provider's topmost envelope header routes a fetched
+    /// message; what the sender wrote below it, and To/Cc, never do.
+    #[test]
+    fn fetched_mail_goes_where_the_provider_delivered_it() {
+        let raw = b"Delivered-To: inbox@lufria.tech\r\nReceived: from x\r\n\
+Delivered-To: ceo@lufria.tech\r\nX-Original-To: hr@lufria.tech\r\n\
+To: ceo@lufria.tech, hr@lufria.tech\r\n\r\nbody\r\n";
+        assert_eq!(delivered_to(raw).as_deref(), Some("inbox@lufria.tech"));
+        let folded = b"X-Original-To:\r\n <Dana@Lufria.tech>\r\nTo: ceo@lufria.tech\r\n\r\n";
+        assert_eq!(delivered_to(folded).as_deref(), Some("dana@lufria.tech"));
+        let sender_only =
+            b"To: ceo@lufria.tech\r\nCc: hr@lufria.tech\r\n\r\nDelivered-To: x@lufria.tech\r\n";
+        assert_eq!(delivered_to(sender_only), None);
+    }
 
     /// Audit: src/mail/hooks.rs:parse:unbounded-recipient-extraction
     /// A header with a great many addresses yields a bounded list, quickly.
