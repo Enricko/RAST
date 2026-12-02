@@ -237,7 +237,10 @@ async fn proxy_to_loopback(port: u16, subpath: &str, request: Request) -> Respon
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "response error").into_response());
     for (name, value) in &resp_headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "x-frame-options" {
+        if HOP_BY_HOP.contains(&lower.as_str())
+            || lower == "x-frame-options"
+            || ORIGIN_STATE.contains(&lower.as_str())
+        {
             continue;
         }
         out.headers_mut().append(name, value.clone());
@@ -245,9 +248,70 @@ async fn proxy_to_loopback(port: u16, subpath: &str, request: Request) -> Respon
     out
 }
 
+/// Response headers that would change RAST's own origin for the visitor
+/// (its cookies, including `rast_session`, its storage, or the reach of a
+/// service worker). The app's answer arrives on RAST's origin, so these
+/// never pass, as in the package-app proxy (`apphost::proxy`).
+const ORIGIN_STATE: &[&str] = &[
+    "set-cookie",
+    "set-cookie2",
+    "clear-site-data",
+    "service-worker-allowed",
+];
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Audit: src/studio/serve.rs:proxy_to_loopback:set-cookie-passthrough (#30)
+    /// A running project's answer reaches the visitor on RAST's origin
+    /// without the headers that would set RAST's cookies (a `rast_session`
+    /// of the owner's choosing), clear its storage or widen a service worker.
+    #[tokio::test]
+    async fn a_project_server_never_sets_rasts_cookies() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: text/plain\r\n\
+                      Set-Cookie: rast_session=owners-token; Path=/api; HttpOnly\r\n\
+                      Set-Cookie: theme=dark\r\n\
+                      Clear-Site-Data: \"cookies\", \"storage\"\r\n\
+                      Service-Worker-Allowed: /\r\n\
+                      X-App: kept\r\n\
+                      Content-Length: 5\r\n\
+                      Connection: close\r\n\r\nhello",
+                )
+                .await
+                .unwrap();
+        });
+        let request = Request::builder()
+            .uri("/app/demo/")
+            .header(header::COOKIE, "rast_session=visitors-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = proxy_to_loopback(port, "/", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        for name in ["set-cookie", "clear-site-data", "service-worker-allowed"] {
+            assert!(headers.get(name).is_none(), "{name}: {headers:?}");
+        }
+        assert_eq!(headers.get("x-app").unwrap(), "kept");
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "text/plain");
+    }
 }
