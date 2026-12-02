@@ -47,6 +47,15 @@ const MAX_LINE: u64 = 4096;
 /// §4.5.3.2 asks for at least 5 and 3 minutes).
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DATA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Messages received at once by the whole listener. Each holds up to
+/// MAX_MESSAGE (and a copy while it is checked and stored), so this bounds
+/// the memory anonymous clients can make RAST hold; the others are asked to
+/// try again later before they send anything.
+const MAX_DATA_AT_ONCE: usize = 4;
+/// The longest one message's DATA may take as a whole (a slow client could
+/// otherwise keep its share of memory for as long as it sends a line now
+/// and then).
+const DATA_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// Bad commands before the server hangs up.
 const MAX_ERRORS: u32 = 10;
 
@@ -139,6 +148,7 @@ async fn start(state: &AppState) {
         hostname,
         tls: tls.clone(),
         per_ip: Mutex::new(HashMap::new()),
+        data_slots: Arc::new(tokio::sync::Semaphore::new(MAX_DATA_AT_ONCE)),
     });
     let handle = tokio::spawn(accept(state.clone(), listener, context));
     let mut current = state.mail.smtpd();
@@ -168,6 +178,8 @@ struct Context {
     hostname: String,
     tls: Option<TlsAcceptor>,
     per_ip: Mutex<HashMap<IpAddr, u32>>,
+    /// One permit per message being received (MAX_DATA_AT_ONCE).
+    data_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Context {
@@ -399,22 +411,30 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                     "503 5.5.1 Send MAIL first".to_string()
                 } else if session.recipients.is_empty() {
                     "554 5.5.1 No valid recipients".to_string()
-                } else {
+                } else if let Ok(slot) = context.data_slots.clone().try_acquire_owned() {
                     if reply(reader, "354 End data with <CR><LF>.<CR><LF>")
                         .await
                         .is_err()
                     {
                         return Next::Close;
                     }
-                    let Some(data) = read_data(reader).await else {
+                    let Ok(read) = tokio::time::timeout(DATA_DEADLINE, read_data(reader)).await
+                    else {
+                        let _ = reply(reader, "451 4.4.2 The message took too long").await;
+                        return Next::Close;
+                    };
+                    let Some(data) = read else {
                         return Next::Close;
                     };
                     let answer = match data {
                         Data::TooBig => "552 5.3.4 Message too big".to_string(),
                         Data::Message(data) => take(state, context, session, data).await,
                     };
+                    drop(slot);
                     session.reset();
                     answer
+                } else {
+                    "452 4.3.1 Too many messages arriving at once, try again later".to_string()
                 }
             }
             "RSET" => {

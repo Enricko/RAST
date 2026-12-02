@@ -5968,3 +5968,110 @@ async fn window_sessions_follow_the_app_grant_and_stay_on_the_server() {
     let (status, _, body) = server.request("GET", "/api/auth/me", None, theirs).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// One SMTP client connection, read a reply at a time.
+struct SmtpClient {
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    write: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl SmtpClient {
+    async fn open(port: u16) -> (Self, String) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (read, write) = stream.into_split();
+        let mut client = Self {
+            lines: BufReader::new(read).lines(),
+            write,
+        };
+        let greeting = client.reply().await;
+        (client, greeting)
+    }
+
+    async fn reply(&mut self) -> String {
+        let mut text = String::new();
+        loop {
+            let Ok(Some(line)) = self.lines.next_line().await else {
+                return text;
+            };
+            text.push_str(&line);
+            text.push('\n');
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return text;
+            }
+        }
+    }
+
+    async fn send(&mut self, text: &str) {
+        use tokio::io::AsyncWriteExt;
+        self.write.write_all(text.as_bytes()).await.unwrap();
+    }
+
+    async fn say(&mut self, command: &str) -> String {
+        self.send(&format!("{command}\r\n")).await;
+        self.reply().await
+    }
+
+    /// EHLO, MAIL and RCPT to dana@, then DATA: its reply.
+    async fn start_data(&mut self) -> String {
+        assert!(self.say("EHLO sender.invalid").await.starts_with("250"));
+        assert!(self
+            .say("MAIL FROM:<sari@sender.invalid>")
+            .await
+            .starts_with("250"));
+        assert!(self
+            .say("RCPT TO:<dana@lufria.tech>")
+            .await
+            .starts_with("250"));
+        self.say("DATA").await
+    }
+}
+
+/// Audit: src/mail/smtpd.rs:serve:data-buffer-aggregate-exhaustion
+/// Anonymous SMTP clients cannot hold 25 MiB message buffers in every one
+/// of the listener's sessions: only a few messages arrive at once, the
+/// others are asked to try again later (4xx) before they send anything.
+#[tokio::test]
+async fn smtp_messages_arriving_at_once_are_bounded() {
+    // smtpd::MAX_DATA_AT_ONCE
+    const AT_ONCE: usize = 4;
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+
+    let mut held = Vec::new();
+    for n in 0..AT_ONCE {
+        let (mut client, _) = SmtpClient::open(port).await;
+        let reply = client.start_data().await;
+        assert!(reply.starts_with("354"), "{n}: {reply}");
+        client.send("Subject: held\r\n").await;
+        held.push(client);
+    }
+    let (mut extra, _) = SmtpClient::open(port).await;
+    let reply = extra.start_data().await;
+    assert!(reply.starts_with("452"), "{reply}");
+
+    // A finished message makes room again.
+    let mut first = held.remove(0);
+    first
+        .send("Message-ID: <held-0@sender.invalid>\r\n\r\nbody\r\n")
+        .await;
+    assert!(first.say(".").await.starts_with("250"));
+    let reply = extra.say("DATA").await;
+    assert!(reply.starts_with("354"), "{reply}");
+    extra
+        .send("Subject: next\r\nMessage-ID: <next@sender.invalid>\r\n\r\nbody\r\n")
+        .await;
+    assert!(extra.say(".").await.starts_with("250"));
+}
