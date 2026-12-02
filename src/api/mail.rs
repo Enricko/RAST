@@ -304,13 +304,11 @@ async fn thread(
     Query(query): Query<ThreadQuery>,
 ) -> AppResult<Json<Value>> {
     let view = view_of(query.folder.as_deref())?;
-    let rows = store::thread(&state.db, id, view, user.id).await?;
+    let held = boxes(&state, &user, None).await?;
+    let rows = store::thread(&state.db, id, view, user.id, &held).await?;
     let first = rows
         .first()
         .ok_or(AppError::NotFound("conversation not found"))?;
-    mail::held(&state.db, user.id, first.address_id)
-        .await
-        .map_err(|_| AppError::NotFound("conversation not found"))?;
     let unread: Vec<i64> = rows.iter().filter(|r| !r.seen).map(|r| r.id).collect();
     if !unread.is_empty() {
         sqlx::query(
@@ -353,20 +351,16 @@ async fn action(
     Json(body): Json<ActionBody>,
 ) -> AppResult<Json<Value>> {
     let view = view_of(body.folder.as_deref())?;
+    let held = boxes(&state, &user, None).await?;
     let mut rows = Vec::new();
     for id in body.thread_ids.iter().take(500) {
-        rows.extend(store::thread(&state.db, *id, view, user.id).await?);
+        rows.extend(store::thread(&state.db, *id, view, user.id, &held).await?);
     }
     for id in body.ids.iter().take(500) {
         if let Some(row) = store::row(&state.db, *id).await? {
             rows.push(row);
         }
     }
-    let held: Vec<i64> = mail::holdings(&state.db, user.id)
-        .await?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
     rows.retain(|row| held.contains(&row.address_id) && row.visible_to(user.id));
     rows.sort_by_key(|row| row.id);
     rows.dedup_by_key(|row| row.id);

@@ -6148,3 +6148,123 @@ async fn mail_is_not_stored_when_the_disk_is_short_of_room() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(stored().await, before + 2);
 }
+
+/// Audit: mail.thread.read.single-address-check
+/// A conversation shows only the messages of addresses the reader holds:
+/// a draft moved to the reader's own address does not keep a shared
+/// conversation open after the reader leaves that address.
+#[tokio::test]
+async fn conversations_show_only_held_addresses() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let dev = mail_with_shared_address(&server, &admin, &[alice.user_id, bob.user_id]).await;
+    let bob_own: i64 =
+        sqlx::query_scalar("SELECT id FROM mail_addresses WHERE kind = 'personal' AND user_id = ?")
+            .bind(bob.user_id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    // Dated ahead, so a draft made now sorts before it.
+    let date = (chrono::Utc::now() + chrono::Duration::hours(20)).to_rfc2822();
+    let raw = format!(
+        "From: Sari <sari@example.com>\r\nTo: dev@lufria.tech\r\nSubject: Salaries 2027\r\n\
+         Date: {date}\r\nMessage-ID: <salaries@example.com>\r\n\r\nCONFIDENTIAL-FIGURES\r\n"
+    );
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inbound = body["id"].as_i64().unwrap();
+
+    // bob drafts a reply from dev@, then moves the draft to his own address.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": dev, "to": ["sari@example.com"], "subject": "Re", "text": "x", "html": "", "replyTo": inbound})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"draftId": draft, "from": bob_own, "to": ["sari@example.com"], "subject": "Re", "text": "x", "html": "", "replyTo": inbound})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
+        .bind(inbound)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+
+    // bob leaves dev@.
+    sqlx::query("DELETE FROM group_members WHERE user_id = ?")
+        .bind(bob.user_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert!(
+        !body.to_string().contains("CONFIDENTIAL-FIGURES")
+            && !body.to_string().contains("Salaries 2027"),
+        "{status}: {body}"
+    );
+    let (_, _, body) = server
+        .request("GET", "/api/mail/threads?folder=inbox", None, bob.headers())
+        .await;
+    assert!(!body.to_string().contains("Salaries 2027"), "{body}");
+    // ... and leaves it unread for those who hold it.
+    let seen: bool = sqlx::query_scalar("SELECT seen FROM mail_messages WHERE id = ?")
+        .bind(inbound)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert!(!seen);
+
+    // alice still reads it.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=inbox"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("CONFIDENTIAL-FIGURES"), "{body}");
+}

@@ -924,11 +924,13 @@ pub async fn threads(
     let mut out = Vec::new();
     for (thread_id, last) in picked {
         let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} AND {OWN_DRAFTS} ORDER BY date",
+            "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} AND {OWN_DRAFTS}
+               AND address_id IN (SELECT value FROM json_each(?)) ORDER BY date",
             scope(view)
         )))
         .bind(thread_id)
         .bind(viewer)
+        .bind(&boxes)
         .fetch_all(pool)
         .await?;
         let Some(latest) = rows
@@ -979,18 +981,24 @@ pub async fn threads(
 
 /// A conversation's messages in a view (opening it reads them), with only
 /// `viewer`'s own drafts.
+/// A conversation's messages in `view`, of the `addresses` the viewer
+/// holds only (a conversation can reach other addresses, for example
+/// through a draft moved to another address).
 pub async fn thread(
     pool: &SqlitePool,
     thread_id: i64,
     view: &str,
     viewer: i64,
+    addresses: &[i64],
 ) -> AppResult<Vec<Row>> {
     Ok(sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} AND {OWN_DRAFTS} ORDER BY date, id",
+        "SELECT {COLUMNS} FROM mail_messages WHERE thread_id = ? AND {} AND {OWN_DRAFTS}
+           AND address_id IN (SELECT value FROM json_each(?)) ORDER BY date, id",
         scope(view)
     )))
     .bind(thread_id)
     .bind(viewer)
+    .bind(serde_json::to_string(addresses).unwrap_or_else(|_| "[]".into()))
     .fetch_all(pool)
     .await?)
 }
