@@ -297,9 +297,20 @@ struct ThreadQuery {
 }
 
 /// GET /api/mail/threads/{id}?folder= — a conversation (now read).
+/// Whether a GET came from RAST's own page, a typed address or an API
+/// client, not from another site (a link or a window it opened): only those
+/// change state such as the read mark. Browsers say so in `Sec-Fetch-Site`.
+fn from_rast_itself(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(site) => site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"),
+    }
+}
+
 async fn thread(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Query(query): Query<ThreadQuery>,
 ) -> AppResult<Json<Value>> {
@@ -310,7 +321,7 @@ async fn thread(
         .first()
         .ok_or(AppError::NotFound("conversation not found"))?;
     let unread: Vec<i64> = rows.iter().filter(|r| !r.seen).map(|r| r.id).collect();
-    if !unread.is_empty() {
+    if !unread.is_empty() && from_rast_itself(&headers) {
         sqlx::query(
             "UPDATE mail_messages SET seen = 1 WHERE id IN (SELECT value FROM json_each(?))",
         )

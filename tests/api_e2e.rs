@@ -6739,3 +6739,88 @@ async fn signing_in_never_forgives_an_addresss_failures() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(blocked, "three failures from {b} must block it");
 }
+
+/// Audit: src/api/mail.rs:thread:state-changing-get-bypasses-csrf
+/// Another site that sends the reader to a conversation (a link, a new
+/// window) does not mark it read; RAST's own page and API clients do.
+#[tokio::test]
+async fn only_rast_itself_marks_a_conversation_read() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    mail_with_shared_address(&server, &admin, &[alice.user_id]).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let raw = "From: Sari <sari@example.com>\r\nTo: dev@lufria.tech\r\nSubject: Hello\r\n\
+               Message-ID: <hello@example.com>\r\n\r\nhi\r\n";
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let message = body["id"].as_i64().unwrap();
+    let (thread, seen): (i64, bool) =
+        sqlx::query_as("SELECT thread_id, seen FROM mail_messages WHERE id = ?")
+            .bind(message)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert!(!seen);
+    let open = |site: Option<&'static str>| {
+        let server = &server;
+        let mut headers = alice.headers();
+        if let Some(site) = site {
+            headers.insert("sec-fetch-site", site.parse().unwrap());
+        }
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "GET",
+                    &format!("/api/mail/threads/{thread}?folder=inbox"),
+                    None,
+                    headers,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            sqlx::query_scalar::<_, bool>("SELECT seen FROM mail_messages WHERE id = ?")
+                .bind(message)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        !open(Some("cross-site")).await,
+        "a cross-site visit marked it read"
+    );
+    assert!(
+        !open(Some("same-site")).await,
+        "a sibling site marked it read"
+    );
+    assert!(
+        open(Some("same-origin")).await,
+        "RAST's own page marks it read"
+    );
+    sqlx::query("UPDATE mail_messages SET seen = 0 WHERE id = ?")
+        .bind(message)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    assert!(open(None).await, "an API client marks it read");
+}
