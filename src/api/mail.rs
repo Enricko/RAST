@@ -621,9 +621,12 @@ async fn attachment(
 ) -> AppResult<Response> {
     let row = store::held_row(&state.db, user.id, id).await?;
     let raw = store::read_raw(&state, &row).await?;
-    let (name, media_type, bytes) =
+    // The sender's type is left out: as `application/octet-stream` (with
+    // `nosniff`) an attachment is only ever a download, never a script,
+    // style or page that runs on RAST's origin.
+    let (name, _sender_type, bytes) =
         store::attachment(&raw, index).ok_or(AppError::NotFound("attachment not found"))?;
-    Ok(download(&name, &media_type, bytes))
+    Ok(download(&name, "application/octet-stream", bytes))
 }
 
 /// POST /api/mail/messages/{id}/retry — send a message that failed again.

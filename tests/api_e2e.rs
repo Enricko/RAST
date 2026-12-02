@@ -5686,3 +5686,99 @@ async fn mail_drafts_keep_only_inert_html() {
     let body = opened().await;
     assert_eq!(body["html"], own, "{body}");
 }
+
+/// Audit: frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address
+/// (second half of the chain: a same-origin `<script src>` pointing at an
+/// attachment). Attachments are downloads: always sent as
+/// `application/octet-stream`, which a browser with `nosniff` never runs as a
+/// script, style or page, whatever type the sender wrote.
+#[tokio::test]
+async fn mail_attachments_are_sent_as_plain_bytes() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    mail_with_shared_address(&server, &admin, &[alice.user_id]).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let raw = "From: Sari <sari@example.com>\r\n\
+To: dev@lufria.tech\r\n\
+Subject: Files\r\n\
+Message-ID: <files-1@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b1\"\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+see attached\r\n\
+--b1\r\n\
+Content-Type: text/javascript; name=\"x.js\"\r\n\
+Content-Disposition: attachment; filename=\"x.js\"\r\n\
+\r\n\
+parent.hits.push(document.cookie)\r\n\
+--b1\r\n\
+Content-Type: text/html; name=\"x.html\"\r\n\
+Content-Disposition: attachment; filename=\"x.html\"\r\n\
+\r\n\
+<script>alert(1)</script>\r\n\
+--b1\r\n\
+Content-Type: text/css; name=\"x.css\"\r\n\
+Content-Disposition: attachment; filename=\"x.css\"\r\n\
+\r\n\
+body{background:red}\r\n\
+--b1--\r\n";
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dev@lufria.tech",
+        raw.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_i64().unwrap();
+    for (index, content) in [
+        (0, "parent.hits.push(document.cookie)"),
+        (1, "<script>alert(1)</script>"),
+        (2, "body{background:red}"),
+    ] {
+        let (status, headers, body) = server
+            .request(
+                "GET",
+                &format!("/api/mail/messages/{id}/attachments/{index}"),
+                None,
+                alice.headers(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{index}: {body}");
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "application/octet-stream",
+            "{index}"
+        );
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+        assert!(headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;"));
+        assert_eq!(
+            body.as_str().unwrap_or_default().trim_end(),
+            content,
+            "{index}"
+        );
+    }
+}
