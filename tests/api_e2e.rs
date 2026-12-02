@@ -6571,3 +6571,83 @@ async fn a_new_share_never_takes_a_live_shares_folder() {
     assert!(old_dir.join("salaries.txt").exists());
     assert_eq!(new_team["name"], "Team");
 }
+
+/// Audit: src/api/events.rs:session-revoked-stream-not-closed
+/// Once the event stream tells a browser its session ended, the stream
+/// ends too: nothing published for the account afterwards reaches it.
+#[tokio::test]
+async fn the_event_stream_ends_with_its_session() {
+    use http_body_util::BodyExt;
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/events")
+        .header(
+            header::COOKIE,
+            alice.cookie.parse::<axum::http::HeaderValue>().unwrap(),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = server.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    // Read until `want` shows up; `None` when the stream ended first.
+    async fn read_until(
+        body: &mut Body,
+        want: &str,
+        within: std::time::Duration,
+    ) -> Option<String> {
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + within;
+        while !text.contains(want) {
+            match tokio::time::timeout_at(deadline, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        text.push_str(&String::from_utf8_lossy(&data));
+                    }
+                }
+                Ok(Some(Err(_))) | Ok(None) => return None,
+                Err(_) => panic!("no {want:?} within {within:?}: {text}"),
+            }
+        }
+        Some(text)
+    }
+    read_until(&mut body, "event: hello", std::time::Duration::from_secs(5))
+        .await
+        .expect("hello");
+
+    let (status, _, _) = server
+        .request("POST", "/api/auth/logout", None, alice.headers_with_csrf())
+        .await;
+    assert!(status.is_success());
+    // The stream looks at its session every 20 s.
+    read_until(
+        &mut body,
+        "event: session.revoked",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("session.revoked");
+
+    server.state.events.publish_user(
+        "user.changed",
+        alice.user_id,
+        json!({"userId": alice.user_id, "event": "after-revocation"}),
+    );
+    let mut rest = String::new();
+    let ended = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    rest.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(!rest.contains("after-revocation"), "{rest}");
+    assert!(ended, "the stream stayed open: {rest}");
+}

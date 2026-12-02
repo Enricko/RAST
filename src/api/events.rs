@@ -53,6 +53,9 @@ struct StreamState {
     last_seq: u64,
     ping: tokio::time::Interval,
     session_check: tokio::time::Interval,
+    /// `session.revoked` went out: the stream ends (the browser reconnects
+    /// with whatever session and rights it has now).
+    ended: bool,
 }
 
 /// GET /api/events
@@ -125,11 +128,15 @@ pub async fn stream(
         last_seq: hello_seq,
         ping,
         session_check,
+        ended: false,
     };
 
     let live = futures::stream::unfold(state_data, move |mut st| {
         async move {
-            if st.shutdown.has_changed().unwrap_or(true) || *st.shutdown.borrow_and_update() {
+            if st.ended
+                || st.shutdown.has_changed().unwrap_or(true)
+                || *st.shutdown.borrow_and_update()
+            {
                 return None;
             }
             loop {
@@ -193,6 +200,7 @@ pub async fn stream(
                                 let sse = Event::default()
                                     .event("session.revoked")
                                     .data(json!({"reason": reason}).to_string());
+                                st.ended = true;
                                 return Some((Ok(sse), st));
                             }
                         }
