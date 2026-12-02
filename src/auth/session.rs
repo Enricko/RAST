@@ -119,10 +119,21 @@ pub async fn validate(
         user_agent: row.get("user_agent"),
     };
 
+    // An app window's session ends WINDOW_SESSION_HOURS after it started,
+    // however it is used (the server opens a new one when it needs one).
+    let window_deadline = (record.user_agent == WINDOW_SESSION_AGENT)
+        .then(|| record.created_at + WINDOW_SESSION_HOURS * 3_600_000);
+    if window_deadline.is_some_and(|deadline| now >= deadline) {
+        return Ok(None);
+    }
+
     // Sliding expiry: extend on activity, capped by the absolute lifetime.
     if now - record.last_seen_at > TOUCH_INTERVAL_MS {
-        let max_expiry =
+        let mut max_expiry =
             record.created_at + ABSOLUTE_MAX_AGE_MS.min(ttl_hours.max(1) * 3_600_000 * 4);
+        if let Some(deadline) = window_deadline {
+            max_expiry = max_expiry.min(deadline);
+        }
         let new_expiry = (now + ttl_hours.max(1) * 3_600_000).min(max_expiry);
         sqlx::query("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?")
             .bind(now)
@@ -231,6 +242,70 @@ mod tests {
         .await
         .unwrap();
         (dir, pool)
+    }
+
+    /// Audit: apphost/window-session-ttl-not-capped
+    /// An app window's session lasts WINDOW_SESSION_HOURS from its start,
+    /// however often it is used; other sessions still slide.
+    #[tokio::test]
+    async fn window_sessions_never_outlive_their_hours() {
+        let (_dir, pool) = test_db().await;
+        let window = create(
+            &pool,
+            1,
+            WINDOW_SESSION_HOURS,
+            "127.0.0.1",
+            WINDOW_SESSION_AGENT,
+        )
+        .await
+        .unwrap();
+        let browser = create(&pool, 1, 24 * 7, "127.0.0.1", "Firefox")
+            .await
+            .unwrap();
+        // Both were last used 11 hours ago and are used again now.
+        let hour = 3_600_000;
+        let started = db::now_ms() - 11 * hour;
+        sqlx::query("UPDATE sessions SET created_at = ?, last_seen_at = ?")
+            .bind(started)
+            .bind(started)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let rec = validate(&pool, &window.token, 24 * 7)
+            .await
+            .unwrap()
+            .expect("valid");
+        assert!(
+            rec.expires_at <= started + WINDOW_SESSION_HOURS * hour,
+            "extended to {} h after its start",
+            (rec.expires_at - started) / hour
+        );
+        let rec = validate(&pool, &browser.token, 24 * 7)
+            .await
+            .unwrap()
+            .expect("valid");
+        assert!(
+            rec.expires_at > started + 24 * 7 * hour,
+            "browser sessions slide"
+        );
+        // Past its hours the window session is gone.
+        sqlx::query("UPDATE sessions SET created_at = ?, last_seen_at = ? WHERE id = ?")
+            .bind(started - 2 * hour)
+            .bind(started - 2 * hour)
+            .bind(&window.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET expires_at = ? WHERE id = ?")
+            .bind(db::now_ms() + hour)
+            .bind(&window.session_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(validate(&pool, &window.token, 24 * 7)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
