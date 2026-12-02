@@ -6918,3 +6918,97 @@ async fn failed_sign_ins_lock_only_their_own_address() {
         );
     }
 }
+
+/// Audit: studio/serve.rs:public_dir_symlink_escape (#38)
+/// A project's public folder is served only when it resolves inside the
+/// project: a `publicDir` that is a link to somewhere else publishes nothing
+/// from there on the anonymous /app route.
+#[tokio::test]
+async fn a_studio_public_folder_stays_inside_its_project() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let home = server.state.storage.homes_root.join("admin");
+    let site = home.join("site");
+    let private = home.join("private");
+    std::fs::create_dir_all(site.join("www")).unwrap();
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(site.join("www/index.html"), "<p>public</p>").unwrap();
+    std::fs::write(private.join("index.html"), "<p>private page</p>").unwrap();
+    std::fs::write(private.join("secret.txt"), "private bytes").unwrap();
+    std::os::unix::fs::symlink(&private, site.join("dist")).unwrap();
+
+    let publish = |name: &'static str, public_dir: &'static str| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/studio/projects",
+                    Some(json!({
+                        "name": name,
+                        "folder": "/site",
+                        "mode": "static",
+                        "publicDir": public_dir,
+                        "visibility": "public",
+                    })),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let id = body["project"]["id"].as_str().unwrap().to_string();
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    &format!("/api/studio/projects/{id}/deploy"),
+                    None,
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let slug: String = sqlx::query_scalar("SELECT slug FROM sandbox_projects WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+            slug
+        }
+    };
+
+    // A real folder inside the project: served.
+    let www = publish("www", "www").await;
+    let (status, _, body) = server
+        .request("GET", &format!("/app/{www}/"), None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A link out of the project: nothing from its target.
+    let dist = publish("dist", "dist").await;
+    for path in ["", "index.html", "secret.txt"] {
+        let (status, _, body) = server
+            .request(
+                "GET",
+                &format!("/app/{dist}/{path}"),
+                None,
+                HeaderMap::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(!body.to_string().contains("private"), "{path}: {body}");
+    }
+
+    // Inside the project, an index.html that links out: neither the page
+    // nor the fallback for app routes serves its target.
+    std::fs::create_dir_all(site.join("spa")).unwrap();
+    std::os::unix::fs::symlink(private.join("secret.txt"), site.join("spa/index.html")).unwrap();
+    let spa = publish("spa", "spa").await;
+    for path in ["", "index.html", "some/app/route"] {
+        let (status, _, body) = server
+            .request("GET", &format!("/app/{spa}/{path}"), None, HeaderMap::new())
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(!body.to_string().contains("private"), "{path}: {body}");
+    }
+}

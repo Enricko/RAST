@@ -71,13 +71,21 @@ pub async fn serve_project_request(
     } else if !detected.public_dir.is_empty() {
         dir.join(&detected.public_dir)
     } else {
-        dir
+        dir.clone()
     };
 
-    serve_static_from_dir(&root, subpath, base_prefix).await
+    serve_static_from_dir(&dir, &root, subpath, base_prefix).await
 }
 
-async fn serve_static_from_dir(root: &Path, subpath: &str, base_prefix: &str) -> Response {
+/// Serve `subpath` from `root`, a folder of the project at `project_dir`.
+/// The project folder is the anchor: a public folder (or any part of its
+/// path) that is a link out of the project serves nothing.
+async fn serve_static_from_dir(
+    project_dir: &Path,
+    root: &Path,
+    subpath: &str,
+    base_prefix: &str,
+) -> Response {
     let rel = subpath.trim_start_matches('/');
     let mut target = root.to_path_buf();
     for comp in Path::new(rel).components() {
@@ -88,9 +96,19 @@ async fn serve_static_from_dir(root: &Path, subpath: &str, base_prefix: &str) ->
         }
     }
 
-    let Ok(canon_root) = tokio::fs::canonicalize(root).await else {
+    let (Ok(canon_project), Ok(canon_root)) = (
+        tokio::fs::canonicalize(project_dir).await,
+        tokio::fs::canonicalize(root).await,
+    ) else {
         return (StatusCode::NOT_FOUND, "project directory not found").into_response();
     };
+    if !canon_root.starts_with(&canon_project) {
+        return (
+            StatusCode::NOT_FOUND,
+            "the public folder is outside the project",
+        )
+            .into_response();
+    }
 
     if target.is_dir() {
         target = target.join("index.html");
@@ -103,11 +121,11 @@ async fn serve_static_from_dir(root: &Path, subpath: &str, base_prefix: &str) ->
                 .rsplit('/')
                 .next()
                 .is_some_and(|last| last.contains('.'));
-            let fallback = canon_root.join("index.html");
-            if !looks_like_asset && fallback.is_file() {
-                fallback
-            } else {
-                return (StatusCode::NOT_FOUND, "file not found").into_response();
+            // The page apps fall back to, held to the same rule: a link
+            // named index.html serves nothing from outside.
+            match tokio::fs::canonicalize(canon_root.join("index.html")).await {
+                Ok(p) if !looks_like_asset && p.starts_with(&canon_root) && p.is_file() => p,
+                _ => return (StatusCode::NOT_FOUND, "file not found").into_response(),
             }
         }
     };
