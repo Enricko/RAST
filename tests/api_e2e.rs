@@ -6454,3 +6454,76 @@ async fn studio_apps_end_with_their_owners_rights() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// Audit: src/apphost/host_api.rs:files-bytes-resolved-path-reopen
+/// An account that swaps a file of its own for a link while an app reads
+/// it through the host never gets the link's target: the host reads the
+/// file it checked, through one descriptor that follows no link.
+#[tokio::test]
+async fn host_api_bytes_never_follow_a_swapped_link() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let id = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let home = server.state.storage.homes_root.join("alice");
+    std::fs::create_dir_all(home.join("docs")).unwrap();
+    let secret = server
+        .state
+        .storage
+        .homes_root
+        .parent()
+        .unwrap()
+        .join("not-alices.txt");
+    std::fs::write(&secret, b"SECRET OUTSIDE ALICE'S FILES").unwrap();
+    let target = home.join("docs/swap.txt");
+    std::fs::write(&target, b"alice's own text").unwrap();
+
+    // Alice (say, in a sandbox shell) flips the name between her file and
+    // a link to the secret, as fast as she can.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flipper = {
+        let stop = stop.clone();
+        let (target, secret) = (target.clone(), secret.clone());
+        let docs = home.join("docs");
+        std::thread::spawn(move || {
+            let (file, link) = (docs.join(".file"), docs.join(".link"));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::write(&file, b"alice's own text");
+                let _ = std::fs::rename(&file, &target);
+                let _ = std::os::unix::fs::symlink(&secret, &link);
+                let _ = std::fs::rename(&link, &target);
+            }
+            let _ = std::fs::remove_file(&link);
+        })
+    };
+    let read = |host: axum::Router| async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/files/bytes")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"userId": id, "path": "/docs/swap.txt"}).to_string(),
+            ))
+            .unwrap();
+        let response = host.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body.to_vec())
+    };
+    let mut leaked = 0;
+    for _ in 0..3000 {
+        let (_, body) = read(host.clone()).await;
+        if body.windows(6).any(|w| w == b"SECRET") {
+            leaked += 1;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flipper.join().unwrap();
+    assert_eq!(leaked, 0, "the link's target came back {leaked} times");
+    // Once the name holds her file again, it reads as before.
+    std::fs::remove_file(&target).unwrap();
+    std::fs::write(&target, b"alice's own text").unwrap();
+    let (status, body) = read(host.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"alice's own text");
+}

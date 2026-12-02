@@ -925,17 +925,29 @@ async fn files_bytes(
     State(state): State<AppState>,
     Json(body): Json<FileBody>,
 ) -> AppResult<Response> {
-    use crate::storage::{ops, safe_path::Access};
+    use crate::storage::{ops, safe_path, safe_path::Access};
+    use tokio::io::AsyncReadExt;
+    let too_large =
+        || AppError::PayloadTooLarge("files apps read through the host are at most 64 MiB");
     let user = acting_user(&state, body.user_id).await?;
     let resolved =
         ops::require_file(&state.db, &state.storage, &user, &body.path, Access::Read).await?;
-    let size = tokio::fs::metadata(&resolved.physical).await?.len();
-    if size > MAX_BYTES as u64 {
-        return Err(AppError::PayloadTooLarge(
-            "files apps read through the host are at most 64 MiB",
-        ));
+    // Read the file that was checked, as File Station does: one descriptor
+    // that follows no link, on the same inode (the account may swap the
+    // name for a link in the meantime).
+    let checked = tokio::fs::symlink_metadata(&resolved.physical).await?;
+    if checked.len() > MAX_BYTES as u64 {
+        return Err(too_large());
     }
-    let bytes = tokio::fs::read(&resolved.physical).await?;
+    let file = safe_path::open_read_no_follow_async(&resolved.physical).await?;
+    safe_path::verify_same_inode(&file.metadata().await?, &checked)?;
+    let mut bytes = Vec::with_capacity(checked.len() as usize);
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_BYTES {
+        return Err(too_large());
+    }
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
