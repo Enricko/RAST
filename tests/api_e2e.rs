@@ -6651,3 +6651,91 @@ async fn the_event_stream_ends_with_its_session() {
     assert!(!rest.contains("after-revocation"), "{rest}");
     assert!(ended, "the stream stayed open: {rest}");
 }
+
+/// Audit: src/api/auth.rs:login:success-resets-ip-limiter
+/// Audit: src/security/autoblock.rs:signed_in-address-failure-budget-reset
+/// Someone with an account of their own cannot wipe their address's failed
+/// sign-ins by signing in between guesses: neither the per-address limit
+/// nor Auto Block forgets the failures.
+#[tokio::test]
+async fn signing_in_never_forgives_an_addresss_failures() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("mallory", USER_PASSWORD, Role::User)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let sign_in = |from: &'static str, username: String, password: &'static str| {
+        let server = &server;
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", from.parse().unwrap());
+            let (status, _, _) = server
+                .request(
+                    "POST",
+                    "/api/auth/login",
+                    Some(json!({"username": username, "password": password})),
+                    headers,
+                )
+                .await;
+            status
+        }
+    };
+
+    // The per-address limit (10 tries in 5 minutes).
+    let a = "198.51.100.20";
+    for n in 0..9 {
+        let status = sign_in(a, format!("ghost{n}"), "guess").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{n}");
+    }
+    assert_eq!(
+        sign_in(a, "mallory".into(), USER_PASSWORD).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        sign_in(a, "ghost9".into(), "guess").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        sign_in(a, "ghost10".into(), "guess").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Auto Block after 3 failures.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/security/policy",
+            Some(json!({"autoBlock": true, "blockAttempts": 3})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let b = "198.51.100.21";
+    for n in 0..2 {
+        assert_eq!(
+            sign_in(b, format!("ghost{n}"), "guess").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        sign_in(b, "mallory".into(), USER_PASSWORD).await,
+        StatusCode::OK
+    );
+    sign_in(b, "ghost2".into(), "guess").await;
+    // (The block itself is answered by a layer that reads the connection's
+    // address, which these in-process requests do not carry.)
+    let blocked = rast::security::autoblock::is_blocked(b.parse().unwrap());
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/security/policy",
+            Some(json!({"autoBlock": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(blocked, "three failures from {b} must block it");
+}

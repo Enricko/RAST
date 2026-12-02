@@ -274,8 +274,10 @@ pub async fn login(
     .execute(&state.db)
     .await?;
     state.login_user_limiter.reset(&user_key);
-    state.login_ip_limiter.reset(&ip_str);
-    crate::security::autoblock::signed_in(ip);
+    // The address's failures still count (someone with an account of their
+    // own could otherwise wipe them between guesses); only this sign-in
+    // does not.
+    state.login_ip_limiter.forget_one(&ip_str);
 
     issue_login_session(
         &state,
@@ -855,8 +857,7 @@ pub async fn login_2fa(
             state
                 .login_user_limiter
                 .reset(&user.username.to_ascii_lowercase());
-            state.login_ip_limiter.reset(&ip_str);
-            crate::security::autoblock::signed_in(ip);
+            state.login_ip_limiter.forget_one(&ip_str);
             let ua = headers
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
