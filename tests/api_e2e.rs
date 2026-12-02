@@ -5782,3 +5782,81 @@ body{background:red}\r\n\
         );
     }
 }
+
+/// Audit: studio-runner-spawn-inherits-service-uid-data-dir-secrets
+/// Studio runs project code as RAST's own service account, so only
+/// administrators use it: a direct or group allow rule gives a
+/// non-administrator nothing.
+#[tokio::test]
+async fn studio_is_for_administrators_whatever_a_rule_says() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+
+    // alice: a direct allow; bob: a group allow.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", alice.user_id),
+            Some(json!({"folderRules": [], "appRules": [{"appId": "studio", "rule": "allow"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let now = rast::db::now_ms();
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (name, description, created_at, updated_at) VALUES ('Builders', '', ?, ?) RETURNING id",
+    )
+    .bind(now)
+    .bind(now)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES (?, ?, ?)")
+        .bind(group)
+        .bind(bob.user_id)
+        .bind(now)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO group_app_rules (group_id, app_id, rule) VALUES (?, 'studio', 'allow')",
+    )
+    .bind(group)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+
+    for user in [&alice, &bob] {
+        let (status, _, body) = server
+            .request("GET", "/api/studio/projects", None, user.headers())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/studio/projects",
+                Some(json!({"name": "x", "folder": "/home/x", "mode": "web"})),
+                user.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_projects")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Administrators keep it.
+    let (status, _, body) = server
+        .request("GET", "/api/studio/projects", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
