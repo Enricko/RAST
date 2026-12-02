@@ -971,14 +971,38 @@ pub async fn two_factor_setup(
 #[derive(Debug, Deserialize)]
 pub struct TwoFactorConfirmRequest {
     pub code: String,
+    /// The account's current password: a session alone (a stolen cookie)
+    /// cannot put its own authenticator on the account.
+    #[serde(default)]
+    pub password: String,
 }
 
-/// POST /api/auth/2fa/confirm — verify one 6-digit code, activate 2FA, and return recovery codes.
+/// POST /api/auth/2fa/confirm — check the current password, verify one
+/// 6-digit code, activate 2FA, and return recovery codes.
 pub async fn two_factor_confirm(
     State(state): State<AppState>,
     user: AuthUser,
     Json(body): Json<TwoFactorConfirmRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if body.password.is_empty() {
+        return Err(AppError::Forbidden(
+            "enter your current password to turn on two-factor authentication",
+        ));
+    }
+    // 403 rather than 401: the session itself is fine, and a typo must not
+    // sign the desktop out.
+    if !current_password(&state, &user, &body.password).await? {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.2fa_enable")
+                .actor(&user)
+                .denied()
+                .detail("current password is incorrect"),
+        )
+        .await;
+        return Err(AppError::Forbidden("current password is incorrect"));
+    }
     let recovery_codes =
         totp::confirm_enrollment(&state.db, &state.secrets, user.id, body.code.trim()).await?;
     account_noted(&state, user.id, "2fa_enabled", true);
@@ -1196,7 +1220,7 @@ mod tests {
             &app,
             Method::POST,
             "/api/auth/2fa/confirm",
-            Some(serde_json::json!({"code": code})),
+            Some(serde_json::json!({"code": code, "password": "Sup3r-Secret-1!"})),
             Some(&cookie),
             Some(&csrf),
         )
@@ -1318,7 +1342,7 @@ mod tests {
             &app,
             Method::POST,
             "/api/auth/2fa/confirm",
-            Some(serde_json::json!({"code": code})),
+            Some(serde_json::json!({"code": code, "password": "Sup3r-Secret-1!"})),
             Some(&admin_cookie),
             Some(&admin_csrf),
         )
@@ -1406,7 +1430,7 @@ mod tests {
             &app,
             Method::POST,
             "/api/auth/2fa/confirm",
-            Some(serde_json::json!({"code": bcode})),
+            Some(serde_json::json!({"code": bcode, "password": "Sup3r-Secret-2!"})),
             Some(&bob_cookie),
             Some(&bob_csrf),
         )
@@ -1435,6 +1459,87 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    /// Alice's session cookie and CSRF token.
+    async fn alice_session(app: &axum::Router) -> (String, String) {
+        let (st, hdrs, body) = send_json(
+            app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let csrf = body["csrfToken"].as_str().unwrap().to_string();
+        (extract_cookie(&hdrs), csrf)
+    }
+
+    async fn two_factor_enabled(app: &axum::Router, cookie: &str) -> bool {
+        let (st, _, status) =
+            send_json(app, Method::GET, "/api/auth/2fa", None, Some(cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+        status["enabled"].as_bool().unwrap()
+    }
+
+    /// Audit: src/api/auth.rs:two_factor_setup:session-only-enrollment (B2)
+    /// Turning on 2FA asks for the current password, so a stolen session
+    /// cannot put the thief's authenticator on the account.
+    #[tokio::test]
+    async fn enrolling_2fa_needs_the_current_password() {
+        let (_dir, app, _state) = test_app().await;
+        let (cookie, csrf) = alice_session(&app).await;
+        let (st, _, setup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let secret = totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+        let code = totp::code_for_step(&secret, (db::now_secs() as u64) / 30);
+
+        // The session alone, then a wrong password: refused, nothing enabled.
+        for body in [
+            serde_json::json!({"code": code}),
+            serde_json::json!({"code": code, "password": ""}),
+            serde_json::json!({"code": code, "password": "not-the-password"}),
+        ] {
+            let (st, _, answer) = send_json(
+                &app,
+                Method::POST,
+                "/api/auth/2fa/confirm",
+                Some(body.clone()),
+                Some(&cookie),
+                Some(&csrf),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{body} -> {answer}");
+            assert!(answer.get("recoveryCodes").is_none());
+            assert!(!two_factor_enabled(&app, &cookie).await, "{body}");
+        }
+
+        // With the password, the same code turns 2FA on.
+        let (st, _, answer) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({"code": code, "password": "Sup3r-Secret-1!"})),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert_eq!(
+            answer["recoveryCodes"].as_array().unwrap().len(),
+            totp::RECOVERY_CODE_COUNT
+        );
+        assert!(two_factor_enabled(&app, &cookie).await);
     }
 
     #[test]

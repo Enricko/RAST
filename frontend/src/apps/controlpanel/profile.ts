@@ -306,6 +306,14 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       required: true,
       hint: "Enter the current 6-digit code shown in your authenticator app.",
     });
+    // The server asks for the password too: a session alone cannot turn 2FA on.
+    const pwInput = h("input", {
+      class: "input",
+      type: "password",
+      autocomplete: "current-password",
+      ariaLabel: "Current password",
+    });
+    const pwField = formField({ label: "Current password", control: pwInput, required: true });
 
     const body = h(
       "div",
@@ -328,6 +336,7 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
         copySecretBtn,
       ),
       codeField.el,
+      pwField.el,
     );
 
     modal({
@@ -342,25 +351,37 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
           keepOpen: true,
           onClick: async (close) => {
             codeField.setError(null);
+            pwField.setError(null);
             const code = codeInput.value.trim();
             if (!code) {
               codeField.setError("Enter the 6-digit code from your app");
               codeInput.focus();
               return;
             }
+            if (!pwInput.value) {
+              pwField.setError("Enter your current password");
+              pwInput.focus();
+              return;
+            }
             try {
               const res = await ctx.api.post<{ enabled: boolean; recoveryCodes: string[] }>(
                 "/api/auth/2fa/confirm",
-                { code },
+                { code, password: pwInput.value },
               );
               close();
               ctx.toast.success("Two-factor authentication enabled");
               void reloadAll();
               showRecoveryCodesModal(res.recoveryCodes);
             } catch (error) {
-              codeField.setError(apiErrorMessage(error));
-              codeInput.select();
-              codeInput.focus();
+              if (/password/i.test(apiErrorMessage(error))) {
+                pwField.setError(apiErrorMessage(error));
+                pwInput.select();
+                pwInput.focus();
+              } else {
+                codeField.setError(apiErrorMessage(error));
+                codeInput.select();
+                codeInput.focus();
+              }
             }
           },
         },
