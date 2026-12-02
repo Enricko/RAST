@@ -50,6 +50,18 @@ pub fn allowed_during_forced_2fa_setup(path: &str) -> bool {
     TWO_FACTOR_SETUP_ALLOWED.contains(&path)
 }
 
+/// Whether a request's client address is this server: loopback, or the
+/// address RAST listens on (where `host_api::local_url` points).
+fn from_this_server(ip: std::net::IpAddr, config: &crate::config::Config) -> bool {
+    let loopback = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    };
+    loopback || ip == config.bind.ip()
+}
+
 /// Authentication + CSRF layer applied to all protected routes.
 pub async fn require_auth(
     State(state): State<AppState>,
@@ -70,6 +82,15 @@ pub async fn require_auth(
     let record = session::validate(&state.db, &token, state.config.session_ttl_hours)
         .await?
         .ok_or(AppError::Unauthorized("session expired or revoked"))?;
+    // An app window's session (host API 3) belongs to a headless window on
+    // this server: it signs in requests from this machine only.
+    if record.user_agent == session::WINDOW_SESSION_AGENT
+        && !from_this_server(client_ip, &state.config)
+    {
+        return Err(AppError::Unauthorized(
+            "this session works only on the server itself",
+        ));
+    }
 
     // Load the user on every request so deactivation takes effect immediately.
     let row = sqlx::query_as::<_, UserRow>(

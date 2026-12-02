@@ -3688,11 +3688,13 @@ async fn window_sessions_show_one_window_and_end() {
     server.create_user("alice", USER_PASSWORD, Role::User).await;
     let id = server.user_id("alice").await;
     let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let app = files_app(&server);
     let call = |method: &str, uri: String| {
         let host = host.clone();
         let request = Request::builder()
             .method(method)
             .uri(uri)
+            .extension(app.clone())
             .body(Body::empty())
             .expect("request");
         async move {
@@ -5858,5 +5860,111 @@ async fn studio_is_for_administrators_whatever_a_rule_says() {
     let (status, _, body) = server
         .request("GET", "/api/studio/projects", None, admin.headers())
         .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The calling app as the host API's token check leaves it: here Files'
+/// id, which every account may open unless a rule denies it.
+fn files_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
+    let spec =
+        serde_json::from_value(json!({"id": "files", "window": {"entry": "index.js", "sdk": 1}}))
+            .unwrap();
+    rast::apphost::App::for_tests(
+        "files",
+        spec,
+        server.state.config.data_dir.join("apps/files"),
+    )
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// A window session is only for an account that may open the app asking
+/// for it, and it signs in requests from the server itself only.
+#[tokio::test]
+async fn window_sessions_follow_the_app_grant_and_stay_on_the_server() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.user_id("alice").await;
+    let bob = server.user_id("bob").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let open = |app: std::sync::Arc<rast::apphost::App>, user: i64| {
+        let host = host.clone();
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/users/{user}/window-sessions"))
+            .extension(app)
+            .body(Body::empty())
+            .expect("request");
+        async move {
+            let response = host.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // bob may not open Files: no window session of it for him.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{bob}/access-rules"),
+            Some(json!({"folderRules": [], "appRules": [{"appId": "files", "rule": "none"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = open(files_app(&server), bob).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // An app for administrators opens no window for others.
+    let spec = serde_json::from_value(
+        json!({"id": "files", "window": {"entry": "index.js", "sdk": 1, "adminOnly": true}}),
+    )
+    .unwrap();
+    let admins_only =
+        rast::apphost::App::for_tests("files", spec, server.state.config.data_dir.join("apps/x"));
+    let (status, body) = open(admins_only, alice).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let windows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_agent = ?")
+        .bind(rast::auth::session::WINDOW_SESSION_AGENT)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(windows, 0);
+
+    // alice may: her window session works on the server ...
+    let (status, made) = open(files_app(&server), alice).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let mut window = HeaderMap::new();
+    window.insert(
+        header::COOKIE,
+        format!(
+            "{}={}",
+            made["cookie"].as_str().unwrap(),
+            made["token"].as_str().unwrap()
+        )
+        .parse()
+        .unwrap(),
+    );
+    let (status, _, me) = server
+        .request("GET", "/api/auth/me", None, window.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    // ... and nowhere else (a client behind the trusted proxy).
+    let mut outside = window.clone();
+    outside.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+    let (status, _, body) = server.request("GET", "/api/auth/me", None, outside).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // The person's own sessions work from anywhere, as before.
+    let alice_session = server.login("alice", USER_PASSWORD).await;
+    let mut theirs = alice_session.headers();
+    theirs.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+    let (status, _, body) = server.request("GET", "/api/auth/me", None, theirs).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }

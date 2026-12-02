@@ -548,14 +548,21 @@ async fn notifications_push(
 // ------------------------------------------------------ window sessions
 
 /// A session for an account's window of an app on the server (*3*): its
-/// page at `localUrl` + `/?window=<appId>` shows that window alone.
+/// page at `localUrl` + `/?window=<appId>` shows that window alone. Only for
+/// an account that may open the calling app; the session signs in requests
+/// from this server only and ends after `WINDOW_SESSION_HOURS`.
 async fn window_session_open(
     State(state): State<AppState>,
-    app: Option<Extension<Arc<App>>>,
+    Extension(app): Extension<Arc<App>>,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     use crate::auth::session;
     let user = acting_user(&state, id).await?;
+    if !super::proxy::may_open(&state, &user, &app).await? {
+        return Err(AppError::Forbidden(
+            "this account may not open the app that asks for its window",
+        ));
+    }
     let made = session::create(
         &state.db,
         user.id,
@@ -569,10 +576,7 @@ async fn window_session_open(
     log.username = user.username.clone();
     log.object_type = "session".into();
     log.object_id = made.session_id.clone();
-    log.detail = match app {
-        Some(Extension(app)) => format!("an app window on the server, for {}", app.spec.id),
-        None => "an app window on the server".into(),
-    };
+    log.detail = format!("an app window on the server, for {}", app.spec.id);
     log.ip = "127.0.0.1".into();
     audit::record_with_events(&state.db, &state.events, log).await;
     Ok(Json(json!({
