@@ -333,9 +333,10 @@ reported by `rast status`/`rast doctor` and stored in `_sqlx_migrations`.
 
 | Table | Purpose |
 | --- | --- |
-| `users` | Accounts: Argon2id hash, role (`admin`/`user`), quota, lockout state |
+| `users` | Accounts: Argon2id hash, role (`admin`/`user`), quota |
 | `sessions` | Opaque session tokens (SHA-256 hashed), TTL, revocation |
 | `login_attempts` | Rate-limit and audit history for logins |
+| `login_lockouts` | Failed sign-ins in a row per name and address, and the lockout they caused |
 | `audit_logs` | Who did what, to which object, result, IP, detail |
 | `settings` | UI-managed settings (registration flags, backup retention, …) |
 | `shares`, `share_members` | Shared folders and per-user ACL (`read`/`write`/`admin`) |

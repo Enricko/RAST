@@ -471,6 +471,8 @@ pub async fn set_password(
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound("user not found"));
     }
+    // A new password ends the account's sign-in lockouts, as it always has.
+    crate::auth::lockout::clear_account(pool, id).await?;
     crate::auth::session::revoke_all_for_user(pool, id, revoke_sessions_except).await?;
     Ok(())
 }

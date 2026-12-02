@@ -518,7 +518,7 @@ existing encrypted app secrets unreadable. Procedure if rotation is required:
 | `/healthz` returns `degraded` | Database path/permissions or disk full; run `rast doctor`; check `journalctl` for SQLite errors |
 | Web UI loads but API calls fail | Proxy path rules, `/api` routing, CSP/CORS misconfiguration; check browser console and proxy logs |
 | SSE (live monitor/jobs) frozen | Proxy buffering (`proxy_buffering off`, `X-Accel-Buffering: no`, Caddy `flush_interval -1`) |
-| Login blocked | Rate limiting or per-account lockout (15 min after repeated failures); check `login_attempts`, wait or reset the password |
+| Login blocked | Rate limiting, or a lockout of the name from that address (15 min after repeated failures; other addresses still sign in); check `login_attempts`, wait, sign in from another address, or reset the password (which ends the lockouts) |
 | Uploads rejected (413) | Proxy body limit vs `RAST_MAX_UPLOAD_BYTES`; Cloudflare plan limits |
 | Docker apps unavailable | `systemctl status rast-worker`, `/var/run/docker.sock`, `rast-worker` in `docker` group, `docker_enabled=true`, restart worker |
 | SQLite `database is locked` | Data dir on NFS/SMB (unsupported) or an external process holding the DB; move to local storage |

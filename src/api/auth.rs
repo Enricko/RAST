@@ -108,10 +108,19 @@ pub async fn login(
         }
     }
 
-    // Persistent per-account lockout after repeated failures.
+    // Persistent lockout of this name from this address after repeated
+    // failures (auth::lockout). Names without an account lock the same way,
+    // so the answers never tell which names exist.
+    if let Some(retry_after_secs) = auth::lockout::locked(&state.db, &user_key, &ip_str).await? {
+        return Err(AppError::TooManyRequests {
+            retry_after_secs,
+            message: auth::lockout::LOCKED,
+        });
+    }
+
     let row = sqlx::query(
         "SELECT id, username, display_name, password_hash, role, active, quota_bytes,
-                must_change_password, failed_attempts, locked_until
+                must_change_password
          FROM users WHERE username = ?",
     )
     .bind(&username_raw)
@@ -122,6 +131,8 @@ pub async fn login(
         // Burn comparable CPU for unknown users.
         let _ =
             password::verify_password_async(body.password.clone(), dummy_hash().to_string()).await;
+        let lockout = crate::security::policy::current();
+        let locked = auth::lockout::failed(&state.db, &user_key, &ip_str, &lockout).await?;
         audit::record_with_events(
             &state.db,
             &state.events,
@@ -133,55 +144,22 @@ pub async fn login(
         )
         .await;
         crate::security::autoblock::failed_sign_in(&state, ip).await;
-        return Err(AppError::Unauthorized("invalid username or password"));
+        return Err(sign_in_failed(locked, &lockout));
     };
 
     let user_id: i64 = row.get("id");
     let username: String = row.get("username");
     let active: bool = row.get("active");
-    let locked_until: i64 = row.get("locked_until");
-    let failed_attempts: i64 = row.get("failed_attempts");
     let stored_hash: String = row.get("password_hash");
     let now = db::now_ms();
 
-    if !active {
-        audit::record_with_events(
-            &state.db,
-            &state.events,
-            AuditLog::new("auth.login")
-                .object("user", user_id.to_string())
-                .anonymous(&username)
-                .denied()
-                .detail("account disabled")
-                .ip(&ip_str),
-        )
-        .await;
-        return Err(AppError::Unauthorized("account is disabled"));
-    }
-    if locked_until > now {
-        let retry = ((locked_until - now) as u64).div_ceil(1000).max(1);
-        return Err(AppError::TooManyRequests {
-            retry_after_secs: retry,
-            message: "account temporarily locked after too many failed attempts",
-        });
-    }
-
+    // The password first, also for a disabled account: a wrong password
+    // gets the same answer (and takes the same time) whatever the account.
     let ok = password::verify_password_async(body.password.clone(), stored_hash.clone()).await?;
     if !ok {
         let lockout = crate::security::policy::current();
-        let attempts = failed_attempts + 1;
-        let lock_until = if lockout.lockout_enabled && attempts >= lockout.lockout_attempts {
-            now + lockout.lockout_minutes * 60_000
-        } else {
-            0
-        };
-        sqlx::query("UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?")
-            .bind(if lock_until > 0 { 0 } else { attempts })
-            .bind(lock_until)
-            .bind(user_id)
-            .execute(&state.db)
-            .await?;
-        if lock_until > 0 {
+        let locked = auth::lockout::failed(&state.db, &user_key, &ip_str, &lockout).await?;
+        if locked {
             account_noted(&state, user_id, "locked", false);
         }
         sqlx::query(
@@ -199,9 +177,9 @@ pub async fn login(
                 .object("user", user_id.to_string())
                 .anonymous(&username)
                 .failure()
-                .detail(if lock_until > 0 {
+                .detail(if locked {
                     format!(
-                        "invalid password; account locked for {} minutes",
+                        "invalid password; locked from this address for {} minutes",
                         lockout.lockout_minutes
                     )
                 } else {
@@ -211,14 +189,23 @@ pub async fn login(
         )
         .await;
         crate::security::autoblock::failed_sign_in(&state, ip).await;
-        if lock_until > 0 {
-            return Err(AppError::TooManyRequests {
-                retry_after_secs: (lockout.lockout_minutes * 60) as u64,
-                message: "account temporarily locked after too many failed attempts",
-            });
-        }
-        return Err(AppError::Unauthorized("invalid username or password"));
+        return Err(sign_in_failed(locked, &lockout));
     }
+    if !active {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.login")
+                .object("user", user_id.to_string())
+                .anonymous(&username)
+                .denied()
+                .detail("account disabled")
+                .ip(&ip_str),
+        )
+        .await;
+        return Err(AppError::Unauthorized("account is disabled"));
+    }
+    auth::lockout::clear(&state.db, &user_key, &ip_str).await?;
 
     // Password verified: reset password failure counters and transparently upgrade weak hashes.
     let new_hash = if password::needs_rehash(&stored_hash) {
@@ -289,6 +276,19 @@ pub async fn login(
         None,
     )
     .await
+}
+
+/// The answer to a wrong password (or a name without an account): the same
+/// for every name, 429 when this failure locked the name from the address.
+fn sign_in_failed(locked: bool, lockout: &crate::security::policy::Policy) -> AppError {
+    if locked {
+        AppError::TooManyRequests {
+            retry_after_secs: (lockout.lockout_minutes * 60) as u64,
+            message: auth::lockout::LOCKED,
+        }
+    } else {
+        AppError::Unauthorized("invalid username or password")
+    }
 }
 
 async fn issue_login_session(

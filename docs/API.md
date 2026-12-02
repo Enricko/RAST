@@ -26,7 +26,7 @@ Responses use this error shape and never leak internals:
 | 404 | object not found **or** not visible to this user |
 | 409 | conflict (name exists, job cancelled) |
 | 413 | upload too large |
-| 429 | rate limited / account locked (`Retry-After` header) |
+| 429 | rate limited / name locked from this address (`Retry-After` header) |
 | 503 | subsystem unavailable (e.g. Docker worker down) |
 
 Paged responses: `{"items": [...], "page": 1, "perPage": 25, "total": 137}`.

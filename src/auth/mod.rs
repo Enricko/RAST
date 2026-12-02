@@ -2,6 +2,7 @@
 //! resolution, password hashing, sessions, CSRF tokens and rate limiting.
 
 pub mod csrf;
+pub mod lockout;
 pub mod middleware;
 pub mod password;
 pub mod rate_limit;

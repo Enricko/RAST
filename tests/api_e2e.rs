@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=31).collect::<Vec<i64>>(),
-        "0004 to 0031 are the new migrations"
+        (1..=32).collect::<Vec<i64>>(),
+        "0004 to 0032 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -6823,4 +6823,98 @@ async fn only_rast_itself_marks_a_conversation_read() {
         .await
         .unwrap();
     assert!(open(None).await, "an API client marks it read");
+}
+
+/// Audit: src/api/auth.rs:login:account-wide-lockout (#13, owner decision B3)
+/// Wrong passwords lock a name from the address they came from, not
+/// everywhere: five failures from someone else's address never lock the
+/// owner out. Only failures count; guessing from many addresses still meets
+/// the per-account limit; and every answer is the same whether or not the
+/// name has an account (or the account is disabled).
+#[tokio::test]
+async fn failed_sign_ins_lock_only_their_own_address() {
+    let server = TestServer::start().await;
+    server.create_user("sari", USER_PASSWORD, Role::User).await;
+    server.create_user("budi", USER_PASSWORD, Role::User).await;
+    sqlx::query("UPDATE users SET active = 0 WHERE username = 'budi'")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let sign_in = |from: String, username: &'static str, password: &'static str| {
+        let server = &server;
+        async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", from.parse().unwrap());
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/auth/login",
+                    Some(json!({"username": username, "password": password})),
+                    headers,
+                )
+                .await;
+            (status, body["error"]["message"].clone())
+        }
+    };
+    let answers = |from: &'static str, username: &'static str, password: &'static str| {
+        let sign_in = &sign_in;
+        async move {
+            let mut out = Vec::new();
+            for _ in 0..6 {
+                out.push(sign_in(from.into(), username, password).await);
+            }
+            out
+        }
+    };
+
+    // Five wrong passwords from the attacker's address lock "sari" there:
+    // the fifth answers 429, and so does the next try, even a right one.
+    let attacker = answers("198.51.100.40", "sari", "guess").await;
+    let statuses: Vec<StatusCode> = attacker.iter().map(|(s, _)| *s).collect();
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::TOO_MANY_REQUESTS,
+        ],
+        "{attacker:?}"
+    );
+    assert_eq!(
+        sign_in("198.51.100.40".into(), "sari", USER_PASSWORD)
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // The owner, from her own address, signs in with her password.
+    let (status, message) = sign_in("198.51.100.41".into(), "sari", USER_PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+
+    // A name without an account, and a disabled account, answer exactly
+    // the same way to the same wrong passwords.
+    assert_eq!(answers("198.51.100.42", "nobody", "guess").await, attacker);
+    assert_eq!(answers("198.51.100.43", "budi", "guess").await, attacker);
+    // (Only the right password learns that an account is disabled.)
+    let (status, message) = sign_in("198.51.100.44".into(), "budi", USER_PASSWORD).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(message, "account is disabled");
+
+    // Guessing from many addresses: one try each never locks an address,
+    // but the per-account limit (10 tries in 15 minutes) answers 429 from
+    // the eleventh, for a real account and an unknown name alike.
+    for username in ["sari", "nobody-else"] {
+        for n in 0..10 {
+            let (status, _) = sign_in(format!("203.0.113.{n}"), username, "guess").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{username} {n}");
+        }
+        let (status, message) = sign_in("203.0.113.99".into(), username, USER_PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{username}");
+        assert_eq!(
+            message, "too many login attempts for this account, try again later",
+            "{username}"
+        );
+    }
 }
