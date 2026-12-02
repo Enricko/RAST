@@ -633,7 +633,9 @@ pub async fn addressed_to(state: &AppState, raw: &[u8]) -> Vec<super::Address> {
     found
 }
 
-/// Addresses in a message's envelope headers first, then To and Cc.
+/// Addresses in a message's envelope headers first, then To and Cc: at
+/// most [`super::MAX_RECIPIENTS`] of each kind (the sender writes these
+/// headers, and each address found costs a lookup).
 pub fn recipients_in_headers(raw: &[u8]) -> Vec<String> {
     let end = raw
         .windows(4)
@@ -656,19 +658,24 @@ pub fn recipients_in_headers(raw: &[u8]) -> Vec<String> {
     }
     let mut envelope = Vec::new();
     let mut visible = Vec::new();
+    let mut seen_envelope = std::collections::HashSet::new();
+    let mut seen_visible = std::collections::HashSet::new();
     for line in &lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim().to_ascii_lowercase();
-        let target = match name.as_str() {
+        let (target, seen) = match name.as_str() {
             "delivered-to" | "x-original-to" | "x-envelope-to" | "envelope-to"
-            | "x-forwarded-to" => &mut envelope,
-            "to" | "cc" => &mut visible,
+            | "x-forwarded-to" => (&mut envelope, &mut seen_envelope),
+            "to" | "cc" => (&mut visible, &mut seen_visible),
             _ => continue,
         };
         for address in addresses_in(value) {
-            if !target.contains(&address) {
+            if target.len() >= super::MAX_RECIPIENTS {
+                break;
+            }
+            if seen.insert(address.clone()) {
                 target.push(address);
             }
         }
@@ -696,6 +703,23 @@ fn addresses_in(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit: src/mail/hooks.rs:parse:unbounded-recipient-extraction
+    /// A header with a great many addresses yields a bounded list, quickly.
+    #[test]
+    fn recipients_in_headers_are_bounded() {
+        let many: Vec<String> = (0..20_000).map(|n| format!("u{n}@lufria.tech")).collect();
+        let raw = format!(
+            "Delivered-To: {}\r\nTo: {}\r\n\r\nbody\r\n",
+            many.join(", "),
+            many.join(", ")
+        );
+        let started = std::time::Instant::now();
+        let found = recipients_in_headers(raw.as_bytes());
+        assert_eq!(found.len(), crate::mail::MAX_RECIPIENTS);
+        assert_eq!(found[0], "u0@lufria.tech");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn envelope_headers_win_over_to_and_cc() {
