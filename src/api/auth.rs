@@ -1019,23 +1019,52 @@ pub async fn two_factor_confirm(
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PasswordOnlyRequest {
+pub struct RegenerateCodesRequest {
     pub password: String,
+    /// A current 6-digit code or one unused recovery code: new codes are a
+    /// second factor too, so making them takes the second factor.
+    #[serde(default)]
+    pub code: String,
 }
 
-/// POST /api/auth/2fa/recovery-codes — replace recovery codes after password check.
+/// POST /api/auth/2fa/recovery-codes — replace recovery codes after a
+/// password and second-factor check. The old codes stop working at once.
 pub async fn two_factor_regenerate_codes(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(body): Json<PasswordOnlyRequest>,
+    Json(body): Json<RegenerateCodesRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     if !totp::is_enabled(&state.db, user.id).await? {
         return Err(AppError::bad_request(
             "two-factor authentication is not enabled",
         ));
     }
+    let code = body.code.trim();
+    if code.is_empty() || code.len() > 32 {
+        return Err(AppError::Forbidden(
+            "enter a 6-digit code or a recovery code to make new recovery codes",
+        ));
+    }
     if !current_password(&state, &user, &body.password).await? {
         return Err(AppError::Unauthorized("current password is incorrect"));
+    }
+    // 403 rather than 401: the session itself is valid, and the desktop
+    // signs out on any 401. Every try has already counted against the
+    // account's password attempts above.
+    if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, code)
+        .await?
+        .is_none()
+    {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.2fa_recovery_regenerate")
+                .actor(&user)
+                .denied()
+                .detail("invalid 6-digit code or recovery code"),
+        )
+        .await;
+        return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
     }
     let codes = totp::replace_recovery_codes(&state.db, user.id).await?;
     audit::record_with_events(
@@ -1540,6 +1569,137 @@ mod tests {
             totp::RECOVERY_CODE_COUNT
         );
         assert!(two_factor_enabled(&app, &cookie).await);
+    }
+
+    /// Audit: src/api/auth.rs:two_factor_regenerate:password-only (B1)
+    /// New recovery codes take a second factor (a 6-digit code or an unused
+    /// recovery code), and the old codes stop working at once.
+    #[tokio::test]
+    async fn new_recovery_codes_need_the_second_factor() {
+        let (_dir, app, _state) = test_app().await;
+        let (cookie, csrf) = alice_session(&app).await;
+        let (_, _, setup) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/setup",
+            None,
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        let secret = totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+        let step = (db::now_secs() as u64) / 30;
+        let (st, _, confirm) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/2fa/confirm",
+            Some(serde_json::json!({
+                "code": totp::code_for_step(&secret, step),
+                "password": "Sup3r-Secret-1!",
+            })),
+            Some(&cookie),
+            Some(&csrf),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{confirm}");
+        let first: Vec<String> = serde_json::from_value(confirm["recoveryCodes"].clone()).unwrap();
+        let regenerate = |body: serde_json::Value| {
+            let (app, cookie, csrf) = (&app, &cookie, &csrf);
+            async move {
+                send_json(
+                    app,
+                    Method::POST,
+                    "/api/auth/2fa/recovery-codes",
+                    Some(body),
+                    Some(cookie),
+                    Some(csrf),
+                )
+                .await
+            }
+        };
+        let remaining = || async {
+            let (_, _, status) = send_json(
+                &app,
+                Method::GET,
+                "/api/auth/2fa",
+                None,
+                Some(&cookie),
+                None,
+            )
+            .await;
+            status["recoveryCodesRemaining"].as_u64().unwrap() as usize
+        };
+
+        // The password alone, or with a wrong code: 403, the codes stay.
+        for body in [
+            serde_json::json!({"password": "Sup3r-Secret-1!"}),
+            serde_json::json!({"password": "Sup3r-Secret-1!", "code": ""}),
+            serde_json::json!({"password": "Sup3r-Secret-1!", "code": "ZZZZ-ZZZZ"}),
+        ] {
+            let (st, _, answer) = regenerate(body.clone()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{body} -> {answer}");
+            assert!(answer.get("recoveryCodes").is_none());
+            assert_eq!(remaining().await, totp::RECOVERY_CODE_COUNT, "{body}");
+        }
+        // A wrong password with a good code: refused, and the code is
+        // still unused.
+        let (st, _, _) =
+            regenerate(serde_json::json!({"password": "nope", "code": first[0]})).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(remaining().await, totp::RECOVERY_CODE_COUNT);
+
+        // With a 6-digit code: new codes.
+        let next = totp::code_for_step(&secret, (db::now_secs() as u64) / 30 + 1);
+        let (st, _, answer) =
+            regenerate(serde_json::json!({"password": "Sup3r-Secret-1!", "code": next})).await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        let second: Vec<String> = serde_json::from_value(answer["recoveryCodes"].clone()).unwrap();
+        assert_eq!(second.len(), totp::RECOVERY_CODE_COUNT);
+
+        // An old code no longer makes new ones…
+        let (st, _, _) =
+            regenerate(serde_json::json!({"password": "Sup3r-Secret-1!", "code": first[0]})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        // …while a new recovery code does, and replaces the second set.
+        let (st, _, answer) =
+            regenerate(serde_json::json!({"password": "Sup3r-Secret-1!", "code": second[0]})).await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        let third: Vec<String> = serde_json::from_value(answer["recoveryCodes"].clone()).unwrap();
+
+        // Signing in: old codes of either set answer 401, a current one 200.
+        let (st, _, chal) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            Some(serde_json::json!({"username": "alice", "password": "Sup3r-Secret-1!"})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let token = chal["challengeToken"].as_str().unwrap();
+        for old in [&first[1], &second[1]] {
+            let (st, _, _) = send_json(
+                &app,
+                Method::POST,
+                "/api/auth/login/2fa",
+                Some(serde_json::json!({"challengeToken": token, "code": old})),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "old code {old}");
+        }
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login/2fa",
+            Some(serde_json::json!({"challengeToken": token, "code": third[0]})),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
     }
 
     #[test]

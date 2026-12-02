@@ -403,10 +403,22 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       required: true,
       hint: "Generating new recovery codes invalidates all previous unused codes.",
     });
+    const codeInput = h("input", {
+      class: "input mono auth-otp-input",
+      type: "text",
+      autocomplete: "one-time-code",
+      placeholder: "123 456 or XXXX-XXXX",
+      ariaLabel: "Authenticator or recovery code",
+    });
+    const codeField = formField({
+      label: "Authenticator or recovery code",
+      control: codeInput,
+      required: true,
+    });
     modal({
       within: ctx.root,
       title: "Regenerate recovery codes",
-      body: h("div", { class: "twofa-modal-body" }, pwField.el),
+      body: h("div", { class: "twofa-modal-body" }, pwField.el, codeField.el),
       actions: [
         { label: "Cancel", variant: "ghost", onClick: (close) => close() },
         {
@@ -415,23 +427,35 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
           keepOpen: true,
           onClick: async (close) => {
             pwField.setError(null);
+            codeField.setError(null);
             if (!pwInput.value) {
               pwField.setError("Enter your current password");
               pwInput.focus();
               return;
             }
+            const code = codeInput.value.trim();
+            if (!code) {
+              codeField.setError("Enter a 6-digit or recovery code");
+              codeInput.focus();
+              return;
+            }
             try {
               const res = await ctx.api.post<{ recoveryCodes: string[] }>(
                 "/api/auth/2fa/recovery-codes",
-                { password: pwInput.value },
+                { password: pwInput.value, code },
               );
               close();
               ctx.toast.success("New recovery codes generated");
               void loadTwoFactor(true);
               showRecoveryCodesModal(res.recoveryCodes, "Your new recovery codes");
             } catch (error) {
-              pwField.setError(apiErrorMessage(error));
-              pwInput.focus();
+              if (/password/i.test(apiErrorMessage(error))) {
+                pwField.setError(apiErrorMessage(error));
+                pwInput.focus();
+              } else {
+                codeField.setError(apiErrorMessage(error));
+                codeInput.focus();
+              }
             }
           },
         },
