@@ -585,11 +585,13 @@ impl From<UserRecord> for UserDto {
 }
 
 /// Verify a password for a user id, used by long-lived CLI operations.
+/// Whether `candidate` is the account's password (verified on a blocking
+/// thread: Argon2 takes a while).
 pub async fn verify_password(pool: &SqlitePool, id: i64, candidate: &str) -> AppResult<bool> {
     let Some(hash) = password_hash(pool, id).await? else {
         return Ok(false);
     };
-    password::verify_password(candidate, &hash)
+    password::verify_password_async(candidate.to_string(), hash).await
 }
 
 #[cfg(test)]

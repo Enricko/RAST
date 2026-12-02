@@ -6323,3 +6323,37 @@ async fn smtp_checks_that_cannot_finish_never_let_mail_in_unchecked() {
     assert!(reply.starts_with("451"), "{reply}");
     assert_eq!(stored().await, before);
 }
+
+/// Audit: src/api/auth.rs:change-password:unthrottled-current-password-check
+/// A signed-in session cannot guess the account's password without limit
+/// through the password change: the guesses count against the account's
+/// sign-in attempts.
+#[tokio::test]
+async fn password_change_guesses_are_limited() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let change =
+        |current: &str| json!({"currentPassword": current, "newPassword": "a-new-long-password-1"});
+    for n in 0..10 {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/auth/password",
+                Some(change(&format!("guess-{n}"))),
+                alice.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{n}: {body}");
+    }
+    // Even the right password waits now.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/auth/password",
+            Some(change(USER_PASSWORD)),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}

@@ -505,13 +505,29 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+/// Check the signed-in account's own password (password change, recovery
+/// codes, turning 2FA off). Each try counts against the account's sign-in
+/// attempts, so a session cannot guess the password without limit.
+async fn current_password(state: &AppState, user: &AuthUser, password: &str) -> AppResult<bool> {
+    let key = user.username.to_ascii_lowercase();
+    if let auth::rate_limit::Decision::Limited { retry_after_secs } =
+        state.login_user_limiter.check(&key)
+    {
+        return Err(AppError::TooManyRequests {
+            retry_after_secs,
+            message: "too many password attempts for this account, try again later",
+        });
+    }
+    users::verify_password(&state.db, user.id, password).await
+}
+
 /// POST /api/auth/password
 pub async fn change_password(
     State(state): State<AppState>,
     user: AuthUser,
     Json(body): Json<ChangePasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let ok = users::verify_password(&state.db, user.id, &body.current_password).await?;
+    let ok = current_password(&state, &user, &body.current_password).await?;
     if !ok {
         audit::record_with_events(
             &state.db,
@@ -993,7 +1009,7 @@ pub async fn two_factor_regenerate_codes(
             "two-factor authentication is not enabled",
         ));
     }
-    if !users::verify_password(&state.db, user.id, &body.password).await? {
+    if !current_password(&state, &user, &body.password).await? {
         return Err(AppError::Unauthorized("current password is incorrect"));
     }
     let codes = totp::replace_recovery_codes(&state.db, user.id).await?;
@@ -1030,7 +1046,7 @@ pub async fn two_factor_disable(
             "two-factor authentication is required by server policy and cannot be disabled",
         ));
     }
-    if !users::verify_password(&state.db, user.id, &body.password).await? {
+    if !current_password(&state, &user, &body.password).await? {
         return Err(AppError::Unauthorized("current password is incorrect"));
     }
     if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, body.code.trim())
