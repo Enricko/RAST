@@ -8,6 +8,7 @@ pub mod password;
 pub mod rate_limit;
 pub mod session;
 pub mod totp;
+pub mod window;
 
 use std::net::IpAddr;
 

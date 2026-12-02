@@ -173,6 +173,15 @@ impl AppHost {
             .collect()
     }
 
+    /// Run `app` as if installed (no server started): for tests.
+    #[doc(hidden)]
+    pub fn insert_for_tests(&self, app: Arc<App>) {
+        self.apps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(app.app_id.clone(), app);
+    }
+
     pub fn get(&self, app_id: &str) -> Option<Arc<App>> {
         self.apps
             .read()

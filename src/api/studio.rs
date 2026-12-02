@@ -472,6 +472,10 @@ async fn current_session_user(
     let record = session::validate(&state.db, &token, state.config.session_ttl_hours)
         .await
         .ok()??;
+    // An app window's session reaches its own app's routes only.
+    if record.window.is_some() {
+        return None;
+    }
     let row = sqlx::query("SELECT id, role, active FROM users WHERE id = ?")
         .bind(record.user_id)
         .fetch_optional(&state.db)

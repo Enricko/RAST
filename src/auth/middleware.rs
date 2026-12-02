@@ -108,6 +108,31 @@ pub async fn require_auth(
         session::revoke(&state.db, &record.session_id).await?;
         return Err(AppError::Unauthorized("account is disabled"));
     }
+    let user = AuthUser {
+        id: row.id,
+        username: row.username,
+        display_name: row.display_name,
+        role: row.role,
+        session_id: record.session_id.clone(),
+        quota_bytes: row.quota_bytes,
+        must_change_password: row.must_change_password,
+    };
+
+    // An app window's session (host API 8, auth::window): still bound to
+    // what it was opened for, and only for its own app's routes.
+    if let Some(scope) = &record.window {
+        if let Err(reason) = crate::auth::window::still_open(&state, &user, scope).await? {
+            session::revoke(&state.db, &record.session_id).await?;
+            crate::api::auth::sessions_changed(&state, user.id);
+            return Err(AppError::Unauthorized(reason));
+        }
+        if !crate::auth::window::allows(&scope.app, req.method(), req.uri().path()) {
+            return Err(AppError::Forbidden(
+                "this window's session reaches only its own app",
+            ));
+        }
+        req.extensions_mut().insert(scope.clone());
+    }
 
     if !SAFE_METHODS.contains(req.method()) {
         if !csrf::verify(req.headers(), &state.secrets, &record.session_id) {
@@ -121,7 +146,7 @@ pub async fn require_auth(
     // A password reset by an administrator (or the first sign-in with a
     // temporary password) must be completed before the account can use any
     // other API — enforced server-side, not only by the UI dialog.
-    if row.must_change_password && !allowed_during_forced_password_change(req.uri().path()) {
+    if user.must_change_password && !allowed_during_forced_password_change(req.uri().path()) {
         return Err(AppError::Forbidden(
             "password change required before using RAST",
         ));
@@ -130,8 +155,8 @@ pub async fn require_auth(
     // Server-wide mandatory 2FA policy: block all non-enrollment endpoints
     // (including Terminal, Files, Docker, Backups, etc.) until the account
     // finishes setting up an authenticator app.
-    if crate::auth::totp::is_required_for(&state.db, row.role).await
-        && !crate::auth::totp::is_enabled(&state.db, row.id).await?
+    if crate::auth::totp::is_required_for(&state.db, user.role).await
+        && !crate::auth::totp::is_enabled(&state.db, user.id).await?
         && !allowed_during_forced_2fa_setup(req.uri().path())
     {
         return Err(AppError::Forbidden(
@@ -139,15 +164,6 @@ pub async fn require_auth(
         ));
     }
 
-    let user = AuthUser {
-        id: row.id,
-        username: row.username,
-        display_name: row.display_name,
-        role: row.role,
-        session_id: record.session_id,
-        quota_bytes: row.quota_bytes,
-        must_change_password: row.must_change_password,
-    };
     req.extensions_mut().insert(user);
 
     let mut response = next.run(req).await;

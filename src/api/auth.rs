@@ -41,6 +41,14 @@ pub fn routes() -> Router<AppState> {
             post(two_factor_regenerate_codes),
         )
         .route("/api/auth/2fa/disable", post(two_factor_disable))
+        .route(
+            "/api/auth/window-consents",
+            get(window_consents).post(allow_window),
+        )
+        .route(
+            "/api/auth/window-consents/{caller}/{app}",
+            delete(withdraw_window),
+        )
 }
 
 fn peer_ip(peer: PeerAddr) -> std::net::IpAddr {
@@ -368,6 +376,9 @@ pub struct MeResponse {
     /// the page shows the one window its address names (`?window=<appId>`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub window: bool,
+    /// The one app a window session opens (host API 8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -400,7 +411,12 @@ pub struct Features {
 }
 
 /// GET /api/auth/me
-pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<MeResponse>> {
+pub async fn me(
+    State(state): State<AppState>,
+    user: AuthUser,
+    scope: Option<axum::Extension<auth::window::WindowScope>>,
+) -> AppResult<Json<MeResponse>> {
+    let scope = scope.map(|axum::Extension(scope)| scope);
     let record = users::find_by_id(&state.db, user.id)
         .await?
         .ok_or(AppError::Unauthorized("account no longer exists"))?;
@@ -419,10 +435,12 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
     let mut apps = BTreeMap::new();
     for app_id in access::app_ids() {
         let grant = access::app_access(&state.db, &user, &app_id).await?;
+        // A window session (host API 8) opens its own app only.
+        let in_scope = scope.as_ref().is_none_or(|scope| scope.app == app_id);
         apps.insert(
             app_id.clone(),
             AppPermissionDto {
-                allowed: grant.allowed,
+                allowed: grant.allowed && in_scope,
                 read_only: grant.read_only,
                 label: app_label(&app_id),
                 installed: grant.fallback != "not-installed",
@@ -455,6 +473,7 @@ pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
         },
         user: UserDto::from(record),
         window,
+        window_app: scope.map(|scope| scope.app),
     }))
 }
 
@@ -1120,6 +1139,187 @@ pub async fn two_factor_disable(
     )
     .await;
     Ok(Json(serde_json::json!({ "enabled": false })))
+}
+
+// ------------------------------------------------- window consents (B4)
+
+/// What the account allowed: which app may open which app's windows on the
+/// server as it (`auth::window`), and what it could allow.
+async fn window_consent_view(state: &AppState, user: &AuthUser) -> AppResult<serde_json::Value> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT caller, app_id, created_at FROM window_consents WHERE user_id = ? ORDER BY caller, app_id",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?;
+    let consents: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(caller, app, created_at)| {
+            serde_json::json!({
+                "caller": caller,
+                "callerName": app_label(&caller),
+                "app": app,
+                "appName": app_label(&app),
+                "createdAt": created_at,
+            })
+        })
+        .collect();
+    let mut callers = Vec::new();
+    // Apps with a server of their own (the host API is theirs): RAST AI.
+    for app in state.apps.list() {
+        if app.spec.server.is_some() && crate::apphost::proxy::may_open(state, user, &app).await? {
+            callers.push(serde_json::json!({"id": app.app_id, "name": app_label(&app.app_id)}));
+        }
+    }
+    let mut apps = Vec::new();
+    for app in auth::window::WINDOW_APPS {
+        if access::app_access(&state.db, user, app).await?.allowed {
+            apps.push(serde_json::json!({"id": app, "name": app_label(app)}));
+        }
+    }
+    Ok(serde_json::json!({ "consents": consents, "callers": callers, "apps": apps }))
+}
+
+/// GET /api/auth/window-consents
+async fn window_consents(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(window_consent_view(&state, &user).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AllowWindowRequest {
+    pub caller: String,
+    pub app: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub code: String,
+}
+
+/// POST /api/auth/window-consents — let `caller` open `app` windows as this
+/// account. Asks for the password, and the 2FA code when 2FA is on: the
+/// consent lets an app act in that app as the account.
+async fn allow_window(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<AllowWindowRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    if let Some(refusal) = auth::window::refusal(&body.app) {
+        return Err(AppError::BadRequest(refusal));
+    }
+    let caller = state
+        .apps
+        .get(&body.caller)
+        .ok_or_else(|| AppError::bad_request("no such app opens windows on this server"))?;
+    if !crate::apphost::proxy::may_open(&state, &user, &caller).await? {
+        return Err(AppError::Forbidden(
+            "you may not open the app that would open the windows",
+        ));
+    }
+    if !access::app_access(&state.db, &user, &body.app)
+        .await?
+        .allowed
+    {
+        return Err(AppError::Forbidden("you may not open that app"));
+    }
+    // 403 rather than 401 for a wrong answer: the session is valid, and the
+    // desktop signs out on any 401.
+    if body.password.is_empty() {
+        return Err(AppError::Forbidden("enter your current password"));
+    }
+    if !current_password(&state, &user, &body.password).await? {
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            AuditLog::new("auth.window_consent")
+                .actor(&user)
+                .denied()
+                .detail("current password is incorrect"),
+        )
+        .await;
+        return Err(AppError::Forbidden("current password is incorrect"));
+    }
+    if totp::is_enabled(&state.db, user.id).await? {
+        let code = body.code.trim();
+        if code.is_empty() || code.len() > 32 {
+            return Err(AppError::Forbidden(
+                "enter a 6-digit code or a recovery code",
+            ));
+        }
+        if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, code)
+            .await?
+            .is_none()
+        {
+            audit::record_with_events(
+                &state.db,
+                &state.events,
+                AuditLog::new("auth.window_consent")
+                    .actor(&user)
+                    .denied()
+                    .detail("invalid 6-digit code or recovery code"),
+            )
+            .await;
+            return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
+        }
+    }
+    sqlx::query(
+        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(user.id)
+    .bind(&caller.app_id)
+    .bind(&body.app)
+    .bind(db::now_ms())
+    .execute(&state.db)
+    .await?;
+    // Other open Profile pages of the account show it (session.changed).
+    sessions_changed(&state, user.id);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.window_consent")
+            .actor(&user)
+            .success()
+            .detail(format!(
+                "{} may open {} windows",
+                app_label(&caller.app_id),
+                app_label(&body.app)
+            )),
+    )
+    .await;
+    Ok(Json(window_consent_view(&state, &user).await?))
+}
+
+/// DELETE /api/auth/window-consents/{caller}/{app} — withdraw a consent;
+/// the windows it allowed end at once.
+async fn withdraw_window(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((caller, app)): Path<(String, String)>,
+) -> AppResult<Json<serde_json::Value>> {
+    sqlx::query("DELETE FROM window_consents WHERE user_id = ? AND caller = ? AND app_id = ?")
+        .bind(user.id)
+        .bind(&caller)
+        .bind(&app)
+        .execute(&state.db)
+        .await?;
+    let ended = auth::window::end_sessions(&state.db, user.id, &caller, &app).await?;
+    sessions_changed(&state, user.id);
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("auth.window_consent_withdraw")
+            .actor(&user)
+            .success()
+            .detail(format!(
+                "{} may no longer open {} windows ({ended} ended)",
+                app_label(&caller),
+                app_label(&app)
+            )),
+    )
+    .await;
+    Ok(Json(window_consent_view(&state, &user).await?))
 }
 
 #[cfg(test)]

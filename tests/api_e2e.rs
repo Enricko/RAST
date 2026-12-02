@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=32).collect::<Vec<i64>>(),
-        "0004 to 0032 are the new migrations"
+        (1..=33).collect::<Vec<i64>>(),
+        "0004 to 0033 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -3688,7 +3688,9 @@ async fn window_sessions_show_one_window_and_end() {
     server.create_user("alice", USER_PASSWORD, Role::User).await;
     let id = server.user_id("alice").await;
     let host = rast::apphost::host_api::routes().with_state(server.state.clone());
-    let app = files_app(&server);
+    let app = agent_app(&server).await;
+    allow_agent(&server, id).await;
+    force_consent(&server, id, "agent", "files").await;
     let call = |method: &str, uri: String| {
         let host = host.clone();
         let request = Request::builder()
@@ -3712,7 +3714,7 @@ async fn window_sessions_show_one_window_and_end() {
             )
         }
     };
-    let (status, made) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
+    let (status, made) = open_window(&server, &app, id, Some("files")).await;
     assert_eq!(status, StatusCode::OK, "{made}");
     let session_id = made["sessionId"].as_str().expect("session id").to_string();
     let cookie = format!(
@@ -3785,7 +3787,7 @@ async fn window_sessions_show_one_window_and_end() {
         .execute(&server.state.db)
         .await
         .unwrap();
-    let (status, _) = call("POST", format!("/v1/users/{id}/window-sessions")).await;
+    let (status, _) = open_window(&server, &app, id, Some("files")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -5863,6 +5865,138 @@ async fn studio_is_for_administrators_whatever_a_rule_says() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+// ---------------------------------------------------------------------------
+// Scoped app window sessions (host API 8): Audit apphost/window-session-unbound-user
+// ---------------------------------------------------------------------------
+
+const SENSITIVE: [&str; 6] = [
+    "controlpanel",
+    "terminal",
+    "studio",
+    "backup",
+    "packages",
+    "applications",
+];
+
+/// RAST AI (`agent`) installed and running, as the host API's token check
+/// leaves it for its requests.
+async fn agent_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
+    rast::access::set_app_installed(&server.state.db, "agent", true)
+        .await
+        .expect("install agent");
+    let spec =
+        serde_json::from_value(json!({"id": "agent", "window": {"entry": "index.js", "sdk": 1}}))
+            .unwrap();
+    let app = rast::apphost::App::for_tests(
+        "agent",
+        spec,
+        server.state.config.data_dir.join("apps/agent"),
+    );
+    server.state.apps.insert_for_tests(app.clone());
+    app
+}
+
+/// Let a non-administrator open RAST AI (an explicit allow, as Control
+/// Panel gives it).
+async fn allow_agent(server: &TestServer, user: i64) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at) VALUES (?, 'agent', 'allow', 0)",
+    )
+    .bind(user)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    rast::access::bump_generation();
+}
+
+/// `POST /v1/users/{user}/window-sessions` from `caller`, naming `target`.
+async fn open_window(
+    server: &TestServer,
+    caller: &std::sync::Arc<rast::apphost::App>,
+    user: i64,
+    target: Option<&str>,
+) -> (StatusCode, Value) {
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let body = match target {
+        Some(app) => Body::from(json!({ "app": app }).to_string()),
+        None => Body::empty(),
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/users/{user}/window-sessions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(caller.clone())
+        .body(body)
+        .expect("request");
+    let response = host.oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The window session a host API answer made, with the CSRF token its
+/// `/api/auth/me` gives.
+async fn window_session(server: &TestServer, made: &Value, user_id: i64) -> Session {
+    let cookie = format!(
+        "{}={}",
+        made["cookie"].as_str().expect("cookie name"),
+        made["token"].as_str().expect("token")
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let (status, _, me) = server.request("GET", "/api/auth/me", None, headers).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    Session {
+        cookie,
+        csrf: me["csrfToken"].as_str().expect("csrf").to_string(),
+        user_id,
+    }
+}
+
+/// `POST /api/auth/window-consents` from the account's own session.
+async fn allow_window(
+    server: &TestServer,
+    session: &Session,
+    caller: &str,
+    app: &str,
+    password: &str,
+    code: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/auth/window-consents",
+            Some(json!({"caller": caller, "app": app, "password": password, "code": code})),
+            session.headers_with_csrf(),
+        )
+        .await;
+    (status, body)
+}
+
+async fn window_session_count(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE window_app IS NOT NULL")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+}
+
+/// A consent row written straight to the database, as if the account had
+/// given it: the host API must refuse what it may never open anyway.
+async fn force_consent(server: &TestServer, user: i64, caller: &str, app: &str) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO window_consents (user_id, caller, app_id, created_at) VALUES (?, ?, ?, 0)",
+    )
+    .bind(user)
+    .bind(caller)
+    .bind(app)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+}
+
 /// The calling app as the host API's token check leaves it: here Files'
 /// id, which every account may open unless a rule denies it.
 fn files_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
@@ -5877,10 +6011,11 @@ fn files_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
 }
 
 /// Audit: apphost/window-session-unbound-user
-/// A window session is only for an account that may open the app asking
-/// for it, and it signs in requests from the server itself only.
+/// No consent, no window session; a consent needs the password; consent
+/// for (RAST AI, File Station) opens nothing else; the sensitive apps never
+/// get a window session, even with a consent row in the database.
 #[tokio::test]
-async fn window_sessions_follow_the_app_grant_and_stay_on_the_server() {
+async fn window_sessions_open_only_with_consent_for_that_app() {
     let server = TestServer::start().await;
     server
         .create_user("admin", ADMIN_PASSWORD, Role::Admin)
@@ -5888,85 +6023,631 @@ async fn window_sessions_follow_the_app_grant_and_stay_on_the_server() {
     server.create_user("alice", USER_PASSWORD, Role::User).await;
     server.create_user("bob", USER_PASSWORD, Role::User).await;
     let admin = server.login("admin", ADMIN_PASSWORD).await;
-    let alice = server.user_id("alice").await;
-    let bob = server.user_id("bob").await;
-    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
-    let open = |app: std::sync::Arc<rast::apphost::App>, user: i64| {
-        let host = host.clone();
-        let request = Request::builder()
-            .method("POST")
-            .uri(format!("/v1/users/{user}/window-sessions"))
-            .extension(app)
-            .body(Body::empty())
-            .expect("request");
-        async move {
-            let response = host.oneshot(request).await.expect("response");
-            let status = response.status();
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            (
-                status,
-                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
-            )
-        }
-    };
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    allow_agent(&server, bob.user_id).await;
 
-    // bob may not open Files: no window session of it for him.
+    // The window's app must be named (host API 8).
+    let (status, body) = open_window(&server, &agent, alice.user_id, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // No consent: no session.
+    let (status, body) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+
+    // Without the right password: no consent.
+    for password in ["", "Not-Her-Password-1!"] {
+        let (status, body) = allow_window(&server, &alice, "agent", "files", password, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{password:?}: {body}");
+    }
+    let consents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM window_consents")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(consents, 0);
+    let (status, body) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The sensitive apps: no consent to give, and refused at creation even
+    // with a consent row; RAST AI itself and unknown apps too.
+    for app in SENSITIVE
+        .iter()
+        .copied()
+        .chain(["agent", "some-package-app"])
+    {
+        let (status, body) = allow_window(&server, &alice, "agent", app, USER_PASSWORD, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{app}: {body}");
+        force_consent(&server, alice.user_id, "agent", app).await;
+        force_consent(&server, admin.user_id, "agent", app).await;
+        for user in [alice.user_id, admin.user_id] {
+            let (status, body) = open_window(&server, &agent, user, Some(app)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{app} for {user}: {body}");
+        }
+    }
+    assert_eq!(window_session_count(&server).await, 0);
+
+    // Consent for (RAST AI, File Station) ...
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["consents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["caller"] == "agent" && c["app"] == "files"));
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["app"], "files");
+    // ... opens no Mail window ...
+    let (status, body) = open_window(&server, &agent, alice.user_id, Some("mail")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+    // ... and lets no other calling app open File Station.
+    let other_caller = files_app(&server);
+    let (status, body) = open_window(&server, &other_caller, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+    assert_eq!(window_session_count(&server).await, 1);
+
+    // An account that may not open File Station gives no consent for it and
+    // gets no window of it, whatever the database says.
     let (status, _, body) = server
         .request(
             "PUT",
-            &format!("/api/users/{bob}/access-rules"),
-            Some(json!({"folderRules": [], "appRules": [{"appId": "files", "rule": "none"}]})),
+            &format!("/api/users/{}/access-rules", bob.user_id),
+            Some(json!({"folderRules": [], "appRules": [
+                {"appId": "files", "rule": "none"},
+                {"appId": "agent", "rule": "allow"},
+            ]})),
             admin.headers_with_csrf(),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = open(files_app(&server), bob).await;
+    let (status, body) = allow_window(&server, &bob, "agent", "files", USER_PASSWORD, "").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    // An app for administrators opens no window for others.
-    let spec = serde_json::from_value(
-        json!({"id": "files", "window": {"entry": "index.js", "sdk": 1, "adminOnly": true}}),
-    )
-    .unwrap();
-    let admins_only =
-        rast::apphost::App::for_tests("files", spec, server.state.config.data_dir.join("apps/x"));
-    let (status, body) = open(admins_only, alice).await;
+    force_consent(&server, bob.user_id, "agent", "files").await;
+    let (status, body) = open_window(&server, &agent, bob.user_id, Some("files")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    let windows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_agent = ?")
-        .bind(rast::auth::session::WINDOW_SESSION_AGENT)
-        .fetch_one(&server.state.db)
-        .await
-        .unwrap();
-    assert_eq!(windows, 0);
+    assert_eq!(window_session_count(&server).await, 1);
+}
 
-    // alice may: her window session works on the server ...
-    let (status, made) = open(files_app(&server), alice).await;
+/// Audit: apphost/window-session-unbound-user
+/// A File Station window session reaches File Station and the few reads its
+/// window frame needs: every account, password, 2FA, session, terminal,
+/// update and package route answers 403. `/api/auth/me` gives it a CSRF
+/// token, which works on its allowed routes only, and CSRF and Origin still
+/// hold there. It signs in from this server only.
+#[tokio::test]
+async fn a_window_session_reaches_only_its_own_app() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
     assert_eq!(status, StatusCode::OK, "{made}");
-    let mut window = HeaderMap::new();
-    window.insert(
-        header::COOKIE,
-        format!(
-            "{}={}",
-            made["cookie"].as_str().unwrap(),
-            made["token"].as_str().unwrap()
-        )
-        .parse()
-        .unwrap(),
-    );
+    let window = window_session(&server, &made, alice.user_id).await;
+
     let (status, _, me) = server
-        .request("GET", "/api/auth/me", None, window.clone())
+        .request("GET", "/api/auth/me", None, window.headers())
         .await;
     assert_eq!(status, StatusCode::OK, "{me}");
-    // ... and nowhere else (a client behind the trusted proxy).
-    let mut outside = window.clone();
+    assert_eq!(me["window"], true);
+    assert_eq!(me["windowApp"], "files");
+    assert_eq!(me["permissions"]["apps"]["files"]["allowed"], true);
+    assert_eq!(me["permissions"]["apps"]["mail"]["allowed"], false);
+
+    // Its own app, with the CSRF token /api/auth/me gave.
+    let (status, _, body) = server
+        .request("GET", "/api/files/roots", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/from-the-window"})),
+            window.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // CSRF and Origin still hold on its own routes.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/no-token"})),
+            window.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let mut cross = window.headers_with_csrf();
+    cross.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/cross-site"})),
+            cross,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Other apps' routes and everything about the account: 403, with the
+    // valid CSRF token.
+    for (method, path, body) in [
+        ("GET", "/api/mail", None),
+        ("GET", "/api/mail/threads", None),
+        ("GET", "/api/monitor/snapshot", None),
+        ("GET", "/api/logs", None),
+        ("GET", "/api/users", None),
+        (
+            "POST",
+            "/api/users",
+            Some(json!({"username": "eve", "password": USER_PASSWORD})),
+        ),
+        ("GET", &format!("/api/users/{}", alice.user_id), None),
+        (
+            "POST",
+            "/api/auth/password",
+            Some(json!({"currentPassword": USER_PASSWORD, "newPassword": "Taken-Over-123!"})),
+        ),
+        ("GET", "/api/auth/2fa", None),
+        ("POST", "/api/auth/2fa/setup", None),
+        (
+            "POST",
+            "/api/auth/2fa/confirm",
+            Some(json!({"code": "000000"})),
+        ),
+        (
+            "POST",
+            "/api/auth/2fa/disable",
+            Some(json!({"password": USER_PASSWORD})),
+        ),
+        (
+            "POST",
+            "/api/auth/2fa/recovery-codes",
+            Some(json!({"password": USER_PASSWORD})),
+        ),
+        ("GET", "/api/auth/sessions", None),
+        ("DELETE", "/api/auth/sessions", None),
+        ("DELETE", "/api/auth/sessions/some-id", None),
+        ("GET", "/api/auth/window-consents", None),
+        (
+            "POST",
+            "/api/auth/window-consents",
+            Some(json!({"caller": "agent", "app": "mail", "password": USER_PASSWORD})),
+        ),
+        ("POST", "/api/auth/logout", None),
+        ("GET", "/api/terminal", None),
+        ("POST", "/api/terminal/setup", None),
+        ("GET", "/api/terminal/ws", None),
+        ("GET", "/api/system/update", None),
+        ("POST", "/api/system/update", None),
+        ("GET", "/api/packages", None),
+        ("POST", "/api/packages/check", None),
+        ("GET", "/api/settings", None),
+        ("GET", "/api/studio/projects", None),
+        ("PUT", "/api/appearance", Some(json!({"theme": "dark"}))),
+        ("GET", "/api/ai/chats", None),
+    ] {
+        let (status, _, answer) = server
+            .request(method, path, body, window.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    // ... and her password is unchanged.
+    server.login("alice", USER_PASSWORD).await;
+
+    // From anywhere but this server it signs nothing in.
+    let mut outside = window.headers();
     outside.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
     let (status, _, body) = server.request("GET", "/api/auth/me", None, outside).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     // The person's own sessions work from anywhere, as before.
-    let alice_session = server.login("alice", USER_PASSWORD).await;
-    let mut theirs = alice_session.headers();
+    let mut theirs = alice.headers();
     theirs.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
     let (status, _, body) = server.request("GET", "/api/auth/me", None, theirs).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// An administrator with 2FA gives a consent with the password and a 2FA
+/// code; the window session it opens still reaches no administration.
+#[tokio::test]
+async fn an_administrators_window_reaches_no_administration() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    let (status, _, setup) = server
+        .request(
+            "POST",
+            "/api/auth/2fa/setup",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let secret = rast::auth::totp::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+    let code = rast::auth::totp::code_for_step(&secret, (rast::db::now_secs() as u64) / 30);
+    let (status, _, confirmed) = server
+        .request(
+            "POST",
+            "/api/auth/2fa/confirm",
+            Some(json!({"code": code, "password": ADMIN_PASSWORD})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let recovery: Vec<String> = confirmed["recoveryCodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+
+    // Password alone, or with a wrong code: no consent.
+    for code in ["", "000000", "not-a-recovery-code"] {
+        let (status, body) =
+            allow_window(&server, &admin, "agent", "files", ADMIN_PASSWORD, code).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{code:?}: {body}");
+    }
+    let (status, body) = open_window(&server, &agent, admin.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Password and a 2FA code: consent.
+    let (status, body) = allow_window(
+        &server,
+        &admin,
+        "agent",
+        "files",
+        ADMIN_PASSWORD,
+        &recovery[0],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, made) = open_window(&server, &agent, admin.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let window = window_session(&server, &made, admin.user_id).await;
+
+    let (status, _, body) = server
+        .request("GET", "/api/files/roots", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (method, path) in [
+        ("GET", "/api/users"),
+        ("POST", "/api/users"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/groups"),
+        ("GET", "/api/shares"),
+        ("GET", "/api/backups"),
+        ("GET", "/api/apps"),
+        ("GET", "/api/mail/admin"),
+        ("GET", "/api/terminal"),
+        ("GET", "/api/packages"),
+        ("GET", "/api/system/update"),
+        ("GET", "/api/auth/sessions"),
+    ] {
+        let (status, _, answer) = server
+            .request(method, path, Some(json!({})), window.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    // Nor does any consent row open an administration window for them.
+    for app in SENSITIVE {
+        force_consent(&server, admin.user_id, "agent", app).await;
+        let (status, body) = open_window(&server, &agent, admin.user_id, Some(app)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{app}: {body}");
+    }
+}
+
+/// Read an SSE body until `want` shows up; `None` when the stream ended.
+async fn read_sse_until(
+    body: &mut Body,
+    want: &str,
+    within: std::time::Duration,
+) -> Option<String> {
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + within;
+    while !text.contains(want) {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    text.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => return None,
+            Err(_) => panic!("no {want:?} within {within:?}: {text}"),
+        }
+    }
+    Some(text)
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// A File Station window's event stream carries File Station's events of
+/// its account and nothing else: no other app's, no other account's.
+#[tokio::test]
+async fn a_window_event_stream_carries_its_own_app_only() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.user_id("bob").await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let window = window_session(&server, &made, alice.user_id).await;
+
+    let mut window_stream = open_sse(&server, &window).await;
+    let mut own_stream = open_sse(&server, &alice).await;
+    let second = std::time::Duration::from_secs(5);
+    read_sse_until(&mut window_stream, "event: hello", second)
+        .await
+        .expect("hello");
+    read_sse_until(&mut own_stream, "event: hello", second)
+        .await
+        .expect("hello");
+
+    let events = &server.state.events;
+    events.publish_user("mail.changed", alice.user_id, json!({"mark": "alice-mail"}));
+    events.publish_user(
+        "notification",
+        alice.user_id,
+        json!({"mark": "alice-notice"}),
+    );
+    events.publish_user(
+        "desktop.session",
+        alice.user_id,
+        json!({"mark": "alice-desktop"}),
+    );
+    events.publish_user("ai.chat", alice.user_id, json!({"mark": "alice-agent"}));
+    events.publish_user("file.changed", bob, json!({"mark": "bob-file"}));
+    events.publish("notice", json!({"mark": "everyone-notice"}));
+    events.publish_user("file.changed", alice.user_id, json!({"mark": "alice-file"}));
+
+    let window_text = read_sse_until(&mut window_stream, "alice-file", second)
+        .await
+        .expect("the window's own app event");
+    for other in [
+        "alice-mail",
+        "alice-notice",
+        "alice-desktop",
+        "alice-agent",
+        "bob-file",
+        "everyone-notice",
+    ] {
+        assert!(
+            !window_text.contains(other),
+            "{other} reached the window: {window_text}"
+        );
+    }
+    // Her own session hears them (the filter is the window's).
+    let own_text = read_sse_until(&mut own_stream, "alice-file", second)
+        .await
+        .expect("own stream");
+    assert!(own_text.contains("alice-mail"), "{own_text}");
+    assert!(own_text.contains("alice-desktop"), "{own_text}");
+}
+
+/// Audit: apphost/window-session-unbound-user
+/// Withdrawing the consent, a change of the account's role or its access to
+/// the app, or turning the account off ends the window session at once
+/// (its event stream too, without waiting for the 20-second check).
+#[tokio::test]
+async fn window_sessions_end_when_consent_role_access_or_account_change() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let id = alice.user_id;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, id).await;
+    let second = std::time::Duration::from_secs(5);
+    let open = || async {
+        let (status, made) = open_window(&server, &agent, id, Some("files")).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        window_session(&server, &made, id).await
+    };
+    let works = |window: &Session| {
+        let headers = window.headers();
+        let server = &server;
+        async move {
+            server
+                .request("GET", "/api/files/roots", None, headers)
+                .await
+                .0
+        }
+    };
+
+    // Withdrawing the consent.
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let window = open().await;
+    assert_eq!(works(&window).await, StatusCode::OK);
+    let mut stream = open_sse(&server, &window).await;
+    read_sse_until(&mut stream, "event: hello", second)
+        .await
+        .expect("hello");
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            "/api/auth/window-consents/agent/files",
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+    read_sse_until(&mut stream, "event: session.revoked", second)
+        .await
+        .expect("the stream hears it at once");
+    let (status, body) = open_window(&server, &agent, id, Some("files")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A change of her access to the app.
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let window = open().await;
+    let mut stream = open_sse(&server, &window).await;
+    read_sse_until(&mut stream, "event: hello", second)
+        .await
+        .expect("hello");
+    let rules = |rule: &str| {
+        json!({"folderRules": [], "appRules": [
+            {"appId": "files", "rule": rule},
+            {"appId": "agent", "rule": "allow"},
+        ]})
+    };
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{id}/access-rules"),
+            Some(rules("none")),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+    read_sse_until(&mut stream, "event: session.revoked", second)
+        .await
+        .expect("the stream hears it at once");
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{id}/access-rules"),
+            Some(json!({"folderRules": [], "appRules": [{"appId": "agent", "rule": "allow"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A change of her role.
+    let window = open().await;
+    assert_eq!(works(&window).await, StatusCode::OK);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{id}"),
+            Some(json!({"role": "admin"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{id}"),
+            Some(json!({"role": "user"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Turning the account off.
+    let window = open().await;
+    assert_eq!(works(&window).await, StatusCode::OK);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{id}"),
+            Some(json!({"active": false})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(works(&window).await, StatusCode::UNAUTHORIZED);
+
+    let open_windows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sessions WHERE window_app IS NOT NULL AND revoked_at IS NULL",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(open_windows, 0);
+}
+
+/// Audit: apphost/window-session-ttl-not-capped
+/// A window session ends 12 hours after it opened, however it is used.
+#[tokio::test]
+async fn window_sessions_last_twelve_hours_from_their_start() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let agent = agent_app(&server).await;
+    allow_agent(&server, alice.user_id).await;
+    let (status, body) = allow_window(&server, &alice, "agent", "files", USER_PASSWORD, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = rast::db::now_ms();
+    let (status, made) = open_window(&server, &agent, alice.user_id, Some("files")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let hour = 3_600_000;
+    let expires = made["expiresAt"].as_i64().unwrap();
+    assert!(
+        expires >= before + 12 * hour && expires <= rast::db::now_ms() + 12 * hour,
+        "{} h",
+        (expires - before) as f64 / hour as f64
+    );
+    let window = window_session(&server, &made, alice.user_id).await;
+    let session_id = made["sessionId"].as_str().unwrap().to_string();
+
+    // Used again an hour on, eleven hours later: the end stays where it was.
+    for hours_ago in [1, 11] {
+        sqlx::query(
+            "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = ? WHERE id = ?",
+        )
+        .bind(rast::db::now_ms() - hours_ago * hour)
+        .bind(rast::db::now_ms() - hours_ago * hour)
+        .bind(rast::db::now_ms() - hours_ago * hour + 12 * hour)
+        .bind(&session_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+        let stored: i64 = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        let (status, _, me) = server
+            .request("GET", "/api/auth/me", None, window.headers())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        assert_eq!(me["sessionExpiresAt"].as_i64(), Some(stored));
+        let after: i64 = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        assert_eq!(after, stored, "use moved the end of a window session");
+    }
+
+    // Twelve hours after it opened it is over, whatever expires_at says.
+    sqlx::query(
+        "UPDATE sessions SET created_at = ?, last_seen_at = ?, expires_at = ? WHERE id = ?",
+    )
+    .bind(rast::db::now_ms() - 12 * hour - 1000)
+    .bind(rast::db::now_ms() - 1000)
+    .bind(rast::db::now_ms() + 24 * hour)
+    .bind(&session_id)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    let (status, _, body) = server
+        .request("GET", "/api/auth/me", None, window.headers())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
 
 /// One SMTP client connection, read a reply at a time.
