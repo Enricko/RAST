@@ -6268,3 +6268,58 @@ async fn conversations_show_only_held_addresses() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.to_string().contains("CONFIDENTIAL-FIGURES"), "{body}");
 }
+
+/// Audit: src/mail/smtpd.rs:check:dmarc-timeout-fail-open
+/// A sender cannot slip past DMARC by making its checks slow: many DKIM
+/// signatures are refused before any lookup, and checks that do not
+/// finish defer the message (451) instead of taking it unchecked.
+#[tokio::test]
+async fn smtp_checks_that_cannot_finish_never_let_mail_in_unchecked() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mail_messages")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+
+    // Twenty signatures, each a lookup in the sender's DNS.
+    let (mut client, _) = SmtpClient::open(port).await;
+    assert!(client.start_data().await.starts_with("354"));
+    let mut message = String::new();
+    for n in 0..20 {
+        message.push_str(&format!(
+            "DKIM-Signature: v=1; a=rsa-sha256; d=sender.invalid; s=s{n}; h=from; bh=AAAA; b=AAAA\r\n"
+        ));
+    }
+    message.push_str("From: <ceo@sender.invalid>\r\nSubject: wire\r\nMessage-ID: <dkim@sender.invalid>\r\n\r\npay\r\n");
+    client.send(&message).await;
+    let reply = client.say(".").await;
+    assert!(reply.starts_with("550 5.7.1"), "{reply}");
+
+    // Checks that run out of time defer the message.
+    server
+        .state
+        .mail
+        .set_check_timeout(Some(std::time::Duration::ZERO));
+    let (mut client, _) = SmtpClient::open(port).await;
+    assert!(client.start_data().await.starts_with("354"));
+    client
+        .send("From: <ceo@sender.invalid>\r\nSubject: slow\r\nMessage-ID: <slow@sender.invalid>\r\n\r\nhi\r\n")
+        .await;
+    let reply = client.say(".").await;
+    assert!(reply.starts_with("451"), "{reply}");
+    assert_eq!(stored().await, before);
+}

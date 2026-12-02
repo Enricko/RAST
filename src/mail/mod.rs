@@ -85,6 +85,7 @@ struct RuntimeInner {
     resolver: OnceLock<Option<mail_auth::MessageAuthenticator>>,
     direct_override: Mutex<Option<(String, u16)>>,
     storage_reserve: Mutex<Option<u64>>,
+    check_timeout: Mutex<Option<std::time::Duration>>,
 }
 
 impl Runtime {
@@ -152,6 +153,24 @@ impl Runtime {
             .storage_reserve
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = bytes;
+    }
+
+    /// Tests: how long the SMTP server's sender checks may take
+    /// (`smtpd::CHECK_TIMEOUT` otherwise).
+    pub fn set_check_timeout(&self, timeout: Option<std::time::Duration>) {
+        *self
+            .inner
+            .check_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
+    }
+
+    pub(crate) fn check_timeout(&self) -> Option<std::time::Duration> {
+        *self
+            .inner
+            .check_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn storage_reserve(&self) -> u64 {
