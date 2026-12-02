@@ -590,10 +590,10 @@ async fn window_session_open(
     }
     if !window::consented(&state.db, user.id, &app.app_id, &target).await? {
         let message = format!(
-            "{} has not allowed {} to open {} windows as them: Control Panel → Profile → Apps that open windows as you",
-            user.username,
+            "{} opens {} windows as {} once allowed in Control Panel → Profile → Apps that open windows as you",
             access::app_label(&app.app_id),
             access::app_label(&target),
+            user.username,
         );
         return Ok((
             axum::http::StatusCode::FORBIDDEN,
