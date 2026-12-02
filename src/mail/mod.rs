@@ -27,6 +27,7 @@ pub mod fetch;
 pub mod hooks;
 pub mod inbound;
 pub mod outbox;
+pub mod safe_html;
 pub mod send;
 pub mod smtpd;
 pub mod store;

@@ -5578,3 +5578,111 @@ async fn shared_mailbox_drafts_stay_with_their_author() {
     assert_eq!(body["messages"][0]["folder"], "drafts");
     assert_eq!(body["messages"][0]["draft"]["text"], "half");
 }
+
+/// Audit: frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address
+/// A draft keeps its HTML only when it is plain formatting the compose editor
+/// can show inertly; anything else is kept as text alone.
+#[tokio::test]
+async fn mail_drafts_keep_only_inert_html() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let dev = mail_with_shared_address(&server, &admin, &[alice.user_id]).await;
+
+    let save = |html: &'static str, draft: Option<i64>| {
+        let mut body = json!({"from": dev, "to": ["x@example.com"], "subject": "Plan", "text": "half", "html": html});
+        if let Some(id) = draft {
+            body["draftId"] = json!(id);
+        }
+        body
+    };
+    let stored = |id: i64| {
+        let pool = server.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT draft_json FROM mail_messages WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The audit's chain: a srcdoc frame that loads a same-origin script.
+    let planted = "<p>half</p><iframe srcdoc=\"<script src=/api/mail/messages/1/attachments/0></script>\"></iframe>";
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(save(planted, None)),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
+        .bind(draft)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let opened = || async {
+        let (status, _, body) = server
+            .request(
+                "GET",
+                &format!("/api/mail/threads/{thread}?folder=drafts"),
+                None,
+                alice.headers(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["messages"][0]["draft"].clone()
+    };
+    let body = opened().await;
+    assert!(body.is_object(), "{body}");
+    let html = body["html"].as_str().unwrap_or_default();
+    assert!(
+        !html.contains("iframe") && !html.contains("srcdoc"),
+        "{body}"
+    );
+    assert_eq!(body["text"], "half", "{body}");
+    assert!(!stored(draft).await.contains("srcdoc"));
+
+    // Updating a draft is checked the same way.
+    for planted in [
+        "<img src=x onerror=alert(1)>",
+        "<a href=\"jav&#x61;script:alert(1)\">x</a>",
+        "<span style=\"position:fixed;inset:0\">cover</span>",
+    ] {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/mail/drafts",
+                Some(save(planted, Some(draft))),
+                alice.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = opened().await;
+        assert_eq!(
+            body["html"].as_str().unwrap_or_default(),
+            "",
+            "{planted}: {body}"
+        );
+    }
+
+    // The editor's own formatting stays.
+    let own = "<div>half <b>bold</b> <a href=\"https://example.com\">link</a></div>";
+    server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(save(own, Some(draft))),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    let body = opened().await;
+    assert_eq!(body["html"], own, "{body}");
+}
