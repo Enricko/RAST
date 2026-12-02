@@ -411,6 +411,8 @@ async fn converse<S: AsyncRead + AsyncWrite + Unpin>(
                     "503 5.5.1 Send MAIL first".to_string()
                 } else if session.recipients.is_empty() {
                     "554 5.5.1 No valid recipients".to_string()
+                } else if !super::has_room(state, super::MAX_MESSAGE as u64) {
+                    "452 4.3.1 Insufficient system storage, try again later".to_string()
                 } else if let Ok(slot) = context.data_slots.clone().try_acquire_owned() {
                     if reply(reader, "354 End data with <CR><LF>.<CR><LF>")
                         .await

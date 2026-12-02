@@ -6075,3 +6075,76 @@ async fn smtp_messages_arriving_at_once_are_bounded() {
         .await;
     assert!(extra.say(".").await.starts_with("250"));
 }
+
+/// Audit: src/mail/smtpd.rs:serve:data-buffer-aggregate-exhaustion
+/// (storage half). Anonymous mail never fills the data directory's disk:
+/// short of the reserve, SMTP says "try again later" before DATA and the
+/// other ways in store nothing.
+#[tokio::test]
+async fn mail_is_not_stored_when_the_disk_is_short_of_room() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/server",
+            Some(json!({"receive": true, "port": 0, "bind": "127.0.0.1", "hostname": "mail.lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let port = body["server"]["status"]["port"].as_u64().unwrap() as u16;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/inbound/secret",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mail_messages")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+
+    // No file system has this much free.
+    server.state.mail.set_storage_reserve(Some(u64::MAX / 4));
+    let (mut client, _) = SmtpClient::open(port).await;
+    let reply = client.start_data().await;
+    assert!(reply.starts_with("452 4.3.1"), "{reply}");
+    let raw = b"From: Sari <sari@example.com>\r\nTo: dana@lufria.tech\r\nSubject: Full\r\nMessage-ID: <full-1@example.com>\r\n\r\nhi\r\n";
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dana@lufria.tech",
+        raw,
+    )
+    .await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert_eq!(stored().await, before);
+
+    // With room again, mail comes in.
+    server.state.mail.set_storage_reserve(None);
+    let reply = client.say("DATA").await;
+    assert!(reply.starts_with("354"), "{reply}");
+    client
+        .send("Subject: room\r\nMessage-ID: <room@sender.invalid>\r\n\r\nbody\r\n")
+        .await;
+    assert!(client.say(".").await.starts_with("250"));
+    let (status, body) = post_inbound(
+        &server,
+        &secret,
+        "sari@example.com",
+        "dana@lufria.tech",
+        raw,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored().await, before + 2);
+}

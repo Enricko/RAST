@@ -573,6 +573,11 @@ async fn thread_of(pool: &SqlitePool, address_id: i64, parsed: &Parsed) -> AppRe
 
 /// Write a raw message under `<data_dir>/mail/<address>/<yyyymm>/`.
 async fn write_file(state: &AppState, address_id: i64, raw: &[u8]) -> AppResult<String> {
+    if !super::has_room(state, raw.len() as u64) {
+        return Err(AppError::unavailable(
+            "the server is short of disk space: mail is not stored until there is room",
+        ));
+    }
     let month = chrono::Utc::now().format("%Y%m").to_string();
     let relative = format!("{address_id}/{month}/{}.eml", uuid::Uuid::new_v4().simple());
     let path = super::root(state).join(&relative);
