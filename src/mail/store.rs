@@ -142,13 +142,23 @@ pub fn snippet(text: &str) -> String {
     out.chars().take(SNIPPET).collect()
 }
 
+/// The value of the topmost `name` header: the newest one, added by the
+/// last receiving server. (`Message::header_raw` gives the bottom-most,
+/// which the sender can write.)
+fn topmost_header<'a>(message: &'a mail_parser::Message<'a>, name: &str) -> Option<&'a str> {
+    message
+        .headers_raw()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
 /// The DMARC verdict of the newest Authentication-Results header (the one
 /// the last receiving server added): "pass", "fail" or "".
 pub fn top_auth_verdict(raw: &[u8]) -> String {
     let Some(message) = MessageParser::default().parse_headers(raw) else {
         return String::new();
     };
-    let Some(value) = message.header_raw("Authentication-Results") else {
+    let Some(value) = topmost_header(&message, "Authentication-Results") else {
         return String::new();
     };
     let value = value.to_ascii_lowercase();
@@ -320,8 +330,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
             inline,
         });
     }
-    let auth = message
-        .header_raw("Authentication-Results")
+    let auth = topmost_header(&message, "Authentication-Results")
         .filter(|value| value.contains("mx.cloudflare.net"))
         .map(|value| {
             let value = value.to_ascii_lowercase();
@@ -1121,6 +1130,20 @@ pub fn attachment(raw: &[u8], index: u32) -> Option<(String, String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit: mail.auth-results.bottom-most-header-wins
+    /// The receiving server's Authentication-Results (topmost) decides, not
+    /// one the sender wrote further down.
+    #[test]
+    fn the_newest_authentication_results_decides() {
+        let raw =
+            b"Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=bank.example\r\n\
+Received: from evil.example\r\n\
+Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=bank.example\r\n\
+From: <ceo@bank.example>\r\nSubject: x\r\n\r\nbody\r\n";
+        assert_eq!(top_auth_verdict(raw), "fail");
+        assert_eq!(parse(raw).auth, "fail");
+    }
 
     const SAMPLE: &str = "Message-ID: <abc@example.com>\r\n\
 In-Reply-To: <first@lufria.tech>\r\n\
