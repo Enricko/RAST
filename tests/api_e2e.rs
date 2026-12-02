@@ -6527,3 +6527,47 @@ async fn host_api_bytes_never_follow_a_swapped_link() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, b"alice's own text");
 }
+
+/// Audit: storage/shares/create-reuses-live-container
+/// A new shared folder never takes the folder of a live one: renaming
+/// "Team" to "Old Team" and creating a new "Team" gives the new share its
+/// own, empty folder, so the new members never see the old share's files.
+#[tokio::test]
+async fn a_new_share_never_takes_a_live_shares_folder() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let team = create_share(&server, &admin, "Team").await;
+    let team_id = team["id"].as_str().unwrap().to_string();
+    let container = |id: String| {
+        let server = &server;
+        async move {
+            let path: String = sqlx::query_scalar("SELECT container_path FROM shares WHERE id = ?")
+                .bind(id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+            server.state.storage.shared_container_dir(&path)
+        }
+    };
+    let old_dir = container(team_id.clone()).await;
+    std::fs::write(old_dir.join("salaries.txt"), b"private").unwrap();
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/shares/{team_id}"),
+            Some(json!({"name": "Old Team"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new_team = create_share(&server, &admin, "Team").await;
+    let new_dir = container(new_team["id"].as_str().unwrap().to_string()).await;
+    assert_ne!(new_dir, old_dir);
+    assert!(!new_dir.join("salaries.txt").exists());
+    assert!(old_dir.join("salaries.txt").exists());
+    assert_eq!(new_team["name"], "Team");
+}
