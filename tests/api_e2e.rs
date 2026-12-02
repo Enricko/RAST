@@ -6357,3 +6357,100 @@ async fn password_change_guesses_are_limited() {
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
 }
+
+/// Audit: src/api/studio.rs:handle_deployed:owner-deactivation-not-revoked
+/// A Studio project runs and is served only while its owner is an active
+/// administrator: demoting or deactivating the owner stops and undeploys
+/// it, and a project whose owner lost those rights any other way is not
+/// served.
+#[tokio::test]
+async fn studio_apps_end_with_their_owners_rights() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("ops", ADMIN_PASSWORD, Role::Admin).await;
+    server.create_user("dev", ADMIN_PASSWORD, Role::Admin).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let deploy = |owner: &'static str| {
+        let server = &server;
+        async move {
+            let session = server.login(owner, ADMIN_PASSWORD).await;
+            let site = server.state.storage.homes_root.join(owner).join("site");
+            std::fs::create_dir_all(&site).unwrap();
+            std::fs::write(site.join("index.html"), format!("<p>{owner} app</p>")).unwrap();
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    "/api/studio/projects",
+                    Some(json!({"name": owner, "folder": "/site", "mode": "static"})),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let id = body["project"]["id"].as_str().unwrap().to_string();
+            let (status, _, body) = server
+                .request(
+                    "PATCH",
+                    &format!("/api/studio/projects/{id}"),
+                    Some(json!({"visibility": "public"})),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, _, body) = server
+                .request(
+                    "POST",
+                    &format!("/api/studio/projects/{id}/deploy"),
+                    None,
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let slug: String = sqlx::query_scalar("SELECT slug FROM sandbox_projects WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+            let (status, _, body) = server
+                .request("GET", &format!("/app/{slug}/"), None, HeaderMap::new())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            (id, slug)
+        }
+    };
+    let (ops_project, ops_slug) = deploy("ops").await;
+    let (_, dev_slug) = deploy("dev").await;
+
+    // Demoted in Control Panel: stopped and undeployed.
+    let ops = server.user_id("ops").await;
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/users/{ops}"),
+            Some(json!({"role": "user"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = server
+        .request("GET", &format!("/app/{ops_slug}/"), None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let deployed: bool = sqlx::query_scalar("SELECT deployed FROM sandbox_projects WHERE id = ?")
+        .bind(&ops_project)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert!(!deployed);
+
+    // Rights lost another way (an older RAST, the CLI): not served either.
+    sqlx::query("UPDATE users SET active = 0 WHERE username = 'dev'")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, _, _) = server
+        .request("GET", &format!("/app/{dev_slug}/"), None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
