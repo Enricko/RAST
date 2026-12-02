@@ -205,7 +205,7 @@ async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Js
     }
     let addresses = mail::holdings(&state.db, user.id).await?;
     let ids: Vec<i64> = addresses.iter().map(|a| a.id).collect();
-    let counts = store::counts(&state.db, &ids).await?;
+    let counts = store::counts(&state.db, user.id, &ids).await?;
     let mut list = Vec::new();
     for address in &addresses {
         list.push(json!({
@@ -304,7 +304,7 @@ async fn thread(
     Query(query): Query<ThreadQuery>,
 ) -> AppResult<Json<Value>> {
     let view = view_of(query.folder.as_deref())?;
-    let rows = store::thread(&state.db, id, view).await?;
+    let rows = store::thread(&state.db, id, view, user.id).await?;
     let first = rows
         .first()
         .ok_or(AppError::NotFound("conversation not found"))?;
@@ -355,7 +355,7 @@ async fn action(
     let view = view_of(body.folder.as_deref())?;
     let mut rows = Vec::new();
     for id in body.thread_ids.iter().take(500) {
-        rows.extend(store::thread(&state.db, *id, view).await?);
+        rows.extend(store::thread(&state.db, *id, view, user.id).await?);
     }
     for id in body.ids.iter().take(500) {
         if let Some(row) = store::row(&state.db, *id).await? {
@@ -367,7 +367,7 @@ async fn action(
         .into_iter()
         .map(|a| a.id)
         .collect();
-    rows.retain(|row| held.contains(&row.address_id));
+    rows.retain(|row| held.contains(&row.address_id) && row.visible_to(user.id));
     rows.sort_by_key(|row| row.id);
     rows.dedup_by_key(|row| row.id);
     if rows.is_empty() {

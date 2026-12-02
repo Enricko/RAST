@@ -5404,3 +5404,177 @@ async fn control_panel_is_always_available_to_users_with_restricted_endpoints() 
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Security audit regressions (security-audit-skill/RAST/run-1)
+// ---------------------------------------------------------------------------
+
+/// Mail on `lufria.tech` with `dev@` shared by `holders` (through a group).
+/// Returns the shared address's id.
+async fn mail_with_shared_address(server: &TestServer, admin: &Session, holders: &[i64]) -> i64 {
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/domain",
+            Some(json!({"domain": "lufria.tech"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO groups (name, description, created_at, updated_at) VALUES ('DEV', '', 0, 0) RETURNING id",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    for holder in holders {
+        sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES (?, ?, 0)")
+            .bind(group)
+            .bind(holder)
+            .execute(&server.state.db)
+            .await
+            .unwrap();
+    }
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/admin/addresses",
+            Some(json!({"localPart": "dev", "members": [{"kind": "group", "id": group}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::query_scalar("SELECT id FROM mail_addresses WHERE address = 'dev@lufria.tech'")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+}
+
+/// frontend/src/apps/mail/compose.ts:editor-innerHTML:draft-html-from-shared-address
+/// — a draft is its author's alone, also in a shared mailbox.
+#[tokio::test]
+async fn shared_mailbox_drafts_stay_with_their_author() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let dev = mail_with_shared_address(&server, &admin, &[alice.user_id, bob.user_id]).await;
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": dev, "to": ["x@example.com"], "subject": "Plan", "text": "half", "html": "<p>half</p>"})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft = body["id"].as_i64().unwrap();
+    let thread: i64 = sqlx::query_scalar("SELECT thread_id FROM mail_messages WHERE id = ?")
+        .bind(draft)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+
+    // The author sees it.
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads?box={dev}&folder=drafts"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 1, "{body}");
+
+    // The other holder of dev@ never does: not listed, counted, opened,
+    // changed, thrown away or moved.
+    let (_, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads?box={dev}&folder=drafts"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(body["total"], 0, "{body}");
+    let (_, _, body) = server
+        .request("GET", "/api/mail", None, bob.headers())
+        .await;
+    let counted = body["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == dev)
+        .map(|a| a["counts"]["drafts"].clone())
+        .unwrap_or(Value::Null);
+    assert!(counted.is_null() || counted == 0, "{body}");
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=drafts"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/mail/messages/{draft}"),
+            None,
+            bob.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/mail/drafts",
+            Some(json!({"from": dev, "draftId": draft, "subject": "Plan", "text": "bob was here"})),
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/mail/drafts/{draft}"),
+            None,
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for body in [
+        json!({"ids": [draft], "action": "trash"}),
+        json!({"threadIds": [thread], "folder": "drafts", "action": "trash"}),
+    ] {
+        let (status, _, _) = server
+            .request(
+                "POST",
+                "/api/mail/messages/action",
+                Some(body),
+                bob.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // The draft is untouched.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            &format!("/api/mail/threads/{thread}?folder=drafts"),
+            None,
+            alice.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"][0]["folder"], "drafts");
+    assert_eq!(body["messages"][0]["draft"]["text"], "half");
+}
