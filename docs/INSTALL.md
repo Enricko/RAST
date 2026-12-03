@@ -42,8 +42,8 @@ sudo sh install.sh
 Pin an exact release:
 
 ```bash
-curl -fsSL https://github.com/Enricko/rast/releases/download/v0.1.0/install.sh \
-  | sudo sh -s -- --version 0.1.0
+curl -fsSL https://github.com/Enricko/rast/releases/download/v0.12.0/install.sh \
+  | sudo sh -s -- --version 0.12.0
 ```
 
 Preview without changing the system (downloads the binary and verifies its
@@ -158,7 +158,7 @@ installer keeps the fail-closed hooks for operators who manage their own keys:
 ```bash
 RAST_REQUIRE_SIGNATURE=minisign \
 RAST_MINISIGN_PUBKEY=/etc/rast/minisign.pub \
-  sh install.sh --version 0.2.0
+  sh install.sh --version 0.12.0
 ```
 
 `RAST_REQUIRE_SIGNATURE` (minisign/cosign) and
@@ -171,17 +171,17 @@ The installer downloads from the GitHub release base by default. For an
 internal mirror, replicate the release layout and point the installer at it:
 
 ```text
-/srv/rast-mirror/v0.1.0/rast-linux-x86_64
-/srv/rast-mirror/v0.1.0/rast-linux-aarch64
-/srv/rast-mirror/v0.1.0/SHA256SUMS
-/srv/rast-mirror/v0.1.0/install.sh
-/srv/rast-mirror/v0.1.0/uninstall.sh
-/srv/rast-mirror/v0.1.0/rast.toml.example
+/srv/rast-mirror/v0.12.0/rast-linux-x86_64
+/srv/rast-mirror/v0.12.0/rast-linux-aarch64
+/srv/rast-mirror/v0.12.0/SHA256SUMS
+/srv/rast-mirror/v0.12.0/install.sh
+/srv/rast-mirror/v0.12.0/uninstall.sh
+/srv/rast-mirror/v0.12.0/rast.toml.example
 ```
 
 ```bash
 # explicit version is required with a custom base
-RAST_VERSION=0.1.0 \
+RAST_VERSION=0.12.0 \
 RAST_RELEASE_BASE_URL=https://mirror.example.com/rast-mirror \
   sudo sh install.sh
 ```
@@ -396,7 +396,7 @@ installation, add that drop-in yourself or set the variable in
 sudo systemctl enable --now docker
 
 # 2. Install/enable the worker and Docker integration.
-sudo RAST_VERSION=0.1.0 sh install.sh --docker --enable-worker
+sudo RAST_VERSION=0.12.0 sh install.sh --docker --enable-worker
 #    (or edit /etc/rast/rast.toml: docker_enabled = true, then restart)
 
 # 3. Verify.
@@ -431,7 +431,7 @@ Set `docker_enabled = true` in `/etc/rast/rast.toml` and restart
 1. Download the release assets, verify the checksum and inspect the files:
 
    ```bash
-   version=0.2.0
+   version=0.12.0
    base="https://github.com/Enricko/rast/releases/download/v${version}"
    curl -fsSLO "$base/rast-linux-x86_64"
    curl -fsSLO "$base/SHA256SUMS"
@@ -492,7 +492,7 @@ Re-run the installer of the newer release, or use the CLI:
 ```bash
 sudo rast update --check          # show if a newer release exists
 sudo rast update                  # download, verify, back up DB, replace, restart
-sudo rast update --version 0.1.0  # install a specific release
+sudo rast update --version 0.12.0  # install a specific release
 ```
 
 `rast update` verifies the release checksum, saves a database backup, keeps the
