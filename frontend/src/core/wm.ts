@@ -48,6 +48,11 @@ export interface WindowHandle {
   contentEl: HTMLElement;
   setTitle(title: string): void;
   setIcon(name: string): void;
+  /**
+   * Controls of the app's own in the title bar, after its icon (e.g. a web
+   * page window's AutoSave switch); null takes them away.
+   */
+  setTitleTools?(tools: HTMLElement | null): void;
   close(): void;
   minimize(): void;
   toggleMaximize(): void;
@@ -66,6 +71,8 @@ interface WindowRecord {
   titlebar: HTMLElement;
   titleEl: HTMLElement;
   iconEl: HTMLElement;
+  /** The app's own controls in the title bar (`setTitleTools`). */
+  toolsEl: HTMLElement;
   contentEl: HTMLElement;
   minimized: boolean;
   maximized: boolean;
@@ -165,10 +172,12 @@ export class WindowManager {
     const iconEl = h("span", { class: "win-icon", dataset: { app: app.id } });
     iconEl.appendChild(appIconSvg(app.id, app.icon, 16));
     const titleEl = h("span", { class: "win-title" }, app.name);
+    const toolsEl = h("div", { class: "win-tools", hidden: true });
     const titlebar = h(
       "header",
       { class: "win-titlebar" },
       iconEl,
+      toolsEl,
       titleEl,
       h(
         "div",
@@ -194,6 +203,7 @@ export class WindowManager {
       titlebar,
       titleEl,
       iconEl,
+      toolsEl,
       contentEl,
       minimized: false,
       maximized: false,
@@ -228,7 +238,7 @@ export class WindowManager {
     record.cleanup.push(this.attachDrag(record));
     record.cleanup.push(this.attachResize(record, app));
     titlebar.addEventListener("dblclick", (event) => {
-      if ((event.target as HTMLElement).closest(".win-control")) return;
+      if ((event.target as HTMLElement).closest(".win-control, .win-tools")) return;
       this.toggleMaximize(id);
     });
     el.addEventListener("pointerdown", () => this.focus(id), { capture: true });
@@ -339,6 +349,10 @@ export class WindowManager {
         record.iconEl.replaceChildren(iconSvg(name, 18));
         record.appIcon = name;
         manager.emitChange();
+      },
+      setTitleTools(tools: HTMLElement | null) {
+        record.toolsEl.replaceChildren(...(tools ? [tools] : []));
+        record.toolsEl.hidden = !tools;
       },
       close() {
         manager.close(record.id);
@@ -802,7 +816,7 @@ export class WindowManager {
 
     const onPointerDown = (event: PointerEvent) => {
       if (this.isMobile || record.maximized) return;
-      if ((event.target as HTMLElement).closest(".win-control")) return;
+      if ((event.target as HTMLElement).closest(".win-control, .win-tools")) return;
       if (event.button !== 0) return;
       dragging = true;
       moved = false;

@@ -67,7 +67,9 @@ an `app` section; the `runtime` section is optional:
   `engine.execute {command: "file.save"}` (WordCraft), else `ui.state` and
   `ui.command {id: "file.save"}` (PdfCraft); an app without a `file.save`
   command saves when the person says. A new document's first Save asks
-  for a folder, as before.
+  for a folder, as before. Such an app's window shows an AutoSave switch
+  in its title bar (`WindowHandle.setTitleTools`); the window saves the
+  person's choice with its state (`{path, autosave: false}`).
   The page opens as `<page>?control`, the contract's opt-in for that API
   (PdfCraft and FigCraft put `window.<app>` on the page only then; a page
   that knows no such flag ignores it).

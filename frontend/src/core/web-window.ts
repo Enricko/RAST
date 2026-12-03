@@ -26,6 +26,7 @@ import { baseName, joinPath, parentPath } from "../apps/files/types";
 import { pickDestination, pickFiles } from "../apps/files/picker";
 import { AppLifecycle } from "../components/lifecycle";
 import type { AppContext, AppInstance } from "./app";
+import { switchControl } from "./components";
 import { h } from "./dom";
 import { appIconSvg } from "./icons";
 import { confirmDialog, errorMessage } from "./ui";
@@ -110,6 +111,21 @@ interface WebWindow {
 function pathOf(params: unknown): string | null {
   const path = (params as { path?: unknown } | null | undefined)?.path;
   return typeof path === "string" && path.startsWith("/") && path.length > 1 ? path : null;
+}
+
+/** The window's AutoSave as its saved state says (`{autosave: false}`: off; null: not said). */
+export function autosaveOf(params: unknown): boolean | null {
+  const autosave = (params as { autosave?: unknown } | null | undefined)?.autosave;
+  return typeof autosave === "boolean" ? autosave : null;
+}
+
+/** The AutoSave a new window of the app starts with: the account's last choice in this browser, else on. */
+function autosaveDefault(key: string): boolean {
+  try {
+    return globalThis.localStorage?.getItem(key) !== "off";
+  } catch {
+    return true;
+  }
 }
 
 /** A response's bytes, saying how many came so far. */
@@ -204,6 +220,28 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   let autosaveBusy = false;
   /** When the app's changes began to wait for a save (0: none waits). */
   let dirtySince = 0;
+  /** AutoSave, the switch in the title bar: the window's own, and the account's last choice for new windows. */
+  const autosaveKey = `rast.autosave.${ctx.store.get().user?.id ?? 0}.${window.appId}`;
+  let autosaveOn = autosaveOf(ctx.params) ?? autosaveDefault(autosaveKey);
+  const autosaveSwitch = switchControl({
+    label: "AutoSave",
+    checked: autosaveOn,
+    onChange: (on) => {
+      autosaveOn = on;
+      try {
+        globalThis.localStorage?.setItem(autosaveKey, on ? "on" : "off");
+      } catch {
+        // A browser without storage: this window keeps it.
+      }
+      saveWindowState();
+      if (on) void autosave();
+    },
+  });
+  autosaveSwitch.el.title = "Saves the document by itself a moment after each change (a new document after its first Save)";
+  /** The window's place, for the desktop to open it again: its file and AutoSave. */
+  const saveWindowState = (file: string | null = path) => {
+    ctx.saveState({ ...(file ? { path: file } : {}), ...(autosaveOn ? {} : { autosave: false }) });
+  };
   /** The chat whose work this window has open (`rast.open`, `rast.openFile`). */
   let holder: string | null = null;
   /** A document RAST AI handed over unsaved: the app takes it as saved. */
@@ -348,7 +386,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       holder = null;
       // A Save of this document by its name writes it, also once another is in front.
       picked.set(name, next);
-      ctx.saveState({ path });
+      saveWindowState();
       showTitle();
       // The app reads it in its next frames.
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -437,7 +475,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         holder = null;
         unsavedCopy = false;
         path = first.path;
-        ctx.saveState({ path });
+        saveWindowState();
         showTitle();
       }
     }
@@ -548,7 +586,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       // A download is a copy: the window's document stays what it was.
       if (!save.download && (own || save.saveAs || !path)) {
         path = target;
-        ctx.saveState({ path });
+        saveWindowState();
       }
     }
     showTitle();
@@ -617,7 +655,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
    * RAST AI's calls and copies go first.
    */
   async function autosave(): Promise<void> {
-    if (autosaveBusy || lifecycle.signal.aborted || (!dirty && !unsavedCopy)) return;
+    if (!autosaveOn || autosaveBusy || lifecycle.signal.aborted || (!dirty && !unsavedCopy)) return;
     if (working > 0 || copying || autoSaving || !bridge.takesDocumentsNow) return;
     const now = Date.now();
     const rested = now - lastActivity >= AUTOSAVE_IDLE_MS && now - workEnded >= AUTOSAVE_IDLE_MS;
@@ -651,7 +689,23 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       }
     }
   }
-  lifecycle.setInterval(() => void autosave(), AUTOSAVE_EVERY_MS);
+  /** An app that saves through its page command API shows AutoSave in the title bar. */
+  async function offerAutosave(): Promise<void> {
+    if (saveWay !== undefined || autosaveBusy || !bridge.takesDocumentsNow) return;
+    autosaveBusy = true;
+    try {
+      if (!(await bridge.takesCommands(AUTOSAVE_EVERY_MS))) return;
+      saveWay = await findSaveWay();
+    } finally {
+      autosaveBusy = false;
+    }
+    if (saveWay) ctx.window.setTitleTools?.(autosaveSwitch.el);
+  }
+  lifecycle.setInterval(() => {
+    if (saveWay === undefined) void offerAutosave();
+    else void autosave();
+  }, AUTOSAVE_EVERY_MS);
+  lifecycle.add(() => ctx.window.setTitleTools?.(null));
 
   /** The id of the app's document in front (undefined: not known). */
   async function activeDocument(): Promise<unknown> {
@@ -733,7 +787,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         unsavedCopy = params.unsaved === true;
         holder = holderOf();
         if (target) picked.set(name, target);
-        ctx.saveState(target ? { path: target } : {});
+        saveWindowState(target);
         showTitle();
         // The app reads it in its next frames.
         await new Promise((resolve) => setTimeout(resolve, 400));

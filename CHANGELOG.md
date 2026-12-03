@@ -15,7 +15,10 @@ this file by `scripts/changelog-section.sh`.
   from your files, or saved once) saves itself about 2 seconds after you
   stop typing, and every 30 seconds while you keep going, your own edits
   and RAST AI's alike. The window's unsaved mark (•) goes once it is saved.
-  A new document's first Save still asks where it goes.
+  A new document's first Save still asks where it goes. An **AutoSave**
+  switch in the window's title bar turns it off and on; the window keeps
+  its choice (also after a reload), and a new window of the app starts
+  with your last choice in that browser.
 
 - Web page windows (the Craft apps from App Center, and any web page app)
   work with your RAST files: the app's own **Open** chooses from File

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CodedError, conditionMet, readStep, runRequest, takeRequest, type WindowRequest } from "../src/shell/desktop-requests";
 import { PAGE_ID } from "../src/core/page-id";
-import { fromBase64, numberedName, readDocuments, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
+import { autosaveOf, fromBase64, numberedName, readDocuments, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
 
 function windowOf(log: string[], fail: Record<string, Error> = {}): WindowRequest {
   return async (app, method, params, window) => {
@@ -191,4 +191,12 @@ test("the app's documents are read from WordCraft's and PdfCraft's lists", () =>
   ]);
   assert.deepEqual(readDocuments({ documents: "none" }), []);
   assert.deepEqual(readDocuments(null), []);
+});
+
+test("a window's AutoSave comes back with it", () => {
+  assert.equal(autosaveOf({ path: "/Docs/Report.docx", autosave: false }), false);
+  assert.equal(autosaveOf({ autosave: true }), true);
+  assert.equal(autosaveOf({ path: "/Docs/Report.docx" }), null);
+  assert.equal(autosaveOf(null), null);
+  assert.equal(autosaveOf({ autosave: "no" }), null);
 });
