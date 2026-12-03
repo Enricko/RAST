@@ -40,6 +40,7 @@ import {
   type WebPickedFile,
   type WebSave,
 } from "./web-bridge";
+import { appFonts, fontBytes } from "./app-fonts";
 import { frameName, WebAppStorage } from "./web-storage";
 
 /** What a web page window's frame may do (the server's policy says the same). */
@@ -73,6 +74,10 @@ const AUTOSAVE_IDLE_MS = 2_000;
 const AUTOSAVE_MAX_MS = 30_000;
 /** How often the window looks whether a change waits to be saved. */
 const AUTOSAVE_EVERY_MS = 1_000;
+/** How often the window looks for an open document to give RAST's fonts to. */
+const FONTS_EVERY_MS = 3_000;
+/** While RAST fetches its fonts, how often the window looks for more. */
+const FONTS_AGAIN_MS = 60_000;
 
 /** How an app lists its documents and saves the one in front (its page command API). */
 interface SaveWay {
@@ -321,6 +326,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       storage: (request) => storage.handle(request),
       pick: (request) => choose(request),
       fetch: (url) => appFile(url),
+      fonts: () => appFonts(ctx.api).then(({ fonts }) => fonts),
+      font: (file) => fontBytes(ctx.api, file, lifecycle.signal),
       activity: () => {
         lastActivity = Date.now();
         activities += 1;
@@ -701,9 +708,49 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     }
     if (saveWay) ctx.window.setTitleTools?.(autosaveSwitch.el);
   }
+  /**
+   * RAST's fonts in the app (`app-fonts.ts`): WordCraft takes them with its
+   * Load System Installed Fonts, which needs an open document, and takes
+   * the ones RAST got since when asked again (RAST fetches its set in the
+   * background).
+   */
+  let fontsTaken = -1;
+  let fontsDone = false;
+  let fontsBusy = false;
+  let fontsNext = 0;
+  async function giveFonts(): Promise<void> {
+    if (fontsDone || fontsBusy || saveWay !== ENGINE_SAVE || working > 0 || lifecycle.signal.aborted) return;
+    const now = Date.now();
+    if (now < fontsNext) return;
+    fontsBusy = true;
+    fontsNext = now + FONTS_EVERY_MS;
+    try {
+      const { fonts, getting } = await appFonts(ctx.api, fontsTaken >= 0);
+      if (fonts.length === 0 || fonts.length === fontsTaken) {
+        if (getting) fontsNext = now + FONTS_AGAIN_MS;
+        else fontsDone = true;
+        return;
+      }
+      const ui = (await bridge.request("ui.inspect", {}, INSPECT_LIMIT_MS)) as { documents?: unknown } | null;
+      if (!Array.isArray(ui?.documents) || ui.documents.length === 0) return;
+      await bridge.request("engine.execute", { command: "font.loadSystem" }, INSPECT_LIMIT_MS);
+      fontsTaken = fonts.length;
+      if (getting) fontsNext = Date.now() + FONTS_AGAIN_MS;
+      else fontsDone = true;
+    } catch (error) {
+      // An app without the command takes no fonts this way; otherwise look again.
+      if (/unknown (method|command)/i.test(errorMessage(error))) fontsDone = true;
+    } finally {
+      fontsBusy = false;
+    }
+  }
   lifecycle.setInterval(() => {
-    if (saveWay === undefined) void offerAutosave();
-    else void autosave();
+    if (saveWay === undefined) {
+      void offerAutosave();
+      return;
+    }
+    void autosave();
+    void giveFonts();
   }, AUTOSAVE_EVERY_MS);
   lifecycle.add(() => ctx.window.setTitleTools?.(null));
 

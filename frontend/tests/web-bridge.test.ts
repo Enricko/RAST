@@ -10,6 +10,7 @@ import {
   OFFER_GRACE_MS,
   WebBridge,
   type WebAppFile,
+  type WebFont,
   type WebPick,
   type WebPickedFile,
   type WebSave,
@@ -252,6 +253,67 @@ test("the app's own files come from the window, moved to the frame", async () =>
   const quiet: unknown[] = [];
   new WebBridge({ postMessage: (message) => quiet.push(message) }, {}).receive({ rastWeb: 1, kind: "fetch", id: 1, url: "https://rast.example/api/appweb/k1/a.wasm" });
   assert.deepEqual(quiet, []);
+});
+
+test("the page's local fonts are RAST's, their bytes moved to the frame", async () => {
+  const posted: Array<{ message: Record<string, unknown>; transfer: unknown[] }> = [];
+  const asked: string[] = [];
+  const ttf = new ArrayBuffer(12);
+  const tinos: WebFont & { size: number } = {
+    file: "Tinos-Regular.ttf",
+    family: "Tinos",
+    style: "Regular",
+    fullName: "Tinos Regular",
+    postscriptName: "Tinos-Regular",
+    size: 12,
+  };
+  const bridge = new WebBridge(
+    { postMessage: (message, _origin, transfer) => posted.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] }) },
+    {
+      fonts: async () => [tinos],
+      font: async (file) => {
+        asked.push(file);
+        if (file !== "Tinos-Regular.ttf") throw new Error("no such font");
+        return { type: "font/ttf", bytes: ttf } satisfies WebAppFile;
+      },
+    },
+  );
+  bridge.receive({ rastWeb: 1, kind: "fonts", id: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(
+    posted[0]?.message,
+    {
+      rastWeb: 1,
+      kind: "fonts-list",
+      id: 1,
+      ok: true,
+      fonts: [{ file: "Tinos-Regular.ttf", family: "Tinos", style: "Regular", fullName: "Tinos Regular", postscriptName: "Tinos-Regular" }],
+    },
+    "only what the page needs",
+  );
+  bridge.receive({ rastWeb: 1, kind: "font", id: 2, file: "Tinos-Regular.ttf" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(posted[1]?.message, { rastWeb: 1, kind: "font-bytes", id: 2, ok: true, type: "font/ttf", bytes: ttf });
+  assert.deepEqual(posted[1]?.transfer, [ttf]);
+  bridge.receive({ rastWeb: 1, kind: "font", id: 3, file: "../../etc/passwd" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(posted[2]?.message, { rastWeb: 1, kind: "font-bytes", id: 3, ok: false });
+  const before = posted.length;
+  bridge.receive({ rastWeb: 1, kind: "fonts", id: "4" });
+  bridge.receive({ rastWeb: 1, kind: "font", id: 5 });
+  assert.equal(posted.length, before, "odd requests get nothing");
+  assert.deepEqual(asked, ["Tinos-Regular.ttf", "../../etc/passwd"], "the window checks the name with the server");
+
+  // A window without fonts says so at once: the page keeps the browser's own.
+  const quiet: Array<Record<string, unknown>> = [];
+  const none = new WebBridge({ postMessage: (message) => quiet.push(message as Record<string, unknown>) }, {});
+  none.receive({ rastWeb: 1, kind: "fonts", id: 1 });
+  none.receive({ rastWeb: 1, kind: "font", id: 2, file: "Tinos-Regular.ttf" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(quiet, [
+    { rastWeb: 1, kind: "fonts-list", id: 1, ok: false },
+    { rastWeb: 1, kind: "font-bytes", id: 2, ok: false },
+  ]);
 });
 
 test("only the files of the window's own page folder are the app's", () => {

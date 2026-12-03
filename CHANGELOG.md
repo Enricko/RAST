@@ -11,6 +11,20 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Word's and Google Docs' fonts in WordCraft**: RAST keeps a set of fonts
+  for the apps in its windows and WordCraft takes them as the fonts
+  installed on this computer, in every account and browser. Documents set
+  in Times New Roman, Arial, Courier New, Calibri and Cambria draw with
+  fonts that measure the same (Tinos, Arimo, Cousine, Carlito, Caladea),
+  line for line and page for page, and the font box picks from Google
+  Docs' fonts (Roboto, Montserrat, Merriweather, Lora, Playfair Display,
+  EB Garamond, Caveat, Lobster, Pacifico …) and a few more (Open Sans,
+  Lato, Poppins, PT Serif …): 87 files, 26.7 MB, all under the SIL Open
+  Font License. RAST fetches the set from Google Fonts once, checked file
+  by file (size and SHA-256), into `<data_dir>/fonts`; an administrator
+  may add more font files there (for example Aptos, which Microsoft offers
+  for download) and every account gets them too. Each browser downloads
+  the fonts once and keeps them; nothing goes into the account's storage.
 - **Server folders in File Station**: a **Server** location (with a *root*
   badge) shows the server's own folders, from `/`, read and changed as root
   through the Terminal's root helper. Browse, open and preview, download

@@ -7,6 +7,9 @@
 // - the app's own files (its WebAssembly) come from the window, which keeps
 //   them in the browser's cache: the browser caches nothing for this frame,
 //   so every start downloaded the whole app again;
+// - fonts: the fonts installed on "this computer" (`queryLocalFonts`) are
+//   the ones RAST keeps for the apps, so WordCraft draws Word's and Google
+//   Docs' fonts;
 // - an app that follows ArtCraft's Craft web host contract (craft-web-host,
 //   craft-web-api) runs in same-document host mode (`data-host="page"` on
 //   its canvas): it takes documents from RAST and hands it what it saves, in
@@ -230,6 +233,62 @@
     waiting.resolve(new Response(message.bytes, { status: 200, headers: { "Content-Type": type } }));
   };
 
+  // ---------------------------------------------------------------- fonts
+  // The fonts installed on "this computer" are the ones RAST keeps for the
+  // apps (`/api/fonts`): `queryLocalFonts` asks the window for the list
+  // (`fonts`, answered by `fonts-list`) and a font's `blob()` for its bytes
+  // (`font`, answered by `font-bytes`), which the window keeps in the
+  // browser's cache. A window that does not answer (a RAST page loaded
+  // before this script) leaves the browser's own, which denies a sandboxed
+  // frame.
+  const nativeLocalFonts = typeof window.queryLocalFonts === "function" ? window.queryLocalFonts.bind(window) : null;
+  const fontAsks = new Map();
+  let nextFontAsk = 1;
+  const askFonts = (message, limitMs) =>
+    new Promise((resolve) => {
+      const id = nextFontAsk++;
+      const unanswered = setTimeout(() => {
+        fontAsks.delete(id);
+        resolve(null);
+      }, limitMs);
+      fontAsks.set(id, { resolve, unanswered });
+      post({ ...message, id });
+    });
+  const fontAnswer = (message) => {
+    const waiting = fontAsks.get(message.id);
+    if (!waiting) return;
+    fontAsks.delete(message.id);
+    clearTimeout(waiting.unanswered);
+    waiting.resolve(message);
+  };
+  const text = (value) => (typeof value === "string" ? value : "");
+  window.queryLocalFonts = async function queryLocalFonts(options) {
+    const answer = await askFonts({ kind: "fonts" }, 10000);
+    if (!answer || answer.ok !== true || !Array.isArray(answer.fonts)) {
+      if (nativeLocalFonts) return nativeLocalFonts(options);
+      throw new DOMException("Local font access was denied.", "NotAllowedError");
+    }
+    const names = options && Array.isArray(options.postscriptNames) ? new Set(options.postscriptNames.map(String)) : null;
+    return answer.fonts
+      .filter((font) => font && text(font.file) && text(font.postscriptName))
+      .filter((font) => !names || names.has(font.postscriptName))
+      .map((font) =>
+        Object.freeze({
+          family: text(font.family),
+          fullName: text(font.fullName),
+          postscriptName: font.postscriptName,
+          style: text(font.style),
+          blob: async () => {
+            const got = await askFonts({ kind: "font", file: font.file }, 120000);
+            if (!got || got.ok !== true || !(got.bytes instanceof ArrayBuffer)) {
+              throw new DOMException(`${text(font.fullName) || font.file} could not be read`, "NotReadableError");
+            }
+            return new Blob([got.bytes], { type: text(got.type) });
+          },
+        }),
+      );
+  };
+
   // ----------------------------------------------------------- the app
   const canvas = document.querySelector("canvas[id]") || document.querySelector("[data-rast-app][id]");
   // The contract names events and the API after the app: `wordcraft_canvas`
@@ -328,6 +387,8 @@
       fetched(message);
     } else if (message.kind === "picked") {
       picked(message);
+    } else if (message.kind === "fonts-list" || message.kind === "font-bytes") {
+      fontAnswer(message);
     } else if (!canvas) {
       // The rest is for an app that follows the contract.
     } else if (message.kind === "open") {

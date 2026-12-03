@@ -154,6 +154,15 @@ Entry object:
  "readable":true,"writable":true,"trashed":false}
 ```
 
+Fonts for the apps (every signed-in account; see `src/fonts.rs`): the
+fonts in `<data_dir>/fonts`, which web page windows give their app as the
+fonts installed on this computer.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/fonts` | `{fonts:[{file, family, style, fullName, postscriptName, size, version}], getting}` (`getting`: RAST fetches fonts of its set now) |
+| GET | `/api/fonts/file/{file}?v=<version>` | the font file (`font/ttf`, `font/otf`, `font/collection`, `font/woff`, `font/woff2`); with the listing's `version` the browser keeps it for good; links and other files: 404 |
+
 Shared folders (admin CRUD; ACL enforced on every files endpoint):
 
 | Method | Path | Body |

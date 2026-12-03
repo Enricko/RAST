@@ -963,6 +963,8 @@ async fn serve(
     rast::apphost::AppHost::spawn(state.clone());
     // Control Panel → Update: look for new releases, finish an install.
     rast::update_center::spawn(state.clone());
+    // Fonts for the apps in RAST's windows: fetch the set the folder lacks.
+    rast::fonts::spawn(&cfg);
     // Control Panel → Security: its settings and block lists (before any
     // request), the firewall watch, certificate checks and block expiry.
     rast::security::load(&state.db).await;

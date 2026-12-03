@@ -17,6 +17,7 @@ pub mod desktop_requests;
 pub mod docker;
 pub mod events;
 pub mod files;
+pub mod fonts;
 pub mod groups;
 pub mod host_terminal;
 pub mod jobs;
@@ -53,6 +54,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(system::protected_routes())
         .merge(update::routes())
         .merge(files::routes())
+        .merge(fonts::routes())
         .merge(groups::routes())
         .merge(appearance::routes())
         .merge(notifications::routes())

@@ -9,7 +9,9 @@
 // `picked`), and its downloads come as
 // saves (`save` with `download`). The page's own files (its WebAssembly) come
 // from the window (`fetch`, answered at once by `fetch-open` and then by
-// `fetched`), which keeps them in the browser's cache. RAST's storage in the page
+// `fetched`), which keeps them in the browser's cache. The page's local fonts
+// are the fonts RAST keeps for the apps (`fonts`, answered by `fonts-list`;
+// a font's bytes: `font`, answered by `font-bytes`). RAST's storage in the page
 // (`web-storage.ts`) asks the window to keep what the page stores
 // (`storage`, answered by `storage-reply` when it has an `id`). The person's
 // own clicks and keys in the page (`activity`, at most a few a second) let
@@ -79,6 +81,16 @@ export function appFolder(page: string, origin: string): string | null {
   return folder && pageUrl.origin === origin ? origin + folder : null;
 }
 
+/** A font the page's `queryLocalFonts` offers (one of RAST's, `/api/fonts`). */
+export interface WebFont {
+  /** Its file's name on the server, which the page asks the bytes for. */
+  file: string;
+  family: string;
+  style: string;
+  fullName: string;
+  postscriptName: string;
+}
+
 /** A file the person chose, for the page. */
 export interface WebPickedFile {
   name: string;
@@ -109,6 +121,10 @@ export interface WebBridgeHooks {
   pick?(request: WebPick): Promise<WebPickedFile[]>;
   /** One of the app's own files (the page checked nothing: `url` is the page's word). */
   fetch?(url: string): Promise<WebAppFile>;
+  /** The page's local fonts: the fonts RAST keeps for the apps. */
+  fonts?(): Promise<WebFont[]>;
+  /** A font's bytes (the page checked nothing: `file` is the page's word). */
+  font?(file: string): Promise<WebAppFile>;
   /** The person clicked or pressed a key in the page. */
   activity?(): void;
 }
@@ -248,6 +264,36 @@ export class WebBridge {
         hook(data.url.slice(0, 4096)).then(
           (file) => this.post({ kind: "fetched", id, ok: true, type: file.type, bytes: file.bytes }, [file.bytes]),
           () => this.post({ kind: "fetched", id, ok: false }),
+        );
+        break;
+      }
+      case "fonts": {
+        if (typeof data.id !== "number") break;
+        const id = data.id;
+        const hook = this.hooks.fonts;
+        if (!hook) {
+          this.post({ kind: "fonts-list", id, ok: false });
+          break;
+        }
+        hook().then(
+          (fonts) =>
+            this.post({
+              kind: "fonts-list",
+              id,
+              ok: true,
+              fonts: fonts.map(({ file, family, style, fullName, postscriptName }) => ({ file, family, style, fullName, postscriptName })),
+            }),
+          () => this.post({ kind: "fonts-list", id, ok: false }),
+        );
+        break;
+      }
+      case "font": {
+        if (typeof data.id !== "number" || typeof data.file !== "string") break;
+        const id = data.id;
+        const hook = this.hooks.font;
+        (hook ? hook(data.file.slice(0, 255)) : Promise.reject(new Error("no fonts here"))).then(
+          (file) => this.post({ kind: "font-bytes", id, ok: true, type: file.type, bytes: file.bytes }, [file.bytes]),
+          () => this.post({ kind: "font-bytes", id, ok: false }),
         );
         break;
       }

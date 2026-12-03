@@ -7693,3 +7693,77 @@ async fn a_studio_public_folder_stays_inside_its_project() {
         assert!(!body.to_string().contains("private"), "{path}: {body}");
     }
 }
+
+#[tokio::test]
+async fn every_account_gets_the_fonts_for_the_apps() {
+    let server = TestServer::start().await;
+    server
+        .create_user("fontadmin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("fontuser", USER_PASSWORD, Role::User)
+        .await;
+    let folder = rast::fonts::dir(&server.state.config);
+    std::fs::create_dir_all(&folder).unwrap();
+    // A TrueType file's first bytes are enough to be offered (named by its file).
+    let font = b"\x00\x01\x00\x00 not much of a font".to_vec();
+    std::fs::write(folder.join("Plain-Regular.ttf"), &font).unwrap();
+    std::fs::write(folder.join("notes.ttf"), b"just text").unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", folder.join("Host.ttf")).unwrap();
+
+    let (status, _, _) = server
+        .request("GET", "/api/fonts", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let user = server.login("fontuser", USER_PASSWORD).await;
+    let (status, _, body) = server
+        .request("GET", "/api/fonts", None, user.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fonts = body["fonts"].as_array().unwrap();
+    assert_eq!(fonts.len(), 1, "only font files, not links: {body}");
+    assert_eq!(fonts[0]["file"], "Plain-Regular.ttf");
+    assert_eq!(fonts[0]["family"], "Plain-Regular");
+    assert_eq!(fonts[0]["postscriptName"], "Plain-Regular");
+    let version = fonts[0]["version"].as_str().unwrap().to_string();
+
+    let get = |path: String| {
+        let headers = user.headers();
+        let app = server.app.clone();
+        async move {
+            let mut builder = Request::builder().method("GET").uri(path);
+            for (key, value) in headers.iter() {
+                builder = builder.header(key, value);
+            }
+            let response = app
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, headers, bytes.to_vec())
+        }
+    };
+    let (status, headers, bytes) =
+        get(format!("/api/fonts/file/Plain-Regular.ttf?v={version}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, font);
+    assert_eq!(headers[header::CONTENT_TYPE], "font/ttf");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "private, max-age=31536000, immutable"
+    );
+    let (_, headers, _) = get("/api/fonts/file/Plain-Regular.ttf?v=old".into()).await;
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+    for path in [
+        "/api/fonts/file/Host.ttf",
+        "/api/fonts/file/notes.ttf",
+        "/api/fonts/file/..%2Frast.db",
+        "/api/fonts/file/missing.ttf",
+    ] {
+        let (status, _, _) = get(path.into()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+}

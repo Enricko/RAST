@@ -111,6 +111,17 @@ an `app` section; the `runtime` section is optional:
   download the file again. Until the app says it runs (and the document it
   had open is back), its window shows the app's icon and name; a page
   without a Craft canvas shows once it loaded.
+- Fonts for web pages (the release after RAST 0.11.0): the page's
+  `window.queryLocalFonts()` answers with the fonts RAST keeps for the apps
+  (`/api/fonts`: Word's measures, Google Docs' fonts and what an
+  administrator added) in place of the computer's own, which a sandboxed
+  frame is denied. The bridge asks the window for the list (`fonts`,
+  answered by `fonts-list`) and each `FontData.blob()` for a font's bytes
+  (`font`, answered by `font-bytes`), which the window keeps in the
+  browser's Cache Storage (`rast-fonts`, by version). A window that does
+  not answer within 10 seconds leaves the browser's own. In WordCraft the
+  window runs Load System Installed Fonts (`font.loadSystem`) once a
+  document is open, and again when RAST has fetched more of its set.
 - Storage for web pages (RAST 0.9.21 and later): RAST's storage script
   (`src/apphost/web_storage.js`, before the bridge) gives the page
   `localStorage` and `indexedDB`, which the window keeps for the account on
