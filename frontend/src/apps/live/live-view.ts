@@ -23,6 +23,8 @@ export interface LiveStatus {
   stop: string | null;
   /** What the work made, to open in the person's own app. */
   open: LiveTarget | null;
+  /** Where to POST the person's clicks and keys while the window is open (they edit in it too). */
+  input: string | null;
 }
 
 /** A point the worker's pointer went to, in the picture's pixels. */
@@ -89,6 +91,7 @@ export function readStatus(data: unknown, source: string): LiveStatus | null {
     chat: target(data.chat),
     stop: ownPath(data.stop, source),
     open: target(data.open),
+    input: data.state === "closed" ? null : ownPath(data.input, source),
   };
 }
 

@@ -5,19 +5,39 @@
 // `status` (how the work stands, where it comes from, what it made),
 // `frame` (a picture of the window) and `pointer` (where the worker
 // pointed, clicked, dragged or typed), and draws the worker's pointer over
-// the picture. It is for watching: its buttons open the chat, stop the work
-// and open what the work made in the person's own app.
+// the picture. While the window is open on the server and the stream says
+// where (`status.input`), the person works in it too: their clicks, keys,
+// wheel turns and pastes go to the app there (see `live-input.ts`). Its
+// buttons open the chat, stop the work and open what the work made in the
+// person's own app.
 
 import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
 import { button, h } from "../../core/dom";
 import { appIconSvg, iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
+import {
+  buttonOf,
+  isPasteKey,
+  keyInput,
+  LiveSender,
+  modifiers,
+  onMac,
+  pasteText,
+  toPicture,
+  wheelPixels,
+  type LiveButton,
+  type LiveInput,
+} from "./live-input";
 import { fitRect, readFrame, readPointer, readStatus, sourceOf, type LivePointer, type LiveStatus } from "./live-view";
 
 /** How long a closed stream waits before connecting again. */
 const RETRY_MS = 5_000;
 /** How long the pointer takes to glide to a new place (matches the CSS). */
 const GLIDE_MS = 350;
+/** Pointer moves without a button pressed, at most one per this long. */
+const HOVER_MS = 100;
+/** One message about input that did not arrive, at most per this long. */
+const FAILED_QUIET_MS = 10_000;
 
 export const liveApp: AppDefinition = {
   id: "live",
@@ -58,7 +78,16 @@ function mountLive(ctx: AppContext): AppInstance {
     h("div", { class: "live-placeholder-name" }, appName),
     h("div", { class: "live-placeholder-text" }, `${appName} shows here while it is being used on the server.`),
   );
-  const stage = h("div", { class: "live-stage" }, placeholder, picture, ripples, pointer);
+  // Keys go to this box while the person works in the window (it takes the
+  // page's paste and input methods too); it shows nothing.
+  const keys = h("textarea", { class: "live-keys" });
+  keys.setAttribute("aria-label", `Type in ${appName}`);
+  keys.spellcheck = false;
+  keys.setAttribute("autocapitalize", "off");
+  keys.setAttribute("autocomplete", "off");
+  const hint = h("span", { class: "live-hint" });
+  hint.hidden = true;
+  const stage = h("div", { class: "live-stage" }, placeholder, picture, ripples, pointer, keys);
   const chatButton = button("Open chat", () => status?.chat && ctx.openApp(status.chat.appId, status.chat.params), {
     icon: iconSvg("sparkle", 16),
   });
@@ -66,7 +95,7 @@ function mountLive(ctx: AppContext): AppInstance {
   const openButton = button("", () => status?.open && ctx.openApp(status.open.appId, status.open.params), { variant: "primary" });
   for (const b of [chatButton, stopButton, openButton]) b.hidden = true;
   const foot = h("div", { class: "live-foot" }, chatButton, h("span", { class: "live-foot-gap" }), stopButton, openButton);
-  ctx.root.replaceChildren(h("div", { class: "live-bar", role: "status" }, dot, text), stage, foot);
+  ctx.root.replaceChildren(h("div", { class: "live-bar", role: "status" }, dot, text, hint), stage, foot);
   ctx.setTitle(`${appName} · Live`);
 
   let status: LiveStatus | null = null;
@@ -76,6 +105,35 @@ function mountLive(ctx: AppContext): AppInstance {
   let retry: ReturnType<typeof setTimeout> | null = null;
   let typing: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  const mac = onMac(navigator.platform || navigator.userAgent);
+  let pressed: LiveButton | null = null;
+  let hoverAt = 0;
+  let failedAt = 0;
+  const sender = new LiveSender(
+    async (events) => {
+      if (!status?.input) throw new Error(`${appName} on the server has closed`);
+      await ctx.api.post(status.input, { events });
+    },
+    (error) => {
+      if (Date.now() - failedAt < FAILED_QUIET_MS) return;
+      failedAt = Date.now();
+      ctx.toast.error(`${appName} on the server missed your last change: ${errorMessage(error)}`);
+    },
+  );
+
+  /** Whether the person can work in the window now. */
+  const editable = (): boolean => Boolean(status?.input && size && !picture.hidden);
+
+  function showHint(): void {
+    const can = editable();
+    stage.classList.toggle("is-editable", can);
+    hint.hidden = !can;
+    hint.textContent =
+      document.activeElement === keys
+        ? `You're editing · ${status?.by || "the app"} waits until you pause`
+        : `Click in ${appName} to edit it with ${status?.by || "the app"}`;
+    if (!can && document.activeElement === keys) keys.blur();
+  }
 
   function show(next: LiveStatus): void {
     status = next;
@@ -97,6 +155,8 @@ function mountLive(ctx: AppContext): AppInstance {
       openButton.textContent = next.open.label || `Open in ${openName}`;
     }
     if (next.state === "closed" || next.state === "done") pointer.hidden = true;
+    if (!next.input) sender.clear();
+    showHint();
   }
 
   /** Put the picture and the pointer where the picture shows now. */
@@ -166,6 +226,7 @@ function mountLive(ctx: AppContext): AppInstance {
       if (picture.hidden) {
         picture.hidden = false;
         placeholder.hidden = true;
+        showHint();
       }
       if (resized) layout();
     });
@@ -194,6 +255,108 @@ function mountLive(ctx: AppContext): AppInstance {
       stopButton.disabled = false;
     }
   }
+
+  /** Where a browser event is in the picture's pixels (null outside it). */
+  function pictureAt(event: MouseEvent): { x: number; y: number } | null {
+    if (!size) return null;
+    const box = stage.getBoundingClientRect();
+    // The desktop may be scaled: the stage's own pixels.
+    const scaleX = box.width ? stage.clientWidth / box.width : 1;
+    const scaleY = box.height ? stage.clientHeight / box.height : 1;
+    const rect = fitRect(stage.clientWidth, stage.clientHeight, size.w, size.h);
+    return toPicture((event.clientX - box.left) * scaleX, (event.clientY - box.top) * scaleY, rect, size);
+  }
+
+  function send(input: LiveInput): void {
+    if (editable()) sender.push(input);
+  }
+
+  stage.addEventListener("pointerdown", (event) => {
+    if (!editable()) return;
+    const spot = pictureAt(event);
+    if (!spot) return;
+    event.preventDefault();
+    keys.focus({ preventScroll: true });
+    stage.setPointerCapture(event.pointerId);
+    pressed = buttonOf(event.button);
+    const m = modifiers(event, mac);
+    send({ t: "move", ...spot, b: "none", n: 0, m });
+    send({ t: "down", ...spot, b: pressed, n: Math.max(1, Math.min(3, event.detail || 1)), m });
+  });
+  stage.addEventListener("pointermove", (event) => {
+    if (!editable()) return;
+    const spot = pictureAt(event);
+    if (!spot) return;
+    if (!pressed) {
+      const now = Date.now();
+      if (now - hoverAt < HOVER_MS) return;
+      hoverAt = now;
+    }
+    send({ t: "move", ...spot, b: pressed ?? "none", n: 0, m: modifiers(event, mac) });
+  });
+  const release = (event: PointerEvent) => {
+    if (!pressed) return;
+    const button = pressed;
+    pressed = null;
+    if (stage.hasPointerCapture(event.pointerId)) stage.releasePointerCapture(event.pointerId);
+    const spot = pictureAt(event);
+    if (!spot || !size) return;
+    send({ t: "up", ...spot, b: button, n: Math.max(1, Math.min(3, event.detail || 1)), m: modifiers(event, mac) });
+  };
+  stage.addEventListener("pointerup", release);
+  stage.addEventListener("pointercancel", release);
+  stage.addEventListener(
+    "wheel",
+    (event) => {
+      if (!editable()) return;
+      const spot = pictureAt(event);
+      if (!spot) return;
+      event.preventDefault();
+      const dx = wheelPixels(event.deltaX, event.deltaMode);
+      const dy = wheelPixels(event.deltaY, event.deltaMode);
+      if (dx || dy) send({ t: "wheel", ...spot, dx, dy, m: modifiers(event, mac) });
+    },
+    { passive: false },
+  );
+  stage.addEventListener("contextmenu", (event) => {
+    if (editable()) event.preventDefault();
+  });
+  keys.addEventListener("keydown", (event) => {
+    if (!editable()) return;
+    // The page's own Paste reads the text (the `paste` below).
+    if (isPasteKey(event, mac)) return;
+    const input = keyInput("kd", event, mac);
+    if (!input) return;
+    event.preventDefault();
+    event.stopPropagation();
+    send(input);
+  });
+  keys.addEventListener("keyup", (event) => {
+    if (!editable() || isPasteKey(event, mac)) return;
+    const input = keyInput("ku", event, mac);
+    if (!input) return;
+    event.preventDefault();
+    event.stopPropagation();
+    send(input);
+  });
+  keys.addEventListener("paste", (event) => {
+    event.preventDefault();
+    if (!editable()) return;
+    const pasted = pasteText(event.clipboardData?.getData("text/plain") ?? "");
+    if (!pasted.text) return;
+    send({ t: "paste", text: pasted.text });
+    if (pasted.cut) ctx.toast.info(`${appName} on the server takes pastes of up to 5,000 characters at a time: the first 5,000 went in.`);
+  });
+  // What an input method composed (Japanese, Chinese, accents) types as it is.
+  keys.addEventListener("compositionend", (event) => {
+    if (event.data) send({ t: "paste", text: pasteText(event.data).text });
+    keys.value = "";
+  });
+  keys.addEventListener("input", (event) => {
+    if (!(event as InputEvent).isComposing) keys.value = "";
+  });
+  keys.addEventListener("focus", showHint);
+  keys.addEventListener("blur", showHint);
 
   // Watching only while the page shows: a hidden tab takes no pictures.
   const onVisibility = () => {

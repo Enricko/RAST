@@ -41,9 +41,10 @@ test("a status says how the work stands, and where its buttons go", () => {
     chat: { appId: "agent", params: { conversation: 12 } },
     stop: "/api/ai/conversations/12/stop",
     open: { appId: "wordcraft", params: { path: "/Docs/Report.docx" }, label: "Open Report.docx" },
+    input: null,
   });
   const odd = readStatus({ state: "done", stop: "/api/files/x", chat: { appId: "../x" }, open: { appId: "files", params: { p: "x".repeat(5000) } } }, SOURCE);
-  assert.deepEqual(odd, { state: "done", text: "", by: "", chat: null, stop: null, open: null });
+  assert.deepEqual(odd, { state: "done", text: "", by: "", chat: null, stop: null, open: null, input: null });
   assert.equal(readStatus({ state: "exploded" }, SOURCE), null);
   assert.equal(readStatus("working", SOURCE), null);
   assert.equal(readStatus({ state: "idle", text: "x".repeat(500) }, SOURCE)?.text.length, 200);

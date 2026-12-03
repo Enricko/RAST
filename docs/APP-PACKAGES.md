@@ -240,20 +240,37 @@ per desktop (the oldest gives way). The person closes it like any window.
 The stream is `text/event-stream`, read with the person's session while the
 window shows (a hidden tab closes it) and opened again after a break:
 
-- `status` `{state, text, by, chat, stop, open}`: `state` is `working`,
+- `status` `{state, text, by, chat, stop, open, input?}`: `state` is `working`,
   `idle`, `done` or `closed`; `text` one line about it; `by` who works
   (the window's title is "<app> · <by>"); `chat` an app to open for where
   the work comes from (`{appId, params}`, the **Open chat** button); `stop`
   a path of the same service to POST to stop the work (the **Stop**
   button, while `working` or `idle`); `open` what the work made, to open in
   the person's own app (`{appId, params, label?}`, e.g. `{"appId":
-  "wordcraft", "params": {"path": "/Docs/Report.docx"}}`).
+  "wordcraft", "params": {"path": "/Docs/Report.docx"}}`); `input` a path of
+  the same service that takes the person's clicks and keys while the window
+  is open (see below; without it the window is for watching).
 - `frame` `{jpeg, w, h}`: a picture of the window (base64 JPEG) and the size
   of the space the pointer's points are in.
 - `pointer` `{x, y, action, toX?, toY?}`: where the worker pointed, in that
   space; `action` is `move`, `click`, `double`, `right`, `drag` (to `toX`,
   `toY`), `scroll`, `type` or `key`. The window draws the pointer gliding
   there and a ring for clicks.
+
+With `input`, the person works in the window too: a click in the picture
+focuses it, and the live window POSTs `{events: [...]}` there (the person's
+session, CSRF as usual), in order, one request at a time, pointer moves
+folded together. Events, in the `frame` space:
+
+- `{t: "down"|"up"|"move", x, y, b: "left"|"middle"|"right"|"none", n, m}`:
+  the mouse (`n` the click count);
+- `{t: "wheel", x, y, dx, dy, m}`: wheel turns in pixels;
+- `{t: "kd"|"ku", key, code, kc, m, text?}`: a key down or up (the
+  browser's `key`, `code` and `keyCode`; `text` the character a key types);
+- `{t: "paste", text}`: pasted or composed text (up to 5,000 characters).
+
+`m` is Chrome's modifier bits (Alt 1, Ctrl 2, Meta 4, Shift 8); a Mac's
+Command key arrives as Ctrl, the app's shortcut key on the server.
 
 ## Window SDK v1
 

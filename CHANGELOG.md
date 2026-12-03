@@ -27,7 +27,10 @@ this file by `scripts/changelog-section.sh`.
   work it does in an app's window on the server as it happens (RAST AI in
   WordCraft: the picture, its pointer, clicks and typing), with **Open
   chat**, **Stop** and **Open** for the file. It stays on your desktop, so
-  it shows again when you open your browser later (host API 9).
+  it shows again when you open your browser later (host API 9). You edit in
+  it too: click into the picture and your clicks, typing, scrolling and
+  pastes go to the app on the server (a Mac's Command key works as Ctrl
+  there), while the app package waits for you to pause.
 
 ### Fixed
 
