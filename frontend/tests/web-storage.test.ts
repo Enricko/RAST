@@ -142,11 +142,11 @@ test("the window saves localStorage changes together, a moment later", async () 
 });
 
 /** A web page window: the page's script in a frame, the window's bridge and storage around it. */
-function frameWith(server: ReturnType<typeof fakeServer>, items: Record<string, string>) {
+function frameWith(server: ReturnType<typeof fakeServer>, items: Record<string, string>, files = false) {
   const listeners = new Map<string, ((event: unknown) => void)[]>();
   const on = (type: string, fn: (event: unknown) => void) => listeners.set(type, [...(listeners.get(type) ?? []), fn]);
   const storage = new WebAppStorage(server.api, "wordcraft", undefined, server.fetcher);
-  const page: Record<string, unknown> = { name: frameName(items) };
+  const page: Record<string, unknown> = { name: frameName(items, files) };
   const parent = {
     // The browser copies what the page posts into the window.
     postMessage: (message: unknown, origin: string) => {
@@ -210,6 +210,18 @@ function openFonts(indexedDB: IDBFactory): Promise<IDBDatabase> {
   };
   return done(request).then((db) => Object.assign(db, { upgraded }));
 }
+
+test("a window that serves the app's files still says so after the page stores something", () => {
+  const server = fakeServer();
+  const name = (page: Record<string, unknown>) => JSON.parse(String(page.name).slice("rast-storage:".length));
+  const serving = frameWith(server, {}, true).page;
+  assert.equal(name(serving).files, 1);
+  (serving.localStorage as Storage).setItem("a", "1");
+  assert.deepEqual(name(serving), { v: 1, files: 1, local: { a: "1" } });
+  const plain = frameWith(server, {}).page;
+  (plain.localStorage as Storage).setItem("a", "1");
+  assert.deepEqual(name(plain), { v: 1, local: { a: "1" } });
+});
 
 test("WordCraft's fonts database is kept for the account and opens again in a new window", async () => {
   const server = fakeServer();

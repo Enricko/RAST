@@ -16,8 +16,8 @@
 import type { ApiClient } from "./api";
 
 /** The frame's name: the account's localStorage of the app. */
-export function frameName(items: Record<string, string>): string {
-  return `rast-storage:${JSON.stringify({ v: 1, local: items })}`;
+export function frameName(items: Record<string, string>, files = false): string {
+  return `rast-storage:${JSON.stringify({ v: 1, ...(files ? { files: 1 } : {}), local: items })}`;
 }
 
 /** How long the window waits after a change before saving (more may come). */

@@ -190,7 +190,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   void Promise.race([storage.loadLocal(), wait])
     .then(
       (items) => {
-        frame.name = frameName(items);
+        // `files`: this window serves the app's own files from the browser's cache.
+        frame.name = frameName(items, true);
       },
       () => undefined,
     )

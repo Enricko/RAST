@@ -63,7 +63,9 @@
   let changes = null;
   const remember = () => {
     try {
-      window.name = PREFIX + JSON.stringify({ v: 1, local: Object.fromEntries(items) });
+      // `files`: the window serves the app's own files (see `web_bridge.js`).
+      const files = snapshot.files === 1 ? { files: 1 } : {};
+      window.name = PREFIX + JSON.stringify({ v: 1, ...files, local: Object.fromEntries(items) });
     } catch {
       // The name only helps a reload in the frame.
     }

@@ -165,9 +165,19 @@
   // fixed for the app's version; not its pages) ask the window (`fetch`),
   // which says it has them in hand (`fetch-open`) and answers with the bytes
   // (`fetched`) from the browser's cache for RAST's address, filled on the
-  // first start. A window that does not say so in time (a RAST page from
-  // before this script), or cannot fetch the file, leaves it to the network.
-  const own = /^\/api\/appweb\/[^/]+\//.exec(location.pathname);
+  // first start. Only a window that names the frame with `files` does
+  // (RAST's own; RAST AI's windows on the server fetch for themselves); one
+  // that does not say so in time, or cannot fetch the file, leaves it to the
+  // network.
+  const servesFiles = (() => {
+    try {
+      const name = window.name;
+      return name.startsWith("rast-storage:") && JSON.parse(name.slice("rast-storage:".length)).files === 1;
+    } catch {
+      return false;
+    }
+  })();
+  const own = servesFiles ? /^\/api\/appweb\/[^/]+\//.exec(location.pathname) : null;
   const fetches = new Map();
   let nextFetch = 1;
   const nativeFetch = window.fetch;
