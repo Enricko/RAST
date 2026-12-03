@@ -66,6 +66,33 @@ const PAUSE_LIMIT_MS = 15_000;
 const AGENT_SAVE_GRACE_MS = 3_000;
 /** How long the window asks the app which document is in front. */
 const INSPECT_LIMIT_MS = 5_000;
+/** A document with a file saves itself this long after the person (or RAST AI) paused… */
+const AUTOSAVE_IDLE_MS = 2_000;
+/** …or this long after it changed, while they keep typing. */
+const AUTOSAVE_MAX_MS = 30_000;
+/** How often the window looks whether a change waits to be saved. */
+const AUTOSAVE_EVERY_MS = 1_000;
+
+/** How an app lists its documents and saves the one in front (its page command API). */
+interface SaveWay {
+  list: string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+/** WordCraft's way: `ui.inspect` lists the documents, `engine.execute file.save` saves. */
+const ENGINE_SAVE: SaveWay = { list: "ui.inspect", method: "engine.execute", params: { command: "file.save" } };
+/** PdfCraft's (the Craft apps' registry commands): `ui.state` lists them, `ui.command file.save` saves. */
+const COMMAND_SAVE: SaveWay = { list: "ui.state", method: "ui.command", params: { id: "file.save" } };
+
+/** One of the app's open documents, as its list says. */
+export interface AppDocument {
+  id: unknown;
+  /** Its file's name (none: a new document, never saved). */
+  name: string | null;
+  dirty: boolean;
+  active: boolean;
+}
 /** How long a copy (`rast.copy`) may take after the app's method answered… */
 const COPY_LIMIT_MS = 10_000;
 /** …and its largest size. */
@@ -169,6 +196,14 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   const written = new Map<string, unknown>();
   /** The app's document RAST AI's last save command was for (its id, `ui.inspect`'s). */
   let savingDocument: unknown = undefined;
+  /** How the app saves (asked once; null: it has no save command to give). */
+  let saveWay: SaveWay | null | undefined = undefined;
+  /** The document an autosave is for (its id): the app's next save writes that document's file. */
+  let autoSaving: { id: unknown } | null = null;
+  /** An autosave looks or saves now. */
+  let autosaveBusy = false;
+  /** When the app's changes began to wait for a save (0: none waits). */
+  let dirtySince = 0;
   /** The chat whose work this window has open (`rast.open`, `rast.openFile`). */
   let holder: string | null = null;
   /** A document RAST AI handed over unsaved: the app takes it as saved. */
@@ -199,6 +234,14 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
           if (save.id !== undefined) bridge.saved(save.id);
           return;
         }
+        const auto = autoSaving;
+        autoSaving = null;
+        if (auto && !save.saveAs && !save.download) {
+          saving = saving.then(() => store(save, false, auto.id, true)).catch((error) => {
+            ctx.toast.error(`Could not save ${cleanFileName(save.name) || "the file"}: ${errorMessage(error)}`);
+          });
+          return;
+        }
         const byAgent = working > 0 || Date.now() - workEnded < AGENT_SAVE_GRACE_MS;
         const appDocument = byAgent ? savingDocument : undefined;
         saving = saving.then(() => store(save, byAgent, appDocument)).catch((error) => {
@@ -206,6 +249,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         });
       },
       dirty: (next) => {
+        if (next && !dirty) dirtySince = Date.now();
+        if (!next) dirtySince = 0;
         dirty = next;
         showTitle();
       },
@@ -460,22 +505,33 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     return writer === undefined || appDocument === undefined || writer === appDocument;
   }
 
-  async function store(save: WebSave, byAgent = false, appDocument: unknown = undefined): Promise<void> {
+  /** The key of a document's file among the picked ones: its name, and its id when known. */
+  function pickedKey(name: string, appDocument: unknown): string {
+    return appDocument === undefined ? name : `${name}\u0000${String(appDocument)}`;
+  }
+
+  /**
+   * The file a Save of the document `name` (the app's document
+   * `appDocument`) writes: the open file, or the file of that name the app
+   * opened through the picker or saved before. None: a new document.
+   */
+  function fileOf(name: string, appDocument: unknown): string | null {
+    const mine = (file: string | null | undefined): file is string => !!file && writtenBy(file, appDocument);
+    if (mine(path) && baseName(path) === name) return path;
+    return [picked.get(pickedKey(name, appDocument)), picked.get(name)].find(mine) ?? null;
+  }
+
+  async function store(save: WebSave, byAgent = false, appDocument: unknown = undefined, auto = false): Promise<void> {
     const name = cleanFileName(save.name) || "Untitled";
     // Save writes the open file, or the file of that name the app opened
     // through the picker; everything else goes where the person says (or,
     // saved for RAST AI, beside the open file). A document RAST AI saved
     // has its own file (`name` and its id): two of the app's documents of
-    // one name each write theirs.
-    const kept = appDocument === undefined ? name : `${name}\u0000${String(appDocument)}`;
-    const mine = (file: string | null | undefined): file is string => !!file && writtenBy(file, appDocument);
-    const own =
-      save.download || save.saveAs
-        ? null
-        : mine(path) && baseName(path) === name
-          ? path
-          : ([picked.get(kept), picked.get(name)].find(mine) ?? null);
-    const target = own ?? (byAgent ? await placeFor(name, appDocument) : await chooseTarget(name));
+    // one name each write theirs. An autosave writes the document's file
+    // only.
+    const kept = pickedKey(name, appDocument);
+    const own = save.download || save.saveAs ? null : fileOf(name, appDocument);
+    const target = own ?? (auto ? null : byAgent ? await placeFor(name, appDocument) : await chooseTarget(name));
     if (!target) return;
     // RAST AI's file may take a numbered name (`Report (2).docx`): the
     // app's next Save of this name (of this document) writes it again.
@@ -535,6 +591,67 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       workEnded = Date.now();
     }
   });
+
+  /** How the app lists and saves its documents (undefined: ask again later). */
+  async function findSaveWay(): Promise<SaveWay | null | undefined> {
+    const unknown = (error: unknown) => /unknown (method|command)/i.test(errorMessage(error));
+    try {
+      await bridge.request("engine.commands", {}, INSPECT_LIMIT_MS);
+      return ENGINE_SAVE;
+    } catch (error) {
+      if (!unknown(error)) return undefined;
+    }
+    try {
+      const listed = (await bridge.request("ui.commands", {}, INSPECT_LIMIT_MS)) as { commands?: unknown } | unknown[] | null;
+      const commands = Array.isArray(listed) ? listed : Array.isArray(listed?.commands) ? listed.commands : [];
+      return commands.some((command) => (command as { id?: unknown } | null)?.id === "file.save") ? COMMAND_SAVE : null;
+    } catch (error) {
+      return unknown(error) ? null : undefined;
+    }
+  }
+
+  /**
+   * Autosave: the app's document in front saves itself once its changes
+   * (the person's or RAST AI's) rest a moment, or after a while of typing,
+   * when it has a file (a new document's first Save says where it goes).
+   * RAST AI's calls and copies go first.
+   */
+  async function autosave(): Promise<void> {
+    if (autosaveBusy || lifecycle.signal.aborted || (!dirty && !unsavedCopy)) return;
+    if (working > 0 || copying || autoSaving || !bridge.takesDocumentsNow) return;
+    const now = Date.now();
+    const rested = now - lastActivity >= AUTOSAVE_IDLE_MS && now - workEnded >= AUTOSAVE_IDLE_MS;
+    const waited = dirtySince > 0 && now - dirtySince >= AUTOSAVE_MAX_MS;
+    if (!rested && !waited) return;
+    autosaveBusy = true;
+    let asked: { id: unknown } | null = null;
+    try {
+      if (saveWay === undefined) saveWay = await findSaveWay();
+      if (!saveWay) return;
+      const front = readDocuments(await bridge.request(saveWay.list, {}, INSPECT_LIMIT_MS)).find((doc) => doc.active);
+      if (!front || (!front.dirty && !unsavedCopy) || !front.name) return;
+      const name = cleanFileName(front.name);
+      if (!name || !fileOf(name, front.id)) return;
+      // RAST AI began meanwhile: its turn.
+      if (working > 0 || copying) return;
+      asked = { id: front.id };
+      autoSaving = asked;
+      await bridge.request(saveWay.method, saveWay.params, REQUEST_LIMIT_MS);
+      dirtySince = dirty ? Date.now() : 0;
+    } catch {
+      // The next look tries again.
+    } finally {
+      autosaveBusy = false;
+      // A save the app did not make goes with its request.
+      if (asked) {
+        const token = asked;
+        lifecycle.setTimeout(() => {
+          if (autoSaving === token) autoSaving = null;
+        }, AUTOSAVE_IDLE_MS);
+      }
+    }
+  }
+  lifecycle.setInterval(() => void autosave(), AUTOSAVE_EVERY_MS);
 
   /** The id of the app's document in front (undefined: not known). */
   async function activeDocument(): Promise<unknown> {
@@ -649,6 +766,10 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         const taken = new Promise<WebSave>((resolve) => {
           take = resolve;
         });
+        // An autosave on its way first: the app's next save is then the copy.
+        for (let waited = 0; (autosaveBusy || autoSaving) && waited < REQUEST_LIMIT_MS; waited += 50) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
         copying = take;
         const unsaved = dirty || unsavedCopy;
         try {
@@ -704,6 +825,22 @@ export function wantedFile(method: string, params: unknown): { name: string; pat
   if (!path.startsWith("/") || path.split("/").includes("..")) return null;
   const name = cleanFileName(path);
   return name ? { name, path } : null;
+}
+
+/**
+ * The app's open documents from its list (WordCraft's `ui.inspect`,
+ * PdfCraft's `ui.state`): their ids, file names, and which waits to be
+ * saved and is in front.
+ */
+export function readDocuments(listed: unknown): AppDocument[] {
+  const documents = (listed as { documents?: unknown } | null)?.documents;
+  if (!Array.isArray(documents)) return [];
+  return documents
+    .filter((doc): doc is Record<string, unknown> => !!doc && typeof doc === "object")
+    .map((doc) => {
+      const name = typeof doc.path === "string" && doc.path ? doc.path : typeof doc.name === "string" && doc.name ? doc.name : null;
+      return { id: doc.id ?? doc.doc, name, dirty: doc.dirty === true, active: doc.active === true };
+    });
 }
 
 /** Whether a method saves the app's document (`file.save`, `file.saveAs`, …). */

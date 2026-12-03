@@ -11,6 +11,12 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Autosave in WordCraft and PdfCraft**: a document with a file (opened
+  from your files, or saved once) saves itself about 2 seconds after you
+  stop typing, and every 30 seconds while you keep going, your own edits
+  and RAST AI's alike. The window's unsaved mark (•) goes once it is saved.
+  A new document's first Save still asks where it goes.
+
 - Web page windows (the Craft apps from App Center, and any web page app)
   work with your RAST files: the app's own **Open** chooses from File
   Station (the files the app opens, or every file) in place of the

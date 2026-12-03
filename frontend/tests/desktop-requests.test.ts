@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CodedError, conditionMet, readStep, runRequest, takeRequest, type WindowRequest } from "../src/shell/desktop-requests";
 import { PAGE_ID } from "../src/core/page-id";
-import { fromBase64, numberedName, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
+import { fromBase64, numberedName, readDocuments, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
 
 function windowOf(log: string[], fail: Record<string, Error> = {}): WindowRequest {
   return async (app, method, params, window) => {
@@ -169,4 +169,26 @@ test("a Save As path says where RAST AI's save goes", () => {
   assert.equal(savesDocument("engine.execute", saveAs("/Docs/Report.docx")), true);
   assert.equal(savesDocument("engine.execute", { command: "text.insert" }), false);
   assert.equal(savesDocument("ui.key", { command: "file.save" }), false);
+});
+
+test("the app's documents are read from WordCraft's and PdfCraft's lists", () => {
+  // WordCraft's ui.inspect: a saved document has its file's name as `path`.
+  assert.deepEqual(
+    readDocuments({
+      documents: [
+        { active: false, dirty: true, id: 10, path: null, title: "Document1" },
+        { active: true, dirty: true, id: 11, path: "Report.docx", title: "Report" },
+      ],
+    }),
+    [
+      { id: 10, name: null, dirty: true, active: false },
+      { id: 11, name: "Report.docx", dirty: true, active: true },
+    ],
+  );
+  // PdfCraft's ui.state: `doc` and `name`.
+  assert.deepEqual(readDocuments({ documents: [{ active: true, dirty: false, doc: 1, name: "Sample.pdf", path: null }] }), [
+    { id: 1, name: "Sample.pdf", dirty: false, active: true },
+  ]);
+  assert.deepEqual(readDocuments({ documents: "none" }), []);
+  assert.deepEqual(readDocuments(null), []);
 });

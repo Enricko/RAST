@@ -60,6 +60,14 @@ an `app` section; the `runtime` section is optional:
   The window opens `{ path }` in the app, stores its saves (Save writes the
   open file; Save As and exports ask for a folder), and answers other apps'
   requests (`ctx.desktop.request`) through the app's page command API.
+  Autosave: a document with a file (opened from the person's files, or
+  saved once) saves itself 2 s after the person (or RAST AI) paused, and
+  every 30 s while they keep typing. The window finds the document in front
+  and saves it through the page command API: `ui.inspect` and
+  `engine.execute {command: "file.save"}` (WordCraft), else `ui.state` and
+  `ui.command {id: "file.save"}` (PdfCraft); an app without a `file.save`
+  command saves when the person says. A new document's first Save asks
+  for a folder, as before.
   The page opens as `<page>?control`, the contract's opt-in for that API
   (PdfCraft and FigCraft put `window.<app>` on the page only then; a page
   that knows no such flag ignores it).
