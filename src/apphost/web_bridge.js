@@ -1,9 +1,12 @@
 // RAST's side of a web page window, inside the page's sandboxed frame
 // (served in the page by `/api/appweb`). It runs before the page's own
-// modules and joins the RAST window to an app that follows ArtCraft's Craft
-// web host contract (craft-web-host, craft-web-api):
-// - the app runs in same-document host mode (`data-host="page"` on its
-//   canvas): it takes documents from RAST and hands it what it saves, in
+// modules and joins the RAST window to the page:
+// - files: the page's file pickers choose from the person's RAST files (File
+//   Station) and its downloads are saved there, so any web page app opens
+//   and saves RAST files with its own Open and Save;
+// - an app that follows ArtCraft's Craft web host contract (craft-web-host,
+//   craft-web-api) runs in same-document host mode (`data-host="page"` on
+//   its canvas): it takes documents from RAST and hands it what it saves, in
 //   place of the browser's file dialogs and downloads;
 // - its page command API (`window.<app>.request`) answers RAST's requests,
 //   so other apps (RAST AI) can work in it (RAST opens the page with
@@ -15,28 +18,171 @@
 (() => {
   "use strict";
   const parent = window.parent;
-  const canvas = document.querySelector("canvas[id]") || document.querySelector("[data-rast-app][id]");
-  if (!canvas || parent === window) return;
-  // The contract names events and the API after the app: `wordcraft_canvas`
-  // and `pdfcraft` are WordCraft's and PdfCraft's canvases.
-  const app = (canvas.getAttribute("data-rast-app") || canvas.id).replace(/_canvas$/, "");
+  if (parent === window) return;
   // The frame's own origin is opaque; its address is RAST's.
   const rast = location.origin;
-  const parentMode = new URLSearchParams(location.search).has("host");
-  if (!parentMode && !canvas.hasAttribute("data-host")) canvas.setAttribute("data-host", "page");
 
-  const post = (message) => {
+  const post = (message, transfer = []) => {
     try {
-      parent.postMessage({ rastWeb: 1, ...message }, rast);
+      parent.postMessage({ rastWeb: 1, ...message }, rast, transfer);
     } catch {
       // Something the browser cannot copy: send it as JSON.
       parent.postMessage({ rastWeb: 1, ...JSON.parse(JSON.stringify(message)) }, rast);
     }
   };
 
+  // ---------------------------------------------------------------- files
+  // A file input opens the window's File Station picker in place of the
+  // browser's file dialog: the window says it opened it (`pick-open`), then
+  // answers `picked` with the files the person chose, which fill the input
+  // as a choice in the browser's dialog would (`input`, `change`), or with
+  // none (`cancel`). Folder inputs keep the browser's dialog, and so does a
+  // window that does not say it opened a picker (a RAST page loaded before
+  // this script).
+  const native = {
+    click: HTMLInputElement.prototype.click,
+    showPicker: HTMLInputElement.prototype.showPicker,
+    follow: HTMLAnchorElement.prototype.click,
+  };
+  const picks = new Map();
+  let nextPick = 1;
+  let picking = false;
+  // The browser's own dialog, passed through.
+  let passing = false;
+  const choosesFiles = (input) =>
+    input instanceof HTMLInputElement && input.type === "file" && !input.disabled && !input.webkitdirectory;
+  const choose = (input) =>
+    new Promise((resolve) => {
+      const id = nextPick++;
+      const unanswered = setTimeout(() => {
+        picks.delete(id);
+        resolve(null);
+      }, 2000);
+      picks.set(id, { resolve, unanswered });
+      post({ kind: "pick", id, accept: String(input.accept || ""), multiple: Boolean(input.multiple) });
+    });
+  const browserDialog = (input) => {
+    passing = true;
+    try {
+      native.click.call(input);
+    } finally {
+      passing = false;
+    }
+  };
+  const fill = async (input) => {
+    if (picking) {
+      // One picker at a time: a second one ends as the person closing it.
+      input.dispatchEvent(new Event("cancel", { bubbles: true }));
+      return;
+    }
+    picking = true;
+    try {
+      const files = await choose(input);
+      if (files === null) {
+        // The click that asked is still the person's for a few seconds.
+        if (navigator.userActivation && !navigator.userActivation.isActive) {
+          input.dispatchEvent(new Event("cancel", { bubbles: true }));
+        } else {
+          browserDialog(input);
+        }
+        return;
+      }
+      if (files.length === 0) {
+        input.dispatchEvent(new Event("cancel", { bubbles: true }));
+        return;
+      }
+      const list = new DataTransfer();
+      for (const file of input.multiple ? files : files.slice(0, 1)) list.items.add(file);
+      input.files = list.files;
+      input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    } finally {
+      picking = false;
+    }
+  };
+  HTMLInputElement.prototype.click = function click() {
+    if (passing || !choosesFiles(this)) return native.click.call(this);
+    void fill(this);
+  };
+  if (typeof native.showPicker === "function") {
+    HTMLInputElement.prototype.showPicker = function showPicker() {
+      if (passing || !choosesFiles(this)) return native.showPicker.call(this);
+      void fill(this);
+    };
+  }
+  // A download (a link to the page's own bytes) is handed to the window,
+  // which saves it in the folder the person picks.
+  const downloads = (anchor) =>
+    anchor instanceof HTMLAnchorElement && anchor.hasAttribute("download") && /^(blob|data):/i.test(anchor.href);
+  const hand = (anchor) => {
+    const name = anchor.getAttribute("download") || "Download";
+    fetch(anchor.href)
+      .then((response) => response.arrayBuffer())
+      .then(
+        (bytes) => post({ kind: "save", name, bytes, download: true }, [bytes]),
+        (error) => post({ kind: "failed", error: `${name} could not be handed over: ${String((error && error.message) || error)}` }),
+      );
+  };
+  HTMLAnchorElement.prototype.click = function click() {
+    if (!downloads(this)) return native.follow.call(this);
+    hand(this);
+  };
+  // The same for a click on the page (a file input, its label, a link).
+  addEventListener(
+    "click",
+    (event) => {
+      if (event.defaultPrevented || passing) return;
+      const target = event.target;
+      if (choosesFiles(target)) {
+        event.preventDefault();
+        void fill(target);
+        return;
+      }
+      const anchor = target instanceof Element ? target.closest("a") : null;
+      if (downloads(anchor)) {
+        event.preventDefault();
+        hand(anchor);
+      }
+    },
+    true,
+  );
+  const pickOpen = (message) => {
+    const pick = picks.get(message.id);
+    if (pick) clearTimeout(pick.unanswered);
+  };
+  const picked = (message) => {
+    const pick = picks.get(message.id);
+    if (!pick) return;
+    picks.delete(message.id);
+    clearTimeout(pick.unanswered);
+    const resolve = pick.resolve;
+    const files = Array.isArray(message.files) ? message.files : [];
+    resolve(
+      files
+        .filter((file) => file && typeof file.name === "string" && file.bytes instanceof ArrayBuffer)
+        .map(
+          (file) =>
+            new File([file.bytes], file.name, {
+              type: typeof file.type === "string" ? file.type : "",
+              lastModified: Number.isFinite(file.lastModified) ? file.lastModified : Date.now(),
+            }),
+        ),
+    );
+  };
+
+  // ----------------------------------------------------------- the app
+  const canvas = document.querySelector("canvas[id]") || document.querySelector("[data-rast-app][id]");
+  // The contract names events and the API after the app: `wordcraft_canvas`
+  // and `pdfcraft` are WordCraft's and PdfCraft's canvases.
+  const app = canvas ? (canvas.getAttribute("data-rast-app") || canvas.id).replace(/_canvas$/, "") : "";
+  if (canvas) {
+    const parentMode = new URLSearchParams(location.search).has("host");
+    if (!parentMode && !canvas.hasAttribute("data-host")) canvas.setAttribute("data-host", "page");
+  }
+
   let ready = false;
   const api = () => {
-    const found = window[app];
+    const found = app ? window[app] : null;
     return found && typeof found.request === "function" ? found : null;
   };
   // The page's modules ran (Trunk's start event): what the app offers now is
@@ -44,6 +190,7 @@
   let started = false;
   let told = "";
   const hello = () => {
+    if (!canvas) return;
     const state = JSON.stringify([started, ready, Boolean(api())]);
     if (state === told) return;
     told = state;
@@ -77,29 +224,49 @@
       ...(payload.actionParams !== undefined ? { actionParams: payload.actionParams } : {}),
     });
   };
-  for (const [kind, keys] of Object.entries(fields)) {
-    canvas.addEventListener(`${app}:${kind}`, (event) => {
-      const detail = event.detail || {};
-      const message = { kind };
-      for (const key of keys) {
-        if (detail[key] === undefined) continue;
-        if (kind === "notify" && key === "kind") message.level = detail[key];
-        else message[key] = detail[key];
-      }
-      if (kind === "ready") {
-        ready = true;
-        started = true;
-      }
-      post(message);
-      if (kind === "ready") hello();
-    });
+  if (canvas) {
+    for (const [kind, keys] of Object.entries(fields)) {
+      canvas.addEventListener(`${app}:${kind}`, (event) => {
+        const detail = event.detail || {};
+        const message = { kind };
+        for (const key of keys) {
+          if (detail[key] === undefined) continue;
+          if (kind === "notify" && key === "kind") message.level = detail[key];
+          else message[key] = detail[key];
+        }
+        if (kind === "ready") {
+          ready = true;
+          started = true;
+        }
+        post(message);
+        if (kind === "ready") hello();
+      });
+    }
   }
+
+  // An app that reads its page requests while it draws (eframe's apps draw
+  // only when something happens) answers once it draws again: while a request
+  // waits, wake it with `popstate`, which eframe draws on and which changes
+  // nothing (PdfCraft 0.23 queues requests without waking itself).
+  const wake = () => {
+    try {
+      dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+    } catch {
+      // A page without history: nothing to wake.
+    }
+  };
 
   addEventListener("message", (event) => {
     if (event.source !== parent || event.origin !== rast) return;
     const message = event.data;
     if (!message || message.rastWeb !== 1) return;
-    if (message.kind === "open") {
+    if (message.kind === "pick-open") {
+      pickOpen(message);
+    } else if (message.kind === "picked") {
+      picked(message);
+    } else if (!canvas) {
+      // The rest is for an app that follows the contract.
+    } else if (message.kind === "open") {
       canvas.dispatchEvent(new CustomEvent(`${app}:open`, { detail: { name: String(message.name), bytes: message.bytes } }));
     } else if (message.kind === "saved") {
       canvas.dispatchEvent(new CustomEvent(`${app}:saved`, { detail: { id: message.id } }));
@@ -110,8 +277,15 @@
         post({ kind: "reply", id, ok: false, error: "this app takes no commands" });
         return;
       }
+      let wakes = 0;
+      const waking = setInterval(() => {
+        wakes += 1;
+        wake();
+        if (wakes >= 240) clearInterval(waking);
+      }, 250);
       Promise.resolve()
         .then(() => target.request(String(message.method), message.params ?? {}))
+        .finally(() => clearInterval(waking))
         .then(
           (result) => post({ kind: "reply", id, ok: true, result: result === undefined ? null : result }),
           (error) => post({ kind: "reply", id, ok: false, error: String((error && error.message) || error) }),
@@ -122,6 +296,7 @@
     }
   });
 
+  if (!canvas) return;
   // The app installs its API while it starts; say what it offers once it
   // runs, and keep looking for a while after.
   addEventListener("TrunkApplicationStarted", () => {

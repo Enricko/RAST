@@ -71,7 +71,22 @@ an `app` section; the `runtime` section is optional:
   `<name>:saved` on it, dispatches `<name>:ready`, `<name>:save`
   (`{name, bytes, id, saveAs}`), `<name>:dirty` and `<name>:failed` on it,
   and answers requests with `window.<name>.request(method, params)` (a
-  promise).
+  promise). While a request waits, the bridge fires `popstate` on the page
+  every quarter second: an app that reads its requests only while it draws
+  (eframe draws on `popstate`, PdfCraft 0.23 waits for a frame) answers.
+- Files for every web page (the release after RAST 0.11.0): the bridge
+  answers the page's file pickers and downloads with the person's RAST
+  files. A click on, or `click()`/`showPicker()` of, an
+  `<input type="file">` (not a folder input) asks the window (`pick`, with
+  the input's `accept` and `multiple`), which shows a File Station picker
+  of the files the input takes (every file on request) and hands the chosen
+  ones back (`picked`, at most 512 MB): they fill the input, which then
+  fires `input` and `change` (`cancel` when the person closes the picker).
+  A link with `download` to the page's own bytes (`blob:` or `data:`) is
+  handed to the window as a save with `download`, which the person saves
+  in a folder they pick. An app that follows the contract and saves a file
+  under the name of the one it opened this way (`saveAs` false) writes that
+  file.
 - Storage for web pages (RAST 0.9.21 and later): RAST's storage script
   (`src/apphost/web_storage.js`, before the bridge) gives the page
   `localStorage` and `indexedDB`, which the window keeps for the account on

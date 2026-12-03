@@ -4,9 +4,12 @@
 // Craft web host contract. The app takes documents (`open`), hands over what
 // it saves (`save`, answered by `saved`), says when it has unsaved changes
 // (`dirty`), and answers requests through its page command API (`request`,
-// answered by `reply`). RAST's storage in the page (`web-storage.ts`) asks
-// the window to keep what the page stores (`storage`, answered by
-// `storage-reply` when it has an `id`).
+// answered by `reply`). Any page's file pickers ask the window for the
+// person's files (`pick`, answered at once by `pick-open` and then by
+// `picked`), and its downloads come as
+// saves (`save` with `download`). RAST's storage in the page
+// (`web-storage.ts`) asks the window to keep what the page stores
+// (`storage`, answered by `storage-reply` when it has an `id`).
 //
 // Everything from the frame is the app's word, never trusted further than
 // that: the window decides where a save goes.
@@ -20,6 +23,23 @@ export interface WebSave {
   id?: unknown;
   /** The saved file becomes the document's file (Save As). */
   saveAs: boolean;
+  /** A download of the page's (not the app's Save): a copy saved where the person says. */
+  download: boolean;
+}
+
+/** What a page's file picker asks for. */
+export interface WebPick {
+  /** The input's `accept` (file name extensions and media types, comma separated). */
+  accept: string;
+  multiple: boolean;
+}
+
+/** A file the person chose, for the page. */
+export interface WebPickedFile {
+  name: string;
+  type: string;
+  lastModified: number;
+  bytes: ArrayBuffer;
 }
 
 export interface WebNotification {
@@ -40,6 +60,8 @@ export interface WebBridgeHooks {
   notify?(notification: WebNotification): void;
   /** What the page stores (`web-storage.ts`): the answer to send back. */
   storage?(request: Record<string, unknown>): Promise<unknown>;
+  /** The page's file picker: the files the person chose (none: closed without). */
+  pick?(request: WebPick): Promise<WebPickedFile[]>;
 }
 
 /** The frame's window, as the bridge posts to it. */
@@ -100,6 +122,7 @@ export class WebBridge {
             bytes: data.bytes,
             ...(data.id !== undefined ? { id: data.id } : {}),
             saveAs: data.saveAs === true,
+            download: data.download === true,
           });
         }
         break;
@@ -144,6 +167,22 @@ export class WebBridge {
         );
         break;
       }
+      case "pick": {
+        if (typeof data.id !== "number") break;
+        const id = data.id;
+        // The page keeps the browser's dialog unless the window says it shows its own.
+        this.post({ kind: "pick-open", id });
+        const hook = this.hooks.pick;
+        const request: WebPick = {
+          accept: typeof data.accept === "string" ? data.accept.slice(0, 2000) : "",
+          multiple: data.multiple === true,
+        };
+        (hook ? hook(request) : Promise.resolve([])).then(
+          (files) => this.picked(id, files),
+          () => this.picked(id, []),
+        );
+        break;
+      }
       case "reply": {
         const id = typeof data.id === "number" ? data.id : NaN;
         const waiting = this.pending.get(id);
@@ -170,6 +209,14 @@ export class WebBridge {
   /** Hand the app a document to open (the bytes move to the frame). */
   open(name: string, bytes: ArrayBuffer): void {
     this.post({ kind: "open", name, bytes }, [bytes]);
+  }
+
+  /** The files for the page's picker `id` (none: the person closed it). */
+  private picked(id: number, files: WebPickedFile[]): void {
+    this.post(
+      { kind: "picked", id, files: files.map(({ name, type, lastModified, bytes }) => ({ name, type, lastModified, bytes })) },
+      files.map((file) => file.bytes),
+    );
   }
 
   /** The save `id` is stored. */

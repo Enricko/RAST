@@ -3,7 +3,8 @@
 // the contract recognised as such once its page ran.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanFileName, OFFER_GRACE_MS, WebBridge, type WebSave } from "../src/core/web-bridge";
+import { cleanFileName, OFFER_GRACE_MS, WebBridge, type WebPick, type WebPickedFile, type WebSave } from "../src/core/web-bridge";
+import { accepts } from "../src/apps/files/picker";
 
 function harness() {
   const posted: Array<{ message: Record<string, unknown>; origin: string; transfer: unknown[] }> = [];
@@ -68,14 +69,16 @@ test("saves, unsaved changes and failures reach the window; odd messages do not"
   const bytes = new ArrayBuffer(2);
   h.bridge.receive({ rastWeb: 1, kind: "save", name: "Poem.docx", bytes, id: 7, saveAs: false });
   h.bridge.receive({ rastWeb: 1, kind: "save", name: "Poem.pdf", bytes });
+  h.bridge.receive({ rastWeb: 1, kind: "save", name: "Poem.png", bytes, download: true });
   h.bridge.receive({ rastWeb: 1, kind: "save", name: "x", bytes: "not bytes" });
   h.bridge.receive({ kind: "save", name: "y", bytes });
   h.bridge.receive(null);
   h.bridge.receive({ rastWeb: 1, kind: "dirty", dirty: true });
   h.bridge.receive({ rastWeb: 1, kind: "failed", error: "no WebGL2" });
   assert.deepEqual(h.saves, [
-    { name: "Poem.docx", bytes, id: 7, saveAs: false },
-    { name: "Poem.pdf", bytes, saveAs: false },
+    { name: "Poem.docx", bytes, id: 7, saveAs: false, download: false },
+    { name: "Poem.pdf", bytes, saveAs: false, download: false },
+    { name: "Poem.png", bytes, saveAs: false, download: true },
   ]);
   assert.deepEqual(h.dirty, [true]);
   assert.deepEqual(h.failed, ["no WebGL2"]);
@@ -104,6 +107,85 @@ test("a request settles with the app's reply, an error, or the limit", async () 
   h.bridge.dispose();
   await assert.rejects(open, /the window is closed/);
   await assert.rejects(h.bridge.request("ui.inspect", {}, 1000), /the window is closed/);
+});
+
+test("a page's file picker gets the files the person chose, moved to the frame", async () => {
+  const posted: Array<{ message: Record<string, unknown>; transfer: unknown[] }> = [];
+  const asked: WebPick[] = [];
+  let answer: Promise<WebPickedFile[]> = Promise.resolve([]);
+  const bridge = new WebBridge(
+    { postMessage: (message, _origin, transfer) => posted.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] }) },
+    {
+      pick: (request) => {
+        asked.push(request);
+        return answer;
+      },
+    },
+  );
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  const bytes = new ArrayBuffer(3);
+  answer = Promise.resolve([{ name: "Poem.docx", type: "application/msword", lastModified: 5, bytes }]);
+  bridge.receive({ rastWeb: 1, kind: "pick", id: 1, accept: ".docx,.odt", multiple: false });
+  await settle();
+  assert.deepEqual(asked, [{ accept: ".docx,.odt", multiple: false }]);
+  assert.deepEqual(posted[0]?.message, { rastWeb: 1, kind: "pick-open", id: 1 }, "said at once, before the person chooses");
+  assert.deepEqual(posted.at(-1)?.message, {
+    rastWeb: 1,
+    kind: "picked",
+    id: 1,
+    files: [{ name: "Poem.docx", type: "application/msword", lastModified: 5, bytes }],
+  });
+  assert.deepEqual(posted.at(-1)?.transfer, [bytes]);
+
+  // Closed without a choice, or the window could not get the files: none.
+  answer = Promise.resolve([]);
+  bridge.receive({ rastWeb: 1, kind: "pick", id: 2, multiple: true });
+  answer = Promise.reject(new Error("the server answered 500"));
+  bridge.receive({ rastWeb: 1, kind: "pick", id: 3, accept: 7 });
+  await settle();
+  assert.deepEqual(asked.slice(1), [
+    { accept: "", multiple: true },
+    { accept: "", multiple: false },
+  ]);
+  assert.deepEqual(
+    posted.slice(2).map((p) => p.message),
+    [
+      { rastWeb: 1, kind: "pick-open", id: 2 },
+      { rastWeb: 1, kind: "pick-open", id: 3 },
+      { rastWeb: 1, kind: "picked", id: 2, files: [] },
+      { rastWeb: 1, kind: "picked", id: 3, files: [] },
+    ],
+  );
+
+  // A pick without a number to answer by, or from outside the bridge: nothing.
+  bridge.receive({ rastWeb: 1, kind: "pick", id: "4" });
+  bridge.receive({ kind: "pick", id: 5 });
+  await settle();
+  assert.equal(asked.length, 3);
+
+  // A window without pickers answers with no files.
+  const bare: unknown[] = [];
+  const plain = new WebBridge({ postMessage: (message) => bare.push(message) }, {});
+  plain.receive({ rastWeb: 1, kind: "pick", id: 9 });
+  await settle();
+  assert.deepEqual(bare, [
+    { rastWeb: 1, kind: "pick-open", id: 9 },
+    { rastWeb: 1, kind: "picked", id: 9, files: [] },
+  ]);
+});
+
+test("the file picker shows what the app opens", () => {
+  assert.ok(accepts("", { name: "anything.bin" }));
+  assert.ok(accepts(".docx, .ODT", { name: "Letter.odt" }));
+  assert.ok(accepts(".docx,.odt", { name: "REPORT.DOCX" }));
+  assert.ok(!accepts(".docx,.odt", { name: "report.pdf" }));
+  assert.ok(!accepts(".docx", { name: ".docx" }));
+  assert.ok(accepts(".tar.gz", { name: "site.tar.gz" }));
+  assert.ok(accepts("image/*", { name: "a.webp", mime: "image/webp" }));
+  assert.ok(!accepts("image/*", { name: "a.txt", mime: "text/plain" }));
+  assert.ok(accepts("application/pdf,.fdf", { name: "Form.pdf", mime: "application/pdf" }));
+  assert.ok(accepts("*/*", { name: "x" }));
 });
 
 test("file names from the app come down to one safe name", () => {

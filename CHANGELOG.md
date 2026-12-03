@@ -9,6 +9,20 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- Web page windows (the Craft apps from App Center, and any web page app)
+  work with your RAST files: the app's own **Open** chooses from File
+  Station (the files the app opens, or every file) in place of the
+  browser's file dialog, and what the app would download is saved in a
+  folder you pick. Saving a document opened this way writes that file.
+
+### Fixed
+
+- RAST AI gets its answers from a web page app that reads requests only
+  while it draws (PdfCraft 0.23): the window wakes the app while a request
+  waits.
+
 ### Changed
 
 - AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel
