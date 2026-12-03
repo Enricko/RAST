@@ -58,6 +58,7 @@ import {
 } from "./window-session";
 import { ViewTracker, type WindowView } from "./window-view";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
+import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
 
 const MAX_PINNED = 8;
 const MAX_TASKBAR_WINDOWS = 10;
@@ -688,19 +689,47 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   };
 
   /** The topmost window of `appId` that answers requests. */
-  function requestTarget(appId: string): AppRequestHandler | null {
+  function requestTarget(appId: string): { id: string; handle: AppRequestHandler } | null {
     const order = wm.stackOrder();
     for (let index = order.length - 1; index >= 0; index -= 1) {
-      const entry = requestHandlers.get(order[index] ?? "");
-      if (entry?.appId === appId) return entry.handle;
+      const id = order[index] ?? "";
+      const entry = requestHandlers.get(id);
+      if (entry?.appId === appId) return { id, handle: entry.handle };
     }
     return null;
   }
 
-  async function requestApp(appId: string, method: string, params?: unknown): Promise<unknown> {
+  /** The window of `appId` with this key in the desktop session, when it answers requests. */
+  function requestWindowByKey(appId: string, key: string): { id: string; handle: AppRequestHandler } | null {
+    for (const [id, entryKey] of windowKeys) {
+      if (entryKey !== key) continue;
+      const entry = requestHandlers.get(id);
+      if (entry?.appId === appId) return { id, handle: entry.handle };
+    }
+    return null;
+  }
+
+  /**
+   * Hand `method` to a window of `appId`: the one with the session key
+   * `key` (RAST AI keeps working in the window it started in), otherwise
+   * the topmost, opening the app when none is open. Answers with the key of
+   * the window that answered.
+   */
+  async function requestWindow(
+    appId: string,
+    method: string,
+    params: unknown,
+    key: string | null = null,
+  ): Promise<{ result: unknown; window: string | null }> {
     const app = visibleApps().find((candidate) => candidate.id === appId);
-    if (!app) throw new Error(`${findApp(appId)?.name ?? appId} is not available to this account`);
-    let target = requestTarget(appId);
+    if (!app) throw new CodedError("no_app", `${findApp(appId)?.name ?? appId} is not available to this account`);
+    let target = key ? requestWindowByKey(appId, key) : null;
+    // A window the person closed took its document with it; only opening one
+    // again goes to a new window.
+    if (key && !target && method !== "rast.open" && method !== "rast.openFile") {
+      throw new CodedError("window_closed", `${app.name}'s window was closed`);
+    }
+    if (!target) target = requestTarget(appId);
     if (!target) {
       // Open it, then wait for its window to start; a window already open
       // answers as soon as it has mounted, or not at all.
@@ -713,7 +742,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       }
     }
     if (!target) throw new Error(`${app.name} takes no commands`);
-    return target(method, params ?? {});
+    const result = await target.handle(method, params ?? {});
+    return { result, window: windowKeys.get(target.id) ?? null };
+  }
+
+  async function requestApp(appId: string, method: string, params?: unknown): Promise<unknown> {
+    return (await requestWindow(appId, method, params ?? {})).result;
   }
 
   /**
@@ -1415,6 +1449,13 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // The account's other pages saved their windows: show them here too.
   if (!options.solo) {
     disposers.push(realtime.on<SessionUpdate>("desktop.session", (data) => sessionSaver.receive(data)));
+    // RAST AI works in this page's own app windows (RAST host API 10).
+    disposers.push(
+      realtime.on<DesktopRequestEvent>("desktop.request", (data) => {
+        if (disposed) return;
+        void takeRequest(deps.api, requestWindow, data ?? {}, () => document.visibilityState === "hidden");
+      }),
+    );
   }
   disposers.push(
     realtime.onResync(() => {

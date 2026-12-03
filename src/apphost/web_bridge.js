@@ -360,6 +360,20 @@
     }
   });
 
+  // The person's own clicks and keys in the page (not the app's events, nor
+  // RAST AI's, which the app takes through its command API): RAST AI waits
+  // until they pause before its next step in this window.
+  let lastActivity = 0;
+  const activity = (event) => {
+    if (!event.isTrusted) return;
+    const now = Date.now();
+    if (now - lastActivity < 300) return;
+    lastActivity = now;
+    post({ kind: "activity" });
+  };
+  addEventListener("pointerdown", activity, { capture: true, passive: true });
+  addEventListener("keydown", activity, { capture: true, passive: true });
+
   if (!canvas) return;
   // Say at once that an app that follows the contract is starting (the
   // window shows its cover until it runs).

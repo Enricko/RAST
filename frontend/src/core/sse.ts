@@ -13,6 +13,8 @@
 //   * online/offline + visibility/wake handling,
 //   * lifecycle: idle disconnect when nothing listens, resume on demand.
 
+import { PAGE_ID } from "./page-id";
+
 export interface RastEvent<T = unknown> {
   kind: string;
   ts: number;
@@ -57,6 +59,7 @@ const KNOWN_EVENTS = [
   "settings.changed",
   "appearance.changed",
   "desktop.session",
+  "desktop.request",
   "group.changed",
   "access.changed",
   "package.changed",
@@ -247,7 +250,8 @@ export class EventStream {
     let source: EventSource;
     try {
       // Same-origin cookie auth: credentials never appear in the URL.
-      source = new EventSource("/api/events", { withCredentials: true });
+      // The page's id: RAST knows the account's open desktop pages by it.
+      source = new EventSource(`/api/events?page=${encodeURIComponent(PAGE_ID)}`, { withCredentials: true });
     } catch {
       this.scheduleReconnect();
       return;

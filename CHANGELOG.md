@@ -31,6 +31,14 @@ this file by `scripts/changelog-section.sh`.
   it too: click into the picture and your clicks, typing, scrolling and
   pastes go to the app on the server (a Mac's Command key works as Ctrl
   there), while the app package waits for you to pause.
+- RAST AI works in your own app windows: in WordCraft it writes in the
+  WordCraft window on your desktop while you watch, and you can edit in the
+  same window (its next step waits until you pause, and it hears that you
+  worked there). An app package hands each step to the app's window on one
+  of your open desktop pages (host API 10). When your browser closes, the
+  work goes on in the app on the server, from a copy of a new document it
+  keeps after each step, and comes back into your window when you open RAST
+  again.
 
 ### Fixed
 

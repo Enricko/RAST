@@ -272,6 +272,51 @@ folded together. Events, in the `frame` space:
 `m` is Chrome's modifier bits (Alt 1, Ctrl 2, Meta 4, Shift 8); a Mac's
 Command key arrives as Ctrl, the app's shortcut key on the server.
 
+`hostApi` 10 lets an app package work in the person's own window of an
+app, on their desktop, the one they see and edit in (RAST AI in WordCraft,
+as an agent drives a running app). `POST /v1/users/{id}/desktop/requests`
+with `{app, method, params, page?, window?, waitMs?}` hands one method to
+the account's window of `app` (an app the account may open now) on one of
+its open desktop pages; the first page to take it runs it, opening the app
+when no window of it is open. The answer is `{ok: true, result, page,
+window}` or `{ok: false, error, code?}`, where `page` names the desktop page
+and `window` the app's window in it: give both with the next request to
+stay in that window. `code` is `no_page` (no desktop page of the account is
+open; `GET /v1/users/{id}/desktop/pages` gives `{open}`, their count),
+`page_gone` (the page closed or loaded again), `window_closed` (the window
+named is closed), `timeout` (after `waitMs`, default 120 s, at most 30
+minutes) or `busy`. Bodies up to 48 MiB.
+
+The window runs the app's own page command API methods (`ui.*`,
+`engine.*`, `document.*`) and its own:
+
+- `rast.state {}`: `{path, name, dirty, holder, saved, active, documents}`,
+  the open file (null for a new document), whether it has unsaved changes,
+  the files saved for the package since it last asked (`saved`: what the
+  app saves while a request runs, or within 3 seconds after, goes beside
+  the open file, Home for a new one, with a numbered name if one is taken,
+  without a dialog) and the document in front (`active`: `{id, title,
+  dirty}`, from the app's `ui.inspect`);
+- `rast.pause {}`: waits until the person paused their own clicks and keys
+  in the window for 1.5 seconds (15 seconds at most), then `rast.state`
+  with `worked`, the person's clicks and keys since the last `rast.pause`;
+- `rast.open {name, bytes, path?, unsaved?, holder?}`: open a document
+  (base64 `bytes`), as the file `path` or a new one; `unsaved` keeps the
+  window's unsaved mark; `holder` names whose work it is;
+- `rast.openFile {path, holder?}`: open one of the person's files;
+- `rast.copy {method, params}`: run one of the app's methods that makes a
+  copy of the document (WordCraft's Save As .md leaves the document as it
+  is) and answer `{name, bytes}` (base64, 16 MiB at most) in place of
+  saving it among the person's files;
+- `rast.batch {before?, calls, after?}`: up to 60 methods in order, `{before?,
+  batch: [{ok, result | error, code?}], after?}`; `calls` stop at the first
+  that fails, `after` runs whatever happened.
+
+A desktop page counts as open while its live updates are connected
+(`/api/events?page=<id>`); a page in a hidden tab takes a request after one
+in view had the chance. The person's clicks and keys in the frame reach
+the window as `{kind: "activity"}` messages of RAST's web bridge.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets

@@ -6,6 +6,14 @@
 // stores what it saves (Save writes the open file, or the file it opened
 // through the picker; Save As and exports ask for a folder), and answers
 // other apps' requests (RAST AI working in it) through its page command API.
+// RAST AI works in this window as the person sees it (RAST host API 10): it
+// opens its documents here (`rast.open`, `rast.openFile`), waits until the
+// person paused their own clicks and keys (`rast.pause`), reads where the
+// window is (`rast.state`), and what the app saves while it works goes
+// beside the open file (Home for a new one) without asking. `rast.copy`
+// hands RAST AI a copy the app makes with one of its own methods (an export
+// that leaves the document as it is), kept off the person's files: RAST AI
+// goes on from it when this page closes before a new document was saved.
 // What the page stores (its localStorage and IndexedDB) the window keeps for
 // the account (see `web-storage.ts`). The app's own files (its WebAssembly,
 // PdfCraft's 117 MB) the window keeps in the browser's cache for RAST's
@@ -50,6 +58,18 @@ const COVER_LIMIT_MS = 180_000;
 const HEARD_WAIT_MS = 1_500;
 /** Files this large say how far their download got on the cover. */
 const PROGRESS_FROM_BYTES = 2 * 1024 * 1024;
+/** RAST AI's next step waits until the person paused this long… */
+const PAUSE_MS = 1_500;
+/** …at most this long. */
+const PAUSE_LIMIT_MS = 15_000;
+/** A save this soon after another app's request is that app's (RAST AI's). */
+const AGENT_SAVE_GRACE_MS = 3_000;
+/** How long the window asks the app which document is in front. */
+const INSPECT_LIMIT_MS = 5_000;
+/** How long a copy (`rast.copy`) may take after the app's method answered… */
+const COPY_LIMIT_MS = 10_000;
+/** …and its largest size. */
+const MAX_COPY_BYTES = 16 * 1024 * 1024;
 
 interface WebWindow {
   appId: string;
@@ -130,6 +150,23 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   const picked = new Map<string, string>();
   /** Where the picker opens next: the folder of the last file chosen. */
   let pickFolder: string | null = null;
+  // RAST AI in this window (see the top).
+  /** When the person last clicked or pressed a key in the app, and how often since RAST AI asked. */
+  let lastActivity = 0;
+  let activities = 0;
+  /** Another app's requests running now, and when the last ended: what the app saves then is theirs. */
+  let working = 0;
+  let workEnded = 0;
+  /** Files saved for those requests since RAST AI last asked. */
+  const agentSaved: string[] = [];
+  /** Files this window wrote. */
+  const written = new Set<string>();
+  /** The chat whose work this window has open (`rast.open`, `rast.openFile`). */
+  let holder: string | null = null;
+  /** A document RAST AI handed over unsaved: the app takes it as saved. */
+  let unsavedCopy = false;
+  /** RAST AI's copy on its way (`rast.copy`): the app's next save is it, not a file. */
+  let copying: ((save: WebSave) => void) | null = null;
   const storage = new WebAppStorage(ctx.api, window.appId, (error) => {
     if (storageWarned || lifecycle.signal.aborted) return;
     storageWarned = true;
@@ -137,7 +174,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   });
 
   const showTitle = () => {
-    const mark = dirty ? "• " : "";
+    const mark = dirty || unsavedCopy ? "• " : "";
     ctx.setTitle(path ? `${mark}${baseName(path)} — ${window.name}` : `${mark}${window.name}`);
   };
 
@@ -145,7 +182,15 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     { postMessage: (message, origin, transfer) => frame.contentWindow?.postMessage(message, origin, transfer ?? []) },
     {
       save: (save) => {
-        saving = saving.then(() => store(save)).catch((error) => {
+        if (copying) {
+          const take = copying;
+          copying = null;
+          take(save);
+          if (save.id !== undefined) bridge.saved(save.id);
+          return;
+        }
+        const byAgent = working > 0 || Date.now() - workEnded < AGENT_SAVE_GRACE_MS;
+        saving = saving.then(() => store(save, byAgent)).catch((error) => {
           ctx.toast.error(`Could not save ${cleanFileName(save.name) || "the file"}: ${errorMessage(error)}`);
         });
       },
@@ -182,6 +227,10 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       storage: (request) => storage.handle(request),
       pick: (request) => choose(request),
       fetch: (url) => appFile(url),
+      activity: () => {
+        lastActivity = Date.now();
+        activities += 1;
+      },
     },
   );
 
@@ -239,6 +288,10 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       bridge.open(name, bytes);
       path = next;
       dirty = false;
+      unsavedCopy = false;
+      holder = null;
+      // A Save of this document by its name writes it, also once another is in front.
+      picked.set(name, next);
       ctx.saveState({ path });
       showTitle();
       // The app reads it in its next frames.
@@ -325,6 +378,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       picked.set(first.name, first.path);
       // An app that takes documents gets it back after a reload of the desktop.
       if (bridge.takesDocumentsNow) {
+        holder = null;
+        unsavedCopy = false;
         path = first.path;
         ctx.saveState({ path });
         showTitle();
@@ -359,18 +414,45 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     return target;
   }
 
-  async function store(save: WebSave): Promise<void> {
+  /**
+   * Where RAST AI's Save As or export goes: beside the open file (Home for a
+   * new one), under a name of its own (`name (2).ext`) beside a file there
+   * that this window did not write.
+   */
+  async function placeFor(name: string): Promise<string> {
+    const folder = path ? parentPath(path) : "/";
+    for (let n = 1; n < 1000; n += 1) {
+      const candidate = joinPath(folder, n === 1 ? name : numberedName(name, n));
+      if (candidate === path || written.has(candidate)) return candidate;
+      const exists = await ctx.api
+        .get("/api/files/stat", { path: candidate })
+        .then(() => true)
+        .catch(() => false);
+      if (!exists) return candidate;
+    }
+    return joinPath(folder, name);
+  }
+
+  async function store(save: WebSave, byAgent = false): Promise<void> {
     const name = cleanFileName(save.name) || "Untitled";
     // Save writes the open file, or the file of that name the app opened
-    // through the picker; everything else goes where the person says.
+    // through the picker; everything else goes where the person says (or,
+    // saved for RAST AI, beside the open file).
     const own = save.download || save.saveAs ? null : path && baseName(path) === name ? path : (picked.get(name) ?? null);
-    const target = own ?? (await chooseTarget(name));
+    const target = own ?? (byAgent ? await placeFor(name) : await chooseTarget(name));
     if (!target) return;
-    const file = new File([save.bytes], name);
-    await ctx.api.upload(parentPath(target), file, { name, overwrite: true });
+    // RAST AI's file may take a numbered name (`Report (2).docx`): the
+    // app's next Save of this name writes it again.
+    const fileName = baseName(target);
+    if (fileName !== name && !save.download) picked.set(name, target);
+    const file = new File([save.bytes], fileName);
+    await ctx.api.upload(parentPath(target), file, { name: fileName, overwrite: true });
+    written.add(target);
+    if (byAgent) agentSaved.push(target);
+    if (!save.download) unsavedCopy = false;
     if (save.id !== undefined) bridge.saved(save.id);
     if (target !== path) {
-      if (!own) ctx.toast.success(`Saved ${name} to ${parentPath(target) === "/" ? "Home" : parentPath(target)}`);
+      if (!own) ctx.toast.success(`Saved ${fileName} to ${parentPath(target) === "/" ? "Home" : parentPath(target)}`);
       // A download is a copy: the window's document stays what it was.
       if (!save.download && (own || save.saveAs || !path)) {
         path = target;
@@ -393,11 +475,135 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   });
 
   ctx.onRequest(async (method, params) => {
-    await opening;
-    if (!(await bridge.takesCommands(START_LIMIT_MS))) throw new Error(`${window.name} takes no commands`);
-    if (ctx.window.isMinimized()) ctx.window.focus();
-    return bridge.request(method, params, REQUEST_LIMIT_MS);
+    if (method.startsWith("rast.")) return windowMethod(method, (params ?? {}) as Record<string, unknown>);
+    working += 1;
+    try {
+      await opening;
+      if (!(await bridge.takesCommands(START_LIMIT_MS))) throw new Error(`${window.name} takes no commands`);
+      if (ctx.window.isMinimized()) ctx.window.focus();
+      return await bridge.request(method, params, REQUEST_LIMIT_MS);
+    } finally {
+      working -= 1;
+      workEnded = Date.now();
+    }
   });
+
+  /** Where the window is, for RAST AI (the files saved for it since it last asked go with it). */
+  async function windowState(): Promise<Record<string, unknown>> {
+    await saving;
+    const saved = agentSaved.splice(0);
+    let active: Record<string, unknown> | null = null;
+    if (bridge.takesDocumentsNow && (await bridge.takesCommands(1_000))) {
+      try {
+        const ui = (await bridge.request("ui.inspect", {}, INSPECT_LIMIT_MS)) as { documents?: unknown } | null;
+        const documents = Array.isArray(ui?.documents) ? (ui.documents as Record<string, unknown>[]) : [];
+        const front = documents.find((doc) => doc && doc.active === true);
+        if (front) {
+          active = {
+            id: front.id ?? null,
+            title: typeof front.title === "string" ? front.title : null,
+            dirty: front.dirty === true,
+          };
+        }
+      } catch {
+        // An app that does not say which document is in front.
+      }
+    }
+    return {
+      path,
+      name: path ? baseName(path) : null,
+      dirty: dirty || unsavedCopy,
+      holder,
+      saved,
+      active,
+      documents: bridge.takesDocumentsNow,
+    };
+  }
+
+  /** The window's own methods for RAST AI (`rast.*`). */
+  async function windowMethod(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const holderOf = (): string | null => (typeof params.holder === "string" ? params.holder.slice(0, 64) : null);
+    switch (method) {
+      case "rast.state":
+        await opening;
+        return windowState();
+      case "rast.pause": {
+        // The person's own clicks and keys come first: wait until they paused.
+        const until = Date.now() + PAUSE_LIMIT_MS;
+        while (Date.now() - lastActivity < PAUSE_MS && Date.now() < until && !lifecycle.signal.aborted) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        const worked = activities;
+        activities = 0;
+        await opening;
+        return { ...(await windowState()), worked };
+      }
+      case "rast.open": {
+        // A document RAST AI worked on elsewhere (its window on the server), unsaved.
+        if (!(await bridge.takesDocuments(START_LIMIT_MS, takesFiles))) {
+          throw new Error(`${window.name} opens files from its own File menu`);
+        }
+        const name = cleanFileName(typeof params.name === "string" ? params.name : "") || "Untitled";
+        const bytes = fromBase64(typeof params.bytes === "string" ? params.bytes : "");
+        if (bytes.byteLength === 0) throw new Error("the document came without its contents");
+        if (bytes.byteLength > MAX_OPEN_BYTES) throw new Error("the document is larger than 512 MB");
+        const target = typeof params.path === "string" && params.path.startsWith("/") ? params.path : null;
+        // A document still on its way gives way.
+        opened += 1;
+        await opening;
+        bridge.open(name, bytes);
+        path = target;
+        dirty = false;
+        unsavedCopy = params.unsaved === true;
+        holder = holderOf();
+        if (target) picked.set(name, target);
+        ctx.saveState(target ? { path: target } : {});
+        showTitle();
+        // The app reads it in its next frames.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return windowState();
+      }
+      case "rast.openFile": {
+        const next = typeof params.path === "string" ? params.path : "";
+        if (!next.startsWith("/")) throw new Error("give the file's path, like /Docs/Report.docx");
+        if (!(await bridge.takesDocuments(START_LIMIT_MS, takesFiles))) {
+          throw new Error(`${window.name} opens files from its own File menu`);
+        }
+        openDocument(next);
+        await opening;
+        if (path !== next) throw new Error(`${baseName(next)} did not open`);
+        holder = holderOf();
+        return windowState();
+      }
+      case "rast.copy": {
+        // A copy for RAST AI, made by one of the app's methods (WordCraft's
+        // Save As .md), kept off the person's files.
+        const copyMethod = typeof params.method === "string" ? params.method : "";
+        if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+$/.test(copyMethod) || copyMethod.startsWith("rast.")) {
+          throw new Error("give the app's method that makes the copy");
+        }
+        if (copying) throw new Error("a copy is on its way");
+        await opening;
+        if (!(await bridge.takesCommands(START_LIMIT_MS))) throw new Error(`${window.name} takes no commands`);
+        let take: (save: WebSave) => void = () => undefined;
+        const taken = new Promise<WebSave>((resolve) => {
+          take = resolve;
+        });
+        copying = take;
+        try {
+          await bridge.request(copyMethod, params.params ?? {}, REQUEST_LIMIT_MS);
+          const save = await Promise.race([taken, new Promise<null>((resolve) => setTimeout(() => resolve(null), COPY_LIMIT_MS))]);
+          if (!save) throw new Error(`${window.name} made no copy`);
+          if (save.bytes.byteLength > MAX_COPY_BYTES) throw new Error("the copy is larger than 16 MB");
+          return { name: cleanFileName(save.name) || "Untitled", bytes: toBase64(save.bytes) };
+        } finally {
+          if (copying === take) copying = null;
+        }
+      }
+      default:
+        throw new Error(`${window.name}'s window has no method ${method}`);
+    }
+  }
 
   // A click inside the frame stays in the frame: bring the window forward
   // when the frame takes the focus.
@@ -416,4 +622,32 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       frame.remove();
     },
   };
+}
+
+/** `name (n).ext`, the n-th name of its own. */
+export function numberedName(name: string, n: number): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+}
+
+/** Base64 of bytes. */
+export function toBase64(data: ArrayBuffer): string {
+  const bytes = new Uint8Array(data);
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(text);
+}
+
+/** Bytes from base64 (empty for anything else). */
+export function fromBase64(data: string): ArrayBuffer {
+  try {
+    const text = atob(data);
+    const bytes = new Uint8Array(text.length);
+    for (let index = 0; index < text.length; index += 1) bytes[index] = text.charCodeAt(index);
+    return bytes.buffer;
+  } catch {
+    return new ArrayBuffer(0);
+  }
 }

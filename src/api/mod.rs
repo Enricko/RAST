@@ -13,6 +13,7 @@ pub mod apps;
 pub mod auth;
 pub mod backup;
 pub mod desktop;
+pub mod desktop_requests;
 pub mod docker;
 pub mod events;
 pub mod files;
@@ -56,6 +57,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(appearance::routes())
         .merge(notifications::routes())
         .merge(desktop::routes())
+        .merge(desktop_requests::routes())
         .merge(apps::routes())
         .merge(docker::routes())
         .merge(terminal::routes())

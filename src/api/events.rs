@@ -19,7 +19,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::{
-    extract::{Extension, State},
+    extract::{Extension, Query, State},
     http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
 };
@@ -60,6 +60,16 @@ struct StreamState {
     /// the session's binding is checked with the session.
     window: Option<WindowScope>,
     state: AppState,
+    /// The desktop page this stream is (app packages' requests reach the
+    /// person's own windows through it, see `desktop_requests`).
+    _page: Option<crate::api::desktop_requests::PageGuard>,
+}
+
+/// `GET /api/events?page=<id>`: the desktop page asking (its random id).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct StreamQuery {
+    #[serde(default)]
+    page: Option<String>,
 }
 
 /// Events after which the session is checked at once rather than at the
@@ -71,9 +81,15 @@ pub async fn stream(
     State(state): State<AppState>,
     user: AuthUser,
     window: Option<Extension<WindowScope>>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     let window = window.map(|Extension(scope)| scope);
+    // A person's desktop page (a window's session on the server is none).
+    let page = match (&window, query.page) {
+        (None, Some(page)) => state.desk.connect(user.id, &page),
+        _ => None,
+    };
     let token = auth::cookie_value(&headers, session::SESSION_COOKIE).unwrap_or_default();
     let role = user.role.as_str().to_string();
     // Read the cursor *before* subscribing: an event published in between is
@@ -142,6 +158,7 @@ pub async fn stream(
         ended: false,
         window,
         state: state.clone(),
+        _page: page,
     };
 
     let live = futures::stream::unfold(state_data, move |mut st| {

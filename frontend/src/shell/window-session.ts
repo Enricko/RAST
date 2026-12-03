@@ -14,6 +14,7 @@
 // the way (its save is newer and the other pages show it instead).
 
 import type { ApiClient } from "../core/api";
+import { PAGE_ID } from "../core/page-id";
 import type { WindowPlacement, WindowRect, WindowState } from "../core/wm";
 import type { SavedDialog } from "./window-dialogs";
 import type { WindowView } from "./window-view";
@@ -131,7 +132,7 @@ export function createSessionSaver(
   capture: () => SavedSession,
   options: SessionSyncOptions = {},
 ): SessionSaver {
-  const pageId = newWindowKey().replace(/^w-/, "p-");
+  const pageId = PAGE_ID;
   let timer: number | undefined;
   let retry: number | undefined;
   let stopped = false;

@@ -290,3 +290,11 @@ test("the window hears a Craft page at once; documents are known as they come", 
   h.bridge.receive({ rastWeb: 1, kind: "ready" });
   assert.equal(h.bridge.takesDocumentsNow, true);
 });
+
+test("the person's clicks and keys in the page reach the window", () => {
+  let activity = 0;
+  const bridge = new WebBridge({ postMessage: () => undefined }, { activity: () => (activity += 1) });
+  bridge.receive({ rastWeb: 1, kind: "activity" });
+  bridge.receive({ rastWeb: 1, kind: "activity" });
+  assert.equal(activity, 2);
+});

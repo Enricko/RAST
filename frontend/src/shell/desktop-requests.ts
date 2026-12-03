@@ -1,0 +1,153 @@
+// RAST AI working in the person's own app windows (RAST host API 10): an
+// app package's request reaches the account's open desktop pages as the
+// `desktop.request` event `{id, app, page}`; this page takes it (the first
+// page to claim it; only the page named, when it names one), hands it to
+// its window of the app (`DesktopActions.request`) and posts the window's
+// answer. `rast.batch` runs several methods in that window in order: an
+// optional `before`, then `calls` up to the first that fails, then an
+// optional `after` whatever happened.
+
+import type { ApiClient } from "../core/api";
+import { errorMessage } from "../core/ui";
+import { PAGE_ID } from "../core/page-id";
+
+/** The event's data. */
+export interface DesktopRequestEvent {
+  id?: unknown;
+  app?: unknown;
+  page?: unknown;
+}
+
+/** What the page gets when it takes a request. */
+export interface ClaimedRequest {
+  app: string;
+  method: string;
+  params: unknown;
+  window: string | null;
+}
+
+/** One method of a batch. */
+export interface BatchStep {
+  method: string;
+  params?: unknown;
+}
+
+/** One method's outcome in a batch's answer. */
+export interface StepOutcome {
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+  code?: string;
+}
+
+/** The app's window answered (`window`: its key in the desktop session). */
+export interface WindowAnswer {
+  result: unknown;
+  window: string | null;
+}
+
+/** Hand one method to the account's window of `app` (`window`: only that one). */
+export type WindowRequest = (app: string, method: string, params: unknown, window: string | null) => Promise<WindowAnswer>;
+
+/** Methods of one batch at most. */
+export const MAX_BATCH_CALLS = 60;
+/** A hidden page waits this long before it takes a request: a page in view goes first. */
+export const HIDDEN_DELAY_MS = 600;
+
+/** An error with a code the package reads (`window_closed`, `busy`, …). */
+export class CodedError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export function codeOf(error: unknown): string | undefined {
+  return error instanceof CodedError ? error.code : undefined;
+}
+
+const METHOD = /^[A-Za-z0-9._-]{3,64}$/;
+
+/** A step as the batch gives it, or null for one that is not a method. */
+export function readStep(value: unknown): BatchStep | null {
+  if (!value || typeof value !== "object") return null;
+  const { method, params } = value as { method?: unknown; params?: unknown };
+  if (typeof method !== "string" || !METHOD.test(method) || !method.includes(".") || method === "rast.batch") return null;
+  return { method, params: params && typeof params === "object" ? params : {} };
+}
+
+/**
+ * Run one request: a single method, or `rast.batch` (`{before?, calls,
+ * after?}` → `{before?, batch: [outcome], after?}`). A batch follows the
+ * window the first step answered in.
+ */
+export async function runRequest(request: WindowRequest, claimed: ClaimedRequest): Promise<WindowAnswer> {
+  if (claimed.method !== "rast.batch") return request(claimed.app, claimed.method, claimed.params ?? {}, claimed.window);
+  const params = (claimed.params ?? {}) as { before?: unknown; calls?: unknown; after?: unknown };
+  const calls = Array.isArray(params.calls) ? params.calls : [];
+  if (calls.length > MAX_BATCH_CALLS) throw new Error(`a batch runs at most ${MAX_BATCH_CALLS} methods`);
+  const steps = calls.map(readStep);
+  if (steps.some((step) => step === null)) throw new Error("each call of a batch is {method, params}");
+  let window = claimed.window;
+  const one = async (step: BatchStep): Promise<StepOutcome> => {
+    try {
+      const answer = await request(claimed.app, step.method, step.params ?? {}, window);
+      window = answer.window ?? window;
+      return { ok: true, result: answer.result ?? null };
+    } catch (error) {
+      const code = codeOf(error);
+      return { ok: false, error: errorMessage(error), ...(code ? { code } : {}) };
+    }
+  };
+  const result: { before?: StepOutcome; batch: StepOutcome[]; after?: StepOutcome } = { batch: [] };
+  const before = params.before === undefined ? null : readStep(params.before);
+  if (before) result.before = await one(before);
+  if (!result.before || result.before.ok) {
+    for (const step of steps) {
+      if (!step) break;
+      const outcome = await one(step);
+      result.batch.push(outcome);
+      if (!outcome.ok) break;
+    }
+  }
+  const after = params.after === undefined ? null : readStep(params.after);
+  if (after) result.after = await one(after);
+  return { result, window };
+}
+
+/** Take a request RAST handed the account's pages, and answer it. */
+export async function takeRequest(
+  api: Pick<ApiClient, "post">,
+  request: WindowRequest,
+  event: DesktopRequestEvent,
+  hidden: () => boolean,
+): Promise<void> {
+  const id = typeof event.id === "string" ? event.id : "";
+  if (!id) return;
+  if (typeof event.page === "string" && event.page !== PAGE_ID) return;
+  // Another page in view takes it first.
+  if (typeof event.page !== "string" && hidden()) await new Promise((resolve) => setTimeout(resolve, HIDDEN_DELAY_MS));
+  const path = `/api/desktop/requests/${encodeURIComponent(id)}`;
+  let claimed: ClaimedRequest;
+  try {
+    claimed = await api.post<ClaimedRequest>(`${path}/claim`, { page: PAGE_ID });
+  } catch {
+    // Another page took it, or it no longer waits.
+    return;
+  }
+  let body: Record<string, unknown>;
+  try {
+    const answer = await runRequest(request, claimed);
+    body = { page: PAGE_ID, ok: true, result: answer.result ?? null, ...(answer.window ? { window: answer.window } : {}) };
+  } catch (error) {
+    const code = codeOf(error);
+    body = { page: PAGE_ID, ok: false, error: errorMessage(error), ...(code ? { code } : {}) };
+  }
+  try {
+    await api.post(`${path}/answer`, body);
+  } catch {
+    // The package stopped waiting.
+  }
+}

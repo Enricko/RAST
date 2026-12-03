@@ -11,7 +11,9 @@
 // from the window (`fetch`, answered at once by `fetch-open` and then by
 // `fetched`), which keeps them in the browser's cache. RAST's storage in the page
 // (`web-storage.ts`) asks the window to keep what the page stores
-// (`storage`, answered by `storage-reply` when it has an `id`).
+// (`storage`, answered by `storage-reply` when it has an `id`). The person's
+// own clicks and keys in the page (`activity`, at most a few a second) let
+// RAST AI wait until they pause.
 //
 // Everything from the frame is the app's word, never trusted further than
 // that: the window decides where a save goes.
@@ -107,6 +109,8 @@ export interface WebBridgeHooks {
   pick?(request: WebPick): Promise<WebPickedFile[]>;
   /** One of the app's own files (the page checked nothing: `url` is the page's word). */
   fetch?(url: string): Promise<WebAppFile>;
+  /** The person clicked or pressed a key in the page. */
+  activity?(): void;
 }
 
 /** The frame's window, as the bridge posts to it. */
@@ -176,6 +180,9 @@ export class WebBridge {
         break;
       case "dirty":
         this.hooks.dirty?.(data.dirty === true);
+        break;
+      case "activity":
+        this.hooks.activity?.();
         break;
       case "failed":
         this.hooks.failed?.(typeof data.error === "string" ? data.error : "");

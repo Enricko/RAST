@@ -3,7 +3,7 @@
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
-//! marked *7*, 8 those marked *8*):
+//! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -15,6 +15,8 @@
 //! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands, window}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does); `window` *3*: `web` (a web page window) or `desktop` (RAST's own window code) |
 //! | POST | `/v1/users/{id}/window-sessions` | *3*, bound since *8*: `{app}` → `{cookie, token, sessionId, expiresAt, app}`: a session for the account's window of `app` on the server. *8*: `app` is required (400 without it) and is one of `files`, `mail`, `monitor`, `logs` that the account may open now; Control Panel, Terminal, Sandbox Studio, Backup, App Center and Docker are refused (403); the account must have allowed the calling app to open that app's windows (Control Panel → Profile; otherwise 403 with code `consent_required`). The session reaches only that app's routes plus `GET /api/auth/me`, `/api/events` (that app's events only), `/api/appearance` and `/api/appfiles`, signs in requests from this server only, lasts 12 hours from its start (never extended), and ends when the consent, the account's role or its access to the app changes (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<app>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
 //! | DELETE | `/v1/users/{id}/window-sessions/{sessionId}` | *3* `{closed}`: ends such a session |
+//! | GET | `/v1/users/{id}/desktop/pages` | *10* `{open}`: how many desktop pages of the account are open now (in a browser) |
+//! | POST | `/v1/users/{id}/desktop/requests` | *10* `{app, method, params?, page?, window?, waitMs?}` → `{ok, result \| error, page, window, code?}`: one request to the account's own window of `app` (one the account may open) on one of its open desktop pages, as `DesktopActions.request` hands it (the app opens there first when no window of it is open). `page` (from an earlier answer): only that page takes it; `window`: only that window of the app (`code` `window_closed` when it is not there; for `rast.open` a new window opens instead). A web page window answers `rast.*` methods itself (`rast.state`, `rast.open`, `rast.openFile`, `rast.pause`; see docs/APP-PACKAGES.md) and `rast.batch` runs several in order. Without a page: `{ok: false, code}`, `no_page` (none open, or none took it in 6 seconds), `page_gone` (the page closed), `timeout` (after `waitMs`, default 120000, at most 1800000) or `busy`. At most 48 MiB |
 //! | POST | `/v1/users/{id}/desktop/windows` | *9* `{key, app, source}` → `{added}`: a live window on the account's desktop (saved in its desktop session and shown on its open pages; a page that opens later shows it too) of the app `app` (one the account may open), showing the app's own stream at `source` (a path below the calling app's `apiPrefix`, `text/event-stream`; see docs/APP-PACKAGES.md); one window per `key` (1-48 letters, digits, `-`, `_`), `added` false when it is there already; at most 4 live windows per desktop (the oldest gives way) |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
@@ -104,6 +106,13 @@ pub fn routes() -> Router<AppState> {
             axum::routing::delete(window_session_close),
         )
         .route("/v1/users/{id}/desktop/windows", post(desktop_window_add))
+        .route("/v1/users/{id}/desktop/pages", get(desktop_pages))
+        .route(
+            "/v1/users/{id}/desktop/requests",
+            post(desktop_request).layer(DefaultBodyLimit::max(
+                crate::api::desktop_requests::MAX_BODY,
+            )),
+        )
         .route("/v1/groups", get(groups))
         .route("/v1/events", post(events))
         .route("/v1/notifications", post(notifications_push))
@@ -157,7 +166,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 9,
+        "hostApi": 10,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -630,6 +639,107 @@ async fn desktop_window_add(
     };
     let added = crate::api::desktop::add_live_window(&state, user.id, &live).await?;
     Ok(Json(json!({"added": added})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopRequestBody {
+    app: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    page: Option<String>,
+    #[serde(default)]
+    window: Option<String>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+/// The account's open desktop pages (host API 10).
+async fn desktop_pages(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    let user = acting_user(&state, id).await?;
+    if !super::proxy::may_open(&state, &user, &app).await? {
+        return Err(AppError::Forbidden(
+            "this account may not open the app that asks",
+        ));
+    }
+    Ok(Json(json!({"open": state.desk.open_pages(user.id)})))
+}
+
+/// One request to the account's own window of an app on its desktop
+/// (host API 10; see `crate::api::desktop_requests`).
+async fn desktop_request(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<i64>,
+    Json(body): Json<DesktopRequestBody>,
+) -> AppResult<Json<Value>> {
+    use crate::api::desktop_requests::{method_name, page_id, Ask, DEFAULT_WAIT, MAX_WAIT};
+    let plain = |value: &str, max: usize| {
+        !value.is_empty()
+            && value.len() <= max
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if !plain(&body.app, 64) {
+        return Err(AppError::bad_request("app is an app id"));
+    }
+    if !method_name(&body.method) {
+        return Err(AppError::bad_request(
+            "method is a method's name, like engine.execute",
+        ));
+    }
+    let params = match body.params {
+        Value::Null => json!({}),
+        Value::Object(map) => Value::Object(map),
+        _ => return Err(AppError::bad_request("params is an object")),
+    };
+    if body.page.as_deref().is_some_and(|page| !page_id(page)) {
+        return Err(AppError::bad_request("page is a page's id from an answer"));
+    }
+    if body
+        .window
+        .as_deref()
+        .is_some_and(|window| !plain(window, 64))
+    {
+        return Err(AppError::bad_request(
+            "window is a window's id from an answer",
+        ));
+    }
+    let user = acting_user(&state, id).await?;
+    if !super::proxy::may_open(&state, &user, &app).await? {
+        return Err(AppError::Forbidden(
+            "this account may not open the app that asks",
+        ));
+    }
+    if !access::app_access(&state.db, &user, &body.app)
+        .await?
+        .allowed
+    {
+        return Err(AppError::Forbidden(
+            "this account may not open the app asked for",
+        ));
+    }
+    let wait = body
+        .wait_ms
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(DEFAULT_WAIT)
+        .clamp(std::time::Duration::from_secs(1), MAX_WAIT);
+    let ask = Ask {
+        app: body.app,
+        method: body.method,
+        params,
+        page: body.page,
+        window: body.window,
+        wait,
+    };
+    Ok(Json(state.desk.ask(&state.events, user.id, ask).await))
 }
 
 async fn window_session_open(

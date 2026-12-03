@@ -40,6 +40,9 @@ pub struct AppState {
     pub started_at: i64,
     pub login_ip_limiter: Arc<RateLimiter>,
     pub login_user_limiter: Arc<RateLimiter>,
+    /// The account's open desktop pages, for app packages' requests to the
+    /// person's own app windows (host API 10).
+    pub desk: Arc<crate::api::desktop_requests::Desk>,
 }
 
 impl AppState {
@@ -110,6 +113,7 @@ impl AppState {
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
             mail: crate::mail::Runtime::default(),
+            desk: Arc::default(),
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);
