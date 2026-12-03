@@ -203,7 +203,9 @@ Details: [security-audit-remediation.md](security-audit-remediation.md).
   `sudo systemctl restart rast-terminal` (open root shells end).
 - On its first start RAST downloads its 87 fonts (26.7 MB) from
   `raw.githubusercontent.com` in the background, checked file by file.
-- RAST AI 1.20.0 (App Center) needs RAST 0.12.0 (host API 11).
+- RAST AI 1.20.0 (App Center) works in your own WordCraft window with
+  RAST 0.12.0 (host API 10 and 11); with an older RAST it works in the app
+  on the server, as before.
 
 ## [0.11.0] - 2026-11-30
 
