@@ -66,6 +66,18 @@ test("an app without the contract is known once its page ran a while", async () 
   assert.equal(await h.bridge.takesCommands(10), false);
 });
 
+test("an app known to open files gets the whole limit to say so", async () => {
+  const h = harness();
+  h.bridge.receive({ rastWeb: 1, kind: "hello", app: "wordcraft", started: true, documents: false, commands: false });
+  const pending = h.bridge.takesDocuments(5000, true);
+  h.advance(OFFER_GRACE_MS * 3);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  h.bridge.receive({ rastWeb: 1, kind: "ready", version: "1", appVersion: "0.23.2" });
+  assert.equal(await pending, true);
+  const late = h.bridge.takesDocuments(20, true);
+  assert.equal(await late, true);
+});
+
 test("before the page ran, nothing is decided until the limit", async () => {
   const h = harness();
   assert.equal(await h.bridge.takesCommands(30), false);

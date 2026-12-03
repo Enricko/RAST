@@ -366,9 +366,181 @@ pub async fn put_session(
     Ok(Json(json!({"updatedAt": updated_at})))
 }
 
+/// The built-in window that shows an app's window on the server live (an
+/// app package's stream, `frontend/src/apps/live`).
+pub const LIVE_APP: &str = "live";
+/// Live windows a package may keep on one desktop at a time.
+pub const MAX_LIVE_WINDOWS: usize = 4;
+
+/// What a package asks to show: a live window of `app` from `source`.
+#[derive(Debug, Clone)]
+pub struct LiveWindow {
+    /// The package's own name for it (one window per key).
+    pub key: String,
+    /// The app shown (its icon and name on the window).
+    pub app: String,
+    /// The package's stream (`text/event-stream`) under its API prefix.
+    pub source: String,
+}
+
+impl LiveWindow {
+    fn session_key(&self) -> String {
+        format!("live-{}", self.key)
+    }
+
+    fn saved(&self) -> SavedWindow {
+        SavedWindow {
+            key: self.session_key(),
+            app_id: LIVE_APP.into(),
+            params: Some(json!({"source": self.source, "app": self.app, "key": self.key})),
+            rect: None,
+            state: WindowState::Normal,
+            minimized: false,
+            view: None,
+            dialogs: Vec::new(),
+        }
+    }
+}
+
+/// `session` with the live window `live` on top (when it has none of that
+/// key yet): the oldest live windows give way past [`MAX_LIVE_WINDOWS`], and
+/// the oldest of all past [`MAX_WINDOWS`]. None when it is there already.
+pub fn with_live_window(
+    session: Option<DesktopSession>,
+    live: &LiveWindow,
+) -> Option<DesktopSession> {
+    let mut session = session.unwrap_or(DesktopSession {
+        version: 1,
+        windows: Vec::new(),
+        focused: None,
+        stage: None,
+        dialogs: Vec::new(),
+    });
+    let key = live.session_key();
+    if session.windows.iter().any(|window| window.key == key) {
+        return None;
+    }
+    let live_count = |s: &DesktopSession| s.windows.iter().filter(|w| w.app_id == LIVE_APP).count();
+    while live_count(&session) >= MAX_LIVE_WINDOWS {
+        let Some(at) = session.windows.iter().position(|w| w.app_id == LIVE_APP) else {
+            break;
+        };
+        session.windows.remove(at);
+    }
+    while session.windows.len() >= MAX_WINDOWS {
+        session.windows.remove(0);
+    }
+    session.windows.push(live.saved());
+    if let Some(focused) = &session.focused {
+        if !session.windows.iter().any(|w| &w.key == focused) {
+            session.focused = None;
+        }
+    }
+    Some(session)
+}
+
+/// Put the live window on the account's desktop: saved in its session (a
+/// desktop that starts later shows it) and published to its open pages
+/// (they show it now). False when it is there already.
+pub async fn add_live_window(state: &AppState, user_id: i64, live: &LiveWindow) -> AppResult<bool> {
+    let row = sqlx::query("SELECT state FROM desktop_sessions WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let current = row
+        .and_then(|row| serde_json::from_str::<DesktopSession>(&row.get::<String, _>("state")).ok())
+        .filter(|s| s.validate().is_ok());
+    let Some(session) = with_live_window(current, live) else {
+        return Ok(false);
+    };
+    session.validate().map_err(AppError::bad_request)?;
+    let raw = serde_json::to_string(&session)
+        .map_err(|e| AppError::internal(format!("cannot store the desktop session: {e}")))?;
+    let updated_at: i64 = sqlx::query_scalar(
+        "INSERT INTO desktop_sessions (user_id, state, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET state = excluded.state,
+             updated_at = MAX(excluded.updated_at, desktop_sessions.updated_at + 1)
+         RETURNING updated_at",
+    )
+    .bind(user_id)
+    .bind(raw)
+    .bind(db::now_ms())
+    .fetch_one(&state.db)
+    .await?;
+    state.events.publish_user(
+        SESSION_EVENT,
+        user_id,
+        json!({"session": session, "updatedAt": updated_at, "origin": "rast-host"}),
+    );
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_window_joins_the_session_once_and_on_top() {
+        let live = |key: &str| LiveWindow {
+            key: key.into(),
+            app: "wordcraft".into(),
+            source: format!("/api/ai/live/{key}"),
+        };
+        let first = with_live_window(None, &live("c1-wordcraft")).expect("a new session");
+        assert!(first.validate().is_ok());
+        assert_eq!(first.windows.len(), 1);
+        assert_eq!(first.windows[0].key, "live-c1-wordcraft");
+        assert_eq!(first.windows[0].app_id, LIVE_APP);
+        assert_eq!(
+            first.windows[0].params.as_ref().unwrap()["source"],
+            "/api/ai/live/c1-wordcraft"
+        );
+        assert!(
+            with_live_window(Some(first.clone()), &live("c1-wordcraft")).is_none(),
+            "there already"
+        );
+
+        let mut desktop = session(vec![window("a"), window("b")]);
+        desktop.focused = Some("a".into());
+        let added = with_live_window(Some(desktop), &live("c2-pdfcraft")).unwrap();
+        assert_eq!(
+            added
+                .windows
+                .iter()
+                .map(|w| w.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "live-c2-pdfcraft"]
+        );
+        assert_eq!(added.focused.as_deref(), Some("a"));
+
+        // The oldest live windows give way; the others stay.
+        let mut many = added;
+        for i in 0..MAX_LIVE_WINDOWS + 2 {
+            many = with_live_window(Some(many), &live(&format!("k{i}"))).unwrap();
+        }
+        let lives: Vec<&str> = many
+            .windows
+            .iter()
+            .filter(|w| w.app_id == LIVE_APP)
+            .map(|w| w.key.as_str())
+            .collect();
+        assert_eq!(lives.len(), MAX_LIVE_WINDOWS);
+        assert_eq!(
+            lives.last(),
+            Some(&format!("live-k{}", MAX_LIVE_WINDOWS + 1).as_str())
+        );
+        assert!(many.windows.iter().any(|w| w.key == "a") && many.validate().is_ok());
+
+        // A full desktop: the oldest window gives way.
+        let full = session((0..MAX_WINDOWS).map(|i| window(&format!("w{i}"))).collect());
+        let mut full_focused = full.clone();
+        full_focused.focused = Some("w0".into());
+        let added = with_live_window(Some(full_focused), &live("z")).unwrap();
+        assert_eq!(added.windows.len(), MAX_WINDOWS);
+        assert_eq!(added.windows[0].key, "w1");
+        assert_eq!(added.focused, None, "the focused window gave way");
+        assert!(added.validate().is_ok());
+    }
 
     fn window(key: &str) -> SavedWindow {
         SavedWindow {

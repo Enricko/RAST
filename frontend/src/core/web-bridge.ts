@@ -267,9 +267,15 @@ export class WebBridge {
     return this.until(() => (this.heard ? true : null), limitMs);
   }
 
-  /** Whether the app takes documents (waits until it says, at most `limitMs`). */
-  takesDocuments(limitMs: number): Promise<boolean> {
-    return this.until(() => (this.documents ? true : this.settled() ? false : null), limitMs);
+  /**
+   * Whether the app takes documents (waits until it says, at most `limitMs`;
+   * an `expected` app gets the whole `limitMs` to say so).
+   */
+  takesDocuments(limitMs: number, expected = false): Promise<boolean> {
+    // An app known to open files (its package says what it opens) may take
+    // longer than the grace to say so on a busy computer: wait for it.
+    const gaveUp = () => (expected ? this.disposed : this.settled());
+    return this.until(() => (this.documents ? true : gaveUp() ? false : null), limitMs);
   }
 
   /** Whether the app answers requests (waits until it says, at most `limitMs`). */

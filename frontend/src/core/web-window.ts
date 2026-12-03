@@ -54,6 +54,8 @@ const PROGRESS_FROM_BYTES = 2 * 1024 * 1024;
 interface WebWindow {
   appId: string;
   name: string;
+  /** Files the app opens (its package says): it takes documents. */
+  opens?: string[] | null;
 }
 
 function pathOf(params: unknown): string | null {
@@ -86,6 +88,7 @@ async function readAll(response: Response, progress: ((done: number) => void) | 
 /** Show a web page window: its page fills the window. */
 export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): AppInstance {
   const lifecycle = new AppLifecycle(ctx);
+  const takesFiles = Boolean(window.opens?.length);
   const frame = document.createElement("iframe");
   frame.className = "package-web-frame";
   frame.title = window.name;
@@ -205,7 +208,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   frame.addEventListener("load", () => {
     void (async () => {
       if (!(await bridge.heardFrom(HEARD_WAIT_MS))) return uncover();
-      await bridge.takesDocuments(START_LIMIT_MS);
+      await bridge.takesDocuments(START_LIMIT_MS, takesFiles);
       await opening;
       lifecycle.setTimeout(uncover, 300);
     })();
@@ -223,7 +226,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     const ticket = ++opened;
     const name = baseName(next);
     opening = (async () => {
-      if (!(await bridge.takesDocuments(START_LIMIT_MS))) {
+      if (!(await bridge.takesDocuments(START_LIMIT_MS, takesFiles))) {
         if (ticket === opened) ctx.toast.info(`${window.name} opens files from its own File menu.`);
         return;
       }
@@ -381,7 +384,12 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   if (first) openDocument(first);
   ctx.onReopen((params) => {
     const next = pathOf(params);
-    if (next && next !== path) openDocument(next);
+    if (!next) return;
+    // The same file again: it may have changed since (RAST AI saved it in
+    // its window on the server), so the app reads it again, unless the
+    // person has changes of their own here.
+    if (next !== path || !dirty) openDocument(next);
+    else ctx.toast.info(`${baseName(next)} keeps your unsaved changes here. Save them, then open it again for its saved copy.`);
   });
 
   ctx.onRequest(async (method, params) => {

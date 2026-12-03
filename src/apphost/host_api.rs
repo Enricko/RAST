@@ -15,6 +15,7 @@
 //! | GET | `/v1/users/{id}/apps` | `{apps:[{id, name, description, opens, commands, window}]}`: the apps the account may open now (built in and installed), in the desktop's order; `opens` as in an app window's manifest; `commands`: its window may answer other apps' requests (a web page window: one that follows the Craft web host contract does); `window` *3*: `web` (a web page window) or `desktop` (RAST's own window code) |
 //! | POST | `/v1/users/{id}/window-sessions` | *3*, bound since *8*: `{app}` → `{cookie, token, sessionId, expiresAt, app}`: a session for the account's window of `app` on the server. *8*: `app` is required (400 without it) and is one of `files`, `mail`, `monitor`, `logs` that the account may open now; Control Panel, Terminal, Sandbox Studio, Backup, App Center and Docker are refused (403); the account must have allowed the calling app to open that app's windows (Control Panel → Profile; otherwise 403 with code `consent_required`). The session reaches only that app's routes plus `GET /api/auth/me`, `/api/events` (that app's events only), `/api/appearance` and `/api/appfiles`, signs in requests from this server only, lasts 12 hours from its start (never extended), and ends when the consent, the account's role or its access to the app changes (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<app>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
 //! | DELETE | `/v1/users/{id}/window-sessions/{sessionId}` | *3* `{closed}`: ends such a session |
+//! | POST | `/v1/users/{id}/desktop/windows` | *9* `{key, app, source}` → `{added}`: a live window on the account's desktop (saved in its desktop session and shown on its open pages; a page that opens later shows it too) of the app `app` (one the account may open), showing the app's own stream at `source` (a path below the calling app's `apiPrefix`, `text/event-stream`; see docs/APP-PACKAGES.md); one window per `key` (1-48 letters, digits, `-`, `_`), `added` false when it is there already; at most 4 live windows per desktop (the oldest gives way) |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
 //! | GET | `/v1/terminal/status` | the root helper's status, or 503 `terminal_off` |
@@ -102,6 +103,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/users/{id}/window-sessions/{session_id}",
             axum::routing::delete(window_session_close),
         )
+        .route("/v1/users/{id}/desktop/windows", post(desktop_window_add))
         .route("/v1/groups", get(groups))
         .route("/v1/events", post(events))
         .route("/v1/notifications", post(notifications_push))
@@ -155,7 +157,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 8,
+        "hostApi": 9,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -554,6 +556,82 @@ async fn notifications_push(
 /// Activity Logs, which the account may open now, and which the account
 /// allowed the calling app to open as it. The session reaches only that
 /// app's routes, from this server, for `WINDOW_SESSION_HOURS`.
+/// A live window's stream address: a plain path below the app's API prefix.
+fn live_source(source: &str, prefix: &str) -> bool {
+    let below = source
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1);
+    below
+        && source.len() <= 512
+        && !source.contains("//")
+        && !source.split('/').any(|part| part == "." || part == "..")
+        && source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./~%".contains(c))
+}
+
+#[derive(Deserialize)]
+struct LiveWindowRequest {
+    key: String,
+    app: String,
+    source: String,
+}
+
+/// Put a live window of one of the account's apps on its desktop (host API 9).
+async fn desktop_window_add(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<i64>,
+    Json(request): Json<LiveWindowRequest>,
+) -> AppResult<Json<Value>> {
+    let plain = |value: &str, max: usize| {
+        !value.is_empty()
+            && value.len() <= max
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if !plain(&request.key, 48) {
+        return Err(AppError::bad_request(
+            "key is 1-48 letters, digits, '-' or '_'",
+        ));
+    }
+    if !plain(&request.app, 64) {
+        return Err(AppError::bad_request("app is an app id"));
+    }
+    let Some(prefix) = app.api_prefix() else {
+        return Err(AppError::bad_request(
+            "only an app with a server has a stream to show",
+        ));
+    };
+    if !live_source(&request.source, prefix) {
+        return Err(AppError::bad_request(format!(
+            "source is a path below {prefix}/ (letters, digits and -_.~%)"
+        )));
+    }
+    let user = acting_user(&state, id).await?;
+    if !super::proxy::may_open(&state, &user, &app).await? {
+        return Err(AppError::Forbidden(
+            "this account may not open the app that asks for the window",
+        ));
+    }
+    if !access::app_access(&state.db, &user, &request.app)
+        .await?
+        .allowed
+    {
+        return Err(AppError::Forbidden(
+            "this account may not open the app shown",
+        ));
+    }
+    let live = crate::api::desktop::LiveWindow {
+        key: request.key,
+        app: request.app,
+        source: request.source,
+    };
+    let added = crate::api::desktop::add_live_window(&state, user.id, &live).await?;
+    Ok(Json(json!({"added": added})))
+}
+
 async fn window_session_open(
     State(state): State<AppState>,
     Extension(app): Extension<Arc<App>>,
@@ -1039,4 +1117,30 @@ async fn files_mkdir(
     )
     .await;
     Ok(Json(json!({ "entry": entry })))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_live_windows_source_is_a_path_below_the_apps_prefix() {
+        let ok = |s: &str| super::live_source(s, "/api/ai");
+        assert!(ok("/api/ai/live/12/wordcraft"));
+        assert!(ok("/api/ai/live/a-b_c.d~e%20"));
+        for bad in [
+            "/api/ai",
+            "/api/ai/",
+            "/api/aix/live",
+            "/api/files/download",
+            "/api/ai/../files",
+            "/api/ai/./x",
+            "/api/ai//x",
+            "/api/ai/live?x=1",
+            "/api/ai/live#x",
+            "https://evil.example/api/ai/x",
+            "/api/ai/x\\y",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        assert!(!ok(&format!("/api/ai/{}", "x".repeat(600))));
+    }
 }

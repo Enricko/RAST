@@ -23,9 +23,17 @@ this file by `scripts/changelog-section.sh`.
   browser after its first start, and the window shows the app's icon and
   name until the app runs, with the download's progress the first time. A
   document picked with the app's own Open opens again after the reload.
+- Live windows: an app package can put a window on your desktop that shows
+  work it does in an app's window on the server as it happens (RAST AI in
+  WordCraft: the picture, its pointer, clicks and typing), with **Open
+  chat**, **Stop** and **Open** for the file. It stays on your desktop, so
+  it shows again when you open your browser later (host API 9).
 
 ### Fixed
 
+- PdfCraft and WordCraft windows open their document again after a reload
+  on a busy computer: a window waits for an app that opens files to start
+  (it gave up after 4 seconds and showed the app's start screen).
 - App Center shows a catalog published within minutes after RAST started
   (the catalog watch took it as the one already seen until the next full
   check, hours later).
@@ -38,6 +46,9 @@ this file by `scripts/changelog-section.sh`.
 - AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel
   app list, Ask AI, groups, docs). Its package id `ai-agent`, app id `agent`
   and `/api/ai/*` stay the same, so installs, data and updates carry on.
+- Opening a file again in a web page window that already has it open reads
+  it again (it may have changed since), unless the window has unsaved
+  changes of its own.
 
 ### Planned
 

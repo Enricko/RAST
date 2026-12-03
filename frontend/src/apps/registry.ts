@@ -7,6 +7,7 @@ import { backupApp } from "./backup";
 import { controlPanelApp } from "./controlpanel";
 import { filesApp } from "./files";
 import { launcherApp } from "./launcher";
+import { liveApp } from "./live";
 import { logsApp } from "./logs";
 import { mailApp } from "./mail";
 import { monitorApp } from "./monitor";
@@ -28,6 +29,11 @@ export const APPS: AppDefinition[] = [
   studioApp,
 ];
 
+// Windows that open only from elsewhere (never listed on the desktop, in the
+// launcher or in App Center): a live window of an app on the server, which a
+// package puts on the desktop.
+const WINDOW_APPS: AppDefinition[] = [liveApp];
+
 // Package Center apps (see core/package-apps.ts): they join the built-in
 // apps, and one with a built-in app's id takes its place.
 let packageApps: AppDefinition[] = [];
@@ -47,7 +53,7 @@ export function allApps(): AppDefinition[] {
 }
 
 export function findApp(id: string): AppDefinition | undefined {
-  return packageApps.find((app) => app.id === id) ?? APPS.find((app) => app.id === id);
+  return packageApps.find((app) => app.id === id) ?? APPS.find((app) => app.id === id) ?? WINDOW_APPS.find((app) => app.id === id);
 }
 
 /** Apps visible to the current role (fallback when permissions are absent). */

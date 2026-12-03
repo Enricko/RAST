@@ -4976,3 +4976,193 @@ button.pkg-pill {
     animation: none;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Live window: an app's window on the server, as it happens (apps/live).
+   ------------------------------------------------------------------------- */
+.app.live-root {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.live-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  min-height: 36px;
+}
+
+.live-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-faint, #8b95a1);
+}
+
+.live-dot.is-working {
+  background: #2b9c74;
+  box-shadow: 0 0 0 0 rgba(43, 156, 116, 0.5);
+  animation: live-dot-pulse 1.6s ease-out infinite;
+}
+
+.live-dot.is-idle {
+  background: #d6a01d;
+}
+
+.live-dot.is-done {
+  background: var(--accent);
+}
+
+@keyframes live-dot-pulse {
+  to {
+    box-shadow: 0 0 0 7px rgba(43, 156, 116, 0);
+  }
+}
+
+.live-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-3, #eceff3);
+}
+
+.live-picture {
+  position: absolute;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+.live-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  padding: 24px;
+}
+
+.live-placeholder-icon {
+  display: grid;
+  place-items: center;
+  width: 76px;
+  height: 76px;
+  border-radius: 20px;
+  background: var(--surface, #fff);
+}
+
+.live-placeholder-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.live-placeholder-text {
+  font-size: 12px;
+  color: var(--text-dim);
+  max-width: 320px;
+}
+
+.live-pointer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  margin: -3px 0 0 -5px;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35));
+}
+
+.live-pointer.is-gliding {
+  transition: transform 0.35s cubic-bezier(0.3, 0.7, 0.3, 1);
+}
+
+.live-pointer.is-pressed svg {
+  transform: scale(0.88);
+}
+
+.live-typing {
+  position: absolute;
+  left: 22px;
+  top: 20px;
+  display: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.live-pointer.is-typing .live-typing {
+  display: block;
+}
+
+.live-ripples {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.live-ripple {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  animation: live-ripple 0.6s ease-out forwards;
+}
+
+.live-ripple.is-right {
+  border-color: #d6a01d;
+}
+
+@keyframes live-ripple {
+  from {
+    transform: scale(0.3);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+
+.live-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.live-foot-gap {
+  flex: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-pointer.is-gliding {
+    transition: none;
+  }
+  .live-dot.is-working,
+  .live-ripple {
+    animation: none;
+  }
+}

@@ -225,6 +225,36 @@ extended; withdrawing the consent, a change of the account's role, its
 access to the app or the calling app ends it at once. Window sessions
 opened before `hostApi` 8 end with the upgrade.
 
+`hostApi` 9 puts a live window on an account's desktop: `POST
+/v1/users/{id}/desktop/windows` with `{key, app, source}`. The window
+(RAST's built-in `live` window, titled with the app's name) shows the
+calling app's own stream at `source`, a path below its `apiPrefix`, so the
+person watches work the app does in an app's window on the server (RAST AI
+in WordCraft) as it happens. RAST saves it in the account's desktop session
+and shows it on the account's open pages at once; a page opened later
+(after the person closed the browser) shows it too. One window per `key`
+(1-48 letters, digits, `-`, `_`; `{"added": false}` when it is there
+already); `app` is an app the account may open now; at most 4 live windows
+per desktop (the oldest gives way). The person closes it like any window.
+
+The stream is `text/event-stream`, read with the person's session while the
+window shows (a hidden tab closes it) and opened again after a break:
+
+- `status` `{state, text, by, chat, stop, open}`: `state` is `working`,
+  `idle`, `done` or `closed`; `text` one line about it; `by` who works
+  (the window's title is "<app> · <by>"); `chat` an app to open for where
+  the work comes from (`{appId, params}`, the **Open chat** button); `stop`
+  a path of the same service to POST to stop the work (the **Stop**
+  button, while `working` or `idle`); `open` what the work made, to open in
+  the person's own app (`{appId, params, label?}`, e.g. `{"appId":
+  "wordcraft", "params": {"path": "/Docs/Report.docx"}}`).
+- `frame` `{jpeg, w, h}`: a picture of the window (base64 JPEG) and the size
+  of the space the pointer's points are in.
+- `pointer` `{x, y, action, toX?, toY?}`: where the worker pointed, in that
+  space; `action` is `move`, `click`, `double`, `right`, `drag` (to `toX`,
+  `toY`), `scroll`, `type` or `key`. The window draws the pointer gliding
+  there and a ring for clicks.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
