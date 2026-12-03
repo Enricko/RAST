@@ -16,6 +16,8 @@ this file by `scripts/changelog-section.sh`.
   Station (the files the app opens, or every file) in place of the
   browser's file dialog, and what the app would download is saved in a
   folder you pick. Saving a document opened this way writes that file.
+- After RAST is updated, an open desktop page offers **Reload** to use the
+  new version (it notices when live updates reconnect).
 
 ### Fixed
 

@@ -26,6 +26,7 @@ import { ToastCenter } from "../core/toast";
 import { NotificationService } from "../core/notifications";
 import { confirmDialog, contextMenu, dialogOpen, errorMessage, type ContextMenuEntry } from "../core/ui";
 import { getRealtime } from "../core/realtime";
+import { runningEntryScript, servesNewVersion } from "./new-version";
 import { WindowManager, type WindowInfo, type WindowPlacement } from "../core/wm";
 import { setFavicon } from "./brand";
 import { forcePasswordChange, forceTwoFactorSetup, showAboutDialog, showShortcutsDialog } from "./dialogs";
@@ -1423,6 +1424,26 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         (update) => sessionSaver.receive({ ...update, origin: null }),
         () => undefined,
       );
+    }),
+  );
+  // RAST restarted while this page ran (it restarts when it is updated):
+  // when it now serves a newer desktop, offer it.
+  const runningBundle = runningEntryScript();
+  let offeredReload = false;
+  disposers.push(
+    realtime.onResync(() => {
+      if (offeredReload || disposed || options.solo) return;
+      void servesNewVersion(runningBundle).then((changed) => {
+        if (!changed || offeredReload || disposed) return;
+        offeredReload = true;
+        toast.info("Reload to use it. Your windows open again as they are.", {
+          title: "RAST has a new version",
+          persist: false,
+          forcePopup: true,
+          timeoutMs: 0,
+          action: { label: "Reload", onClick: () => window.location.reload() },
+        });
+      });
     }),
   );
   let everConnected = deps.events.status === "connected";

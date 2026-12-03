@@ -170,7 +170,7 @@ export class WebBridge {
       case "pick": {
         if (typeof data.id !== "number") break;
         const id = data.id;
-        // The page keeps the browser's dialog unless the window says it shows its own.
+        // The page asks for a reload unless the window says it shows its picker.
         this.post({ kind: "pick-open", id });
         const hook = this.hooks.pick;
         const request: WebPick = {

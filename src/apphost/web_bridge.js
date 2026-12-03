@@ -36,9 +36,10 @@
   // browser's file dialog: the window says it opened it (`pick-open`), then
   // answers `picked` with the files the person chose, which fill the input
   // as a choice in the browser's dialog would (`input`, `change`), or with
-  // none (`cancel`). Folder inputs keep the browser's dialog, and so does a
-  // window that does not say it opened a picker (a RAST page loaded before
-  // this script).
+  // none (`cancel`). Folder inputs keep the browser's dialog. A window that
+  // does not say it opened a picker is a RAST page loaded before this script:
+  // it is asked to tell the person to reload (`failed`, shown by every RAST
+  // window), and the page's files stay RAST's.
   const native = {
     click: HTMLInputElement.prototype.click,
     showPicker: HTMLInputElement.prototype.showPicker,
@@ -47,8 +48,6 @@
   const picks = new Map();
   let nextPick = 1;
   let picking = false;
-  // The browser's own dialog, passed through.
-  let passing = false;
   const choosesFiles = (input) =>
     input instanceof HTMLInputElement && input.type === "file" && !input.disabled && !input.webkitdirectory;
   const choose = (input) =>
@@ -61,14 +60,6 @@
       picks.set(id, { resolve, unanswered });
       post({ kind: "pick", id, accept: String(input.accept || ""), multiple: Boolean(input.multiple) });
     });
-  const browserDialog = (input) => {
-    passing = true;
-    try {
-      native.click.call(input);
-    } finally {
-      passing = false;
-    }
-  };
   const fill = async (input) => {
     if (picking) {
       // One picker at a time: a second one ends as the person closing it.
@@ -79,12 +70,8 @@
     try {
       const files = await choose(input);
       if (files === null) {
-        // The click that asked is still the person's for a few seconds.
-        if (navigator.userActivation && !navigator.userActivation.isActive) {
-          input.dispatchEvent(new Event("cancel", { bubbles: true }));
-        } else {
-          browserDialog(input);
-        }
+        post({ kind: "failed", error: "Reload RAST's page (F5) to open your File Station files here." });
+        input.dispatchEvent(new Event("cancel", { bubbles: true }));
         return;
       }
       if (files.length === 0) {
@@ -101,12 +88,12 @@
     }
   };
   HTMLInputElement.prototype.click = function click() {
-    if (passing || !choosesFiles(this)) return native.click.call(this);
+    if (!choosesFiles(this)) return native.click.call(this);
     void fill(this);
   };
   if (typeof native.showPicker === "function") {
     HTMLInputElement.prototype.showPicker = function showPicker() {
-      if (passing || !choosesFiles(this)) return native.showPicker.call(this);
+      if (!choosesFiles(this)) return native.showPicker.call(this);
       void fill(this);
     };
   }
@@ -131,7 +118,7 @@
   addEventListener(
     "click",
     (event) => {
-      if (event.defaultPrevented || passing) return;
+      if (event.defaultPrevented) return;
       const target = event.target;
       if (choosesFiles(target)) {
         event.preventDefault();
