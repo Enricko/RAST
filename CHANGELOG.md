@@ -9,8 +9,75 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.12.0] - 2026-12-03
+
+RAST AI now writes in your own WordCraft window while you watch and edit
+alongside it; WordCraft and PdfCraft save by themselves; WordCraft gets
+Word's and Google Docs' fonts; administrators open the server's own
+folders in File Station; and the 25 findings of RAST's first security
+audit are fixed. Database schema v31 → v33.
+
+### Highlights
+
+- **RAST AI in your own WordCraft window**, live, with you editing in the
+  same document, and the work goes on when your browser closes.
+- **Autosave** in WordCraft and PdfCraft, switched with WordCraft's own
+  **AutoSave** switch.
+- **Word's and Google Docs' fonts** in WordCraft: documents in Times New
+  Roman, Arial or Calibri keep their lines and pages.
+- **Server folders (root)** in File Station for administrators and the
+  accounts they allow.
+- **Web page apps open and save your RAST files** and start in seconds
+  after a reload.
+- **Security**: the 25 findings of RAST's first audit are fixed (see
+  below).
+
 ### Added
 
+- **RAST AI works in your own app windows**: in WordCraft it writes in the
+  WordCraft window on your desktop while you watch, and you can edit in the
+  same window (its next step waits until you pause, and it hears that you
+  worked there). An app package hands each step to the app's window on one
+  of your open desktop pages (host API 10). When your page loads again or
+  your browser closes during a step, the document goes on exactly as it
+  was, from WordCraft's own copy RAST AI keeps after each step, in your
+  window or in the app on the server, and the step runs again there; it
+  comes back into your window when you open RAST again. "Save As
+  /Docs/Report.docx" saves into /Docs (host API 11), and a batch step can
+  wait on an earlier step's answer (`when`). Two documents in one WordCraft
+  window that RAST AI saves under the same name each get a file of their
+  own.
+- **Live windows**: an app package can put a window on your desktop that
+  shows work it does in an app's window on the server as it happens (RAST
+  AI in WordCraft: the picture, its pointer, clicks and typing), with
+  **Open chat**, **Stop** and **Open** for the file. It stays on your
+  desktop, so it shows again when you open your browser later (host API
+  9). You edit in it too: click into the picture and your clicks, typing,
+  scrolling and pastes go to the app on the server (a Mac's Command key
+  works as Ctrl there), while the app package waits for you to pause.
+- **Autosave in WordCraft and PdfCraft**: a document with a file (opened
+  from your files, or saved once) saves itself about 2 seconds after you
+  stop typing, and every 30 seconds while you keep going, your own edits
+  and RAST AI's alike. The window's unsaved mark (•) goes once it is saved.
+  A new document's first Save still asks where it goes. **AutoSave**
+  turns it off and on: in WordCraft, with WordCraft's own AutoSave switch
+  (in its title bar; a browser locks the app's switch, so RAST's takes its
+  place, in WordCraft's language, theme and size, and goes with its title
+  bar on the File screen and in Focus); in PdfCraft, with a switch in the
+  window's title bar. The window keeps its choice (also after a reload),
+  and a new window of the app starts with your last choice in that
+  browser.
 - **Word's and Google Docs' fonts in WordCraft**: RAST keeps a set of fonts
   for the apps in its windows and WordCraft takes them as the fonts
   installed on this computer, in every account and browser. Documents set
@@ -46,52 +113,46 @@ this file by `scripts/changelog-section.sh`.
   read only. Every change is in Activity Logs, marked "as root". Needs the
   root helper restarted once after updating:
   `sudo systemctl restart rast-terminal` (open root shells end).
-- **Autosave in WordCraft and PdfCraft**: a document with a file (opened
-  from your files, or saved once) saves itself about 2 seconds after you
-  stop typing, and every 30 seconds while you keep going, your own edits
-  and RAST AI's alike. The window's unsaved mark (•) goes once it is saved.
-  A new document's first Save still asks where it goes. **AutoSave**
-  turns it off and on: in WordCraft, with WordCraft's own AutoSave switch
-  (in its title bar; a browser locks the app's switch, so RAST's takes its
-  place, in WordCraft's language, theme and size, and goes with its title
-  bar on the File screen and in Focus); in PdfCraft, with a switch in the
-  window's title bar. The window keeps its choice (also after a reload),
-  and a new window of the app starts with your last choice in that
-  browser.
-
-- Web page windows (the Craft apps from App Center, and any web page app)
-  work with your RAST files: the app's own **Open** chooses from File
-  Station (the files the app opens, or every file) in place of the
-  browser's file dialog, and what the app would download is saved in a
-  folder you pick. Saving a document opened this way writes that file.
-- After RAST is updated, an open desktop page offers **Reload** to use the
-  new version (it notices when live updates reconnect).
-- Web page windows start in seconds after a reload of the desktop: the
+- **Your RAST files in web page apps** (the Craft apps from App Center, and
+  any web page app): the app's own **Open** chooses from File Station (the
+  files the app opens, or every file) in place of the browser's file
+  dialog, and what the app would download is saved in a folder you pick.
+  Saving a document opened this way writes that file.
+- **Web page apps start in seconds** after a reload of the desktop: the
   app's own files (PdfCraft's 117 MB, WordCraft's 71 MB) stay in this
   browser after its first start, and the window shows the app's icon and
   name until the app runs, with the download's progress the first time. A
   document picked with the app's own Open opens again after the reload.
-- Live windows: an app package can put a window on your desktop that shows
-  work it does in an app's window on the server as it happens (RAST AI in
-  WordCraft: the picture, its pointer, clicks and typing), with **Open
-  chat**, **Stop** and **Open** for the file. It stays on your desktop, so
-  it shows again when you open your browser later (host API 9). You edit in
-  it too: click into the picture and your clicks, typing, scrolling and
-  pastes go to the app on the server (a Mac's Command key works as Ctrl
-  there), while the app package waits for you to pause.
-- RAST AI works in your own app windows: in WordCraft it writes in the
-  WordCraft window on your desktop while you watch, and you can edit in the
-  same window (its next step waits until you pause, and it hears that you
-  worked there). An app package hands each step to the app's window on one
-  of your open desktop pages (host API 10). When your page loads again or
-  your browser closes during a step, the document goes on exactly as it
-  was, from WordCraft's own copy RAST AI keeps after each step, in your
-  window or in the app on the server, and the step runs again there; it
-  comes back into your window when you open RAST again. "Save As
-  /Docs/Report.docx" saves into /Docs (host API 11), and a batch step can
-  wait on an earlier step's answer (`when`). Two documents in one WordCraft
-  window that RAST AI saves under the same name each get a file of their
-  own.
+- **Reload offer after an update**: an open desktop page offers **Reload**
+  to use the new version (it notices when live updates reconnect).
+- **Apps that open windows as you** (Control Panel → Profile, host API 8):
+  which app (RAST AI) may open which app's windows on the server as you
+  (File Station, Mail, Resource Monitor, Activity Logs), each allowed with
+  your password and withdrawn with one click
+  (`/api/auth/window-consents`).
+
+### Changed
+
+- AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel
+  app list, Ask AI, groups, docs). Its package id `ai-agent`, app id `agent`
+  and `/api/ai/*` stay the same, so installs, data and updates carry on.
+- Opening a file again in a web page window that already has it open reads
+  it again (it may have changed since), unless the window has unsaved
+  changes of its own.
+- Turning on 2-factor authentication asks for your password
+  (`POST /api/auth/2fa/confirm` takes `password`), and making new recovery
+  codes asks for a current 6-digit code or an unused recovery code
+  (`POST /api/auth/2fa/recovery-codes` takes `code`); both answer 403
+  without them.
+- Account lockout counts wrong passwords per name **and address**, so a
+  stranger's guesses lock out only the stranger (migration
+  `0032_login_lockouts`).
+- An app's window on the server (host API 8) opens as one app only (File
+  Station, Mail, Resource Monitor or Activity Logs), with your consent,
+  from this server only, for at most 12 hours (migration
+  `0033_window_sessions`).
+- Sandbox Studio is for administrators only, whatever an access rule says;
+  a Studio app stops when its owner stops being an administrator.
 
 ### Fixed
 
@@ -105,25 +166,44 @@ this file by `scripts/changelog-section.sh`.
   while it draws (PdfCraft 0.23): the window wakes the app while a request
   waits.
 
-### Changed
+### Security
 
-- AI Agent is now called **RAST AI** everywhere RAST shows it (Control Panel
-  app list, Ask AI, groups, docs). Its package id `ai-agent`, app id `agent`
-  and `/api/ai/*` stay the same, so installs, data and updates carry on.
-- Opening a file again in a web page window that already has it open reads
-  it again (it may have changed since), unless the window has unsaved
-  changes of its own.
+From RAST's first security audit (run 1); each fix has its regression test.
+Details: [security-audit-remediation.md](security-audit-remediation.md).
 
-### Planned
+- **Mail**: drafts stay with their author and keep only inert formatting;
+  attachments go out as `application/octet-stream`; the SMTP listener takes
+  at most 4 messages at once with a 10-minute deadline, keeps a disk
+  reserve, reads at most 50 recipients per header and defers mail whose
+  sender checks run past 30 seconds; fetched mail is routed by the
+  provider's envelope header only; the newest `Authentication-Results`
+  header decides; a conversation shows only the messages of addresses you
+  hold, and only RAST's own requests mark it read.
+- **Sign-in and sessions**: current-password checks of a signed-in session
+  count against the sign-in limits; a successful sign-in keeps the
+  address's earlier failures (rate limit and Auto Block); the live event
+  stream ends as soon as its session is revoked.
+- **App windows and the host API**: window sessions are bound to the app
+  grant, the server and one app, and end after 12 hours; host API file
+  reads go through one no-follow descriptor; only RAST's own windows serve
+  a web page app its files.
+- **Packages and Studio**: package check output is read through RAST's own
+  descriptors; imported package commands stay off root's `PATH`; Studio
+  apps serve files only from inside their project and leave RAST's cookies
+  alone.
+- **Shared folders**: a new shared folder or group workspace gets a folder
+  of its own, never one a live share already uses.
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+### Upgrade notes
+
+- Database schema v31 → v33 (`0032_login_lockouts`, `0033_window_sessions`).
+  Migrations run forward only: roll back by stopping RAST, restoring the
+  backup taken before the update, then installing 0.11.0.
+- **Server folders** need the root helper restarted once after the update:
+  `sudo systemctl restart rast-terminal` (open root shells end).
+- On its first start RAST downloads its 87 fonts (26.7 MB) from
+  `raw.githubusercontent.com` in the background, checked file by file.
+- RAST AI 1.20.0 (App Center) needs RAST 0.12.0 (host API 11).
 
 ## [0.11.0] - 2026-11-30
 

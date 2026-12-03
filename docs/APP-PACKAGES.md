@@ -89,7 +89,7 @@ an `app` section; the `runtime` section is optional:
   promise). While a request waits, the bridge fires `popstate` on the page
   every quarter second: an app that reads its requests only while it draws
   (eframe draws on `popstate`, PdfCraft 0.23 waits for a frame) answers.
-- Files for every web page (the release after RAST 0.11.0): the bridge
+- Files for every web page (RAST 0.12.0 and later): the bridge
   answers the page's file pickers and downloads with the person's RAST
   files. A click on, or `click()`/`showPicker()` of, an
   `<input type="file">` (not a folder input) asks the window (`pick`, with
@@ -102,8 +102,8 @@ an `app` section; the `runtime` section is optional:
   in a folder they pick. An app that follows the contract and saves a file
   under the name of the one it opened this way (`saveAs` false) writes that
   file, and a reload of the desktop opens it in the app again.
-- The app's own files from the browser's cache (the release after RAST
-  0.11.0): a browser caches nothing for the page's sandboxed frame (it has
+- The app's own files from the browser's cache (RAST 0.12.0 and
+  later): a browser caches nothing for the page's sandboxed frame (it has
   no origin of its own), so every start downloaded the whole app again
   (PdfCraft is 117 MB). The page's `fetch` of a file in its own folder
   (`/api/appweb/<key>/…`, not a page, no query) asks the window (`fetch`,
@@ -116,7 +116,7 @@ an `app` section; the `runtime` section is optional:
   download the file again. Until the app says it runs (and the document it
   had open is back), its window shows the app's icon and name; a page
   without a Craft canvas shows once it loaded.
-- Fonts for web pages (the release after RAST 0.11.0): the page's
+- Fonts for web pages (RAST 0.12.0 and later): the page's
   `window.queryLocalFonts()` answers with the fonts RAST keeps for the apps
   (`/api/fonts`: Word's measures, Google Docs' fonts and what an
   administrator added) in place of the computer's own, which a sandboxed
