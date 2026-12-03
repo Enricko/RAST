@@ -18,6 +18,11 @@ this file by `scripts/changelog-section.sh`.
   folder you pick. Saving a document opened this way writes that file.
 - After RAST is updated, an open desktop page offers **Reload** to use the
   new version (it notices when live updates reconnect).
+- Web page windows start in seconds after a reload of the desktop: the
+  app's own files (PdfCraft's 117 MB, WordCraft's 71 MB) stay in this
+  browser after its first start, and the window shows the app's icon and
+  name until the app runs, with the download's progress the first time. A
+  document picked with the app's own Open opens again after the reload.
 
 ### Fixed
 

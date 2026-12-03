@@ -3,7 +3,17 @@
 // the contract recognised as such once its page ran.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanFileName, OFFER_GRACE_MS, WebBridge, type WebPick, type WebPickedFile, type WebSave } from "../src/core/web-bridge";
+import {
+  appFileUrl,
+  appFolder,
+  cleanFileName,
+  OFFER_GRACE_MS,
+  WebBridge,
+  type WebAppFile,
+  type WebPick,
+  type WebPickedFile,
+  type WebSave,
+} from "../src/core/web-bridge";
 import { accepts } from "../src/apps/files/picker";
 
 function harness() {
@@ -196,4 +206,75 @@ test("file names from the app come down to one safe name", () => {
   assert.equal(cleanFileName(".."), "");
   assert.equal(cleanFileName("folder/"), "");
   assert.equal(cleanFileName("x".repeat(300)).length, 255);
+});
+
+test("the app's own files come from the window, moved to the frame", async () => {
+  const posted: Array<{ message: Record<string, unknown>; transfer: unknown[] }> = [];
+  const asked: string[] = [];
+  const wasm = new ArrayBuffer(8);
+  const bridge = new WebBridge(
+    { postMessage: (message, _origin, transfer) => posted.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] }) },
+    {
+      fetch: async (url) => {
+        asked.push(url);
+        if (url.endsWith("missing.bin")) throw new Error("the server answered 404");
+        return { type: "application/wasm", bytes: wasm } satisfies WebAppFile;
+      },
+    },
+  );
+  bridge.receive({ rastWeb: 1, kind: "fetch", id: 1, url: "https://rast.example/api/appweb/k1/app_bg.wasm" });
+  assert.deepEqual(posted[0]?.message, { rastWeb: 1, kind: "fetch-open", id: 1 }, "said at once");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(posted[1]?.message, { rastWeb: 1, kind: "fetched", id: 1, ok: true, type: "application/wasm", bytes: wasm });
+  assert.deepEqual(posted[1]?.transfer, [wasm]);
+  bridge.receive({ rastWeb: 1, kind: "fetch", id: 2, url: "https://rast.example/api/appweb/k1/missing.bin" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(posted.at(-1)?.message, { rastWeb: 1, kind: "fetched", id: 2, ok: false });
+  const before = posted.length;
+  bridge.receive({ rastWeb: 1, kind: "fetch", id: "3", url: "x" });
+  bridge.receive({ rastWeb: 1, kind: "fetch", id: 4 });
+  assert.equal(posted.length, before, "odd requests get nothing");
+  assert.deepEqual(asked, ["https://rast.example/api/appweb/k1/app_bg.wasm", "https://rast.example/api/appweb/k1/missing.bin"]);
+
+  // A window without the hook says nothing: the page fetches the file itself.
+  const quiet: unknown[] = [];
+  new WebBridge({ postMessage: (message) => quiet.push(message) }, {}).receive({ rastWeb: 1, kind: "fetch", id: 1, url: "https://rast.example/api/appweb/k1/a.wasm" });
+  assert.deepEqual(quiet, []);
+});
+
+test("only the files of the window's own page folder are the app's", () => {
+  const origin = "https://rast.example";
+  const page = "/api/appweb/k_1-x/index.html?control";
+  assert.equal(appFolder(page, origin), "https://rast.example/api/appweb/k_1-x/");
+  assert.equal(appFolder("/api/appfiles/x", origin), null);
+  assert.equal(appFolder("https://other.example/api/appweb/k/index.html", origin), null);
+  const ok = (url: string) => appFileUrl(url, page, origin);
+  assert.equal(ok("https://rast.example/api/appweb/k_1-x/app_bg.wasm"), "https://rast.example/api/appweb/k_1-x/app_bg.wasm");
+  assert.equal(ok("https://rast.example/api/appweb/k_1-x/fonts/a.ttf"), "https://rast.example/api/appweb/k_1-x/fonts/a.ttf");
+  for (const bad of [
+    "https://rast.example/api/appweb/other/app_bg.wasm",
+    "https://rast.example/api/appweb/k_1-x/../other/app_bg.wasm",
+    "https://rast.example/api/appweb/k_1-x/%2e%2e/other/a.wasm",
+    "https://rast.example/api/appweb/k_1-x/a%2fb.wasm",
+    "https://rast.example/api/appweb/k_1-x/index.html",
+    "https://rast.example/api/appweb/k_1-x/",
+    "https://rast.example/api/appweb/k_1-x/a.wasm?x=1",
+    "https://rast.example/api/appweb/k_1-x/a.wasm#x",
+    "https://evil.example/api/appweb/k_1-x/a.wasm",
+    "https://user:pw@rast.example/api/appweb/k_1-x/a.wasm",
+    "https://rast.example/api/files/download?path=/secret",
+    "not a url",
+  ]) {
+    assert.equal(ok(bad), null, bad);
+  }
+});
+
+test("the window hears a Craft page at once; documents are known as they come", async () => {
+  const h = harness();
+  assert.equal(await h.bridge.heardFrom(10), false, "a page that never speaks");
+  assert.equal(h.bridge.takesDocumentsNow, false);
+  h.bridge.receive({ rastWeb: 1, kind: "hello", app: "wordcraft", started: false, documents: false, commands: false });
+  assert.equal(await h.bridge.heardFrom(10), true);
+  h.bridge.receive({ rastWeb: 1, kind: "ready" });
+  assert.equal(h.bridge.takesDocumentsNow, true);
 });

@@ -86,7 +86,21 @@ an `app` section; the `runtime` section is optional:
   handed to the window as a save with `download`, which the person saves
   in a folder they pick. An app that follows the contract and saves a file
   under the name of the one it opened this way (`saveAs` false) writes that
-  file.
+  file, and a reload of the desktop opens it in the app again.
+- The app's own files from the browser's cache (the release after RAST
+  0.11.0): a browser caches nothing for the page's sandboxed frame (it has
+  no origin of its own), so every start downloaded the whole app again
+  (PdfCraft is 117 MB). The page's `fetch` of a file in its own folder
+  (`/api/appweb/<key>/…`, not a page, no query) asks the window (`fetch`,
+  answered at once by `fetch-open`, then by `fetched` with the bytes),
+  which keeps the files in the browser's Cache Storage for RAST's address
+  (`rast-web-app:<appId>`, one version of the app at a time; filled on the
+  first start, with its progress on the window). A window that does not
+  answer within 3 seconds leaves the fetch to the network. RAST takes the
+  page's `<link rel="preload" as="fetch">` out of it, since a preload would
+  download the file again. Until the app says it runs (and the document it
+  had open is back), its window shows the app's icon and name; a page
+  without a Craft canvas shows once it loaded.
 - Storage for web pages (RAST 0.9.21 and later): RAST's storage script
   (`src/apphost/web_storage.js`, before the bridge) gives the page
   `localStorage` and `indexedDB`, which the window keeps for the account on

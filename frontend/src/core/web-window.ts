@@ -7,14 +7,30 @@
 // through the picker; Save As and exports ask for a folder), and answers
 // other apps' requests (RAST AI working in it) through its page command API.
 // What the page stores (its localStorage and IndexedDB) the window keeps for
-// the account (see `web-storage.ts`).
+// the account (see `web-storage.ts`). The app's own files (its WebAssembly,
+// PdfCraft's 117 MB) the window keeps in the browser's cache for RAST's
+// address: the browser caches nothing for the frame, so every start, and
+// every reload of the desktop, downloaded the whole app again. The window
+// shows the app's icon and name over the frame until the app runs and the
+// document it had open is back.
 
 import { baseName, joinPath, parentPath } from "../apps/files/types";
 import { pickDestination, pickFiles } from "../apps/files/picker";
 import { AppLifecycle } from "../components/lifecycle";
 import type { AppContext, AppInstance } from "./app";
+import { h } from "./dom";
+import { appIconSvg } from "./icons";
 import { confirmDialog, errorMessage } from "./ui";
-import { cleanFileName, WebBridge, type WebPick, type WebPickedFile, type WebSave } from "./web-bridge";
+import {
+  appFileUrl,
+  appFolder,
+  cleanFileName,
+  WebBridge,
+  type WebAppFile,
+  type WebPick,
+  type WebPickedFile,
+  type WebSave,
+} from "./web-bridge";
 import { frameName, WebAppStorage } from "./web-storage";
 
 /** What a web page window's frame may do (the server's policy says the same). */
@@ -28,6 +44,12 @@ const START_LIMIT_MS = 90_000;
 const REQUEST_LIMIT_MS = 45_000;
 /** How long the page waits for the account's storage before it starts without. */
 const STORAGE_WAIT_MS = 8_000;
+/** How long the cover may wait for the app (then the page shows as it is). */
+const COVER_LIMIT_MS = 180_000;
+/** How long after the page loaded its bridge has to speak (a page without a Craft canvas never does). */
+const HEARD_WAIT_MS = 1_500;
+/** Files this large say how far their download got on the cover. */
+const PROGRESS_FROM_BYTES = 2 * 1024 * 1024;
 
 interface WebWindow {
   appId: string;
@@ -37,6 +59,28 @@ interface WebWindow {
 function pathOf(params: unknown): string | null {
   const path = (params as { path?: unknown } | null | undefined)?.path;
   return typeof path === "string" && path.startsWith("/") && path.length > 1 ? path : null;
+}
+
+/** A response's bytes, saying how many came so far. */
+async function readAll(response: Response, progress: ((done: number) => void) | null): Promise<ArrayBuffer> {
+  if (!progress || !response.body) return response.arrayBuffer();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let done = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    chunks.push(next.value);
+    done += next.value.byteLength;
+    progress(done);
+  }
+  const bytes = new Uint8Array(done);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return bytes.buffer;
 }
 
 /** Show a web page window: its page fills the window. */
@@ -49,6 +93,28 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   frame.setAttribute("allow", "fullscreen; clipboard-read; clipboard-write");
   frame.setAttribute("referrerpolicy", "no-referrer");
   ctx.root.classList.add("package-web-root");
+
+  // The app's icon and name until it runs.
+  const app = ctx.desktop.apps().find((entry) => entry.id === window.appId);
+  const coverStatus = h("div", { class: "package-web-cover-status" }, `Starting ${window.name}…`);
+  const coverBar = h("span", { class: "package-web-cover-fill" });
+  const cover = h(
+    "div",
+    { class: "package-web-cover", role: "status" },
+    h("div", { class: "package-web-cover-icon" }, appIconSvg(window.appId, app?.icon ?? "package", 56)),
+    h("div", { class: "package-web-cover-name" }, window.name),
+    h("div", { class: "package-web-cover-bar" }, coverBar),
+    coverStatus,
+  );
+  ctx.root.replaceChildren(cover);
+  let covered = true;
+  const uncover = () => {
+    if (!covered) return;
+    covered = false;
+    cover.classList.add("is-leaving");
+    lifecycle.setTimeout(() => cover.remove(), 240);
+  };
+  lifecycle.setTimeout(uncover, COVER_LIMIT_MS);
 
   let path: string | null = null;
   let dirty = false;
@@ -85,6 +151,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
         showTitle();
       },
       failed: (error) => {
+        uncover();
         if (error) ctx.toast.warning(`${window.name}: ${error}`);
       },
       notify: (item) => {
@@ -111,6 +178,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       },
       storage: (request) => storage.handle(request),
       pick: (request) => choose(request),
+      fetch: (url) => appFile(url),
     },
   );
 
@@ -129,8 +197,18 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     .finally(() => {
       if (lifecycle.signal.aborted) return;
       frame.src = page;
-      ctx.root.replaceChildren(frame);
+      ctx.root.replaceChildren(frame, ...(covered ? [cover] : []));
     });
+  // The cover stays until the app runs and has the document back; a page
+  // that does not follow the contract shows once it loaded.
+  frame.addEventListener("load", () => {
+    void (async () => {
+      if (!(await bridge.heardFrom(HEARD_WAIT_MS))) return uncover();
+      await bridge.takesDocuments(START_LIMIT_MS);
+      await opening;
+      lifecycle.setTimeout(uncover, 300);
+    })();
+  });
   const leaving = () => void storage.flush(true);
   globalThis.addEventListener("pagehide", leaving);
 
@@ -167,6 +245,48 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     });
   }
 
+  /** One of the app's own files, from the browser's cache (filled on the app's first start). */
+  const cacheName = `rast-web-app:${window.appId}`;
+  const folder = appFolder(page, location.origin);
+  let pruned = false;
+  async function appFile(requested: string): Promise<WebAppFile> {
+    const url = appFileUrl(requested, page, location.origin);
+    if (!url || !folder) throw new Error("not one of the app's files");
+    const store = typeof caches === "undefined" ? null : await caches.open(cacheName).catch(() => null);
+    if (store && !pruned) {
+      // One version of the app is kept: the files of the others go.
+      pruned = true;
+      void store
+        .keys()
+        .then((requests) => Promise.all(requests.filter((r) => !r.url.startsWith(folder)).map((r) => store.delete(r))))
+        .catch(() => undefined);
+    }
+    const kept = store ? await store.match(url).catch(() => undefined) : undefined;
+    if (kept) return { type: kept.headers.get("content-type") ?? "", bytes: await kept.arrayBuffer() };
+    const response = await fetch(url, { credentials: "omit", signal: lifecycle.signal });
+    if (!response.ok) throw new Error(`the server answered ${response.status}`);
+    const keeping = store ? store.put(url, response.clone()).catch(() => undefined) : Promise.resolve();
+    // A compressed file's length is not what arrives: its progress goes unsaid.
+    const encoded = (response.headers.get("content-encoding") ?? "identity") !== "identity";
+    const total = encoded ? 0 : Number(response.headers.get("content-length") ?? "0");
+    const bytes = await readAll(response, total >= PROGRESS_FROM_BYTES ? (done) => downloading(done, total) : null);
+    await keeping;
+    return { type: response.headers.get("content-type") ?? "", bytes };
+  }
+
+  /** The cover says how far the app's download got (its first start in this browser). */
+  function downloading(done: number, total: number): void {
+    if (!covered) return;
+    const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
+    coverStatus.textContent = `Getting ${window.name} for this browser · ${mb(done)} of ${mb(total)} MB`;
+    coverBar.style.width = `${Math.min(100, Math.round((done / total) * 100))}%`;
+    cover.classList.add("is-downloading");
+    if (done >= total) {
+      coverStatus.textContent = `Starting ${window.name}…`;
+      cover.classList.remove("is-downloading");
+    }
+  }
+
   /** The app's own Open: files the person chooses from their RAST files. */
   async function choose(request: WebPick): Promise<WebPickedFile[]> {
     if (lifecycle.signal.aborted) return [];
@@ -197,7 +317,15 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     }
     const first = entries[0];
     if (first) pickFolder = parentPath(first.path);
-    if (entries.length === 1 && first) picked.set(first.name, first.path);
+    if (entries.length === 1 && first) {
+      picked.set(first.name, first.path);
+      // An app that takes documents gets it back after a reload of the desktop.
+      if (bridge.takesDocumentsNow) {
+        path = first.path;
+        ctx.saveState({ path });
+        showTitle();
+      }
+    }
     return files;
   }
 

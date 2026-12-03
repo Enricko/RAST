@@ -214,13 +214,55 @@ const MAX_BRIDGED_PAGE: u64 = 2 * 1024 * 1024;
 /// The page with RAST's scripts in it, just before `</body>`: the page's
 /// canvas is there by then, and its module scripts run only after the whole
 /// document is read, so the page has its storage and the bridge's listeners
-/// are in place before the app starts.
+/// are in place before the app starts. The page's preloads of its own files
+/// (`<link rel="preload" as="fetch">`, a Craft app's WebAssembly) go: the
+/// bridge has the window fetch them from the browser's cache, which a frame
+/// of no origin of its own never gets, so a preload would download them
+/// again every time.
 fn page_with_bridge(html: &str) -> String {
+    let html = without_fetch_preloads(html);
     let script = format!("<script>{WEB_STORAGE}</script><script>{WEB_BRIDGE}</script>");
     match html.to_ascii_lowercase().rfind("</body>") {
         Some(at) => format!("{}{script}\n{}", &html[..at], &html[at..]),
         None => format!("{html}\n{script}\n"),
     }
+}
+
+/// `html` without its `<link rel="preload" as="fetch" …>` tags.
+fn without_fetch_preloads(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("<link") {
+        let start = from + found;
+        let Some(len) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + len + 1;
+        let tag = &lower[start..end];
+        out.push_str(&html[from..start]);
+        if !(attribute(tag, "rel") == Some("preload") && attribute(tag, "as") == Some("fetch")) {
+            out.push_str(&html[start..end]);
+        }
+        from = end;
+    }
+    out.push_str(&html[from..]);
+    out
+}
+
+/// The value of attribute `name` in a start `tag` (quoted or not).
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let pattern = format!("{name}=");
+    tag.match_indices(&pattern).find_map(|(at, _)| {
+        if !tag[..at].ends_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = &tag[at + pattern.len()..];
+        match rest.chars().next()? {
+            quote @ ('"' | '\'') => rest[1..].split(quote).next(),
+            _ => rest.split(|c: char| c.is_whitespace() || c == '>').next(),
+        }
+    })
 }
 
 /// What a web page window's address key signs: the app's version, and the
@@ -554,6 +596,23 @@ mod tests {
             out,
             format!("<canvas id=\"x\"></canvas>\n<script>{WEB_STORAGE}</script><script>{WEB_BRIDGE}</script>\n")
         );
+    }
+
+    #[test]
+    fn the_pages_own_fetch_preloads_go_and_the_rest_stays() {
+        let html = "<head>\n<link rel=\"modulepreload\" href=\"./a.js\" crossorigin>\n<LINK REL=\"preload\" href=\"./a_bg.wasm\" crossorigin integrity=\"sha384-x\" AS=\"fetch\" type=\"application/wasm\">\n<link rel=preload as=fetch href=./b.bin>\n<link rel=\"preload\" as=\"font\" href=\"./f.woff2\">\n<link rel=\"stylesheet\" href=\"./fetch.css\">\n<link rel=\"preloaded\" as=\"fetch\" href=\"./x\">\n</head>";
+        let out = without_fetch_preloads(html);
+        assert!(!out.contains("a_bg.wasm"), "{out}");
+        assert!(!out.contains("b.bin"), "{out}");
+        for kept in ["modulepreload", "f.woff2", "fetch.css", "preloaded"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+        assert_eq!(
+            without_fetch_preloads("<p>no links</p><link"),
+            "<p>no links</p><link"
+        );
+        let page = page_with_bridge(html);
+        assert!(!page.contains("a_bg.wasm") && page.contains("modulepreload"));
     }
 
     #[test]

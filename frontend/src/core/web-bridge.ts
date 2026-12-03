@@ -7,7 +7,9 @@
 // answered by `reply`). Any page's file pickers ask the window for the
 // person's files (`pick`, answered at once by `pick-open` and then by
 // `picked`), and its downloads come as
-// saves (`save` with `download`). RAST's storage in the page
+// saves (`save` with `download`). The page's own files (its WebAssembly) come
+// from the window (`fetch`, answered at once by `fetch-open` and then by
+// `fetched`), which keeps them in the browser's cache. RAST's storage in the page
 // (`web-storage.ts`) asks the window to keep what the page stores
 // (`storage`, answered by `storage-reply` when it has an `id`).
 //
@@ -32,6 +34,47 @@ export interface WebPick {
   /** The input's `accept` (file name extensions and media types, comma separated). */
   accept: string;
   multiple: boolean;
+}
+
+/** One of the app's own files, for the page. */
+export interface WebAppFile {
+  /** Its media type. */
+  type: string;
+  bytes: ArrayBuffer;
+}
+
+/**
+ * The address of one of the app's own files the page may have from the
+ * window: in the folder of the window's page (`/api/appweb/<key>/`, the
+ * files of the app's version), on RAST's address, without a query, not a
+ * page. Null for anything else.
+ */
+export function appFileUrl(requested: string, page: string, origin: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(requested);
+  } catch {
+    return null;
+  }
+  const folder = appFolder(page, origin)?.slice(origin.length);
+  if (!folder || url.origin !== origin) return null;
+  if (url.search || url.hash || url.username || url.password) return null;
+  if (!url.pathname.startsWith(folder) || url.pathname.length === folder.length) return null;
+  // The URL parser resolved dot segments; encoded ones stay suspect.
+  if (/%2e|%2f|%5c/i.test(url.pathname) || /\.html?$/i.test(url.pathname)) return null;
+  return url.href;
+}
+
+/** The folder of the window's page (`<origin>/api/appweb/<key>/`), null for another page. */
+export function appFolder(page: string, origin: string): string | null {
+  let pageUrl: URL;
+  try {
+    pageUrl = new URL(page, origin);
+  } catch {
+    return null;
+  }
+  const folder = /^\/api\/appweb\/[A-Za-z0-9_-]+\//.exec(pageUrl.pathname)?.[0];
+  return folder && pageUrl.origin === origin ? origin + folder : null;
 }
 
 /** A file the person chose, for the page. */
@@ -62,6 +105,8 @@ export interface WebBridgeHooks {
   storage?(request: Record<string, unknown>): Promise<unknown>;
   /** The page's file picker: the files the person chose (none: closed without). */
   pick?(request: WebPick): Promise<WebPickedFile[]>;
+  /** One of the app's own files (the page checked nothing: `url` is the page's word). */
+  fetch?(url: string): Promise<WebAppFile>;
 }
 
 /** The frame's window, as the bridge posts to it. */
@@ -85,6 +130,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class WebBridge {
   private documents = false;
   private commands = false;
+  /** The page's bridge said something (an app that follows the contract runs in it). */
+  private heard = false;
   /** When the page's modules ran (null: not yet). */
   private startedAt: number | null = null;
   private readonly pending = new Map<number, Pending>();
@@ -101,6 +148,7 @@ export class WebBridge {
   /** A message from the frame (the caller checked it came from the frame). */
   receive(data: unknown): void {
     if (this.disposed || !isRecord(data) || data.rastWeb !== 1) return;
+    if (data.kind === "hello" || data.kind === "ready") this.heard = true;
     switch (data.kind) {
       case "hello":
         if (data.started === true && this.startedAt === null) this.startedAt = this.now();
@@ -183,6 +231,19 @@ export class WebBridge {
         );
         break;
       }
+      case "fetch": {
+        if (typeof data.id !== "number" || typeof data.url !== "string") break;
+        const id = data.id;
+        const hook = this.hooks.fetch;
+        if (!hook) break;
+        // The page fetches the file itself unless the window says it has it in hand.
+        this.post({ kind: "fetch-open", id });
+        hook(data.url.slice(0, 4096)).then(
+          (file) => this.post({ kind: "fetched", id, ok: true, type: file.type, bytes: file.bytes }, [file.bytes]),
+          () => this.post({ kind: "fetched", id, ok: false }),
+        );
+        break;
+      }
       case "reply": {
         const id = typeof data.id === "number" ? data.id : NaN;
         const waiting = this.pending.get(id);
@@ -194,6 +255,16 @@ export class WebBridge {
         break;
       }
     }
+  }
+
+  /** Whether the app said it takes documents. */
+  get takesDocumentsNow(): boolean {
+    return this.documents;
+  }
+
+  /** Whether the page's bridge spoke (waits at most `limitMs`): a page without a Craft canvas never does. */
+  heardFrom(limitMs: number): Promise<boolean> {
+    return this.until(() => (this.heard ? true : null), limitMs);
   }
 
   /** Whether the app takes documents (waits until it says, at most `limitMs`). */

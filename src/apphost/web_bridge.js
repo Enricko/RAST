@@ -4,6 +4,9 @@
 // - files: the page's file pickers choose from the person's RAST files (File
 //   Station) and its downloads are saved there, so any web page app opens
 //   and saves RAST files with its own Open and Save;
+// - the app's own files (its WebAssembly) come from the window, which keeps
+//   them in the browser's cache: the browser caches nothing for this frame,
+//   so every start downloaded the whole app again;
 // - an app that follows ArtCraft's Craft web host contract (craft-web-host,
 //   craft-web-api) runs in same-document host mode (`data-host="page"` on
 //   its canvas): it takes documents from RAST and hands it what it saves, in
@@ -157,6 +160,66 @@
     );
   };
 
+  // ---------------------------------------------------- the app's files
+  // The page's fetches of files in its own folder (`/api/appweb/<key>/…`,
+  // fixed for the app's version; not its pages) ask the window (`fetch`),
+  // which says it has them in hand (`fetch-open`) and answers with the bytes
+  // (`fetched`) from the browser's cache for RAST's address, filled on the
+  // first start. A window that does not say so in time (a RAST page from
+  // before this script), or cannot fetch the file, leaves it to the network.
+  const own = /^\/api\/appweb\/[^/]+\//.exec(location.pathname);
+  const fetches = new Map();
+  let nextFetch = 1;
+  const nativeFetch = window.fetch;
+  const fromWindow = (url) =>
+    new Promise((resolve) => {
+      const id = nextFetch++;
+      const unanswered = setTimeout(() => {
+        fetches.delete(id);
+        resolve(null);
+      }, 3000);
+      fetches.set(id, { resolve, unanswered });
+      post({ kind: "fetch", id, url });
+    });
+  const ownFile = (input, init) => {
+    if (!own) return null;
+    const request = typeof Request === "function" && input instanceof Request ? input : null;
+    const method = String((init && init.method) || (request && request.method) || "GET").toUpperCase();
+    if (method !== "GET") return null;
+    let url;
+    try {
+      url = new URL(request ? request.url : String(input), location.href);
+    } catch {
+      return null;
+    }
+    if (url.origin !== location.origin || url.search || !url.pathname.startsWith(own[0])) return null;
+    if (/\.html?$/i.test(url.pathname)) return null;
+    return url.origin + url.pathname;
+  };
+  if (typeof nativeFetch === "function") {
+    window.fetch = function fetch(input, init) {
+      const url = ownFile(input, init);
+      if (!url) return nativeFetch.call(window, input, init);
+      return fromWindow(url).then((response) => response || nativeFetch.call(window, input, init));
+    };
+  }
+  const fetchOpen = (message) => {
+    const waiting = fetches.get(message.id);
+    if (waiting) clearTimeout(waiting.unanswered);
+  };
+  const fetched = (message) => {
+    const waiting = fetches.get(message.id);
+    if (!waiting) return;
+    fetches.delete(message.id);
+    clearTimeout(waiting.unanswered);
+    if (message.ok !== true || !(message.bytes instanceof ArrayBuffer)) {
+      waiting.resolve(null);
+      return;
+    }
+    const type = typeof message.type === "string" && message.type ? message.type : "application/octet-stream";
+    waiting.resolve(new Response(message.bytes, { status: 200, headers: { "Content-Type": type } }));
+  };
+
   // ----------------------------------------------------------- the app
   const canvas = document.querySelector("canvas[id]") || document.querySelector("[data-rast-app][id]");
   // The contract names events and the API after the app: `wordcraft_canvas`
@@ -249,6 +312,10 @@
     if (!message || message.rastWeb !== 1) return;
     if (message.kind === "pick-open") {
       pickOpen(message);
+    } else if (message.kind === "fetch-open") {
+      fetchOpen(message);
+    } else if (message.kind === "fetched") {
+      fetched(message);
     } else if (message.kind === "picked") {
       picked(message);
     } else if (!canvas) {
@@ -284,6 +351,9 @@
   });
 
   if (!canvas) return;
+  // Say at once that an app that follows the contract is starting (the
+  // window shows its cover until it runs).
+  hello();
   // The app installs its API while it starts; say what it offers once it
   // runs, and keep looking for a while after.
   addEventListener("TrunkApplicationStarted", () => {
