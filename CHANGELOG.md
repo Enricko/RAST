@@ -11,6 +11,25 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Server folders in File Station**: a **Server** location (with a *root*
+  badge) shows the server's own folders, from `/`, read and changed as root
+  through the Terminal's root helper. Browse, open and preview, download
+  (with ranges), upload (also large, chunked uploads), new folder, rename,
+  copy and move within the server and to and from Home and shared folders
+  (as jobs), and delete for good (Server folders skip the recycle bin, and
+  the dialog says so). New items are owned like the folder they land in; a
+  replaced file keeps its owner and mode; a link is written through to its
+  target; copies into Home belong to RAST and leave links behind. The
+  details panel shows owner, group, mode and link; an open server folder
+  looks again every 5 seconds, so changes made in a shell show up too.
+  Administrators always have it; anyone else only when an administrator
+  allows **Server folders (root)** for the account or one of its groups in
+  Control Panel (a full root grant). The root folder, the top folders
+  (`/etc`, `/usr` …), RAST's data, storage and configuration folders and
+  the folders holding them stay put, and `/proc`, `/sys` and `/dev` are
+  read only. Every change is in Activity Logs, marked "as root". Needs the
+  root helper restarted once after updating:
+  `sudo systemctl restart rast-terminal` (open root shells end).
 - **Autosave in WordCraft and PdfCraft**: a document with a file (opened
   from your files, or saved once) saves itself about 2 seconds after you
   stop typing, and every 30 seconds while you keep going, your own edits

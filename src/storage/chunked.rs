@@ -50,6 +50,17 @@ pub const MAX_UPLOADS_PER_USER: usize = 8;
 /// Cross-device rename errno (fallback to copy + rename).
 const EXDEV: i32 = 18;
 
+/// Where a new upload session goes.
+struct Target {
+    dir: String,
+    name: String,
+    size: u64,
+    overwrite: bool,
+    in_home: bool,
+    reserved: i64,
+    old_size: i64,
+}
+
 /// A chunked upload session.
 #[derive(Debug, Clone)]
 pub struct ChunkedUpload {
@@ -251,7 +262,105 @@ impl Storage {
         if reserved > 0 && !quota::reserve(pool, user.id, reserved).await? {
             return Err(AppError::PayloadTooLarge("storage quota exceeded"));
         }
+        self.start_session(
+            pool,
+            user,
+            Target {
+                dir: dir_logical.as_string(),
+                name: name.to_string(),
+                size,
+                overwrite,
+                in_home: parent.in_home,
+                reserved,
+                old_size,
+            },
+        )
+        .await
+    }
 
+    /// A chunked upload into Server folders (`crate::storage::server`): the
+    /// caller checked the folder; [`Self::take_finished_upload`] hands the
+    /// file over once complete.
+    pub async fn init_server_upload(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        dir: &str,
+        name: &str,
+        size: u64,
+        overwrite: bool,
+    ) -> AppResult<InitUploadResponse> {
+        safe_path::validate_new_name(name)?;
+        if size > self.max_upload_bytes {
+            return Err(AppError::PayloadTooLarge(
+                "file exceeds the maximum upload size",
+            ));
+        }
+        self.cleanup_expired_uploads(pool).await;
+        self.start_session(
+            pool,
+            user,
+            Target {
+                dir: dir.to_string(),
+                name: name.to_string(),
+                size,
+                overwrite,
+                in_home: false,
+                reserved: 0,
+                old_size: 0,
+            },
+        )
+        .await
+    }
+
+    /// A complete upload taken out of the sessions: its file is the caller's
+    /// to place (and to remove if placing fails).
+    pub async fn take_finished_upload(
+        &self,
+        user: &AuthUser,
+        upload_id: &str,
+    ) -> AppResult<ChunkedUpload> {
+        let initial = self.upload_snapshot(upload_id, user.id)?;
+        let lock = initial.write_lock.clone();
+        let _guard = lock.lock_owned().await;
+        let session = self.upload_snapshot(upload_id, user.id)?;
+        if session.written != session.declared {
+            return Err(AppError::conflict(format!(
+                "upload is incomplete: {} of {} bytes received",
+                session.written, session.declared
+            )));
+        }
+        self.take_session(upload_id, user.id)
+            .ok_or(AppError::NotFound("upload not found"))
+    }
+
+    /// A new empty file in the uploads folder, for a single-request upload
+    /// into Server folders.
+    pub async fn new_upload_file(&self) -> AppResult<(PathBuf, tokio::fs::File)> {
+        let path = self.uploads_root.join(format!("{}.part", Uuid::new_v4()));
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await?;
+        Ok((path, file))
+    }
+
+    async fn start_session(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        target: Target,
+    ) -> AppResult<InitUploadResponse> {
+        let Target {
+            dir,
+            name,
+            size,
+            overwrite,
+            in_home,
+            reserved,
+            old_size,
+        } = target;
         let upload_id = Uuid::new_v4().to_string();
         let temp_path = self.uploads_root.join(format!("{upload_id}.part"));
         let file = match tokio::fs::OpenOptions::new()
@@ -274,12 +383,12 @@ impl Storage {
         let session = ChunkedUpload {
             id: upload_id.clone(),
             user_id: user.id,
-            dir: dir_logical.as_string(),
-            name: name.to_string(),
+            dir,
+            name,
             declared: size,
             written: 0,
             overwrite,
-            in_home: parent.in_home,
+            in_home,
             reserved,
             old_size,
             temp_path,

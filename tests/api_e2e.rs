@@ -2527,8 +2527,8 @@ async fn effective_access_matches_api_decisions_for_every_account() {
     assert_eq!(page["folders"][0]["level"], "write");
     assert_eq!(
         page["apps"].as_array().unwrap().len(),
-        11,
-        "apps always complete (Mail is the eleventh)"
+        12,
+        "apps always complete (Mail is the eleventh, Server folders the twelfth)"
     );
     let (_, _, none_only) = server
         .request(

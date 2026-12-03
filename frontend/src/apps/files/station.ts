@@ -53,6 +53,30 @@ type SortKey = "name" | "size" | "modified";
 
 const VIEW_KEY = "rast.files.view";
 const PER_PAGE_DEFAULT = 50;
+/** How often an open Server folder looks again (it changes outside RAST too). */
+const SERVER_REFRESH_MS = 5000;
+
+const SPECIAL_LABELS: Record<string, string> = {
+  socket: "socket",
+  fifo: "pipe",
+  char: "device",
+  block: "disk device",
+  broken: "dangling link",
+};
+
+/** A Server folders entry's link and special kind; owner and mode in its tooltip. */
+function appendServerDetails(name: HTMLElement, entry: FileEntry): void {
+  const meta = entry.server;
+  if (!meta) return;
+  const owner = meta.owner === meta.group ? meta.owner : `${meta.owner}:${meta.group}`;
+  const lines = [entry.name, `Owner ${owner} · mode ${meta.mode}`];
+  if (meta.link) lines.push(`Link to ${meta.link}`);
+  name.title = lines.join("\n");
+  if (meta.link) name.appendChild(h("span", { class: "fs-entry-kind small muted" }, `→ ${meta.link}`));
+  if (meta.special) {
+    name.appendChild(h("span", { class: "badge warn fs-entry-badge" }, SPECIAL_LABELS[meta.special] ?? meta.special));
+  }
+}
 
 /** `file.changed` payload (docs/REALTIME.md). */
 interface FileChangedEvent {
@@ -177,6 +201,13 @@ export class FileStation {
     this.notice = new NoticeBar(this.lc);
     this.liveIndicator = createLiveIndicator(this.realtime, this.lc);
     this.syncListing = debounceTask(() => this.runBackgroundSync(), 250);
+    // Server folders change outside RAST too: an open one looks again every
+    // few seconds while the page is in view.
+    this.lc.setInterval(() => {
+      if (this.section !== "files" || this.loading || !this.inServer(this.path)) return;
+      if (document.visibilityState !== "visible") return;
+      this.syncListing.run();
+    }, SERVER_REFRESH_MS);
     this.syncUsage = debounceTask(() => void this.loadUsage(), 900);
     this.accessCheck = debounceTask(() => void this.onAccessChanged(), 200);
     this.lc.add(() => {
@@ -989,12 +1020,15 @@ export class FileStation {
           type: "button",
           title: root.path,
         },
-        iconSvg(root.kind === "home" ? "files" : root.group ? "users" : "folder", 16),
+        iconSvg(root.kind === "home" ? "files" : root.kind === "server" ? "disk" : root.group ? "users" : "folder", 16),
         h("span", { class: "nav-label" }, root.name),
       );
       if (root.group) {
         btn.title = `${root.path} · shared workspace of ${root.group}`;
         btn.classList.add("fs-root-group");
+      } else if (root.kind === "server") {
+        btn.title = "The server's own folders, as root";
+        btn.appendChild(h("span", { class: "badge warn fs-root-badge" }, "root"));
       } else if (root.kind === "share" && root.perms) {
         btn.appendChild(h("span", { class: `badge ${root.perms === "read" ? "" : "info"} fs-root-badge` }, root.perms === "read" ? "read-only" : root.perms));
       }
@@ -1248,8 +1282,12 @@ export class FileStation {
       entry.name,
       entry.kind === "dir" ? h("span", { class: "fs-entry-kind small muted" }, "folder") : null,
     );
-    if (!entry.readable) name.appendChild(h("span", { class: "badge warn fs-entry-badge" }, "no read"));
-    if (!entry.writable) name.appendChild(h("span", { class: "badge fs-entry-badge" }, "read-only"));
+    if (entry.server) {
+      appendServerDetails(name, entry);
+    } else {
+      if (!entry.readable) name.appendChild(h("span", { class: "badge warn fs-entry-badge" }, "no read"));
+      if (!entry.writable) name.appendChild(h("span", { class: "badge fs-entry-badge" }, "read-only"));
+    }
 
     const row = h(
       "tr",
@@ -1465,6 +1503,11 @@ export class FileStation {
       ["Modified", `${formatDateTime(entry.modifiedAt)} (${relativeTime(entry.modifiedAt)})`],
       ["Permissions", `${entry.readable ? "read" : "no read"} · ${entry.writable ? "write" : "read-only"}`],
     ];
+    if (entry.server) {
+      const meta = entry.server;
+      rows.splice(3, 1, ["Owner", `${meta.owner} · group ${meta.group}`], ["Mode", meta.mode]);
+      if (meta.link) rows.push(["Link to", meta.link]);
+    }
     const dl = h("dl", { class: "kv fs-detail-kv" });
     for (const [label, value] of rows) {
       dl.append(h("dt", {}, label), h("dd", {}, value));
@@ -1805,17 +1848,37 @@ export class FileStation {
     await this.trashPaths([...this.selection]);
   }
 
-  /** Ask, then move `paths` to the recycle bin. */
+  /** Whether `path` is in Server folders (the server's own files, as root). */
+  private inServer(path: string): boolean {
+    return this.roots.some(
+      (root) => root.kind === "server" && (path === root.path || path.startsWith(`${root.path}/`)),
+    );
+  }
+
+  /** Ask, then move `paths` to the recycle bin (Server folders: delete for good). */
   private async trashPaths(paths: string[]): Promise<void> {
     const count = paths.length;
+    const forGood = paths.some((path) => this.inServer(path));
     const confirmed = await this.withEditContext("delete", paths, () =>
-      confirmDialog({
-        title: "Move to recycle bin",
-        message: `Move ${count} item(s) to the recycle bin? You can restore them later.`,
-        confirmLabel: "Move to recycle bin",
-        danger: true,
-        session: this.ctx.dialog("trash-items", { paths }),
-      }),
+      confirmDialog(
+        forGood
+          ? {
+              title: "Delete for good",
+              message:
+                `Delete ${count} item(s) from the server for good? ` +
+                "Server folders skip the recycle bin, so this is final.",
+              confirmLabel: "Delete for good",
+              danger: true,
+              session: this.ctx.dialog("delete-server-items", { paths }),
+            }
+          : {
+              title: "Move to recycle bin",
+              message: `Move ${count} item(s) to the recycle bin? You can restore them later.`,
+              confirmLabel: "Move to recycle bin",
+              danger: true,
+              session: this.ctx.dialog("trash-items", { paths }),
+            },
+      ),
     );
     if (!confirmed) return;
     try {

@@ -30,9 +30,11 @@ use crate::{
     realtime,
     state::AppState,
     storage::{
-        chunked, ops, safe_path, shares, transfer, trash, Access, EntryDto, LogicalPath,
+        chunked, ops, safe_path, server, shares, transfer, trash, Access, EntryDto, LogicalPath,
         ResolvedPath, DEFAULT_PAGE_SIZE, DEFAULT_TEXT_PREVIEW_BYTES, MAX_PAGE_SIZE,
+        MAX_TEXT_PREVIEW_BYTES,
     },
+    terminal::{TerminalClient, MAX_FILE_READ},
 };
 
 /// Sandboxing CSP for inline previews. `sandbox` without `allow-scripts` means
@@ -277,6 +279,21 @@ pub async fn list_files(
 ) -> AppResult<Json<ops::ListingDto>> {
     let path = query.path.as_deref().unwrap_or("/");
     let (page, per_page) = page_params(query.page, query.per_page);
+    if let Some(folder) = server::target(&state.db, &user, path).await? {
+        return Ok(Json(
+            server::list(
+                &state.db,
+                &user,
+                &folder,
+                query.q.as_deref(),
+                query.sort.as_deref().unwrap_or("name"),
+                query.order.as_deref().unwrap_or("asc"),
+                page,
+                per_page,
+            )
+            .await?,
+        ));
+    }
     let result = ops::list(
         &state.db,
         &state.storage,
@@ -327,6 +344,8 @@ pub async fn list_roots(State(state): State<AppState>, user: AuthUser) -> AppRes
     }
     first.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     first.extend(roots);
+    // The server's own folders, for administrators and the accounts allowed.
+    first.extend(server::root(&state.db, &user).await?);
     Ok(Json(Value::Array(first)))
 }
 
@@ -337,6 +356,9 @@ pub async fn stat_file(
     Query(query): Query<PathQuery>,
 ) -> AppResult<Json<EntryDto>> {
     let path = required_path(&query)?;
+    if let Some(server_path) = server::target(&state.db, &user, &path).await? {
+        return Ok(Json(server::stat(&user, &server_path).await?));
+    }
     Ok(Json(
         ops::stat(&state.db, &state.storage, &user, &path).await?,
     ))
@@ -355,9 +377,33 @@ pub async fn mkdir(
 ) -> AppResult<Json<EntryDto>> {
     let path = match (body.path, body.parent, body.name) {
         (Some(path), _, _) => path,
-        (None, Some(parent), Some(name)) => LogicalPath::parse(&parent)?.child(&name)?.as_string(),
+        (None, Some(parent), Some(name)) => {
+            match server::target(&state.db, &user, &parent).await? {
+                Some(folder) => server::logical(&server::child(&folder, &name)?),
+                None => LogicalPath::parse(&parent)?.child(&name)?.as_string(),
+            }
+        }
         _ => return Err(AppError::bad_request("path (or parent + name) is required")),
     };
+    if let Some(server_path) = server::target(&state.db, &user, &path).await? {
+        let entry = server::mkdir(&user, &server_path).await?;
+        audit_file(
+            &state,
+            &user,
+            &ip,
+            "file.mkdir",
+            &entry.path,
+            "created folder as root".into(),
+        )
+        .await;
+        realtime::publish_private(
+            &state.events,
+            &user,
+            "mkdir",
+            std::slice::from_ref(&entry.path),
+        );
+        return Ok(Json(entry));
+    }
     let entry = ops::mkdir(&state.db, &state.storage, &user, &path).await?;
     audit_file(
         &state,
@@ -387,6 +433,25 @@ pub async fn rename(
     ip: ClientIp,
     Json(body): Json<RenameRequest>,
 ) -> AppResult<Json<EntryDto>> {
+    if let Some(server_path) = server::target(&state.db, &user, &body.path).await? {
+        let entry = server::rename(&state.config, &user, &server_path, &body.new_name).await?;
+        audit_file(
+            &state,
+            &user,
+            &ip,
+            "file.rename",
+            &entry.path,
+            format!("renamed from {} as root", body.path),
+        )
+        .await;
+        realtime::publish_private(
+            &state.events,
+            &user,
+            "rename",
+            &[server::logical(&server_path), entry.path.clone()],
+        );
+        return Ok(Json(entry));
+    }
     let entry = ops::rename(&state.db, &state.storage, &user, &body.path, &body.new_name).await?;
     audit_file(
         &state,
@@ -440,6 +505,34 @@ pub async fn upload(
         return Err(AppError::PayloadTooLarge(
             "file exceeds the maximum upload size",
         ));
+    }
+    if let Some(folder) = server::target(&state.db, &user, dir).await? {
+        let entry = upload_to_server(
+            &state,
+            &user,
+            &folder,
+            &name,
+            overwrite,
+            content_length,
+            body,
+        )
+        .await?;
+        audit_file(
+            &state,
+            &user,
+            &ip,
+            "file.upload",
+            &entry.path,
+            format!("{content_length} bytes as root"),
+        )
+        .await;
+        realtime::publish_private(
+            &state.events,
+            &user,
+            "upload",
+            std::slice::from_ref(&entry.path),
+        );
+        return Ok(Json(entry).into_response());
     }
     let mut plan = ops::plan_upload(
         &state.db,
@@ -513,6 +606,63 @@ pub async fn upload(
     Ok(Json(entry).into_response())
 }
 
+/// A single-request upload into Server folders: the body goes to a file in
+/// RAST's uploads folder, then the root helper puts it in place.
+async fn upload_to_server(
+    state: &AppState,
+    user: &AuthUser,
+    folder: &str,
+    name: &str,
+    overwrite: bool,
+    content_length: u64,
+    body: Body,
+) -> AppResult<EntryDto> {
+    server::check_upload(user, folder, name, overwrite).await?;
+    let (temp, mut file) = state.storage.new_upload_file().await?;
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    let mut failure: Option<AppError> = None;
+    while let Some(frame) = stream.next().await {
+        match frame {
+            Ok(bytes) => {
+                written += bytes.len() as u64;
+                if written > content_length {
+                    failure = Some(AppError::PayloadTooLarge(
+                        "upload is larger than its Content-Length",
+                    ));
+                    break;
+                }
+                if let Err(error) = file.write_all(&bytes).await {
+                    failure = Some(map_upload_io_error(error));
+                    break;
+                }
+            }
+            Err(error) => {
+                failure = Some(AppError::bad_request(format!(
+                    "upload stream failed: {error}"
+                )));
+                break;
+            }
+        }
+    }
+    if failure.is_none() && written != content_length {
+        failure = Some(AppError::bad_request(
+            "upload ended before the complete body was received",
+        ));
+    }
+    if failure.is_none() {
+        if let Err(error) = file.flush().await {
+            failure = Some(map_upload_io_error(error));
+        }
+    }
+    drop(file);
+    if let Some(error) = failure {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error);
+    }
+    server::put(user, &temp, folder, name, overwrite).await
+}
+
 // ---------------------------------------------------------------------------
 // Chunked / resumable uploads
 // ---------------------------------------------------------------------------
@@ -525,6 +675,21 @@ pub async fn init_chunked_upload(
 ) -> AppResult<Json<chunked::InitUploadResponse>> {
     let dir = body.dir.clone().unwrap_or_else(|| "/".to_string());
     let overwrite = body.overwrite.unwrap_or(false);
+    if let Some(folder) = server::target(&state.db, &user, &dir).await? {
+        server::check_upload(&user, &folder, &body.name, overwrite).await?;
+        let response = state
+            .storage
+            .init_server_upload(
+                &state.db,
+                &user,
+                &server::logical(&folder),
+                &body.name,
+                body.size,
+                overwrite,
+            )
+            .await?;
+        return Ok(Json(response));
+    }
     let response = state
         .storage
         .init_chunked_upload(&state.db, &user, &dir, &body.name, body.size, overwrite)
@@ -569,6 +734,45 @@ pub async fn complete_chunked_upload(
         .upload_id
         .filter(|id| !id.is_empty())
         .ok_or_else(|| AppError::bad_request("uploadId is required"))?;
+    let dir = state.storage.upload_snapshot(&upload_id, user.id)?.dir;
+    if server::server_path(&dir).is_some() {
+        let session = state
+            .storage
+            .take_finished_upload(&user, &upload_id)
+            .await?;
+        // The account may have lost Server folders since the upload began.
+        let Some(folder) = server::target(&state.db, &user, &dir).await? else {
+            let _ = tokio::fs::remove_file(&session.temp_path).await;
+            return Err(AppError::NotFound("path not found"));
+        };
+        let entry = server::put(
+            &user,
+            &session.temp_path,
+            &folder,
+            &session.name,
+            session.overwrite,
+        )
+        .await?;
+        audit_file(
+            &state,
+            &user,
+            &ip,
+            "file.upload",
+            &entry.path,
+            format!(
+                "chunked upload completed as root: {} bytes",
+                session.declared
+            ),
+        )
+        .await;
+        realtime::publish_private(
+            &state.events,
+            &user,
+            "chunk_complete",
+            std::slice::from_ref(&entry.path),
+        );
+        return Ok(Json(entry));
+    }
     let entry = state
         .storage
         .complete_chunked_upload(&state.db, &user, &upload_id)
@@ -793,6 +997,92 @@ async fn serve_file(
     Ok(response)
 }
 
+/// Stream a file of Server folders from the root helper, with `Range`
+/// support. Kernel files (`/proc`, `/sys`) that say they are empty come whole.
+async fn serve_server_file(
+    user: &AuthUser,
+    server_path: &str,
+    request_headers: &HeaderMap,
+    content_type: &str,
+    disposition: Disposition,
+    csp: Option<&'static str>,
+) -> AppResult<Response> {
+    let entry = server::stat(user, server_path).await?;
+    if entry.kind == "dir" {
+        return Err(AppError::bad_request("path is a directory"));
+    }
+    if !entry.readable {
+        return Err(AppError::bad_request("path is not a regular file"));
+    }
+    let size = u64::try_from(entry.size).unwrap_or(0);
+    let (status, start, wanted, partial) = if size == 0 {
+        (StatusCode::OK, 0u64, MAX_FILE_READ, false)
+    } else {
+        match parse_range(
+            request_headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok()),
+            size,
+        ) {
+            RangeRequest::Full => (StatusCode::OK, 0u64, size, false),
+            RangeRequest::Partial { start, end } => {
+                (StatusCode::PARTIAL_CONTENT, start, end - start + 1, true)
+            }
+            RangeRequest::Unsatisfiable => {
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                let headers = response.headers_mut();
+                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                    headers.insert(header::CONTENT_RANGE, value);
+                }
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return Ok(response);
+            }
+        }
+    };
+    let (answer, reader) = TerminalClient::default()
+        .read_file(user.id, server_path, start, wanted)
+        .await
+        .map_err(server::error)?;
+    let length = answer.get("length").and_then(Value::as_u64).unwrap_or(0);
+    let total = answer.get("size").and_then(Value::as_u64).unwrap_or(size);
+    let stream = ReaderStream::new(reader.take(length));
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(header::CONTENT_LENGTH, numeric_header(length));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        content_disposition(disposition, &entry.name),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if partial && length > 0 {
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("bytes {start}-{}/{total}", start + length - 1))
+        {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    if let Some(csp) = csp {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(csp),
+        );
+    }
+    Ok(response)
+}
+
 /// GET /api/files/download
 pub async fn download(
     State(state): State<AppState>,
@@ -802,6 +1092,23 @@ pub async fn download(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let path = required_path(&query)?;
+    if let Some(server_path) = server::target(&state.db, &user, &path).await? {
+        let name = server_path
+            .rsplit('/')
+            .next()
+            .unwrap_or("download")
+            .to_string();
+        audit_file(&state, &user, &ip, "file.download", &path, "as root".into()).await;
+        return serve_server_file(
+            &user,
+            &server_path,
+            &headers,
+            &ops::mime_for_name(&name),
+            Disposition::Attachment,
+            None,
+        )
+        .await;
+    }
     let resolved = ops::require_file(&state.db, &state.storage, &user, &path, Access::Read).await?;
     let content_type = ops::mime_for_name(resolved.name());
     audit_file(&state, &user, &ip, "file.download", &path, String::new()).await;
@@ -823,6 +1130,21 @@ pub async fn preview(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let path = required_path(&query)?;
+    if let Some(server_path) = server::target(&state.db, &user, &path).await? {
+        let name = server_path.rsplit('/').next().unwrap_or("").to_string();
+        let kind = ops::preview_kind(&name).ok_or(AppError::UnsupportedMediaType(
+            "preview is not supported for this file type",
+        ))?;
+        return serve_server_file(
+            &user,
+            &server_path,
+            &headers,
+            &ops::preview_content_type(&name, kind),
+            Disposition::Inline,
+            Some(PREVIEW_CSP),
+        )
+        .await;
+    }
     let resolved = ops::require_file(&state.db, &state.storage, &user, &path, Access::Read).await?;
     let name = resolved.name().to_string();
     let kind = ops::preview_kind(&name).ok_or(AppError::UnsupportedMediaType(
@@ -850,6 +1172,36 @@ pub async fn text_preview(
         .filter(|path| !path.is_empty())
         .ok_or_else(|| AppError::bad_request("path is required"))?;
     let max_bytes = query.max_bytes.unwrap_or(DEFAULT_TEXT_PREVIEW_BYTES);
+    if let Some(server_path) = server::target(&state.db, &user, &path).await? {
+        let entry = server::stat(&user, &server_path).await?;
+        if entry.kind == "dir" {
+            return Err(AppError::bad_request("path is a directory"));
+        }
+        if !entry.readable {
+            return Err(AppError::bad_request("path is not a regular file"));
+        }
+        let limit = max_bytes.clamp(1, MAX_TEXT_PREVIEW_BYTES);
+        let (answer, reader) = TerminalClient::default()
+            .read_file(user.id, &server_path, 0, limit)
+            .await
+            .map_err(server::error)?;
+        let length = answer.get("length").and_then(Value::as_u64).unwrap_or(0);
+        let size = answer.get("size").and_then(Value::as_u64).unwrap_or(length);
+        let mut buffer = Vec::with_capacity(length.min(1024 * 1024) as usize);
+        reader.take(length).read_to_end(&mut buffer).await?;
+        if buffer.contains(&0) {
+            return Ok(Json(ops::TextPreviewDto {
+                content: String::new(),
+                truncated: true,
+                encoding: "binary".to_string(),
+            }));
+        }
+        return Ok(Json(ops::TextPreviewDto {
+            content: String::from_utf8_lossy(&buffer).into_owned(),
+            truncated: size > length,
+            encoding: "utf-8".to_string(),
+        }));
+    }
     Ok(Json(
         ops::text_preview(&state.db, &state.storage, &user, &path, Some(max_bytes)).await?,
     ))
@@ -873,6 +1225,9 @@ pub async fn copy_paths(
     Json(body): Json<BatchRequest>,
 ) -> AppResult<Json<Value>> {
     let paths = validated_paths(body.paths)?;
+    if server::involved(&paths, Some(&body.dest_dir)) {
+        return server_transfer(&state, &user, paths, body.dest_dir, false).await;
+    }
     transfer::plan_batch(
         &state.db,
         &state.storage,
@@ -894,6 +1249,9 @@ pub async fn move_paths(
     Json(body): Json<BatchRequest>,
 ) -> AppResult<Json<Value>> {
     let paths = validated_paths(body.paths)?;
+    if server::involved(&paths, Some(&body.dest_dir)) {
+        return server_transfer(&state, &user, paths, body.dest_dir, true).await;
+    }
     transfer::plan_batch(
         &state.db,
         &state.storage,
@@ -915,6 +1273,9 @@ pub async fn delete_paths(
     Json(body): Json<DeleteRequest>,
 ) -> AppResult<Json<Value>> {
     let paths = validated_paths(body.paths)?;
+    if server::involved(&paths, None) {
+        return server_delete(&state, &user, paths).await;
+    }
     transfer::plan_delete(&state.db, &state.storage, &user, &paths).await?;
     let count = paths.len();
     let pool = state.db.clone();
@@ -929,6 +1290,92 @@ pub async fn delete_paths(
     .message(format!("delete {count} item(s)"));
     let job_id = state.jobs.submit(spec).await?;
     Ok(Json(json!({"jobId": job_id, "items": count})))
+}
+
+/// A copy or move touching Server folders, as a File Station job.
+async fn server_transfer(
+    state: &AppState,
+    user: &AuthUser,
+    paths: Vec<String>,
+    dest_dir: String,
+    moving: bool,
+) -> AppResult<Json<Value>> {
+    server::plan_transfer(
+        &state.db,
+        &state.storage,
+        &state.config,
+        user,
+        &paths,
+        &dest_dir,
+        moving,
+    )
+    .await?;
+    let count = paths.len();
+    let kind = if moving { "file.move" } else { "file.copy" };
+    let pool = state.db.clone();
+    let storage = (*state.storage).clone();
+    let config = state.config.clone();
+    let events = state.events.clone();
+    let actor = user.clone();
+    let spec = JobSpec::new(kind, move |ctx| async move {
+        let actor = transfer::revalidate_actor(&pool, &actor).await?;
+        let mut affected = Vec::new();
+        let outcome = server::run_transfer(
+            &ctx,
+            &pool,
+            &storage,
+            &config,
+            &actor,
+            &paths,
+            &dest_dir,
+            moving,
+            &mut affected,
+        )
+        .await;
+        let op = if moving { "move" } else { "copy" };
+        realtime::publish_private(&events, &actor, op, &affected);
+        realtime::publish_quota(&events, &pool, actor.id).await;
+        let (ok, detail) = match &outcome {
+            Ok(value) => (true, format!("as root: {value}")),
+            Err(error) => (false, error.public_message()),
+        };
+        transfer::audit_job(&pool, kind, &actor, &ctx.id, &paths, ok, detail).await;
+        outcome
+    })
+    .actor(user)
+    .message(format!("{kind}: {count} item(s)"));
+    let job = state.jobs.submit(spec).await?;
+    Ok(Json(json!({"jobId": job, "items": count})))
+}
+
+/// A delete in Server folders (for good), as a File Station job.
+async fn server_delete(
+    state: &AppState,
+    user: &AuthUser,
+    paths: Vec<String>,
+) -> AppResult<Json<Value>> {
+    server::plan_delete(&state.db, &state.config, user, &paths).await?;
+    let count = paths.len();
+    let pool = state.db.clone();
+    let config = state.config.clone();
+    let events = state.events.clone();
+    let actor = user.clone();
+    let spec = JobSpec::new("file.delete", move |ctx| async move {
+        let actor = transfer::revalidate_actor(&pool, &actor).await?;
+        let mut affected = Vec::new();
+        let outcome = server::run_delete(&ctx, &pool, &config, &actor, &paths, &mut affected).await;
+        realtime::publish_private(&events, &actor, "delete", &affected);
+        let (ok, detail) = match &outcome {
+            Ok(_) => (true, "deleted for good as root".to_string()),
+            Err(error) => (false, error.public_message()),
+        };
+        transfer::audit_job(&pool, "file.delete", &actor, &ctx.id, &paths, ok, detail).await;
+        outcome
+    })
+    .actor(user)
+    .message(format!("delete {count} item(s) for good"));
+    let job = state.jobs.submit(spec).await?;
+    Ok(Json(json!({"jobId": job, "items": count})))
 }
 
 async fn submit_transfer_job(
@@ -975,6 +1422,11 @@ pub async fn search(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| AppError::bad_request("q is required"))?;
     let path = query.path.as_deref().unwrap_or("/");
+    if server::target(&state.db, &user, path).await?.is_some() {
+        return Err(AppError::bad_request(
+            "search looks in Home and shared folders; a Server folder filters by name",
+        ));
+    }
     Ok(Json(
         ops::search(
             &state.db,

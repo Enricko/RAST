@@ -446,6 +446,7 @@ export const RULE_APPS: Array<{ id: string; label: string }> = [
   { id: "logs", label: "Activity Logs" },
   { id: "controlpanel", label: "Control Panel" },
   { id: "terminal", label: "Terminal" },
+  { id: "server-files", label: "Server folders (root)" },
   { id: "agent", label: "RAST AI" },
 ];
 

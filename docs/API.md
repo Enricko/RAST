@@ -111,7 +111,7 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/files?path=/&page=1&perPage=100&sort=name&order=asc&q=` | listing: `{path, breadcrumbs:[{name,path}], items:[entry], page, perPage, total, quota:{quotaBytes,usedBytes,freeBytes}}` |
-| GET | `/api/files/roots` | `[{name:"Home", path:"/", kind:"home"}, {name:"team", path:"/shared/team", kind:"share", perms:"read|write|admin"}]` |
+| GET | `/api/files/roots` | `[{name:"Home", path:"/", kind:"home"}, {name:"team", path:"/shared/team", kind:"share", perms:"read|write|admin"}, {name:"Server", path:"/server", kind:"server", perms:"root"}]` (Server: administrators and accounts allowed `server-files`, once the root helper serves files) |
 | GET | `/api/files/stat?path=` | single entry |
 | POST | `/api/files/mkdir` | `{path}` (parent + name) |
 | POST | `/api/files/upload?dir=/&name=file.bin&overwrite=false` | **raw stream** body; `Content-Length` required; returns entry |
@@ -132,6 +132,19 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | POST | `/api/files/trash/restore` | `{ids:[]}` |
 | POST | `/api/files/trash/delete` | `{ids:[]}` permanent delete (irreversible) |
 | DELETE | `/api/files/trash` | empty the bin |
+
+**Server folders.** For an account with `server-files`, paths under `/server`
+are the server's own files (`/server/etc/hosts` is `/etc/hosts`), served as
+root by the root helper; for everyone else `/server` is an ordinary Home
+folder name. The same endpoints work there: listing, stat, mkdir, rename,
+upload (raw and chunked; `overwrite` keeps a replaced file's owner and mode),
+download/preview (with `Range`), text, copy and move (jobs, also to and from
+Home and shared folders) and delete (a job; **for good**, no recycle bin).
+Entries carry `server: {owner, group, mode, link?, special?}`. Search answers
+400 there (a folder filters by name with `q`). The root folder, top folders,
+RAST's own folders and the folders holding them answer 403 to delete, move
+and rename; `/proc`, `/sys` and `/dev` answer 403 to every change. When the
+root helper is off or older than file support: 503.
 
 Entry object:
 

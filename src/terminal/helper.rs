@@ -157,6 +157,11 @@ pub trait Launcher: Send + Sync + 'static {
     fn shows_program(&self) -> bool {
         true
     }
+    /// Whether it works on the server's own files ([`Request::Files`]): the
+    /// root helper only, never the sandboxes' worker.
+    fn serves_files(&self) -> bool {
+        false
+    }
     /// `owner` lost access: their shells were ended, clean up after them.
     async fn forget(&self, owner: i64) {
         let _ = owner;
@@ -169,7 +174,11 @@ pub struct HostLauncher(pub ShellSpec);
 #[async_trait]
 impl Launcher for HostLauncher {
     async fn status(&self) -> Value {
-        json!({"user": self.0.user})
+        json!({"user": self.0.user, "files": super::FILES_VERSION})
+    }
+
+    fn serves_files(&self) -> bool {
+        true
     }
 
     async fn command(&self, _owner: i64, owner_name: &str) -> Result<Command, Refusal> {
@@ -873,14 +882,14 @@ fn foreground_program(pid: u32) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Connections
 
-async fn respond(writer: &mut OwnedWriteHalf, value: Value) -> std::io::Result<()> {
+pub(super) async fn respond(writer: &mut OwnedWriteHalf, value: Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     line.push(b'\n');
     writer.write_all(&line).await?;
     writer.flush().await
 }
 
-async fn refuse(writer: &mut OwnedWriteHalf, refusal: Refusal) {
+pub(super) async fn refuse(writer: &mut OwnedWriteHalf, refusal: Refusal) {
     let _ = respond(
         writer,
         json!({"ok": false, "code": refusal.code, "message": refusal.message}),
@@ -906,6 +915,17 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
         }
     };
     match request {
+        Request::Files { user: _, action } => {
+            if helper.launcher.serves_files() {
+                super::files::serve(&mut writer, action).await;
+            } else {
+                refuse(
+                    &mut writer,
+                    Refusal::new("unsupported", "server files come from the root helper"),
+                )
+                .await;
+            }
+        }
         Request::Status => {
             let open = helper.lock().len();
             let mut answer = json!({

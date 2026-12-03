@@ -46,6 +46,12 @@ pub const APP_IDS: &[&str] = &[
     "mail",
 ];
 
+/// File Station's Server folders: every folder of the server itself, read
+/// and changed as root through the root helper (`crate::storage::server`).
+/// Not an app (no window of its own), it is granted like one: administrators
+/// always have it, anyone else only when a rule allows it.
+pub const SERVER_FILES: &str = "server-files";
+
 /// The "Applications" folder on the desktop: lists every installed app the
 /// account may open. It is not an access-controlled surface (it only links
 /// to other apps), so it is not in [`APP_IDS`]; it can be pinned and placed
@@ -121,7 +127,7 @@ pub fn package_app(app_id: &str) -> Option<PackageApp> {
 
 /// Whether the policy knows this application (built in or installed).
 pub fn is_app_id(app_id: &str) -> bool {
-    APP_IDS.contains(&app_id) || package_app(app_id).is_some()
+    APP_IDS.contains(&app_id) || app_id == SERVER_FILES || package_app(app_id).is_some()
 }
 
 /// Every application the policy offers: the built-in ones, then the
@@ -129,6 +135,7 @@ pub fn is_app_id(app_id: &str) -> bool {
 pub fn app_ids() -> Vec<String> {
     APP_IDS
         .iter()
+        .chain(std::iter::once(&SERVER_FILES))
         .map(|id| (*id).to_string())
         .chain(
             package_apps()
@@ -142,7 +149,7 @@ pub fn app_ids() -> Vec<String> {
 
 /// Ids that may be pinned to the taskbar or placed on the desktop.
 pub fn is_desktop_app(app_id: &str) -> bool {
-    app_id == LAUNCHER_APP || is_app_id(app_id)
+    app_id == LAUNCHER_APP || (is_app_id(app_id) && app_id != SERVER_FILES)
 }
 
 /// Removable apps that are not installed: uninstalled ones, and optional
@@ -219,6 +226,7 @@ pub fn app_label(app_id: &str) -> String {
         "studio" => "Sandbox Studio",
         "agent" => "RAST AI",
         "mail" => "Mail",
+        SERVER_FILES => "Server folders (root)",
         _ => {
             return package_app(app_id)
                 .map(|app| app.name)
@@ -246,6 +254,9 @@ pub fn app_description(app_id: &str) -> String {
             "Run, preview and deploy web or desktop apps to /app/<name>, or package them as RAST apps."
         }
         "mail" => "Email on the server's domain: your own address and the shared ones you hold.",
+        SERVER_FILES => {
+            "File Station's Server location: every folder of this server, read and changed as root."
+        }
         "agent" => {
             "Chat with AI agents on the models your administrator sets up: Claude, GPT, DeepSeek, OpenRouter, local models and more."
         }
@@ -290,9 +301,12 @@ pub fn app_admin_only(app_id: &str) -> bool {
 /// read-only: members of a group granted App Center install, update,
 /// uninstall and cancel packages (approving a new GitHub source stays
 /// administrator-only); members granted Terminal get shells in their own
-/// sandbox container (`crate::sandbox`), never on the server itself.
+/// sandbox container (`crate::sandbox`), never on the server itself;
+/// members granted Server folders read and change the server's files as
+/// root, as the administrator who allowed it decided.
 fn app_grant_manages(app_id: &str) -> bool {
-    matches!(app_id, "packages" | "terminal" | "agent") || package_app(app_id).is_some()
+    matches!(app_id, "packages" | "terminal" | "agent" | SERVER_FILES)
+        || package_app(app_id).is_some()
 }
 
 /// Whether an explicit group allow is read-only for this application.
@@ -1369,6 +1383,25 @@ mod tests {
     }
 
     #[test]
+    fn server_folders_need_an_administrators_grant() {
+        assert!(is_app_id(SERVER_FILES));
+        // A policy entry, never a desktop app.
+        assert!(!is_desktop_app(SERVER_FILES));
+        assert!(!APP_IDS.contains(&SERVER_FILES));
+        assert_eq!(merge_app(SERVER_FILES, None, []), (false, false));
+        assert_eq!(merge_app(SERVER_FILES, None, ["inherit"]), (false, false));
+        // An allow is the full thing (root reads and changes) …
+        assert_eq!(merge_app(SERVER_FILES, Some("allow"), []), (true, false));
+        assert_eq!(merge_app(SERVER_FILES, None, ["allow"]), (true, false));
+        // … and a deny anywhere wins.
+        assert_eq!(
+            merge_app(SERVER_FILES, Some("allow"), ["none"]),
+            (false, false)
+        );
+        assert_eq!(app_label(SERVER_FILES), "Server folders (root)");
+    }
+
+    #[test]
     fn installed_package_apps_join_the_policy() {
         let app = |id: &str, name: &str, window_only: bool| PackageApp {
             id: id.into(),
@@ -1386,7 +1419,10 @@ mod tests {
         assert!(is_desktop_app("zz-window-app"));
         let ids = app_ids();
         assert_eq!(&ids[..APP_IDS.len()], APP_IDS);
-        assert_eq!(&ids[APP_IDS.len()..], ["zz-window-app", "zz-server-app"]);
+        assert_eq!(
+            &ids[APP_IDS.len()..],
+            [SERVER_FILES, "zz-window-app", "zz-server-app"]
+        );
         assert_eq!(app_label("zz-window-app"), "Alpha");
         assert_eq!(app_description("zz-server-app"), "Zeta does things");
         assert_eq!(app_label("agent"), "RAST AI");

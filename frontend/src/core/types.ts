@@ -254,6 +254,20 @@ export interface FileEntry {
   mime: string;
   readable: boolean;
   writable: boolean;
+  /** Owner, mode and link of an entry in Server folders. */
+  server?: ServerEntryMeta;
+}
+
+/** What Server folders show of an entry besides File Station's own fields. */
+export interface ServerEntryMeta {
+  owner: string;
+  group: string;
+  /** Permission bits in octal ("644"). */
+  mode: string;
+  /** A symbolic link's target. */
+  link?: string;
+  /** "socket", "fifo", "char", "block", or "broken" (a link to nothing). */
+  special?: string;
 }
 
 export interface Breadcrumb {
@@ -270,8 +284,9 @@ export interface FileListing extends Page<FileEntry> {
 export interface FileRoot {
   name: string;
   path: string;
-  kind: "home" | "share";
-  perms?: "read" | "write" | "admin";
+  /** "server": the server's own folders, read and changed as root. */
+  kind: "home" | "share" | "server";
+  perms?: "read" | "write" | "admin" | "root";
   /** The group whose shared workspace this folder is. */
   group?: string;
 }

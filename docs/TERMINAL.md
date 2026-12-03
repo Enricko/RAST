@@ -89,6 +89,36 @@ For development, `RAST_TERMINAL_SOCKET` moves the socket and
 `RAST_TERMINAL_PEER_USER` names the account allowed to connect (the helper's
 shells then run as whoever starts it).
 
+## Server folders in File Station
+
+The root helper also serves File Station's **Server** location: the server's
+own folders, from `/`, read and changed as root (`rast terminal status` and
+`rast doctor` say "serves Server folders"). Administrators always have it; anyone
+else only when an administrator allows **Server folders (root)**
+(`server-files`) for the account or one of its groups in Control Panel. That
+is a full root grant: the account can read and change every file on the
+server, RAST's own database and secrets included, so give it only to people
+you would give the root password.
+
+What it does: browse, open, preview and download, upload, new folder,
+rename, copy and move (within the server, and to and from Home and shared
+folders), and delete **for good** (Server folders skip the recycle bin).
+New files and folders are owned like the folder they land in (mode 644 and
+755); a replaced file keeps its owner and mode; writing to a link writes its
+target (`/etc/resolv.conf` stays a link). Copies into Home belong to RAST
+and leave links and special files behind; their size counts against the
+account's quota.
+
+What stays put: the root folder and the top folders (`/etc`, `/usr` …),
+RAST's data, storage and configuration folders and every folder holding
+them cannot be deleted, moved or renamed there, and `/proc`, `/sys` and
+`/dev` are read only. Every change is recorded in Activity Logs (`file.*`,
+marked "as root").
+
+After updating RAST, the helper serves files once it is restarted
+(`sudo systemctl restart rast-terminal`; open root shells end). Until then
+File Station shows no Server location.
+
 ## Sandboxes for other accounts
 
 Administrators can give other accounts a terminal too: allow **Terminal** in a

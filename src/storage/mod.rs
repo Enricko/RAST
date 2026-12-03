@@ -23,6 +23,7 @@ pub mod chunked;
 pub mod ops;
 pub mod quota;
 pub mod safe_path;
+pub mod server;
 pub mod shares;
 pub mod transfer;
 pub mod trash;

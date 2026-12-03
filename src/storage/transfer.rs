@@ -466,7 +466,7 @@ struct Progress {
 /// Re-load the job actor before doing any work: account state and role may have
 /// changed since the job was queued (deactivated, demoted, or folder access
 /// revoked). Jobs must never mutate with stale privileges.
-async fn revalidate_actor(pool: &SqlitePool, actor: &AuthUser) -> AppResult<AuthUser> {
+pub(crate) async fn revalidate_actor(pool: &SqlitePool, actor: &AuthUser) -> AppResult<AuthUser> {
     let row = sqlx::query(
         "SELECT username, display_name, role, active, quota_bytes, must_change_password
          FROM users WHERE id = ?",
@@ -498,7 +498,7 @@ async fn revalidate_actor(pool: &SqlitePool, actor: &AuthUser) -> AppResult<Auth
     })
 }
 
-async fn audit_job(
+pub(crate) async fn audit_job(
     pool: &SqlitePool,
     action: &str,
     user: &AuthUser,

@@ -331,7 +331,7 @@ async fn user_apps(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
     let mut apps = Vec::new();
     if row.get::<i64, _>("active") != 0 {
         for app_id in access::app_ids() {
-            if !access::app_installed(&state.db, &app_id).await {
+            if app_id == access::SERVER_FILES || !access::app_installed(&state.db, &app_id).await {
                 continue;
             }
             let window = state.apps.get(&app_id).map(|app| app.spec.window.clone());

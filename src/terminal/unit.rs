@@ -150,10 +150,18 @@ pub fn disable() -> Result<Vec<String>, String> {
 pub async fn describe() -> Result<String, String> {
     match TerminalClient::default().status().await {
         Ok(status) => Ok(format!(
-            "on ({UNIT}, shells run as {}, {} of {} open)",
+            "on ({UNIT}, shells run as {}, {} of {} open, {})",
             status["user"].as_str().unwrap_or("?"),
             status["sessions"],
-            status["max"]
+            status["max"],
+            if status["files"]
+                .as_u64()
+                .is_some_and(|v| v >= u64::from(super::FILES_VERSION))
+            {
+                "serves Server folders".to_string()
+            } else {
+                format!("Server folders after `sudo systemctl restart {UNIT}`")
+            }
         )),
         Err(TerminalError::Off) => Err("off (turn on with `sudo rast terminal enable`)".into()),
         Err(error) => Err(format!("not answering: {error}")),

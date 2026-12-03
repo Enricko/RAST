@@ -44,6 +44,26 @@ pub struct EntryDto {
     pub readable: bool,
     pub writable: bool,
     pub trashed: bool,
+    /// Owner, mode and link of an entry in Server folders
+    /// (`crate::storage::server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerMeta>,
+}
+
+/// What Server folders show of an entry besides File Station's own fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMeta {
+    pub owner: String,
+    pub group: String,
+    /// Permission bits in octal (`644`, `2775` …).
+    pub mode: String,
+    /// A symbolic link's target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// `socket`, `fifo`, `char`, `block`, or `broken` (a link to nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special: Option<String>,
 }
 
 impl EntryDto {
@@ -72,6 +92,7 @@ impl EntryDto {
             readable: true,
             writable,
             trashed: false,
+            server: None,
         }
     }
 }
@@ -253,7 +274,7 @@ pub fn breadcrumbs_for(resolved: &ResolvedPath) -> Vec<BreadcrumbDto> {
     out
 }
 
-fn sort_entries(items: &mut [EntryDto], sort: &str, order: &str) {
+pub(crate) fn sort_entries(items: &mut [EntryDto], sort: &str, order: &str) {
     let descending = order.eq_ignore_ascii_case("desc");
     let sort = sort.to_ascii_lowercase();
     items.sort_by(|a, b| {
@@ -276,7 +297,7 @@ fn sort_entries(items: &mut [EntryDto], sort: &str, order: &str) {
     });
 }
 
-fn paginate<T>(mut items: Vec<T>, page: i64, per_page: i64) -> (Vec<T>, i64, i64, i64) {
+pub(crate) fn paginate<T>(mut items: Vec<T>, page: i64, per_page: i64) -> (Vec<T>, i64, i64, i64) {
     let page = page.max(1);
     let per_page = per_page.clamp(1, MAX_PAGE_SIZE);
     let total = items.len() as i64;

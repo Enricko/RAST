@@ -348,6 +348,7 @@ mod tests {
             readable: true,
             writable: true,
             trashed: false,
+            server: None,
         }
     }
 

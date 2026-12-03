@@ -24,7 +24,13 @@
 //! [`crate::docker::exec`] (data, resize, exit, close = end the shell,
 //! detached = another window took the shell over). Ending the connection
 //! without a close frame detaches.
+//!
+//! The root helper also works on the server's own files for File Station's
+//! Server folders ([`Request::Files`], [`files`]); its status says `files`
+//! when it does. The web server decides who may (administrators, and the
+//! accounts an administrator allowed).
 
+pub mod files;
 pub mod helper;
 pub mod unit;
 
@@ -151,6 +157,102 @@ pub enum Request {
         #[serde(rename = "waitSecs")]
         wait_secs: u32,
     },
+    /// Work on the server's own files as root for the account (File
+    /// Station's Server folders). Only the root helper serves it; its status
+    /// says `files` then.
+    Files { user: i64, action: FileAction },
+}
+
+/// The version of [`FileAction`] the root helper serves (its status' `files`).
+pub const FILES_VERSION: u32 = 1;
+/// The most bytes one [`FileAction::Read`] answers with.
+pub const MAX_FILE_READ: u64 = 1 << 40;
+
+/// What [`Request::Files`] does. Paths are absolute server paths
+/// ([`valid_server_path`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum FileAction {
+    /// A folder's entries: `{entries: [FileStat…], truncated, unnamed}`.
+    List { path: String },
+    /// One entry: `{entry: FileStat}`.
+    Stat { path: String },
+    /// `{size, length}`, then `length` raw bytes of the file from `offset`.
+    Read {
+        path: String,
+        offset: u64,
+        length: u64,
+    },
+    /// A new folder, owned like the folder it is in: `{entry}`.
+    Mkdir { path: String },
+    /// The web server's uploaded file `from` becomes `to`: a new file is
+    /// owned like its folder (mode 644), a replaced one keeps its owner and
+    /// mode, and a link is written through. `from` is gone afterwards.
+    Put {
+        from: String,
+        to: String,
+        overwrite: bool,
+    },
+    /// Copy `from` to the new path `to`; new items are owned like `to`'s
+    /// folder. With `owner` (copies into RAST's own storage) everything
+    /// belongs to it instead, and links and special files stay behind:
+    /// `{entry, skipped}`.
+    Copy {
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<FileOwner>,
+    },
+    /// Move `from` to the new path `to` (owners kept): `{entry}`.
+    Move { from: String, to: String },
+    /// Delete for good, folders with everything in them.
+    Delete { path: String },
+    /// `{bytes, entries}` under `path` (links not followed, one file system).
+    Size { path: String },
+}
+
+/// The owner of copies into RAST's storage (RAST's service account).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOwner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// One entry of a server folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStat {
+    pub name: String,
+    /// `dir` or `file`: what a link leads to (`file` for broken links and
+    /// special files).
+    pub kind: String,
+    pub size: u64,
+    /// Unix milliseconds.
+    pub modified: i64,
+    /// Permission bits (`0o644` …).
+    pub mode: u32,
+    pub owner: String,
+    pub group: String,
+    /// A symbolic link's target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// `socket`, `fifo`, `char`, `block`, or `broken` (a link to nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special: Option<String>,
+}
+
+/// An absolute server path without `.`, `..`, empty parts or NUL (`/` is
+/// the server's root).
+pub fn valid_server_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    path.len() <= 4096
+        && path.starts_with('/')
+        && !path.contains('\0')
+        && path[1..]
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != ".." && part.len() <= 255)
 }
 
 /// A run id: 1-64 letters, digits, `-` and `_`.
@@ -309,6 +411,18 @@ impl TerminalClient {
                 RESPONSE_TIMEOUT + Duration::from_secs(u64::from(*wait_secs)),
                 MAX_RUN_LINE,
             ),
+            // Copies, moves and deletes of whole folders take their time;
+            // a long listing answers in one line.
+            Request::Files { action, .. } => match action {
+                FileAction::Copy { .. }
+                | FileAction::Move { .. }
+                | FileAction::Delete { .. }
+                | FileAction::Size { .. }
+                | FileAction::Put { .. } => {
+                    (Duration::from_secs(u64::from(MAX_RUN_SECS)), MAX_LINE)
+                }
+                _ => (Duration::from_secs(60), MAX_RUN_LINE * 16),
+            },
             _ => (RESPONSE_TIMEOUT, MAX_LINE),
         };
         let answer = tokio::time::timeout(wait, read_line_capped(&mut reader, cap))
@@ -338,6 +452,34 @@ impl TerminalClient {
     /// `{version, sessions, max}` when the helper runs.
     pub async fn status(&self) -> Result<Value, TerminalError> {
         Ok(self.request(&Request::Status).await?.0)
+    }
+
+    /// Do `action` on the server's files as root for `user` (see
+    /// [`Request::Files`]); [`FileAction::Read`] goes through [`Self::read_file`].
+    pub async fn files(&self, user: i64, action: FileAction) -> Result<Value, TerminalError> {
+        Ok(self.request(&Request::Files { user, action }).await?.0)
+    }
+
+    /// Read `length` bytes of a server file from `offset`: its `{size,
+    /// length}`, and the stream the bytes come on.
+    pub async fn read_file(
+        &self,
+        user: i64,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<(Value, BufReader<OwnedReadHalf>), TerminalError> {
+        let (value, reader, _writer) = self
+            .request(&Request::Files {
+                user,
+                action: FileAction::Read {
+                    path: path.to_string(),
+                    offset,
+                    length: length.min(MAX_FILE_READ),
+                },
+            })
+            .await?;
+        Ok((value, reader))
     }
 
     pub async fn list(&self, user: i64) -> Result<Vec<SessionInfo>, TerminalError> {
