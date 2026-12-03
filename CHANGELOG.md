@@ -21,6 +21,9 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- App Center shows a catalog published within minutes after RAST started
+  (the catalog watch took it as the one already seen until the next full
+  check, hours later).
 - RAST AI gets its answers from a web page app that reads requests only
   while it draws (PdfCraft 0.23): the window wakes the app while a request
   waits.

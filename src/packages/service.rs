@@ -533,17 +533,21 @@ impl PackageManager {
     /// published catalog changed (a HEAD request, see
     /// [`catalog::fingerprint`]) and check it then: a new release shows in
     /// App Center, and in apps that offer their own Update button, minutes
-    /// after it is published.
+    /// after it is published. The first look is at once, before the check
+    /// shortly after start: a catalog published between that check and a
+    /// later first look would otherwise be taken as the one already seen.
     fn watch_catalog(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move {
             let mut shutdown = me.events.shutdown_receiver();
             let mut last: Option<String> = None;
+            let mut wait = Duration::ZERO;
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(CATALOG_WATCH) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = shutdown.changed() => return,
                 }
+                wait = CATALOG_WATCH;
                 let url = me.config.packages_catalog_url.clone();
                 let seen = tokio::task::spawn_blocking(move || catalog::fingerprint(&url))
                     .await
