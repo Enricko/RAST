@@ -78,6 +78,10 @@ const AUTOSAVE_EVERY_MS = 1_000;
 const FONTS_EVERY_MS = 3_000;
 /** While RAST fetches its fonts, how often the window looks for more. */
 const FONTS_AGAIN_MS = 60_000;
+/** How long the window waits for the app's own AutoSave switch before showing one in its title bar. */
+const AUTOSAVE_PLACE_MS = 6_000;
+/** How long after giving the app RAST's fonts the window looks at what it still asks for. */
+const FONTS_SETTLE_MS = 2_000;
 
 /** How an app lists its documents and saves the one in front (its page command API). */
 interface SaveWay {
@@ -228,20 +232,34 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   /** AutoSave, the switch in the title bar: the window's own, and the account's last choice for new windows. */
   const autosaveKey = `rast.autosave.${ctx.store.get().user?.id ?? 0}.${window.appId}`;
   let autosaveOn = autosaveOf(ctx.params) ?? autosaveDefault(autosaveKey);
+  /**
+   * Where the switch shows: in the app's own place when the page found it
+   * (WordCraft's title bar), else in the window's title bar. Null: not said yet.
+   */
+  let autosaveInApp: boolean | null = null;
   const autosaveSwitch = switchControl({
     label: "AutoSave",
     checked: autosaveOn,
-    onChange: (on) => {
-      autosaveOn = on;
-      try {
-        globalThis.localStorage?.setItem(autosaveKey, on ? "on" : "off");
-      } catch {
-        // A browser without storage: this window keeps it.
-      }
-      saveWindowState();
-      if (on) void autosave();
-    },
+    onChange: (on) => setAutosave(on),
   });
+  /** AutoSave on or off (either switch): kept for the window and the account's next windows. */
+  function setAutosave(on: boolean): void {
+    autosaveOn = on;
+    autosaveSwitch.setChecked(on);
+    try {
+      globalThis.localStorage?.setItem(autosaveKey, on ? "on" : "off");
+    } catch {
+      // A browser without storage: this window keeps it.
+    }
+    saveWindowState();
+    if (saveWay) bridge.autosave(true, on);
+    if (on) void autosave();
+  }
+  /** The switch in the window's title bar, unless the app shows it in its own place. */
+  function showAutosaveSwitch(): void {
+    if (!saveWay) return;
+    ctx.window.setTitleTools?.(autosaveInApp === true ? null : autosaveSwitch.el);
+  }
   autosaveSwitch.el.title = "Saves the document by itself a moment after each change (a new document after its first Save)";
   /** The window's place, for the desktop to open it again: its file and AutoSave. */
   const saveWindowState = (file: string | null = path) => {
@@ -326,6 +344,15 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       storage: (request) => storage.handle(request),
       pick: (request) => choose(request),
       fetch: (url) => appFile(url),
+      autosaveSet: (on) => {
+        if (saveWay) setAutosave(on);
+      },
+      autosavePlaced: (placed) => {
+        autosaveInApp = placed;
+        if (!saveWay) return;
+        bridge.autosave(true, autosaveOn);
+        showAutosaveSwitch();
+      },
       fonts: () => appFonts(ctx.api).then(({ fonts }) => fonts),
       font: (file) => fontBytes(ctx.api, file, lifecycle.signal),
       activity: () => {
@@ -706,7 +733,11 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     } finally {
       autosaveBusy = false;
     }
-    if (saveWay) ctx.window.setTitleTools?.(autosaveSwitch.el);
+    if (!saveWay) return;
+    // The app's own switch (the page says when it found it), else the window's.
+    bridge.autosave(true, autosaveOn);
+    if (autosaveInApp !== null || saveWay !== ENGINE_SAVE) showAutosaveSwitch();
+    else lifecycle.setTimeout(showAutosaveSwitch, AUTOSAVE_PLACE_MS);
   }
   /**
    * RAST's fonts in the app (`app-fonts.ts`): WordCraft takes them with its
@@ -735,6 +766,7 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       if (!Array.isArray(ui?.documents) || ui.documents.length === 0) return;
       await bridge.request("engine.execute", { command: "font.loadSystem" }, INSPECT_LIMIT_MS);
       fontsTaken = fonts.length;
+      lifecycle.setTimeout(() => void closeFontsAsked(), FONTS_SETTLE_MS);
       if (getting) fontsNext = Date.now() + FONTS_AGAIN_MS;
       else fontsDone = true;
     } catch (error) {
@@ -742,6 +774,31 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       if (/unknown (method|command)/i.test(errorMessage(error))) fontsDone = true;
     } finally {
       fontsBusy = false;
+    }
+  }
+  /**
+   * WordCraft asks for the fonts a document lacks as it opens it (Get the
+   * Missing Fonts), before RAST's fonts arrive: once they are in, the
+   * question goes when every font it names is there.
+   */
+  async function closeFontsAsked(): Promise<void> {
+    if (lifecycle.signal.aborted || working > 0) return;
+    try {
+      const ui = (await bridge.request("ui.inspect", {}, INSPECT_LIMIT_MS)) as { dialog?: unknown } | null;
+      const dialog = (ui?.dialog ?? null) as { dialog?: unknown; fonts?: unknown } | null;
+      if (!dialog || dialog.dialog !== "fontDownload" || !Array.isArray(dialog.fonts)) return;
+      const asked = dialog.fonts.map((item) => (item as { font?: unknown } | null)?.font).filter((name) => typeof name === "string");
+      const answer = (await bridge.request("engine.execute", { command: "font.missing" }, INSPECT_LIMIT_MS)) as { missing?: unknown } | null;
+      const lacking = new Set(
+        (Array.isArray(answer?.missing) ? answer.missing : [])
+          .map((item) => item as { font?: unknown; metricCompatible?: unknown } | null)
+          .filter((item) => item && item.metricCompatible !== true)
+          .map((item) => item?.font),
+      );
+      if (asked.length === 0 || asked.some((name) => lacking.has(name))) return;
+      await bridge.request("ui.key", { key: "Escape" }, INSPECT_LIMIT_MS);
+    } catch {
+      // The app answers no more: its question stays for the person.
     }
   }
   lifecycle.setInterval(() => {

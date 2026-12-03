@@ -25,6 +25,8 @@ this file by `scripts/changelog-section.sh`.
   may add more font files there (for example Aptos, which Microsoft offers
   for download) and every account gets them too. Each browser downloads
   the fonts once and keeps them; nothing goes into the account's storage.
+  WordCraft's **Get the Missing Fonts** question closes by itself once
+  RAST's fonts cover the document.
 - **Server folders in File Station**: a **Server** location (with a *root*
   badge) shows the server's own folders, from `/`, read and changed as root
   through the Terminal's root helper. Browse, open and preview, download
@@ -48,10 +50,14 @@ this file by `scripts/changelog-section.sh`.
   from your files, or saved once) saves itself about 2 seconds after you
   stop typing, and every 30 seconds while you keep going, your own edits
   and RAST AI's alike. The window's unsaved mark (•) goes once it is saved.
-  A new document's first Save still asks where it goes. An **AutoSave**
-  switch in the window's title bar turns it off and on; the window keeps
-  its choice (also after a reload), and a new window of the app starts
-  with your last choice in that browser.
+  A new document's first Save still asks where it goes. **AutoSave**
+  turns it off and on: in WordCraft, with WordCraft's own AutoSave switch
+  (in its title bar; a browser locks the app's switch, so RAST's takes its
+  place, in WordCraft's language, theme and size, and goes with its title
+  bar on the File screen and in Focus); in PdfCraft, with a switch in the
+  window's title bar. The window keeps its choice (also after a reload),
+  and a new window of the app starts with your last choice in that
+  browser.
 
 - Web page windows (the Craft apps from App Center, and any web page app)
   work with your RAST files: the app's own **Open** chooses from File

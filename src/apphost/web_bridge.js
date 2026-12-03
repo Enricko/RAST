@@ -10,6 +10,8 @@
 // - fonts: the fonts installed on "this computer" (`queryLocalFonts`) are
 //   the ones RAST keeps for the apps, so WordCraft draws Word's and Google
 //   Docs' fonts;
+// - AutoSave in the app's own place: WordCraft's AutoSave switch (locked in
+//   a browser) turns RAST's autosave on and off;
 // - an app that follows ArtCraft's Craft web host contract (craft-web-host,
 //   craft-web-api) runs in same-document host mode (`data-host="page"` on
 //   its canvas): it takes documents from RAST and hands it what it saves, in
@@ -363,6 +365,279 @@
     }
   }
 
+  // ------------------------------------------------- AutoSave in the app
+  // WordCraft's own AutoSave switch (in its title bar) stays locked in a
+  // browser, where WordCraft writes no files. RAST's window keeps the
+  // document's file and saves it, so its AutoSave takes that place: the
+  // bridge finds the switch in a picture of the app (`screenshot()`),
+  // wherever the app's language, theme and size put it, and lays RAST's
+  // switch over it, with the app's own label in the app's colours. The
+  // window says whether it offers AutoSave and whether it is on
+  // (`autosave`); a click says what the person chose (`autosave-set`); the
+  // bridge says whether it found the place (`autosave-placed`), and the
+  // window keeps a switch in its own title bar when it did not. The app's
+  // File screen and Focus mode hide it, as they hide the app's.
+  const appAutosave = (() => {
+    if (app !== "wordcraft" || !canvas) return null;
+    let offered = false;
+    let on = false;
+    let spot = null;
+    let state = null;
+    let signature = "";
+    let locating = false;
+    let said = null;
+    let element = null;
+    const ACCENT = [59, 91, 219];
+    const differ = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+    const rgb = (c) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+    const tell = (placed) => {
+      if (said === placed) return;
+      said = placed;
+      post({ kind: "autosave-placed", placed });
+    };
+    // The switch in the top rows of the app's picture: its knob is the first
+    // even disc of one colour (as tall as wide) in the title bar's middle row;
+    // the switch and its label sit around it as the app draws them.
+    const find = (data, width, height, per) => {
+      const at = (x, y) => {
+        const i = (y * width + x) * 4;
+        return [data[i], data[i + 1], data[i + 2]];
+      };
+      const middle = Math.round(18.5 * per);
+      if (middle + Math.round(8 * per) >= height) return null;
+      const bg = at(Math.max(0, Math.round(2 * per)), middle);
+      for (let x = Math.round(4 * per); x < width - 1; ) {
+        const ink = at(x, middle);
+        if (differ(ink, bg) < 30) {
+          x += 1;
+          continue;
+        }
+        let run = 1;
+        while (x + run < width && differ(at(x + run, middle), ink) < 30 && differ(at(x + run, middle), bg) >= 30) run += 1;
+        const across = run / per;
+        if (across >= 7 && across <= 13) {
+          const cx = x + Math.floor(run / 2);
+          let up = 0;
+          while (middle - up - 1 >= 0 && differ(at(cx, middle - up - 1), ink) < 30) up += 1;
+          let down = 0;
+          while (middle + down + 1 < height && differ(at(cx, middle + down + 1), ink) < 30) down += 1;
+          const tall = (up + down + 1) / per;
+          if (tall >= across * 0.7 && tall <= across * 1.4) {
+            const cy = (middle - up + middle + down) / 2 / per;
+            const knob = x / per;
+            const labelEnd = knob - 5;
+            if (labelEnd <= 6) return null;
+            // The app's label, in the text colour of the title bar.
+            const lx0 = Math.round(4 * per);
+            const lx1 = Math.round(labelEnd * per);
+            const ly0 = Math.max(0, Math.round((cy - 8) * per));
+            const ly1 = Math.min(height, Math.round((cy + 8) * per));
+            let darkest = bg;
+            for (let yy = ly0; yy < ly1; yy += 1) {
+              for (let xx = lx0; xx < lx1; xx += 1) {
+                const c = at(xx, yy);
+                if (differ(c, bg) > differ(darkest, bg)) darkest = c;
+              }
+            }
+            const light = bg[0] + bg[1] + bg[2] > 384;
+            const text = light ? [36, 36, 36] : [235, 235, 235];
+            const label = document.createElement("canvas");
+            label.width = Math.max(1, lx1 - lx0);
+            label.height = Math.max(1, ly1 - ly0);
+            const g = label.getContext("2d");
+            const image = g.createImageData(label.width, label.height);
+            const reach = Math.max(1, differ(darkest, bg));
+            for (let yy = 0; yy < label.height; yy += 1) {
+              for (let xx = 0; xx < label.width; xx += 1) {
+                const t = Math.min(1, differ(at(lx0 + xx, ly0 + yy), bg) / reach);
+                const i = (yy * label.width + xx) * 4;
+                for (let k = 0; k < 3; k += 1) image.data[i + k] = Math.round(bg[k] + (text[k] - bg[k]) * t);
+                image.data[i + 3] = 255;
+              }
+            }
+            g.putImageData(image, 0, 0);
+            return {
+              bg,
+              light,
+              label,
+              labelBox: [lx0 / per, ly0 / per, lx1 / per, ly1 / per],
+              track: [knob - 2.5, cy - 7.5, knob + 26.5, cy + 7.5],
+            };
+          }
+        }
+        x += run;
+      }
+      return null;
+    };
+    const locate = async () => {
+      const target = api();
+      if (!target || typeof target.screenshot !== "function" || !state) return;
+      locating = true;
+      try {
+        const shot = await target.screenshot();
+        if (!shot || typeof shot.png !== "string" || !(shot.width > 0)) throw new Error("no picture");
+        const bytes = Uint8Array.from(atob(shot.png), (c) => c.charCodeAt(0));
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        const per = bitmap.width / state.window[0];
+        const width = Math.min(bitmap.width, Math.ceil(480 * per));
+        const height = Math.min(bitmap.height, Math.ceil(44 * per));
+        const surface = document.createElement("canvas");
+        surface.width = width;
+        surface.height = height;
+        const g = surface.getContext("2d", { willReadFrequently: true });
+        g.drawImage(bitmap, 0, 0);
+        const found = find(g.getImageData(0, 0, width, height).data, width, height, per);
+        spot = found;
+        tell(Boolean(found));
+      } catch {
+        spot = null;
+        tell(false);
+      } finally {
+        locating = false;
+        draw();
+      }
+    };
+    const draw = () => {
+      const show = offered && spot && state && !state.backstage && !state.focus;
+      if (!show) {
+        if (element) element.style.display = "none";
+        return;
+      }
+      const k = innerWidth / state.window[0];
+      if (!element) {
+        element = document.createElement("button");
+        element.type = "button";
+        element.tabIndex = -1;
+        element.setAttribute("role", "switch");
+        element.setAttribute("aria-label", "AutoSave");
+        element.title = "AutoSave: each change saves to your file in RAST";
+        const track = document.createElement("span");
+        const knob = document.createElement("span");
+        track.appendChild(knob);
+        element.append(document.createElement("canvas"), track);
+        for (const type of ["pointerdown", "mousedown", "touchstart", "pointerup", "mouseup", "dblclick"]) {
+          element.addEventListener(type, (event) => {
+            event.stopPropagation();
+            if (type !== "pointerup" && type !== "mouseup") event.preventDefault();
+          });
+        }
+        element.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          on = !on;
+          draw();
+          post({ kind: "autosave-set", on });
+        });
+        document.body.appendChild(element);
+      }
+      const [lx0, ly0, lx1, ly1] = spot.labelBox;
+      const [tx0, ty0, tx1, ty1] = spot.track;
+      const left = lx0 - 1;
+      const top = Math.min(ly0, ty0) - 1;
+      const right = tx1 + 1.5;
+      const bottom = Math.max(ly1, ty1) + 1;
+      Object.assign(element.style, {
+        display: "block",
+        position: "fixed",
+        zIndex: "2147483647",
+        left: `${left * k}px`,
+        top: `${top * k}px`,
+        width: `${(right - left) * k}px`,
+        height: `${(bottom - top) * k}px`,
+        margin: "0",
+        padding: "0",
+        border: "0",
+        background: rgb(spot.bg),
+        cursor: "default",
+        outline: "none",
+      });
+      element.setAttribute("aria-checked", on ? "true" : "false");
+      const [label, track] = element.children;
+      if (label !== spot.label) {
+        spot.label.style.cssText = "";
+        element.replaceChild(spot.label, label);
+      }
+      Object.assign(spot.label.style, {
+        position: "absolute",
+        left: `${(lx0 - left) * k}px`,
+        top: `${(ly0 - top) * k}px`,
+        width: `${(lx1 - lx0) * k}px`,
+        height: `${(ly1 - ly0) * k}px`,
+        pointerEvents: "none",
+      });
+      const tall = (ty1 - ty0) * k;
+      Object.assign(track.style, {
+        position: "absolute",
+        left: `${(tx0 - left) * k}px`,
+        top: `${(ty0 - top) * k}px`,
+        width: `${(tx1 - tx0) * k}px`,
+        height: `${tall}px`,
+        borderRadius: `${tall / 2}px`,
+        boxSizing: "border-box",
+        background: on ? rgb(ACCENT) : spot.light ? "rgb(150, 150, 150)" : "rgb(110, 110, 110)",
+        transition: "background-color 120ms ease",
+      });
+      const size = tall - 4 * k;
+      Object.assign(track.firstChild.style, {
+        position: "absolute",
+        top: `${2 * k}px`,
+        left: on ? `${(tx1 - tx0) * k - size - 2 * k}px` : `${2 * k}px`,
+        width: `${size}px`,
+        height: `${size}px`,
+        borderRadius: "50%",
+        background: "rgb(255, 255, 255)",
+        transition: "left 120ms ease",
+      });
+    };
+    const look = async () => {
+      const target = api();
+      if (!target || typeof target.uiInspect !== "function") return;
+      let ui;
+      try {
+        ui = await target.uiInspect();
+      } catch {
+        return;
+      }
+      if (!ui || !Array.isArray(ui.window) || !(ui.window[0] > 0)) return;
+      const settings = ui.ui || {};
+      state = {
+        window: ui.window,
+        backstage: settings.backstage === true,
+        focus: Boolean(ui.view && ui.view.focusMode),
+      };
+      // Where the app draws its switch changes with its language, theme and size, not its window.
+      const next = JSON.stringify([
+        settings.language,
+        settings.theme,
+        settings.uiScale,
+        settings.quickAccessToolbar,
+        Math.round((innerWidth / ui.window[0]) * 100),
+        matchMedia("(prefers-color-scheme: dark)").matches,
+      ]);
+      if (!state.backstage && !state.focus && next !== signature && !locating) {
+        signature = next;
+        void locate();
+      }
+      draw();
+    };
+    setInterval(() => void look(), 1000);
+    let soon = 0;
+    const lookSoon = () => {
+      clearTimeout(soon);
+      soon = setTimeout(() => void look(), 150);
+    };
+    addEventListener("pointerup", lookSoon, true);
+    addEventListener("keyup", lookSoon, true);
+    addEventListener("resize", lookSoon);
+    return {
+      set(message) {
+        offered = message.offered === true;
+        on = message.on === true;
+        draw();
+      },
+    };
+  })();
+
   // An app that reads its page requests while it draws (eframe's apps draw
   // only when something happens) answers once it draws again: while a request
   // waits, wake it with `popstate`, which eframe draws on and which changes
@@ -417,6 +692,8 @@
           (result) => post({ kind: "reply", id, ok: true, result: result === undefined ? null : result }),
           (error) => post({ kind: "reply", id, ok: false, error: String((error && error.message) || error) }),
         );
+    } else if (message.kind === "autosave") {
+      if (appAutosave) appAutosave.set(message);
     } else if (message.kind === "hello") {
       told = "";
       hello();

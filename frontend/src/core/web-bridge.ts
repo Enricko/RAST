@@ -11,7 +11,11 @@
 // from the window (`fetch`, answered at once by `fetch-open` and then by
 // `fetched`), which keeps them in the browser's cache. The page's local fonts
 // are the fonts RAST keeps for the apps (`fonts`, answered by `fonts-list`;
-// a font's bytes: `font`, answered by `font-bytes`). RAST's storage in the page
+// a font's bytes: `font`, answered by `font-bytes`). WordCraft's own AutoSave
+// switch, locked in a browser, turns the window's autosave on and off: the
+// window says whether it offers it (`autosave`), the page whether it found
+// the app's switch (`autosave-placed`) and what the person chose there
+// (`autosave-set`). RAST's storage in the page
 // (`web-storage.ts`) asks the window to keep what the page stores
 // (`storage`, answered by `storage-reply` when it has an `id`). The person's
 // own clicks and keys in the page (`activity`, at most a few a second) let
@@ -125,6 +129,10 @@ export interface WebBridgeHooks {
   fonts?(): Promise<WebFont[]>;
   /** A font's bytes (the page checked nothing: `file` is the page's word). */
   font?(file: string): Promise<WebAppFile>;
+  /** The person turned AutoSave on or off with the app's own switch. */
+  autosaveSet?(on: boolean): void;
+  /** Whether the page found the app's own AutoSave switch (and shows the window's there). */
+  autosavePlaced?(placed: boolean): void;
   /** The person clicked or pressed a key in the page. */
   activity?(): void;
 }
@@ -199,6 +207,12 @@ export class WebBridge {
         break;
       case "activity":
         this.hooks.activity?.();
+        break;
+      case "autosave-set":
+        this.hooks.autosaveSet?.(data.on === true);
+        break;
+      case "autosave-placed":
+        this.hooks.autosavePlaced?.(data.placed === true);
         break;
       case "failed":
         this.hooks.failed?.(typeof data.error === "string" ? data.error : "");
@@ -347,6 +361,11 @@ export class WebBridge {
       { kind: "picked", id, files: files.map(({ name, type, lastModified, bytes }) => ({ name, type, lastModified, bytes })) },
       files.map((file) => file.bytes),
     );
+  }
+
+  /** Whether the window offers AutoSave, and whether it is on (for the app's own switch). */
+  autosave(offered: boolean, on: boolean): void {
+    this.post({ kind: "autosave", offered, on });
   }
 
   /** The save `id` is stored. */

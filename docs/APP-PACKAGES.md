@@ -69,7 +69,12 @@ an `app` section; the `runtime` section is optional:
   command saves when the person says. A new document's first Save asks
   for a folder, as before. Such an app's window shows an AutoSave switch
   in its title bar (`WindowHandle.setTitleTools`); the window saves the
-  person's choice with its state (`{path, autosave: false}`).
+  person's choice with its state (`{path, autosave: false}`). In
+  WordCraft, whose own AutoSave switch a browser locks, the page's bridge
+  finds that switch in the app's `screenshot()` and lays the window's
+  switch over it (`autosave` / `autosave-set` / `autosave-placed`
+  messages); the window's title bar keeps its own switch only when the
+  page found none.
   The page opens as `<page>?control`, the contract's opt-in for that API
   (PdfCraft and FigCraft put `window.<app>` on the page only then; a page
   that knows no such flag ignores it).

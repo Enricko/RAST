@@ -360,3 +360,21 @@ test("the person's clicks and keys in the page reach the window", () => {
   bridge.receive({ rastWeb: 1, kind: "activity" });
   assert.equal(activity, 2);
 });
+
+test("the app's own AutoSave switch and the window's say the same", () => {
+  const posted: Array<Record<string, unknown>> = [];
+  const chosen: boolean[] = [];
+  const placed: boolean[] = [];
+  const bridge = new WebBridge(
+    { postMessage: (message) => posted.push(message as Record<string, unknown>) },
+    { autosaveSet: (on) => chosen.push(on), autosavePlaced: (found) => placed.push(found) },
+  );
+  bridge.autosave(true, false);
+  assert.deepEqual(posted, [{ rastWeb: 1, kind: "autosave", offered: true, on: false }]);
+  bridge.receive({ rastWeb: 1, kind: "autosave-placed", placed: true });
+  bridge.receive({ rastWeb: 1, kind: "autosave-set", on: true });
+  bridge.receive({ rastWeb: 1, kind: "autosave-set", on: "yes" });
+  bridge.receive({ rastWeb: 1, kind: "autosave-placed" });
+  assert.deepEqual(placed, [true, false], "only a plain true places the switch in the app");
+  assert.deepEqual(chosen, [true, false], "only a plain true turns AutoSave on");
+});
