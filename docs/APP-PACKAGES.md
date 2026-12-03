@@ -272,7 +272,8 @@ folded together. Events, in the `frame` space:
 `m` is Chrome's modifier bits (Alt 1, Ctrl 2, Meta 4, Shift 8); a Mac's
 Command key arrives as Ctrl, the app's shortcut key on the server.
 
-`hostApi` 10 lets an app package work in the person's own window of an
+`hostApi` 10 (11: conditions in a batch, saves where the request said)
+lets an app package work in the person's own window of an
 app, on their desktop, the one they see and edit in (RAST AI in WordCraft,
 as an agent drives a running app). `POST /v1/users/{id}/desktop/requests`
 with `{app, method, params, page?, window?, waitMs?}` hands one method to
@@ -295,8 +296,10 @@ The window runs the app's own page command API methods (`ui.*`,
   the files saved for the package since it last asked (`saved`: what the
   app saves while a request runs, or within 3 seconds after, goes beside
   the open file, Home for a new one, with a numbered name if one is taken,
-  without a dialog) and the document in front (`active`: `{id, title,
-  dirty}`, from the app's `ui.inspect`);
+  without a dialog; with `hostApi` 11, into the folder of the path the
+  request named, `engine.execute {command: "file.saveAs", params: {path:
+  "/Docs/Report.docx"}}`, when that folder is there) and the document in
+  front (`active`: `{id, title, dirty}`, from the app's `ui.inspect`);
 - `rast.pause {}`: waits until the person paused their own clicks and keys
   in the window for 1.5 seconds (15 seconds at most), then `rast.state`
   with `worked`, the person's clicks and keys since the last `rast.pause`;
@@ -304,13 +307,19 @@ The window runs the app's own page command API methods (`ui.*`,
   (base64 `bytes`), as the file `path` or a new one; `unsaved` keeps the
   window's unsaved mark; `holder` names whose work it is;
 - `rast.openFile {path, holder?}`: open one of the person's files;
-- `rast.copy {method, params}`: run one of the app's methods that makes a
-  copy of the document (WordCraft's Save As .md leaves the document as it
-  is) and answer `{name, bytes}` (base64, 16 MiB at most) in place of
-  saving it among the person's files;
+- `rast.copy {method, params}`: run one of the app's methods that saves
+  the document (WordCraft's `file.save`, all of it) and answer `{name,
+  bytes}` (base64, 16 MiB at most) in place of saving it among the
+  person's files; a window with unsaved changes keeps its unsaved mark;
 - `rast.batch {before?, calls, after?}`: up to 60 methods in order, `{before?,
   batch: [{ok, result | error, code?}], after?}`; `calls` stop at the first
-  that fails, `after` runs whatever happened.
+  that fails, `after` runs whatever happened. With `hostApi` 11 a call may
+  carry `when: {call, path, equals}`: it runs only when the answer of the
+  batch's call number `call` (from 0) has `equals` (a string, number,
+  boolean or null) at `path` (`undo.0`), and stops the batch otherwise
+  (`{ok: false, code: "skipped"}`). The calls of a batch run one after
+  another in the page, with only the person's own clicks and keys between
+  them.
 
 A desktop page counts as open while its live updates are connected
 (`/api/events?page=<id>`); a page in a hidden tab takes a request after one

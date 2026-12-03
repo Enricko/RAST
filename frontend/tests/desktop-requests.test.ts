@@ -3,9 +3,9 @@
 // a batch), and answers.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CodedError, readStep, runRequest, takeRequest, type WindowRequest } from "../src/shell/desktop-requests";
+import { CodedError, conditionMet, readStep, runRequest, takeRequest, type WindowRequest } from "../src/shell/desktop-requests";
 import { PAGE_ID } from "../src/core/page-id";
-import { fromBase64, numberedName, toBase64 } from "../src/core/web-window";
+import { fromBase64, numberedName, savesDocument, toBase64, wantedFile } from "../src/core/web-window";
 
 function windowOf(log: string[], fail: Record<string, Error> = {}): WindowRequest {
   return async (app, method, params, window) => {
@@ -66,6 +66,41 @@ test("a batch's steps are methods", async () => {
   );
 });
 
+test("a step runs only when an earlier answer meets its condition", async () => {
+  const history = (top: string): WindowRequest => async (_app, method) => ({
+    result: method === "edit.undoHistory" ? { depth: 2, undo: [top, "Typing"] } : { did: method },
+    window: "w-1",
+  });
+  const batch = (top: string) =>
+    runRequest(history(top), {
+      app: "wordcraft",
+      method: "rast.batch",
+      params: {
+        calls: [
+          { method: "engine.execute", params: { command: "file.properties" } },
+          { method: "edit.undoHistory" },
+          { method: "edit.undo", when: { call: 1, path: "undo.0", equals: "Properties" } },
+          { method: "ui.key", params: { key: "Escape" } },
+        ],
+      },
+      window: "w-1",
+    }).then((answer) => (answer.result as { batch: Array<{ ok: boolean; code?: string; result?: unknown }> }).batch);
+  const met = await batch("Properties");
+  assert.equal(met.length, 4);
+  assert.deepEqual(met[2], { ok: true, result: { did: "edit.undo" } });
+  // The person typed in between: the undo does not run, nor what follows.
+  const unmet = await batch("Typing");
+  assert.equal(unmet.length, 3);
+  assert.deepEqual(unmet[2], { ok: false, error: "its condition (when) was not met", code: "skipped" });
+  assert.equal(conditionMet({ call: 0, path: "a.b", equals: 1 }, [{ ok: true, result: { a: { b: 1 } } }]), true);
+  assert.equal(conditionMet({ call: 0, path: "a.b", equals: 1 }, [{ ok: false, error: "no" }]), false);
+  assert.equal(conditionMet({ call: 1, path: "a", equals: 1 }, [{ ok: true, result: { a: 1 } }]), false);
+  assert.equal(conditionMet({ call: 0, path: "list.x", equals: 1 }, [{ ok: true, result: { list: [1] } }]), false);
+  assert.equal(readStep({ method: "edit.undo", when: { call: 1, path: "undo.0", equals: { not: "plain" } } }), null);
+  assert.equal(readStep({ method: "edit.undo", when: { call: -1, path: "undo.0", equals: "x" } }), null);
+  assert.equal(readStep({ method: "edit.undo", when: { call: 1, path: "../x", equals: "x" } }), null);
+});
+
 test("the page claims a request for it, runs it and answers; another page's it leaves", async () => {
   const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
   const api = {
@@ -119,4 +154,19 @@ test("names of their own and documents handed over", () => {
   assert.equal(toBase64(new Uint8Array([0x50, 0x4b, 0x03, 0x04]).buffer), "UEsDBA==");
   const big = new Uint8Array(70_000).map((_, i) => i % 251);
   assert.deepEqual(new Uint8Array(fromBase64(toBase64(big.buffer))), big);
+});
+
+test("a Save As path says where RAST AI's save goes", () => {
+  const saveAs = (path: unknown) => ({ command: "file.saveAs", params: { path } });
+  assert.deepEqual(wantedFile("engine.execute", saveAs("/Docs/Report.docx")), { name: "Report.docx", path: "/Docs/Report.docx" });
+  assert.equal(wantedFile("engine.execute", saveAs("Report.docx")), null);
+  assert.equal(wantedFile("engine.execute", saveAs("/Docs/../Report.docx")), null);
+  assert.equal(wantedFile("engine.execute", saveAs("/Docs/")), null);
+  assert.equal(wantedFile("engine.execute", saveAs(7)), null);
+  assert.equal(wantedFile("ui.key", saveAs("/Docs/Report.docx")), null);
+  assert.equal(wantedFile("engine.execute", { command: "file.save" }), null);
+  assert.equal(savesDocument("engine.execute", { command: "file.save" }), true);
+  assert.equal(savesDocument("engine.execute", saveAs("/Docs/Report.docx")), true);
+  assert.equal(savesDocument("engine.execute", { command: "text.insert" }), false);
+  assert.equal(savesDocument("ui.key", { command: "file.save" }), false);
 });

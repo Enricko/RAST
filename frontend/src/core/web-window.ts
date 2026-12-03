@@ -70,6 +70,8 @@ const INSPECT_LIMIT_MS = 5_000;
 const COPY_LIMIT_MS = 10_000;
 /** …and its largest size. */
 const MAX_COPY_BYTES = 16 * 1024 * 1024;
+/** How long a window brought forward takes to show again. */
+const SHOW_MS = 300;
 
 interface WebWindow {
   appId: string;
@@ -159,14 +161,22 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   let workEnded = 0;
   /** Files saved for those requests since RAST AI last asked. */
   const agentSaved: string[] = [];
-  /** Files this window wrote. */
-  const written = new Set<string>();
+  /**
+   * Files this window wrote, each with the app's document that wrote it (its
+   * id; undefined: not known, a save of the person's): a save of another
+   * of the app's documents writes a file of its own.
+   */
+  const written = new Map<string, unknown>();
+  /** The app's document RAST AI's last save command was for (its id, `ui.inspect`'s). */
+  let savingDocument: unknown = undefined;
   /** The chat whose work this window has open (`rast.open`, `rast.openFile`). */
   let holder: string | null = null;
   /** A document RAST AI handed over unsaved: the app takes it as saved. */
   let unsavedCopy = false;
   /** RAST AI's copy on its way (`rast.copy`): the app's next save is it, not a file. */
   let copying: ((save: WebSave) => void) | null = null;
+  /** The file RAST AI's last method named (`file.saveAs {path}`): its next save of that name goes there. */
+  let wanted: { name: string; path: string } | null = null;
   const storage = new WebAppStorage(ctx.api, window.appId, (error) => {
     if (storageWarned || lifecycle.signal.aborted) return;
     storageWarned = true;
@@ -190,7 +200,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
           return;
         }
         const byAgent = working > 0 || Date.now() - workEnded < AGENT_SAVE_GRACE_MS;
-        saving = saving.then(() => store(save, byAgent)).catch((error) => {
+        const appDocument = byAgent ? savingDocument : undefined;
+        saving = saving.then(() => store(save, byAgent, appDocument)).catch((error) => {
           ctx.toast.error(`Could not save ${cleanFileName(save.name) || "the file"}: ${errorMessage(error)}`);
         });
       },
@@ -415,15 +426,25 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
   }
 
   /**
-   * Where RAST AI's Save As or export goes: beside the open file (Home for a
-   * new one), under a name of its own (`name (2).ext`) beside a file there
-   * that this window did not write.
+   * Where RAST AI's Save As or export goes: the folder its method named
+   * (`file.saveAs {path: "/Docs/Report.docx"}`), else beside the open file
+   * (Home for a new one), under a name of its own (`name (2).ext`) beside a
+   * file there that this window did not write.
    */
-  async function placeFor(name: string): Promise<string> {
-    const folder = path ? parentPath(path) : "/";
+  async function placeFor(name: string, appDocument: unknown): Promise<string> {
+    let folder = path ? parentPath(path) : "/";
+    const named = wanted;
+    wanted = null;
+    if (named && named.name === name) {
+      const there = await ctx.api
+        .get<{ kind?: string }>("/api/files/stat", { path: parentPath(named.path) })
+        .then((stat) => stat.kind === "dir")
+        .catch(() => false);
+      if (there) folder = parentPath(named.path);
+    }
     for (let n = 1; n < 1000; n += 1) {
       const candidate = joinPath(folder, n === 1 ? name : numberedName(name, n));
-      if (candidate === path || written.has(candidate)) return candidate;
+      if ((candidate === path || written.has(candidate)) && writtenBy(candidate, appDocument)) return candidate;
       const exists = await ctx.api
         .get("/api/files/stat", { path: candidate })
         .then(() => true)
@@ -433,21 +454,36 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     return joinPath(folder, name);
   }
 
-  async function store(save: WebSave, byAgent = false): Promise<void> {
+  /** Whether `appDocument`'s save may write `file`: no other of the app's documents wrote it. */
+  function writtenBy(file: string, appDocument: unknown): boolean {
+    const writer = written.get(file);
+    return writer === undefined || appDocument === undefined || writer === appDocument;
+  }
+
+  async function store(save: WebSave, byAgent = false, appDocument: unknown = undefined): Promise<void> {
     const name = cleanFileName(save.name) || "Untitled";
     // Save writes the open file, or the file of that name the app opened
     // through the picker; everything else goes where the person says (or,
-    // saved for RAST AI, beside the open file).
-    const own = save.download || save.saveAs ? null : path && baseName(path) === name ? path : (picked.get(name) ?? null);
-    const target = own ?? (byAgent ? await placeFor(name) : await chooseTarget(name));
+    // saved for RAST AI, beside the open file). A document RAST AI saved
+    // has its own file (`name` and its id): two of the app's documents of
+    // one name each write theirs.
+    const kept = appDocument === undefined ? name : `${name}\u0000${String(appDocument)}`;
+    const mine = (file: string | null | undefined): file is string => !!file && writtenBy(file, appDocument);
+    const own =
+      save.download || save.saveAs
+        ? null
+        : mine(path) && baseName(path) === name
+          ? path
+          : ([picked.get(kept), picked.get(name)].find(mine) ?? null);
+    const target = own ?? (byAgent ? await placeFor(name, appDocument) : await chooseTarget(name));
     if (!target) return;
     // RAST AI's file may take a numbered name (`Report (2).docx`): the
-    // app's next Save of this name writes it again.
+    // app's next Save of this name (of this document) writes it again.
     const fileName = baseName(target);
-    if (fileName !== name && !save.download) picked.set(name, target);
+    if ((fileName !== name || appDocument !== undefined) && !save.download) picked.set(kept, target);
     const file = new File([save.bytes], fileName);
     await ctx.api.upload(parentPath(target), file, { name: fileName, overwrite: true });
-    written.add(target);
+    written.set(target, appDocument);
     if (byAgent) agentSaved.push(target);
     if (!save.download) unsavedCopy = false;
     if (save.id !== undefined) bridge.saved(save.id);
@@ -481,12 +517,35 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       await opening;
       if (!(await bridge.takesCommands(START_LIMIT_MS))) throw new Error(`${window.name} takes no commands`);
       if (ctx.window.isMinimized()) ctx.window.focus();
-      return await bridge.request(method, params, REQUEST_LIMIT_MS);
+      const named = wantedFile(method, params);
+      if (named) wanted = named;
+      // Which of the app's documents the save is for: its file is its own.
+      if (savesDocument(method, params) && bridge.takesDocumentsNow) savingDocument = await activeDocument();
+      try {
+        return await bridge.request(method, params, REQUEST_LIMIT_MS);
+      } catch (error) {
+        // A picture of a window behind others: bring it forward, once.
+        if (method !== "ui.screenshot" || !/occluded/i.test(errorMessage(error))) throw error;
+        ctx.window.focus();
+        await new Promise((resolve) => setTimeout(resolve, SHOW_MS));
+        return await bridge.request(method, params, REQUEST_LIMIT_MS);
+      }
     } finally {
       working -= 1;
       workEnded = Date.now();
     }
   });
+
+  /** The id of the app's document in front (undefined: not known). */
+  async function activeDocument(): Promise<unknown> {
+    try {
+      const ui = (await bridge.request("ui.inspect", {}, INSPECT_LIMIT_MS)) as { documents?: unknown } | null;
+      const documents = Array.isArray(ui?.documents) ? (ui.documents as Record<string, unknown>[]) : [];
+      return documents.find((doc) => doc && doc.active === true)?.id;
+    } catch {
+      return undefined;
+    }
+  }
 
   /** Where the window is, for RAST AI (the files saved for it since it last asked go with it). */
   async function windowState(): Promise<Record<string, unknown>> {
@@ -577,7 +636,8 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       }
       case "rast.copy": {
         // A copy for RAST AI, made by one of the app's methods (WordCraft's
-        // Save As .md), kept off the person's files.
+        // own Save), kept off the person's files. The app may take its
+        // document as saved then: the window keeps it unsaved.
         const copyMethod = typeof params.method === "string" ? params.method : "";
         if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+$/.test(copyMethod) || copyMethod.startsWith("rast.")) {
           throw new Error("give the app's method that makes the copy");
@@ -590,9 +650,14 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
           take = resolve;
         });
         copying = take;
+        const unsaved = dirty || unsavedCopy;
         try {
           await bridge.request(copyMethod, params.params ?? {}, REQUEST_LIMIT_MS);
           const save = await Promise.race([taken, new Promise<null>((resolve) => setTimeout(() => resolve(null), COPY_LIMIT_MS))]);
+          if (unsaved && !unsavedCopy) {
+            unsavedCopy = true;
+            showTitle();
+          }
           if (!save) throw new Error(`${window.name} made no copy`);
           if (save.bytes.byteLength > MAX_COPY_BYTES) throw new Error("the copy is larger than 16 MB");
           return { name: cleanFileName(save.name) || "Untitled", bytes: toBase64(save.bytes) };
@@ -622,6 +687,30 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
       frame.remove();
     },
   };
+}
+
+/**
+ * The file a method names for the app to save (`engine.execute` of
+ * `file.saveAs {path: "/Docs/Report.docx"}` and the like): its name and
+ * path in the person's files.
+ */
+export function wantedFile(method: string, params: unknown): { name: string; path: string } | null {
+  if (method !== "engine.execute" || !params || typeof params !== "object") return null;
+  const inner = (params as { params?: unknown }).params;
+  if (!inner || typeof inner !== "object") return null;
+  const raw = (inner as { path?: unknown }).path;
+  if (typeof raw !== "string") return null;
+  const path = raw.trim();
+  if (!path.startsWith("/") || path.split("/").includes("..")) return null;
+  const name = cleanFileName(path);
+  return name ? { name, path } : null;
+}
+
+/** Whether a method saves the app's document (`file.save`, `file.saveAs`, …). */
+export function savesDocument(method: string, params: unknown): boolean {
+  if (method !== "engine.execute" || !params || typeof params !== "object") return false;
+  const command = (params as { command?: unknown }).command;
+  return typeof command === "string" && /^file\.save/.test(command);
 }
 
 /** `name (n).ext`, the n-th name of its own. */

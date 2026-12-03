@@ -3,7 +3,8 @@
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
-//! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*):
+//! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
+//! 11 those marked *11*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -16,7 +17,7 @@
 //! | POST | `/v1/users/{id}/window-sessions` | *3*, bound since *8*: `{app}` → `{cookie, token, sessionId, expiresAt, app}`: a session for the account's window of `app` on the server. *8*: `app` is required (400 without it) and is one of `files`, `mail`, `monitor`, `logs` that the account may open now; Control Panel, Terminal, Sandbox Studio, Backup, App Center and Docker are refused (403); the account must have allowed the calling app to open that app's windows (Control Panel → Profile; otherwise 403 with code `consent_required`). The session reaches only that app's routes plus `GET /api/auth/me`, `/api/events` (that app's events only), `/api/appearance` and `/api/appfiles`, signs in requests from this server only, lasts 12 hours from its start (never extended), and ends when the consent, the account's role or its access to the app changes (the account's Sessions list shows it as "RAST app window on the server", and the audit log as `auth.window_session`); with the cookie `cookie=token` on `localUrl`, `/?window=<app>` shows that app's window alone (`window.__rastWindow`: `open(params)`, `request(method, params)`, `answers()`, `state()`, `text()`) |
 //! | DELETE | `/v1/users/{id}/window-sessions/{sessionId}` | *3* `{closed}`: ends such a session |
 //! | GET | `/v1/users/{id}/desktop/pages` | *10* `{open}`: how many desktop pages of the account are open now (in a browser) |
-//! | POST | `/v1/users/{id}/desktop/requests` | *10* `{app, method, params?, page?, window?, waitMs?}` → `{ok, result \| error, page, window, code?}`: one request to the account's own window of `app` (one the account may open) on one of its open desktop pages, as `DesktopActions.request` hands it (the app opens there first when no window of it is open). `page` (from an earlier answer): only that page takes it; `window`: only that window of the app (`code` `window_closed` when it is not there; for `rast.open` a new window opens instead). A web page window answers `rast.*` methods itself (`rast.state`, `rast.open`, `rast.openFile`, `rast.pause`; see docs/APP-PACKAGES.md) and `rast.batch` runs several in order. Without a page: `{ok: false, code}`, `no_page` (none open, or none took it in 6 seconds), `page_gone` (the page closed), `timeout` (after `waitMs`, default 120000, at most 1800000) or `busy`. At most 48 MiB |
+//! | POST | `/v1/users/{id}/desktop/requests` | *10* `{app, method, params?, page?, window?, waitMs?}` → `{ok, result \| error, page, window, code?}`: one request to the account's own window of `app` (one the account may open) on one of its open desktop pages, as `DesktopActions.request` hands it (the app opens there first when no window of it is open). `page` (from an earlier answer): only that page takes it; `window`: only that window of the app (`code` `window_closed` when it is not there; for `rast.open` a new window opens instead). A web page window answers `rast.*` methods itself (`rast.state`, `rast.open`, `rast.openFile`, `rast.pause`, `rast.copy`; see docs/APP-PACKAGES.md) and `rast.batch` runs several in order (*11*: a call's `when` runs it only when an earlier call's answer has a value; *11*: what the app saves for a method that names a path, `file.saveAs {path: "/Docs/A.docx"}`, goes there). Without a page: `{ok: false, code}`, `no_page` (none open, or none took it in 6 seconds), `page_gone` (the page closed), `timeout` (after `waitMs`, default 120000, at most 1800000) or `busy`. At most 48 MiB |
 //! | POST | `/v1/users/{id}/desktop/windows` | *9* `{key, app, source}` → `{added}`: a live window on the account's desktop (saved in its desktop session and shown on its open pages; a page that opens later shows it too) of the app `app` (one the account may open), showing the app's own stream at `source` (a path below the calling app's `apiPrefix`, `text/event-stream`; see docs/APP-PACKAGES.md); one window per `key` (1-48 letters, digits, `-`, `_`), `added` false when it is there already; at most 4 live windows per desktop (the oldest gives way) |
 //! | POST | `/v1/events` | `{kind, scope, data}` or `{events:[{kind, scope, data}, …]}` (published in order) → `{delivered}`; each `kind` starts with the app's `eventPrefix`; `scope` is `{to:"all"\|"admins"}`, `{to:"user", userId}`, `{to:"userAndAdmins", userId}` or `{to:"users", userIds}` |
 //! | POST | `/v1/audit` | `{action, userId?, username?, objectType?, objectId?, objectPath?, result?, detail?, ip?}`; `action` starts with the app's `eventPrefix` |
@@ -166,7 +167,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 10,
+        "hostApi": 11,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,

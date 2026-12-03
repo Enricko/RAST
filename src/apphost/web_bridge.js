@@ -347,8 +347,10 @@
         wake();
         if (wakes >= 240) clearInterval(waking);
       }, 250);
-      Promise.resolve()
-        .then(() => target.request(String(message.method), message.params ?? {}))
+      const asked = Promise.resolve().then(() => target.request(String(message.method), message.params ?? {}));
+      // At once too: a page in the background runs its timers seldom.
+      queueMicrotask(wake);
+      asked
         .finally(() => clearInterval(waking))
         .then(
           (result) => post({ kind: "reply", id, ok: true, result: result === undefined ? null : result }),

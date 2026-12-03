@@ -35,10 +35,15 @@ this file by `scripts/changelog-section.sh`.
   WordCraft window on your desktop while you watch, and you can edit in the
   same window (its next step waits until you pause, and it hears that you
   worked there). An app package hands each step to the app's window on one
-  of your open desktop pages (host API 10). When your browser closes, the
-  work goes on in the app on the server, from a copy of a new document it
-  keeps after each step, and comes back into your window when you open RAST
-  again.
+  of your open desktop pages (host API 10). When your page loads again or
+  your browser closes during a step, the document goes on exactly as it
+  was, from WordCraft's own copy RAST AI keeps after each step, in your
+  window or in the app on the server, and the step runs again there; it
+  comes back into your window when you open RAST again. "Save As
+  /Docs/Report.docx" saves into /Docs (host API 11), and a batch step can
+  wait on an earlier step's answer (`when`). Two documents in one WordCraft
+  window that RAST AI saves under the same name each get a file of their
+  own.
 
 ### Fixed
 
