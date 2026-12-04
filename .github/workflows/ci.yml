@@ -72,6 +72,19 @@ jobs:
         run: scripts/generate-third-party-licenses.sh --check
 
   # ---------------------------------------------------------------------------
+  # License and platform guard: the AGPL-3.0 relicensing and the removal of
+  # the macOS CI job must not be reverted silently.
+  # ---------------------------------------------------------------------------
+  license-guard:
+    name: License and platform guard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check AGPL license and Linux-only CI
+        run: sh scripts/check-license-guard.sh
+
+  # ---------------------------------------------------------------------------
   # Frontend: Node.js + npm, built once and shared with the binary jobs
   # ---------------------------------------------------------------------------
   frontend:
