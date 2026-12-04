@@ -166,8 +166,25 @@ staple`, `example.test` hostnames, documentation IP ranges such as
   the maintainer squash if desired.
 * Release tags (`vX.Y.Z`) and publishing are done by maintainers only.
 
-## License
+## License and contributor agreement
 
-Contributions are accepted under the [MIT license](LICENSE). By submitting a
-pull request you confirm you have the right to license your contribution under
+RAST is licensed under **AGPL-3.0-only** (see [LICENSE](LICENSE)); releases up
+to and including `v0.12.0` remain under the [legacy MIT license](docs/LEGACY-MIT-LICENSE.md).
+Contributions are accepted under the project license and the
+[Contributor License Agreement](CLA.md).
+
+**Every pull request must sign the CLA.** On your first contribution, add a
+comment to the pull request with exactly:
+
+> I have read the CLA and I sign it
+
+Maintainers record the signature in [CLA-SIGNATORIES.md](CLA-SIGNATORIES.md);
+later pull requests from the same account are covered by that record. You keep
+the copyright to your work — the CLA grants the project the rights it needs to
+distribute it, including under a commercial license. By submitting a pull
+request you also confirm you have the right to license your contribution under
 these terms.
+
+The name "RAST" and its logo are governed separately by the
+[trademark policy](TRADEMARK.md): forks and derived products must use their own
+name and logo.
