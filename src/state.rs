@@ -43,6 +43,8 @@ pub struct AppState {
     /// The account's open desktop pages, for app packages' requests to the
     /// person's own app windows (host API 10).
     pub desk: Arc<crate::api::desktop_requests::Desk>,
+    /// The Browser app's Chromes, one per account (see `crate::browser`).
+    pub browsers: crate::browser::Browsers,
 }
 
 impl AppState {
@@ -96,6 +98,12 @@ impl AppState {
         // Terminal: end shells of accounts that lost access to them.
         crate::sandbox::spawn_access_sweeper(db.clone(), config.clone());
         let secrets = Arc::new(secrets);
+        let browsers = crate::browser::Browsers::new(
+            config.clone(),
+            db.clone(),
+            storage.clone(),
+            events.clone(),
+        );
 
         let state = Self {
             config,
@@ -114,6 +122,7 @@ impl AppState {
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
             mail: crate::mail::Runtime::default(),
             desk: Arc::default(),
+            browsers,
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);

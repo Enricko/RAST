@@ -12,6 +12,7 @@ pub mod appearance;
 pub mod apps;
 pub mod auth;
 pub mod backup;
+pub mod browser;
 pub mod desktop;
 pub mod desktop_requests;
 pub mod docker;
@@ -64,6 +65,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(docker::routes())
         .merge(terminal::routes())
         .merge(host_terminal::routes())
+        .merge(browser::routes())
         .merge(monitor::routes())
         .merge(backup::routes())
         .merge(security::routes())

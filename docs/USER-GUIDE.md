@@ -9,6 +9,7 @@ settings that are yours. Server owners set RAST up with
 - [The desktop](#the-desktop)
 - [File Station](#file-station)
 - [Mail](#mail)
+- [Browser](#browser)
 - [App Center](#app-center)
 - [RAST AI](#rast-ai)
 - [WordCraft and PdfCraft](#wordcraft-and-pdfcraft)
@@ -79,6 +80,41 @@ files, and send from any address you hold.
 
 An administrator sets Mail up once in Control Panel → **Mail**; [Mail](MAIL.md)
 explains every way to receive and send.
+
+## Browser
+
+Google Chrome running on your RAST server, in a window of your desktop.
+Pages open on the server and you see them live, with your mouse and
+keyboard; you can close your computer's browser and your tabs stay open on
+the server.
+
+- **Your own browser**: your tabs, sign-ins, cookies and history are yours
+  alone, kept on the server between visits. Closing the window leaves the
+  browser running for 30 minutes; when it has closed, your tabs open again
+  the next time.
+- **Address bar**: type a web address, or words to search (**⋯ → Search
+  with** picks Google, DuckDuckGo, Bing or Brave Search).
+- **Tabs**: up to 10. Links that open a new window open as a tab.
+- **Private window** (**⋯ → New private window**): a separate browser that
+  keeps no history, cookies or sign-ins; everything goes when it closes.
+- **Downloads** go to **Downloads** in your Home folder (they count towards
+  your quota); the download button lists the recent ones.
+- **Uploads**: when a page asks for a file, File Station's picker opens and
+  you choose from your RAST files.
+- **Copy and paste** work with your computer's clipboard (text).
+- **Clear browsing data** (**⋯**) signs you out of every site and removes
+  your history, cookies and cache.
+- **Close the browser** (**⋯**) stops Chrome on the server now.
+
+Pages reach the public internet only: addresses on the server itself or on
+your private network (your router, other computers at home) stay out of
+reach, so a web page can never get into your network. Sound, extensions
+and saved passwords are left out of this first version.
+
+Administrators always have the Browser; other accounts get it when an
+administrator allows it in Control Panel → **Users & Groups**. The server
+runs 4 browsers at a time. [Operations](OPERATIONS.md#browser) has the
+details for server owners.
 
 ## App Center
 

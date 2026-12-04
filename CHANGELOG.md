@@ -9,6 +9,26 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Browser**: Google Chrome running on the server, in a window of the
+  desktop. Pages show live and take your mouse and keyboard; tabs, the address
+  bar (addresses or a search with Google, DuckDuckGo, Bing or Brave Search),
+  back, forward and reload, page dialogs in the window, links that open a
+  window as tabs, copy and paste with your own clipboard. Each account has its
+  own browser with its own sign-ins, kept on the server; tabs stay open for 30
+  minutes after the window closes and open again later. **Private window**
+  keeps nothing. Downloads go to Home → Downloads (within the quota); uploads
+  come from File Station's picker. **Clear browsing data** and **Close the
+  browser** are in the menu.
+  - Every Chrome runs in its own systemd unit as a system user of its own,
+    with RAST's folders and the server's secrets hidden, and no network but a
+    proxy that connects to public internet addresses only: pages never reach
+    the server or your private network.
+  - Administrators always have it; other accounts when a rule allows the new
+    `browser` app. At most 4 browsers on the server, 10 tabs each.
+  - Needs Google Chrome or Chromium on the server and the root helper.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

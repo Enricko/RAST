@@ -49,6 +49,8 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
         Some("agent")
     } else if path == "/api/mail" || path.starts_with("/api/mail/") {
         Some("mail")
+    } else if path == "/api/browser" || path.starts_with("/api/browser/") {
+        Some("browser")
     } else {
         None
     }

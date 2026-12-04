@@ -5201,3 +5201,285 @@ button.pkg-pill {
     animation: none;
   }
 }
+
+/* ---------------------------------------------------------------- Browser */
+
+.app-browser {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.browser-tabrow {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  min-height: 36px;
+  padding: 4px 6px 0;
+  background: var(--surface-3);
+}
+
+.browser-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.browser-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 1 200px;
+  min-width: 72px;
+  height: 31px;
+  padding: 0 4px 0 11px;
+  border-radius: 8px 8px 0 0;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.browser-tab:hover {
+  background: var(--surface-hover);
+}
+
+.browser-tab.is-active {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.browser-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.browser-tab-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.browser-tab.is-loading .browser-tab-dot {
+  background: var(--accent);
+  animation: browser-pulse 1s ease-in-out infinite;
+}
+
+@keyframes browser-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.browser-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-tab-close {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.browser-tab-close:hover {
+  background: var(--surface-3);
+}
+
+.browser-private-badge {
+  align-self: center;
+  margin: 0 4px 4px 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #3b2a5c;
+  color: #e9ddff;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.app-browser.is-private .browser-tabrow {
+  background: #2a2140;
+}
+
+.app-browser.is-private .browser-tab {
+  color: #cbbfe6;
+}
+
+.app-browser.is-private .browser-tab.is-active {
+  background: #3a2f55;
+  color: #fff;
+}
+
+.app-browser.is-private .browser-tabrow > .browser-icon-btn {
+  color: #e9ddff;
+}
+
+.browser-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 6px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.browser-icon-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin-bottom: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.browser-toolbar .browser-icon-btn {
+  margin-bottom: 0;
+}
+
+.browser-icon-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.browser-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.browser-downloads-btn.is-busy {
+  color: var(--accent);
+}
+
+.browser-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-fg, #fff);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+}
+
+.browser-address-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  margin: 0 4px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.browser-address-box:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.browser-secure {
+  display: inline-grid;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.browser-address {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.browser-page {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: #fff;
+}
+
+.browser-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.browser-keys {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  pointer-events: none;
+}
+
+.browser-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--surface-2);
+}
+
+.browser-overlay[hidden] {
+  display: none;
+}
+
+.browser-overlay-card {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  max-width: 440px;
+  text-align: center;
+}
+
+.browser-overlay-text {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 14px;
+  line-height: 1.5;
+}

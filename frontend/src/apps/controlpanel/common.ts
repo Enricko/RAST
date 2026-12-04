@@ -448,6 +448,7 @@ export const RULE_APPS: Array<{ id: string; label: string }> = [
   { id: "terminal", label: "Terminal" },
   { id: "server-files", label: "Server folders (root)" },
   { id: "agent", label: "RAST AI" },
+  { id: "browser", label: "Browser" },
 ];
 
 /** Apps always open to every signed-in account (cannot be denied by policy). */

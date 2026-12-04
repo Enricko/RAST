@@ -7,7 +7,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 
 | Guide | What it covers |
 | --- | --- |
-| [User guide](USER-GUIDE.md) | Your first sign-in, the desktop, File Station, Mail, App Center, RAST AI, WordCraft and PdfCraft, Terminal, Control Panel |
+| [User guide](USER-GUIDE.md) | Your first sign-in, the desktop, File Station, Mail, the Browser, App Center, RAST AI, WordCraft and PdfCraft, Terminal, Control Panel |
 
 ## Run a RAST server
 
@@ -16,7 +16,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 | [Installation](INSTALL.md) | The installer and its flags, reverse proxies (nginx, Caddy, Cloudflare Tunnel), pinning a release, provenance checks, uninstalling |
 | [Compatibility](COMPATIBILITY.md) | Supported Linux distributions, CPU architectures and glibc versions |
 | [Configuration](CONFIGURATION.md) | Every `rast.toml` setting and its `RAST_*` environment variable |
-| [Operations](OPERATIONS.md) | Services and logs, monitoring, backup and restore, updates, rollback, accounts and sessions |
+| [Operations](OPERATIONS.md) | Services and logs, monitoring, backup and restore, updates, rollback, accounts and sessions, the Browser |
 | [Mail](MAIL.md) | Mail on your own domain: receiving, sending, DNS records |
 | [Terminal](TERMINAL.md) | Root shells for administrators, sandboxed shells for others, the root helper |
 | [Wallpapers](WALLPAPERS.md) | The bundled wallpapers and their licences |
