@@ -13,7 +13,7 @@
 #
 # Run with --help for all options.
 #
-# Source: https://github.com/Enricko/rast  License: MIT
+# Source: https://github.com/Enricko/rast  License: AGPL-3.0-only
 
 set -eu
 

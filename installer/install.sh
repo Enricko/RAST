@@ -12,7 +12,7 @@
 # Run with --help for all options and environment variables, or --dry-run to
 # see exactly what would change without modifying the system.
 #
-# Source: https://github.com/Enricko/rast  License: MIT
+# Source: https://github.com/Enricko/rast  License: AGPL-3.0-only
 
 set -eu
 

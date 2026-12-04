@@ -97,7 +97,7 @@ def crate_url(pkg):
 rows = []
 for pkg in metadata["packages"]:
     if pkg.get("source") is None:
-        # Workspace package (RAST itself, first-party, MIT).
+        # Workspace package (RAST itself, first-party, AGPL-3.0-only).
         continue
     license_id = (pkg.get("license") or "").strip()
     if not license_id:
@@ -114,7 +114,7 @@ lines = []
 lines.append("# Third-party licenses")
 lines.append("")
 lines.append(
-    "RAST itself is MIT licensed (see [LICENSE](../LICENSE)). This file lists the "
+    "RAST itself is AGPL-3.0-only licensed (see [LICENSE](../LICENSE)). This file lists the "
     "third-party Rust crates compiled into the `rast` binary."
 )
 lines.append("")

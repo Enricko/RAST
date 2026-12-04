@@ -29,6 +29,18 @@ this file by `scripts/changelog-section.sh`.
     `browser` app. At most 4 browsers on the server, 10 tabs each.
   - Needs Google Chrome or Chromium on the server and the root helper.
 
+### Changed
+
+- **License: RAST is now AGPL-3.0-only** (previously MIT). Releases up to and
+  including `v0.12.0` remain MIT for everyone who obtained them (the original
+  text is kept in [docs/LEGACY-MIT-LICENSE.md](docs/LEGACY-MIT-LICENSE.md));
+  the new license applies to releases after `v0.12.0`. Self-hosting and forks
+  stay free; distributing a modified version, or running one as a network
+  service, requires making the modified source available under the AGPL. The
+  name and logo are governed by the new [trademark policy](TRADEMARK.md);
+  contributions require signing the [CLA](CLA.md). Commercial licensing is
+  available from the maintainer for those who need non-AGPL terms.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
