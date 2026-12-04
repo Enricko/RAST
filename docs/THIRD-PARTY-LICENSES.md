@@ -1,6 +1,6 @@
 # Third-party licenses
 
-RAST itself is MIT licensed (see [LICENSE](../LICENSE)). This file lists the third-party Rust crates compiled into the `rast` binary.
+RAST itself is AGPL-3.0-only licensed (see [LICENSE](../LICENSE)). This file lists the third-party Rust crates compiled into the `rast` binary.
 
 **Generated file — do not edit manually.** Regenerate with `scripts/generate-third-party-licenses.sh` after changing `Cargo.lock`.
 
