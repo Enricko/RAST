@@ -11,7 +11,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 [![CI](https://github.com/Enricko/RAST/actions/workflows/ci.yml/badge.svg)](https://github.com/Enricko/RAST/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Enricko/RAST?filter=v%2A&style=flat)](https://github.com/Enricko/RAST/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20x86__64%20%7C%20aarch64-informational?style=flat)](docs/COMPATIBILITY.md)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg?style=flat)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/Enricko/RAST?style=flat&color=10b981)](https://github.com/Enricko/RAST/commits/main)
 
 [![Stars](https://img.shields.io/github/stars/Enricko/RAST?style=flat&color=eab308)](https://github.com/Enricko/RAST/stargazers)
@@ -209,7 +209,7 @@ See [Repository stats](docs/REPO-STATS.md) for setup and exact definitions.
 
 ## Support
 
-RAST is free and open source (MIT). If it saves you time on your server or homelab, you can support its development:
+RAST is free and open source (AGPL-3.0). If it saves you time on your server or homelab, you can support its development:
 
 [![Saweria](https://img.shields.io/badge/Saweria-Lufria-faae2b?style=for-the-badge)](https://saweria.co/Lufria)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-enrickoputw-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/enrickoputw)
@@ -221,4 +221,15 @@ RAST is free and open source (MIT). If it saves you time on your server or homel
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Dependency licenses are listed in [Third-party licenses](docs/THIRD-PARTY-LICENSES.md).
+**AGPL-3.0-only** — the GNU Affero General Public License v3.0. The full text is in [LICENSE](LICENSE).
+
+In plain language:
+
+- **Self-host freely.** Run RAST on your own servers, at home or at work, for any number of users. Using RAST as-is places no source-sharing obligation on you.
+- **Fork freely.** Modify it, learn from it, build on it — the code is open source.
+- **Share your changes when you ship them.** If you distribute a modified version, or run a modified version as a network service that others use, you must make the source of your modifications available to those users under the AGPL-3.0. That is what keeps RAST and its derivatives open.
+- **The name and logo are separate.** "RAST" and its logo are not covered by the code license — forks must use a different name and logo. See [TRADEMARK.md](TRADEMARK.md).
+- **Need non-AGPL terms?** A commercial license is available if the AGPL does not fit your product or business — contact the maintainer via the contact options on [GitHub](https://github.com/Enricko). Contributing requires signing the [CLA](CLA.md).
+- **Older releases stay MIT.** Releases up to and including `v0.12.0` were published under the MIT license and remain MIT for everyone who obtained them — see [Legacy MIT license](docs/LEGACY-MIT-LICENSE.md).
+
+Dependency licenses are listed in [Third-party licenses](docs/THIRD-PARTY-LICENSES.md).
