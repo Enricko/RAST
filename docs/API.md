@@ -278,42 +278,6 @@ detaches — the shell keeps running. A new shell is audited as `terminal.open`
 (detail `root` or `sandbox`). A new sandbox shell is refused while the image
 is not built yet or the home folder is over its quota.
 
-## Browser (app id `browser`)
-
-Google Chrome on the server, one per account plus a private window
-([Operations](OPERATIONS.md#browser)). Administrators always; other accounts
-when a rule allows `browser`.
-
-| Method | Path | Notes |
-| --- | --- | --- |
-| GET | `/api/browser` | `{available, reason?, running, max, maxTabs}` |
-| POST | `/api/browser/clear` | stop the caller's browser and remove its profile: sign-ins, cookies, history, cache (audited `browser.clear`) |
-| GET (WebSocket) | `/api/browser/ws` | the caller's browser, started when it is not running; see below |
-
-The WebSocket opens only from the RAST page (same origin) and its first
-message carries the CSRF token: `{"type":"start","csrf":"…","private":false,
-"width":1280,"height":800,"language":"en-US","timezone":"Asia/Jakarta"}`.
-The account's session and Browser access are checked again every minute.
-
-The server sends pictures of the active tab (binary JPEG, at most about 30 a
-second) and JSON messages: `starting`; `tabs` (`{private, active, viewport,
-tabs:[{id, url, title, loading, back, forward, crashed}], max}`); `dialog`
-(`{open, kind:"alert"|"confirm"|"prompt"|"beforeunload", message,
-defaultPrompt, url}`); `chooser` (`{open, multiple}`: a page asks for files);
-`downloads` (`{items:[{id, name, state:"progress"|"saving"|"done"|"failed"|
-"canceled", received, total, path?, message?}]}`); `notice` (`{text}`);
-`clipboard` (`{text}`); `stopped` (`{reason, text}`); `error` (`{message}`).
-
-The window sends `resize {width, height}`; `mouse {kind:"down"|"up"|"move"|
-"wheel", x, y, button?, buttons, clicks, modifiers, dx?, dy?}`; `key
-{kind:"down"|"up", key, code, keyCode, text?, modifiers, repeat, location}`;
-`text {text}` (pasting, typing in other languages); `navigate {url}` (http,
-https or `about:blank`); `back`, `forward`, `reload`, `stopLoading`;
-`newTab {url?}`, `closeTab {id}`, `switchTab {id}`; `dialog {accept, text?}`;
-`files {paths}` (the caller's RAST files, copied for the page) or
-`cancelFiles`; `copy` (the page's selected text comes back as `clipboard`);
-`quit` (stop the browser). Modifiers are Alt 1, Ctrl 2, Meta 4, Shift 8.
-
 ## RAST AI (app id `agent`)
 
 RAST AI is an App Center app package; its source, API reference and

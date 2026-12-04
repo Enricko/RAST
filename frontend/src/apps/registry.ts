@@ -14,13 +14,11 @@ import { monitorApp } from "./monitor";
 import { packagesApp } from "./packages";
 import { studioApp } from "./studio";
 import { terminalApp } from "./terminal";
-import { browserApp } from "./browser";
 
 export const APPS: AppDefinition[] = [
   launcherApp,
   filesApp,
   mailApp,
-  browserApp,
   applicationsApp,
   monitorApp,
   backupApp,

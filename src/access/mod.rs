@@ -44,7 +44,6 @@ pub const APP_IDS: &[&str] = &[
     "studio",
     "agent",
     "mail",
-    "browser",
 ];
 
 /// File Station's Server folders: every folder of the server itself, read
@@ -227,7 +226,6 @@ pub fn app_label(app_id: &str) -> String {
         "studio" => "Sandbox Studio",
         "agent" => "RAST AI",
         "mail" => "Mail",
-        "browser" => "Browser",
         SERVER_FILES => "Server folders (root)",
         _ => {
             return package_app(app_id)
@@ -256,7 +254,6 @@ pub fn app_description(app_id: &str) -> String {
             "Run, preview and deploy web or desktop apps to /app/<name>, or package them as RAST apps."
         }
         "mail" => "Email on the server's domain: your own address and the shared ones you hold.",
-        "browser" => "Browse the web in Chrome running on this server, with your own sign-ins.",
         SERVER_FILES => {
             "File Station's Server location: every folder of this server, read and changed as root."
         }
@@ -306,13 +303,10 @@ pub fn app_admin_only(app_id: &str) -> bool {
 /// administrator-only); members granted Terminal get shells in their own
 /// sandbox container (`crate::sandbox`), never on the server itself;
 /// members granted Server folders read and change the server's files as
-/// root, as the administrator who allowed it decided; members granted the
-/// Browser get a Chrome of their own on the server (`crate::browser`).
+/// root, as the administrator who allowed it decided.
 fn app_grant_manages(app_id: &str) -> bool {
-    matches!(
-        app_id,
-        "packages" | "terminal" | "agent" | "browser" | SERVER_FILES
-    ) || package_app(app_id).is_some()
+    matches!(app_id, "packages" | "terminal" | "agent" | SERVER_FILES)
+        || package_app(app_id).is_some()
 }
 
 /// Whether an explicit group allow is read-only for this application.

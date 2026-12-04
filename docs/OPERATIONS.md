@@ -439,42 +439,6 @@ sudo -u rast rast user reset-password <name> --password-stdin   # revokes that u
 sudo -u rast rast setup-token                                   # one-shot web setup token, 60 min
 ```
 
-## Browser
-
-The Browser app runs Google Chrome on the server, one for each account that
-opens it (and one more for a private window).
-
-- **Needs** Google Chrome (`/opt/google/chrome/chrome`) or Chromium, and
-  the root helper (`sudo rast terminal enable`, as for Terminal). Without
-  them the Browser says what is missing.
-- **Each Chrome** runs in a transient systemd unit, `rast-browser-<tag>-…`
-  (`u5` is account 5's browser, `p5` its private window), as a system user
-  of its own (`DynamicUser`), with:
-  - no network except RAST's proxy on 127.0.0.1, which connects to public
-    internet addresses only (ports 80, 443 and 1024 and up) and refuses
-    this server and private networks;
-  - RAST's folders, `/home`, `/root` and the server's secrets hidden;
-  - 2 GB of memory and a low CPU weight; at most 12 hours per start.
-- **Limits**: 4 browsers on the server at a time, 10 tabs each. A browser
-  closes 30 minutes after its last window closed (a private window after
-  2 minutes).
-- **Where things are**:
-  - profiles (sign-ins, cookies, history): `/var/lib/private/rast-browser/u<id>`,
-    root only;
-  - downloads land in the account's Home → `Downloads`, through
-    `<data_dir>/browser/u<id>/downloads`;
-  - uploads the person picked are copied to `<data_dir>/browser/u<id>/uploads`
-    while the browser runs.
-- **Activity Logs** record `browser.start`, `browser.stop`,
-  `browser.download` and `browser.clear`, never the pages visited.
-- **Removing an account** leaves its profile; remove it with
-  `sudo rm -rf /var/lib/private/rast-browser/u<id>`.
-
-```bash
-systemctl list-units 'rast-browser-*'      # running browsers
-sudo systemctl stop 'rast-browser-u5-*'    # stop account 5's browser
-```
-
 ## App Center on the shell PATH
 
 ```bash
