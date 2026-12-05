@@ -47,15 +47,13 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2), software drawing: W·NVENC fed the captured frames directly (no CPU colour conversion) p50 38 ms, p95 50 ms; W·VA-API 44 / 54–55 ms; W·NVENC with CPU conversion 56 / 67–68 ms. Earlier, Intel GPU drawing: W·VA-API 63, F·VA-API 71, R·NVENC 85, R·VA-API 103 | Met at the limit on loopback with NVENC fed directly (§2.4, tuning round); P1 decides |
 | Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, software drawing: W · x264 · 30 fps p50 45 ms, p95 60 ms; W · x264 · 60 fps with real IDRs p50 47 ms, p95 62 ms | Met (client CPU-bound; §2.4) |
 | Same network (P1), GPU | ≤ 50 ms p95 | Home Wi-Fi, Tailscale direct, W·NVENC: typing 62 / 171 ms, scroll 46 / 137 ms at 40 fps, video 68 / 153 ms; the server's share in typing 17 ms | Missed at p95: Wi-Fi and the Mac add 46 / 163 ms in typing, with power saving on and the server on Wi-Fi (§2.5). Re-measure wired |
-| Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | pending | pending |
+| Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | W adaptive through the Tunnel: video 59 fps at 6.1 Mbit/s, scroll 48 fps at 6.6 Mbit/s; the old Browser through Cloudflare: ~12 fps at ~12.6 Mbit/s | Met for video; scroll gets 4× the fps at 52 % of the bandwidth |
 | Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34–35 ms, p95 51–86 ms at 52–58 fps, 7.2–8.1 Mbit/s (four runs); GPU drawing + W·NVENC 84 / 101 ms at 44 fps (Intel), 97 / 130 ms at 47 fps (NVIDIA); W·VA-API 130–135 / 152–164 ms at 36–43 fps | Measured (§2.4) |
 | 1080p60 encode | GPU 1080p60, CPU 1080p30 | one encode: x264 512 fps, VA-API 311 fps, NVENC 181 fps (synthetic) | Capacity met |
 | Parallel 1080p60 encodes ≥ 55 fps | set by encoders and RAM | NVENC 10 of 10, VA-API 6 of 6, x264 6 of 6 tried | Enough for the cap of 4 |
 | Bandwidth | 2–10 Mbit/s | H.264 at 6 Mbit/s CBR: scroll 3.9–6.5 Mbit/s, video 4.0–6.3, typing 0.1–2.0 | Met |
 | Idle session CPU | near zero | S1 with damage-gated capture: browser unit 1 %, stream unit 1–2 % of a core, 0 fps, 0.0 Mbit/s on every transport. Without gating the stream unit used 4.9 % of a core idle | Met with gating; gating is required (§5) |
 | Old Browser (706fbc1), JPEG screencast via Cloudflare | baseline | ~12 fps, ~124 KB per frame, ~12.6 Mbit/s. B0 on loopback: typing 78 / 92 ms, scroll 88 / 118 ms, video 84 / 101 ms, but 47–72 Mbit/s | baseline |
-
-<!-- RESULTS: update the pending rows (P1, P3) from §2.5 once the P1–P3 runs are in; update the GPU-encoder row once the tuned P0 runs are in. -->
 
 ## 2. Results
 
@@ -270,7 +268,7 @@ What the matrix shows:
 - **WebRTC on loopback was slower than W** (jitter buffer 8–11 ms plus
   pacing: R · NVENC scroll 118 ms against W · NVENC 84 ms) but reached more
   fps (52 against 44; video 57 against 50). Its value shows on remote, lossy
-  paths (P1–P3, pending). R's S2 fps and freeze columns reflect the probe
+  paths (P2: §2.5). R's S2 fps and freeze columns reflect the probe
   rate, not quality.
 - **Tuning list**, before P1: capture on damage instead of 60 fps polling
   (about 8 ms average wait); the W ack window (2 frames caused 80–700 server
@@ -394,12 +392,9 @@ TURN rows use a Cloudflare Realtime TURN key.
 | P2 phone hotspot (Tailscale direct) | W | 112–13 000 | typing 279 / 983, scroll 14 902 / 16 522, video 9227 / 12 078 | 2.6 fps, 0.6 Mbit/s | typing 280 / 645, scroll 1415 / 3214, video 6907 / 8929 | Collapsed: TCP queued seconds of video; 21–123 window resets per run |
 | P2 | R | 53–82 | typing 188 / 558, scroll 299 / 650, video 277 / 593 | 21 fps, 6.6 Mbit/s | typing 206 / 396, scroll 273 / 485, video 325 / 1149 | UDP host ↔ prflx over Tailscale; NACKs 332–4045 per run; jitter buffer 114–142 ms while moving |
 | P2 | B0 | 111–45 600 | typing 303 / 686; scroll and video: every probe lost | 0.4 fps | — | Collapsed |
-| P3 remote, Cloudflare Tunnel | W | pending | pending | pending | pending | pending |
-| P3 | F | pending | pending | pending | — | pending |
-| P3 | R, host + srflx | pending | pending | pending | pending | pending |
-| P3 | R, TURN over UDP | pending | pending | pending | — | pending |
-| P3 | R, TURN over TLS 443 only | pending | pending | pending | — | pending |
-| P3 | B0 | pending | pending | pending | — | pending |
+| P3 Cloudflare Tunnel + Access | W fixed | 51–55 | typing 71 / 166 (first 94 probes), scroll 107 / 174, video 120 / 158 | 32 fps, 5.8 Mbit/s | — | The Tunnel's QUIC connection timed out at 16:11:02 and cut the typing run's WebSocket |
+| P3 | W adaptive | 55–59 | typing 82 / 182, scroll 100 / 124, video 95 / 115 | 48 fps, 6.6 Mbit/s | — | Bitrate held at 6 Mbit/s while moving; no probe lost |
+| P3 | F, R (srflx, TURN), B0 | — | — | — | — | Not run: R needs direct UDP (P1, P2 cover it) and TURN a key; F and B0 add nothing W did not show |
 
 **P1, home Wi-Fi.** Second suite run (`web/suite.html`, 15 runs, tuned
 encoders, software drawing). GPU = W·NVENC fed BGRx, CPU = x264 at 60 fps.
@@ -528,6 +523,21 @@ carry the 3 s ack-reset rule. p50 / p95 ms:
   before the encoder shift the spike's per-frame timestamps. The
   end-to-end numbers come from the client and are unaffected.
 
+**P3, through the Cloudflare Tunnel with Access** (16:10–16:17 UTC,
+`bspike.lufria.tech`, suite `set=w`; the stream unit could reach only
+loopback). The Tunnel adds ~35–45 ms of round trip against P1, and W
+holds up: adaptive scroll 100 / 124 ms at 48 fps, video 95 / 115 ms at
+59 fps, typing 82 / 182 ms. Adaptive beat fixed here too (scroll 48 against
+32 fps, tighter p95), and kept 6 Mbit/s since the path had room.
+
+- **The Tunnel can drop a WebSocket.** cloudflared's QUIC connection to
+  the edge timed out ("no recent network activity", the server is on
+  Wi-Fi) and took the session's WebSocket with it; the last 106 typing
+  probes were lost. cloudflared reconnected; the spike viewer does not.
+  The window must reconnect within about a second and resume with a
+  keyframe while the browser session lives on (§6).
+- The server/client split is missing for adaptive runs, as in P2b.
+
 **First suite run, three bugs found and fixed** (spike `2167604`; its numbers
 are left out):
 
@@ -543,8 +553,6 @@ are left out):
 - **R had no loss recovery**: no NACK/RTX and no PLI handling, so on Wi-Fi
   scroll and video lost 43–51 of 60 probes at 3–7 fps. Now `do-nack` and
   `rtcp-fb nack, nack pli, ccm fir`, and keyframe requests reach the encoder.
-
-<!-- RESULTS: P1–P3 from the Mac; record `tailscale ping` (direct or relayed), the Cloudflare colo from /cdn-cgi/trace, the selected ICE candidate pair types, and whether WebRTC connected at all per network. Optional P4 (phone hotspot) as extra rows. -->
 
 ## 3. Method
 
@@ -680,6 +688,11 @@ Rules:
 - **WebRTC loss recovery** is required: NACK/RTX (`do-nack`), `rtcp-fb`
   `nack`, `nack pli`, `ccm fir`, and PLI/FIR reach the encoder as a
   keyframe request. Without it Wi-Fi loss froze R at 3–7 fps (§2.5).
+- **Reconnect and resume.** A transport can drop under a live session
+  (P3: the Tunnel's QUIC connection timed out). The window reconnects at
+  once with the session id, the stream unit resumes with a keyframe, and
+  Chrome keeps running; input typed during the gap is dropped, not
+  replayed.
 - **Through Cloudflare** the WebSocket is TCP: loss stalls it
   (head-of-line). The stream unit steps the bitrate down when ack delay rises.
 - **TURN** is opt-in per install: Cloudflare Realtime TURN (both ends dial
@@ -828,6 +841,7 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | CPU clocks after idle | At 800 MHz after a pause, Chrome's paint took 9 ms against 3 ms with a core kept busy (typing 38 / 50 ms against 26 / 33 with the viewer on the same CPU) | Measure on P1 first; if it matters, a per-session power hint while the window has focus is an administrator setting, never a default | 4 |
 | Wi-Fi power saving and idle typing | P1 typing: network + Mac 46 / 163 ms against 13 / 94 ms while scrolling; the server's Wi-Fi has power saving on, its wired port is unplugged | Re-measure typing wired or with power saving off; try keeping the link warm for 1–2 s after input | 0 (rerun), 4 |
 | WebRTC jitter buffer | P1: 40–46 ms with NVENC, 12–22 ms with x264, with `jitterBufferTarget = 0` already set; Chrome follows the Wi-Fi jitter | Compare on a wired client and on P2; consider `playoutDelayHint` and smaller NVENC frame bursts (VBV) | 0 (rerun), 4 |
+| Transport drops | P3: the Tunnel's QUIC connection timed out and cut a live WebSocket; 106 of 200 probes lost | Reconnect and resume (§6) in the window; test by restarting cloudflared mid-session | 4 |
 | Bitrate adaptation | P2: with a fixed 6 Mbit/s, W fell 9–15 s behind. First cut `abr=1` (spike `a7e65be`) re-run on the hotspot (P2b): W scroll 321 / 532 ms, video 151 / 292 ms; R unchanged (§2.5) | W: thresholds that follow the measured jitter (P2b fell to the 500 kbit/s floor). R: TWCC + a delay-based estimator (`rtpgccbwe`), since webrtcbin reports no round trip | 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
@@ -837,6 +851,6 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | Uploads under policy | The spike sets `AllowFileSelectionDialogs: false` | Check that `Page.setInterceptFileChooserDialog` still fires with it | 4 |
 | Chrome updated under a running session | — | Confirm new tabs keep working after an apt upgrade; otherwise restart at once with tabs restored | 4 |
 | Google sign-in, Gmail, YouTube with sound | pending | Optional check in phase 0; phase 4's done-when | 0, 4 |
-| P1–P3 runs | pending; Cloudflare runs need Cloudflare Access and a TURN key | The maintainer runs them from the Mac | 0 |
+| P1–P3 runs | Done 2026-12-05 from the maintainer's Mac: P1 home Wi-Fi, P2 and P2b phone hotspot, P3 Cloudflare Tunnel + Access (§2.5). TURN rows not run (no key) | TURN over UDP and TLS 443 once a key exists | 4 |
 | Audio | Unmeasured | Null sink → Opus; measure lip sync and added latency | 4 |
 | Spike clean-up | Units, state folders, the extracted NVENC libraries, the spike hostname and TURN key | Remove after the runs, with the maintainer's OK | 0 |
