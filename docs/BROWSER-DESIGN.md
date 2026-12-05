@@ -463,6 +463,37 @@ fixed 6 Mbit/s CBR, no bitrate adaptation in the spike.
   the default on mobile networks once ICE connects; W remains the first
   frame and the fallback.
 
+**Adaptive bitrate, first cut (spike `a7e65be`, `abr=1`).** W holds frames
+*before* the encoder while the window is full (frames in flight, bytes in
+flight ≤ 150 ms of the measured delivery rate, send queue ≤ ~80 ms), so no
+encoded frame is dropped and no keyframe follows; the encoder's bitrate
+moves AIMD from the ack delay. R moves it from RTCP loss. Measured through
+a local proxy that limits the WebSocket, headless client, W·NVENC:
+
+| Link | Scenario | Fixed 6 Mbit/s: p50 / p95 ms, fps | Adaptive: p50 / p95 ms, fps |
+| --- | --- | --- | --- |
+| 2 Mbit/s, 25 ms each way | scroll | 511 / 593, 7 fps | 244 / 310, 13 fps |
+| 20 Mbit/s, 10 ms each way | scroll | 80 / 131, 27 fps | 62 / 79, 42 fps |
+| 20 Mbit/s, 10 ms each way | typing | 67 / 78 | 63 / 76 |
+
+Findings on the way:
+
+- Dropping encoded frames at a full window turns the stream into
+  keyframes: at 2 Mbit/s, 230 of 1919 frames went out, averaging 31 KB.
+  Holding before the encoder keeps P-frames.
+- Bitrate alone reaches a floor: a scrolling 1080p frame stays ~15 KB at
+  NVENC's highest QP, so on a 2 Mbit/s link the frame rate has to drop
+  (13–15 fps); the byte cap sets the delay.
+- While typing, the delivery estimate is small (little to send), so holds
+  alone are no sign of congestion; the controller also needs a rising
+  ack delay.
+- NVENC and x264 take bitrate changes while playing (checked with a
+  noise source).
+- webrtcbin's `remote-inbound-rtp` reports `round-trip-time = 0` on
+  loopback; R adapts on loss only until that is checked on a real path.
+- The ack-window reset now needs 3 s and an empty send queue, for fixed
+  bitrate as well.
+
 **First suite run, three bugs found and fixed** (spike `2167604`; its numbers
 are left out):
 
