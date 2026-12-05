@@ -494,6 +494,40 @@ Findings on the way:
 - The ack-window reset now needs 3 s and an empty send queue, for fixed
   bitrate as well.
 
+**P2b, phone hotspot again** (15:03–15:18 UTC, suite `set=abr`: fixed and
+adaptive back to back, NVENC, Tailscale direct). The fixed runs already
+carry the 3 s ack-reset rule. p50 / p95 ms:
+
+| Config | Typing | Scroll | Video |
+| --- | --- | --- | --- |
+| W fixed 6 Mbit/s | 181 / 531 | 713 / 1126, 5 fps | 861 / 1432, 3 fps |
+| W adaptive | 151 / 364 | 321 / 532, 9 fps | 151 / 292, 23 fps |
+| R fixed 6 Mbit/s | 158 / 268 | 223 / 369, 28 fps | 196 / 276, 36 fps |
+| R adaptive | 173 / 364 | 198 / 384, 26 fps | 195 / 344, 38 fps |
+
+- **W no longer collapses.** P2's 9–15 s became 0.7–0.9 s with the reset
+  rule alone, and 0.15–0.32 s with adaptive bitrate (the network may also
+  have differed between the two hotspot sessions).
+- **WebRTC is still the better path on mobile data**: scroll ~200 ms at
+  26–28 fps. Over the same Tailscale path, UDP carried 6–7 Mbit/s with NACK
+  recovery (678–1025 NACKs per moving run), while TCP delivered at most
+  ~2 Mbit/s (W's delivery estimate 0.5–2.0 Mbit/s): loss limits TCP.
+  So: R is the default on mobile once ICE connects, W the first frame and
+  the fallback, as §6 says.
+- **R adaptive ≈ R fixed** here: the path carried 6 Mbit/s, and R adapts on
+  loss only. webrtcbin's `remote-inbound-rtp` reported `round-trip-time = 0`
+  on the real path too, so R has no delay signal. Phase 4 needs real
+  congestion control for R: TWCC with a delay-based estimator
+  (`rtpgccbwe` from gst-plugins-rs; this test server's GStreamer lacks it).
+- **W's controller is too eager on a jittery path**: it fell to the
+  500 kbit/s floor in every W run (129 steps down while typing), so text
+  is soft after a while. Ack delay on mobile varies by tens of ms without
+  a queue; the thresholds need to follow the measured jitter, and the
+  floor should depend on the content.
+- The server/client split is missing for W adaptive runs: frames held
+  before the encoder shift the spike's per-frame timestamps. The
+  end-to-end numbers come from the client and are unaffected.
+
 **First suite run, three bugs found and fixed** (spike `2167604`; its numbers
 are left out):
 
@@ -794,7 +828,7 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | CPU clocks after idle | At 800 MHz after a pause, Chrome's paint took 9 ms against 3 ms with a core kept busy (typing 38 / 50 ms against 26 / 33 with the viewer on the same CPU) | Measure on P1 first; if it matters, a per-session power hint while the window has focus is an administrator setting, never a default | 4 |
 | Wi-Fi power saving and idle typing | P1 typing: network + Mac 46 / 163 ms against 13 / 94 ms while scrolling; the server's Wi-Fi has power saving on, its wired port is unplugged | Re-measure typing wired or with power saving off; try keeping the link warm for 1–2 s after input | 0 (rerun), 4 |
 | WebRTC jitter buffer | P1: 40–46 ms with NVENC, 12–22 ms with x264, with `jitterBufferTarget = 0` already set; Chrome follows the Wi-Fi jitter | Compare on a wired client and on P2; consider `playoutDelayHint` and smaller NVENC frame bursts (VBV) | 0 (rerun), 4 |
-| Bitrate adaptation | P2 (phone hotspot): with a fixed 6 Mbit/s, W fell 9–15 s behind and R held ~0.3 s with heavy NACK recovery (§2.5) | W: ack-delay and queue-based rate control, small send queue, ack timeout only on an empty queue. R: TWCC + a bandwidth estimator setting the encoder bitrate. Re-run P2 | 0 (rerun), 4 |
+| Bitrate adaptation | P2: with a fixed 6 Mbit/s, W fell 9–15 s behind. First cut `abr=1` (spike `a7e65be`) re-run on the hotspot (P2b): W scroll 321 / 532 ms, video 151 / 292 ms; R unchanged (§2.5) | W: thresholds that follow the measured jitter (P2b fell to the 500 kbit/s floor). R: TWCC + a delay-based estimator (`rtpgccbwe`), since webrtcbin reports no round trip | 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
