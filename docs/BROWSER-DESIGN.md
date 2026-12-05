@@ -46,7 +46,7 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | --- | --- | --- | --- |
 | Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2), software drawing: W·NVENC fed the captured frames directly (no CPU colour conversion) p50 38 ms, p95 50 ms; W·VA-API 44 / 54–55 ms; W·NVENC with CPU conversion 56 / 67–68 ms. Earlier, Intel GPU drawing: W·VA-API 63, F·VA-API 71, R·NVENC 85, R·VA-API 103 | Met at the limit on loopback with NVENC fed directly (§2.4, tuning round); P1 decides |
 | Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, software drawing: W · x264 · 30 fps p50 45 ms, p95 60 ms; W · x264 · 60 fps with real IDRs p50 47 ms, p95 62 ms | Met (client CPU-bound; §2.4) |
-| Same network (P1), GPU | ≤ 50 ms p95 | pending | pending |
+| Same network (P1), GPU | ≤ 50 ms p95 | Home Wi-Fi, Tailscale direct, W·NVENC: typing 62 / 171 ms, scroll 46 / 137 ms at 40 fps, video 68 / 153 ms; the server's share in typing 17 ms | Missed at p95: Wi-Fi and the Mac add 46 / 163 ms in typing, with power saving on and the server on Wi-Fi (§2.5). Re-measure wired |
 | Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | pending | pending |
 | Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34–35 ms, p95 51–86 ms at 52–58 fps, 7.2–8.1 Mbit/s (four runs); GPU drawing + W·NVENC 84 / 101 ms at 44 fps (Intel), 97 / 130 ms at 47 fps (NVIDIA); W·VA-API 130–135 / 152–164 ms at 36–43 fps | Measured (§2.4) |
 | 1080p60 encode | GPU 1080p60, CPU 1080p30 | one encode: x264 512 fps, VA-API 311 fps, NVENC 181 fps (synthetic) | Capacity met |
@@ -74,7 +74,7 @@ and in the client's JSON files. The matrix script is on the spike branch
 | Browser | `google-chrome-stable` 158.0.8127.36 |
 | Media | GStreamer 1.28.2 (base, good, bad, ugly, libnice 0.1.23), ffmpeg 8.0.1, Xvfb 21.1.22, cage 0.2.1 |
 | Client, P0 | headless Chrome 158 on the same server |
-| Client, P1–P3 | the maintainer's Mac, Chrome pending <!-- RESULTS: Mac model, macOS and Chrome version --> |
+| Client, P1–P3 | MacBook Air, Chrome 158, hardware decoding (`prefer-hardware`). P1: the Mac and the server on the same 5 GHz Wi-Fi (server signal −63 dBm, Wi-Fi power saving on, wired port unplugged), Tailscale direct (LAN round trip 5–60 ms) |
 
 Encoder userspace the spike needed:
 
@@ -388,9 +388,9 @@ TURN rows use a Cloudflare Realtime TURN key.
 
 | Path | Transport | RTT ms | GPU: added p50 / p95 ms | GPU: scroll fps, Mbit/s | CPU: added p50 / p95 ms | Notes (ICE pair, edge) |
 | --- | --- | --- | --- | --- | --- | --- |
-| P1 same LAN (Tailscale direct) | W | pending | pending | pending | pending | pending |
-| P1 | R | pending | pending | pending | pending | pending |
-| P1 | B0 | pending | pending | pending | — | pending |
+| P1 home Wi-Fi (Tailscale direct) | W | 8–23 | typing 62 / 171, scroll 46 / 137, video 68 / 153 | 40 fps, 6.9 Mbit/s | typing 73 / 171, scroll 92 / 183, video 81 / 452 | 2-frame ack window: 335–1524 frames dropped per run, 0–4 window resets |
+| P1 | R | 6–26 | typing 97 / 212, scroll 156 / 253, video 147 / 213 | 42 fps, 7.6 Mbit/s | typing 113 / 215, scroll 105 / 180, video 117 / 196 | UDP host ↔ prflx over Tailscale; NACKs 60–113 per moving run; jitter buffer 40–46 ms (NVENC), 12–22 ms (x264) |
+| P1 | B0 | 8–1382 | typing 103 / 227, scroll 1467 / 3274, video 1221 / 2780 | 13 fps, 25.4 Mbit/s | — | JPEG floods the Wi-Fi: 25–29 Mbit/s, round trip up to 1.4 s |
 | P2 remote, Tailscale | W | pending | pending | pending | pending | pending |
 | P2 | R | pending | pending | pending | pending | pending |
 | P2 | B0 | pending | pending | pending | — | pending |
@@ -400,6 +400,61 @@ TURN rows use a Cloudflare Realtime TURN key.
 | P3 | R, TURN over UDP | pending | pending | pending | — | pending |
 | P3 | R, TURN over TLS 443 only | pending | pending | pending | — | pending |
 | P3 | B0 | pending | pending | pending | — | pending |
+
+**P1, home Wi-Fi.** Second suite run (`web/suite.html`, 15 runs, tuned
+encoders, software drawing). GPU = W·NVENC fed BGRx, CPU = x264 at 60 fps.
+Per-step p50 / p95 ms from the server's probes:
+
+| Run | Server (key received → frame sent) | Network + Mac (decode, display) | Added |
+| --- | --- | --- | --- |
+| W·NVENC typing | 17 / 18 | 46 / 163 | 62 / 171 |
+| W·NVENC scroll | 27 / 56 | 13 / 94 | 46 / 137 |
+| W·NVENC video | 35 / 74 | 26 / 107 | 68 / 153 |
+| R·NVENC scroll | 34 / 54 | 122 / 222 | 156 / 253 |
+| W·x264 scroll | 44 / 117 | 34 / 137 | 92 / 183 |
+
+What P1 shows:
+
+- **W·NVENC is the best path on this network**: scroll p50 46 ms at 40 fps
+  and 6.9 Mbit/s. The server's share is small (17 ms in typing); the rest
+  is the network and the Mac.
+- **p95 misses the ≤ 50 ms target** because of the Wi-Fi path: network + Mac
+  p95 is 94–163 ms. Typing pays more on the network than scrolling (46 ms
+  against 13 ms at p50): with damage-gated capture nothing is sent between
+  key presses, and Wi-Fi power saving (on for the server; usual on a Mac)
+  lets the radios doze, so each key press's frame waits for them to wake.
+  Continuous scrolling keeps them awake. To confirm: a wired server, or
+  power saving off for one run; a product fix could keep the link warm with
+  small messages for a second or two after input.
+- **The old JPEG screencast (B0) floods Wi-Fi**: 25–29 Mbit/s, scroll and
+  video 1.2–1.5 s behind (p95 2.8–3.3 s), round trip up to 1.4 s. H.264
+  used 3.8–7.6 Mbit/s. This is the old Browser's lag, reproduced.
+- **WebRTC trails W here**: scroll 156 / 253 ms against 46 / 137. Its jitter
+  buffer held 40–46 ms with NVENC (12–22 ms with x264), and NACKs recovered
+  60–113 lost packets per moving run with 1–5 freezes. The viewer already
+  sets `jitterBufferTarget = 0`; Chrome still sizes the buffer to the
+  measured jitter, which Wi-Fi makes large. W stays first; R's value shows
+  on lossy remote paths (P2, P3).
+- **W's ack window caps the frame rate**: 2 unacknowledged frames at a
+  8–23 ms round trip allow ~40 fps and dropped 335–1524 frames per run.
+  Budget by time instead (§6).
+- **x264 is CPU-bound on the server**: W·x264 scroll 92 / 183 ms at 28 fps.
+
+**First suite run, three bugs found and fixed** (spike `2167604`; its numbers
+are left out):
+
+- **NVENC's SPS lacks `bitstream_restriction`.** Chrome's hardware decoder on
+  macOS then holds up to `max_dpb_frames` (4 at 1080p level 4.2) before the
+  first output, about 67 ms at 60 fps; with the 2-frame ack window W
+  deadlocked and showed nothing. x264 writes `max_num_reorder_frames=0`.
+  The stream unit now adds the restriction to every SPS that lacks it.
+  P0's headless client decoded in software and never showed this.
+- **W had no ack timeout**: a client that stops acknowledging stalled the
+  stream for good. Now a frame unacknowledged for 0.5 s counts as lost; the
+  window resets and a keyframe follows.
+- **R had no loss recovery**: no NACK/RTX and no PLI handling, so on Wi-Fi
+  scroll and video lost 43–51 of 60 probes at 3–7 fps. Now `do-nack` and
+  `rtcp-fb nack, nack pli, ccm fir`, and keyframe requests reach the encoder.
 
 <!-- RESULTS: P1–P3 from the Mac; record `tailscale ping` (direct or relayed), the Cloudflare colo from /cdn-cgi/trace, the selected ICE candidate pair types, and whether WebRTC connected at all per network. Optional P4 (phone hotspot) as extra rows. -->
 
@@ -493,7 +548,7 @@ the package server never reads it.
 | Encoder | Per lease: NVENC, then VA-API, then x264. No CPU colour conversion in front of a GPU encoder: NVENC takes the captured BGRx, VA-API converts with `vapostproc` (§2.4, tuning round) | H.264 Annex-B, zero B-frames, CBR with ~100 ms VBV, IDR on request (PLI), SPS/PPS repeated; profile (constrained-baseline or high) pending. |
 | x264 | `tune=zerolatency speed-preset=ultrafast intra-refresh=false bframes=0 vbv-buf-capacity=100` | Real IDRs, so a forced keyframe after a pause arrives at once; with intra refresh, x264 at 60 fps lost most frames after pauses (§2.4). |
 | VA-API | `vapostproc ! vah264enc rate-control=cbr b-frames=0` | `target-usage=7 ref-frames=1` changed little; the first frame after idle takes ~20 ms (upload, GPU waking). Slower when it shares the GPU with drawing (§2.4). |
-| NVENC | `nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bframes=0 gop-size=-1`, fed BGRx from capture | No `videoconvert`: typing 38 / 50 ms instead of 56 / 68, and a third of the stream unit's CPU (§2.4). |
+| NVENC | `nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bframes=0 gop-size=-1`, fed BGRx from capture | No `videoconvert`: typing 38 / 50 ms instead of 56 / 68, and a third of the stream unit's CPU (§2.4). Its SPS lacks `bitstream_restriction`: the stream unit adds `max_num_reorder_frames=0`, or hardware decoders (macOS) hold ~4 frames (§2.5). |
 | Bitrate | Start 6 Mbit/s at 1080p | W steps down on rising ack delay; R follows WebRTC congestion control. |
 | Cursor | Drawn by the window from XFixes cursor shapes | The video carries no pointer, so the pointer itself never lags. |
 | Audio | Phase 4: null sink → Opus 48 kHz → R audio track, or W binary messages | Unmeasured in phase 0. |
@@ -524,6 +579,13 @@ Rules:
   (§2.4: 212 drops on loopback). The stream unit pauses capture while more
   than ~50 ms of frames are unacknowledged, and the window acks when a frame
   is decoded, not drawn.
+- **Ack timeout.** A frame unacknowledged for 0.5 s counts as lost; the
+  window resets and a keyframe follows, so a stuck client never stalls the
+  stream (§2.5). Budget the window by time: 2 frames capped W at ~40 fps
+  on Wi-Fi.
+- **WebRTC loss recovery** is required: NACK/RTX (`do-nack`), `rtcp-fb`
+  `nack`, `nack pli`, `ccm fir`, and PLI/FIR reach the encoder as a
+  keyframe request. Without it Wi-Fi loss froze R at 3–7 fps (§2.5).
 - **Through Cloudflare** the WebSocket is TCP: loss stalls it
   (head-of-line). The stream unit steps the bitrate down when ack delay rises.
 - **TURN** is opt-in per install: Cloudflare Realtime TURN (both ends dial
@@ -667,9 +729,11 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | Capture gating | The spike's earlier valve sat after capture: ~24 % of a core over a mostly idle typing run, 4.9 % in an idle S1. With `--gate-capture` S1 shows about 1 % per unit and 0 fps (§2.4) | Build gating into the product: grab only on XDamage, only damaged rectangles | 4 |
 | x264 keyframe on resume | Done: with `intra-refresh=false`, x264 · 60 lost none of 200 typing probes (typing 47 / 62 ms, scroll 51 / 53, video 51 / 68; §2.4) | Use real IDRs in the product | 4 |
 | Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on both GPUs in Xvfb. VA-API's capture-to-encoded step took 53–56 ms sharing the drawing GPU and 14 ms with the GPU free (§2.4) | MVP: software drawing + NVENC fed BGRx. Compare zero-copy (cage, dmabuf) for GPU drawing later; then the encoder goes on another GPU | 4 |
-| Client device | The P0 client is headless Chrome with software decode, on the same server | Re-measure with a real client device (P1) | 0 |
+| Client device | Done: P1 from the maintainer's Mac with hardware decoding (§2.5). It found the NVENC SPS and ack-timeout bugs | P2 (away from home) and P3 (Cloudflare) | 0 |
 | VA-API first frame after idle | Done for phase 0: the encoder takes 4 ms per frame live; the first frame after idle takes ~20 ms (upload, GPU waking), 13–14 ms while scrolling; tuning settings changed little (§2.4) | Try uploading through DMA-BUF instead of a CPU copy | 4 |
 | CPU clocks after idle | At 800 MHz after a pause, Chrome's paint took 9 ms against 3 ms with a core kept busy (typing 38 / 50 ms against 26 / 33 with the viewer on the same CPU) | Measure on P1 first; if it matters, a per-session power hint while the window has focus is an administrator setting, never a default | 4 |
+| Wi-Fi power saving and idle typing | P1 typing: network + Mac 46 / 163 ms against 13 / 94 ms while scrolling; the server's Wi-Fi has power saving on, its wired port is unplugged | Re-measure typing wired or with power saving off; try keeping the link warm for 1–2 s after input | 0 (rerun), 4 |
+| WebRTC jitter buffer | P1: 40–46 ms with NVENC, 12–22 ms with x264, with `jitterBufferTarget = 0` already set; Chrome follows the Wi-Fi jitter | Compare on a wired client and on P2; consider `playoutDelayHint` and smaller NVENC frame bursts (VBV) | 0 (rerun), 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
