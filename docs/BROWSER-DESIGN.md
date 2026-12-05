@@ -34,7 +34,7 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | Question | Decision |
 | --- | --- |
 | Where Chromium comes from | The Chrome or Chromium deb the administrator installs (`google-chrome-stable` or a Chromium deb), found on disk. Control Panel shows its version and warns when it falls behind. RAST ships no Chromium for now; a RAST-shipped runtime is a later, separate decision. The snap is rejected (§10). |
-| Virtual display | Xvfb for the MVP with Chrome's software drawing, and the leased GPU used for encoding. In P0, software drawing + NVENC beat ANGLE on Vulkan in Xvfb on both GPUs (scroll p95 52–69 ms over two runs, against 101 ms drawing on the Intel GPU and 130 ms on the NVIDIA card, at about half the browser unit's CPU; §2.4, §12). GPU drawing comes back only with a zero-copy path (cage, dmabuf); cage stays the fallback. |
+| Virtual display | Xvfb for the MVP with Chrome's software drawing, and the leased GPU used for encoding. In P0, software drawing + NVENC beat ANGLE on Vulkan in Xvfb on both GPUs (scroll p50 34–35 ms over four runs, against 84 ms drawing on the Intel GPU and 97 ms on the NVIDIA card, at about half the browser unit's CPU; §2.4, §12). GPU drawing comes back only with a zero-copy path (cage, dmabuf); cage stays the fallback. |
 | Extensions | Off by managed policy. Administrators allow-list extensions per group. |
 | Idle | Hidden window: capture and encode stop at once. No viewer for 30 min (administrator: 5 min–24 h): Chromium stops, profile and tabs are kept. |
 | Session cap, this server | 4 running sessions, 1 per account, ≤ 10 tabs, 2 GB per browser. Other servers: §11. |
@@ -44,11 +44,11 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 
 | Measure | Plan target | Measured on the test server | Status |
 | --- | --- | --- | --- |
-| Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2): W·VA-API 63 ms, W·NVENC 68 (software drawing: 67–68 over two runs), F·VA-API 71, R·NVENC 85, R·VA-API 103; p50 55–89 ms | Misses by 10–18 ms on W; tuning list in §2.4 |
-| Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, d1 · W · x264 · 30 fps: p50 45 ms, p95 60 ms | Met (client CPU-bound; §2.4) |
+| Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2), software drawing: W·NVENC fed the captured frames directly (no CPU colour conversion) p50 38 ms, p95 50 ms; W·VA-API 44 / 54–55 ms; W·NVENC with CPU conversion 56 / 67–68 ms. Earlier, Intel GPU drawing: W·VA-API 63, F·VA-API 71, R·NVENC 85, R·VA-API 103 | Met at the limit on loopback with NVENC fed directly (§2.4, tuning round); P1 decides |
+| Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, software drawing: W · x264 · 30 fps p50 45 ms, p95 60 ms; W · x264 · 60 fps with real IDRs p50 47 ms, p95 62 ms | Met (client CPU-bound; §2.4) |
 | Same network (P1), GPU | ≤ 50 ms p95 | pending | pending |
 | Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | pending | pending |
-| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34–35 ms, p95 52–69 ms at 52–56 fps, 7.2–7.7 Mbit/s (two runs); GPU drawing + W·NVENC 84 / 101 ms at 44 fps (Intel), 97 / 130 ms at 47 fps (NVIDIA); W·VA-API 130–135 / 152–164 ms at 36–43 fps | Measured (§2.4) |
+| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34–35 ms, p95 51–86 ms at 52–58 fps, 7.2–8.1 Mbit/s (four runs); GPU drawing + W·NVENC 84 / 101 ms at 44 fps (Intel), 97 / 130 ms at 47 fps (NVIDIA); W·VA-API 130–135 / 152–164 ms at 36–43 fps | Measured (§2.4) |
 | 1080p60 encode | GPU 1080p60, CPU 1080p30 | one encode: x264 512 fps, VA-API 311 fps, NVENC 181 fps (synthetic) | Capacity met |
 | Parallel 1080p60 encodes ≥ 55 fps | set by encoders and RAM | NVENC 10 of 10, VA-API 6 of 6, x264 6 of 6 tried | Enough for the cap of 4 |
 | Bandwidth | 2–10 Mbit/s | H.264 at 6 Mbit/s CBR: scroll 3.9–6.5 Mbit/s, video 4.0–6.3, typing 0.1–2.0 | Met |
@@ -160,9 +160,10 @@ What the run shows:
 
 - **Capture tick.** ximagesrc grabs on a 60 Hz clock, so a change waits up
   to 16.7 ms for the next grab. A grab triggered by XDamage removes the wait.
-- **VA-API holds a frame.** 20 ms from capture to encoded output, against
-  3.2 ms per frame in the bench, looks like a fixed one-frame queue. To tune:
-  `target-usage`, `ref-frames=1` (the run used 3), queue or async depth.
+- **VA-API's 20 ms.** 20 ms from capture to encoded output, against
+  3.2 ms per frame in the bench. The tuning round traced it: the encoder
+  takes 4 ms per frame in a live pipeline; the rest is the frame's upload
+  and the GPU waking up after idle. Its tuning settings changed little.
 - **Idle cost.** ximagesrc grabbed 6181 frames in 103 s (60 fps all the
   time); the valve and queue after capture dropped 3670 of them before the
   encoder. The stream process used 25 CPU-s (~24 % of a core) on a mostly
@@ -237,24 +238,24 @@ What the matrix shows:
   damage is required.
 - **Typing.** p95 is 60–68 ms with W or a GPU encoder and 60 ms CPU-only
   (d1 · x264 · 30). The plan's targets are ≤ 50 ms with a GPU encoder
-  (missed) and ≤ 80 ms CPU-only (met). In the first run's server breakdown
-  (VA-API, untuned): inject 0.6 ms, Chrome paint + capture 19 ms, VA-API
-  encode 20 ms (a fixed one-frame queue), send 1 ms.
+  (missed here; reached in the tuning round below) and ≤ 80 ms CPU-only
+  (met). In the first run's server breakdown (VA-API, untuned): inject
+  0.6 ms, Chrome paint + capture 19 ms, capture to encoded 20 ms, send 1 ms.
 - **x264 at 60 fps with gated capture fails.** A forced IDR after a pause
   arrives late with intra-refresh and the keyint limits, so almost no frames
   reach the viewer (S2 lost 195–198 of 200). x264 at 30 fps works. The
-  product must force a real IDR at once on resume, for example x264 without
-  intra-refresh or with keyint min 1. This is an open item (§14).
+  product must force a real IDR at once on resume. Fixed in the tuning
+  round: with `intra-refresh=false` none of 200 were lost.
 - **Scrolling at 1080p (phase 0 done-when).** W · NVENC is the best GPU
   row: 84 / 101 ms at 44 fps and 6.5 Mbit/s. W · VA-API reaches 135 / 152 ms
   at 36 fps. p95 is about 100 ms at best.
 - **Video.** W · NVENC 68 / 101 ms at 50 fps and 6.3 Mbit/s; R · NVENC
   102 / 119 ms at 57 fps; W · VA-API 119 / 152 ms at 40 fps.
 - **NVENC beats VA-API**: scroll p50 84 ms against 135 ms, video 68 ms
-  against 119 ms. In this run VA-API shared the Intel GPU that Chrome draws
-  on; the re-measure below moved Chrome to the NVIDIA card and VA-API stayed
-  as slow, so the gap is VA-API's own queue rather than the shared GPU. The
-  broker prefers NVENC.
+  against 119 ms. VA-API shared the Intel GPU that Chrome draws on, and its
+  capture-to-encoded step took 53–56 ms while scrolling, against 8 ms for
+  NVENC. With the Intel GPU free it took 13–14 ms (re-measure and tuning
+  round below). Sharing the drawing GPU is VA-API's main cost here.
 - **Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb** on
   these pages: lower latency and about half the browser unit's CPU in S3
   (51–53 % against 80–96 %). The GPU path copies every frame back into Xvfb
@@ -272,10 +273,10 @@ What the matrix shows:
   paths (P1–P3, pending). R's S2 fps and freeze columns reflect the probe
   rate, not quality.
 - **Tuning list**, before P1: capture on damage instead of 60 fps polling
-  (about 8 ms average wait); the VA-API queue (`target-usage`,
-  `ref-frames=1`); the W ack window (2 frames caused 80–700 server drops
-  per run; budget by time); an encoder on the second GPU; a real client
-  device instead of a CPU-bound headless client.
+  (about 8 ms average wait); the W ack window (2 frames caused 80–700 server
+  drops per run; budget by time); a real client device instead of a
+  CPU-bound headless client. Done in the tuning round below: VA-API
+  settings, x264 keyframes, CPU work in front of the encoder.
 
 **Re-measure after the reboot** (driver 595.112.07, same conditions,
 S2–S4; NVIDIA load from `nvidia-smi` every 0.5 s, averaged over the run).
@@ -310,18 +311,73 @@ What the re-measure shows:
   software drawing: every frame drawn on the NVIDIA card is copied back over
   PCIe into Xvfb's memory. This settles §1's display choice: software
   drawing for the MVP, GPU drawing only with a zero-copy path.
-- **VA-API's delay is its own.** With Chrome on the NVIDIA card, VA-API had
-  the Intel GPU to itself and stayed as slow as when it shared it (scroll
-  130 / 164 ms against 135 / 152, video 120 / 153 against 119 / 152). The
-  one-frame queue from the first run explains the gap; the shared-GPU
-  reading is withdrawn. VA-API reached the 6 Mbit/s target here (4.0 before).
+- **VA-API with a free Intel GPU.** End to end it looked as slow as when
+  it shared the GPU (scroll 130 / 164 ms against 135 / 152), but the server's
+  per-step times split it differently: its capture-to-encoded step fell
+  from 53–56 ms to 14 ms, while key-to-captured grew with NVIDIA drawing
+  (121 ms against 65 ms on Intel). So sharing the drawing GPU does slow
+  VA-API. It reached the 6 Mbit/s target here (4.0 before).
 - **NVIDIA load per session is small.** One 1080p60 session at 6 Mbit/s
   used 3–9 % of the encoder and 1–11 % of the GPU, in line with the bench's
   10 parallel sessions.
 - **WebRTC trailed W on loopback again**: scroll 130 against 97 ms with the
   same drawing and encoder.
 
-<!-- RESULTS: add a "W · VA-API (tuned)" row if the VA-API tuning runs. -->
+**Tuning round** (same day, after the re-measure): software drawing (d1),
+W, 60 fps, gated capture, S2–S4. The spike's `tune=lat` setting gives x264
+real IDRs (`intra-refresh=false`), VA-API `target-usage=7 ref-frames=1`
+with a 100 ms CPB, and NVENC the captured BGRx frames directly, converted on
+the GPU instead of by `videoconvert` on the CPU. Cells: added p50 / p95 ms
+· fps · Mbit/s; last column: CPU % of one core, browser unit / stream unit.
+
+| Config | S2 typing | S3 scroll | S4 video | CPU S3 · S4 |
+| --- | --- | --- | --- | --- |
+| NVENC, CPU conversion (third run) | 56 / 67 · 19.5 · 0.3 | 34 / 51 · 58 · 7.8 | — | 55 / 38 · — |
+| **NVENC fed BGRx** | **38 / 50** · 18.3 · 0.3 | 34 / 86 · 56 · 8.1 | 51 / 102 · 58 · 6.2 | 54 / **13** · 108 / **17** |
+| VA-API | 44 / 54 · 18.3 · 2.3 | 51 / 71 · 50 · 6.0 | 67 / 84 · 57 · 6.1 | 67 / 39 · 109 / 42 |
+| VA-API tuned | 44 / 55 · 18.7 · 2.2 | 52 / 68 · 51 · 5.9 | 52 / 84 · 56 · 6.1 | 63 / 36 · 113 / 46 |
+| x264 · 60, real IDRs | 47 / 62 · 17.4 · 0.3 | 51 / 53 · 51 · 5.7 | 51 / 68 · 60 · 5.7 | 53 / 89 · 104 / 103 |
+
+Typing, server steps (p50 ms, from the server's probes; the spike's
+`--trace-resume` logs each stage for the first frames after the gate opens):
+
+| d1 · W · NVENC, S2 | Key → captured | Captured → encoded | Server total | Viewer (same CPU) | Added p50 / p95 |
+| --- | --- | --- | --- | --- | --- |
+| CPU conversion | 9.7 | 30.5 | 41.8 | 15.1 | 56 / 68 |
+| NVENC fed BGRx | 8.8 | 6.5 | 17.1 | 20.6 | 38 / 50 |
+| CPU conversion, one core kept busy (diagnostic) | 3.3 | 9.6 | 13.3 | 12.0 | 26 / 33 |
+
+What the tuning round shows:
+
+- **Idle CPU clocks cost the first frame after a pause.** While the screen
+  is still, the CPU drops to 800 MHz (`intel_pstate`, `powersave`,
+  `balance_performance`). The first frame's 1080p colour conversion then
+  took 28 ms on the CPU, against about 4 ms warm; the next frames took 12
+  and 8 ms. Every encoder showed it in typing (capture to encoded 20–30 ms
+  against 4–14 ms while scrolling). Keeping one core busy brought typing to
+  26 / 33 ms, which also sped up the viewer on the same CPU; it is a
+  diagnostic, not a product setting.
+- **Rule: no CPU work between capture and a GPU encoder.** NVENC takes the
+  captured BGRx and converts on the GPU (4 ms per frame); VA-API already
+  converts with `vapostproc`. With NVENC fed BGRx, typing reached 38 / 50 ms
+  (target ≤ 50 ms, met at the limit on loopback), the server's share fell
+  from 42 to 17 ms, and the stream unit's CPU fell by about two thirds
+  (scroll 38 → 13 %, video 45 → 17 % of a core). Scroll and video p50 stayed
+  at 34 and 51 ms.
+- **p95 is noisy for scroll and video.** Four scroll runs of d1 · W · NVENC
+  gave p50 34–35 ms every time and p95 51, 52, 69 and 86 ms. The spread
+  comes from Chrome's paint (key to captured) and the viewer sharing the
+  CPU; P1 measures with a separate client.
+- **x264 at 60 fps works with real IDRs**: none of 200 typing probes lost,
+  typing 47 / 62 ms (CPU-only target ≤ 80 ms met), scroll 51 / 53 ms, video
+  51 / 68 ms, at about one core for the stream unit.
+- **VA-API with software drawing** (the Intel GPU free): typing 44 / 54 ms,
+  scroll 51 / 68–71 ms, a fair second choice after NVENC. Its settings
+  changed little: the encoder takes 4 ms per frame in a live test pipeline,
+  and the first frame after idle (20 ms against 13–14 while scrolling) goes
+  to the upload and the Intel GPU waking up.
+- **Gate order**: opening the valve before capture resumes made no
+  measurable difference; the spike keeps it.
 
 ### 2.5 Remote paths
 
@@ -434,10 +490,10 @@ the package server never reads it.
 | Display | Xvfb, 24-bit, 1920×1080 | Following the window's size and pixel ratio is an open item (§14). |
 | Chrome drawing | Software: Chrome's defaults in Xvfb (d1); the MVP leases the GPU for encoding only | ANGLE on Vulkan (`--use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE --ignore-gpu-blocklist`, `VK_DRIVER_FILES` = the render lease's ICD) works on both GPUs inside a unit, but in Xvfb it cost more latency and CPU than software drawing (§2.4). It returns with a zero-copy path (cage, dmabuf). |
 | Capture | XShm grab triggered by XDamage, only the damaged rectangles into a kept frame; nothing grabbed while nothing changes; the first frame after a pause goes out at once | The spike grabbed full frames at 60 fps and closed a valve after capture: §2.4 shows the cost. |
-| Encoder | Per lease: NVENC, then VA-API, then x264 (§2.4) | H.264 Annex-B, zero B-frames, CBR with ~100 ms VBV, IDR on request (PLI), SPS/PPS repeated; profile (constrained-baseline or high) pending. |
-| x264 | `tune=zerolatency speed-preset=ultrafast intra-refresh=true bframes=0 vbv-buf-capacity=100` | At 60 fps with gated capture, few frames reach the viewer after a pause (§2.4). Needs a real IDR on resume (§14). |
-| VA-API | `vapostproc ! vah264enc rate-control=cbr b-frames=0` | One-frame delay to tune (§2.4). |
-| NVENC | `nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bframes=0 gop-size=-1` | |
+| Encoder | Per lease: NVENC, then VA-API, then x264. No CPU colour conversion in front of a GPU encoder: NVENC takes the captured BGRx, VA-API converts with `vapostproc` (§2.4, tuning round) | H.264 Annex-B, zero B-frames, CBR with ~100 ms VBV, IDR on request (PLI), SPS/PPS repeated; profile (constrained-baseline or high) pending. |
+| x264 | `tune=zerolatency speed-preset=ultrafast intra-refresh=false bframes=0 vbv-buf-capacity=100` | Real IDRs, so a forced keyframe after a pause arrives at once; with intra refresh, x264 at 60 fps lost most frames after pauses (§2.4). |
+| VA-API | `vapostproc ! vah264enc rate-control=cbr b-frames=0` | `target-usage=7 ref-frames=1` changed little; the first frame after idle takes ~20 ms (upload, GPU waking). Slower when it shares the GPU with drawing (§2.4). |
+| NVENC | `nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bframes=0 gop-size=-1`, fed BGRx from capture | No `videoconvert`: typing 38 / 50 ms instead of 56 / 68, and a third of the stream unit's CPU (§2.4). |
 | Bitrate | Start 6 Mbit/s at 1080p | W steps down on rising ack delay; R follows WebRTC congestion control. |
 | Cursor | Drawn by the window from XFixes cursor shapes | The video carries no pointer, so the pointer itself never lags. |
 | Audio | Phase 4: null sink → Opus 48 kHz → R audio track, or W binary messages | Unmeasured in phase 0. |
@@ -564,7 +620,7 @@ Phase 5 requirements. The spike follows most of them already
 | No viewer | Chromium stops after 30 min; profile and tabs kept | 5 min–24 h, set by the administrator |
 | Encoder slots per device | from the broker's probe or an administrator setting | 10 NVENC sessions ran here without reaching a session limit, so the broker takes the limit from a probe or a setting, not from a table of cards |
 | CPU-only servers | — | 1–3 sessions; x264 1080p60 took ~0.6 of a core on synthetic content. On real pages at 30 fps (d1 · x264 · 30): stream unit 51 % (scroll) and 59 % (video) of a core, browser unit 51 % and 97 %. 60 fps is unreliable until the IDR item is fixed (§14) |
-| Encoder placement | — | NVENC, then VA-API, then x264; with software drawing the encoder has its GPU to itself (§2.4) |
+| Encoder placement | — | NVENC, then VA-API, then x264. With software drawing the encoder has its GPU to itself; if GPU drawing returns, the encoder goes on a different GPU (VA-API's capture-to-encoded step: 53–56 ms sharing the drawing GPU, 14 ms alone; §2.4) |
 
 ## 12. Changes to the plan
 
@@ -577,10 +633,10 @@ Phase 5 requirements. The spike follows most of them already
 | Phase 1: confirm codecs by a test encode | Also name the missing userspace (iHD non-free or i965; `libnvidia-encode` at the driver's exact version), install nothing | apt's NVIDIA candidate would update the driver |
 | Phase 4: GStreamer + webrtcbin with the leased encoder | In a stream unit separate from Chromium, with damage-gated capture and backpressure before the encoder | §2.4, §9 |
 | Phase 5: netns + nftables | Plus its own resolver, the host's addresses denied (fail closed), allow-listed `/run`, three users | Spike security review (§9) |
-| Performance targets | Kept until the tuned P0 and P1 runs are in | P0 typing p95 is 60–68 ms with a GPU encoder (target ≤ 50 ms, missed) and 60 ms CPU-only (target ≤ 80 ms, met); scroll p95 is about 100 ms. Causes and the tuning list: §2.4 |
+| Performance targets | Kept; P1 decides | P0 loopback, typing p95: 50 ms with NVENC fed BGRx (target ≤ 50 ms, met at the limit), 54–55 ms with VA-API, 60–62 ms CPU-only (target ≤ 80 ms, met); scroll p95 51–86 ms across runs. §2.4 |
 | Capture | Gated on XDamage; required, not optional | Without gating the stream unit spent 4.9 % of a core idle; with it, 1 % (§2.4) |
 | Xvfb + GPU drawing (decision in §1) | Xvfb + software drawing, the GPU leased for encoding; GPU drawing returns only with zero-copy (cage, dmabuf) | Software drawing beat ANGLE on Vulkan in Xvfb on both GPUs: lower latency and about half the browser unit's CPU. The GPU path copies every frame back into Xvfb, from the NVIDIA card over PCIe (§2.4) |
-| Encoder choice | The broker prefers NVENC, then VA-API, then x264 | NVENC beat VA-API whether or not VA-API shared the drawing GPU (§2.4) |
+| Encoder choice | The broker prefers NVENC, then VA-API, then x264, and a GPU encoder never gets a CPU colour conversion in front of it | NVENC beat VA-API; VA-API slows down when it shares the drawing GPU; a CPU conversion cost ~25 ms on the first frame after idle (§2.4) |
 | Hardware module (phase 1) | Detects a driver and library version mismatch and reports the device as unavailable until reboot; the broker skips it | Unattended upgrades left the NVIDIA kernel module and libraries at different versions (§2.2) |
 | Open decisions | Answered in §1 | Maintainer, 2026-12-05 |
 
@@ -609,10 +665,11 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | NVIDIA drawing inside a unit | Done: after the reboot (module and libraries both 595.112.07) Chrome draws on the NVIDIA card inside the hardened unit and the sandbox check passes; it costs more than software drawing (§2.2, §2.4). Before the reboot, unattended upgrades had left the module at 595.99.02 and the libraries at 595.112.07 | Phase 1: the hardware module detects a version mismatch and reports the device as unavailable until reboot; the broker skips it | 1 (probe) |
 | NVIDIA utilisation | Done: one 1080p60 session at 6 Mbit/s used 3–9 % of the encoder and 1–11 % of the GPU (§2.4) | Resource Monitor shows it | 2 |
 | Capture gating | The spike's earlier valve sat after capture: ~24 % of a core over a mostly idle typing run, 4.9 % in an idle S1. With `--gate-capture` S1 shows about 1 % per unit and 0 fps (§2.4) | Build gating into the product: grab only on XDamage, only damaged rectangles | 4 |
-| x264 keyframe on resume | At 60 fps with gated capture, x264 encodes (~50 % of a core) but almost no frames reach the viewer (S2 lost 195–198 of 200): the forced IDR after a pause arrives late with intra-refresh and the keyint limits. x264 at 30 fps works | Force a real IDR at once on resume (x264 without intra-refresh, or keyint min 1); rerun x264 · 60 S2–S4 | 0 (rerun), 4 |
-| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on both GPUs in Xvfb; VA-API was as slow on a free Intel GPU as on the drawing GPU (§2.4) | MVP: software drawing + NVENC (best measured, two runs). Compare zero-copy (cage, dmabuf) for GPU drawing later | 4 |
+| x264 keyframe on resume | Done: with `intra-refresh=false`, x264 · 60 lost none of 200 typing probes (typing 47 / 62 ms, scroll 51 / 53, video 51 / 68; §2.4) | Use real IDRs in the product | 4 |
+| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on both GPUs in Xvfb. VA-API's capture-to-encoded step took 53–56 ms sharing the drawing GPU and 14 ms with the GPU free (§2.4) | MVP: software drawing + NVENC fed BGRx. Compare zero-copy (cage, dmabuf) for GPU drawing later; then the encoder goes on another GPU | 4 |
 | Client device | The P0 client is headless Chrome with software decode, on the same server | Re-measure with a real client device (P1) | 0 |
-| VA-API one-frame delay | 20 ms capture → encoded against 3.2 ms per frame; as slow on a free GPU (§2.4), so the queue is the cause | `target-usage`, `ref-frames=1`, queue or async depth; compare the NVENC and x264 rows | 0 (rerun), 4 |
+| VA-API first frame after idle | Done for phase 0: the encoder takes 4 ms per frame live; the first frame after idle takes ~20 ms (upload, GPU waking), 13–14 ms while scrolling; tuning settings changed little (§2.4) | Try uploading through DMA-BUF instead of a CPU copy | 4 |
+| CPU clocks after idle | At 800 MHz after a pause, Chrome's paint took 9 ms against 3 ms with a core kept busy (typing 38 / 50 ms against 26 / 33 with the viewer on the same CPU) | Measure on P1 first; if it matters, a per-session power hint while the window has focus is an administrator setting, never a default | 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
