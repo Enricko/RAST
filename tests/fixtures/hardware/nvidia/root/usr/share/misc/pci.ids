@@ -1,0 +1,7 @@
+# fixture subset of pci.ids
+8086  Intel Corporation
+	3e9b  CoffeeLake-H GT2 [UHD Graphics 630]
+	a352  Cannon Lake PCH SATA AHCI Controller
+10de  NVIDIA Corporation
+	2191  TU116M [GeForce GTX 1660 Ti Mobile]
+C 00  Unclassified device

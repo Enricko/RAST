@@ -1,0 +1,21 @@
+{
+  "version": "1.28.2",
+  "nvml": null,
+  "v4l2": null,
+  "units": {
+    "software cpu x264enc": {
+      "exit": 0,
+      "bytes": 321561,
+      "header": true,
+      "ms": 668,
+      "stderr": ""
+    },
+    "software cpu openh264dec": {
+      "exit": 0,
+      "bytes": 0,
+      "header": false,
+      "ms": 1040,
+      "stderr": ""
+    }
+  }
+}

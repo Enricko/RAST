@@ -102,6 +102,12 @@ enum Command {
     /// Internal: privileged administrative worker (Docker operations)
     #[command(hide = true)]
     Worker,
+    /// Hardware detection (no server needed)
+    #[command(hide = true)]
+    Hardware {
+        #[command(subcommand)]
+        cmd: HardwareCommand,
+    },
     /// The Terminal app: administrators' shells on this server
     Terminal {
         #[command(subcommand)]
@@ -146,6 +152,12 @@ enum TerminalCommand {
     /// Internal: the root helper run by rast-terminal.service
     #[command(hide = true)]
     Helper,
+}
+
+#[derive(Subcommand, Debug)]
+enum HardwareCommand {
+    /// Print what is read from /sys and /proc as JSON
+    Inventory,
 }
 
 #[derive(Subcommand, Debug)]
@@ -437,6 +449,7 @@ async fn run(
     match command {
         Command::Serve { bind } => serve(config_path, log_level, bind).await,
         Command::Package { cmd } => package_command(cmd),
+        Command::Hardware { cmd } => hardware_command(cmd),
         Command::Catalog { cmd } => catalog_command(cmd),
         Command::Version => {
             // Render once and tolerate a closed stdout: release pipelines and
@@ -540,6 +553,7 @@ async fn run(
                 Command::Serve { .. }
                 | Command::Version
                 | Command::Package { .. }
+                | Command::Hardware { .. }
                 | Command::Catalog { .. } => unreachable!(),
             }
         }
@@ -578,6 +592,17 @@ async fn terminal_command(
         Err(line) => println!("terminal: {line}"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use rast::hardware::{detect::Inventory, Memory};
+    match cmd {
+        HardwareCommand::Inventory => {
+            let inventory = Inventory::read(std::path::Path::new("/"), Memory::system());
+            println!("{}", serde_json::to_string_pretty(&inventory)?);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn package_command(cmd: PackageCommand) -> Result<ExitCode, Box<dyn std::error::Error>> {

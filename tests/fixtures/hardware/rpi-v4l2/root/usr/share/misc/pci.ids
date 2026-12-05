@@ -1,0 +1,4 @@
+# fixture subset of pci.ids
+1106  VIA Technologies, Inc.
+	3483  VL805/806 xHCI USB 3.0 Controller
+C 00  Unclassified device

@@ -1,0 +1,10 @@
+Model: 		 NVIDIA GeForce GTX 1660 Ti
+IRQ:   		 155
+Video BIOS: 	 90.16.25.40.6a
+Bus Type: 	 PCI
+DMA Size: 	 47 bits
+DMA Mask: 	 0x7fffffffffff
+Bus Location: 	 0000:01:00.0
+Device Minor: 	 0
+GPU Firmware: 	 N/A
+GPU Excluded:	 No
