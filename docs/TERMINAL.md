@@ -85,6 +85,43 @@ owner first. A helper started before this existed refuses `run`; restart it
 once (`sudo systemctl restart rast-terminal.service`, which ends open
 shells).
 
+## Hardware probe
+
+The helper also confirms the server's video codecs for the hardware report
+([API.md](API.md#hardware-admin)). RAST sends `{"op":"hardware","action":{"do":"probe"}}`;
+the request takes no other field, so nothing from the web server chooses a
+device, path or command. Only the root helper answers it; sandbox helpers
+refuse it.
+
+The helper opens no device and loads no vendor library itself. It runs each
+test encode or decode (GStreamer's `gst-launch-1.0`), and the NVML and V4L2
+queries, in a locked transient unit named `rast-hwprobe-<scan>-<nn>`, started
+with `systemd-run`:
+
+- a dynamic user, not root;
+- no network (`PrivateNetwork`, `IPAddressDeny=any`, Unix sockets only);
+- `PrivateDevices`, with only the tested device node bound in;
+- limits on memory, tasks and CPU weight, and a runtime limit of 15 seconds
+  per test (10 for the queries).
+
+A probe has a 120 second budget and at most 48 units. What the budget does
+not reach is reported as `skipped`. One probe runs at a time.
+
+Status shows `"hardware": 1` once the helper serves this op. `rast terminal
+status` and `rast doctor` then say "confirms video codecs"; otherwise the
+line says "video codec checks after `sudo systemctl restart
+rast-terminal.service`".
+
+Updating RAST does not restart the helper. A helper started before this
+existed has no `hardware` in its status, and the hardware report shows
+`helper-old` until it is restarted:
+
+```
+sudo systemctl restart rast-terminal.service
+```
+
+The restart ends every open root shell.
+
 For development, `RAST_TERMINAL_SOCKET` moves the socket and
 `RAST_TERMINAL_PEER_USER` names the account allowed to connect (the helper's
 shells then run as whoever starts it).

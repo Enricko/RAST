@@ -872,8 +872,7 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 
 ## 15. Phase 1 plan: hardware detection
 
-Status: planned 2026-12-05 on branch `feat/hardware-detection`; nothing
-built yet. Phase 1 adds no host API and no UI. It gives administrators an
+Status: built on branch `feat/hardware-detection`; tasks 1–11 done. Phase 1 adds no host API and no UI. It gives administrators an
 API that lists the CPU, memory, GPUs, accelerators, V4L2 devices and disks,
 and the video codecs each device confirmed with a one-second test encode.
 
@@ -1320,6 +1319,12 @@ ui-builder task. Each task ends with `cargo fmt --all -- --check`,
 | 11 | API routes, reserved segment, audit | `src/api/{hardware,mod}.rs`, `src/packages/manifest.rs` | `tests/api_e2e.rs::hardware_is_for_administrators_and_rescan_needs_csrf` (sets `RAST_TERMINAL_SOCKET` to the same absent path as the terminal test); the manifest test refuses `/api/hardware` | 10 |
 | 12 | Docs | `docs/API.md`, `docs/TERMINAL.md`, `docs/ARCHITECTURE.md` (code map), `CHANGELOG.md` (`[Unreleased]` → Added), this section's status | Coordinator review | 11 |
 | 13 | Live check on this server | — (coordinator) | §15.11 matches. `sudo /usr/local/bin/rast hardware probe` after a deploy; `GET /api/hardware` only after the helper restart, with the maintainer's OK | 12 |
+
+The code differs from the plan in three places, and the code is the
+reference. `HardwareAction::Probe {}` keeps the wire form `{"do":"probe"}`.
+A helper failure reports as `failed` and is not cached; only `done` and
+`no-tool` probes are stored. Rescan answers right after queueing the scan,
+with `scanning: true`.
 
 ### 15.11 Live check on this server
 

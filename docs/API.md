@@ -278,6 +278,83 @@ detaches — the shell keeps running. A new shell is audited as `terminal.open`
 (detail `root` or `sandbox`). A new sandbox shell is refused while the image
 is not built yet or the home folder is over its quota.
 
+## Hardware (admin)
+
+The server's CPU, memory, GPUs, accelerators, V4L2 devices and disks, and the
+video codecs that test encodes confirmed ([TERMINAL.md](TERMINAL.md#hardware-probe)).
+Administrators only: without a session both routes answer 401, and other
+accounts get 403. Serial numbers and GPU UUIDs are never read.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/hardware` | the report below; answers at once, also while a scan runs (`scanning: true`) |
+| POST | `/api/hardware/rescan` | CSRF token required; starts a scan that ignores the stored probe and answers the report right away with `scanning: true`; a scan that already runs is joined (audited `hardware.rescan`) |
+
+Response (camelCase; trimmed):
+
+```json
+{
+  "scannedAt": 1796471980000,
+  "scanning": false,
+  "cpu": {"model": "…", "vendor": "…", "architecture": "x86_64", "sockets": 1,
+          "cores": 8, "threads": 16, "flags": {"avx2": true, "avx512": false, "aes": true}},
+  "memory": {"totalBytes": 33500000000, "swapTotalBytes": 0},
+  "gpus": [{"pciAddress": "0000:00:02.0", "vendor": "…", "name": "…", "driver": "i915",
+            "bootVga": true, "card": "card1", "renderNode": "renderD128",
+            "available": true, "problem": null, "nvidia": null}],
+  "accelerators": [{"node": "accel0", "pciAddress": "…", "driver": "…"}],
+  "v4l2": [{"node": "video0", "name": "…", "driver": "uvcvideo", "camera": true,
+            "m2m": null, "encodes": null, "decodes": null}],
+  "disks": [{"name": "nvme0n1", "kind": "nvme", "transport": "nvme",
+             "model": "…", "sizeBytes": 1000204886016, "removable": false}],
+  "video": [{"device": "cpu", "pciAddress": null, "api": "software", "codec": "h264",
+             "direction": "encode", "element": "x264enc", "confirmed": true,
+             "failure": null, "error": null, "hint": null, "ms": 600, "bytes": 321561}],
+  "summary": {"h264Encoders": [{"api": "software", "device": "cpu", "element": "x264enc"}]},
+  "probe": {"state": "done", "message": null, "fromCache": false,
+            "tools": {"gstreamer": "1.28.2"}, "tests": 1, "confirmed": 1,
+            "units": 3, "skipped": 0, "startedAt": 1796471900000, "finishedAt": 1796471980000}
+}
+```
+
+- `scannedAt` is empty (`null`) until the first scan ends.
+- The inventory (`cpu`, `memory`, `gpus`, `accelerators`, `v4l2`, `disks`) is
+  read from `/sys` and `/proc` and is present in every state. `disks[].kind`
+  is `nvme`, `ssd` or `hdd`; `transport` is `usb`, `sata`, `nvme`, `mmc`,
+  `virtio` or `other`.
+- A GPU with the NVIDIA driver carries `nvidia`: the kernel module and
+  library versions, `mismatch` (the loaded module and a library differ),
+  `deviceMinor` and `nvml` (from the probe: name, driver and CUDA versions,
+  memory, encoder sessions and capacity, or an `error`).
+- V4L2 nodes driven by `uvcvideo` are cameras: listed, never opened. For
+  the others `m2m`, `encodes` and `decodes` fill in once the probe has looked.
+- `video[]` has one entry per test. `api` is `nvenc`, `vaapi`, `v4l2` or
+  `software`; `codec` is `h264`, `hevc` or `av1`; `direction` is `encode` or
+  `decode`. A test that did not confirm names its `failure`
+  (`missing-element`, `failed`, `no-output`, `timeout`, `no-device`,
+  `driver-mismatch`, `skipped`) with an `error` and, when RAST knows which
+  userspace is missing, a `hint`.
+- `summary.h264Encoders` lists the confirmed H.264 encoders in this order:
+  NVENC, VA-API, V4L2 M2M, software.
+- `probe.state` is one of:
+
+| State | Meaning |
+| --- | --- |
+| `waiting` | no scan has finished yet (RAST starts the first one 20 seconds after it starts) |
+| `done` | the root helper ran the test encodes (`probe.fromCache` is true when the stored probe of the same hardware and drivers was reused) |
+| `no-tool` | the helper answered, but no encoder tool is installed (`gstreamer1.0-tools`); nothing is confirmed |
+| `helper-off` | the root helper is off; `probe.message` names `sudo rast terminal enable` |
+| `helper-old` | the helper runs from before this API; `probe.message` asks for a restart of `rast-terminal.service` (open root shells end) |
+| `failed` | the helper did not answer, refused, or its probe did not finish; `probe.message` says why |
+
+Only `done` and `no-tool` probes are stored (in settings, with a fingerprint of
+the hardware, drivers and codec libraries). A `failed` probe is tried again by
+the next scan. Rescan always asks the helper again.
+
+Live updates: the `hardware.changed` event (administrators only) with
+`{scanning}` fires when a scan starts and when it ends. Read
+`GET /api/hardware` again when it arrives.
+
 ## RAST AI (app id `agent`)
 
 RAST AI is an App Center app package; its source, API reference and
@@ -646,7 +723,7 @@ never appear in the event URL.
 Event kinds include `monitor`, `file.changed`, `file.quota`, `files.resync`,
 `job.*`, `app.changed`, `app.logs`, `docker.changed`, `backup.changed`,
 `audit.created`, `user.changed`, `settings.changed`, `appearance.changed`,
-`package.changed`, `package.catalog`, `ai.delta`, `ai.message`,
+`package.changed`, `package.catalog`, `hardware.changed`, `ai.delta`, `ai.message`,
 `ai.conversation`, `ai.config`.
 
 ## Conventions for implementers
