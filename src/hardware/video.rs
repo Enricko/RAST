@@ -349,7 +349,7 @@ pub fn valid_node(path: &str) -> bool {
 }
 
 /// A unit's name: `rast-hwprobe-<scan>-<nn>`.
-fn valid_unit_name(name: &str) -> bool {
+pub(crate) fn valid_unit_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("rast-hwprobe-") else {
         return false;
     };

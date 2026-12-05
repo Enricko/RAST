@@ -504,15 +504,46 @@ pub fn v4l2_report(names: &[String]) -> V4l2Answer {
 
 /// The commands run only inside a probe unit: the process's cgroup names
 /// one. Anything else is refused.
+///
+/// This guards only against misuse (running the command by hand); it is not
+/// a security boundary, since a process can start a unit of that name
+/// itself.
 pub fn in_probe_unit() -> bool {
     fs::read_to_string("/proc/self/cgroup")
-        .map(|s| s.lines().any(|l| l.contains("/rast-hwprobe-")))
+        .map(|s| s.lines().any(probe_unit_line))
         .unwrap_or(false)
+}
+
+/// Exactly `0::/system.slice/rast-hwprobe-<scan>-<nn>.service`.
+fn probe_unit_line(line: &str) -> bool {
+    line.strip_prefix("0::/system.slice/")
+        .and_then(|rest| rest.strip_suffix(".service"))
+        .is_some_and(super::video::valid_unit_name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_probe_unit_cgroup_line_matches() {
+        let good = "0::/system.slice/rast-hwprobe-69322e1a1b2c0102-03.service";
+        assert!(probe_unit_line(good));
+        for bad in [
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/rast-hwprobe-1-01.service",
+            "0::/user.slice/user-1000.slice/user@1000.service",
+            "0::/system.slice/rast-hwprobe-1-01.service/extra",
+            "0::/system.slice/x/rast-hwprobe-1-01.service",
+            "1::/system.slice/rast-hwprobe-1-01.service",
+            "0::/system.slice/rast-hwprobe-1-1.service",
+            "0::/system.slice/rast-hwprobe--01.service",
+            "0::/system.slice/rast-hwprobe-1-01.scope",
+            "0::/rast-hwprobe-1-01.service",
+            "",
+        ] {
+            assert!(!probe_unit_line(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn missing_nvml_reads_as_not_installed() {

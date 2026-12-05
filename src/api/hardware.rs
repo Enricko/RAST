@@ -29,7 +29,7 @@ async fn get_hardware(State(state): State<AppState>, _admin: AdminUser) -> Json<
 /// (unless one runs) and answers the report with `scanning: true`. The
 /// protected router's middleware checks the CSRF token.
 async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -> Json<Value> {
-    state.hardware.rescan();
+    let started = state.hardware.rescan();
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -37,6 +37,11 @@ async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -
             .actor(&admin.0)
             .ip(ip.as_string())
             .object("hardware", "server")
+            .detail(if started {
+                "started a scan"
+            } else {
+                "joined a running scan"
+            })
             .success(),
     )
     .await;

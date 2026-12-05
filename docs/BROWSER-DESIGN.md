@@ -1084,8 +1084,10 @@ the driver offers no such encoder on that device.
 
 ### 15.6 NVML and V4L2 in units
 
-Up to two more units per probe run RAST's own binary:
-`/usr/local/bin/rast` when it exists, else the helper's own path. They
+Up to two more units per probe run RAST's own binary: the helper's own
+file (`/proc/self/exe`; after a deploy replaced it in place, the file now
+at that path), checked on every probe to be root-owned and not writable by
+group or others, with every parent folder the same. They
 have the test unit's properties, with `RuntimeMaxSec=10`, `MemoryMax=256M`
 and `TasksMax=32`. Each prints one JSON object.
 

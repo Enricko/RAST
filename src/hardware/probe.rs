@@ -33,6 +33,8 @@ pub const BUDGET: Duration = Duration::from_secs(120);
 pub const MAX_UNITS: usize = 48;
 /// The helper waits this long for `systemd-run`, then stops the unit.
 pub const UNIT_WAIT: Duration = Duration::from_secs(20);
+/// `systemctl stop` gets this long before it is killed.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const NO_TOOL: &str = "unconfirmed: no encoder tool installed (gstreamer1.0-tools)";
 
@@ -174,8 +176,23 @@ fn binary_ok(uid: u32, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Every folder above the binary: the (uid, mode) pairs from the binary's
+/// parent up to `/` must all pass [`binary_ok`], or a user could swap the
+/// binary by renaming a folder.
+fn parents_ok(chain: &[(u32, u32)]) -> Result<(), String> {
+    for &(uid, mode) in chain {
+        if uid != 0 {
+            return Err("a folder above RAST's binary is not owned by root".to_string());
+        }
+        if mode & 0o022 != 0 {
+            return Err("a folder above RAST's binary is writable by group or others".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// `/proc/self/exe`'s target, when it is a regular file owned by root and
-/// not writable by group or others. The units that run RAST's own binary
+/// not writable by group or others, in folders that are too. The units that run RAST's own binary
 /// use this path; anything else is refused.
 ///
 /// A deploy replaces `/usr/local/bin/rast` while the root helper keeps
@@ -205,6 +222,14 @@ pub(crate) fn checked_binary(path: &Path) -> Result<PathBuf, String> {
         return Err("RAST's binary is not a regular file".to_string());
     }
     binary_ok(meta.uid(), meta.mode())?;
+    let real = fs::canonicalize(path).map_err(|_| "RAST's binary is missing".to_string())?;
+    let mut chain = Vec::new();
+    for dir in real.ancestors().skip(1) {
+        let meta = fs::metadata(dir)
+            .map_err(|_| "a folder above RAST's binary is unreadable".to_string())?;
+        chain.push((meta.uid(), meta.mode()));
+    }
+    parents_ok(&chain)?;
     Ok(path.to_path_buf())
 }
 
@@ -265,12 +290,24 @@ fn stop_unit(name: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = Command::new(SYSTEMCTL)
+    let spawned = Command::new(SYSTEMCTL)
         .args(["stop", &format!("{name}.service")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn();
+    if let Ok(mut child) = spawned {
+        // A stalled systemd must not hang the probe.
+        let began = Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if began.elapsed() >= STOP_WAIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Runner for SystemdRunner {
@@ -371,6 +408,60 @@ pub struct Answer {
     pub skipped: u32,
 }
 
+/// A name part that two probes never share, even in the same second: the
+/// second, the pid and a counter, in fixed-width hex (14 characters, within
+/// `valid_unit_name`'s 16).
+fn scan_id(started_ms: u64) -> String {
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "{:08x}{:04x}{:02x}",
+        (started_ms / 1000) & 0xffff_ffff,
+        std::process::id() & 0xffff,
+        n & 0xff
+    )
+}
+
+/// A string from inside a unit: no control characters, at most
+/// `ERROR_CAP` characters.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(video::ERROR_CAP)
+        .collect()
+}
+
+fn clean_opt(text: &mut Option<String>) {
+    if let Some(t) = text {
+        *t = clean(t);
+    }
+}
+
+fn clean_nvml(mut report: NvmlReport) -> NvmlReport {
+    clean_opt(&mut report.driver_version);
+    clean_opt(&mut report.nvml_version);
+    clean_opt(&mut report.cuda_version);
+    clean_opt(&mut report.error);
+    report.gpus.truncate(32);
+    for gpu in &mut report.gpus {
+        clean_opt(&mut gpu.pci_address);
+        clean_opt(&mut gpu.name);
+    }
+    report
+}
+
+fn clean_v4l2(mut nodes: Vec<V4l2Info>) -> Vec<V4l2Info> {
+    nodes.truncate(32);
+    for info in &mut nodes {
+        info.node = clean(&info.node);
+        clean_opt(&mut info.card);
+        clean_opt(&mut info.driver);
+        info.encodes = info.encodes.iter().take(32).map(|c| clean(c)).collect();
+        info.decodes = info.decodes.iter().take(32).map(|c| clean(c)).collect();
+    }
+    nodes
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -458,7 +549,7 @@ pub struct Prober {
     root: PathBuf,
     runner: Box<dyn Runner>,
     dev: DevCheck,
-    own: Result<PathBuf, String>,
+    own: Box<dyn Fn() -> Result<PathBuf, String> + Send + Sync>,
     budget_ms: u64,
     max_units: usize,
     gate: Gate,
@@ -469,17 +560,19 @@ struct Session {
     scan: String,
     units: usize,
     spent_ms: u64,
+    /// RAST's own binary, checked at the start of this probe.
+    own: Result<PathBuf, String>,
 }
 
 impl Prober {
     /// The production prober: root `/`, `systemd-run`, real device checks
     /// and `/proc/self/exe` as RAST's own binary.
     pub fn system() -> Self {
-        Self::new(
+        Self::with_own(
             PathBuf::from("/"),
             Box::new(SystemdRunner),
             DevCheck::Real,
-            own_binary(),
+            Box::new(own_binary),
         )
     }
 
@@ -488,6 +581,17 @@ impl Prober {
         runner: Box<dyn Runner>,
         dev: DevCheck,
         own: Result<PathBuf, String>,
+    ) -> Self {
+        Self::with_own(root, runner, dev, Box::new(move || own.clone()))
+    }
+
+    /// `own` runs at the start of every probe, so a binary swapped while
+    /// the helper runs is checked again.
+    fn with_own(
+        root: PathBuf,
+        runner: Box<dyn Runner>,
+        dev: DevCheck,
+        own: Box<dyn Fn() -> Result<PathBuf, String> + Send + Sync>,
     ) -> Self {
         Self {
             root,
@@ -537,7 +641,9 @@ impl Prober {
         session: &mut Session,
         build: impl FnOnce(String) -> Unit,
     ) -> Option<UnitOutput> {
-        if session.units >= self.max_units || session.spent_ms >= self.budget_ms {
+        let wait = UNIT_WAIT.as_millis() as u64;
+        if session.units >= self.max_units || session.spent_ms.saturating_add(wait) > self.budget_ms
+        {
             return None;
         }
         session.units += 1;
@@ -563,9 +669,10 @@ impl Prober {
         let began = Instant::now();
         let inv = Inventory::read(&self.root, Memory::default());
         let mut session = Session {
-            scan: format!("{:x}", started / 1000),
+            scan: scan_id(started),
             units: 0,
             spent_ms: 0,
+            own: (self.own)(),
         };
         let mut answer = Answer::empty("done", None, started);
 
@@ -649,7 +756,7 @@ impl Prober {
         if gpus.is_empty() {
             return None;
         }
-        let exe = match &self.own {
+        let exe = match &session.own {
             Ok(exe) => exe.clone(),
             Err(e) => return Some(NvmlReport::failed(e.clone())),
         };
@@ -678,7 +785,7 @@ impl Prober {
             ));
         }
         match serde_json::from_slice::<NvmlReport>(&out.head) {
-            Ok(report) if report.format == INSPECT_FORMAT => Some(report),
+            Ok(report) if report.format == INSPECT_FORMAT => Some(clean_nvml(report)),
             _ => Some(NvmlReport::failed(
                 "the NVML unit gave an unreadable answer",
             )),
@@ -697,7 +804,7 @@ impl Prober {
         if nodes.is_empty() {
             return Vec::new();
         }
-        let Ok(exe) = &self.own else {
+        let Ok(exe) = session.own.clone() else {
             return Vec::new();
         };
         let names: Vec<String> = nodes
@@ -707,13 +814,13 @@ impl Prober {
         let out = self.exec(session, |name| {
             let mut args = vec!["v4l2"];
             args.extend(names.iter().map(String::as_str));
-            self.inspect_unit(name, "v4l2", nodes, Some(video::Group::Video), &args, exe)
+            self.inspect_unit(name, "v4l2", nodes, Some(video::Group::Video), &args, &exe)
         });
         match out {
             Some(out) if out.exit == Some(0) => serde_json::from_slice::<V4l2Answer>(&out.head)
                 .ok()
                 .filter(|a| a.format == INSPECT_FORMAT)
-                .map(|a| a.nodes)
+                .map(|a| clean_v4l2(a.nodes))
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -1079,10 +1186,10 @@ mod tests {
 
     #[test]
     fn budget_skips_the_rest() {
-        // Every unit reports 50 s: version and NVML spend 100 s, one test
-        // takes the budget past 120 s, the rest are skipped.
+        // Every unit reports 40 s: version and NVML spend 80 s, one test
+        // fits (80 + 20 <= 120) and spends the budget, the rest are skipped.
         let mut fake = Fake::new("nvidia");
-        fake.extra_ms = 50_000;
+        fake.extra_ms = 40_000;
         let p = prober("nvidia", fake);
         let answer = p.run();
         assert_eq!(answer.units, 3);
@@ -1093,6 +1200,14 @@ mod tests {
             .iter()
             .all(|v| v.failure == Some(Failure::Skipped) && v.ms.is_none()));
         assert_eq!(answer.state, "done");
+
+        // A unit that would end past the budget is not started: two units
+        // of 51 s leave 18 s, less than UNIT_WAIT.
+        let mut fake = Fake::new("nvidia");
+        fake.extra_ms = 51_000;
+        let answer = prober("nvidia", fake).run();
+        assert_eq!(answer.units, 2);
+        assert_eq!(answer.skipped as usize, answer.video.len());
 
         // The unit cap cuts a chain in the middle: the test stays skipped.
         let mut p = prober("nvidia", Fake::new("nvidia"));
@@ -1118,6 +1233,52 @@ mod tests {
             | ((major as u64 & !0xfff) << 32)
             | (minor as u64 & 0xff)
             | ((minor as u64 & !0xff) << 12)
+    }
+
+    #[test]
+    fn unit_names_differ_within_one_second() {
+        let (a, b) = (scan_id(1_700_000_000_123), scan_id(1_700_000_000_456));
+        assert_ne!(a, b);
+        for scan in [&a, &b] {
+            let name = format!("rast-hwprobe-{scan}-01");
+            assert!(video::valid_unit_name(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn strings_from_units_are_cleaned() {
+        let long = "x".repeat(1000);
+        let dirty = format!("Card\u{1b}[31m\n{long}");
+        let report = clean_nvml(NvmlReport {
+            format: INSPECT_FORMAT,
+            driver_version: Some(dirty.clone()),
+            nvml_version: None,
+            cuda_version: None,
+            gpus: vec![super::super::inspect::NvmlGpu {
+                name: Some(dirty.clone()),
+                ..Default::default()
+            }],
+            error: Some(dirty.clone()),
+        });
+        for text in [
+            report.error.as_deref().unwrap(),
+            report.gpus[0].name.as_deref().unwrap(),
+            report.driver_version.as_deref().unwrap(),
+        ] {
+            assert!(text.starts_with("Card[31m"));
+            assert!(!text.chars().any(char::is_control));
+            assert_eq!(text.chars().count(), video::ERROR_CAP);
+        }
+        let nodes = clean_v4l2(vec![V4l2Info {
+            node: "/dev/video0".into(),
+            card: Some(dirty.clone()),
+            driver: Some(dirty),
+            encodes: vec!["H2\n64".into()],
+            ..Default::default()
+        }]);
+        assert_eq!(nodes[0].card.as_ref().unwrap().chars().count(), 240);
+        assert_eq!(nodes[0].driver.as_ref().unwrap().chars().count(), 240);
+        assert_eq!(nodes[0].encodes, vec!["H264".to_string()]);
     }
 
     #[test]
@@ -1192,6 +1353,12 @@ mod tests {
         assert!(binary_ok(0, 0o775).is_err());
         assert!(binary_ok(0, 0o757).is_err());
         assert!(binary_ok(1000, 0o755).is_err());
+        // Every folder above it too: root-owned, closed to group and others.
+        assert!(parents_ok(&[(0, 0o40755), (0, 0o40755)]).is_ok());
+        assert!(parents_ok(&[]).is_ok());
+        assert!(parents_ok(&[(0, 0o40755), (1000, 0o40755)]).is_err());
+        assert!(parents_ok(&[(0, 0o40775), (0, 0o40755)]).is_err());
+        assert!(parents_ok(&[(0, 0o40755), (0, 0o41777)]).is_err());
         let loose = dir.path().join("rast");
         fs::write(&loose, "").unwrap();
         fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
