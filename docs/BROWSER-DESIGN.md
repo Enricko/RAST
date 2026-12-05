@@ -391,9 +391,9 @@ TURN rows use a Cloudflare Realtime TURN key.
 | P1 home Wi-Fi (Tailscale direct) | W | 8–23 | typing 62 / 171, scroll 46 / 137, video 68 / 153 | 40 fps, 6.9 Mbit/s | typing 73 / 171, scroll 92 / 183, video 81 / 452 | 2-frame ack window: 335–1524 frames dropped per run, 0–4 window resets |
 | P1 | R | 6–26 | typing 97 / 212, scroll 156 / 253, video 147 / 213 | 42 fps, 7.6 Mbit/s | typing 113 / 215, scroll 105 / 180, video 117 / 196 | UDP host ↔ prflx over Tailscale; NACKs 60–113 per moving run; jitter buffer 40–46 ms (NVENC), 12–22 ms (x264) |
 | P1 | B0 | 8–1382 | typing 103 / 227, scroll 1467 / 3274, video 1221 / 2780 | 13 fps, 25.4 Mbit/s | — | JPEG floods the Wi-Fi: 25–29 Mbit/s, round trip up to 1.4 s |
-| P2 remote, Tailscale | W | pending | pending | pending | pending | pending |
-| P2 | R | pending | pending | pending | pending | pending |
-| P2 | B0 | pending | pending | pending | — | pending |
+| P2 phone hotspot (Tailscale direct) | W | 112–13 000 | typing 279 / 983, scroll 14 902 / 16 522, video 9227 / 12 078 | 2.6 fps, 0.6 Mbit/s | typing 280 / 645, scroll 1415 / 3214, video 6907 / 8929 | Collapsed: TCP queued seconds of video; 21–123 window resets per run |
+| P2 | R | 53–82 | typing 188 / 558, scroll 299 / 650, video 277 / 593 | 21 fps, 6.6 Mbit/s | typing 206 / 396, scroll 273 / 485, video 325 / 1149 | UDP host ↔ prflx over Tailscale; NACKs 332–4045 per run; jitter buffer 114–142 ms while moving |
+| P2 | B0 | 111–45 600 | typing 303 / 686; scroll and video: every probe lost | 0.4 fps | — | Collapsed |
 | P3 remote, Cloudflare Tunnel | W | pending | pending | pending | pending | pending |
 | P3 | F | pending | pending | pending | — | pending |
 | P3 | R, host + srflx | pending | pending | pending | pending | pending |
@@ -439,6 +439,29 @@ What P1 shows:
   8–23 ms round trip allow ~40 fps and dropped 335–1524 frames per run.
   Budget by time instead (§6).
 - **x264 is CPU-bound on the server**: W·x264 scroll 92 / 183 ms at 28 fps.
+
+**P2, phone hotspot.** The Mac on a phone's mobile data; Tailscale went
+direct (no relay), `tailscale ping` 43 ms. Same suite and settings as P1:
+fixed 6 Mbit/s CBR, no bitrate adaptation in the spike.
+
+- **W collapsed under motion.** Scroll and video fell 9–15 s behind at
+  2–4 fps and 0.6 Mbit/s; the viewer's ping over the same WebSocket took
+  8–13 s. TCP over the lossy mobile path slowed down, and the server kept
+  queueing: its send queue may hold 4 MB, and the 0.5 s ack timeout (added
+  after P1) reset the window 21–123 times per run, treating queued frames
+  as lost and sending more. On TCP a late ack means congestion, not loss.
+- **WebRTC degraded but kept going**: scroll 299 / 650 ms at 21 fps and
+  6.6 Mbit/s, video 277 / 593 ms, typing 188 / 558 ms. NACKs recovered
+  332–4045 lost packets per run; the jitter buffer grew to 114–142 ms.
+  So the path carried ~6 Mbit/s over UDP while TCP managed 0.6.
+- **The JPEG screencast collapsed**: every scroll and video probe lost.
+- **Requirements from P2:** bitrate adaptation on both transports (R:
+  transport-wide congestion control feeding the encoder's bitrate; W: step
+  down on rising ack delay or send-queue growth); a send queue of a frame or
+  two, not 4 MB; the ack timeout only when nothing is left in the send
+  queue; a lower start bitrate on unknown paths. With these, R should be
+  the default on mobile networks once ICE connects; W remains the first
+  frame and the fallback.
 
 **First suite run, three bugs found and fixed** (spike `2167604`; its numbers
 are left out):
@@ -579,10 +602,16 @@ Rules:
   (§2.4: 212 drops on loopback). The stream unit pauses capture while more
   than ~50 ms of frames are unacknowledged, and the window acks when a frame
   is decoded, not drawn.
-- **Ack timeout.** A frame unacknowledged for 0.5 s counts as lost; the
-  window resets and a keyframe follows, so a stuck client never stalls the
-  stream (§2.5). Budget the window by time: 2 frames capped W at ~40 fps
-  on Wi-Fi.
+- **Ack timeout.** A frame unacknowledged for 0.5 s counts as lost only
+  when the send queue is empty (the client holds it); the window resets and
+  a keyframe follows, so a stuck client never stalls the stream. While bytes
+  are still queued, a late ack means congestion: drop frames and lower the
+  bitrate instead (P2: resetting on queued frames built 8–13 s of delay).
+  Budget the window by time: 2 frames capped W at ~40 fps on Wi-Fi (§2.5).
+- **Bitrate adaptation on both transports.** W steps down on rising ack
+  delay or send-queue growth, with a send queue of one or two frames; R
+  feeds transport-wide congestion control (TWCC) into the encoder's bitrate.
+  Start lower on unknown paths. P2 ran a fixed 6 Mbit/s and W collapsed.
 - **WebRTC loss recovery** is required: NACK/RTX (`do-nack`), `rtcp-fb`
   `nack`, `nack pli`, `ccm fir`, and PLI/FIR reach the encoder as a
   keyframe request. Without it Wi-Fi loss froze R at 3–7 fps (§2.5).
@@ -734,6 +763,7 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | CPU clocks after idle | At 800 MHz after a pause, Chrome's paint took 9 ms against 3 ms with a core kept busy (typing 38 / 50 ms against 26 / 33 with the viewer on the same CPU) | Measure on P1 first; if it matters, a per-session power hint while the window has focus is an administrator setting, never a default | 4 |
 | Wi-Fi power saving and idle typing | P1 typing: network + Mac 46 / 163 ms against 13 / 94 ms while scrolling; the server's Wi-Fi has power saving on, its wired port is unplugged | Re-measure typing wired or with power saving off; try keeping the link warm for 1–2 s after input | 0 (rerun), 4 |
 | WebRTC jitter buffer | P1: 40–46 ms with NVENC, 12–22 ms with x264, with `jitterBufferTarget = 0` already set; Chrome follows the Wi-Fi jitter | Compare on a wired client and on P2; consider `playoutDelayHint` and smaller NVENC frame bursts (VBV) | 0 (rerun), 4 |
+| Bitrate adaptation | P2 (phone hotspot): with a fixed 6 Mbit/s, W fell 9–15 s behind and R held ~0.3 s with heavy NACK recovery (§2.5) | W: ack-delay and queue-based rate control, small send queue, ack timeout only on an empty queue. R: TWCC + a bandwidth estimator setting the encoder bitrate. Re-run P2 | 0 (rerun), 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
