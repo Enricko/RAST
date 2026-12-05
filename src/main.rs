@@ -1030,6 +1030,9 @@ async fn serve(
     // request), the firewall watch, certificate checks and block expiry.
     rast::security::load(&state.db).await;
     rast::security::spawn(state.clone());
+    // Hardware: the inventory at once, test encodes through the root helper
+    // shortly after (only when drivers or userspace changed).
+    rast::hardware::spawn(state.clone());
     let app = rast::api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {

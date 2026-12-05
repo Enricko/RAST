@@ -7,8 +7,23 @@
 //! without a root path: sysinfo reads `/proc/meminfo` itself, so tests pass
 //! the numbers in. Serial numbers and GPU UUIDs are never read out.
 
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+
+use crate::{
+    events::{EventBus, EventScope},
+    terminal::{TerminalClient, TerminalError, HARDWARE_VERSION},
+};
+
+use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
 
 pub mod detect;
 pub mod disks;
@@ -19,6 +34,16 @@ pub mod video;
 
 /// Raised when the probe's logic changes, so stored probes are not reused.
 pub const PROBE_FORMAT: u32 = 1;
+/// The `settings` row that keeps the last probe and its fingerprint.
+pub const SETTING_KEY: &str = "hardware.probe";
+/// The event that tells open pages to read `GET /api/hardware` again.
+pub const EVENT: &str = "hardware.changed";
+/// Test encodes start this long after RAST starts.
+pub const START_DELAY: Duration = Duration::from_secs(20);
+
+const HELPER_OFF: &str = "turn on the root helper: `sudo rast terminal enable`";
+const HELPER_OLD: &str =
+    "restart rast-terminal.service to confirm video codecs; open root shells end";
 
 /// Total memory and swap, in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +218,375 @@ pub struct UserspaceFile {
     pub mtime_secs: i64,
 }
 
+// ------------------------------------------------------------ service
+
+/// What a scan learned from the helper (or from the cache).
+#[derive(Debug, Clone)]
+struct ProbeView {
+    /// `waiting`, `done`, `helper-off`, `helper-old`, `no-tool`, `failed`.
+    state: String,
+    message: Option<String>,
+    from_cache: bool,
+    answer: Option<Arc<Answer>>,
+}
+
+impl ProbeView {
+    fn waiting() -> Self {
+        Self {
+            state: "waiting".into(),
+            message: None,
+            from_cache: false,
+            answer: None,
+        }
+    }
+
+    fn without_answer(state: &str, message: &str) -> Self {
+        Self {
+            state: state.into(),
+            message: Some(message.into()),
+            from_cache: false,
+            answer: None,
+        }
+    }
+}
+
+/// What `settings` keeps under [`SETTING_KEY`].
+#[derive(Debug, Serialize, Deserialize)]
+struct Stored {
+    fingerprint: String,
+    probe: Answer,
+}
+
+struct Shared {
+    inventory: Option<Arc<Inventory>>,
+    probe: ProbeView,
+    scanning: bool,
+    scanned_at: Option<i64>,
+    /// The last stored probe, so a scan reads the database once.
+    cache: Option<Arc<Stored>>,
+}
+
+/// The server's hardware: the inventory read from `/sys` and `/proc`, and the
+/// test encodes the root helper confirmed (`docs/BROWSER-DESIGN.md` §15.7).
+/// Held in `AppState`; [`spawn`] starts it in `rast serve`.
+pub struct Hardware {
+    db: SqlitePool,
+    events: EventBus,
+    root: PathBuf,
+    memory: Option<Memory>,
+    /// The helper to ask; the configured socket when `None`.
+    client: Option<TerminalClient>,
+    shared: Mutex<Shared>,
+}
+
+impl Hardware {
+    pub fn new(db: SqlitePool, events: EventBus) -> Arc<Self> {
+        Arc::new(Self::build(db, events, PathBuf::from("/"), None, None))
+    }
+
+    fn build(
+        db: SqlitePool,
+        events: EventBus,
+        root: PathBuf,
+        memory: Option<Memory>,
+        client: Option<TerminalClient>,
+    ) -> Self {
+        Self {
+            db,
+            events,
+            root,
+            memory,
+            client,
+            shared: Mutex::new(Shared {
+                inventory: None,
+                probe: ProbeView::waiting(),
+                scanning: false,
+                scanned_at: None,
+                cache: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn client(&self) -> TerminalClient {
+        self.client.clone().unwrap_or_default()
+    }
+
+    fn publish(&self, scanning: bool) {
+        self.events
+            .publish_scoped(EVENT, EventScope::Admin, json!({ "scanning": scanning }));
+    }
+
+    /// Reads the inventory (milliseconds, off the async threads).
+    async fn read_inventory(&self) -> Arc<Inventory> {
+        let root = self.root.clone();
+        let memory = self.memory;
+        let read = tokio::task::spawn_blocking(move || {
+            Inventory::read(&root, memory.unwrap_or_else(Memory::system))
+        })
+        .await;
+        let inventory = Arc::new(read.unwrap_or_else(|_| {
+            Inventory::read(std::path::Path::new("/nonexistent"), Memory::default())
+        }));
+        self.lock().inventory = Some(inventory.clone());
+        inventory
+    }
+
+    /// Marks a scan as running; `false` when one already runs.
+    fn begin(&self) -> bool {
+        {
+            let mut shared = self.lock();
+            if shared.scanning {
+                return false;
+            }
+            shared.scanning = true;
+        }
+        self.publish(true);
+        true
+    }
+
+    /// Reads the inventory now; the first read at start.
+    pub async fn refresh_inventory(&self) {
+        self.read_inventory().await;
+    }
+
+    /// A scan, unless one runs: read the inventory, reuse the stored probe
+    /// with the same fingerprint (unless `force`), else ask the helper.
+    /// Returns whether this call ran the scan.
+    pub async fn scan(&self, force: bool) -> bool {
+        if !self.begin() {
+            return false;
+        }
+        self.run_scan(force).await;
+        true
+    }
+
+    /// A forced scan in the background, unless one runs. The report that
+    /// follows says `scanning: true` either way.
+    pub fn rescan(self: &Arc<Self>) -> bool {
+        if !self.begin() {
+            return false;
+        }
+        let this = self.clone();
+        tokio::spawn(async move { this.run_scan(true).await });
+        true
+    }
+
+    async fn run_scan(&self, force: bool) {
+        let began = std::time::Instant::now();
+        let inventory = self.read_inventory().await;
+        let probe = self.probe(&inventory, force).await;
+        let state = probe.state.clone();
+        let from_cache = probe.from_cache;
+        {
+            let mut shared = self.lock();
+            shared.probe = probe;
+            shared.scanned_at = Some(crate::db::now_ms());
+            shared.scanning = false;
+        }
+        tracing::info!(
+            state = %state,
+            from_cache,
+            force,
+            ms = began.elapsed().as_millis() as u64,
+            "hardware scan finished"
+        );
+        self.publish(false);
+    }
+
+    async fn probe(&self, inventory: &Inventory, force: bool) -> ProbeView {
+        if !force {
+            if let Some(stored) = self.stored().await {
+                if stored.fingerprint == inventory.fingerprint
+                    && stored.probe.format == PROBE_FORMAT
+                {
+                    return ProbeView {
+                        state: stored.probe.state.clone(),
+                        message: stored.probe.message.clone(),
+                        from_cache: true,
+                        answer: Some(Arc::new(stored.probe.clone())),
+                    };
+                }
+            }
+        }
+        let client = self.client();
+        match client.status().await {
+            Err(TerminalError::Off) => return ProbeView::without_answer("helper-off", HELPER_OFF),
+            Err(_) => return ProbeView::without_answer("failed", "the root helper did not answer"),
+            Ok(status) => {
+                let serves = status["hardware"]
+                    .as_u64()
+                    .is_some_and(|v| v >= u64::from(HARDWARE_VERSION));
+                if !serves {
+                    return ProbeView::without_answer("helper-old", HELPER_OLD);
+                }
+            }
+        }
+        match client.hardware_probe().await {
+            Ok(answer) => {
+                // Only a finished probe is kept: a failed one is tried again.
+                if matches!(answer.state.as_str(), "done" | "no-tool") {
+                    self.store(Stored {
+                        fingerprint: inventory.fingerprint.clone(),
+                        probe: answer.clone(),
+                    })
+                    .await;
+                }
+                ProbeView {
+                    state: match answer.state.as_str() {
+                        "done" | "no-tool" => answer.state.clone(),
+                        _ => "failed".into(),
+                    },
+                    message: answer.message.clone(),
+                    from_cache: false,
+                    answer: Some(Arc::new(answer)),
+                }
+            }
+            Err(TerminalError::Off) => ProbeView::without_answer("helper-off", HELPER_OFF),
+            Err(TerminalError::Refused { message, .. }) => {
+                ProbeView::without_answer("failed", &message)
+            }
+            Err(TerminalError::Io(_)) => {
+                ProbeView::without_answer("failed", "the root helper did not answer the probe")
+            }
+        }
+    }
+
+    /// The stored probe: memory first, then the `settings` row.
+    async fn stored(&self) -> Option<Arc<Stored>> {
+        if let Some(cache) = self.lock().cache.clone() {
+            return Some(cache);
+        }
+        let raw = crate::db::get_setting(&self.db, SETTING_KEY).await?;
+        let stored: Arc<Stored> = Arc::new(serde_json::from_str(&raw).ok()?);
+        self.lock().cache = Some(stored.clone());
+        Some(stored)
+    }
+
+    async fn store(&self, stored: Stored) {
+        match serde_json::to_string(&stored) {
+            Ok(raw) => {
+                if crate::db::set_setting(&self.db, SETTING_KEY, &raw)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("could not keep the hardware probe");
+                }
+            }
+            Err(_) => tracing::warn!("could not write the hardware probe"),
+        }
+        self.lock().cache = Some(Arc::new(stored));
+    }
+
+    /// The report of §15.8. Never waits for a scan; before the first
+    /// inventory read ends it reads the inventory itself.
+    pub async fn report(&self) -> Value {
+        let known = self.lock().inventory.clone();
+        let inventory = match known {
+            Some(inventory) => inventory,
+            None => self.read_inventory().await,
+        };
+        let shared = self.lock();
+        build_report(
+            &inventory,
+            &shared.probe,
+            shared.scanning,
+            shared.scanned_at,
+        )
+    }
+}
+
+/// Reads the inventory at once and runs an unforced scan [`START_DELAY`]
+/// later, in the background (`rast serve` only: tests that build an
+/// `AppState` start no probe).
+pub fn spawn(state: crate::state::AppState) {
+    let hardware = state.hardware.clone();
+    tokio::spawn(async move {
+        hardware.refresh_inventory().await;
+        tokio::time::sleep(START_DELAY).await;
+        hardware.scan(false).await;
+    });
+}
+
+/// NVML's answer for the GPU at `pci_address`, in the report's shape.
+fn nvml_json(answer: &Answer, pci_address: &str) -> Option<Value> {
+    let report = answer.nvml.as_ref()?;
+    let gpu = report
+        .gpus
+        .iter()
+        .find(|g| g.pci_address.as_deref() == Some(pci_address));
+    Some(json!({
+        "name": gpu.and_then(|g| g.name.clone()),
+        "driverVersion": report.driver_version,
+        "cudaVersion": report.cuda_version,
+        "memoryTotalBytes": gpu.and_then(|g| g.memory_total_bytes),
+        "encoderSessions": gpu.and_then(|g| g.encoder_sessions),
+        "encoderCapacity": gpu.map(|g| json!(g.encoder_capacity)),
+        "error": if gpu.is_none() && report.error.is_none() {
+            Some("NVML does not list this card".to_string())
+        } else {
+            report.error.clone()
+        },
+    }))
+}
+
+fn build_report(
+    inventory: &Inventory,
+    probe: &ProbeView,
+    scanning: bool,
+    scanned_at: Option<i64>,
+) -> Value {
+    let mut gpus = inventory.gpus.clone();
+    let mut v4l2 = inventory.v4l2.clone();
+    let mut video = Value::Array(Vec::new());
+    let mut summary = video::Summary::default();
+    let mut details = json!({
+        "tools": {"gstreamer": null},
+        "tests": 0, "confirmed": 0, "units": 0, "skipped": 0,
+        "startedAt": null, "finishedAt": null,
+    });
+    if let Some(answer) = &probe.answer {
+        for gpu in &mut gpus {
+            if let Some(nvidia) = gpu.nvidia.as_mut() {
+                nvidia.nvml = nvml_json(answer, &gpu.pci_address);
+            }
+        }
+        merge_v4l2(&mut v4l2, &answer.v4l2);
+        summary = video::summary(&answer.video);
+        video = json!(answer.video);
+        details = json!({
+            "tools": answer.tools,
+            "tests": answer.video.len(),
+            "confirmed": answer.video.iter().filter(|v| v.confirmed).count(),
+            "units": answer.units,
+            "skipped": answer.skipped,
+            "startedAt": answer.started_at,
+            "finishedAt": answer.finished_at,
+        });
+    }
+    details["state"] = json!(probe.state);
+    details["message"] = json!(probe.message);
+    details["fromCache"] = json!(probe.from_cache);
+    json!({
+        "scannedAt": scanned_at,
+        "scanning": scanning,
+        "cpu": inventory.cpu,
+        "memory": inventory.memory,
+        "gpus": gpus,
+        "accelerators": inventory.accelerators,
+        "v4l2": v4l2,
+        "disks": inventory.disks,
+        "video": video,
+        "summary": summary,
+        "probe": details,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
     pub(crate) const CASES: [&str; 5] = ["no-gpu", "intel-igpu", "amd", "nvidia", "rpi-v4l2"];
@@ -227,6 +619,277 @@ mod tests {
         std::fs::symlink_metadata(path)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A helper on a temporary socket that answers `status` and `hardware`
+    /// like the real one: `version` is the status' `hardware` (none for an
+    /// older helper); `hold` keeps the probe's answer until notified.
+    struct FakeHelper {
+        socket: PathBuf,
+        probes: Arc<AtomicUsize>,
+        hold: Option<Arc<tokio::sync::Notify>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FakeHelper {
+        fn start(version: Option<u32>, hold: bool) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let socket = dir.path().join("h.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+            let probes = Arc::new(AtomicUsize::new(0));
+            let hold = hold.then(|| Arc::new(tokio::sync::Notify::new()));
+            let (count, gate) = (probes.clone(), hold.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let (count, gate) = (count.clone(), gate.clone());
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                        let (read, mut write) = stream.into_split();
+                        let mut line = String::new();
+                        if tokio::io::BufReader::new(read)
+                            .read_line(&mut line)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                        let answer = match request["op"].as_str() {
+                            Some("status") => {
+                                let mut status =
+                                    json!({"ok": true, "user": "root", "sessions": 0, "max": 8});
+                                if let Some(v) = version {
+                                    status["hardware"] = json!(v);
+                                }
+                                status
+                            }
+                            Some("hardware") => {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                if let Some(gate) = gate {
+                                    gate.notified().await;
+                                }
+                                fake_answer()
+                            }
+                            _ => {
+                                json!({"ok": false, "code": "invalid", "message": "malformed request"})
+                            }
+                        };
+                        let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                socket,
+                probes,
+                hold,
+                _dir: dir,
+            }
+        }
+
+        fn client(&self) -> TerminalClient {
+            TerminalClient::new(&self.socket)
+        }
+
+        fn probes(&self) -> usize {
+            self.probes.load(Ordering::SeqCst)
+        }
+    }
+
+    fn fake_answer() -> Value {
+        json!({
+            "ok": true, "format": PROBE_FORMAT, "state": "done", "message": null,
+            "startedAt": 1000, "finishedAt": 2000,
+            "tools": {"gstreamer": "1.28.2"},
+            "nvml": null, "v4l2": [],
+            "video": [{
+                "device": "cpu", "pciAddress": null, "api": "software", "codec": "h264",
+                "direction": "encode", "element": "x264enc", "confirmed": true,
+                "failure": null, "error": null, "hint": null, "ms": 600, "bytes": 321561
+            }],
+            "units": 3, "skipped": 0
+        })
+    }
+
+    struct Rig {
+        hardware: Arc<Hardware>,
+        events: EventBus,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn rig(case: &str, client: Option<TerminalClient>) -> Rig {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::db::connect(&dir.path().join("rast.db"), 1)
+            .await
+            .expect("database");
+        let events = EventBus::new();
+        let hardware = Arc::new(Hardware::build(
+            db,
+            events.clone(),
+            fixture_root(case),
+            Some(Memory {
+                total_bytes: 8 << 30,
+                swap_total_bytes: 0,
+            }),
+            Some(client.unwrap_or_else(|| TerminalClient::new("/nonexistent/helper.sock"))),
+        ));
+        Rig {
+            hardware,
+            events,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_off_reports_the_inventory() {
+        let rig = rig("nvidia", None).await;
+        let mut events = rig.events.subscribe();
+
+        // Before any scan: the inventory, probe waiting.
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "waiting");
+        assert_eq!(report["scanning"], false);
+        assert_eq!(report["gpus"].as_array().unwrap().len(), 2);
+
+        assert!(rig.hardware.scan(false).await);
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "helper-off");
+        assert!(report["probe"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sudo rast terminal enable"));
+        assert_eq!(report["video"], json!([]));
+        assert_eq!(report["summary"]["h264Encoders"], json!([]));
+        assert_eq!(report["cpu"]["architecture"], "x86_64");
+        assert_eq!(report["memory"]["totalBytes"], 8u64 << 30);
+        assert!(report["scannedAt"].is_i64());
+        assert_eq!(report["gpus"][1]["nvidia"]["nvml"], Value::Null);
+
+        // Pages hear that a scan started and ended, for administrators only.
+        let first = events.recv().await.unwrap();
+        let second = events.recv().await.unwrap();
+        for (event, scanning) in [(first, true), (second, false)] {
+            assert_eq!(event.kind, EVENT);
+            assert_eq!(event.scope, EventScope::Admin);
+            assert_eq!(event.data, json!({ "scanning": scanning }));
+        }
+    }
+
+    #[tokio::test]
+    async fn old_helper_asks_for_a_restart() {
+        let helper = FakeHelper::start(None, false);
+        let rig = rig("intel-igpu", Some(helper.client())).await;
+        rig.hardware.scan(false).await;
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "helper-old");
+        assert!(report["probe"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart rast-terminal.service"));
+        assert_eq!(helper.probes(), 0, "an old helper is never asked to probe");
+        assert_eq!(report["gpus"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_is_cached_by_fingerprint() {
+        let helper = FakeHelper::start(Some(HARDWARE_VERSION), false);
+        let rig = rig("intel-igpu", Some(helper.client())).await;
+        rig.hardware.scan(false).await;
+        assert_eq!(helper.probes(), 1);
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "done");
+        assert_eq!(report["probe"]["fromCache"], false);
+        assert_eq!(report["probe"]["tests"], 1);
+        assert_eq!(report["probe"]["confirmed"], 1);
+        assert_eq!(report["probe"]["tools"]["gstreamer"], "1.28.2");
+        assert_eq!(report["summary"]["h264Encoders"][0]["element"], "x264enc");
+
+        // The row is in `settings`; the same fingerprint reuses it.
+        let raw = crate::db::get_setting(&rig.hardware.db, SETTING_KEY)
+            .await
+            .expect("stored");
+        let fingerprint = rig
+            .hardware
+            .lock()
+            .inventory
+            .clone()
+            .unwrap()
+            .fingerprint
+            .clone();
+        assert!(raw.contains(&fingerprint), "the fingerprint is stored");
+        rig.hardware.scan(false).await;
+        assert_eq!(helper.probes(), 1, "same fingerprint: no new probe");
+        assert_eq!(rig.hardware.report().await["probe"]["fromCache"], true);
+
+        // A new process reads the row from the database.
+        let again = Arc::new(Hardware::build(
+            rig.hardware.db.clone(),
+            EventBus::new(),
+            fixture_root("intel-igpu"),
+            None,
+            Some(helper.client()),
+        ));
+        again.scan(false).await;
+        assert_eq!(helper.probes(), 1);
+        assert_eq!(again.report().await["probe"]["fromCache"], true);
+
+        // Other drivers: another fingerprint, a new probe.
+        let other = Arc::new(Hardware::build(
+            rig.hardware.db.clone(),
+            EventBus::new(),
+            fixture_root("amd"),
+            None,
+            Some(helper.client()),
+        ));
+        other.scan(false).await;
+        assert_eq!(helper.probes(), 2);
+        assert_eq!(other.report().await["probe"]["fromCache"], false);
+    }
+
+    #[tokio::test]
+    async fn rescan_ignores_the_cache() {
+        let helper = FakeHelper::start(Some(HARDWARE_VERSION), false);
+        let rig = rig("no-gpu", Some(helper.client())).await;
+        rig.hardware.scan(false).await;
+        rig.hardware.scan(false).await;
+        assert_eq!(helper.probes(), 1);
+        assert!(rig.hardware.scan(true).await);
+        assert_eq!(helper.probes(), 2);
+        assert_eq!(rig.hardware.report().await["probe"]["fromCache"], false);
+    }
+
+    #[tokio::test]
+    async fn one_scan_at_a_time() {
+        let helper = FakeHelper::start(Some(HARDWARE_VERSION), true);
+        let rig = rig("no-gpu", Some(helper.client())).await;
+        assert!(rig.hardware.rescan(), "the first Rescan starts a scan");
+        assert!(!rig.hardware.rescan(), "a second one joins it");
+        assert!(!rig.hardware.scan(false).await, "so does a start scan");
+        assert_eq!(rig.hardware.report().await["scanning"], true);
+        for _ in 0..100 {
+            if helper.probes() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(helper.probes(), 1);
+        helper.hold.as_ref().unwrap().notify_one();
+        for _ in 0..200 {
+            if rig.hardware.report().await["scanning"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let report = rig.hardware.report().await;
+        assert_eq!(report["scanning"], false);
+        assert_eq!(report["probe"]["state"], "done");
+        assert_eq!(helper.probes(), 1, "one probe for all the requests");
     }
 
     #[test]
