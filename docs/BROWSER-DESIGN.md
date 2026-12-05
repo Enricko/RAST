@@ -381,8 +381,9 @@ What the tuning round shows:
 
 GPU = the best P0 GPU config; CPU = d1 · x264. WebCodecs needs a secure
 context, so P1 and P2 use Chrome's "Insecure origins treated as secure" flag
-for the spike address on the Mac only. P3 runs behind Cloudflare Access; its
-TURN rows use a Cloudflare Realtime TURN key.
+for the spike address on the Mac only. P3 runs behind Cloudflare Access.
+The TURN rows need a Cloudflare Realtime TURN key; none was made, so they
+were not run.
 
 | Path | Transport | RTT ms | GPU: added p50 / p95 ms | GPU: scroll fps, Mbit/s | CPU: added p50 / p95 ms | Notes (ICE pair, edge) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -524,7 +525,7 @@ carry the 3 s ack-reset rule. p50 / p95 ms:
   end-to-end numbers come from the client and are unaffected.
 
 **P3, through the Cloudflare Tunnel with Access** (16:10–16:17 UTC,
-`bspike.lufria.tech`, suite `set=w`; the stream unit could reach only
+a spike hostname, suite `set=w`; the stream unit could reach only
 loopback). The Tunnel adds ~35–45 ms of round trip against P1, and W
 holds up: adaptive scroll 100 / 124 ms at 48 fps, video 95 / 115 ms at
 59 fps, typing 82 / 182 ms. Adaptive beat fixed here too (scroll 48 against
@@ -597,7 +598,7 @@ package proxy (`src/apphost/proxy.rs`) also drops `Upgrade` and
 | `rast.service` (unchanged) | RAST; proxies `/api/<prefix>/` to the package and passes its WebSockets through | `rast` | host | none | shared 1 G |
 | package server program | `rast-browser`: window API, sessions, signalling, CDP control, downloads and uploads through the host API | package user | host, through `rast.service` | none | inside `rast.service` |
 | browser unit, per session | Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | the leased render node | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
-| stream unit, per session | capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients), loopback, link-local and multicast denied | the leased encoder | `TasksMax=512`, `MemoryMax=2G` in the spike (never hit; §11) |
+| stream unit, per session | capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `TasksMax=512`, `MemoryMax=2G` in the spike (never hit; §11) |
 
 Between the units, all in a runtime folder only the session's users reach:
 
@@ -615,8 +616,11 @@ Between the units, all in a runtime folder only the session's users reach:
 
 **Host API 12** (phase 3) adds, besides the plan's hardware leases:
 
-- **Session launcher.** RAST's root helper starts a session's two units
-  from templates in RAST, never from properties the package passes. The
+- **Session launcher.** A permission the administrator grants per package
+  (shown with what it allows: units, the host network for the stream unit,
+  devices); packages without it start no sessions. RAST's root helper
+  starts a session's two units from templates in RAST, never from
+  properties the package passes. The
   package names which of its own executables run in each unit; RAST computes
   the user, netns and deny list, profile folder, limits and devices from the
   account, the group's settings and the session's leases. One session per
@@ -667,7 +671,7 @@ at 1280×720. It stays the fallback if Xvfb's copies cost too much.
 | 1. Connect | The window opens a WebSocket under `/api/<prefix>/` (host API 12 pass-through). It carries signalling, control and, at first, video (W). |
 | 2. W | One H.264 access unit per binary message: `u8 type` (1 H.264, 2 JPEG), `u8 flags` (bit 0 keyframe), `u32 frame_seq`, `f64 server_ms`, data. WebCodecs `VideoDecoder` with `optimizeForLatency`, hardware preferred, software as fallback; the newest decoded frame is drawn at each animation frame. |
 | 3. WebRTC in parallel | The stream unit offers WebRTC: H.264 (`rtph264pay aggregate-mode=zero-latency`), data channel `input` (ordered), ICE over UDP only (host + srflx, plus a relay when the administrator set up TURN). Receiver `jitterBufferTarget = 0`. |
-| 4. Switch | When ICE connects, compare RTT (ping on each path) and loss for ~2 s; move video and input to WebRTC if it is better. The WebSocket stays for signalling and control; video moves back to W if WebRTC stalls. |
+| 4. Switch | When ICE connects, compare RTT (ping on each path) and loss for ~2 s; move video and input to WebRTC if it is better. The WebSocket stays for signalling and control; video moves back to W if WebRTC stalls. WebRTC lives only while the session's checked WebSocket is open: when RAST closes that socket (sign-out, expiry, grant revoked) the peer connection ends at once, and after a drop it waits at most the reconnect grace. ICE credentials and the DTLS fingerprint are new on every connect and travel only over that WebSocket. The stream unit has no TCP listener and sends UDP only to the signalled peer and the STUN/TURN servers. |
 
 Rules:
 
@@ -692,12 +696,23 @@ Rules:
   (P3: the Tunnel's QUIC connection timed out). The window reconnects at
   once with the session id, the stream unit resumes with a keyframe, and
   Chrome keeps running; input typed during the gap is dropped, not
-  replayed.
+  replayed. A reconnect is a new WebSocket and passes every check of the
+  WebSocket pass-through again (§4): RAST sign-in, same-origin `Origin`, a
+  fresh CSRF token and the app's grant. The session id is a hint, never a
+  credential, and never appears in a URL. The package server attaches the
+  socket only when the account in `X-Rast-User` owns that session; for any
+  other account, administrators included, it closes the socket.
 - **Through Cloudflare** the WebSocket is TCP: loss stalls it
   (head-of-line). The stream unit steps the bitrate down when ack delay rises.
 - **TURN** is opt-in per install: Cloudflare Realtime TURN (both ends dial
   out, so it works behind the Tunnel) or coturn on a public IP. The package
-  server mints credentials valid ≤ 10 min per session.
+  server mints credentials valid ≤ 10 min per session, only over the
+  session's checked WebSocket, with an opaque per-session username. The
+  long-term secret (the Cloudflare key or coturn's `static-auth-secret`)
+  stays in a 0600 file that only the package server reads. That secret,
+  the minted credentials and ICE candidates stay out of every log. coturn
+  runs with `no-loopback-peers`, `no-multicast-peers` and a `denied-peer-ip`
+  for every range in §9, so it reaches neither RAST nor other local ports.
 - **Network facts on the test server:** outbound UDP is allowed (ufw output
   ACCEPT + conntrack), so srflx works without router changes wherever the
   client's NAT allows it; the Tunnel carries HTTP and WebSockets only;
@@ -744,8 +759,8 @@ Phase 5 requirements. The spike follows most of them already
 | --- | --- |
 | Chrome keeps its sandbox; `--no-sandbox`, `--disable-*sandbox`, `--no-zygote` and `--single-process` never appear | Under `NoNewPrivileges` the sandbox uses user namespaces through Ubuntu's `chrome` AppArmor profile. Spike renderers: `NoNewPrivs 1`, `Seccomp 2`, own user, pid and net namespaces. |
 | Each browser unit has its own netns. nftables there refuses `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `10/8`, `100.64/10`, `172.16/12`, `192.168/16`, `169.254/16` (cloud metadata), multicast, `255.255.255.255`, `fc00::/7`, `fe80::/10`, and every address of the host, computed at start; an odd or empty address list fails the start. The unit's `IPAddressDeny` repeats the list. Administrators may allow private ranges per group (default off) | A browser reaches whatever the server reaches. |
-| The browser netns has its own resolver: public resolvers, or the administrator's, allowed by address and port 53 only; never the host's stub | `IPAddressAllow` works per address, not per port: the spike's `127.0.0.53` exception reached every service bound to `0.0.0.0` or `[::]` (the review reached SSH, CUPS and two more local services). The reverted Browser's `IPAddressAllow=127.0.0.1/32` for its proxy opened that whole address the same way. |
-| The browser unit sees an allow-listed `/run` (an empty tmpfs plus the session folder) | World-writable host sockets (xpra, tailscaled, mysqld, ssh-unix-local, cups, polkit, snapd, docker) are reachable from a unit otherwise. The spike hides them with `InaccessiblePaths`. |
+| The browser netns has its own resolver: public resolvers, or the administrator's, allowed by address and port 53 only; never the host's stub | `IPAddressAllow` works per address, not per port: the spike's `127.0.0.53` exception reached every service bound to `0.0.0.0` or `[::]` (the review reached several local services). The reverted Browser's `IPAddressAllow=127.0.0.1/32` for its proxy opened that whole address the same way. |
+| The browser unit sees an allow-listed `/run` (an empty tmpfs plus the session folder) | World-writable host sockets (display, VPN, database, print, container and system daemons) are reachable from a unit otherwise. The spike hides them with `InaccessiblePaths`. |
 | Abstract Unix sockets stay out of reach | They are shared per network namespace: the browser's own netns hides the host's. The stream unit stays in the host netns, so it checks the X server's peer uid; the spike also refuses to start when the X display's abstract name is taken and checks its owner after start. |
 | Browser unit, stream unit and package server run as three different users, each with its own state and home | Same-uid units can tamper with each other. The stream process sets `PR_SET_DUMPABLE 0`; GStreamer loads plugins from the system folder only (`GST_PLUGIN_SYSTEM_PATH_1_0`, empty `GST_PLUGIN_PATH_1_0`) with its registry in the unit's own state. |
 | Secrets stay out of argv: URL tokens, cookies, the X cookie and TURN credentials go through 0600 files, stdin or the environment; units set `ProtectProc=invisible` | `/proc/<pid>/cmdline` is world-readable without `hidepid`. |
@@ -755,7 +770,7 @@ Phase 5 requirements. The spike follows most of them already
 | `MemoryMax`, `MemoryHigh`, `TasksMax`, `CPUWeight` per unit (§11) | Each session stays within its share of the server. |
 | The stream unit drops remote ICE candidates on loopback, link-local, multicast or the host's own addresses, and denies them by `IPAddressDeny` too | libnice sends STUN checks to any address a client lists. |
 | Every route and the WebSocket pass RAST's sign-in, CSRF and access checks (§4). Exposed through Cloudflare: RAST's sign-in, or Cloudflare Access for the spike | A query token alone is not enough on a public hostname. |
-| The activity log records session start and stop, downloads, clearing, grants and leases; never pages or titles | Same as RAST Web. |
+| The activity log records session start and stop, downloads, clearing, grants and leases. No log holds visited URLs, titles or searches: the activity log, the package server's log and the units' journal alike (Chrome's and GStreamer's stderr are discarded or filtered). Navigation travels in WebSocket bodies, never in a request path or query | Same as RAST Web. Request paths and queries end up in proxy and access logs. |
 
 ## 10. Chromium source and updates
 
@@ -846,11 +861,11 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
-| Session launcher details | — | A stable uid per account (so the profile keeps its owner), the netns uplink (pasta, or veth + nftables on the host), socket ownership between units | 3 |
+| Session launcher details | — | A stable uid per account (so the profile keeps its owner), the netns uplink (pasta, or veth + nftables on the host), socket ownership between units. pasta runs with `--no-map-gw` (by default it maps the gateway address to the host's loopback, around the deny list), and the netns also denies its gateway address | 3 |
 | Chromium deb sandbox | Chrome uses the `chrome` AppArmor profile | Confirm a Chromium deb's profile allows user namespaces, or that its setuid sandbox is present | 4 |
 | Uploads under policy | The spike sets `AllowFileSelectionDialogs: false` | Check that `Page.setInterceptFileChooserDialog` still fires with it | 4 |
 | Chrome updated under a running session | — | Confirm new tabs keep working after an apt upgrade; otherwise restart at once with tabs restored | 4 |
 | Google sign-in, Gmail, YouTube with sound | pending | Optional check in phase 0; phase 4's done-when | 0, 4 |
 | P1–P3 runs | Done 2026-12-05 from the maintainer's Mac: P1 home Wi-Fi, P2 and P2b phone hotspot, P3 Cloudflare Tunnel + Access (§2.5). TURN rows not run (no key) | TURN over UDP and TLS 443 once a key exists | 4 |
 | Audio | Unmeasured | Null sink → Opus; measure lip sync and added latency | 4 |
-| Spike clean-up | Units, state folders, the extracted NVENC libraries, the spike hostname and TURN key | Remove after the runs, with the maintainer's OK | 0 |
+| Spike clean-up | Units, state folders and the extracted NVENC libraries remain. The spike hostname's Tunnel ingress was removed after P3 (2026-12-05); its DNS route and Cloudflare Access application remain | Remove after the runs, with the maintainer's OK | 0 |
