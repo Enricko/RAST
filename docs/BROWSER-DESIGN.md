@@ -34,7 +34,7 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | Question | Decision |
 | --- | --- |
 | Where Chromium comes from | The Chrome or Chromium deb the administrator installs (`google-chrome-stable` or a Chromium deb), found on disk. Control Panel shows its version and warns when it falls behind. RAST ships no Chromium for now; a RAST-shipped runtime is a later, separate decision. The snap is rejected (§10). |
-| Virtual display | Xvfb for the MVP. Chrome's drawing path there is under review: in P0, software drawing beat ANGLE on Vulkan (§2.4, §12). cage stays the fallback. |
+| Virtual display | Xvfb for the MVP with Chrome's software drawing, and the leased GPU used for encoding. In P0, software drawing + NVENC beat ANGLE on Vulkan in Xvfb (scroll p95 52 against 101 ms; §2.4, §12). GPU drawing comes back only with a zero-copy path (cage, dmabuf); cage stays the fallback. |
 | Extensions | Off by managed policy. Administrators allow-list extensions per group. |
 | Idle | Hidden window: capture and encode stop at once. No viewer for 30 min (administrator: 5 min–24 h): Chromium stops, profile and tabs are kept. |
 | Session cap, this server | 4 running sessions, 1 per account, ≤ 10 tabs, 2 GB per browser. Other servers: §11. |
@@ -48,7 +48,7 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, d1 · W · x264 · 30 fps: p50 45 ms, p95 60 ms | Met (client CPU-bound; §2.4) |
 | Same network (P1), GPU | ≤ 50 ms p95 | pending | pending |
 | Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | pending | pending |
-| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: W·NVENC p50 84 ms, p95 101 ms at 44 fps, 6.5 Mbit/s; W·VA-API 135 / 152 ms at 36 fps | Measured (§2.4) |
+| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34 ms, p95 52 ms at 52 fps, 7.7 Mbit/s; GPU drawing + W·NVENC 84 / 101 ms at 44 fps; W·VA-API 135 / 152 ms at 36 fps | Measured (§2.4) |
 | 1080p60 encode | GPU 1080p60, CPU 1080p30 | one encode: x264 512 fps, VA-API 311 fps, NVENC 181 fps (synthetic) | Capacity met |
 | Parallel 1080p60 encodes ≥ 55 fps | set by encoders and RAM | NVENC 10 of 10, VA-API 6 of 6, x264 6 of 6 tried | Enough for the cap of 4 |
 | Bandwidth | 2–10 Mbit/s | H.264 at 6 Mbit/s CBR: scroll 3.9–6.5 Mbit/s, video 4.0–6.3, typing 0.1–2.0 | Met |
@@ -194,6 +194,8 @@ Each cell: **S1** fps · Mbit/s · CPU % of a core, browser unit / stream unit.
 | R · NVENC | 0.1 · 0.0 · 1 / 1 | 65 / 85 · 19.6 · 0.4 | 118 / 151 · 52 · 6.5 | 102 / 119 · 57 · 6.3 |
 | F · VA-API | 0.2 · 0.0 · 1 / 1 | 61 / 71 · 18.3 · 2.0 | 140 / 170 · 37 · 4.0 | 136 / 157 · 40 · 4.1 |
 | B0 (JPEG screencast, q 75, 33 ms ack) | 0.0 · 0.0 · 1 / 0 | 78 / 92 · 2.0 · 0.3 | 88 / 118 · 37 · **71.8** | 84 / 101 · 36 · **47.1** |
+| d1 · W · NVENC (software drawing) | — | 56 / 68 · 18.9 · 0.3 | **34 / 52** · 52 · 7.7 | **51 / 103** · 55 · 6.2 |
+| d1 · R · NVENC (software drawing) | — | 63 / 85 · 20.5 · 0.4 | 85 / 118 · 54 · 7.4 | 85 / 102 · 54 · 6.2 |
 | d1 · W · x264 · 30 fps (no GPU) | 0.1 · 0.0 · 1 / 1 | **45 / 60** · 12.3 · 0.1 | 51 / 84 · 29 · 5.4 | 67 / 84 · 31 · 5.6 |
 | d1 · W · x264 · 60 fps (no GPU) † | 0.2 · 0.0 · 1 / 1 | n/a, 195 of 200 lost · 0.4 · 0.0 | 35 / 68 · 44 · 5.3 (3 of 63 lost) | 51 / 69 · 11.5 · 1.2 (37 of 60 lost) |
 
@@ -212,6 +214,8 @@ Server CPU, % of one core, browser unit / stream unit:
 | R · NVENC | 80 / 42 | 119 / 47 |
 | F · VA-API | 96 / 33 | 138 / 35 |
 | B0 | 160 / 10 | 206 / 7 |
+| d1 · W · NVENC | 55 / 38 | 102 / 45 |
+| d1 · R · NVENC | 64 / 48 | 102 / 45 |
 | d1 · W · x264 · 30 fps | 51 / 51 | 97 / 59 |
 | d1 · W · x264 · 60 fps † | 53 / 94 | 113 / 113 |
 
@@ -244,8 +248,10 @@ What the matrix shows:
 - **Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb** on
   these pages: lower latency and about half the browser unit's CPU in S3
   (51–53 % against 80–96 %). The GPU path copies every frame back into Xvfb
-  and shares the Intel GPU with VA-API. d1 + NVENC is the next config to
-  measure.
+  and shares the Intel GPU with VA-API. **d1 + NVENC is the best config
+  measured** (a later run, S2–S4 only): scroll p50 34 ms, p95 52 ms at 52 fps
+  and 7.7 Mbit/s, video 51 / 103 ms at 55 fps, with the browser unit at 55 %
+  of a core in S3 against 81 % for GPU drawing with NVENC.
 - **H.264 against JPEG.** For the same scroll and video, B0 needed
   47–72 Mbit/s on loopback against 4–6.5 Mbit/s for H.264, about 10 times
   more. B0's latency looks competitive only because loopback has unlimited
@@ -550,7 +556,7 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | NVIDIA utilisation | Not recorded in the matrix: NVML refused to start because of the mismatch | Record `nvidia-smi` encoder and GPU load in the re-measure after the reboot | 0 (rerun) |
 | Capture gating | The spike's earlier valve sat after capture: ~24 % of a core over a mostly idle typing run, 4.9 % in an idle S1. With `--gate-capture` S1 shows about 1 % per unit and 0 fps (§2.4) | Build gating into the product: grab only on XDamage, only damaged rectangles | 4 |
 | x264 keyframe on resume | At 60 fps with gated capture, x264 encodes (~50 % of a core) but almost no frames reach the viewer (S2 lost 195–198 of 200): the forced IDR after a pause arrives late with intra-refresh and the keyint limits. x264 at 30 fps works | Force a real IDR at once on resume (x264 without intra-refresh, or keyint min 1); rerun x264 · 60 S2–S4 | 0 (rerun), 4 |
-| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb; NVENC on the second GPU beat VA-API on the drawing GPU (§2.4) | Measure d1 + NVENC; compare zero-copy (cage, dmabuf) for GPU drawing; the broker prefers an encoder on a different device | 0 (rerun), 1, 4 |
+| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb; NVENC on the second GPU beat VA-API on the drawing GPU (§2.4) | d1 + NVENC measured: best config (scroll 34 / 52 ms). Compare zero-copy (cage, dmabuf) for GPU drawing later; the broker prefers an encoder on a different device from any drawing device | 1, 4 |
 | Client device | The P0 client is headless Chrome with software decode, on the same server | Re-measure with a real client device (P1) | 0 |
 | VA-API one-frame delay | 20 ms capture → encoded against 3.2 ms per frame | `target-usage`, `ref-frames=1`, queue or async depth; compare the NVENC and x264 rows | 0 (rerun), 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
