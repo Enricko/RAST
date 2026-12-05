@@ -13,6 +13,9 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 pub mod detect;
 pub mod disks;
 pub mod gpu;
+pub mod inspect;
+pub mod probe;
+pub mod video;
 
 /// Raised when the probe's logic changes, so stored probes are not reused.
 pub const PROBE_FORMAT: u32 = 1;

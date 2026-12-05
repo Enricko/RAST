@@ -158,6 +158,18 @@ enum TerminalCommand {
 enum HardwareCommand {
     /// Print what is read from /sys and /proc as JSON
     Inventory,
+    /// Run the helper's probe now (root only) and print the merged report
+    #[command(hide = true)]
+    Probe,
+    /// Internal: NVML's answer; runs only inside a hardware test unit
+    #[command(hide = true)]
+    Nvml,
+    /// Internal: V4L2 capabilities; runs only inside a hardware test unit
+    #[command(hide = true)]
+    V4l2 {
+        /// Node names such as video11
+        nodes: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -595,11 +607,35 @@ async fn terminal_command(
 }
 
 fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    use rast::hardware::{detect::Inventory, Memory};
+    use rast::hardware::{detect::Inventory, inspect, probe::Prober, video, Memory};
     match cmd {
         HardwareCommand::Inventory => {
             let inventory = Inventory::read(std::path::Path::new("/"), Memory::system());
             println!("{}", serde_json::to_string_pretty(&inventory)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        HardwareCommand::Probe => {
+            // SAFETY: geteuid has no inputs and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                eprintln!("rast hardware probe starts transient units and needs root");
+                return Ok(ExitCode::FAILURE);
+            }
+            let answer = Prober::system().run();
+            let mut report = serde_json::to_value(&*answer)?;
+            report["summary"] = serde_json::to_value(video::summary(&answer.video))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        HardwareCommand::Nvml | HardwareCommand::V4l2 { .. } if !inspect::in_probe_unit() => {
+            eprintln!("this command runs only inside RAST's hardware test units");
+            Ok(ExitCode::FAILURE)
+        }
+        HardwareCommand::Nvml => {
+            println!("{}", serde_json::to_string(&inspect::nvml_report())?);
+            Ok(ExitCode::SUCCESS)
+        }
+        HardwareCommand::V4l2 { nodes } => {
+            println!("{}", serde_json::to_string(&inspect::v4l2_report(&nodes))?);
             Ok(ExitCode::SUCCESS)
         }
     }
