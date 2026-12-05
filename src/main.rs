@@ -102,6 +102,12 @@ enum Command {
     /// Internal: privileged administrative worker (Docker operations)
     #[command(hide = true)]
     Worker,
+    /// Hardware detection (no server needed)
+    #[command(hide = true)]
+    Hardware {
+        #[command(subcommand)]
+        cmd: HardwareCommand,
+    },
     /// The Terminal app: administrators' shells on this server
     Terminal {
         #[command(subcommand)]
@@ -146,6 +152,24 @@ enum TerminalCommand {
     /// Internal: the root helper run by rast-terminal.service
     #[command(hide = true)]
     Helper,
+}
+
+#[derive(Subcommand, Debug)]
+enum HardwareCommand {
+    /// Print what is read from /sys and /proc as JSON
+    Inventory,
+    /// Run the helper's probe now (root only) and print the merged report
+    #[command(hide = true)]
+    Probe,
+    /// Internal: NVML's answer; runs only inside a hardware test unit
+    #[command(hide = true)]
+    Nvml,
+    /// Internal: V4L2 capabilities; runs only inside a hardware test unit
+    #[command(hide = true)]
+    V4l2 {
+        /// Node names such as video11
+        nodes: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -437,6 +461,7 @@ async fn run(
     match command {
         Command::Serve { bind } => serve(config_path, log_level, bind).await,
         Command::Package { cmd } => package_command(cmd),
+        Command::Hardware { cmd } => hardware_command(cmd),
         Command::Catalog { cmd } => catalog_command(cmd),
         Command::Version => {
             // Render once and tolerate a closed stdout: release pipelines and
@@ -540,6 +565,7 @@ async fn run(
                 Command::Serve { .. }
                 | Command::Version
                 | Command::Package { .. }
+                | Command::Hardware { .. }
                 | Command::Catalog { .. } => unreachable!(),
             }
         }
@@ -578,6 +604,41 @@ async fn terminal_command(
         Err(line) => println!("terminal: {line}"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use rast::hardware::{detect::Inventory, inspect, probe::Prober, video, Memory};
+    match cmd {
+        HardwareCommand::Inventory => {
+            let inventory = Inventory::read(std::path::Path::new("/"), Memory::system());
+            println!("{}", serde_json::to_string_pretty(&inventory)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        HardwareCommand::Probe => {
+            // SAFETY: geteuid has no inputs and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                eprintln!("rast hardware probe starts transient units and needs root");
+                return Ok(ExitCode::FAILURE);
+            }
+            let answer = Prober::system().run();
+            let mut report = serde_json::to_value(&*answer)?;
+            report["summary"] = serde_json::to_value(video::summary(&answer.video))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        HardwareCommand::Nvml | HardwareCommand::V4l2 { .. } if !inspect::in_probe_unit() => {
+            eprintln!("this command runs only inside RAST's hardware test units");
+            Ok(ExitCode::FAILURE)
+        }
+        HardwareCommand::Nvml => {
+            println!("{}", serde_json::to_string(&inspect::nvml_report())?);
+            Ok(ExitCode::SUCCESS)
+        }
+        HardwareCommand::V4l2 { nodes } => {
+            println!("{}", serde_json::to_string(&inspect::v4l2_report(&nodes))?);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn package_command(cmd: PackageCommand) -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -969,6 +1030,9 @@ async fn serve(
     // request), the firewall watch, certificate checks and block expiry.
     rast::security::load(&state.db).await;
     rast::security::spawn(state.clone());
+    // Hardware: the inventory at once, test encodes through the root helper
+    // shortly after (only when drivers or userspace changed).
+    rast::hardware::spawn(state.clone());
     let app = rast::api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {

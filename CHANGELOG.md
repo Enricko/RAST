@@ -9,6 +9,14 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Hardware API for administrators** (`GET /api/hardware`, `POST
+  /api/hardware/rescan`). It lists the CPU, memory, GPUs, accelerators, V4L2
+  devices and disks, with the video codecs confirmed by test encodes that the
+  root helper runs. An existing helper needs `sudo systemctl restart
+  rast-terminal.service` before codecs are confirmed; open root shells end.
+
 ### Changed
 
 - **License: RAST is now AGPL-3.0-only** (previously MIT). Releases up to and

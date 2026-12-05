@@ -149,23 +149,35 @@ pub fn disable() -> Result<Vec<String>, String> {
 /// One line for `rast terminal status` and `rast doctor`; `Ok` when on.
 pub async fn describe() -> Result<String, String> {
     match TerminalClient::default().status().await {
-        Ok(status) => Ok(format!(
-            "on ({UNIT}, shells run as {}, {} of {} open, {})",
-            status["user"].as_str().unwrap_or("?"),
-            status["sessions"],
-            status["max"],
-            if status["files"]
-                .as_u64()
-                .is_some_and(|v| v >= u64::from(super::FILES_VERSION))
-            {
-                "serves Server folders".to_string()
-            } else {
-                format!("Server folders after `sudo systemctl restart {UNIT}`")
-            }
-        )),
+        Ok(status) => Ok(describe_status(&status)),
         Err(TerminalError::Off) => Err("off (turn on with `sudo rast terminal enable`)".into()),
         Err(error) => Err(format!("not answering: {error}")),
     }
+}
+
+/// The line for a helper that answered `status`.
+fn describe_status(status: &serde_json::Value) -> String {
+    let serves = |key: &str, version: u32| {
+        status[key]
+            .as_u64()
+            .is_some_and(|v| v >= u64::from(version))
+    };
+    format!(
+        "on ({UNIT}, shells run as {}, {} of {} open, {}, {})",
+        status["user"].as_str().unwrap_or("?"),
+        status["sessions"],
+        status["max"],
+        if serves("files", super::FILES_VERSION) {
+            "serves Server folders".to_string()
+        } else {
+            format!("Server folders after `sudo systemctl restart {UNIT}`")
+        },
+        if serves("hardware", super::HARDWARE_VERSION) {
+            "confirms video codecs".to_string()
+        } else {
+            format!("video codec checks after `sudo systemctl restart {UNIT}`")
+        }
+    )
 }
 
 #[cfg(test)]
@@ -180,5 +192,30 @@ mod tests {
         assert!(text.contains("Environment=RAST_TERMINAL_PEER_USER=rast\n"));
         assert!(text.contains("RuntimeDirectory=rast-terminal\n"));
         assert!(!text.contains("User="), "the helper runs as root");
+    }
+
+    #[test]
+    fn the_status_line_says_whether_the_helper_confirms_video_codecs() {
+        let current = serde_json::json!({
+            "user": "root", "sessions": 1, "max": 8,
+            "files": super::super::FILES_VERSION,
+            "hardware": super::super::HARDWARE_VERSION,
+        });
+        let line = describe_status(&current);
+        assert!(line.contains("serves Server folders"), "{line}");
+        assert!(line.ends_with("confirms video codecs)"), "{line}");
+
+        let old = serde_json::json!({
+            "user": "root", "sessions": 0, "max": 8,
+            "files": super::super::FILES_VERSION,
+        });
+        let line = describe_status(&old);
+        assert!(line.contains("serves Server folders"), "{line}");
+        assert!(
+            line.contains(
+                "video codec checks after `sudo systemctl restart rast-terminal.service`"
+            ),
+            "{line}"
+        );
     }
 }

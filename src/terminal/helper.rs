@@ -19,7 +19,7 @@ use std::{
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -36,12 +36,13 @@ use tokio::{
 };
 
 use super::{
-    socket_path, valid_env, valid_run_id, valid_session_id, Request, RunOutput, SessionInfo,
-    DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND, MAX_RUN_SECS, MAX_SESSIONS,
-    RUN_OUTPUT, SCROLLBACK,
+    socket_path, valid_env, valid_run_id, valid_session_id, HardwareAction, Request, RunOutput,
+    SessionInfo, DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND, MAX_RUN_SECS,
+    MAX_SESSIONS, RUN_OUTPUT, SCROLLBACK,
 };
 use crate::{
     docker::exec::{clamp_size, read_frame, read_line_capped, write_frame, Frame},
+    hardware::probe::{Answer, Prober},
     pty::{open_pty, read_fd, set_nonblocking, set_window_size, spawn_on_pty, write_fd},
 };
 
@@ -162,6 +163,14 @@ pub trait Launcher: Send + Sync + 'static {
     fn serves_files(&self) -> bool {
         false
     }
+    /// The hardware probe ([`Request::Hardware`]): the root helper only,
+    /// never the sandboxes' worker.
+    async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
+        Err(Refusal::new(
+            "unsupported",
+            "hardware probes come from the root helper",
+        ))
+    }
     /// `owner` lost access: their shells were ended, clean up after them.
     async fn forget(&self, owner: i64) {
         let _ = owner;
@@ -174,11 +183,19 @@ pub struct HostLauncher(pub ShellSpec);
 #[async_trait]
 impl Launcher for HostLauncher {
     async fn status(&self) -> Value {
-        json!({"user": self.0.user, "files": super::FILES_VERSION})
+        json!({
+            "user": self.0.user,
+            "files": super::FILES_VERSION,
+            "hardware": super::HARDWARE_VERSION,
+        })
     }
 
     fn serves_files(&self) -> bool {
         true
+    }
+
+    async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
+        probe_with(HOST_PROBER.clone()).await
     }
 
     async fn command(&self, _owner: i64, owner_name: &str) -> Result<Command, Refusal> {
@@ -199,6 +216,17 @@ impl Launcher for HostLauncher {
         command.envs(env);
         Ok(command)
     }
+}
+
+/// The root helper's prober: one for the process, so a probe that arrives
+/// during another one gets that probe's answer.
+static HOST_PROBER: LazyLock<Arc<Prober>> = LazyLock::new(|| Arc::new(Prober::system()));
+
+/// Runs `prober` off the async threads (it waits for transient units).
+async fn probe_with(prober: Arc<Prober>) -> Result<Arc<Answer>, Refusal> {
+    tokio::task::spawn_blocking(move || prober.run())
+        .await
+        .map_err(|_| Refusal::new("failed", "the hardware probe stopped unexpectedly"))
 }
 
 /// No colours, pagers or prompts in output nobody watches live.
@@ -926,6 +954,23 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
                 .await;
             }
         }
+        Request::Hardware {
+            action: HardwareAction::Probe {},
+        } => match helper.launcher.hardware().await {
+            Ok(answer) => match serde_json::to_value(&*answer) {
+                Ok(value) => {
+                    let _ = respond(&mut writer, value).await;
+                }
+                Err(_) => {
+                    refuse(
+                        &mut writer,
+                        Refusal::new("failed", "the hardware answer could not be written"),
+                    )
+                    .await
+                }
+            },
+            Err(refusal) => refuse(&mut writer, refusal).await,
+        },
         Request::Status => {
             let open = helper.lock().len();
             let mut answer = json!({
@@ -1807,6 +1852,166 @@ mod tests {
         let _ = stop.send(());
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A launcher that serves the probe with a prober on the fixture root
+    /// whose units all fail, so nothing runs on this machine.
+    struct HardwareLauncher(Arc<Prober>);
+
+    #[async_trait]
+    impl Launcher for HardwareLauncher {
+        async fn status(&self) -> Value {
+            json!({"user": "test", "hardware": crate::terminal::HARDWARE_VERSION})
+        }
+        async fn command(&self, _: i64, _: &str) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn run_command(
+            &self,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+            _: Duration,
+        ) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
+            probe_with(self.0.clone()).await
+        }
+    }
+
+    /// A launcher that leaves everything at the defaults, like the Docker
+    /// worker's sandbox launcher.
+    struct SandboxLike;
+
+    #[async_trait]
+    impl Launcher for SandboxLike {
+        async fn status(&self) -> Value {
+            json!({"user": "sandbox"})
+        }
+        async fn command(&self, _: i64, _: &str) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn run_command(
+            &self,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+            _: Duration,
+        ) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+    }
+
+    struct FailingUnits;
+
+    impl crate::hardware::probe::Runner for FailingUnits {
+        fn run(&self, _: &crate::hardware::video::Unit) -> crate::hardware::video::UnitOutput {
+            crate::hardware::video::UnitOutput {
+                exit: Some(1),
+                ..Default::default()
+            }
+        }
+    }
+
+    async fn serve_launcher(
+        name: &str,
+        launcher: Arc<dyn Launcher>,
+    ) -> (PathBuf, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!("rast-term-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("h.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // SAFETY: getuid never fails.
+        let uid = unsafe { libc::getuid() };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let helper = Helper::new(
+            launcher,
+            Limits {
+                total: 8,
+                per_owner: 3,
+            },
+        );
+        let server = tokio::spawn(serve(helper, listener, uid, async {
+            let _ = stopped.await;
+        }));
+        (socket, stop, server)
+    }
+
+    #[tokio::test]
+    async fn hardware_probe_over_the_socket() {
+        let root = crate::hardware::tests::fixture_root("no-gpu");
+        let prober = Prober::new(
+            root.clone(),
+            Box::new(FailingUnits),
+            crate::hardware::probe::DevCheck::Fixture(root),
+            Ok(PathBuf::from("/usr/local/bin/rast")),
+        );
+        let (socket, stop, server) =
+            serve_launcher("hw", Arc::new(HardwareLauncher(Arc::new(prober)))).await;
+        let client = TerminalClient::new(&socket);
+        let status = client.status().await.unwrap();
+        assert_eq!(status["hardware"], crate::terminal::HARDWARE_VERSION);
+        let answer = client.hardware_probe().await.unwrap();
+        assert!(answer.ok);
+        assert_eq!(answer.format, crate::hardware::PROBE_FORMAT);
+        // The tool's version unit failed, so no test ran.
+        assert_eq!(answer.state, "failed");
+        assert_eq!(answer.units, 1);
+        assert!(answer.video.is_empty());
+
+        // A request with anything but the fixed action is malformed.
+        let bad = TerminalClient::new(&socket);
+        let value = raw_request(
+            bad.socket(),
+            r#"{"op":"hardware","action":{"do":"probe","path":"/etc"}}"#,
+        )
+        .await;
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "invalid");
+
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    async fn raw_request(socket: &Path, line: &str) -> Value {
+        use tokio::io::AsyncWriteExt;
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(line.as_bytes()).await.unwrap();
+        write.write_all(b"\n").await.unwrap();
+        let mut reader = BufReader::new(read);
+        let answer = read_line_capped(&mut reader, MAX_LINE)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&answer).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sandbox_helpers_refuse_hardware() {
+        let (socket, stop, server) = serve_launcher("hw-sandbox", Arc::new(SandboxLike)).await;
+        let client = TerminalClient::new(&socket);
+        let status = client.status().await.unwrap();
+        assert!(status.get("hardware").is_none());
+        assert!(matches!(
+            client.hardware_probe().await,
+            Err(TerminalError::Refused { code, .. }) if code == "unsupported"
+        ));
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+
+        // The root helper's launcher says it serves the probe.
+        let host = HostLauncher(test_shell());
+        assert_eq!(
+            host.status().await["hardware"],
+            crate::terminal::HARDWARE_VERSION
+        );
     }
 
     #[tokio::test]

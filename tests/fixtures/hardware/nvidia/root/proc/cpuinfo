@@ -1,0 +1,107 @@
+processor	: 0
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 0
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 1
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 0
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 2
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 1
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 3
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 1
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 4
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 2
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 5
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 2
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 6
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 3
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 7
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 3
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 8
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 4
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 9
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 4
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 10
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 5
+cpu cores	: 6
+flags		: fpu aes avx avx2
+
+processor	: 11
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
+physical id	: 0
+siblings	: 12
+core id		: 5
+cpu cores	: 6
+flags		: fpu aes avx avx2

@@ -1,0 +1,83 @@
+{
+  "version": "1.28.2",
+  "nvml": null,
+  "v4l2": {
+    "format": 1,
+    "nodes": [
+      {
+        "node": "/dev/video10",
+        "card": "bcm2835-codec-decode",
+        "driver": "bcm2835-codec",
+        "m2m": true,
+        "encodes": [],
+        "decodes": [
+          "H264"
+        ]
+      },
+      {
+        "node": "/dev/video11",
+        "card": "bcm2835-codec-encode",
+        "driver": "bcm2835-codec",
+        "m2m": true,
+        "encodes": [
+          "H264"
+        ],
+        "decodes": []
+      },
+      {
+        "node": "/dev/video12",
+        "card": "bcm2835-codec-isp",
+        "driver": "bcm2835-codec",
+        "m2m": true,
+        "encodes": [],
+        "decodes": []
+      },
+      {
+        "node": "/dev/video18",
+        "card": "bcm2835-codec-image_fx",
+        "driver": "bcm2835-codec",
+        "m2m": true,
+        "encodes": [],
+        "decodes": []
+      },
+      {
+        "node": "/dev/video31",
+        "card": "bcm2835-codec-encode_image",
+        "driver": "bcm2835-codec",
+        "m2m": true,
+        "encodes": [],
+        "decodes": []
+      }
+    ]
+  },
+  "units": {
+    "v4l2 /dev/video11 v4l2h264enc": {
+      "exit": 0,
+      "bytes": 280000,
+      "header": true,
+      "ms": 700,
+      "stderr": ""
+    },
+    "v4l2 /dev/video10 v4l2h264dec": {
+      "exit": 0,
+      "bytes": 0,
+      "header": false,
+      "ms": 650,
+      "stderr": ""
+    },
+    "software cpu x264enc": {
+      "exit": 0,
+      "bytes": 321561,
+      "header": true,
+      "ms": 900,
+      "stderr": ""
+    },
+    "software cpu openh264dec": {
+      "exit": 0,
+      "bytes": 0,
+      "header": false,
+      "ms": 1200,
+      "stderr": ""
+    }
+  }
+}

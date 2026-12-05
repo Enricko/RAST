@@ -4003,6 +4003,109 @@ async fn group_shared_workspace_gives_members_one_folder() {
     assert_eq!(list["total"], 2, "{list}");
 }
 
+/// Control Panel's hardware report: administrators only; Rescan needs the
+/// CSRF token and is audited. No helper at this address: the report still
+/// lists the hardware and says how to turn the helper on.
+#[tokio::test]
+async fn hardware_is_for_administrators_and_rescan_needs_csrf() {
+    // No helper at this address (as in the Terminal test).
+    std::env::set_var(
+        "RAST_TERMINAL_SOCKET",
+        "/nonexistent/rast-terminal-test.sock",
+    );
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+
+    for (method, path) in [("GET", "/api/hardware"), ("POST", "/api/hardware/rescan")] {
+        let (status, _, _) = server.request(method, path, None, HeaderMap::new()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} signed out"
+        );
+        let headers = if method == "POST" {
+            alice.headers_with_csrf()
+        } else {
+            alice.headers()
+        };
+        let (status, _, _) = server.request(method, path, None, headers).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} for a user");
+    }
+
+    let (status, _, body) = server
+        .request("GET", "/api/hardware", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scanning"], false);
+    assert!(body["cpu"]["threads"].as_u64().unwrap_or(0) >= 1, "{body}");
+    assert!(body["memory"]["totalBytes"].as_u64().unwrap_or(0) > 0);
+    for key in ["gpus", "accelerators", "v4l2", "disks", "video"] {
+        assert!(body[key].is_array(), "{key}: {body}");
+    }
+    assert!(body["summary"]["h264Encoders"].is_array());
+    assert_eq!(body["probe"]["state"], "waiting");
+    assert_eq!(body["probe"]["fromCache"], false);
+
+    // Rescan: no CSRF token, no scan.
+    let (status, _, _) = server
+        .request("POST", "/api/hardware/rescan", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = server
+        .request("GET", "/api/logs?page=1&perPage=50", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["action"] == "hardware.rescan"));
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/hardware/rescan",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["gpus"].is_array(), "{body}");
+    // The scan ends at once: the helper is off.
+    let mut state = Value::Null;
+    for _ in 0..100 {
+        let (_, _, body) = server
+            .request("GET", "/api/hardware", None, admin.headers())
+            .await;
+        if body["scanning"] == false && body["probe"]["state"] != "waiting" {
+            state = body["probe"].clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state["state"], "helper-off", "{state}");
+    assert!(state["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("sudo rast terminal enable"));
+
+    let (_, _, body) = server
+        .request("GET", "/api/logs?page=1&perPage=50", None, admin.headers())
+        .await;
+    let entry = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["action"] == "hardware.rescan")
+        .unwrap_or_else(|| panic!("hardware.rescan is audited: {body}"));
+    assert_eq!(entry["result"], "success", "{entry}");
+}
+
 /// Control Panel → Update: administrators see this version and the latest
 /// release (looked up in the background); installing goes through the root
 /// terminal helper, and without one RAST says how to update by hand.

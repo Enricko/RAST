@@ -1,0 +1,6 @@
+# fixture subset of pci.ids
+1a03  ASPEED Technology, Inc.
+	2000  ASPEED Graphics Family
+8086  Intel Corporation
+	a352  Cannon Lake PCH SATA AHCI Controller
+C 00  Unclassified device
