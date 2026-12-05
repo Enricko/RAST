@@ -34,7 +34,7 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | Question | Decision |
 | --- | --- |
 | Where Chromium comes from | The Chrome or Chromium deb the administrator installs (`google-chrome-stable` or a Chromium deb), found on disk. Control Panel shows its version and warns when it falls behind. RAST ships no Chromium for now; a RAST-shipped runtime is a later, separate decision. The snap is rejected (§10). |
-| Virtual display | Xvfb for the MVP with Chrome's software drawing, and the leased GPU used for encoding. In P0, software drawing + NVENC beat ANGLE on Vulkan in Xvfb (scroll p95 52 against 101 ms; §2.4, §12). GPU drawing comes back only with a zero-copy path (cage, dmabuf); cage stays the fallback. |
+| Virtual display | Xvfb for the MVP with Chrome's software drawing, and the leased GPU used for encoding. In P0, software drawing + NVENC beat ANGLE on Vulkan in Xvfb on both GPUs (scroll p95 52–69 ms over two runs, against 101 ms drawing on the Intel GPU and 130 ms on the NVIDIA card, at about half the browser unit's CPU; §2.4, §12). GPU drawing comes back only with a zero-copy path (cage, dmabuf); cage stays the fallback. |
 | Extensions | Off by managed policy. Administrators allow-list extensions per group. |
 | Idle | Hidden window: capture and encode stop at once. No viewer for 30 min (administrator: 5 min–24 h): Chromium stops, profile and tabs are kept. |
 | Session cap, this server | 4 running sessions, 1 per account, ≤ 10 tabs, 2 GB per browser. Other servers: §11. |
@@ -44,11 +44,11 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 
 | Measure | Plan target | Measured on the test server | Status |
 | --- | --- | --- | --- |
-| Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2): W·VA-API 63 ms, W·NVENC 68, F·VA-API 71, R·NVENC 85, R·VA-API 103; p50 55–89 ms | Misses by 10–18 ms on W; tuning list in §2.4 |
+| Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2): W·VA-API 63 ms, W·NVENC 68 (software drawing: 67–68 over two runs), F·VA-API 71, R·NVENC 85, R·VA-API 103; p50 55–89 ms | Misses by 10–18 ms on W; tuning list in §2.4 |
 | Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, d1 · W · x264 · 30 fps: p50 45 ms, p95 60 ms | Met (client CPU-bound; §2.4) |
 | Same network (P1), GPU | ≤ 50 ms p95 | pending | pending |
 | Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | pending | pending |
-| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34 ms, p95 52 ms at 52 fps, 7.7 Mbit/s; GPU drawing + W·NVENC 84 / 101 ms at 44 fps; W·VA-API 135 / 152 ms at 36 fps | Measured (§2.4) |
+| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: software drawing + W·NVENC p50 34–35 ms, p95 52–69 ms at 52–56 fps, 7.2–7.7 Mbit/s (two runs); GPU drawing + W·NVENC 84 / 101 ms at 44 fps (Intel), 97 / 130 ms at 47 fps (NVIDIA); W·VA-API 130–135 / 152–164 ms at 36–43 fps | Measured (§2.4) |
 | 1080p60 encode | GPU 1080p60, CPU 1080p30 | one encode: x264 512 fps, VA-API 311 fps, NVENC 181 fps (synthetic) | Capacity met |
 | Parallel 1080p60 encodes ≥ 55 fps | set by encoders and RAM | NVENC 10 of 10, VA-API 6 of 6, x264 6 of 6 tried | Enough for the cap of 4 |
 | Bandwidth | 2–10 Mbit/s | H.264 at 6 Mbit/s CBR: scroll 3.9–6.5 Mbit/s, video 4.0–6.3, typing 0.1–2.0 | Met |
@@ -69,7 +69,7 @@ and in the client's JSON files. The matrix script is on the spike branch
 | --- | --- |
 | CPU, RAM | Intel Core i7-9750H, 6 cores / 12 threads; 30 GiB |
 | GPU 1 | Intel UHD Graphics 630 (CFL GT2), `/dev/dri/renderD128`, Mesa 26.0.8 |
-| GPU 2 | NVIDIA GeForce GTX 1660 Ti Mobile, `/dev/dri/renderD129`, driver 595.99.02 |
+| GPU 2 | NVIDIA GeForce GTX 1660 Ti Mobile, `/dev/dri/renderD129`, driver 595.99.02; 595.112.07 after the reboot (§2.2) |
 | System | Ubuntu 26.04, kernel 7.0, systemd 259 |
 | Browser | `google-chrome-stable` 158.0.8127.36 |
 | Media | GStreamer 1.28.2 (base, good, bad, ugly, libnice 0.1.23), ffmpeg 8.0.1, Xvfb 21.1.22, cage 0.2.1 |
@@ -86,7 +86,10 @@ Encoder userspace the spike needed:
   a folder and set `LD_LIBRARY_PATH` in the unit. apt's candidate (595.112)
   would have updated the driver as well. During the session, unattended
   upgrades replaced the NVIDIA user-space libraries (595.99.02 → 595.112.07)
-  while the 595.99.02 kernel module stayed loaded; see §2.2 and §14.
+  while the 595.99.02 kernel module stayed loaded; see §2.2 and §14. After
+  the reboot (module 595.112.07) the spike used the 595.112.07 encode and
+  decode libraries, downloaded with apt and unpacked the same way; nothing
+  was installed.
 
 ### 2.2 GPU drawing
 
@@ -96,21 +99,23 @@ From CDP `SystemInfo.getInfo` in the browser unit.
 | --- | --- | --- | --- | --- |
 | d1 | Xvfb, Chrome defaults | software | llvmpipe | yes |
 | d2-intel | Xvfb, ANGLE on Vulkan, Intel ICD | enabled / enabled | ANGLE (Intel, Vulkan 1.4.335, UHD 630, Mesa 26.0.8); Skia Ganesh on Vulkan | yes |
-| d2-nvidia | Xvfb, ANGLE on Vulkan, NVIDIA ICD | enabled before the library upgrade; software inside the units after it | ANGLE "Internal Vulkan error -3" | not measured: driver and library versions mismatched (below, §14) |
+| d2-nvidia | Xvfb, ANGLE on Vulkan, NVIDIA ICD | enabled / enabled (after the reboot) | ANGLE (NVIDIA, Vulkan 1.4.329, GTX 1660 Ti, 595.112.7.0) | yes, after the reboot; sandbox check passes |
 | d3 | cage headless, Wayland, Intel | GPU (GL ES 3.2) | Intel | outside the MVP; output fixed at 1280×720 |
 
 Chrome reports `video_encode: disabled_software` in d2-intel: its own
 encoder would run on the CPU here, one more reason the stream unit encodes
 (§5).
 
-Why d2-nvidia fell back to software: unattended upgrades replaced the NVIDIA
-user-space libraries (595.99.02 → 595.112.07) during the session, while the
-595.99.02 kernel module stayed loaded. From then on `nvidia-smi` and NVML
-refused to start (version mismatch) and Chrome's Vulkan on the NVIDIA card
-failed. d2-nvidia worked before the upgrade. NVENC kept working through the
-spike's extracted 595.99.02 encode library. After a reboot the module and the
-libraries match again, and the distro's `libnvidia-encode` matches too.
-d2-nvidia is to be measured again after the reboot.
+Before the reboot, d2-nvidia fell back to software inside the units:
+unattended upgrades replaced the NVIDIA user-space libraries (595.99.02 →
+595.112.07) during the session, while the 595.99.02 kernel module stayed
+loaded. From then on `nvidia-smi` and NVML refused to start (version
+mismatch) and Chrome's Vulkan on the NVIDIA card failed ("Internal Vulkan
+error -3"). NVENC kept working through the spike's extracted 595.99.02
+encode library. After the reboot the module and the libraries are both
+595.112.07: `nvidia-smi` works, Chrome draws on the NVIDIA card inside the
+hardened unit, and the sandbox check passes (renderers in their own user,
+pid and net namespaces; no sandbox-disabling flags). §2.4 has its numbers.
 
 ### 2.3 Encoder bench
 
@@ -126,6 +131,10 @@ include the test source and the format conversion.
 NVENC ran 10 concurrent sessions on driver 595.99.02 without reaching a
 session limit. A unit's `TasksMax=256` limits parallel encodes inside one
 unit (encoders start many threads); per-session units avoid it.
+
+After the reboot, on driver 595.112.07: one NVENC encode 177 fps (5.6 ms
+per frame, 1.9 CPU-s), VA-API 294 fps, x264 502 fps, all within 6 % of the
+table.
 
 ### 2.4 P0: loopback
 
@@ -179,8 +188,9 @@ What the run shows:
   120 px wheel steps every 16 ms, with probes. S4 a 30 s local 1080p60 clip,
   then 30 s of YouTube, with probes during the clip. Each scenario is a
   separate session.
-- **One matrix run**, no repeats. NVIDIA utilisation is not recorded: NVML
-  refused to start after the library upgrade (§2.2).
+- **One matrix run**, no repeats, plus a re-measure of the NVIDIA rows after
+  the reboot (below). NVIDIA utilisation is recorded only in the re-measure:
+  before the reboot NVML refused to start (§2.2).
 
 Each cell: **S1** fps · Mbit/s · CPU % of a core, browser unit / stream unit.
 **S2, S3, S4** added input-to-screen p50 / p95 ms · fps shown · Mbit/s.
@@ -240,15 +250,15 @@ What the matrix shows:
   at 36 fps. p95 is about 100 ms at best.
 - **Video.** W · NVENC 68 / 101 ms at 50 fps and 6.3 Mbit/s; R · NVENC
   102 / 119 ms at 57 fps; W · VA-API 119 / 152 ms at 40 fps.
-- **NVENC beats VA-API** because NVENC runs on the separate NVIDIA card,
-  while VA-API shares the Intel GPU that Chrome draws on: scroll p50 84 ms
-  against 135 ms, video 68 ms against 119 ms. Encoding and drawing should not
-  share a GPU when a second one exists. The broker should prefer an encoder
-  on a different device from the drawing device.
+- **NVENC beats VA-API**: scroll p50 84 ms against 135 ms, video 68 ms
+  against 119 ms. In this run VA-API shared the Intel GPU that Chrome draws
+  on; the re-measure below moved Chrome to the NVIDIA card and VA-API stayed
+  as slow, so the gap is VA-API's own queue rather than the shared GPU. The
+  broker prefers NVENC.
 - **Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb** on
   these pages: lower latency and about half the browser unit's CPU in S3
   (51–53 % against 80–96 %). The GPU path copies every frame back into Xvfb
-  and shares the Intel GPU with VA-API. **d1 + NVENC is the best config
+  (the re-measure below adds the NVIDIA card). **d1 + NVENC is the best config
   measured** (a later run, S2–S4 only): scroll p50 34 ms, p95 52 ms at 52 fps
   and 7.7 Mbit/s, video 51 / 103 ms at 55 fps, with the browser unit at 55 %
   of a core in S3 against 81 % for GPU drawing with NVENC.
@@ -267,7 +277,51 @@ What the matrix shows:
   per run; budget by time); an encoder on the second GPU; a real client
   device instead of a CPU-bound headless client.
 
-<!-- RESULTS: add a "W · VA-API (tuned)" row if the VA-API tuning runs; add the d1 · NVENC and d2-nvidia rows after the reboot. -->
+**Re-measure after the reboot** (driver 595.112.07, same conditions,
+S2–S4; NVIDIA load from `nvidia-smi` every 0.5 s, averaged over the run).
+Cells as above: added input-to-screen p50 / p95 ms · fps shown · Mbit/s.
+
+| Config | S2 typing | S3 scroll | S4 video |
+| --- | --- | --- | --- |
+| d1 · W · NVENC (software drawing, second run) | 55 / 67 · 20.5 · 0.3 | **35 / 69** · 56 · 7.2 | **51 / 68** · 56 · 6.2 |
+| d2-nvidia · W · NVENC | 69 / 80 · 23.5 · 0.3 | 97 / 130 · 47 · 6.1 | 86 / 103 · 59 · 6.1 |
+| d2-nvidia · R · NVENC | 78 / 101 · 22.4 · 0.4 | 130 / 180 · 51 · 6.1 | 120 / 137 · 60 · 6.2 |
+| d2-nvidia · W · VA-API (Intel GPU encodes, Chrome draws on NVIDIA) | 67 / 77 · 26.0 · 2.8 | 130 / 164 · 43 · 6.1 | 120 / 153 · 55 · 6.1 |
+
+Server CPU (% of one core, browser unit / stream unit) · NVIDIA load
+(GPU % / encoder %):
+
+| Config | S3 scroll | S4 video |
+| --- | --- | --- |
+| d1 · W · NVENC | 54 / 34 · 2 / 7 | 99 / 43 · 3 / 9 |
+| d2-nvidia · W · NVENC | 104 / 36 · 6 / 8 | 163 / 45 · 7 / 9 |
+| d2-nvidia · R · NVENC | 105 / 39 · 6 / 7 | 165 / 43 · 8 / 9 |
+| d2-nvidia · W · VA-API | 106 / 37 · 7 / 0 | 175 / 42 · 11 / 0 |
+
+What the re-measure shows:
+
+- **Software drawing stays the best.** d1 · W · NVENC repeated its first
+  run at p50: scroll 35 ms (34 before), video 51 ms (51 before). p95 moved
+  between runs (scroll 69 against 52, video 68 against 103), so p95 from a
+  single run is a rough figure and p50 the stable one.
+- **GPU drawing on the NVIDIA card costs the most.** Scroll 97 / 130 ms,
+  against 84 / 101 ms drawing on the Intel GPU and 35 / 69 ms in software.
+  The browser unit used 104 % of a core in S3 and 163 % in S4, about twice
+  software drawing: every frame drawn on the NVIDIA card is copied back over
+  PCIe into Xvfb's memory. This settles §1's display choice: software
+  drawing for the MVP, GPU drawing only with a zero-copy path.
+- **VA-API's delay is its own.** With Chrome on the NVIDIA card, VA-API had
+  the Intel GPU to itself and stayed as slow as when it shared it (scroll
+  130 / 164 ms against 135 / 152, video 120 / 153 against 119 / 152). The
+  one-frame queue from the first run explains the gap; the shared-GPU
+  reading is withdrawn. VA-API reached the 6 Mbit/s target here (4.0 before).
+- **NVIDIA load per session is small.** One 1080p60 session at 6 Mbit/s
+  used 3–9 % of the encoder and 1–11 % of the GPU, in line with the bench's
+  10 parallel sessions.
+- **WebRTC trailed W on loopback again**: scroll 130 against 97 ms with the
+  same drawing and encoder.
+
+<!-- RESULTS: add a "W · VA-API (tuned)" row if the VA-API tuning runs. -->
 
 ### 2.5 Remote paths
 
@@ -378,9 +432,9 @@ the package server never reads it.
 | Stage | MVP choice | Notes |
 | --- | --- | --- |
 | Display | Xvfb, 24-bit, 1920×1080 | Following the window's size and pixel ratio is an open item (§14). |
-| Chrome drawing | `--use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE --ignore-gpu-blocklist`, `VK_DRIVER_FILES` = the render lease's ICD | Without a render lease Chrome draws in software (d1). NVIDIA drawing in a unit is an open item. |
+| Chrome drawing | Software: Chrome's defaults in Xvfb (d1); the MVP leases the GPU for encoding only | ANGLE on Vulkan (`--use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE --ignore-gpu-blocklist`, `VK_DRIVER_FILES` = the render lease's ICD) works on both GPUs inside a unit, but in Xvfb it cost more latency and CPU than software drawing (§2.4). It returns with a zero-copy path (cage, dmabuf). |
 | Capture | XShm grab triggered by XDamage, only the damaged rectangles into a kept frame; nothing grabbed while nothing changes; the first frame after a pause goes out at once | The spike grabbed full frames at 60 fps and closed a valve after capture: §2.4 shows the cost. |
-| Encoder | Per lease: NVENC, then VA-API, then x264; the broker prefers an encoder on a different device from the drawing device (§2.4) | H.264 Annex-B, zero B-frames, CBR with ~100 ms VBV, IDR on request (PLI), SPS/PPS repeated; profile (constrained-baseline or high) pending. |
+| Encoder | Per lease: NVENC, then VA-API, then x264 (§2.4) | H.264 Annex-B, zero B-frames, CBR with ~100 ms VBV, IDR on request (PLI), SPS/PPS repeated; profile (constrained-baseline or high) pending. |
 | x264 | `tune=zerolatency speed-preset=ultrafast intra-refresh=true bframes=0 vbv-buf-capacity=100` | At 60 fps with gated capture, few frames reach the viewer after a pause (§2.4). Needs a real IDR on resume (§14). |
 | VA-API | `vapostproc ! vah264enc rate-control=cbr b-frames=0` | One-frame delay to tune (§2.4). |
 | NVENC | `nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bframes=0 gop-size=-1` | |
@@ -510,7 +564,7 @@ Phase 5 requirements. The spike follows most of them already
 | No viewer | Chromium stops after 30 min; profile and tabs kept | 5 min–24 h, set by the administrator |
 | Encoder slots per device | from the broker's probe or an administrator setting | 10 NVENC sessions ran here without reaching a session limit, so the broker takes the limit from a probe or a setting, not from a table of cards |
 | CPU-only servers | — | 1–3 sessions; x264 1080p60 took ~0.6 of a core on synthetic content. On real pages at 30 fps (d1 · x264 · 30): stream unit 51 % (scroll) and 59 % (video) of a core, browser unit 51 % and 97 %. 60 fps is unreliable until the IDR item is fixed (§14) |
-| Encoder placement | — | The broker prefers an encoder on a different device from the drawing device |
+| Encoder placement | — | NVENC, then VA-API, then x264; with software drawing the encoder has its GPU to itself (§2.4) |
 
 ## 12. Changes to the plan
 
@@ -525,8 +579,8 @@ Phase 5 requirements. The spike follows most of them already
 | Phase 5: netns + nftables | Plus its own resolver, the host's addresses denied (fail closed), allow-listed `/run`, three users | Spike security review (§9) |
 | Performance targets | Kept until the tuned P0 and P1 runs are in | P0 typing p95 is 60–68 ms with a GPU encoder (target ≤ 50 ms, missed) and 60 ms CPU-only (target ≤ 80 ms, met); scroll p95 is about 100 ms. Causes and the tuning list: §2.4 |
 | Capture | Gated on XDamage; required, not optional | Without gating the stream unit spent 4.9 % of a core idle; with it, 1 % (§2.4) |
-| Xvfb + GPU drawing (decision in §1) | Under review: software drawing + a GPU encoder, or zero-copy (cage, dmabuf) for GPU drawing | Software drawing beat ANGLE on Vulkan on the Intel GPU in Xvfb: lower latency and about half the browser unit's CPU. The GPU path copies every frame back into Xvfb and shares the GPU with VA-API (§2.4) |
-| Encoder choice | The broker prefers an encoder on a different device from the drawing device | NVENC on the NVIDIA card beat VA-API on the Intel GPU Chrome draws on (§2.4) |
+| Xvfb + GPU drawing (decision in §1) | Xvfb + software drawing, the GPU leased for encoding; GPU drawing returns only with zero-copy (cage, dmabuf) | Software drawing beat ANGLE on Vulkan in Xvfb on both GPUs: lower latency and about half the browser unit's CPU. The GPU path copies every frame back into Xvfb, from the NVIDIA card over PCIe (§2.4) |
+| Encoder choice | The broker prefers NVENC, then VA-API, then x264 | NVENC beat VA-API whether or not VA-API shared the drawing GPU (§2.4) |
 | Hardware module (phase 1) | Detects a driver and library version mismatch and reports the device as unavailable until reboot; the broker skips it | Unattended upgrades left the NVIDIA kernel module and libraries at different versions (§2.2) |
 | Open decisions | Answered in §1 | Maintainer, 2026-12-05 |
 
@@ -552,13 +606,13 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 
 | Item | Known | Next step | Phase |
 | --- | --- | --- | --- |
-| NVIDIA drawing inside a unit | Cause found: unattended upgrades replaced the user-space libraries (595.99.02 → 595.112.07) while the 595.99.02 kernel module stayed loaded. NVML and Chrome's Vulkan on the card failed from then on, so d2-nvidia fell back to software in the units. It worked before the upgrade. NVENC kept working through the extracted 595.99.02 library (§2.2) | Reboot, then re-measure d2-nvidia. Phase 1: the hardware module detects a version mismatch and reports the device as unavailable until reboot; the broker skips it | 1 (probe), 4 |
-| NVIDIA utilisation | Not recorded in the matrix: NVML refused to start because of the mismatch | Record `nvidia-smi` encoder and GPU load in the re-measure after the reboot | 0 (rerun) |
+| NVIDIA drawing inside a unit | Done: after the reboot (module and libraries both 595.112.07) Chrome draws on the NVIDIA card inside the hardened unit and the sandbox check passes; it costs more than software drawing (§2.2, §2.4). Before the reboot, unattended upgrades had left the module at 595.99.02 and the libraries at 595.112.07 | Phase 1: the hardware module detects a version mismatch and reports the device as unavailable until reboot; the broker skips it | 1 (probe) |
+| NVIDIA utilisation | Done: one 1080p60 session at 6 Mbit/s used 3–9 % of the encoder and 1–11 % of the GPU (§2.4) | Resource Monitor shows it | 2 |
 | Capture gating | The spike's earlier valve sat after capture: ~24 % of a core over a mostly idle typing run, 4.9 % in an idle S1. With `--gate-capture` S1 shows about 1 % per unit and 0 fps (§2.4) | Build gating into the product: grab only on XDamage, only damaged rectangles | 4 |
 | x264 keyframe on resume | At 60 fps with gated capture, x264 encodes (~50 % of a core) but almost no frames reach the viewer (S2 lost 195–198 of 200): the forced IDR after a pause arrives late with intra-refresh and the keyint limits. x264 at 30 fps works | Force a real IDR at once on resume (x264 without intra-refresh, or keyint min 1); rerun x264 · 60 S2–S4 | 0 (rerun), 4 |
-| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb; NVENC on the second GPU beat VA-API on the drawing GPU (§2.4) | d1 + NVENC measured: best config (scroll 34 / 52 ms). Compare zero-copy (cage, dmabuf) for GPU drawing later; the broker prefers an encoder on a different device from any drawing device | 1, 4 |
+| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on both GPUs in Xvfb; VA-API was as slow on a free Intel GPU as on the drawing GPU (§2.4) | MVP: software drawing + NVENC (best measured, two runs). Compare zero-copy (cage, dmabuf) for GPU drawing later | 4 |
 | Client device | The P0 client is headless Chrome with software decode, on the same server | Re-measure with a real client device (P1) | 0 |
-| VA-API one-frame delay | 20 ms capture → encoded against 3.2 ms per frame | `target-usage`, `ref-frames=1`, queue or async depth; compare the NVENC and x264 rows | 0 (rerun), 4 |
+| VA-API one-frame delay | 20 ms capture → encoded against 3.2 ms per frame; as slow on a free GPU (§2.4), so the queue is the cause | `target-usage`, `ref-frames=1`, queue or async depth; compare the NVENC and x264 rows | 0 (rerun), 4 |
 | W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
 | Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
