@@ -39,6 +39,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 | --- | --- |
 | [Architecture](ARCHITECTURE.md) | How the server, worker, root helper, frontend and database fit together |
 | [Access policy](GROUPS.md) | How users, groups and rules decide access (implementation contract) |
+| [RAST Browser design](BROWSER-DESIGN.md) | Chrome on the server streamed into a window: the pipeline, measured latency, security rules and the parity checklist (phase 0) |
 | [Repository stats](REPO-STATS.md) | The README's traffic badges |
 | [Third-party licenses](THIRD-PARTY-LICENSES.md) | Licences of every dependency |
 

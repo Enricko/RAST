@@ -1,0 +1,566 @@
+# RAST Browser design (internal)
+
+RAST Browser runs Google Chrome or Chromium on the server, one per account,
+and streams it into a RAST window as H.264 video; the window sends input
+back. This document records phase 0 of the RAST Browser plan: the chosen
+pipeline, the spike's measured numbers, the answers to the plan's open
+decisions, and what phases 1–5 build on top. Update it when a decision
+changes.
+
+Status: phase 0, 2026-12-05. The spike is throwaway code on branch
+`spike/browser-stream` (`spike/browser/`, never merged); its `PROTOCOL.md`
+is the interface. Cells marked *pending* come from runs still to do.
+Section 1 holds the decisions; the rest is the evidence and the contract
+for later phases.
+
+## 1. Decision summary
+
+```
+device: RAST window                      server
+───────────────────                      ───────────────────────────────────────────────
+tabs, address bar ── HTTPS / WSS ──────► rast.service: sign-in, CSRF, access checks
+canvas ◄──────── W: H.264 frames ─────── │  /api/<prefix>/ → rast-browser server program
+                                         │  (WebSocket pass-through, host API 12)
+                                         │      │ sessions, signalling, CDP control
+                                         │      ▼ root helper starts two units per session
+<video> ◄─────── R: WebRTC (UDP) ─────── stream unit: host netns, leased encoder
+input ─── data channel or WebSocket ───► │  XDamage-gated capture → H.264 → W or R
+                                         │  XTest keys and mouse
+                                         ▼  X socket (peer uid checked)
+                                         browser unit: own netns + nftables, render lease
+                                            Xvfb + Chrome/Chromium deb, sandbox on, CDP pipe
+```
+
+| Question | Decision |
+| --- | --- |
+| Where Chromium comes from | The Chrome or Chromium deb the administrator installs (`google-chrome-stable` or a Chromium deb), found on disk. Control Panel shows its version and warns when it falls behind. RAST ships no Chromium for now; a RAST-shipped runtime is a later, separate decision. The snap is rejected (§10). |
+| Virtual display | Xvfb for the MVP. Chrome's drawing path there is under review: in P0, software drawing beat ANGLE on Vulkan (§2.4, §12). cage stays the fallback. |
+| Extensions | Off by managed policy. Administrators allow-list extensions per group. |
+| Idle | Hidden window: capture and encode stop at once. No viewer for 30 min (administrator: 5 min–24 h): Chromium stops, profile and tabs are kept. |
+| Session cap, this server | 4 running sessions, 1 per account, ≤ 10 tabs, 2 GB per browser. Other servers: §11. |
+| Transport | Start on W (H.264 over WebSocket, decoded with WebCodecs). Try WebRTC in parallel (host + srflx + optional administrator TURN); switch when ICE connects with lower RTT and loss. This reverses the plan's ladder (§6). |
+| Exposure through Cloudflare | A browser stream reachable from the internet sits behind RAST's sign-in (product) or Cloudflare Access (spike). A token in the URL alone is not enough. |
+| RAST core scope | Phase 3 adds a session launcher and WebSocket pass-through for packages (host API 12). Phases 1–2 probe devices through the root helper (§4, §12). |
+
+| Measure | Plan target | Measured on the test server | Status |
+| --- | --- | --- | --- |
+| Added input-to-screen, GPU encoder, p95 | ≤ 50 ms, same network | P0 loopback, typing (S2): W·VA-API 63 ms, W·NVENC 68, F·VA-API 71, R·NVENC 85, R·VA-API 103; p50 55–89 ms | Misses by 10–18 ms on W; tuning list in §2.4 |
+| Added input-to-screen, CPU only, p95 | ≤ 80 ms | P0 loopback, typing, d1 · W · x264 · 30 fps: p50 45 ms, p95 60 ms | Met (client CPU-bound; §2.4) |
+| Same network (P1), GPU | ≤ 50 ms p95 | pending | pending |
+| Through Cloudflare (P3) | ≥ 2× B0's fps at ≤ ½ its bandwidth | pending | pending |
+| Scrolling at 1080p with latency (phase 0 done-when) | shown and measured | P0 loopback, S3: W·NVENC p50 84 ms, p95 101 ms at 44 fps, 6.5 Mbit/s; W·VA-API 135 / 152 ms at 36 fps | Measured (§2.4) |
+| 1080p60 encode | GPU 1080p60, CPU 1080p30 | one encode: x264 512 fps, VA-API 311 fps, NVENC 181 fps (synthetic) | Capacity met |
+| Parallel 1080p60 encodes ≥ 55 fps | set by encoders and RAM | NVENC 10 of 10, VA-API 6 of 6, x264 6 of 6 tried | Enough for the cap of 4 |
+| Bandwidth | 2–10 Mbit/s | H.264 at 6 Mbit/s CBR: scroll 3.9–6.5 Mbit/s, video 4.0–6.3, typing 0.1–2.0 | Met |
+| Idle session CPU | near zero | S1 with damage-gated capture: browser unit 1 %, stream unit 1–2 % of a core, 0 fps, 0.0 Mbit/s on every transport. Without gating the stream unit used 4.9 % of a core idle | Met with gating; gating is required (§5) |
+| Old Browser (706fbc1), JPEG screencast via Cloudflare | baseline | ~12 fps, ~124 KB per frame, ~12.6 Mbit/s. B0 on loopback: typing 78 / 92 ms, scroll 88 / 118 ms, video 84 / 101 ms, but 47–72 Mbit/s | baseline |
+
+<!-- RESULTS: update the pending rows (P1, P3) from §2.5 once the P1–P3 runs are in; update the GPU-encoder row once the tuned P0 runs are in. -->
+
+## 2. Results
+
+Raw results: kept on the test server, in the stream unit's results folder
+and in the client's JSON files. The matrix script is on the spike branch
+(`spike/browser-stream`). The results folder goes away at clean-up (§14).
+
+### 2.1 Test server
+
+| Part | Value |
+| --- | --- |
+| CPU, RAM | Intel Core i7-9750H, 6 cores / 12 threads; 30 GiB |
+| GPU 1 | Intel UHD Graphics 630 (CFL GT2), `/dev/dri/renderD128`, Mesa 26.0.8 |
+| GPU 2 | NVIDIA GeForce GTX 1660 Ti Mobile, `/dev/dri/renderD129`, driver 595.99.02 |
+| System | Ubuntu 26.04, kernel 7.0, systemd 259 |
+| Browser | `google-chrome-stable` 158.0.8127.36 |
+| Media | GStreamer 1.28.2 (base, good, bad, ugly, libnice 0.1.23), ffmpeg 8.0.1, Xvfb 21.1.22, cage 0.2.1 |
+| Client, P0 | headless Chrome 158 on the same server |
+| Client, P1–P3 | the maintainer's Mac, Chrome pending <!-- RESULTS: Mac model, macOS and Chrome version --> |
+
+Encoder userspace the spike needed:
+
+- **VA-API (Intel)**: full H.264 encode (`VAEntrypointEncSlice`) needs
+  `intel-media-va-driver-non-free` (iHD). `i965-va-driver` also lists
+  EncSlice.
+- **NVENC**: needs `libnvidia-encode` and `libnvidia-decode` at the exact
+  driver version. The spike extracted the 595.99.02 debs from Launchpad into
+  a folder and set `LD_LIBRARY_PATH` in the unit. apt's candidate (595.112)
+  would have updated the driver as well. During the session, unattended
+  upgrades replaced the NVIDIA user-space libraries (595.99.02 → 595.112.07)
+  while the 595.99.02 kernel module stayed loaded; see §2.2 and §14.
+
+### 2.2 GPU drawing
+
+From CDP `SystemInfo.getInfo` in the browser unit.
+
+| Config | Display and flags | `gpu_compositing` / `rasterization` | Renderer | In a hardened unit |
+| --- | --- | --- | --- | --- |
+| d1 | Xvfb, Chrome defaults | software | llvmpipe | yes |
+| d2-intel | Xvfb, ANGLE on Vulkan, Intel ICD | enabled / enabled | ANGLE (Intel, Vulkan 1.4.335, UHD 630, Mesa 26.0.8); Skia Ganesh on Vulkan | yes |
+| d2-nvidia | Xvfb, ANGLE on Vulkan, NVIDIA ICD | enabled before the library upgrade; software inside the units after it | ANGLE "Internal Vulkan error -3" | not measured: driver and library versions mismatched (below, §14) |
+| d3 | cage headless, Wayland, Intel | GPU (GL ES 3.2) | Intel | outside the MVP; output fixed at 1280×720 |
+
+Chrome reports `video_encode: disabled_software` in d2-intel: its own
+encoder would run on the CPU here, one more reason the stream unit encodes
+(§5).
+
+Why d2-nvidia fell back to software: unattended upgrades replaced the NVIDIA
+user-space libraries (595.99.02 → 595.112.07) during the session, while the
+595.99.02 kernel module stayed loaded. From then on `nvidia-smi` and NVML
+refused to start (version mismatch) and Chrome's Vulkan on the NVIDIA card
+failed. d2-nvidia worked before the upgrade. NVENC kept working through the
+spike's extracted 595.99.02 encode library. After a reboot the module and the
+libraries match again, and the distro's `libnvidia-encode` matches too.
+d2-nvidia is to be measured again after the reboot.
+
+### 2.3 Encoder bench
+
+1080p60 `testsrc2` inside a unit: synthetic, easy content. CPU seconds
+include the test source and the format conversion.
+
+| Encoder | One encode: fps | ms per frame | CPU-s per 10 s | Parallel 1080p60 encodes ≥ 55 fps | Slowest of those |
+| --- | --- | --- | --- | --- | --- |
+| x264 (ultrafast, zerolatency) | 512 | 1.95 | 6.3 | 6 of 6 tried | 108 fps |
+| VA-API (iHD, UHD 630) | 311 | 3.2 | 3.6 | 6 of 6 tried | 74 fps |
+| NVENC (GTX 1660 Ti, 595.99.02) | 181 | 5.5 | 1.9 | 10 of 10 tried | 79 fps |
+
+NVENC ran 10 concurrent sessions on driver 595.99.02 without reaching a
+session limit. A unit's `TasksMax=256` limits parallel encodes inside one
+unit (encoders start many threads); per-session units avoid it.
+
+### 2.4 P0: loopback
+
+Client and server on the test server, so these numbers are the pipeline's
+own cost with near-zero network.
+
+**First run** (`20261205-094012-xvfb-va-w-na`): d2-intel, VA-API, 60 fps,
+6 Mbit/s CBR, constrained-baseline, W, S2 typing, 200 probes, 99 s.
+
+| Step | p50 ms | p95 ms |
+| --- | --- | --- |
+| Probe received → key injected (XTest) | 0.6 | 1.0 |
+| Injected → first captured frame with the new marker (Chrome paint + capture tick) | 18.8 | 28.1 |
+| Captured → encoded (VA-API) | 20.4 | 21.6 |
+| Encoded → sent | 1.0 | 1.3 |
+| Server total | 39.8 | 50.4 |
+| Client: network, decode, display (added − server) | 18.2 | 37.0 |
+| **Added input-to-screen** | **54.3** | **85.7** (max 102.5, 0 lost) |
+
+Decode p50 1.6 ms, p95 9.4 ms; RTT p50 0.8 ms; 2.3 Mbit/s.
+
+What the run shows:
+
+- **Capture tick.** ximagesrc grabs on a 60 Hz clock, so a change waits up
+  to 16.7 ms for the next grab. A grab triggered by XDamage removes the wait.
+- **VA-API holds a frame.** 20 ms from capture to encoded output, against
+  3.2 ms per frame in the bench, looks like a fixed one-frame queue. To tune:
+  `target-usage`, `ref-frames=1` (the run used 3), queue or async depth.
+- **Idle cost.** ximagesrc grabbed 6181 frames in 103 s (60 fps all the
+  time); the valve and queue after capture dropped 3670 of them before the
+  encoder. The stream process used 25 CPU-s (~24 % of a core) on a mostly
+  idle page.
+- **W backpressure.** The window of 2 unacknowledged frames dropped 212 of
+  2511 encoded frames even on loopback; acks leave after the frame is drawn,
+  and each drop forces a keyframe. §6 moves the gate before the encoder.
+- **Measurement caveat.** `t_page` (keydown → next animation frame in the
+  page) came out negative (p50 −5.6 ms, range −15.9 to +2.0): the
+  `requestAnimationFrame` timestamp is the frame's start and can precede the
+  keydown. Added latency subtracts `t_page`, so this run reads ~5 ms high at
+  p50. Later runs take `performance.now()` inside the callback.
+
+**Matrix conditions.**
+
+- **Client:** headless Chrome 158 on the same server, with software H.264
+  decode. It competes with the two units for CPU (load average 1.5–3.5
+  during the runs), so the numbers are pessimistic for latency and for cost.
+- **Server:** Xvfb 1920×1080, capture gated on XDamage (`--gate-capture`:
+  capture pauses while the screen is static), 6 Mbit/s CBR target, 60 fps
+  unless named. Display d2-intel unless named; d1 = software drawing.
+- **Scenarios:** S1 static page 60 s. S2 200 typing probes. S3 3×10 s of
+  120 px wheel steps every 16 ms, with probes. S4 a 30 s local 1080p60 clip,
+  then 30 s of YouTube, with probes during the clip. Each scenario is a
+  separate session.
+- **One matrix run**, no repeats. NVIDIA utilisation is not recorded: NVML
+  refused to start after the library upgrade (§2.2).
+
+Each cell: **S1** fps · Mbit/s · CPU % of a core, browser unit / stream unit.
+**S2, S3, S4** added input-to-screen p50 / p95 ms · fps shown · Mbit/s.
+
+| Config | S1 idle | S2 typing | S3 scroll | S4 video |
+| --- | --- | --- | --- | --- |
+| W · VA-API | 0.2 · 0.0 · 1 / 1 | 56 / 63 · 17.6 · 2.0 | 135 / 152 · 36 · 4.0 | 119 / 152 · 40 · 4.0 |
+| W · NVENC | 0.2 · 0.0 · 1 / 2 | 55 / 68 · 18.4 · 0.3 | **84 / 101** · 44 · 6.5 | **68 / 101** · 50 · 6.3 |
+| W · x264 · 60 † | 0.1 · 0.0 · 1 / 1 | n/a, 198 of 200 lost · 0.1 · 0.0 | 84 / 101 · 18 · 1.8 (45 of 64 lost) | 134 / 601 · 1.9 · 0.2 (51 of 59 lost) |
+| R · VA-API | 0.1 · 0.0 · 1 / 1 | 89 / 103 · 15.4 · 0.4 | 153 / 185 · 31 · 3.9 | 136 / 185 · 30 · 4.2 (5 lost) |
+| R · NVENC | 0.1 · 0.0 · 1 / 1 | 65 / 85 · 19.6 · 0.4 | 118 / 151 · 52 · 6.5 | 102 / 119 · 57 · 6.3 |
+| F · VA-API | 0.2 · 0.0 · 1 / 1 | 61 / 71 · 18.3 · 2.0 | 140 / 170 · 37 · 4.0 | 136 / 157 · 40 · 4.1 |
+| B0 (JPEG screencast, q 75, 33 ms ack) | 0.0 · 0.0 · 1 / 0 | 78 / 92 · 2.0 · 0.3 | 88 / 118 · 37 · **71.8** | 84 / 101 · 36 · **47.1** |
+| d1 · W · x264 · 30 fps (no GPU) | 0.1 · 0.0 · 1 / 1 | **45 / 60** · 12.3 · 0.1 | 51 / 84 · 29 · 5.4 | 67 / 84 · 31 · 5.6 |
+| d1 · W · x264 · 60 fps (no GPU) † | 0.2 · 0.0 · 1 / 1 | n/a, 195 of 200 lost · 0.4 · 0.0 | 35 / 68 · 44 · 5.3 (3 of 63 lost) | 51 / 69 · 11.5 · 1.2 (37 of 60 lost) |
+
+† x264 at 60 fps with gated capture is unreliable: it encodes (about 50 % of
+a core) but few frames reach the viewer. Do not read its latency, fps or
+bandwidth as the pipeline's cost. The cause is in the findings below.
+
+Server CPU, % of one core, browser unit / stream unit:
+
+| Config | S3 scroll | S4 video |
+| --- | --- | --- |
+| W · VA-API | 96 / 32 | 141 / 36 |
+| W · NVENC | 81 / 38 | 120 / 45 |
+| W · x264 · 60 † | 80 / 103 | 123 / 106 |
+| R · VA-API | 96 / 34 | 134 / 36 |
+| R · NVENC | 80 / 42 | 119 / 47 |
+| F · VA-API | 96 / 33 | 138 / 35 |
+| B0 | 160 / 10 | 206 / 7 |
+| d1 · W · x264 · 30 fps | 51 / 51 | 97 / 59 |
+| d1 · W · x264 · 60 fps † | 53 / 94 | 113 / 113 |
+
+What the matrix shows:
+
+- **Idle.** Every transport shows about 0 fps and 0.0 Mbit/s in S1; both
+  units use about 1 % of a core. Without gating, the stream unit spent 4.9 %
+  of a core idle, because capture still polled at 60 fps. Gating capture on
+  damage is required.
+- **Typing.** p95 is 60–68 ms with W or a GPU encoder and 60 ms CPU-only
+  (d1 · x264 · 30). The plan's targets are ≤ 50 ms with a GPU encoder
+  (missed) and ≤ 80 ms CPU-only (met). In the first run's server breakdown
+  (VA-API, untuned): inject 0.6 ms, Chrome paint + capture 19 ms, VA-API
+  encode 20 ms (a fixed one-frame queue), send 1 ms.
+- **x264 at 60 fps with gated capture fails.** A forced IDR after a pause
+  arrives late with intra-refresh and the keyint limits, so almost no frames
+  reach the viewer (S2 lost 195–198 of 200). x264 at 30 fps works. The
+  product must force a real IDR at once on resume, for example x264 without
+  intra-refresh or with keyint min 1. This is an open item (§14).
+- **Scrolling at 1080p (phase 0 done-when).** W · NVENC is the best GPU
+  row: 84 / 101 ms at 44 fps and 6.5 Mbit/s. W · VA-API reaches 135 / 152 ms
+  at 36 fps. p95 is about 100 ms at best.
+- **Video.** W · NVENC 68 / 101 ms at 50 fps and 6.3 Mbit/s; R · NVENC
+  102 / 119 ms at 57 fps; W · VA-API 119 / 152 ms at 40 fps.
+- **NVENC beats VA-API** because NVENC runs on the separate NVIDIA card,
+  while VA-API shares the Intel GPU that Chrome draws on: scroll p50 84 ms
+  against 135 ms, video 68 ms against 119 ms. Encoding and drawing should not
+  share a GPU when a second one exists. The broker should prefer an encoder
+  on a different device from the drawing device.
+- **Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb** on
+  these pages: lower latency and about half the browser unit's CPU in S3
+  (51–53 % against 80–96 %). The GPU path copies every frame back into Xvfb
+  and shares the Intel GPU with VA-API. d1 + NVENC is the next config to
+  measure.
+- **H.264 against JPEG.** For the same scroll and video, B0 needed
+  47–72 Mbit/s on loopback against 4–6.5 Mbit/s for H.264, about 10 times
+  more. B0's latency looks competitive only because loopback has unlimited
+  bandwidth; through Cloudflare the old Browser reached ~12 fps.
+- **WebRTC on loopback was slower than W** (jitter buffer 8–11 ms plus
+  pacing: R · NVENC scroll 118 ms against W · NVENC 84 ms) but reached more
+  fps (52 against 44; video 57 against 50). Its value shows on remote, lossy
+  paths (P1–P3, pending). R's S2 fps and freeze columns reflect the probe
+  rate, not quality.
+- **Tuning list**, before P1: capture on damage instead of 60 fps polling
+  (about 8 ms average wait); the VA-API queue (`target-usage`,
+  `ref-frames=1`); the W ack window (2 frames caused 80–700 server drops
+  per run; budget by time); an encoder on the second GPU; a real client
+  device instead of a CPU-bound headless client.
+
+<!-- RESULTS: add a "W · VA-API (tuned)" row if the VA-API tuning runs; add the d1 · NVENC and d2-nvidia rows after the reboot. -->
+
+### 2.5 Remote paths
+
+GPU = the best P0 GPU config; CPU = d1 · x264. WebCodecs needs a secure
+context, so P1 and P2 use Chrome's "Insecure origins treated as secure" flag
+for the spike address on the Mac only. P3 runs behind Cloudflare Access; its
+TURN rows use a Cloudflare Realtime TURN key.
+
+| Path | Transport | RTT ms | GPU: added p50 / p95 ms | GPU: scroll fps, Mbit/s | CPU: added p50 / p95 ms | Notes (ICE pair, edge) |
+| --- | --- | --- | --- | --- | --- | --- |
+| P1 same LAN (Tailscale direct) | W | pending | pending | pending | pending | pending |
+| P1 | R | pending | pending | pending | pending | pending |
+| P1 | B0 | pending | pending | pending | — | pending |
+| P2 remote, Tailscale | W | pending | pending | pending | pending | pending |
+| P2 | R | pending | pending | pending | pending | pending |
+| P2 | B0 | pending | pending | pending | — | pending |
+| P3 remote, Cloudflare Tunnel | W | pending | pending | pending | pending | pending |
+| P3 | F | pending | pending | pending | — | pending |
+| P3 | R, host + srflx | pending | pending | pending | pending | pending |
+| P3 | R, TURN over UDP | pending | pending | pending | — | pending |
+| P3 | R, TURN over TLS 443 only | pending | pending | pending | — | pending |
+| P3 | B0 | pending | pending | pending | — | pending |
+
+<!-- RESULTS: P1–P3 from the Mac; record `tailscale ping` (direct or relayed), the Cloudflare colo from /cdn-cgi/trace, the selected ICE candidate pair types, and whether WebRTC connected at all per network. Optional P4 (phone hotspot) as extra rows. -->
+
+## 3. Method
+
+- **Probe.** Every 400–600 ms (random) the client sends `{seq, t_send}`;
+  the stream unit injects a real keypress with XTest into a focused field of
+  `marker.html`. The page counts keys and shows the counter (mod 256) as
+  8 black or white 24 px blocks at screen 0,0.
+- **Screen time.** WebRTC: `requestVideoFrameCallback`, read the strip, take
+  `expectedDisplayTime`. W, F, B0: read the strip from the decoded frame,
+  take the animation frame after drawing.
+- **Added latency** = screen time − `t_send` − `t_page`. p50, p95, max; a
+  probe unseen after 2 s is lost.
+- **Server breakdown** (monotonic clock in the stream unit): received →
+  injected → first raw frame showing the new counter (8 pixels read before
+  the encoder) → encoded → sent. RTT from a 1 Hz ping on the same channel.
+- **fps and quality:** frames shown per second, frame interval p95,
+  WebRTC `inbound-rtp` stats (framesDropped, freezes, jitter buffer, NACK,
+  PLI), decode time.
+- **Cost:** `CPUUsageNSec`, `MemoryCurrent` and `IPEgressBytes` deltas per
+  unit; `nvidia-smi` encoder and GPU load; i915 PMU busy counters.
+- **Scenarios:** S1 idle static page 60 s; S2 200 typing probes; S3 wheel
+  120 px every 16 ms, 3×10 s on a long article; S4 local 1080p60 clip, then
+  YouTube 1080p, 30 s each, muted.
+- **Paths:** P0 loopback (headless client Chrome on the server, automated);
+  P1 the Mac on the same LAN; P2 the Mac remote through Tailscale; P3 the Mac
+  remote through Cloudflare Tunnel.
+
+## 4. Processes and units
+
+`rast.service` keeps its hardening (`deploy/rast.service`): it hides
+`/dev/dri` (`PrivateDevices`), blocks setuid and user namespaces
+(`NoNewPrivileges`, `RestrictNamespaces`), allows only `AF_INET`,
+`AF_INET6` and `AF_UNIX` (so libnice finds zero interfaces) and caps
+RAST and its packages at `MemoryMax=1G`. A package's server program runs
+inside it. So Chromium, capture, encode and WebRTC run in per-session units
+that RAST's root helper starts, as the reverted Browser (706fbc1) did. The
+package proxy (`src/apphost/proxy.rs`) also drops `Upgrade` and
+`Connection` today, so packages need a WebSocket path.
+
+| Unit | Runs | User | Network | Devices | Limits |
+| --- | --- | --- | --- | --- | --- |
+| `rast.service` (unchanged) | RAST; proxies `/api/<prefix>/` to the package and passes its WebSockets through | `rast` | host | none | shared 1 G |
+| package server program | `rast-browser`: window API, sessions, signalling, CDP control, downloads and uploads through the host API | package user | host, through `rast.service` | none | inside `rast.service` |
+| browser unit, per session | Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | the leased render node | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
+| stream unit, per session | capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients), loopback, link-local and multicast denied | the leased encoder | `TasksMax=512`, `MemoryMax=2G` in the spike (never hit; §11) |
+
+Between the units, all in a runtime folder only the session's users reach:
+
+- **X display:** Xvfb's socket file, bound at `/tmp/.X11-unix` in both
+  units; no TCP. The stream unit checks the X server's peer uid
+  (`SO_PEERCRED`) after connecting.
+- **CDP:** Chrome speaks CDP over `--remote-debugging-pipe` only. A relay in
+  the browser unit offers it on a 0600 Unix socket and accepts only the
+  package server's and the stream unit's uids.
+- **Frames for W:** the stream unit hands H.264 access units to the package
+  server over a Unix socket; the package server writes them to the
+  WebSocket.
+- **Audio (phase 4):** a per-session PulseAudio (or PipeWire) null sink
+  whose socket lives in the same folder.
+
+**Host API 12** (phase 3) adds, besides the plan's hardware leases:
+
+- **Session launcher.** RAST's root helper starts a session's two units
+  from templates in RAST, never from properties the package passes. The
+  package names which of its own executables run in each unit; RAST computes
+  the user, netns and deny list, profile folder, limits and devices from the
+  account, the group's settings and the session's leases. One session per
+  account; leases end with the session; revoking the app's grant stops its
+  sessions. Session start and stop go to the activity log.
+- **Lease kinds:** `video-encode` (plan) and `render` (Chrome's GPU
+  drawing). The browser unit gets the render node, the stream unit the
+  encoder.
+- **WebSocket pass-through** under `apiPrefix`, checked like
+  `src/api/terminal.rs`: same-origin `Origin`, the CSRF token in the first
+  message, session and access re-checked every minute, socket closed when
+  either is gone.
+
+The profile lives in `<RAST_APP_DATA>/accounts/<id>/profile` (0700). The
+launcher binds it into the browser unit and gives it to the browser user;
+the package server never reads it.
+
+## 5. Media
+
+| Stage | MVP choice | Notes |
+| --- | --- | --- |
+| Display | Xvfb, 24-bit, 1920×1080 | Following the window's size and pixel ratio is an open item (§14). |
+| Chrome drawing | `--use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE --ignore-gpu-blocklist`, `VK_DRIVER_FILES` = the render lease's ICD | Without a render lease Chrome draws in software (d1). NVIDIA drawing in a unit is an open item. |
+| Capture | XShm grab triggered by XDamage, only the damaged rectangles into a kept frame; nothing grabbed while nothing changes; the first frame after a pause goes out at once | The spike grabbed full frames at 60 fps and closed a valve after capture: §2.4 shows the cost. |
+| Encoder | Per lease: NVENC, then VA-API, then x264; the broker prefers an encoder on a different device from the drawing device (§2.4) | H.264 Annex-B, zero B-frames, CBR with ~100 ms VBV, IDR on request (PLI), SPS/PPS repeated; profile (constrained-baseline or high) pending. |
+| x264 | `tune=zerolatency speed-preset=ultrafast intra-refresh=true bframes=0 vbv-buf-capacity=100` | At 60 fps with gated capture, few frames reach the viewer after a pause (§2.4). Needs a real IDR on resume (§14). |
+| VA-API | `vapostproc ! vah264enc rate-control=cbr b-frames=0` | One-frame delay to tune (§2.4). |
+| NVENC | `nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bframes=0 gop-size=-1` | |
+| Bitrate | Start 6 Mbit/s at 1080p | W steps down on rising ack delay; R follows WebRTC congestion control. |
+| Cursor | Drawn by the window from XFixes cursor shapes | The video carries no pointer, so the pointer itself never lags. |
+| Audio | Phase 4: null sink → Opus 48 kHz → R audio track, or W binary messages | Unmeasured in phase 0. |
+
+Rejected: **Chrome as its own encoder** (tab capture or `getDisplayMedia`
+with its own WebRTC). Chrome on Linux encodes with VA-API behind flags or in
+software, never NVENC, so the broker is bypassed; the capturer and WebRTC
+peer would live in the process that renders hostile pages, inside the netns
+that refuses LAN and Tailscale clients; tab capture misses popups, `<select>`
+lists and permission prompts.
+
+**cage** (wlroots, headless) gives zero-copy dmabuf and damage-aware
+screencopy and draws on Intel (GL ES 3.2), but its headless output is fixed
+at 1280×720. It stays the fallback if Xvfb's copies cost too much.
+
+## 6. Transport
+
+| Step | What happens |
+| --- | --- |
+| 1. Connect | The window opens a WebSocket under `/api/<prefix>/` (host API 12 pass-through). It carries signalling, control and, at first, video (W). |
+| 2. W | One H.264 access unit per binary message: `u8 type` (1 H.264, 2 JPEG), `u8 flags` (bit 0 keyframe), `u32 frame_seq`, `f64 server_ms`, data. WebCodecs `VideoDecoder` with `optimizeForLatency`, hardware preferred, software as fallback; the newest decoded frame is drawn at each animation frame. |
+| 3. WebRTC in parallel | The stream unit offers WebRTC: H.264 (`rtph264pay aggregate-mode=zero-latency`), data channel `input` (ordered), ICE over UDP only (host + srflx, plus a relay when the administrator set up TURN). Receiver `jitterBufferTarget = 0`. |
+| 4. Switch | When ICE connects, compare RTT (ping on each path) and loss for ~2 s; move video and input to WebRTC if it is better. The WebSocket stays for signalling and control; video moves back to W if WebRTC stalls. |
+
+Rules:
+
+- **Backpressure before the encoder.** Dropped P-frames force a keyframe
+  (§2.4: 212 drops on loopback). The stream unit pauses capture while more
+  than ~50 ms of frames are unacknowledged, and the window acks when a frame
+  is decoded, not drawn.
+- **Through Cloudflare** the WebSocket is TCP: loss stalls it
+  (head-of-line). The stream unit steps the bitrate down when ack delay rises.
+- **TURN** is opt-in per install: Cloudflare Realtime TURN (both ends dial
+  out, so it works behind the Tunnel) or coturn on a public IP. The package
+  server mints credentials valid ≤ 10 min per session.
+- **Network facts on the test server:** outbound UDP is allowed (ufw output
+  ACCEPT + conntrack), so srflx works without router changes wherever the
+  client's NAT allows it; the Tunnel carries HTTP and WebSockets only;
+  Tailscale gives the maintainer's devices a direct UDP path.
+- **F** (video as a streamed `fetch` body, input POSTed) works through
+  today's package proxy. It stays a measured fallback (P3) in case the
+  pass-through slips.
+
+## 7. Input, clipboard, IME
+
+| Input | Path |
+| --- | --- |
+| Mouse, buttons, wheel | XTest in the stream unit; window coordinates scaled to the screen; moves coalesced per frame |
+| Keys | DOM `code` → X keycode table (US layout in Xvfb); keys that produce text the table lacks go as text |
+| Text and IME | CDP `Input.insertText`; composition through `Input.imeSetComposition` |
+| Mac | Cmd shortcuts map to Ctrl (copy, paste, select all, find, tabs); full list in phase 4 |
+| Focus | X input focus stays on Chrome's window (no window manager runs) |
+| Touch (phone layout) | taps → clicks, drags → wheel |
+| Clipboard, device → page | On the paste shortcut the window reads the device clipboard; the stream unit owns the X `CLIPBOARD` selection with that text, then sends Ctrl+V |
+| Clipboard, page → device | The stream unit watches `CLIPBOARD` owner changes (XFixes), reads the text and sends it; the window writes it on the person's next gesture. Text only in the MVP |
+
+## 8. Control over CDP
+
+Chrome runs in kiosk mode; the RAST window draws the tabs and address bar.
+
+| Feature | CDP |
+| --- | --- |
+| Tabs | `Target.createTarget`, `closeTarget`, `activateTarget`; popups and new windows (`targetCreated` with an `openerId`) become tabs; ≤ 10 tabs |
+| Navigation | `Page.navigate`, `Page.reload`, `Page.stopLoading`, `Page.getNavigationHistory` + `navigateToHistoryEntry`; titles from the history (in 706fbc1 `targetInfoChanged` missed them) |
+| Downloads | `Browser.setDownloadBehavior` (`allowAndName`) into a per-session folder; on `Browser.downloadProgress` done, the package server copies the file into Home → Downloads through the host API (quota, File Station events) with 706fbc1's checks (`O_NOFOLLOW`, one link, owned by the session's user), then deletes it |
+| Uploads | `Page.setInterceptFileChooserDialog` → `fileChooserOpened` → the window's File Station picker → bytes from the host API into a read-only per-session folder → `DOM.setFileInputFiles` |
+| Page dialogs | `Page.javascriptDialogOpening` → a dialog inside the window → `Page.handleJavaScriptDialog` |
+| Permissions | Camera, microphone, location and notifications start denied (`Browser.setPermission`); a prompt in the window grants per site (after the MVP) |
+| Clear browsing data | `Network.clearBrowserCookies` and `Storage.clearDataForOrigin`, or the helper removes a stopped profile |
+| Tabs after an idle stop | Policy `RestoreOnStartup: 1` |
+| Sign-ins | Chrome's own user agent and no `--enable-automation`, so Google sign-in sees an ordinary browser (check pending) |
+
+## 9. Security
+
+Phase 5 requirements. The spike follows most of them already
+(`spike/browser/units.sh`, reviewed twice).
+
+| Rule | Why |
+| --- | --- |
+| Chrome keeps its sandbox; `--no-sandbox`, `--disable-*sandbox`, `--no-zygote` and `--single-process` never appear | Under `NoNewPrivileges` the sandbox uses user namespaces through Ubuntu's `chrome` AppArmor profile. Spike renderers: `NoNewPrivs 1`, `Seccomp 2`, own user, pid and net namespaces. |
+| Each browser unit has its own netns. nftables there refuses `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `10/8`, `100.64/10`, `172.16/12`, `192.168/16`, `169.254/16` (cloud metadata), multicast, `255.255.255.255`, `fc00::/7`, `fe80::/10`, and every address of the host, computed at start; an odd or empty address list fails the start. The unit's `IPAddressDeny` repeats the list. Administrators may allow private ranges per group (default off) | A browser reaches whatever the server reaches. |
+| The browser netns has its own resolver: public resolvers, or the administrator's, allowed by address and port 53 only; never the host's stub | `IPAddressAllow` works per address, not per port: the spike's `127.0.0.53` exception reached every service bound to `0.0.0.0` or `[::]` (the review reached SSH, CUPS and two more local services). The reverted Browser's `IPAddressAllow=127.0.0.1/32` for its proxy opened that whole address the same way. |
+| The browser unit sees an allow-listed `/run` (an empty tmpfs plus the session folder) | World-writable host sockets (xpra, tailscaled, mysqld, ssh-unix-local, cups, polkit, snapd, docker) are reachable from a unit otherwise. The spike hides them with `InaccessiblePaths`. |
+| Abstract Unix sockets stay out of reach | They are shared per network namespace: the browser's own netns hides the host's. The stream unit stays in the host netns, so it checks the X server's peer uid; the spike also refuses to start when the X display's abstract name is taken and checks its owner after start. |
+| Browser unit, stream unit and package server run as three different users, each with its own state and home | Same-uid units can tamper with each other. The stream process sets `PR_SET_DUMPABLE 0`; GStreamer loads plugins from the system folder only (`GST_PLUGIN_SYSTEM_PATH_1_0`, empty `GST_PLUGIN_PATH_1_0`) with its registry in the unit's own state. |
+| Secrets stay out of argv: URL tokens, cookies, the X cookie and TURN credentials go through 0600 files, stdin or the environment; units set `ProtectProc=invisible` | `/proc/<pid>/cmdline` is world-readable without `hidepid`. |
+| Per-session managed policy, bound read-only over `/etc/opt/chrome/policies/managed` (Chromium: `/etc/chromium/policies/managed`) with `TemporaryFileSystem=/etc/opt` | Blocks `file://*`, `chrome://*`, `devtools://*`, `chrome-untrusted://*`, `view-source:*`; `ExtensionInstallBlocklist: ["*"]` plus the group's allow-list; downloads only into the session folder; Chrome sign-in and sync off. |
+| `DevicePolicy=closed`; only the leased nodes (render node; NVIDIA adds `nvidia0`, `nvidiactl`, `nvidia-uvm`, and `nvidia-modeset` for drawing) | Devices follow the broker's grants. |
+| Empty capability bounding set, `ProtectKernel*`, `ProtectControlGroups`, `LockPersonality`, `RestrictRealtime`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` | `MemoryDenyWriteExecute`, `RestrictNamespaces`, `PrivateUsers` and `ProtectClock` stay off: they break Chrome's JIT or sandbox, or `/dev/dri`. |
+| `MemoryMax`, `MemoryHigh`, `TasksMax`, `CPUWeight` per unit (§11) | Each session stays within its share of the server. |
+| The stream unit drops remote ICE candidates on loopback, link-local, multicast or the host's own addresses, and denies them by `IPAddressDeny` too | libnice sends STUN checks to any address a client lists. |
+| Every route and the WebSocket pass RAST's sign-in, CSRF and access checks (§4). Exposed through Cloudflare: RAST's sign-in, or Cloudflare Access for the spike | A query token alone is not enough on a public hostname. |
+| The activity log records session start and stop, downloads, clearing, grants and leases; never pages or titles | Same as RAST Web. |
+
+## 10. Chromium source and updates
+
+| Source | Updates | Fit (own user, sandbox, `/dev/dri`) | Verdict |
+| --- | --- | --- | --- |
+| `google-chrome-stable` deb | Google's signed apt repo; security fixes the same day through unattended-upgrades | setuid sandbox + AppArmor user-namespace profile; works unprivileged on the test server | **Use** (has H.264, AAC, Widevine) |
+| Chromium deb (distro or a PPA) | the packager's | fine; check its AppArmor profile (§14) | **Use** when the administrator prefers it; may lack proprietary codecs |
+| Chromium snap | snapd swaps the binary under running sessions | snap-confine wants a real user with a home; profiles outside snap paths blocked; no `DynamicUser` | Rejected |
+| Chrome for Testing, Chromium snapshots | manual downloads | user namespaces only | Rejected (testing builds) |
+| RAST-signed runtime in App Center | RAST republishes every stable and security release | needs its own AppArmor profile or a root-installed setuid helper | Later, separate decision |
+
+- RAST finds the binary on disk (`/opt/google/chrome/chrome`, the Chromium
+  deb's path) and reads its version. Control Panel shows it and warns when
+  it is older than the current stable release.
+- An apt upgrade while sessions run: new sessions start the new version;
+  running ones show "Restart to update" in the window and restart at their
+  next idle stop.
+- The app is named RAST Browser. RAST redistributes no Chrome; the window's
+  About says which browser it runs.
+
+## 11. Resource policy
+
+| Setting | Test server | Other servers |
+| --- | --- | --- |
+| Running sessions | 4 | min(administrator cap, ⌊(MemAvailable − 4 GiB) / 2 GiB⌋, encoder slots + ⌊cores / 4⌋) |
+| Sessions per account | 1 | 1 |
+| Tabs per session | 10 | 10 |
+| Browser unit | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` | same |
+| Stream unit | `TasksMax=512`, `MemoryMax=2G` in the spike; never hit. The bench unit with 22 parallel encodes peaked at 1.3 GB | same |
+| Hidden window | capture and encode stop at once | same |
+| No viewer | Chromium stops after 30 min; profile and tabs kept | 5 min–24 h, set by the administrator |
+| Encoder slots per device | from the broker's probe or an administrator setting | 10 NVENC sessions ran here without reaching a session limit, so the broker takes the limit from a probe or a setting, not from a table of cards |
+| CPU-only servers | — | 1–3 sessions; x264 1080p60 took ~0.6 of a core on synthetic content. On real pages at 30 fps (d1 · x264 · 30): stream unit 51 % (scroll) and 59 % (video) of a core, browser unit 51 % and 97 %. 60 fps is unreliable until the IDR item is fixed (§14) |
+| Encoder placement | — | The broker prefers an encoder on a different device from the drawing device |
+
+## 12. Changes to the plan
+
+| Plan | Now | Why |
+| --- | --- | --- |
+| The app "ships Chromium" | It uses the Chrome or Chromium deb the administrator installs | Same-day security updates from the vendor; Chromium builds exceed RAST's CI runners; the snap does not fit |
+| Phase 4 fallback order: WebRTC UDP → TURN → WebSocket | W first, WebRTC as an upgrade | Most installs sit behind Cloudflare Tunnel, which carries no UDP; W gives the first frame at once |
+| Phase 3: hardware leases | Leases (`video-encode`, `render`) + session launcher + WebSocket pass-through, all in host API 12 | `rast.service`'s hardening forces per-session units; the proxy drops WebSocket upgrades |
+| Phases 1–2: test encodes and NVML inside RAST | Through the root helper in a transient unit | `rast.service` has `PrivateDevices`; relaxing it is the alternative, decided in phase 1 |
+| Phase 1: confirm codecs by a test encode | Also name the missing userspace (iHD non-free or i965; `libnvidia-encode` at the driver's exact version), install nothing | apt's NVIDIA candidate would update the driver |
+| Phase 4: GStreamer + webrtcbin with the leased encoder | In a stream unit separate from Chromium, with damage-gated capture and backpressure before the encoder | §2.4, §9 |
+| Phase 5: netns + nftables | Plus its own resolver, the host's addresses denied (fail closed), allow-listed `/run`, three users | Spike security review (§9) |
+| Performance targets | Kept until the tuned P0 and P1 runs are in | P0 typing p95 is 60–68 ms with a GPU encoder (target ≤ 50 ms, missed) and 60 ms CPU-only (target ≤ 80 ms, met); scroll p95 is about 100 ms. Causes and the tuning list: §2.4 |
+| Capture | Gated on XDamage; required, not optional | Without gating the stream unit spent 4.9 % of a core idle; with it, 1 % (§2.4) |
+| Xvfb + GPU drawing (decision in §1) | Under review: software drawing + a GPU encoder, or zero-copy (cage, dmabuf) for GPU drawing | Software drawing beat ANGLE on Vulkan on the Intel GPU in Xvfb: lower latency and about half the browser unit's CPU. The GPU path copies every frame back into Xvfb and shares the GPU with VA-API (§2.4) |
+| Encoder choice | The broker prefers an encoder on a different device from the drawing device | NVENC on the NVIDIA card beat VA-API on the Intel GPU Chrome draws on (§2.4) |
+| Hardware module (phase 1) | Detects a driver and library version mismatch and reports the device as unavailable until reboot; the broker skips it | Unattended upgrades left the NVIDIA kernel module and libraries at different versions (§2.2) |
+| Open decisions | Answered in §1 | Maintainer, 2026-12-05 |
+
+<!-- RESULTS: revise the "Performance targets" row once the tuned P0 runs and P1 are measured. -->
+
+## 13. Parity checklist (RAST Web → RAST Browser)
+
+Phase 5 ticks these before `rast-web` is marked deprecated.
+
+- [ ] Start page with a search box and per-account shortcuts (RAST Web's `sites.json` moved across); Home (Alt+Home); "Use this page as start page"
+- [ ] Address bar takes an address or a search (Bing; DuckDuckGo, Brave Search, Wikipedia); Back, Forward, Reload, Stop; Ctrl+L, Alt+←/→, Ctrl+R
+- [ ] Links, forms, text selection, copy and paste both ways; middle click or Ctrl+click opens a new tab; link context menu (open, copy)
+- [ ] Scrolling by wheel, touch and keyboard; phone layout; light and dark themes
+- [ ] Downloads to Home → Downloads within the quota; uploads from RAST files
+- [ ] Sign-ins kept per account; Clear browsing data (cookies, site storage, shortcuts)
+- [ ] Public addresses only, also after redirects and for every DNS answer
+- [ ] Activity log: session start and stop, downloads, clearing; never visited pages
+- [ ] Reload offer after an update; reconnect after a network loss
+- [ ] RAST AI's browser tool works without `rast-web`
+- [ ] Beyond parity: video with sound, WebSockets, YouTube, Gmail and Google sign-in, targets met through Cloudflare Tunnel
+
+## 14. Open items
+
+| Item | Known | Next step | Phase |
+| --- | --- | --- | --- |
+| NVIDIA drawing inside a unit | Cause found: unattended upgrades replaced the user-space libraries (595.99.02 → 595.112.07) while the 595.99.02 kernel module stayed loaded. NVML and Chrome's Vulkan on the card failed from then on, so d2-nvidia fell back to software in the units. It worked before the upgrade. NVENC kept working through the extracted 595.99.02 library (§2.2) | Reboot, then re-measure d2-nvidia. Phase 1: the hardware module detects a version mismatch and reports the device as unavailable until reboot; the broker skips it | 1 (probe), 4 |
+| NVIDIA utilisation | Not recorded in the matrix: NVML refused to start because of the mismatch | Record `nvidia-smi` encoder and GPU load in the re-measure after the reboot | 0 (rerun) |
+| Capture gating | The spike's earlier valve sat after capture: ~24 % of a core over a mostly idle typing run, 4.9 % in an idle S1. With `--gate-capture` S1 shows about 1 % per unit and 0 fps (§2.4) | Build gating into the product: grab only on XDamage, only damaged rectangles | 4 |
+| x264 keyframe on resume | At 60 fps with gated capture, x264 encodes (~50 % of a core) but almost no frames reach the viewer (S2 lost 195–198 of 200): the forced IDR after a pause arrives late with intra-refresh and the keyint limits. x264 at 30 fps works | Force a real IDR at once on resume (x264 without intra-refresh, or keyint min 1); rerun x264 · 60 S2–S4 | 0 (rerun), 4 |
+| Drawing and encoding on one GPU | Software drawing (d1) beat ANGLE on Vulkan on the Intel GPU in Xvfb; NVENC on the second GPU beat VA-API on the drawing GPU (§2.4) | Measure d1 + NVENC; compare zero-copy (cage, dmabuf) for GPU drawing; the broker prefers an encoder on a different device | 0 (rerun), 1, 4 |
+| Client device | The P0 client is headless Chrome with software decode, on the same server | Re-measure with a real client device (P1) | 0 |
+| VA-API one-frame delay | 20 ms capture → encoded against 3.2 ms per frame | `target-usage`, `ref-frames=1`, queue or async depth; compare the NVENC and x264 rows | 0 (rerun), 4 |
+| W backpressure | 212 of 2511 frames dropped on loopback in the first run; the matrix shows 80–700 server drops per W run with the 2-frame ack window | Gate before the encoder, ack on decode, budget by time | 4 |
+| Latency measurement | `t_page` reads up to 16 ms negative | `performance.now()` in the animation-frame callback | 0 (rerun) |
+| Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
+| Session launcher details | — | A stable uid per account (so the profile keeps its owner), the netns uplink (pasta, or veth + nftables on the host), socket ownership between units | 3 |
+| Chromium deb sandbox | Chrome uses the `chrome` AppArmor profile | Confirm a Chromium deb's profile allows user namespaces, or that its setuid sandbox is present | 4 |
+| Uploads under policy | The spike sets `AllowFileSelectionDialogs: false` | Check that `Page.setInterceptFileChooserDialog` still fires with it | 4 |
+| Chrome updated under a running session | — | Confirm new tabs keep working after an apt upgrade; otherwise restart at once with tabs restored | 4 |
+| Google sign-in, Gmail, YouTube with sound | pending | Optional check in phase 0; phase 4's done-when | 0, 4 |
+| P1–P3 runs | pending; Cloudflare runs need Cloudflare Access and a TURN key | The maintainer runs them from the Mac | 0 |
+| Audio | Unmeasured | Null sink → Opus; measure lip sync and added latency | 4 |
+| Spike clean-up | Units, state folders, the extracted NVENC libraries, the spike hostname and TURN key | Remove after the runs, with the maintainer's OK | 0 |
