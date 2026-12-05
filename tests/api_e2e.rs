@@ -3797,12 +3797,15 @@ async fn host_api_4_keeps_commands_by_run_id() {
     server.create_user("alice", USER_PASSWORD, Role::User).await;
     let id = server.user_id("alice").await;
     let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    // The command routes answer RAST AI only.
+    let agent = agent_app(&server).await;
     let call = |method: &str, uri: &str, body: Value| {
         let host = host.clone();
         let request = Request::builder()
             .method(method)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
+            .extension(agent.clone())
             .body(Body::from(body.to_string()))
             .expect("request");
         async move {
@@ -3842,6 +3845,200 @@ async fn host_api_4_keeps_commands_by_run_id() {
         let (status, answer) = call("POST", path, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {answer}");
     }
+}
+
+/// The command and session routes answer RAST AI (app `agent` of package
+/// `ai-agent`) only, and `/v1/terminal/run` and `run-result` act as
+/// administrators only.
+#[tokio::test]
+async fn host_api_privileged_routes_are_for_granted_apps() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.user_id("admin").await;
+    let alice = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let call = |app: &std::sync::Arc<rast::apphost::App>, method: &str, uri: &str, body: Value| {
+        let host = host.clone();
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(app.clone())
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        async move {
+            let response = host.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let spec = |id: &str| -> rast::packages::manifest::AppSpec {
+        serde_json::from_value(json!({"id": id, "window": {"entry": "index.js", "sdk": 1}}))
+            .unwrap()
+    };
+    let dir = |id: &str| server.state.config.data_dir.join("apps").join(id);
+    let granted = agent_app(&server).await;
+    // Others: another app, an app that takes RAST AI's id from another
+    // package, and RAST AI's package under another app id.
+    let others = [
+        rast::apphost::App::for_tests("rastweb", spec("rastweb"), dir("rastweb")),
+        rast::apphost::App::for_tests("agent", spec("agent"), dir("agent")),
+        rast::apphost::App::for_tests_in_package(
+            "agent",
+            "agent-lookalike",
+            spec("agent"),
+            dir("agent"),
+        ),
+        rast::apphost::App::for_tests_in_package(
+            "assistant",
+            "ai-agent",
+            spec("assistant"),
+            dir("assistant"),
+        ),
+    ];
+    let routes = |user: i64| {
+        [
+            ("GET", "/v1/terminal/status".to_string(), json!({})),
+            (
+                "POST",
+                "/v1/terminal/run".to_string(),
+                json!({"userId": user, "command": "true", "timeoutSecs": 5}),
+            ),
+            (
+                "POST",
+                "/v1/terminal/run-result".to_string(),
+                json!({"userId": user, "runId": "abc", "waitSecs": 0}),
+            ),
+            ("GET", format!("/v1/sandbox/{user}"), json!({})),
+            (
+                "POST",
+                "/v1/sandbox/run".to_string(),
+                json!({"userId": user, "command": "true", "timeoutSecs": 5}),
+            ),
+            (
+                "POST",
+                "/v1/sandbox/run-result".to_string(),
+                json!({"userId": user, "runId": "abc", "waitSecs": 0}),
+            ),
+            (
+                "POST",
+                format!("/v1/users/{user}/window-sessions"),
+                json!({"app": "files"}),
+            ),
+            (
+                "DELETE",
+                format!("/v1/users/{user}/window-sessions/abc"),
+                json!({}),
+            ),
+        ]
+    };
+
+    // Every other app: 403 `not_granted` on every one of them, for an
+    // administrator's account too; nothing ran.
+    for app in &others {
+        for (method, uri, body) in routes(admin) {
+            let (status, answer) = call(app, method, &uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{} {uri}: {answer}",
+                app.app_id
+            );
+            assert_eq!(
+                answer["error"]["code"], "not_granted",
+                "{} {uri}: {answer}",
+                app.app_id
+            );
+        }
+    }
+    assert_eq!(window_session_count(&server).await, 0);
+
+    // RAST AI: commands as root only for an administrator's account.
+    for (uri, body) in [
+        (
+            "/v1/terminal/run",
+            json!({"userId": alice, "command": "true", "timeoutSecs": 5}),
+        ),
+        (
+            "/v1/terminal/run-result",
+            json!({"userId": alice, "runId": "abc", "waitSecs": 0}),
+        ),
+    ] {
+        let (status, answer) = call(&granted, "POST", uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "administrator_required",
+            "{answer}"
+        );
+    }
+    // A turned-off administrator is not one.
+    server
+        .create_user("retired", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let retired = server.user_id("retired").await;
+    sqlx::query("UPDATE users SET active = 0 WHERE id = ?")
+        .bind(retired)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, answer) = call(
+        &granted,
+        "POST",
+        "/v1/terminal/run-result",
+        json!({"userId": retired, "runId": "abc", "waitSecs": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_ne!(
+        answer["error"]["code"], "administrator_required",
+        "{answer}"
+    );
+    // An administrator's account passes this gate (the helper decides
+    // after: 409 or 503 here, never this 403).
+    let (status, answer) = call(
+        &granted,
+        "POST",
+        "/v1/terminal/run-result",
+        json!({"userId": admin, "runId": "abc", "waitSecs": 0}),
+    )
+    .await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{answer}");
+
+    // The sandbox routes keep their own per-account check, not the
+    // administrator rule: an ordinary account asks and is told (Docker is
+    // off here, so it has no sandbox).
+    let (status, answer) = call(&granted, "GET", &format!("/v1/sandbox/{alice}"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["allowed"], false);
+    let (status, answer) = call(
+        &granted,
+        "POST",
+        "/v1/sandbox/run",
+        json!({"userId": alice, "command": "true", "timeoutSecs": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_ne!(answer["error"]["code"], "not_granted", "{answer}");
+    assert_ne!(
+        answer["error"]["code"], "administrator_required",
+        "{answer}"
+    );
+
+    // Routes that are not privileged stay open to every app.
+    let (status, answer) = call(&others[0], "GET", "/v1/info", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
 /// A group's shared workspace: one switch gives its members a shared folder
@@ -5990,8 +6187,11 @@ async fn agent_app(server: &TestServer) -> std::sync::Arc<rast::apphost::App> {
     let spec =
         serde_json::from_value(json!({"id": "agent", "window": {"entry": "index.js", "sdk": 1}}))
             .unwrap();
-    let app = rast::apphost::App::for_tests(
+    // RAST AI is the app of the package `ai-agent`: the host API's command
+    // and session routes answer it (and no other app).
+    let app = rast::apphost::App::for_tests_in_package(
         "agent",
+        "ai-agent",
         spec,
         server.state.config.data_dir.join("apps/agent"),
     );
@@ -6187,11 +6387,12 @@ async fn window_sessions_open_only_with_consent_for_that_app() {
     let (status, body) = open_window(&server, &agent, alice.user_id, Some("mail")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"]["code"], "consent_required", "{body}");
-    // ... and lets no other calling app open File Station.
+    // ... and lets no other calling app open File Station: the session
+    // routes answer RAST AI only.
     let other_caller = files_app(&server);
     let (status, body) = open_window(&server, &other_caller, alice.user_id, Some("files")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"]["code"], "consent_required", "{body}");
+    assert_eq!(body["error"]["code"], "not_granted", "{body}");
     assert_eq!(window_session_count(&server).await, 1);
 
     // An account that may not open File Station gives no consent for it and

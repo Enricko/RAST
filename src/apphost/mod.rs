@@ -3,18 +3,28 @@
 //!
 //! For each installed app package (its default version) RAST:
 //!
-//! * runs the app's server program as a child process, restarting it when it
-//!   stops (1 s, 2 s, 4 s … at most 60 s apart), with a cleared environment:
-//!   `RAST_APP_SOCKET` is where it serves HTTP, `RAST_HOST_SOCKET` where RAST
-//!   answers the host API ([`host_api`]), `RAST_APP_TOKEN` the secret both
-//!   sides send, `RAST_APP_DATA` its own data folder;
+//! * has the app's server program run, restarting it when it stops (1 s, 2 s,
+//!   4 s … at most 60 s apart). The program runs under a system user of its
+//!   own, in a transient unit the root helper starts (`docs/PACKAGE-USERS.md`):
+//!   RAST asks the helper to `prepare` the user and folders, then to `start`
+//!   the unit, reads its state every few seconds and asks `stop` when the app
+//!   ends. Without a helper that serves `apps` the server stays stopped
+//!   (`needs` in its status says why). `app_servers_same_user` (development
+//!   only) runs it as a child of RAST instead, with a cleared environment;
+//! * gives the program `RAST_APP_SOCKET` (where it serves HTTP),
+//!   `RAST_HOST_SOCKET` (where RAST answers the host API, [`host_api`]),
+//!   `RAST_APP_TOKEN` (the secret both sides send) and `RAST_APP_DATA` (its own
+//!   data folder);
 //! * forwards requests below the app's `apiPrefix` to it ([`proxy`]) once its
 //!   own sign-in, CSRF and app access checks passed, saying who asks;
 //! * serves the app's window files for the desktop to load ([`proxy::files`]).
 //!
-//! Everything an app keeps lives in `<data_dir>/apps/<app id>/` (0700):
-//! `app.sock`, `host.sock` and `data/`. Installing, updating, switching or
-//! removing the package restarts or stops the app (on `package.changed`).
+//! Everything an app keeps lives in `<data_dir>/apps/<app id>/`: `data/`, and
+//! the socket folders `app/` (`app.sock`, the program listens) and `host/`
+//! (`host.sock`, RAST listens). Each side checks the peer's user after
+//! connecting. Apps without a server program get none of this. Installing,
+//! updating, switching or removing the package restarts or stops the app (on
+//! `package.changed`).
 
 pub mod host_api;
 pub mod migrate;
@@ -25,12 +35,16 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::{Duration, Instant},
 };
 
 use rand::RngCore;
 use serde::Serialize;
+use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -39,23 +53,62 @@ use tokio::{
 
 use crate::{
     db::now_ms,
+    events::EventScope,
     packages::{
-        manifest::{AppSpec, PackageIcon},
+        manifest::{AppServer, AppSpec, PackageIcon},
         store,
     },
     state::AppState,
+    terminal::{AppAction, TerminalClient},
 };
 
+/// Published to administrators when an app server's status changes:
+/// `{app, server}` (`server` as in [`ServerStatus`]).
+pub const SERVER_EVENT: &str = "app.server";
+
+/// [`ServerStatus::needs`] when the root helper is off.
+pub const NEEDS_HELPER: &str = "helper";
+/// [`ServerStatus::needs`] when the root helper is from before app servers.
+pub const NEEDS_HELPER_RESTART: &str = "helper-restart";
+
+/// How often the helper is asked for the app units' state.
+#[cfg(not(test))]
+const POLL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const POLL: Duration = Duration::from_millis(40);
+/// How often a missing or old helper is asked again.
+#[cfg(not(test))]
+const HELPER_RETRY: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const HELPER_RETRY: Duration = Duration::from_millis(100);
+
 /// What RAST knows of a running app's server.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerStatus {
     /// `starting`, `running`, `restarting`, `stopped` or `none` (window only).
     pub state: String,
     pub pid: Option<u32>,
     pub restarts: u32,
+    /// How the server last ended, with the last lines of its journal; or why
+    /// it cannot run (see `needs`).
     pub last_error: Option<String>,
     pub since: i64,
+    /// `helper` or `helper-restart` while the server stays stopped because
+    /// the root helper is off or from before app servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+}
+
+/// Whose process may sit on the other end of the app's sockets.
+#[derive(Debug, Clone, Copy, Default)]
+struct Trust {
+    /// The package's user (RAST's own in same-user mode); `None` until known,
+    /// and then every peer is refused.
+    uid: Option<u32>,
+    /// The root helper can open the app's socket for the `rast` group
+    /// (`open-socket`): own-user mode.
+    helper_opens_socket: bool,
 }
 
 /// An installed app package, as RAST runs it.
@@ -75,6 +128,11 @@ pub struct App {
     pub token: String,
     stop: watch::Sender<bool>,
     status: Mutex<ServerStatus>,
+    /// The root helper that runs the server (and opens its socket).
+    helper: TerminalClient,
+    trust: Mutex<Trust>,
+    /// `open-socket` was asked for the current socket.
+    socket_opened: AtomicBool,
 }
 
 impl App {
@@ -82,11 +140,39 @@ impl App {
     /// for tests that call host API routes directly.
     #[doc(hidden)]
     pub fn for_tests(app_id: &str, spec: AppSpec, dir: PathBuf) -> Arc<App> {
+        Self::for_tests_in_package(app_id, app_id, spec, dir)
+    }
+
+    /// [`Self::for_tests`] from the package `package_id` (RAST AI: app
+    /// `agent`, package `ai-agent`).
+    #[doc(hidden)]
+    pub fn for_tests_in_package(
+        app_id: &str,
+        package_id: &str,
+        spec: AppSpec,
+        dir: PathBuf,
+    ) -> Arc<App> {
+        Arc::new(Self::blank(
+            app_id,
+            package_id,
+            spec,
+            dir,
+            TerminalClient::new("/nonexistent/helper.sock"),
+        ))
+    }
+
+    fn blank(
+        app_id: &str,
+        package_id: &str,
+        spec: AppSpec,
+        dir: PathBuf,
+        helper: TerminalClient,
+    ) -> App {
         let (stop, _) = watch::channel(false);
-        Arc::new(App {
+        App {
             dir,
             app_id: app_id.to_string(),
-            package_id: app_id.to_string(),
+            package_id: package_id.to_string(),
             name: app_id.to_string(),
             description: String::new(),
             icon: None,
@@ -97,14 +183,41 @@ impl App {
             token: new_token(),
             stop,
             status: Mutex::new(ServerStatus::default()),
-        })
+            helper,
+            trust: Mutex::new(Trust::default()),
+            socket_opened: AtomicBool::new(false),
+        }
     }
 
+    /// Where the program listens (`app/` is the package's folder).
     pub fn app_socket(&self) -> PathBuf {
-        self.dir.join("app.sock")
+        self.dir.join("app").join("app.sock")
     }
+    /// Where RAST answers the host API (`host/` is RAST's folder).
     pub fn host_socket(&self) -> PathBuf {
-        self.dir.join("host.sock")
+        self.dir.join("host").join("host.sock")
+    }
+    /// The user a peer on the app's sockets must be: the package's own user,
+    /// or RAST's in same-user mode. `None` while unknown.
+    pub fn peer_uid(&self) -> Option<u32> {
+        self.trust.lock().unwrap_or_else(|e| e.into_inner()).uid
+    }
+    fn trust_peer(&self, uid: u32, helper_opens_socket: bool) {
+        *self.trust.lock().unwrap_or_else(|e| e.into_inner()) = Trust {
+            uid: Some(uid),
+            helper_opens_socket,
+        };
+        self.socket_opened.store(false, Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    fn set_state_for_tests(&self, state: &str) {
+        self.status.lock().unwrap().state = state.into();
+    }
+    fn helper_opens_socket(&self) -> bool {
+        self.trust
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .helper_opens_socket
     }
     pub fn data_dir(&self) -> PathBuf {
         self.dir.join("data")
@@ -114,10 +227,6 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-    fn set_status(&self, change: impl FnOnce(&mut ServerStatus)) {
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        change(&mut status);
     }
     /// The API path below which requests go to this app, if it has a server.
     pub fn api_prefix(&self) -> Option<&str> {
@@ -157,11 +266,22 @@ struct Installed {
 pub struct AppHost {
     apps: Arc<RwLock<BTreeMap<String, Arc<App>>>>,
     sync: Arc<tokio::sync::Mutex<()>>,
+    /// The root helper that runs app servers.
+    helper: Arc<TerminalClient>,
 }
 
 impl AppHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An `AppHost` that asks the helper on `socket`: for tests.
+    #[doc(hidden)]
+    pub fn with_helper(helper: TerminalClient) -> Self {
+        Self {
+            helper: Arc::new(helper),
+            ..Self::default()
+        }
     }
 
     pub fn list(&self) -> Vec<Arc<App>> {
@@ -228,26 +348,25 @@ impl AppHost {
                 if apps.contains_key(&id) {
                     continue;
                 }
-                let (stop, _) = watch::channel(false);
-                let app = Arc::new(App {
-                    dir: state.config.data_dir.join("apps").join(&id),
-                    app_id: id.clone(),
-                    package_id: install.package_id,
-                    name: install.name,
-                    description: install.description,
-                    icon: install.icon,
-                    version: install.version,
-                    revision: install.revision,
-                    root: install.root,
-                    spec: install.spec,
-                    token: new_token(),
-                    stop,
-                    status: Mutex::new(ServerStatus {
-                        state: "starting".into(),
-                        since: now_ms(),
-                        ..Default::default()
-                    }),
+                let mut app = App::blank(
+                    &id,
+                    &install.package_id,
+                    install.spec,
+                    state.config.data_dir.join("apps").join(&id),
+                    (*self.helper).clone(),
+                );
+                app.name = install.name;
+                app.description = install.description;
+                app.icon = install.icon;
+                app.version = install.version;
+                app.revision = install.revision;
+                app.root = install.root;
+                app.status = Mutex::new(ServerStatus {
+                    state: "starting".into(),
+                    since: now_ms(),
+                    ..Default::default()
                 });
+                let app = Arc::new(app);
                 apps.insert(id, app.clone());
                 starting.push(app);
             }
@@ -367,40 +486,397 @@ async fn installed_apps(state: &AppState) -> crate::error::AppResult<Vec<Install
     Ok(out)
 }
 
+/// RAST's own user id.
+fn own_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Same-user mode's folders: all RAST's own, 0700.
 fn prepare_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir.join("data"))?;
+    for sub in ["data", "app", "host"] {
+        std::fs::create_dir_all(dir.join(sub))?;
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::set_permissions(dir.join("data"), std::fs::Permissions::from_mode(0o700))?;
+    for sub in ["data", "app", "host"] {
+        std::fs::set_permissions(dir.join(sub), std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 
-/// Run one app: its host API and (when it has one) its server, until it is
-/// stopped.
+/// Change an app's status; a change that matters (all but its time) is
+/// published as [`SERVER_EVENT`] so App Center follows it live.
+fn change(state: &AppState, app: &App, change: impl FnOnce(&mut ServerStatus)) {
+    let (before, after) = {
+        let mut status = app.status.lock().unwrap_or_else(|e| e.into_inner());
+        let before = status.clone();
+        change(&mut status);
+        (before, status.clone())
+    };
+    let mut same = before;
+    same.since = after.since;
+    if same != after {
+        state.events.publish_scoped(
+            SERVER_EVENT,
+            EventScope::Admin,
+            json!({ "app": app.app_id, "server": after }),
+        );
+    }
+}
+
+/// Run one app until it is stopped: its host API and (when it has a server
+/// program) the server.
 async fn supervise(state: AppState, app: Arc<App>) {
+    let Some(server) = app.spec.server.clone() else {
+        // A window-only app: no server, no host socket, no user, no unit.
+        let mut stop = app.stop.subscribe();
+        change(&state, &app, |s| {
+            s.state = "none".into();
+            s.since = now_ms();
+        });
+        let _ = stop.wait_for(|stopped| *stopped).await;
+        finish(&state, &app, None).await;
+        return;
+    };
+    if state.config.app_servers_same_user {
+        supervise_same_user(state, app, server).await;
+    } else {
+        supervise_own_user(state, app, server).await;
+    }
+}
+
+/// Open the app's host API socket.
+async fn open_host(
+    state: &AppState,
+    app: &Arc<App>,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    host_api::serve(state.clone(), app.clone(), app.stop.subscribe()).await
+}
+
+/// What the root helper offers.
+enum HelperState {
+    Ready,
+    /// Not running or not answering.
+    Off,
+    /// Running, but from before app servers.
+    Old,
+}
+
+impl HelperState {
+    /// `(needs, notice)` while the helper cannot run app servers.
+    fn notice(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Ready => None,
+            Self::Off => Some((
+                NEEDS_HELPER,
+                "App servers need the root helper: run `sudo rast terminal enable`",
+            )),
+            Self::Old => Some((
+                NEEDS_HELPER_RESTART,
+                "The root helper is from before app servers: run `sudo systemctl restart rast-terminal.service`",
+            )),
+        }
+    }
+}
+
+async fn helper_state(client: &TerminalClient) -> HelperState {
+    match client.status().await {
+        Ok(status)
+            if status["apps"]
+                .as_u64()
+                .is_some_and(|v| v >= u64::from(crate::terminal::APPS_VERSION)) =>
+        {
+            HelperState::Ready
+        }
+        Ok(_) => HelperState::Old,
+        Err(_) => HelperState::Off,
+    }
+}
+
+/// How an app's unit shows in App Center: the helper's `active` and `sub`
+/// states mapped to [`ServerStatus::state`].
+fn unit_state(active: &str, sub: &str) -> &'static str {
+    match (active, sub) {
+        ("active", _) => "running",
+        ("activating", "auto-restart") => "restarting",
+        ("activating", _) | ("reloading", _) => "starting",
+        // On its way to a stop or a restart by systemd.
+        ("deactivating", _) => "restarting",
+        // `inactive`, `failed`, and an app whose unit is not loaded.
+        _ => "stopped",
+    }
+}
+
+/// One app's unit, from the helper's `status` answer.
+#[derive(Debug, PartialEq)]
+struct UnitView {
+    state: &'static str,
+    pid: Option<u32>,
+    restarts: u32,
+    since: Option<i64>,
+    /// The exit and the last journal lines, for a unit that does not run.
+    last_error: Option<String>,
+}
+
+fn unit_view(listing: &Value, app_id: &str) -> UnitView {
+    let Some(entry) = listing["apps"]
+        .as_array()
+        .and_then(|apps| apps.iter().find(|a| a["app"] == app_id))
+    else {
+        return UnitView {
+            state: "stopped",
+            pid: None,
+            restarts: 0,
+            since: None,
+            last_error: None,
+        };
+    };
+    let state = unit_state(
+        entry["active"].as_str().unwrap_or(""),
+        entry["sub"].as_str().unwrap_or(""),
+    );
+    let mut parts: Vec<String> = Vec::new();
+    if state != "running" {
+        parts.extend(entry["exit"].as_str().map(str::to_string));
+        parts.extend(
+            entry["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(str::to_string)),
+        );
+    }
+    UnitView {
+        state,
+        pid: entry["pid"]
+            .as_u64()
+            .filter(|p| *p > 0)
+            .and_then(|p| u32::try_from(p).ok()),
+        restarts: entry["restarts"]
+            .as_u64()
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        since: entry["since"].as_i64().filter(|s| *s > 0),
+        last_error: (!parts.is_empty()).then(|| parts.join("\n")),
+    }
+}
+
+/// The OAuth client variables of RAST's environment, as the helper takes
+/// them: variables its rules refuse are left out (their names are logged).
+fn client_env(vars: impl Iterator<Item = (String, String)>) -> crate::terminal::AppEnv {
+    let mut kept = BTreeMap::new();
+    for (name, value) in passed_on(vars) {
+        if kept.len() >= crate::terminal::MAX_APP_ENV {
+            tracing::warn!(%name, "too many OAuth client variables for an app; leaving this one out");
+            continue;
+        }
+        let one = BTreeMap::from([(name.clone(), value.clone())]);
+        if crate::terminal::AppEnv::new(one).is_ok() {
+            kept.insert(name, value);
+        } else {
+            tracing::warn!(%name, "an OAuth client variable the root helper would refuse; leaving it out");
+        }
+    }
+    crate::terminal::AppEnv::new(kept).unwrap_or_default()
+}
+
+/// The helper's `start` request for the app, from checked pieces.
+fn start_action(app: &App, server: &AppServer) -> Result<AppAction, String> {
+    use crate::terminal as t;
+    let bad = |what: &str, why: String| format!("cannot start {}: {what} {why}", app.app_id);
+    Ok(AppAction::Start {
+        app: t::AppId::new(app.app_id.clone()).map_err(|e| bad("app id", e))?,
+        package: t::PackageId::new(app.package_id.clone()).map_err(|e| bad("package id", e))?,
+        version: t::VersionText::new(app.version.clone()).map_err(|e| bad("version", e))?,
+        executable: t::Executable::new(server.executable.clone())
+            .map_err(|e| bad("executable", e))?,
+        rast_version: t::VersionText::new(crate::VERSION).map_err(|e| bad("RAST version", e))?,
+        host_api: t::HostApi::new(server.host_api).map_err(|e| bad("host API", e))?,
+        token: t::Token::new(app.token.clone()).map_err(|e| bad("token", e))?,
+        rust_log: std::env::var("RUST_LOG")
+            .ok()
+            .and_then(|filter| t::RustLog::new(filter).ok()),
+        env: client_env(std::env::vars()),
+    })
+}
+
+/// Get the user and folders ready through the helper, open the host API
+/// socket (once) and have the helper start the unit. The unit's pid.
+async fn begin(
+    state: &AppState,
+    app: &Arc<App>,
+    server: &AppServer,
+    host: &mut Option<tokio::task::JoinHandle<()>>,
+) -> Result<Option<u32>, String> {
+    let id = crate::terminal::AppId::new(app.app_id.clone())
+        .map_err(|e| format!("cannot start {}: app id {e}", app.app_id))?;
+    let prepared = app
+        .helper
+        .app(AppAction::Prepare { app: id })
+        .await
+        .map_err(|e| format!("cannot prepare the app's user and folders: {e}"))?;
+    if prepared["dataDir"].as_str().map(Path::new) != Some(state.config.data_dir.as_path()) {
+        return Err(
+            "the root helper uses another data folder than RAST: restart rast-terminal.service after changing data_dir"
+                .into(),
+        );
+    }
+    let uid = prepared["uid"]
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or("the root helper did not say which user the app runs as")?;
+    if let Some(skipped) = prepared["skipped"].as_array().filter(|s| !s.is_empty()) {
+        tracing::warn!(app = %app.app_id, files = skipped.len(), "files left as they were while moving the app's data to its user");
+    }
+    app.trust_peer(uid, true);
+    if host.as_ref().is_none_or(|task| task.is_finished()) {
+        *host = Some(
+            open_host(state, app)
+                .await
+                .map_err(|e| format!("cannot open the host API socket: {e}"))?,
+        );
+    }
+    let action = start_action(app, server)?;
+    let started = app
+        .helper
+        .app(action)
+        .await
+        .map_err(|e| format!("cannot start the app's unit: {e}"))?;
+    Ok(started["pid"]
+        .as_u64()
+        .filter(|pid| *pid > 0)
+        .and_then(|pid| u32::try_from(pid).ok()))
+}
+
+/// Own-user mode (`docs/PACKAGE-USERS.md` §4.7): the root helper runs the
+/// server in a unit of its own, and RAST follows its state.
+async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
+    let mut stop = app.stop.subscribe();
+    let mut host = None;
+    let mut asked = false;
+    let mut failures: u32 = 0;
+    'run: loop {
+        if *stop.borrow() {
+            break;
+        }
+        let helper = helper_state(&app.helper).await;
+        if let Some((needs, notice)) = helper.notice() {
+            change(&state, &app, |s| {
+                s.state = "stopped".into();
+                s.pid = None;
+                s.needs = Some(needs.into());
+                s.last_error = Some(notice.into());
+                s.since = now_ms();
+            });
+            if wait_or_stop(&mut stop, HELPER_RETRY).await {
+                break;
+            }
+            continue;
+        }
+        asked = true;
+        let begun = tokio::select! {
+            begun = begin(&state, &app, &server, &mut host) => begun,
+            _ = stop.wait_for(|stopped| *stopped) => break,
+        };
+        let pid = match begun {
+            Ok(pid) => pid,
+            Err(detail) => {
+                failures = failures.saturating_add(1);
+                tracing::error!(app = %app.app_id, error = %detail, "cannot start the app");
+                change(&state, &app, |s| {
+                    s.state = "restarting".into();
+                    s.pid = None;
+                    s.needs = None;
+                    s.last_error = Some(detail);
+                    s.since = now_ms();
+                });
+                if wait_or_stop(&mut stop, backoff(failures)).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        let started = Instant::now();
+        change(&state, &app, |s| {
+            s.state = "running".into();
+            s.pid = pid;
+            s.needs = None;
+            s.last_error = None;
+            s.since = now_ms();
+        });
+        loop {
+            if wait_or_stop(&mut stop, POLL).await {
+                break 'run;
+            }
+            // A helper that does not answer (restarting): the last status
+            // stays until it does; its units run on.
+            let Ok(listing) = app.helper.app(AppAction::Status {}).await else {
+                continue;
+            };
+            let view = unit_view(&listing, &app.app_id);
+            change(&state, &app, |s| {
+                s.state = view.state.into();
+                s.pid = view.pid;
+                s.restarts = view.restarts;
+                if let Some(since) = view.since {
+                    s.since = since;
+                }
+                if view.last_error.is_some() {
+                    s.last_error = view.last_error.clone();
+                }
+            });
+            if view.state == "stopped" {
+                // Nobody restarts a unit that is gone or failed for good:
+                // start it again, with the same backoff as ever.
+                if started.elapsed() > Duration::from_secs(300) {
+                    failures = 0;
+                }
+                failures = failures.saturating_add(1);
+                tracing::warn!(app = %app.app_id, "the app's unit is not running; starting it again");
+                change(&state, &app, |s| {
+                    s.state = "restarting".into();
+                    s.pid = None;
+                    s.since = now_ms();
+                });
+                if wait_or_stop(&mut stop, backoff(failures)).await {
+                    break 'run;
+                }
+                continue 'run;
+            }
+        }
+    }
+    if asked {
+        if let Ok(id) = crate::terminal::AppId::new(app.app_id.clone()) {
+            if let Err(error) = app.helper.app(AppAction::Stop { app: id }).await {
+                tracing::warn!(app = %app.app_id, %error, "cannot stop the app's unit");
+            }
+        }
+    }
+    finish(&state, &app, host).await;
+}
+
+/// Same-user mode (development): the server is a child of RAST, with RAST's
+/// user, a cleared environment and its output in RAST's log.
+async fn supervise_same_user(state: AppState, app: Arc<App>, server: AppServer) {
+    tracing::warn!(
+        app = %app.app_id,
+        "app servers run as RAST's own user: they reach RAST's data and its root helper; for development only"
+    );
     let mut stop = app.stop.subscribe();
     if let Err(error) = prepare_dir(&app.dir) {
         tracing::error!(app = %app.app_id, %error, "cannot prepare the app folder");
-        app.set_status(|s| {
+        change(&state, &app, |s| {
             s.state = "stopped".into();
             s.last_error = Some(format!("cannot prepare {}: {error}", app.dir.display()));
         });
         return;
     }
-    let host = match host_api::serve(state.clone(), app.clone(), app.stop.subscribe()).await {
+    app.trust_peer(own_uid(), false);
+    let host = match open_host(&state, &app).await {
         Ok(task) => Some(task),
         Err(error) => {
             tracing::error!(app = %app.app_id, %error, "cannot open the host API socket");
             None
         }
-    };
-    let Some(server) = app.spec.server.clone() else {
-        app.set_status(|s| {
-            s.state = "none".into();
-            s.since = now_ms();
-        });
-        let _ = stop.wait_for(|stopped| *stopped).await;
-        finish(&app, host).await;
-        return;
     };
     let program = app.root.join(&server.executable);
     let mut failures: u32 = 0;
@@ -439,7 +915,7 @@ async fn supervise(state: AppState, app: Arc<App>) {
             Err(error) => {
                 failures = failures.saturating_add(1);
                 tracing::error!(app = %app.app_id, %error, "cannot start the app");
-                app.set_status(|s| {
+                change(&state, &app, |s| {
                     s.state = "restarting".into();
                     s.pid = None;
                     s.last_error = Some(format!("cannot start {}: {error}", program.display()));
@@ -452,9 +928,10 @@ async fn supervise(state: AppState, app: Arc<App>) {
             }
         };
         let pid = child.id();
-        app.set_status(|s| {
+        change(&state, &app, |s| {
             s.state = "running".into();
             s.pid = pid;
+            s.needs = None;
             s.since = now_ms();
         });
         for (stream, is_err) in [
@@ -505,7 +982,7 @@ async fn supervise(state: AppState, app: Arc<App>) {
                 }
                 failures = failures.saturating_add(1);
                 tracing::warn!(app = %app.app_id, "{detail}; starting it again");
-                app.set_status(|s| {
+                change(&state, &app, |s| {
                     s.state = "restarting".into();
                     s.pid = None;
                     s.restarts = s.restarts.saturating_add(1);
@@ -518,16 +995,17 @@ async fn supervise(state: AppState, app: Arc<App>) {
             }
         }
     }
-    finish(&app, host).await;
+    finish(&state, &app, host).await;
 }
 
-async fn finish(app: &App, host: Option<tokio::task::JoinHandle<()>>) {
+async fn finish(state: &AppState, app: &App, host: Option<tokio::task::JoinHandle<()>>) {
     if let Some(task) = host {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
+    // RAST's own folders; the package's `app/` is the helper's to clean.
     let _ = std::fs::remove_file(app.app_socket());
     let _ = std::fs::remove_file(app.host_socket());
-    app.set_status(|s| {
+    change(state, app, |s| {
         s.state = "stopped".into();
         s.pid = None;
         s.since = now_ms();
@@ -582,9 +1060,156 @@ async fn terminate(child: &mut tokio::process::Child) {
     }
 }
 
+/// A root helper on a temporary socket that answers `status` and the `app`
+/// op like the real one, for the supervisor's and the proxy's tests.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+
+    /// What the fake answers, and what it saw.
+    pub struct Script {
+        /// The status' `apps` (none: a helper from before app servers).
+        pub apps_version: Option<u32>,
+        /// The app's unit as `status` lists it; `start` makes it run, `stop`
+        /// removes it.
+        pub unit: Option<Value>,
+        /// The user `prepare` says the app runs as.
+        pub uid: u32,
+        /// RAST's data folder, as the helper's config names it.
+        pub data_dir: PathBuf,
+        /// `open-socket` makes this socket 0660.
+        pub open_chmod: Option<PathBuf>,
+        /// The `app` actions seen, in order.
+        pub seen: Vec<Value>,
+    }
+
+    pub struct FakeHelper {
+        pub socket: PathBuf,
+        pub script: Arc<Mutex<Script>>,
+        _dir: tempfile::TempDir,
+    }
+
+    pub fn running(app: &str, pid: u32) -> Value {
+        json!({"app": app, "active": "active", "sub": "running", "pid": pid,
+               "restarts": 0, "since": 1000, "exit": null, "lines": []})
+    }
+
+    impl FakeHelper {
+        pub fn start(apps_version: Option<u32>, data_dir: &Path, uid: u32) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let socket = dir.path().join("h.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+            let script = Arc::new(Mutex::new(Script {
+                apps_version,
+                unit: None,
+                uid,
+                data_dir: data_dir.to_path_buf(),
+                open_chmod: None,
+                seen: Vec::new(),
+            }));
+            let shared = script.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let script = shared.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncWriteExt;
+                        let (read, mut write) = stream.into_split();
+                        let mut line = String::new();
+                        if BufReader::new(read).read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                        let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                        let answer = answer(&script, &request);
+                        let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                socket,
+                script,
+                _dir: dir,
+            }
+        }
+
+        pub fn client(&self) -> TerminalClient {
+            TerminalClient::new(&self.socket)
+        }
+
+        pub fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+            self.script.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The `do` of every `app` action seen so far.
+        pub fn actions(&self) -> Vec<String> {
+            self.script()
+                .seen
+                .iter()
+                .map(|a| a["do"].as_str().unwrap_or("?").to_string())
+                .collect()
+        }
+    }
+
+    fn answer(script: &Mutex<Script>, request: &Value) -> Value {
+        let mut script = script.lock().unwrap_or_else(|e| e.into_inner());
+        match request["op"].as_str() {
+            Some("status") => {
+                let mut status = json!({"ok": true, "user": "root", "sessions": 0, "max": 8});
+                if let Some(version) = script.apps_version {
+                    status["apps"] = json!(version);
+                }
+                status
+            }
+            Some("app") => {
+                let action = request["action"].clone();
+                script.seen.push(action.clone());
+                let app = action["app"].as_str().unwrap_or("").to_string();
+                match action["do"].as_str() {
+                    Some("prepare") => {
+                        let root = script.data_dir.join("apps").join(&app);
+                        for sub in ["app", "host", "data"] {
+                            let _ = std::fs::create_dir_all(root.join(sub));
+                        }
+                        json!({"ok": true, "user": format!("rast-app-{app}"),
+                               "uid": script.uid, "gid": script.uid, "rastGid": 1,
+                               "created": false, "migrated": false, "skipped": [],
+                               "dataDir": script.data_dir})
+                    }
+                    Some("start") => {
+                        script.unit = Some(running(&app, 4242));
+                        json!({"ok": true, "unit": format!("rast-app-{app}.service"), "pid": 4242})
+                    }
+                    Some("stop") => {
+                        script.unit = None;
+                        json!({"ok": true, "was": "active"})
+                    }
+                    Some("status") => {
+                        json!({"ok": true, "apps": script.unit.iter().collect::<Vec<_>>()})
+                    }
+                    Some("open-socket") => {
+                        if let Some(path) = &script.open_chmod {
+                            let _ = std::fs::set_permissions(
+                                path,
+                                std::fs::Permissions::from_mode(0o660),
+                            );
+                        }
+                        json!({"ok": true, "changed": true})
+                    }
+                    _ => json!({"ok": false, "code": "invalid", "message": "unknown action"}),
+                }
+            }
+            _ => json!({"ok": false, "code": "invalid", "message": "malformed request"}),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fake::{running, FakeHelper};
     use super::*;
+    use crate::config::{Config, FileConfig};
 
     #[test]
     fn apps_get_only_the_oauth_clients_of_rasts_environment() {
@@ -623,5 +1248,324 @@ mod tests {
     fn restarts_slow_down_to_a_minute() {
         let waits: Vec<u64> = (1..=9).map(|n| backoff(n).as_secs()).collect();
         assert_eq!(waits, vec![1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    fn me() -> u32 {
+        own_uid()
+    }
+
+    fn spec(server: bool) -> AppSpec {
+        let mut spec = json!({"id": "probe", "window": {"entry": "index.js", "sdk": 1}});
+        if server {
+            spec["server"] = json!({"executable": "bin/probe", "hostApi": 11,
+                "apiPrefix": "/api/probe", "eventPrefix": "probe."});
+        }
+        serde_json::from_value(spec).unwrap()
+    }
+
+    struct Rig {
+        state: AppState,
+        dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        async fn new(same_user: bool) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = Config::from_parts(
+                None,
+                FileConfig {
+                    data_dir: Some(dir.path().join("data")),
+                    storage_dir: Some(dir.path().join("storage")),
+                    monitor_interval_secs: Some(300),
+                    app_servers_same_user: Some(same_user),
+                    ..Default::default()
+                },
+                |_| None,
+            )
+            .expect("config");
+            let state = AppState::new(config).await.expect("state");
+            Self { state, dir }
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.state.config.data_dir.clone()
+        }
+
+        /// The app `probe` (a package `probe-pkg`), asking `helper`; its
+        /// program is `bin/probe` of the version folder `pkg/`.
+        fn app(&self, server: bool, helper: TerminalClient) -> Arc<App> {
+            let mut app = App::blank(
+                "probe",
+                "probe-pkg",
+                spec(server),
+                self.data_dir().join("apps").join("probe"),
+                helper,
+            );
+            app.root = self.dir.path().join("pkg");
+            Arc::new(app)
+        }
+
+        fn run(&self, app: &Arc<App>) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(supervise(self.state.clone(), app.clone()))
+        }
+    }
+
+    /// Wait (up to 10 s) until `done` holds.
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    async fn stopped(app: &App, task: tokio::task::JoinHandle<()>) {
+        let _ = app.stop.send(true);
+        tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("the supervisor ends")
+            .expect("no panic");
+        assert_eq!(app.status().state, "stopped");
+    }
+
+    #[tokio::test]
+    async fn own_user_mode_goes_through_the_helper() {
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        let app = rig.app(true, helper.client());
+        let mut events = rig.state.events.subscribe();
+        let task = rig.run(&app);
+
+        eventually("running", || app.status().state == "running").await;
+        assert_eq!(app.status().pid, Some(4242));
+        assert_eq!(helper.actions(), ["prepare", "start"], "in this order");
+        {
+            let script = helper.script();
+            let start = &script.seen[1];
+            assert_eq!(start["app"], "probe");
+            assert_eq!(start["package"], "probe-pkg");
+            assert_eq!(start["executable"], "bin/probe");
+            assert_eq!(start["hostApi"], 11);
+            assert_eq!(start["token"], app.token.as_str());
+        }
+        // The package's user is the one both sockets expect, and the host
+        // socket is RAST's, there before the program starts.
+        assert_eq!(app.peer_uid(), Some(me()));
+        assert!(app.helper_opens_socket());
+        assert!(app.host_socket().exists());
+        // A change of status reaches administrators as `app.server`.
+        let mut saw_running = false;
+        while let Ok(event) = events.try_recv() {
+            if event.kind == SERVER_EVENT {
+                assert_eq!(event.scope, EventScope::Admin);
+                assert_eq!(event.data["app"], "probe");
+                saw_running |= event.data["server"]["state"] == "running";
+            }
+        }
+        assert!(saw_running);
+
+        stopped(&app, task).await;
+        assert_eq!(helper.actions(), ["prepare", "start", "stop"]);
+        assert!(!app.host_socket().exists());
+    }
+
+    #[tokio::test]
+    async fn no_helper_means_no_app_servers() {
+        let rig = Rig::new(false).await;
+        let marker = rig.dir.path().join("ran");
+        write_program(&rig, &marker);
+        // No helper on this socket.
+        let app = rig.app(true, TerminalClient::new(rig.dir.path().join("none.sock")));
+        let task = rig.run(&app);
+
+        eventually("the notice", || app.status().needs.is_some()).await;
+        let status = app.status();
+        assert_eq!(status.state, "stopped");
+        assert_eq!(status.needs.as_deref(), Some(NEEDS_HELPER));
+        assert!(status
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("sudo rast terminal enable"));
+        // Nothing runs as RAST's own user instead, and nothing was made.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!marker.exists(), "no child process");
+        assert!(!app.dir.exists());
+        assert_eq!(app.status().state, "stopped");
+        stopped(&app, task).await;
+    }
+
+    #[tokio::test]
+    async fn old_helper_asks_for_a_restart() {
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(None, &rig.data_dir(), me());
+        let app = rig.app(true, helper.client());
+        let task = rig.run(&app);
+
+        eventually("the notice", || app.status().needs.is_some()).await;
+        let status = app.status();
+        assert_eq!(status.state, "stopped");
+        assert_eq!(status.needs.as_deref(), Some(NEEDS_HELPER_RESTART));
+        assert!(status
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("restart rast-terminal.service"));
+        assert!(
+            helper.actions().is_empty(),
+            "no app request to an old helper"
+        );
+
+        // The helper restarts: RAST asks again and starts the server.
+        helper.script().apps_version = Some(crate::terminal::APPS_VERSION);
+        eventually("running", || app.status().state == "running").await;
+        let status = app.status();
+        assert_eq!(status.needs, None);
+        assert_eq!(status.last_error, None);
+        stopped(&app, task).await;
+    }
+
+    /// A program that leaves a marker and waits.
+    fn write_program(rig: &Rig, marker: &Path) {
+        let bin = rig.dir.path().join("pkg/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("probe");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\nexec sleep 60\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_user_mode_needs_the_setting() {
+        // With the setting, the server is RAST's child, helper or not.
+        let rig = Rig::new(true).await;
+        let marker = rig.dir.path().join("ran");
+        write_program(&rig, &marker);
+        let app = rig.app(true, TerminalClient::new(rig.dir.path().join("none.sock")));
+        let task = rig.run(&app);
+
+        eventually("running", || {
+            app.status().state == "running" && marker.exists()
+        })
+        .await;
+        assert_eq!(app.status().needs, None);
+        assert_eq!(app.peer_uid(), Some(me()), "RAST's own user");
+        assert!(!app.helper_opens_socket());
+        for sub in ["", "data", "app", "host"] {
+            let mode = std::fs::metadata(app.dir.join(sub))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{sub:?}");
+        }
+        assert!(app.host_socket().exists());
+        stopped(&app, task).await;
+
+        // Without it (no_helper_means_no_app_servers) the same program stays
+        // stopped: the setting is the only way to run it as RAST's user.
+        assert!(!Rig::new(false).await.state.config.app_servers_same_user);
+    }
+
+    #[tokio::test]
+    async fn status_follows_the_helper() {
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        let app = rig.app(true, helper.client());
+        let mut events = rig.state.events.subscribe();
+        let task = rig.run(&app);
+        eventually("running", || app.status().state == "running").await;
+
+        // systemd restarts it after a crash.
+        helper.script().unit = Some(json!({
+            "app": "probe", "active": "activating", "sub": "auto-restart", "pid": 0,
+            "restarts": 3, "since": 123456, "exit": "exit status 1",
+            "lines": ["probe: cannot read its config"],
+        }));
+        eventually("restarting", || app.status().state == "restarting").await;
+        let status = app.status();
+        assert_eq!(
+            (status.pid, status.restarts, status.since),
+            (None, 3, 123456)
+        );
+        let error = status.last_error.unwrap();
+        assert!(error.contains("exit status 1") && error.contains("cannot read its config"));
+
+        // It runs again: the pid and the state follow, the last error stays.
+        helper.script().unit = Some(running("probe", 777));
+        eventually("running again", || {
+            let s = app.status();
+            s.state == "running" && s.pid == Some(777)
+        })
+        .await;
+        assert!(app.status().last_error.is_some());
+        assert_eq!(helper.actions().iter().filter(|a| *a == "start").count(), 1);
+
+        // Every change was published.
+        let mut states = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.kind == SERVER_EVENT {
+                states.push(event.data["server"]["state"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(states, ["running", "restarting", "running"]);
+
+        // A unit that is gone is started again, after the backoff.
+        helper.script().unit = None;
+        eventually("started again", || {
+            helper.actions().iter().filter(|a| *a == "start").count() == 2
+        })
+        .await;
+        eventually("running", || {
+            let s = app.status();
+            s.state == "running" && s.pid == Some(4242)
+        })
+        .await;
+        stopped(&app, task).await;
+    }
+
+    #[tokio::test]
+    async fn window_only_apps_get_no_host_socket() {
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        let app = rig.app(false, helper.client());
+        let task = rig.run(&app);
+
+        eventually("window only", || app.status().state == "none").await;
+        assert!(!app.host_socket().exists());
+        assert!(!app.dir.exists(), "no folder, no user, no unit");
+        assert!(helper.actions().is_empty());
+        stopped(&app, task).await;
+        assert!(!app.dir.exists());
+    }
+
+    #[test]
+    fn unit_states_map_to_app_center_states() {
+        for (active, sub, state) in [
+            ("activating", "start", "starting"),
+            ("active", "running", "running"),
+            ("activating", "auto-restart", "restarting"),
+            ("deactivating", "stop-sigterm", "restarting"),
+            ("inactive", "dead", "stopped"),
+            ("failed", "failed", "stopped"),
+        ] {
+            assert_eq!(unit_state(active, sub), state, "{active}/{sub}");
+        }
+        // Not loaded: no entry.
+        assert_eq!(unit_view(&json!({"apps": []}), "probe").state, "stopped");
+        let view = unit_view(
+            &json!({"apps": [{"app": "probe", "active": "failed", "sub": "failed", "pid": 0,
+                "restarts": 2, "since": 0, "exit": "signal KILL", "lines": ["a", "b"]}]}),
+            "probe",
+        );
+        assert_eq!(
+            (view.state, view.pid, view.restarts, view.since),
+            ("stopped", None, 2, None)
+        );
+        assert_eq!(view.last_error.as_deref(), Some("signal KILL\na\nb"));
     }
 }

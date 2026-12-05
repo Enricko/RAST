@@ -8,7 +8,7 @@
 //! `X-Rast-Token` (the app's secret), `X-Rast-User` (JSON: `id`, `username`,
 //! `displayName`, `role`, `admin`) and `X-Rast-Client-Ip`.
 
-use std::{path::Component, time::Duration};
+use std::{path::Component, sync::atomic::Ordering, time::Duration};
 
 use axum::{
     body::Body,
@@ -97,12 +97,58 @@ async fn to_app(
     }
 }
 
+/// Ask the root helper once to open the app's socket to the `rast` group
+/// (package versions that chmod it 0600; `docs/PACKAGE-USERS.md` §4.4).
+/// Whether it asked now.
+async fn open_socket_once(app: &App) -> bool {
+    if !app.helper_opens_socket() || app.socket_opened.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(id) = crate::terminal::AppId::new(app.app_id.clone()) else {
+        return false;
+    };
+    if let Err(error) = app
+        .helper
+        .app(crate::terminal::AppAction::OpenSocket { app: id })
+        .await
+    {
+        tracing::warn!(app = %app.app_id, %error, "cannot open the app's socket to RAST");
+    }
+    true
+}
+
+/// Whether the process on the other end of `stream` is the app's user.
+fn is_the_apps_user(app: &App, stream: &UnixStream) -> bool {
+    match (stream.peer_cred(), app.peer_uid()) {
+        (Ok(peer), Some(uid)) => peer.uid() == uid,
+        _ => false,
+    }
+}
+
 async fn connect(app: &App) -> AppResult<UnixStream> {
     // A server that is starting gets a few seconds to open its socket.
     let mut last = None;
     for _ in 0..100 {
         match UnixStream::connect(app.app_socket()).await {
-            Ok(stream) => return Ok(stream),
+            // Nothing is written before the peer is known: a socket another
+            // user put in the package's place gets nothing from RAST.
+            Ok(stream) if is_the_apps_user(app, &stream) => return Ok(stream),
+            Ok(_) => {
+                tracing::warn!(app = %app.app_id, "the app's socket is not the app user's; not used");
+                return Err(AppError::unavailable(format!(
+                    "{} is not answering as itself; try again in a moment",
+                    app.name
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                // A package that chmod'ed its socket 0600: the helper opens
+                // it once, then the next try goes through.
+                let asked = open_socket_once(app).await;
+                last = Some(error);
+                if asked {
+                    continue;
+                }
+            }
             Err(error) => last = Some(error),
         }
         let state = app.status().state;
@@ -621,5 +667,94 @@ mod tests {
             assert!(!script.to_ascii_lowercase().contains("</script"));
             assert!(!script.contains("<!--"));
         }
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::super::{fake::FakeHelper, Trust};
+
+    fn probe_app(dir: &std::path::Path, helper: crate::terminal::TerminalClient) -> App {
+        let spec = serde_json::from_value(json!({
+            "id": "probe", "window": {"entry": "index.js", "sdk": 1},
+            "server": {"executable": "bin/probe", "hostApi": 11,
+                       "apiPrefix": "/api/probe", "eventPrefix": "probe."}
+        }))
+        .unwrap();
+        let app = App::blank("probe", "probe-pkg", spec, dir.to_path_buf(), helper);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        app
+    }
+
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    #[tokio::test]
+    async fn app_socket_peer_must_be_the_package_user() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = probe_app(
+            dir.path(),
+            crate::terminal::TerminalClient::new("/nonexistent"),
+        );
+        let listener = tokio::net::UnixListener::bind(app.app_socket()).unwrap();
+        // What the socket's owner receives from RAST, per connection.
+        let (got, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let _ = stream.read_to_end(&mut bytes).await;
+                let _ = got.send(bytes);
+            }
+        });
+
+        // The peer is this process's user; the app's user is another one (or
+        // not known yet): RAST drops the connection before writing a byte.
+        for expected in [None, Some(me().wrapping_add(1))] {
+            *app.trust.lock().unwrap() = Trust {
+                uid: expected,
+                helper_opens_socket: false,
+            };
+            app.set_state_for_tests("stopped");
+            assert!(connect(&app).await.is_err(), "{expected:?}");
+            assert_eq!(heard.recv().await.unwrap(), Vec::<u8>::new());
+        }
+        // The app's own user: the connection is used.
+        app.trust_peer(me(), false);
+        let stream = connect(&app).await.expect("the app's user");
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_is_opened_once_through_the_helper() {
+        if me() == 0 {
+            eprintln!("skipped: root connects to any socket");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rast = tempfile::tempdir().unwrap();
+        let helper = FakeHelper::start(Some(1), rast.path(), me());
+        let app = probe_app(dir.path(), helper.client());
+        app.trust_peer(me(), true);
+        let socket = app.app_socket();
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // A package that chmod'ed its socket 0600 for itself: here 0000, so
+        // that its owner (this test) cannot connect either.
+        let close =
+            || std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+        close();
+        helper.script().open_chmod = Some(socket.clone());
+
+        connect(&app)
+            .await
+            .expect("opened by the helper, then retried");
+        assert_eq!(helper.actions(), ["open-socket"]);
+
+        // Closed again: RAST does not ask again for the same socket.
+        close();
+        app.set_state_for_tests("stopped");
+        assert!(connect(&app).await.is_err());
+        assert_eq!(helper.actions(), ["open-socket"], "once");
     }
 }

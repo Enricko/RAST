@@ -48,6 +48,9 @@ if [ "${#socket}" -gt 100 ]; then
   socket="$socket_dir/worker.sock"
 fi
 export RAST_WORKER_SOCKET="$socket"
+# There is no root helper here to give app servers (RAST AI, RAST Web) users of
+# their own, so they run as you, as child processes of RAST.
+export RAST_APP_SERVERS_SAME_USER=1
 
 worker_pid=""
 stop_worker() {

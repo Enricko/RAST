@@ -306,6 +306,7 @@ mod tests {
             packages_github_token: None,
             packages_shell_path: false,
             packages_system_wide: false,
+            app_servers_same_user: false,
             loaded_from: None,
         }
     }
