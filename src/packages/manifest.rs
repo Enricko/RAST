@@ -568,7 +568,7 @@ fn check_envelope(value: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-fn is_id(value: &str, max: usize) -> bool {
+pub(crate) fn is_id(value: &str, max: usize) -> bool {
     let mut chars = value.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && value.len() <= max

@@ -163,7 +163,7 @@ fn describe_status(status: &serde_json::Value) -> String {
             .is_some_and(|v| v >= u64::from(version))
     };
     format!(
-        "on ({UNIT}, shells run as {}, {} of {} open, {}, {})",
+        "on ({UNIT}, shells run as {}, {} of {} open, {}, {}, {})",
         status["user"].as_str().unwrap_or("?"),
         status["sessions"],
         status["max"],
@@ -176,6 +176,11 @@ fn describe_status(status: &serde_json::Value) -> String {
             "confirms video codecs".to_string()
         } else {
             format!("video codec checks after `sudo systemctl restart {UNIT}`")
+        },
+        if serves("apps", super::APPS_VERSION) {
+            "runs app servers as their own users".to_string()
+        } else {
+            format!("app servers after `sudo systemctl restart {UNIT}`")
         }
     )
 }
@@ -200,10 +205,11 @@ mod tests {
             "user": "root", "sessions": 1, "max": 8,
             "files": super::super::FILES_VERSION,
             "hardware": super::super::HARDWARE_VERSION,
+            "apps": super::super::APPS_VERSION,
         });
         let line = describe_status(&current);
         assert!(line.contains("serves Server folders"), "{line}");
-        assert!(line.ends_with("confirms video codecs)"), "{line}");
+        assert!(line.contains("confirms video codecs"), "{line}");
 
         let old = serde_json::json!({
             "user": "root", "sessions": 0, "max": 8,
@@ -217,5 +223,35 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_status_line_says_whether_the_helper_runs_app_servers() {
+        let current = serde_json::json!({
+            "user": "root", "sessions": 0, "max": 8,
+            "files": super::super::FILES_VERSION,
+            "hardware": super::super::HARDWARE_VERSION,
+            "apps": super::super::APPS_VERSION,
+        });
+        let line = describe_status(&current);
+        assert!(
+            line.ends_with("runs app servers as their own users)"),
+            "{line}"
+        );
+
+        // A helper from before app servers, and one with a newer version
+        // than this binary knows, both read from `apps`.
+        let old = serde_json::json!({
+            "user": "root", "sessions": 0, "max": 8,
+            "files": super::super::FILES_VERSION,
+            "hardware": super::super::HARDWARE_VERSION,
+        });
+        let line = describe_status(&old);
+        assert!(
+            line.ends_with("app servers after `sudo systemctl restart rast-terminal.service`)"),
+            "{line}"
+        );
+        let newer = serde_json::json!({"user": "root", "apps": super::super::APPS_VERSION + 1});
+        assert!(describe_status(&newer).contains("runs app servers as their own users"));
     }
 }
