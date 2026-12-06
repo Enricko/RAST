@@ -100,11 +100,13 @@ const IN_FLIGHT: usize = 16;
 /// finish one send within [`WRITE_STALL`] closes its socket (1008) and gives
 /// the bytes back.
 ///
-/// What a server's sockets hold, at most: the server budget, 128 MiB, plus
-/// one message per direction waiting for budget on each of the
-/// [`PER_SERVER`] = 64 sockets, 64 × (1 MiB from the page + 8 MiB from the
-/// app) = 576 MiB; 704 MiB together, below rast.service's MemoryMax of
-/// 1 GiB. The second part is reached only when every socket waits at once.
+/// What a server's sockets hold, at most: the server budget, 128 MiB; one
+/// message per direction waiting for budget on each of the [`PER_SERVER`] =
+/// 32 sockets, 32 × (1 MiB from the page + 8 MiB from the app) = 288 MiB;
+/// and the write buffers the WebSocket library keeps at the size of the
+/// largest message a socket sent, another 32 × 9 MiB = 288 MiB. 704 MiB
+/// together, below rast.service's MemoryMax of 1 GiB. The last two parts are
+/// reached only when every socket carries full-size messages at once.
 const SOCKET_BYTES: usize = 16 * 1024 * 1024;
 const ACCOUNT_BYTES: usize = 16 * 1024 * 1024;
 const APP_BYTES: usize = 64 * 1024 * 1024;
@@ -124,7 +126,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Open sockets for one account and app, for one app and for the server.
 const PER_ACCOUNT: usize = 8;
 const PER_APP: usize = 32;
-const PER_SERVER: usize = 64;
+const PER_SERVER: usize = 32;
 
 /// Events after which the session and the access are checked at once.
 const RECHECK_KINDS: &[&str] = &[
@@ -869,6 +871,7 @@ async fn read_side<S, M, E>(
 /// the writer ends after it sent a close, or after a send took longer than
 /// [`WRITE_STALL`] (reported as [`Note::Slow`]).
 async fn write_side<S, M>(
+    side: Side,
     mut sink: S,
     mut data: mpsc::Receiver<Queued>,
     mut control: mpsc::UnboundedReceiver<Out>,
@@ -893,7 +896,15 @@ async fn write_side<S, M>(
         drop(held);
         match sent {
             Ok(Ok(())) if !last => {}
-            Ok(_) => break,
+            Ok(Ok(())) => break,
+            // The side is gone: the controller closes the other one at once
+            // instead of waiting for budget or the dead check.
+            Ok(Err(_)) => {
+                if !last {
+                    let _ = notes.send(Note::End(side));
+                }
+                break;
+            }
             Err(_) => {
                 let _ = notes.send(Note::Slow);
                 break;
@@ -933,6 +944,7 @@ async fn relay(
 
     let mut tasks = JoinSet::new();
     tasks.spawn(write_side(
+        Side::Page,
         page_sink,
         page_data,
         page_control_rx,
@@ -941,6 +953,7 @@ async fn relay(
         to_page,
     ));
     tasks.spawn(write_side(
+        Side::App,
         app_sink,
         app_data,
         app_control_rx,
@@ -1968,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_takes_64_sockets_across_all_apps() {
+    fn the_server_takes_32_sockets_across_all_apps() {
         let shared = Arc::new(Shared::default());
         for _ in 0..PER_SERVER {
             assert!(shared.take());
@@ -2013,6 +2026,7 @@ mod tests {
             .await
             .unwrap();
         let writer = tokio::spawn(write_side(
+            Side::Page,
             sink,
             data,
             control_rx,
@@ -2258,7 +2272,7 @@ mod tests {
         assert_eq!(FROM_PAGE_MAX, 1 << 20);
         assert_eq!(FROM_APP_MAX, 8 << 20);
         assert_eq!(IN_FLIGHT, 16);
-        assert_eq!((PER_ACCOUNT, PER_APP, PER_SERVER), (8, 32, 64));
+        assert_eq!((PER_ACCOUNT, PER_APP, PER_SERVER), (8, 32, 32));
         assert_eq!(
             (SOCKET_BYTES, ACCOUNT_BYTES, APP_BYTES, SERVER_BYTES),
             (16 << 20, 16 << 20, 64 << 20, 128 << 20)

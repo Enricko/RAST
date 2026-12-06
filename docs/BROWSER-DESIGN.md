@@ -2342,7 +2342,7 @@ the app's server runs, and the socket limits.
 | 400 | `bad_request` | a query string |
 | 401 | `unauthorized` | not signed in |
 | 403 | `forbidden` | another site's `Origin`, or the account may not open the app |
-| 429 | `too_many_sockets` | 8 open for this account and app, 32 for the app, or 64 for the server (all apps together) |
+| 429 | `too_many_sockets` | 8 open for this account and app, 32 for the app, or 32 for the server (all apps together) |
 | 503 | `unavailable` | the app's server is not running |
 
 **First message.** Within 10 s the page sends one text message:
@@ -2359,7 +2359,7 @@ unchanged in both directions, text as text and binary as binary. Before
 
 | Close code (from RAST) | When |
 | --- | --- |
-| 1008 | "too slow": one send to this socket took over 15 s (a page that stopped reading); the socket closes on both sides and its bytes go back to the budgets |
+| 1008 | "too slow": one send to this socket took over 15 s (a page that stopped reading, or a link below about 4.5 Mbit/s receiving an 8 MiB message; video frames are far smaller); the socket closes on both sides and its bytes go back to the budgets |
 | 1009 | a message over its limit |
 | 1011 | the app's server is unreachable, or took no WebSocket within 10 s |
 | 4401 | the session ended (signed out, expired, revoked): checked every 60 s and at once on `session.changed` |
@@ -2857,11 +2857,15 @@ package.
   `deny_unknown_fields` stays.
 - Bounds: 32 leases per app, 2 per account and app; 4 waiters per app; 64
   ended entries per app for 10 minutes; 8 sockets per account and app, 32
-  per app, 64 per server; 1 MiB and 8 MiB per message; bytes in flight 16 MiB
+  per app, 32 per server; 1 MiB and 8 MiB per message; bytes in flight 16 MiB
   per direction and socket, 16 MiB per account and app, 64 MiB per app and
-  128 MiB per server. The bound is per server: 128 MiB of budgets plus one
-  message per direction waiting for budget on each of the 64 sockets, 64 × (1
-  + 8) MiB = 576 MiB, is 704 MiB, below `MemoryMax=1G`. One refusal entry per
+  128 MiB per server. The bound is per server: 128 MiB of budgets, plus one
+  message per direction waiting for budget on each of the 32 sockets (32 × (1
+  + 8) MiB = 288 MiB), plus the write buffers the WebSocket library keeps at
+  the size of each socket's largest message (another 288 MiB), is 704 MiB,
+  below `MemoryMax=1G`. A second app with `webSockets` brings a per-account
+  share of the server's sockets and bytes (for example 16 sockets and
+  32 MiB). One refusal entry per
   app, account and code per minute, at most 64 entries per app and 1024 in
   all; only entries older than a minute are dropped, and an app at its share
   with fresh entries logs no more that minute.
