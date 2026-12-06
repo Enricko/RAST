@@ -2,7 +2,7 @@
 // configuration that comes from the server config file/environment.
 
 import { apiErrorMessage } from "../../core/api";
-import { card } from "../../core/components";
+import { banner } from "../../core/components";
 import { getRealtime } from "../../core/realtime";
 import { h } from "../../core/dom";
 import {
@@ -17,7 +17,13 @@ import {
 import { formatBytes } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import type { Settings } from "../../core/types";
-import { pageIntro, scrollToSection, type TabRenderContext } from "./common";
+import { scrollToSection, type TabRenderContext } from "./common";
+import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
+
+const SETTINGS_TABS = [
+  { id: "preferences", label: "Preferences" },
+  { id: "configuration", label: "Server configuration" },
+];
 
 const READ_ONLY_LABELS: Record<string, string> = {
   bind: "Listen address",
@@ -49,10 +55,6 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   const realtime = getRealtime(ctx.events);
   let saving = false;
 
-  const intro = pageIntro(
-    "Server preferences",
-    "Preferences stored in the RAST database. Fields managed by the server configuration file are read-only here.",
-  );
 
   // ------------------------------------------------------------ editable form
   const siteName = h("input", { class: "input", type: "text", value: settings.siteName, autocomplete: "off" });
@@ -291,76 +293,50 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     }
   }
 
-  const formCard = card({
-    title: "Preferences",
-    subtitle: "Changes apply immediately to all users",
-    children: [
-      conflictHost,
-      siteNameField.el,
-      loginMessageField.el,
-      h(
-        "div",
-        { class: "form-grid-2" },
-        auditField.el,
-        trashField.el,
-      ),
-      defaultQuotaField.el,
-      requireTwoFactorField.el,
-      alert,
-      h("div", { class: "row wrap form-actions" }, saveButton, resetButton, savedNote),
-    ],
-  });
+  const formCard = panelSection("Preferences", [
+    hint("Preferences stored in the RAST database. Changes apply immediately to all users."),
+    conflictHost,
+    siteNameField.el,
+    loginMessageField.el,
+    h("div", { class: "form-grid-2" }, auditField.el, trashField.el),
+    defaultQuotaField.el,
+    requireTwoFactorField.el,
+    alert,
+    h("div", { class: "row wrap form-actions" }, saveButton, resetButton, savedNote),
+  ]);
 
   // ---------------------------------------------------------------- read-only
   const readOnlyKeys = Array.isArray(settings.config.readOnly) ? settings.config.readOnly : [];
   const configEntries = Object.entries(settings.config).filter(([key]) => key !== "readOnly");
-  const readOnlyList = h("dl", { class: "kv compact readonly-list" });
-  for (const [key, value] of configEntries) {
-    const label = READ_ONLY_LABELS[key] ?? key;
-    readOnlyList.appendChild(
-      h(
-        "div",
-        { class: "readonly-row" },
-        h("dt", {}, h("span", { class: "lock-icon" }, iconSvg("lock", 13)), label),
-        // The note sits under the value, so the value keeps the row's width
-        // instead of sharing it with a third column.
-        h(
-          "dd",
-          {},
-          h("span", { class: "readonly-value" }, formatConfigValue(key, value)),
-          ...(readOnlyKeys.includes(key)
-            ? [h("span", { class: "readonly-marker small faint" }, "Controlled by server configuration")]
-            : []),
-        ),
-      ),
-    );
-  }
-  if (configEntries.length === 0) {
-    readOnlyList.appendChild(h("div", { class: "table-empty" }, "No server configuration was returned."));
-  }
-  const readOnlyCard = card({
-    title: "Server configuration",
-    subtitle: "Read-only — set through the config file or environment variables",
-    children: [
-      h(
-        "div",
-        { class: "banner banner-info" },
-        h("span", { class: "banner-icon" }, iconSvg("lock", 16)),
-        h(
-          "div",
-          { class: "banner-body" },
-          h(
-            "div",
-            { class: "banner-message" },
-            "These values can only be changed by editing the server configuration and restarting RAST. They are shown here for reference.",
-          ),
-        ),
-      ),
-      readOnlyList,
-    ],
-  });
+  const readOnlyRows: HTMLElement[] = configEntries.map(([key, value]) =>
+    valueRow(
+      READ_ONLY_LABELS[key] ?? key,
+      h("span", {}, formatConfigValue(key, value), readOnlyKeys.includes(key) ? h("span", { class: "small muted" }, " · controlled by server configuration") : null),
+    ),
+  );
+  const readOnlyCard = panelSection("Server configuration", [
+    banner({
+      kind: "info",
+      message: "These values can only be changed by editing the server configuration and restarting RAST. They are shown here for reference.",
+    }),
+    ...(readOnlyRows.length ? readOnlyRows : [emptyList("No server configuration was returned.")]),
+    hint("Fields managed by the server configuration file are read-only here."),
+  ]);
 
-  host.append(intro, h("div", { class: "cp-grid" }, formCard, readOnlyCard));
+  let current = "preferences";
+  const body = h("div", { class: "syn-body" }, formCard);
+  const strip = tabStrip(SETTINGS_TABS, current, (id) => {
+    current = id;
+    strip.set(id);
+    ctx.saveState({ tab: "settings", section: id });
+    body.replaceChildren(id === "configuration" ? readOnlyCard : formCard);
+  });
+  if (tab.section === "configuration") {
+    current = "configuration";
+    strip.set(current);
+    body.replaceChildren(readOnlyCard);
+  }
+  host.append(h("div", { class: "syn-page" }, strip.el, body));
   scrollToSection(host, tab.section);
 
   const unsubscribe = realtime.on<{ keys?: string[] }>("settings.changed", (data) => {

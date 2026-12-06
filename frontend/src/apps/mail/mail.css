@@ -891,29 +891,11 @@ select.mail-compose-input {
 }
 
 /* ---- Control Panel → Mail ------------------------------------------------- */
-.mail-admin {
+/* A way in or out: its state, then what it needs, under each other. */
+.mail-way-line {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  max-width: 980px;
-}
-
-.mail-tiles {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 12px;
-}
-
-.mail-tile {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-rows: auto auto auto;
-  column-gap: 12px;
-  row-gap: 2px;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+  gap: 2px;
 }
 
 .mail-tile-icon {
@@ -925,29 +907,6 @@ select.mail-compose-input {
   border-radius: 12px;
   background: var(--ok-soft);
   color: var(--ok);
-}
-
-.mail-tile.is-off .mail-tile-icon {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
-  color: var(--text-dim);
-}
-
-.mail-tile.is-warn .mail-tile-icon {
-  background: var(--warning-soft);
-  color: var(--warning);
-}
-
-.mail-tile-value {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 15px;
-}
-
-.mail-tile .btn {
-  grid-column: 2;
-  justify-self: start;
-  margin-top: 8px;
 }
 
 .mail-table td {

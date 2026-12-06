@@ -5,7 +5,10 @@ import {
   appsValue,
   checkedText,
   codecRows,
-  deviceTile,
+  deviceStatus,
+  deviceTitle,
+  deviceType,
+  readyValue,
   driverText,
   endsText,
   engineLoadText,
@@ -53,57 +56,53 @@ test("parsing the leases answer reads devices and leases", () => {
   assert.equal(parseLeases({ devices: [{}, 3, null], leases: [{ app: {} }] }).devices.length, 0);
 });
 
-test("a device tile with load and leases", () => {
-  const [intel] = parseLeases(answer).devices;
-  assert.equal(deviceTile(intel, monitorFor(intel, monitor)).value, "Load 12 % · 1 of 4 in use");
-  assert.equal(deviceTile(intel, null).value, "1 of 4 in use");
-});
-
-test("awake, idle, asleep, unavailable and needs-a-driver tiles", () => {
+test("a device's status says ready, in use, asleep or needs software", () => {
   const [intel, nvidia, cpu] = parseLeases(answer).devices;
-  const idle = { ...intel, used: 0, state: "idle" as const };
-  assert.equal(deviceTile(idle, null).value, "Idle · 4 free");
-  assert.equal(deviceTile({ ...intel, used: 0 }, monitorFor(intel, monitor)).value, "Load 12 % · 4 free");
-  assert.equal(deviceTile({ ...intel, used: 0 }, null).value, "Idle · 4 free");
-  const asleep = { ...intel, used: 0, codecs: ["h264"], state: "asleep" as const };
-  assert.equal(deviceTile(asleep, null).value, "Asleep · 4 free");
-  assert.equal(deviceTile({ ...nvidia, codecs: ["h264"], message: null }, monitorFor(nvidia, monitor)).value, "Asleep · 4 free");
-  assert.equal(deviceTile({ ...intel, used: 0, state: "unavailable" }, null).value, "No reading");
-  assert.equal(deviceTile({ ...intel, used: 0, state: "waiting" }, null).value, "Waiting · 4 free");
-  const needs = deviceTile(nvidia, monitorFor(nvidia, monitor));
-  assert.equal(needs.value, "Needs a driver package");
+  assert.equal(deviceStatus(intel, monitorFor(intel, monitor)).text, "1 of 4 in use");
+  assert.equal(deviceStatus({ ...intel, used: 0 }, null).text, "Ready");
+  assert.equal(deviceStatus({ ...intel, used: 0, state: "asleep" }, null).text, "Asleep, wakes when an app needs it");
+  assert.equal(deviceStatus({ ...intel, used: 0, state: "unavailable" }, null).text, "No reading");
+  assert.equal(deviceStatus({ ...intel, used: 0, state: "waiting" }, null).text, "Waiting for the first reading");
+  const needs = deviceStatus(nvidia, monitorFor(nvidia, monitor));
+  assert.equal(needs.text, "Needs software to encode video");
   assert.equal(needs.tone, "warn");
-  assert.equal(needs.needsDriver, true);
-  assert.equal(deviceTile(cpu).value, "Idle · 1 free");
-  assert.equal(deviceTile({ ...cpu, used: 1 }).value, "1 of 1 in use");
-  assert.equal(deviceTile({ ...cpu, slots: 0 }).value, "Not taking work");
+  assert.equal(needs.needsSoftware, true);
+  assert.equal(deviceStatus({ ...nvidia, codecs: ["h264"], message: null }, monitorFor(nvidia, monitor)).text, "Asleep, wakes when an app needs it");
+  assert.equal(deviceStatus(cpu).text, "Ready");
+  assert.equal(deviceStatus({ ...cpu, used: 1 }).text, "1 of 1 in use");
+  assert.equal(deviceStatus({ ...cpu, slots: 0 }).tone, "off");
+  assert.equal(deviceStatus({ ...cpu, codecs: [] }).needsSoftware, false);
 });
 
-test("a device that left no codec and no message is not a driver problem", () => {
-  const [, , cpu] = parseLeases(answer).devices;
-  assert.equal(deviceTile({ ...cpu, codecs: [] }).needsDriver, false);
+test("device headings and types avoid jargon", () => {
+  const [intel, , cpu] = parseLeases(answer).devices;
+  assert.equal(deviceTitle(intel), "UHD Graphics 630");
+  assert.equal(deviceTitle(cpu), "Processor (CPU)");
+  assert.equal(deviceType(intel), "Graphics card (GPU)");
+  assert.equal(deviceType(cpu), "Processor, encodes in software (6 cores)");
+  assert.deepEqual(readyValue(parseLeases(answer).devices), { ready: 2, text: "3 devices" });
 });
 
-test("In use and Apps tile values", () => {
+test("In use and Apps values", () => {
   const { leases } = parseLeases(answer);
-  assert.equal(inUseValue([]), "All free");
-  assert.equal(inUseValue(leases), "1 encoder in use");
-  assert.equal(inUseValue([...leases, ...leases]), "2 encoders in use");
+  assert.equal(inUseValue([]), "Nothing");
+  assert.equal(inUseValue(leases), "1 video being encoded");
+  assert.equal(inUseValue([...leases, ...leases]), "2 videos being encoded");
   const grants = parseGrants({
     devices: [{ key: "cpu", id: "cpu", kind: "cpu", label: "CPU", present: true }],
     apps: [{ appId: "browser", packageId: "rast-browser", name: "RAST Browser", running: true, devices: ["cpu"], leases: 0 }, { appId: "b", packageId: "b", name: "B", running: false, devices: [], leases: 0 }],
   });
-  assert.equal(appsValue(grants.apps, grants.devices), "1 app allowed");
-  assert.equal(appsValue([], []), "Choose apps");
-  assert.equal(appsValue([grants.apps[1]], grants.devices), "Choose apps");
+  assert.equal(appsValue(grants.apps, grants.devices), "1 app");
+  assert.equal(appsValue([], []), "None yet");
+  assert.equal(appsValue([grants.apps[1]], grants.devices), "None yet");
 });
 
 test("lease line, ends text and checked text", () => {
   const { leases } = parseLeases(answer);
-  assert.equal(leaseLine(leases[0]), "H.264 1920×1080 · 60 fps");
-  assert.equal(leaseLine({ codec: "hevc", width: 1280, height: 720, fps: 30 }), "HEVC 1280×720 · 30 fps");
-  assert.equal(endsText(1), "Ends 1 encode");
-  assert.equal(endsText(3), "Ends 3 encodes");
+  assert.equal(leaseLine(leases[0]), "H.264 · 1920×1080 · 60 fps");
+  assert.equal(leaseLine({ codec: "hevc", width: 1280, height: 720, fps: 30 }), "HEVC · 1280×720 · 30 fps");
+  assert.equal(endsText(1), "Ends 1 video encode");
+  assert.equal(endsText(3), "Ends 3 video encodes");
   const now = Date.now();
   assert.equal(checkedText(now - 5 * 60_000, false), "Checked 5 min ago");
   assert.equal(checkedText(now - 1000, false), "Checked just now");
@@ -125,10 +124,10 @@ test("codec rows say what is confirmed and keep the hint of what is missing", ()
     probe: { state: "done", skipping: ["0000:01:00.0"], kept: 2 },
   });
   assert.deepEqual(codecRows({ key: "0000:00:02.0", kind: "gpu" }, report.video), [
-    { codec: "h264", confirmed: true, text: "H.264 · VA-API · vah264enc", hint: null },
-    { codec: "hevc", confirmed: false, text: "HEVC · VA-API", hint: "Install intel-media-va-driver" },
+    { codec: "h264", status: "works", confirmed: true, label: "H.264", detail: "VA-API · vah264enc", install: null, hint: null },
+    { codec: "hevc", status: "restart", confirmed: false, label: "HEVC", detail: "VA-API", install: null, hint: "Install intel-media-va-driver" },
   ]);
-  assert.equal(codecRows({ key: "cpu", kind: "cpu" }, report.video)[0].text, "H.264 · Software · x264enc");
+  assert.equal(codecRows({ key: "cpu", kind: "cpu" }, report.video)[0].detail, "Software · x264enc");
   assert.deepEqual(report.probe.skipping, ["0000:01:00.0"]);
   assert.equal(report.probe.kept, 2);
   assert.equal(driverText(report.gpus[0]), "i915");
@@ -180,4 +179,30 @@ test("grant switches show a device that left while its grant stays", () => {
 test("a stored probe's finish time stands in for the scan time", () => {
   assert.equal(parseReport({ scannedAt: null, probe: { state: "done", finishedAt: 5 } }).scannedAt, 5);
   assert.equal(parseReport({ scannedAt: 9, probe: { finishedAt: 5 } }).scannedAt, 9);
+});
+
+test("a missing codec offers Install, asks for a helper restart, or is not supported", () => {
+  const base = { device: "/dev/dri/renderD128", pciAddress: "0000:01:00.0", api: "nvenc", direction: "encode", confirmed: false };
+  const report = parseReport({
+    gpus: [],
+    video: [
+      { ...base, codec: "h264", failure: "missing-element", hint: "Install libnvidia-encode-595 at 595.112.07", install: { package: "libnvidia-encode-595", version: "595.112.07" } },
+      { ...base, codec: "hevc", failure: "missing-element", hint: "Install gstreamer1.0-plugins-bad" },
+      { ...base, codec: "av1", failure: "missing-element" },
+      { ...base, codec: "vp9", failure: "timeout", error: "no output" },
+    ],
+    install: [
+      { package: "libnvidia-encode-595", version: "595.112.07", fixes: [{ device: "/dev/dri/renderD129", pciAddress: "0000:01:00.0", api: "nvenc", codec: "h264", direction: "encode" }], installing: true, jobId: "j1" },
+      { version: "1" },
+    ],
+  });
+  const rows = codecRows({ key: "0000:01:00.0", kind: "gpu" }, report.video);
+  assert.deepEqual(
+    rows.map((r) => [r.label, r.status, r.install?.package ?? null]),
+    [["H.264", "needs", "libnvidia-encode-595"], ["HEVC", "restart", null], ["AV1", "unsupported", null], ["VP9", "other", null]],
+  );
+  assert.deepEqual(report.install, [
+    { package: "libnvidia-encode-595", version: "595.112.07", fixes: [{ device: "/dev/dri/renderD129", pciAddress: "0000:01:00.0", api: "nvenc", codec: "h264", direction: "encode" }], installing: true, jobId: "j1" },
+  ]);
+  assert.deepEqual(parseReport({}).install, []);
 });

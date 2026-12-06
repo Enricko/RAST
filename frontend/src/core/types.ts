@@ -787,6 +787,22 @@ export interface HardwareVideoRow {
   failure: string | null;
   error: string | null;
   hint: string | null;
+  /** The package the Install button adds for this row; absent from a helper that was not restarted. */
+  install: HardwareInstallPackage | null;
+}
+
+/** A package RAST may install for a missing encoder (`NVIDIA` libraries carry the driver's version). */
+export interface HardwareInstallPackage {
+  package: string;
+  version: string | null;
+}
+
+/** One suggested package of `GET /api/hardware` (`install[]`). */
+export interface HardwareInstall extends HardwareInstallPackage {
+  /** PCI addresses (or `cpu`) and codecs it fixes. */
+  fixes: Array<{ device: string; pciAddress: string | null; api: string; codec: string; direction: string }>;
+  installing: boolean;
+  jobId: string | null;
 }
 
 /** The parts of `GET /api/hardware` the Hardware page reads. */
@@ -804,5 +820,6 @@ export interface HardwareReport {
     nvidiaDriver: string | null;
   }>;
   video: HardwareVideoRow[];
+  install: HardwareInstall[];
   probe: { state: string; message: string | null; skipping: string[]; kept: number };
 }
