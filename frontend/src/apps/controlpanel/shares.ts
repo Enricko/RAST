@@ -3,7 +3,7 @@
 // surfaced explicitly instead of showing invented data.
 
 import { ApiError, apiErrorMessage } from "../../core/api";
-import { badge, card } from "../../core/components";
+import { badge } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatDateTime } from "../../core/format";
 import { debounceTask, getRealtime } from "../../core/realtime";
@@ -12,6 +12,7 @@ import { iconSvg } from "../../core/icons";
 import type { EffectiveAccess, Page, Share, ShareMember, User } from "../../core/types";
 import { confirmDialog, modal } from "../../core/ui";
 import { notifyError, type TabRenderContext } from "./common";
+import { emptyList, hint as note, panelSection, valueRow } from "./panel";
 
 type Perm = ShareMember["perms"];
 
@@ -36,18 +37,8 @@ async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
   let disposed = false;
   let loadToken = 0;
 
-  const intro = h(
-    "div",
-    { class: "cp-intro" },
-    h("h2", { class: "cp-intro-title" }, "Your shared folders"),
-    h(
-      "p",
-      { class: "cp-intro-detail muted" },
-      "Read-only list of shared folders granted to your account. Only administrators can create or edit shared folders.",
-    ),
-  );
-  const container = h("div", { class: "shares-container" });
-  host.append(intro, container);
+  const container = h("div", { class: "shares-container syn-body" });
+  host.append(h("div", { class: "syn-page" }, container));
 
   const levelTone = (level: string): "ok" | "info" | "warn" | "neutral" => {
     if (level === "admin") return "warn";
@@ -73,35 +64,18 @@ async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
       const folders = (access.folders ?? []).filter((folder) => folder.level !== "none");
       const canOpenFiles = ctx.store.get().permissions?.apps?.files?.allowed !== false;
 
-      container.replaceChildren();
-      container.appendChild(
-        h(
-          "div",
-          { class: "cp-toolbar" },
-          h(
-            "div",
-            { class: "small muted" },
-            folders.length === 0
-              ? "No shared folders assigned to your account"
-              : `${folders.length} shared folder${folders.length === 1 ? "" : "s"} available`,
-          ),
-          h("div", { class: "cp-toolbar-spacer" }),
-          badge("Read-only", "neutral"),
+      container.replaceChildren(
+        note(
+          folders.length === 0
+            ? "Shared folders let several people work in the same place. An administrator gives you access; none is assigned to your account yet."
+            : `Folders other people share with you, ${folders.length} available. Open one in File Station to work with its files. Only administrators can create or change shared folders.`,
         ),
       );
       if (folders.length === 0) {
-        container.appendChild(
-          h(
-            "div",
-            { class: "empty-state" },
-            h("div", { class: "empty-title" }, "No shared folders"),
-            h("div", { class: "empty-detail" }, "Shared folders granted to your account or groups will appear here."),
-          ),
-        );
+        container.appendChild(emptyList("Shared folders granted to your account or groups will appear here."));
         return;
       }
 
-      const grid = h("div", { class: "share-grid" });
       for (const folder of folders) {
         const openBtn = canOpenFiles
           ? h(
@@ -118,25 +92,23 @@ async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
         const sourceNames = (folder.sources ?? [])
           .map((s) => (s.groupName ? `Group: ${s.groupName}` : "Direct rule"))
           .filter((value, idx, arr) => arr.indexOf(value) === idx);
-        grid.appendChild(
-          card({
-            class: "share-card",
-            title: folder.shareName,
-            subtitle: folder.path || `/shared/${folder.shareName}`,
-            actions: h("div", { class: "row" }, badge(levelText(folder.level ?? "read"), levelTone(folder.level ?? "read")), openBtn),
-            children: [
-              sourceNames.length > 0
-                ? h(
-                    "div",
-                    { class: "chip-row" },
-                    ...sourceNames.map((label) => h("span", { class: "chip" }, label)),
-                  )
-                : h("div", { class: "small faint" }, "Granted directly to your account."),
+        container.appendChild(
+          panelSection(
+            folder.shareName,
+            [
+              valueRow("Location", folder.path || `/shared/${folder.shareName}`),
+              valueRow("Your access", badge(levelText(folder.level ?? "read"), levelTone(folder.level ?? "read"))),
+              valueRow(
+                "Granted through",
+                sourceNames.length > 0
+                  ? h("div", { class: "chip-row" }, ...sourceNames.map((label) => h("span", { class: "chip" }, label)))
+                  : "Directly to your account",
+              ),
             ],
-          }),
+            { aside: openBtn },
+          ),
         );
       }
-      container.appendChild(grid);
     } catch (error) {
       if (disposed || token !== loadToken) return;
       container.replaceChildren(
@@ -174,18 +146,8 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
   host.replaceChildren();
   actions.replaceChildren();
 
-  const intro = h(
-    "div",
-    { class: "cp-intro" },
-    h("h2", { class: "cp-intro-title" }, "Shared folder access"),
-    h(
-      "p",
-      { class: "cp-intro-detail muted" },
-      "Shared folders appear in File Station under /shared. Deleting a definition keeps the files on disk.",
-    ),
-  );
-  const container = h("div", { class: "shares-container" });
-  host.append(intro, container);
+  const container = h("div", { class: "shares-container syn-body" });
+  host.append(h("div", { class: "syn-page" }, container));
 
   let users: User[] | null = null;
   let unavailable = false;
@@ -262,34 +224,26 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
   }
 
   function renderList(shares: Share[]): void {
-    container.replaceChildren();
-    const head = h(
-      "div",
-      { class: "cp-toolbar" },
-      h("div", { class: "small muted" }, shares.length === 0 ? "No shared folders yet" : `${shares.length} shared folder${shares.length === 1 ? "" : "s"}`),
-      h("div", { class: "cp-toolbar-spacer" }),
+    container.replaceChildren(
+      note(
+        "Shared folders are places several people work in together. They appear in File Station under /shared. Deleting a folder here keeps its files on disk but stops people from opening it.",
+      ),
     );
-    container.appendChild(head);
     if (shares.length === 0) {
+      container.appendChild(emptyList("No shared folders yet. Create one to give selected people a common workspace."));
       container.appendChild(
         h(
           "div",
-          { class: "empty-state" },
-          h("div", { class: "empty-title" }, "No shared folders"),
-          h("div", { class: "empty-detail" }, "Create a shared folder to give selected users access to a common workspace."),
+          { class: "syn-toolbar" },
           h("button", { class: "btn btn-primary", type: "button", onClick: () => void openShareModal() }, iconSvg("plus", 15), "Create the first folder"),
         ),
       );
       return;
     }
-    const grid = h("div", { class: "share-grid" });
-    for (const share of shares) {
-      grid.appendChild(shareCard(share));
-    }
-    container.appendChild(grid);
+    for (const share of shares) container.appendChild(shareSection(share));
   }
 
-  function shareCard(share: Share): HTMLElement {
+  function shareSection(share: Share): HTMLElement {
     const edit = h(
       "button",
       { class: "btn btn-sm", type: "button", ariaLabel: `Edit ${share.name}`, onClick: () => void openShareModal(share) },
@@ -304,7 +258,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
     );
     const memberChips = h("div", { class: "share-members" });
     if (share.members.length === 0) {
-      memberChips.appendChild(h("span", { class: "small faint" }, "No members — administrators can still access it."));
+      memberChips.appendChild(h("span", { class: "small faint" }, "No members. Administrators can still open it."));
     }
     for (const member of share.members) {
       memberChips.appendChild(
@@ -316,21 +270,16 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
         ),
       );
     }
-    return card({
-      class: "share-card",
-      title: share.name,
-      subtitle: share.path || `/shared/${share.name}`,
-      actions: h("div", { class: "row" }, edit, remove),
-      children: [
-        share.description ? h("p", { class: "share-description muted" }, share.description) : h("p", { class: "share-description faint small" }, "No description"),
-        memberChips,
-        h(
-          "div",
-          { class: "share-foot small faint" },
-          `${share.members.length} member${share.members.length === 1 ? "" : "s"} · created ${formatDateTime(share.createdAt)}`,
-        ),
+    return panelSection(
+      share.name,
+      [
+        valueRow("Location", share.path || `/shared/${share.name}`),
+        valueRow("Description", share.description ? share.description : "No description"),
+        valueRow("Who can use it", memberChips),
+        valueRow("Created", formatDateTime(share.createdAt)),
       ],
-    });
+      { aside: h("span", { class: "row" }, edit, remove) },
+    );
   }
 
   async function deleteShare(share: Share): Promise<void> {

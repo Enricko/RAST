@@ -9001,6 +9001,120 @@ async fn audit_rows(server: &TestServer, action: &str) -> Vec<(String, String, S
     .unwrap()
 }
 
+/// The Install button's route: administrators with the CSRF token, only a
+/// package the last scan suggests, and every answer is audited or refused
+/// before apt is near. No helper at this address: an accepted install ends
+/// as a failed job at once.
+#[tokio::test]
+async fn hardware_install_takes_only_suggested_packages() {
+    std::env::set_var(
+        "RAST_TERMINAL_SOCKET",
+        "/nonexistent/rast-terminal-test.sock",
+    );
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    seed_hardware(&server);
+    // A row that names a package, beside the seeded ones.
+    {
+        use rast::hardware::{detect::Inventory, Memory};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hardware/intel-igpu/root");
+        let inventory = Inventory::read(&root, Memory::default());
+        let answer = serde_json::from_value(json!({
+            "ok": true, "format": rast::hardware::PROBE_FORMAT, "state": "done", "message": null,
+            "startedAt": 1000, "finishedAt": 2000, "tools": {"gstreamer": "1.28.2"},
+            "nvml": null, "v4l2": [], "units": 0, "skipped": 0,
+            "video": [{
+                "device": "cpu", "pciAddress": null, "api": "software", "codec": "h264",
+                "direction": "encode", "element": null, "confirmed": false,
+                "failure": "missing-element", "error": "GStreamer has no x264enc",
+                "hint": "Install gstreamer1.0-plugins-ugly (Debian/Ubuntu package name).",
+                "install": {"package": "gstreamer1.0-plugins-ugly", "version": null},
+                "ms": 5, "bytes": null
+            }],
+        }))
+        .expect("probe answer");
+        server.state.hardware.seed_for_tests(inventory, answer);
+    }
+    let path = "/api/hardware/install";
+    let body = Some(json!({"package": "gstreamer1.0-plugins-ugly"}));
+
+    let (status, _, _) = server
+        .request("POST", path, body.clone(), HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = server
+        .request("POST", path, body.clone(), alice.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = server
+        .request("POST", path, body.clone(), admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no CSRF");
+
+    // The report offers it.
+    let (_, _, report) = server
+        .request("GET", "/api/hardware", None, admin.headers())
+        .await;
+    assert_eq!(report["install"][0]["package"], "gstreamer1.0-plugins-ugly");
+    assert_eq!(report["install"][0]["installing"], false);
+    assert_eq!(report["video"][0]["install"]["version"], Value::Null);
+
+    // Anything else is 404, and nothing is audited.
+    for name in [
+        "gstreamer1.0-libav",
+        "libnvidia-encode-595",
+        "gstreamer1.0-plugins-ugly; reboot",
+        "../etc/passwd",
+        "",
+    ] {
+        let (status, _, answer) = server
+            .request(
+                "POST",
+                path,
+                Some(json!({"package": name})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}: {answer}");
+        assert_eq!(answer["error"]["code"], "not_suggested", "{answer}");
+    }
+    let (status, _, _) = server
+        .request(
+            "POST",
+            path,
+            Some(json!({"name": "x"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(audit_rows(&server, "hardware.install").await.is_empty());
+
+    // The suggested one starts a job; without a helper it fails and is
+    // audited with the package.
+    let (status, _, answer) = server
+        .request("POST", path, body, admin.headers_with_csrf())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["jobId"].as_str().is_some_and(|j| !j.is_empty()));
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = audit_rows(&server, "hardware.install").await;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, "failure", "{rows:?}");
+    assert!(rows[0].3.starts_with("gstreamer1.0-plugins-ugly: failed"));
+}
+
 #[tokio::test]
 async fn hardware_leases_grants_and_slots_are_for_administrators() {
     std::env::set_var(

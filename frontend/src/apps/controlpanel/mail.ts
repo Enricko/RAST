@@ -16,6 +16,7 @@ import { debounceTask, getRealtime } from "../../core/realtime";
 import type { GroupSummary, Page, User } from "../../core/types";
 import { confirmDialog, modal, promptDialog } from "../../core/ui";
 import { pageIntro, type TabRenderContext } from "./common";
+import { emptyList, hint as panelHint, panelSection, tabStrip, toolbar, toolButton, valueRow } from "./panel";
 
 interface Member {
   kind: "user" | "group";
@@ -154,6 +155,14 @@ const SECURITY_OPTIONS: Array<[Security, string]> = [
 ];
 
 type TileState = "ok" | "off" | "warn";
+
+/** Control Panel → Mail for administrators: a tab per part, like Network. */
+const MAIL_TABS = [
+  { id: "domain", label: "Domain" },
+  { id: "receiving", label: "Receiving" },
+  { id: "sending", label: "Sending" },
+  { id: "dns", label: "DNS records" },
+];
 
 interface UserMailOverview {
   domain: string | null;
@@ -329,8 +338,15 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   const keepLive = (el: HTMLElement, draw: (v: MailAdmin) => void): void => {
     live.set(el, draw);
   };
-  const content = h("div", { class: "mail-admin" });
-  host.append(pageIntro(null, "Email on your domain. Every account gets its own address; shared addresses go to accounts and groups."), content);
+  let current = MAIL_TABS.some((t) => t.id === tab.section) ? (tab.section as string) : "domain";
+  const content = h("div", { class: "syn-body" });
+  const strip = tabStrip(MAIL_TABS, current, (id) => {
+    current = id;
+    strip.set(id);
+    ctx.saveState({ tab: "mail", section: id });
+    render();
+  });
+  host.append(h("div", { class: "syn-page" }, strip.el, content));
 
   /** `quiet`: a live refresh keeps what is shown when it fails. */
   async function load(quiet = false): Promise<void> {
@@ -369,18 +385,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   const stepBody = (...children: Array<Node | string | null>): HTMLElement => h("div", { class: "mail-step-body" }, ...children);
   const hint = (text: string): HTMLElement => h("span", { class: "small muted" }, text);
 
-  // ---- Tiles ----------------------------------------------------------------
-  function tile(icon: string, label: string, value: string, state: TileState, action: string, onClick: () => void): HTMLElement {
-    return h(
-      "section",
-      { class: `mail-tile is-${state}` },
-      h("span", { class: "mail-tile-icon" }, iconSvg(icon, 20)),
-      h("span", { class: "mail-tile-label small muted" }, label),
-      h("strong", { class: "mail-tile-value", title: value }, value),
-      h("button", { class: "btn btn-sm", type: "button", onClick }, action),
-    );
-  }
-
+  // ---- Parts ----------------------------------------------------------------
   interface Way {
     id: "worker" | "server" | "fetch" | "hook";
     icon: string;
@@ -426,33 +431,74 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   function render(): void {
     if (!view) return;
     const v = view;
-    const on = ways(v).filter((w) => w.on);
-    const short = (w: Way): string => (w.id === "worker" ? "Cloudflare" : w.id === "server" ? "This server" : w.id === "fetch" ? "IMAP" : "Webhook");
-    const receiving: [string, TileState] = on.length
-      ? [on.length === 1 ? short(on[0]!) : `${on.length} ways`, on.some((w) => w.state === "warn") ? "warn" : "ok"]
-      : ["Off", "off"];
-    const queue = v.sending.queue;
-    const failing = queue.items.filter((i) => i.status === "failed").length;
-    const sendingName = v.sending.mode === "direct" ? "This server" : v.sending.mode === "relay" ? (v.smtp?.cloudflare ? "Cloudflare" : (v.smtp?.host ?? "SMTP")) : "On this server only";
-    const sending: [string, TileState] = [
-      queue.waiting ? `${sendingName} · ${queue.waiting} waiting` : sendingName,
-      v.sending.mode === "off" ? "off" : failing || queue.waiting ? "warn" : "ok",
-    ];
-    const tiles = h(
-      "div",
-      { class: "mail-tiles" },
-      tile("mail", "Domain", v.domain ?? "Not set", v.domain ? "ok" : "off", v.domain ? "Change" : "Set domain", () => void editDomain()),
-      tile("inbox", "Receiving", receiving[0], v.domain ? receiving[1] : "off", "Set up", () => receivingDialog()),
-      tile("send", "Sending", sending[0], v.domain ? sending[1] : "off", "Set up", () => sendingDialog()),
-      tile("network", "DNS records", v.domain ? "MX · SPF · DKIM" : "Set the domain first", v.domain ? "ok" : "off", "Check", () => dnsDialog()),
-    );
-    const blocks: HTMLElement[] = [tiles];
-    if (v.domain) blocks.push(addressesCard(v));
-    content.replaceChildren(...blocks);
+    const parts = current === "receiving" ? receivingTab(v) : current === "sending" ? sendingTab(v) : current === "dns" ? dnsTab(v) : domainTab(v);
+    content.replaceChildren(...parts);
     for (const [el, draw] of live) {
       if (el.isConnected) draw(v);
       else live.delete(el);
     }
+  }
+
+  const stateClass = (state: TileState): string => (state === "ok" ? "mail-ok" : state === "warn" ? "mail-warn" : "muted");
+  const needDomainRow = (what: string): HTMLElement => valueRow(what, h("span", { class: "muted" }, "Set the domain first"), toolButton("Go to Domain", () => switchTo("domain")));
+
+  function switchTo(id: string): void {
+    current = id;
+    strip.set(id);
+    ctx.saveState({ tab: "mail", section: id });
+    render();
+  }
+
+  function domainTab(v: MailAdmin): HTMLElement[] {
+    return [
+      panelSection("Domain", [
+        panelHint("Email on your domain. Every account gets its own address; shared addresses go to accounts and groups."),
+        valueRow("Mail domain", v.domain ? h("code", {}, v.domain) : h("span", { class: "muted" }, "Not set"), toolButton(v.domain ? "Change" : "Set domain", () => void editDomain(), { primary: !v.domain })),
+        v.domain ? null : panelHint("Set the domain first. Receiving, sending and the DNS records follow from it."),
+      ]),
+      v.domain ? addressesSection(v) : null,
+    ].filter((b): b is HTMLElement => b !== null);
+  }
+
+  function receivingTab(v: MailAdmin): HTMLElement[] {
+    if (!v.domain) return [panelSection("Receiving", [needDomainRow("Mail coming in")])];
+    return [
+      panelSection("Receiving", [
+        panelHint(`Mail for ${v.domain} can come in any of these ways, side by side. Mail between the server's own addresses always stays here.`),
+        ...ways(v).map((way) =>
+          valueRow(
+            way.name,
+            h("span", { class: "mail-way-line" }, h("span", { class: stateClass(way.on ? way.state : "off") }, way.status), h("span", { class: "small muted" }, way.about)),
+            toolButton(way.on ? "Manage" : "Set up", () => way.open()),
+          ),
+        ),
+      ]),
+    ];
+  }
+
+  function sendingTab(v: MailAdmin): HTMLElement[] {
+    if (!v.domain) return [panelSection("Sending", [needDomainRow("Mail going out")])];
+    const queue = v.sending.queue;
+    const failing = queue.items.filter((i) => i.status === "failed").length;
+    const sendingName = v.sending.mode === "direct" ? "This server" : v.sending.mode === "relay" ? (v.smtp?.cloudflare ? "Cloudflare" : (v.smtp?.host ?? "SMTP")) : "On this server only";
+    const tone: TileState = v.sending.mode === "off" ? "off" : failing || queue.waiting ? "warn" : "ok";
+    return [
+      panelSection("Sending", [
+        panelHint("Mail to other domains leaves this way. Mail between the server's own addresses stays on the server."),
+        valueRow("Mail leaves through", h("span", { class: stateClass(tone) }, sendingName), toolButton("Set up", () => sendingDialog())),
+        queue.waiting ? valueRow("Waiting to go", `${queue.waiting} message${queue.waiting === 1 ? "" : "s"}${failing ? `, ${failing} not sent` : ""}`) : null,
+      ]),
+    ];
+  }
+
+  function dnsTab(v: MailAdmin): HTMLElement[] {
+    if (!v.domain) return [panelSection("DNS records", [needDomainRow("Records")])];
+    return [
+      panelSection("DNS records", [
+        panelHint("Mail servers look up these records to deliver mail to you and to trust mail from you. Check them after you change how mail comes in or goes out."),
+        valueRow("Records", "MX · SPF · DKIM", toolButton("Check", () => dnsDialog())),
+      ]),
+    ];
   }
 
   function needDomain(): boolean {
@@ -478,41 +524,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
     await call(() => ctx.api.put<MailAdmin>("/api/mail/admin/domain", { domain: value.trim() }), "Every account now has an address on this domain.");
   }
 
-  // ---- Receiving: the ways --------------------------------------------------
-  function receivingDialog(): void {
-    const v = view;
-    if (!v || !needDomain()) return;
-    let close: () => void = () => undefined;
-    const list = h("div", { class: "mail-ways" });
-    const drawWays = (current: MailAdmin): void => {
-      list.replaceChildren(...ways(current).map((way) =>
-        h(
-          "div",
-          { class: `mail-way is-${way.state}` },
-          h("span", { class: "mail-tile-icon" }, iconSvg(way.icon, 18)),
-          h("div", { class: "mail-way-text" }, h("strong", {}, way.name), h("span", { class: "small muted" }, way.about)),
-          h("span", { class: "mail-way-status small" }, way.status),
-          h(
-            "button",
-            {
-              class: "btn btn-sm",
-              type: "button",
-              onClick: () => {
-                close();
-                way.open();
-              },
-            },
-            way.on ? "Manage" : "Set up",
-          ),
-        ),
-      ));
-    };
-    drawWays(v);
-    const body = h("div", { class: "mail-setup" }, note(`Mail for ${v.domain} can come in any of these ways, side by side. Mail between the server's own addresses always stays here.`), list);
-    close = modal({ title: "Receiving mail", body, wide: true, within: ctx.root, actions: [{ label: "Done", variant: "primary", onClick: (c) => c() }] });
-    keepLive(list, drawWays);
-  }
-
+  // ---- Receiving: the ways (each opens its own dialog) ----------------------
   function workerDialog(): void {
     const v = view;
     if (!v) return;
@@ -1107,7 +1119,7 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
   }
 
   // ---- Addresses ------------------------------------------------------------
-  function addressesCard(v: MailAdmin): HTMLElement {
+  function addressesSection(v: MailAdmin): HTMLElement {
     const rows = v.addresses.map((a) => {
       const holder =
         a.kind === "personal"
@@ -1138,18 +1150,22 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
         ),
       );
     });
-    return card({
-      title: "Addresses",
-      actions: h("button", { class: "btn btn-primary btn-sm", type: "button", onClick: () => void addressDialog(null) }, iconSvg("plus", 14), h("span", {}, "Shared address")),
-      children: [
-        h(
-          "table",
-          { class: "table mail-table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Address"), h("th", {}, "Held by"), h("th", {}, "Messages"), h("th", {}, ""), h("th", {}, ""))),
-          h("tbody", {}, ...rows),
-        ),
-      ],
-    });
+    return panelSection("Addresses", [
+      panelHint("Every account has its own address. Shared addresses deliver to the accounts and groups you choose."),
+      toolbar(toolButton("Shared address", () => void addressDialog(null), { icon: "plus", primary: true })),
+      rows.length
+        ? h(
+            "div",
+            { class: "syn-table-wrap" },
+            h(
+              "table",
+              { class: "syn-table mail-table" },
+              h("thead", {}, h("tr", {}, h("th", {}, "Address"), h("th", {}, "Held by"), h("th", {}, "Messages"), h("th", {}, "On"), h("th", {}, ""))),
+              h("tbody", {}, ...rows),
+            ),
+          )
+        : emptyList("No addresses yet."),
+    ]);
   }
 
   async function addressDialog(address: AdminAddress | null): Promise<void> {

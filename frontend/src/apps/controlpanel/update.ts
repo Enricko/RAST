@@ -3,14 +3,14 @@
 // RAST restarts on the way and this page follows along).
 
 import { apiErrorMessage } from "../../core/api";
-import { card } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatDateTime, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { getRealtime } from "../../core/realtime";
 import type { UpdateView } from "../../core/types";
 import { confirmDialog, copyText } from "../../core/ui";
-import { pageIntro, type TabRenderContext } from "./common";
+import type { TabRenderContext } from "./common";
+import { hint, panelSection, valueRow } from "./panel";
 
 /** While an install runs: how often the page asks how it goes. */
 const FOLLOW_MS = 3000;
@@ -25,8 +25,8 @@ export async function renderUpdateTab(tab: TabRenderContext): Promise<(() => voi
   // The install restarts RAST: requests fail for a moment.
   let restarting = false;
 
-  const content = h("div", { class: "update-page" });
-  host.append(pageIntro(null, "Install new versions of RAST. The database is backed up first, and RAST restarts for a moment."), content);
+  const content = h("div", { class: "syn-body" });
+  host.append(h("div", { class: "syn-page" }, content));
 
   async function load(): Promise<void> {
     try {
@@ -112,89 +112,78 @@ export async function renderUpdateTab(tab: TabRenderContext): Promise<(() => voi
         ),
       );
     }
-    blocks.push(statusCard(v));
-    if (v.available && v.latest && !v.running) blocks.push(notesCard(v));
+    blocks.push(statusSection(v));
+    if (v.available && v.latest && !v.running) blocks.push(notesSection(v));
     if (!v.helper.on) {
       blocks.push(
-        h(
-          "div",
-          { class: "update-note small muted" },
-          iconSvg("terminal", 14),
-          h("span", {}, "The root terminal helper is off, so updates install on the server: "),
-          h("code", {}, v.command),
-          h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void copyText(v.command).then((done) => done && ctx.toast.success("Copied.")) }, "Copy"),
-        ),
+        panelSection("Update helper", [
+          hint("A small background service on the server lets RAST install updates for you from this page. It is off here, so updates install on the server itself."),
+          valueRow("Status", "Off"),
+          valueRow(
+            "Command to run on the server",
+            h("span", { class: "row wrap update-row-command" }, h("code", {}, v.command), h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void copyText(v.command).then((done) => done && ctx.toast.success("Copied.")) }, "Copy")),
+          ),
+        ]),
       );
     } else if (v.helper.version && v.helper.version !== v.current && !v.running) {
       blocks.push(
-        h(
-          "div",
-          { class: "update-note small muted" },
-          iconSvg("terminal", 14),
-          h("span", {}, `The root terminal helper still runs RAST ${v.helper.version}.`),
-          h("button", { class: "btn btn-ghost btn-sm", type: "button", onClick: () => void restartHelper() }, "Restart helper"),
-        ),
+        panelSection("Update helper", [
+          hint("The background service that installs updates still runs an older RAST. Restart it so it matches."),
+          valueRow("Helper version", v.helper.version, h("button", { class: "btn btn-sm", type: "button", onClick: () => void restartHelper() }, "Restart helper")),
+        ]),
       );
     }
-    if (v.last && !v.running) blocks.push(lastCard(v.last));
+    if (v.last && !v.running) blocks.push(lastSection(v.last));
     content.replaceChildren(...blocks.filter((b): b is HTMLElement => b !== null));
   }
 
-  function statusCard(v: UpdateView): HTMLElement {
-    let title: string;
+  function statusSection(v: UpdateView): HTMLElement {
+    let status: string;
     let detail: string;
-    let tone = "ok";
     const buttons: HTMLElement[] = [];
     if (v.running) {
-      tone = "busy";
-      title = restarting ? `RAST is restarting on ${v.running.to}…` : `Installing RAST ${v.running.to}…`;
+      status = restarting ? `RAST is restarting on ${v.running.to}…` : `Installing RAST ${v.running.to}…`;
       detail = `Started by ${v.running.username} ${relativeTime(v.running.startedAt)}. This page follows along.`;
     } else if (v.available && v.latest) {
-      tone = "new";
-      title = `RAST ${v.latest.version} is available`;
-      detail = `You have ${v.current}.${v.latest.publishedAt ? ` Released ${relativeTime(Date.parse(v.latest.publishedAt))}.` : ""}`;
+      status = `RAST ${v.latest.version} is available`;
+      detail = `Released ${v.latest.publishedAt ? relativeTime(Date.parse(v.latest.publishedAt)) : "recently"}.`;
       buttons.push(h("button", { class: "btn btn-primary", type: "button", disabled: !v.helper.on, onClick: () => void install() }, iconSvg("download", 15), h("span", {}, "Update now")));
     } else {
-      title = "RAST is up to date";
-      detail = `RAST ${v.current}.`;
+      status = "RAST is up to date";
+      detail = "You have the newest release.";
     }
     const checked = v.checkedAt
-      ? `Checked ${relativeTime(v.checkedAt)}${v.checkError ? " · that look failed" : ""}; RAST looks again every ${v.checkEveryHours} hours.`
-      : `RAST looks for new versions every ${v.checkEveryHours} hours.`;
+      ? `${relativeTime(v.checkedAt)}${v.checkError ? " (that look failed)" : ""}`
+      : "Not yet";
     if (!v.running) {
-      const check = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, iconSvg("refresh", 13), h("span", {}, "Check now"));
+      const check = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("refresh", 13), h("span", {}, "Check now"));
       check.addEventListener("click", () => {
         (check as HTMLButtonElement).disabled = true;
         void post("/api/system/update/check");
       });
       buttons.push(check);
     }
-    return h(
-      "section",
-      { class: `update-status is-${tone}` },
-      h("span", { class: "update-status-icon" }, v.running ? h("span", { class: "spinner" }) : iconSvg(tone === "new" ? "download" : "check", 22)),
-      h(
-        "div",
-        { class: "update-status-text" },
-        h("strong", {}, title),
-        h("span", { class: "small muted" }, detail),
-        h("span", { class: "small faint", title: v.checkError ?? "" }, checked),
-      ),
-      h("div", { class: "update-status-actions" }, ...buttons),
+    return panelSection("Version", [
+      hint("Install new versions of RAST for fixes and new features. The database is backed up first, and RAST restarts for a moment."),
+      valueRow("Installed", v.current),
+      valueRow("Status", v.running ? h("span", { class: "row" }, h("span", { class: "spinner" }), status) : status),
+      valueRow("Details", detail),
+      valueRow("Last checked", h("span", { title: v.checkError ?? "" }, checked)),
+      valueRow("Checks automatically", `Every ${v.checkEveryHours} hours`),
+      buttons.length ? h("div", { class: "syn-toolbar" }, ...buttons) : null,
+    ]);
+  }
+
+  function notesSection(v: UpdateView): HTMLElement {
+    const latest = v.latest!;
+    return panelSection(
+      `What's new in ${latest.version}`,
+      [hint("The changes this update brings, so you know what to expect."), releaseNotes(latest.notes)],
+      { aside: latest.url ? h("a", { class: "btn btn-ghost btn-sm", href: latest.url, target: "_blank", rel: "noopener noreferrer" }, "On GitHub") : null },
     );
   }
 
-  function notesCard(v: UpdateView): HTMLElement {
-    const latest = v.latest!;
-    return card({
-      title: `What's new in ${latest.version}`,
-      actions: latest.url ? h("a", { class: "btn btn-ghost btn-sm", href: latest.url, target: "_blank", rel: "noopener noreferrer" }, "On GitHub") : undefined,
-      children: [releaseNotes(latest.notes)],
-      class: "update-notes",
-    });
-  }
-
-  function lastCard(last: NonNullable<UpdateView["last"]>): HTMLElement {
+  function lastSection(last: NonNullable<UpdateView["last"]>): HTMLElement {
     const line = last.ok
       ? `Updated from ${last.from} to ${last.to} by ${last.username}`
       : `Updating to ${last.to} failed: ${last.detail}`;
@@ -204,9 +193,9 @@ export async function renderUpdateTab(tab: TabRenderContext): Promise<(() => voi
       iconSvg(last.ok ? "check" : "warning", 14),
       h("span", { class: "small", title: formatDateTime(last.finishedAt) }, `${line} · ${relativeTime(last.finishedAt)}`),
     );
-    if (!last.output) return row;
-    const details = h("details", { class: "update-output" }, h("summary", { class: "small muted" }, "Output"), h("pre", {}, last.output));
-    return h("div", {}, row, details);
+    const children: Node[] = [hint("What happened the last time RAST was updated here."), row];
+    if (last.output) children.push(h("details", { class: "update-output" }, h("summary", { class: "small muted" }, "Output"), h("pre", {}, last.output)));
+    return panelSection("Last update", children);
   }
 
   await load();

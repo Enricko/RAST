@@ -424,6 +424,17 @@ pub async fn install(state: &AppState, user: &AuthUser, id: &str) -> AppResult<S
     Ok(job_id)
 }
 
+/// The root script that starts `inner` (a script without single quotes) in
+/// a systemd unit of its own, so a long download is not cut short and a
+/// restart of RAST does not stop it.
+pub(crate) fn unit_script(unit: &str, description: &str, inner: &str) -> String {
+    format!(
+        "exec systemd-run --quiet --collect --service-type=exec --unit={unit} \
+         --description='{description}' --setenv=DEBIAN_FRONTEND=noninteractive \
+         --setenv=LC_ALL=C.UTF-8 --property=TimeoutStopSec=600 -- /bin/sh -c '{inner}'"
+    )
+}
+
 /// The root script that starts apt in its own unit.
 fn start_script(unit: &str, packages: &[&str]) -> String {
     let list = packages.join(" ");
@@ -432,11 +443,15 @@ fn start_script(unit: &str, packages: &[&str]) -> String {
         "apt-get update -q || true; exec apt-get install -y -q --no-install-recommends \
          -o DPkg::Lock::Timeout=600 {list}"
     );
-    format!(
-        "exec systemd-run --quiet --collect --service-type=exec --unit={unit} \
-         --description='RAST: install a server component' --setenv=DEBIAN_FRONTEND=noninteractive \
-         --property=TimeoutStopSec=600 -- /bin/sh -c '{inner}'"
-    )
+    unit_script(unit, "RAST: install a server component", &inner)
+}
+
+/// Whether `name` is made of lowercase letters, digits and '-' only.
+pub(crate) fn plain_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 async fn run_install(
@@ -446,21 +461,46 @@ async fn run_install(
     name: &str,
     packages: &[&str],
 ) -> Result<Value, AppError> {
-    if packages.iter().any(|p| {
-        p.is_empty()
-            || !p
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }) {
+    if !packages.iter().all(|p| plain_package_name(p)) {
         return Err(AppError::internal("an unusual package name"));
     }
+    let unit = format!("rast-component-{id}");
+    let script = start_script(&unit, packages);
+    run_unit(ctx, user, &unit, &script, packages.join(", "), name).await?;
+    let component = COMPONENTS
+        .iter()
+        .find(|c| c.id == id)
+        .expect("a listed component");
+    let left = missing_packages(component, headless_build(component));
+    if !left.is_empty() {
+        let said = unit_error_line(user, &unit).await;
+        return Err(AppError::unavailable(format!(
+            "{name} was not installed ({} missing): {said}",
+            left.join(", ")
+        )));
+    }
+    ctx.progress(1, 1, &format!("{name} is installed")).await;
+    Ok(json!({ "component": id, "installed": packages }))
+}
+
+/// Starts `script` (see [`unit_script`]) through the root helper and follows
+/// the unit it created until it ends, with the unit's last journal line as
+/// the job's progress. The unit is collected whether apt succeeded or not,
+/// so the caller checks what is installed afterwards.
+pub(crate) async fn run_unit(
+    ctx: &JobContext,
+    user: &AuthUser,
+    unit: &str,
+    script: &str,
+    packages: String,
+    name: &str,
+) -> Result<(), AppError> {
     let client = TerminalClient::default();
     let account = user.username.to_ascii_lowercase();
-    let unit = format!("rast-component-{id}");
-    ctx.progress(0, 0, &format!("Starting apt for {}", packages.join(", ")))
+    ctx.progress(0, 0, &format!("Starting apt for {packages}"))
         .await;
     let started = client
-        .run(user.id, &account, &start_script(&unit, packages), 30)
+        .run(user.id, &account, script, 30)
         .await
         .map_err(helper_error)?;
     if started.exit_code != Some(0) {
@@ -489,9 +529,7 @@ async fn run_install(
             active.as_str(),
             "activating" | "active" | "deactivating" | "reloading"
         ) {
-            // Done: the unit is collected whether apt succeeded or not, so
-            // what is installed now decides.
-            break;
+            return Ok(());
         }
         if !last.is_empty() {
             ctx.progress(0, 0, &last).await;
@@ -502,40 +540,32 @@ async fn run_install(
             )));
         }
     }
-    let component = COMPONENTS
-        .iter()
-        .find(|c| c.id == id)
-        .expect("a listed component");
-    let left = missing_packages(component, headless_build(component));
-    if !left.is_empty() {
-        let tail = client
-            .run(
-                user.id,
-                &account,
-                &format!("journalctl -u {unit} -n 15 -o cat --no-pager 2>/dev/null"),
-                30,
-            )
-            .await
-            .map(|o| o.stdout)
-            .unwrap_or_default();
-        let said = tail
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| l.starts_with("E:"))
-            .or_else(|| tail.lines().rev().map(str::trim).find(|l| !l.is_empty()))
-            .unwrap_or("apt stopped")
-            .to_string();
-        return Err(AppError::unavailable(format!(
-            "{name} was not installed ({} missing): {said}",
-            left.join(", ")
-        )));
-    }
-    ctx.progress(1, 1, &format!("{name} is installed")).await;
-    Ok(json!({ "component": id, "installed": packages }))
 }
 
-fn helper_error(error: TerminalError) -> AppError {
+/// What a finished unit said last: apt's `E:` line, else its last line.
+pub(crate) async fn unit_error_line(user: &AuthUser, unit: &str) -> String {
+    let client = TerminalClient::default();
+    let account = user.username.to_ascii_lowercase();
+    let tail = client
+        .run(
+            user.id,
+            &account,
+            &format!("journalctl -u {unit} -n 15 -o cat --no-pager 2>/dev/null"),
+            30,
+        )
+        .await
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    tail.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("E:"))
+        .or_else(|| tail.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("apt stopped")
+        .to_string()
+}
+
+pub(crate) fn helper_error(error: TerminalError) -> AppError {
     match error {
         TerminalError::Off => AppError::unavailable(
             "Installing server components needs Terminal turned on (sudo rast terminal enable)",

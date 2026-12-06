@@ -289,6 +289,7 @@ accounts get 403. Serial numbers and GPU UUIDs are never read.
 | --- | --- | --- |
 | GET | `/api/hardware` | the report below; answers at once, also while a scan runs (`scanning: true`) |
 | POST | `/api/hardware/rescan` | CSRF token required; starts a scan that ignores the stored probe and answers the report right away with `scanning: true`; a scan that already runs is joined (audited `hardware.rescan`). Devices that have leases are skipped and keep their earlier results; with a helper older than `hardware` 3 and leases present the answer is 409 `in_use` |
+| POST | `/api/hardware/install` | CSRF token required; `{package}`; installs a package the current probe suggests (a `video[]` row's `install`) as a job and answers `{jobId}`; when the job succeeds a Rescan starts (devices in use are left out as for Rescan). 409 `in_progress` while an install or a scan runs, 404 `not_suggested` for any other name, 400 `bad_request` for a body that is not `{package}`; audited `hardware.install` (package, result) |
 | GET | `/api/hardware/leases` | the encoders' devices with their slots and use, and every lease (below) |
 | DELETE | `/api/hardware/leases/{leaseId}` | CSRF token required; ends a lease: `{ended: true}`, or 404 `unknown_lease`. The app reads the reason `ended-by-admin` |
 | PUT | `/api/hardware/devices/{key}/slots` | CSRF token required; `{slots: 0-32}` or `{slots: null}` (the default); answers the device as `GET /api/hardware/leases` shows it. Running leases stay; new ones wait for room. 400 `bad_request`, 404 `unknown_device` (audited `hardware.slots`) |
@@ -339,6 +340,25 @@ Response (camelCase; trimmed):
   (`missing-element`, `failed`, `no-output`, `timeout`, `no-device`,
   `driver-mismatch`, `skipped`) with an `error` and, when RAST knows which
   userspace is missing, a `hint`.
+- A row whose hint names a package RAST may install carries `install`:
+  `{"package": "gstreamer1.0-plugins-bad", "version": null}`, else `null`. The
+  fixed list is `gstreamer1.0-plugins-bad`, `-good`, `-ugly`,
+  `gstreamer1.0-libav`, `intel-media-va-driver-non-free`, `i965-va-driver`,
+  `mesa-va-drivers` and `libnvidia-encode-<major>` / `libnvidia-decode-<major>`
+  (these carry `version`, the loaded kernel module's version, such as
+  `595.112.07`). A missing element whose plugin and driver files are present
+  has neither `hint` nor `install`: the GPU offers no such encoder. The
+  top-level `install` array lists each distinct package once:
+  `[{"package", "version", "fixes": [{"device", "pciAddress", "api", "codec",
+  "direction"}], "installing": false, "jobId": null}]`; `installing` and
+  `jobId` follow a running install (the page reads `hardware.changed` and the
+  job). The install runs apt in its own unit `rast-component-hw-<package>`
+  (the root helper, as for server components), never removes anything
+  (`--no-remove`, after a simulation that refuses removals), and
+  NVIDIA libraries install at exactly the loaded module's version: apt
+  simulates the install first and a plan that would upgrade, downgrade or
+  remove a package ends the job with "apt would also change the NVIDIA driver;
+  install it at a time the server can restart".
 - `summary.h264Encoders` lists the confirmed H.264 encoders in this order:
   NVENC, VA-API, V4L2 M2M, software.
 - `probe.state` is one of:

@@ -2,7 +2,7 @@
 // content and per-user quota usage.
 
 import { apiErrorMessage } from "../../core/api";
-import { badge, card, codeValue, usageBar } from "../../core/components";
+import { codeValue, usageBar } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime } from "../../core/format";
 import { debounceTask, getRealtime } from "../../core/realtime";
@@ -12,11 +12,10 @@ import { errorMessage } from "../../core/ui";
 import {
   attachTabRealtime,
   disposeTabRealtime,
-  pageIntro,
   quotaCell,
-  scrollToSection,
   type TabRenderContext,
 } from "./common";
+import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
 
 function diskBar(
   disk: { available: boolean; reason?: string; mountPoint?: string; filesystem?: string; totalBytes?: number; usedBytes?: number; availableBytes?: number },
@@ -48,6 +47,9 @@ function diskBar(
   );
 }
 
+/** The tab an administrator last chose; kept when realtime events redraw the page. */
+let adminTab = "overview";
+
 interface OwnUsageResponse {
   quotaBytes: number;
   usedBytes: number;
@@ -57,26 +59,21 @@ interface OwnUsageResponse {
 
 async function renderUserStorageTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
+  let userTab = tab.section === "types" ? "types" : "quota";
   host.replaceChildren();
   actions.replaceChildren();
 
   let disposed = false;
   let loading = false;
-  const content = h("div", { class: "cp-grid" });
-  host.append(
-    pageIntro(
-      "Your storage",
-      "Read-only view of your personal storage quota, used space and file breakdown.",
-    ),
-    content,
-  );
+  const content = h("div", { class: "syn-page" });
+  host.append(content);
 
   async function load(silent = false): Promise<void> {
     if (loading || disposed) return;
     loading = true;
     if (!silent) {
       content.replaceChildren(
-        h("div", { class: "loading-block cp-span-2" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading storage usage…")),
+        h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading storage usage…")),
       );
     }
     try {
@@ -100,97 +97,56 @@ async function renderUserStorageTab(tab: TabRenderContext): Promise<() => void> 
       const unlimited = !quotaBytes || quotaBytes <= 0;
       const remaining = unlimited ? null : Math.max(0, quotaBytes - usedBytes);
 
-      const quotaChildren: Array<Node | null> = [
-        h(
-          "div",
-          { class: "stat-row" },
-          h(
-            "div",
-            { class: "stat-inline" },
-            h("div", { class: "stat-label" }, "Used"),
-            h("div", { class: "stat-value-sm" }, formatBytes(usedBytes)),
-          ),
-          h(
-            "div",
-            { class: "stat-inline" },
-            h("div", { class: "stat-label" }, "Quota"),
-            h("div", { class: "stat-value-sm" }, unlimited ? "Unlimited" : formatBytes(quotaBytes)),
-          ),
-          remaining !== null
-            ? h(
-                "div",
-                { class: "stat-inline" },
-                h("div", { class: "stat-label" }, "Available"),
-                h("div", { class: "stat-value-sm" }, formatBytes(remaining)),
-              )
-            : null,
-          usage
-            ? h(
-                "div",
-                { class: "stat-inline" },
-                h("div", { class: "stat-label" }, "Recycle bin"),
-                h("div", { class: "stat-value-sm" }, formatBytes(trashBytes)),
-              )
-            : null,
-        ),
+      const quotaRows: Array<Node | null> = [
+        hint("How much room your account has for files, and how much of it is used. An administrator sets the limit."),
+        valueRow("Used", formatBytes(usedBytes)),
+        valueRow("Quota", unlimited ? "Unlimited" : formatBytes(quotaBytes)),
+        remaining !== null ? valueRow("Available", formatBytes(remaining)) : null,
+        usage ? valueRow("Recycle bin", formatBytes(trashBytes)) : null,
         unlimited
-          ? h("div", { class: "small muted" }, "Your account has no storage limit set by an administrator.")
+          ? hint("Your account has no storage limit set by an administrator.")
           : usageBar(usedBytes, quotaBytes),
       ];
 
-      const breakdownChildren: Array<Node> = [];
+      const breakdownRows: Array<Node> = [hint("Which kinds of files take the most room in your home folder, so you know what to clean up first.")];
       if (usageForbidden) {
-        breakdownChildren.push(
-          h("div", { class: "muted small" }, "Detailed file breakdown is unavailable because File Station access is disabled for your account."),
+        breakdownRows.push(
+          emptyList("Detailed file breakdown is unavailable because File Station access is disabled for your account."),
         );
       } else if (usage) {
         const entries = Object.entries(usage.byType ?? {})
           .filter(([, bytes]) => bytes > 0)
           .sort((a, b) => b[1] - a[1]);
         if (entries.length === 0) {
-          breakdownChildren.push(h("div", { class: "muted small" }, "No files in your home folder yet."));
+          breakdownRows.push(emptyList("No files in your home folder yet."));
         } else {
-          const tbody = h("tbody");
           for (const [kind, bytes] of entries) {
-            const label = kind.charAt(0).toUpperCase() + kind.slice(1);
-            tbody.appendChild(
-              h("tr", {}, h("td", {}, label), h("td", { class: "num small mono" }, formatBytes(bytes))),
-            );
+            breakdownRows.push(valueRow(kind.charAt(0).toUpperCase() + kind.slice(1), formatBytes(bytes)));
           }
-          breakdownChildren.push(
-            h(
-              "div",
-              { class: "table-wrap" },
-              h(
-                "table",
-                { class: "table" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Category"), h("th", { class: "num" }, "Size"))),
-                tbody,
-              ),
-            ),
-          );
         }
       }
 
-      content.replaceChildren(
-        card({
-          title: "Quota & usage",
-          subtitle: "Personal home folder allocation",
-          actions: badge("Read-only", "neutral"),
-          children: quotaChildren,
-        }),
-        card({
-          title: "Breakdown by file type",
-          subtitle: "Files stored in your home folder",
-          children: breakdownChildren,
-        }),
-      );
+      const sections = [
+        { id: "quota", label: "Quota & usage", body: [panelSection("Quota & usage", quotaRows)] },
+        { id: "types", label: "File types", body: [panelSection("Breakdown by file type", breakdownRows)] },
+      ];
+      if (!sections.some((entry) => entry.id === userTab)) userTab = "quota";
+      const body = h("div", { class: "syn-body" });
+      const paint = (): void => body.replaceChildren(...(sections.find((entry) => entry.id === userTab)?.body ?? []));
+      const strip = tabStrip(sections, userTab, (id) => {
+        userTab = id;
+        strip.set(id);
+        ctx.saveState({ tab: "storage", section: id });
+        paint();
+      });
+      paint();
+      content.replaceChildren(strip.el, body);
     } catch (error) {
       if (disposed) return;
       content.replaceChildren(
         h(
           "div",
-          { class: "error-state cp-span-2" },
+          { class: "error-state" },
           h("div", { class: "error-title" }, "Could not load storage usage"),
           h("div", { class: "error-detail" }, apiErrorMessage(error)),
           h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
@@ -244,26 +200,51 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
     );
   }
 
-  const intro = pageIntro(
-    "Capacity & allocations",
-    "Where RAST keeps data, how much space is available and how quotas are distributed across accounts.",
-  );
-  host.appendChild(intro);
+  const STORAGE_TABS = [
+    { id: "overview", label: "Overview" },
+    { id: "locations", label: "Locations" },
+    { id: "usage", label: "Usage by account" },
+  ];
+  const requested = STORAGE_TABS.some((entry) => entry.id === tab.section) ? (tab.section as string) : null;
+  if (requested) adminTab = requested;
+  if (!STORAGE_TABS.some((entry) => entry.id === adminTab)) adminTab = "overview";
 
-  const grid = h("div", { class: "cp-grid" });
-
-  // Capacity -------------------------------------------------------------
-  const capacityChildren: Array<Node | null> = [];
+  // Overview ---------------------------------------------------------------
+  const capacityChildren: Array<Node> = [
+    hint("How full the disks are that hold RAST's files and its own data. Free space running low stops uploads, so check here first."),
+  ];
   if (storage) capacityChildren.push(diskBar(storage.filesystem, "Storage volume"));
   else if (info) capacityChildren.push(diskBar(info.storage, "Storage volume"));
   if (info) capacityChildren.push(diskBar(info.dataDisk, "Data volume"));
-  if (capacityChildren.length === 0) {
-    capacityChildren.push(h("div", { class: "muted small" }, "Capacity information is unavailable."));
-  }
-  grid.appendChild(card({ title: "Capacity", subtitle: "Filesystem utilisation for RAST directories", children: capacityChildren }));
+  if (capacityChildren.length === 1) capacityChildren.push(emptyList("Capacity information is unavailable."));
 
-  // Locations ------------------------------------------------------------
-  const locationRows: Array<Node> = [];
+  const overview: Node[] = [panelSection("Capacity", capacityChildren)];
+  if (storage) {
+    const homeNames = storage.homes.slice(0, 12);
+    overview.push(
+      panelSection("Managed content", [
+        hint("What RAST stores for your accounts: personal home folders and folders shared between people."),
+        valueRow("Files on disk", formatBytes(storage.usedBytes)),
+        valueRow("User homes", String(storage.homes.length)),
+        valueRow("Shared folders", String(storage.sharedFolders.length)),
+        homeNames.length > 0
+          ? h(
+              "div",
+              { class: "chip-row" },
+              ...homeNames.map((name) => h("span", { class: "chip" }, iconSvg("folder", 13), name)),
+              storage.homes.length > homeNames.length
+                ? h("span", { class: "chip chip-more" }, `+${storage.homes.length - homeNames.length} more`)
+                : null,
+            )
+          : hint("No user home directories found."),
+      ]),
+    );
+  }
+
+  // Locations --------------------------------------------------------------
+  const locationRows: Array<Node> = [
+    hint("The folders on the server where RAST keeps everything. Useful when you back up, move or look for files by hand."),
+  ];
   if (storage) {
     const rows: Array<[string, string]> = [
       ["Data directory", storage.dataDir],
@@ -272,11 +253,7 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
       ["Shared folders", storage.sharedDir],
       ["Recycle bin", storage.trashDir],
     ];
-    for (const [label, value] of rows) {
-      locationRows.push(
-        h("div", { class: "location-row" }, h("span", { class: "location-label" }, label), codeValue(value || "—")),
-      );
-    }
+    for (const [label, value] of rows) locationRows.push(valueRow(label, codeValue(value || "—")));
   } else if (info) {
     const server = info.server;
     const pick = (key: string): string => {
@@ -284,85 +261,31 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
       return typeof value === "string" ? value : "—";
     };
     locationRows.push(
-      h("div", { class: "location-row" }, h("span", { class: "location-label" }, "Data directory"), codeValue(pick("dataDir"))),
-      h("div", { class: "location-row" }, h("span", { class: "location-label" }, "Storage directory"), codeValue(pick("storageDir"))),
-    );
-    locationRows.push(h("div", { class: "banner banner-warn" }, "Detailed storage locations require the /api/settings/storage endpoint."));
-  }
-  grid.appendChild(card({ title: "Locations", subtitle: "Paths on the server filesystem", children: locationRows }));
-
-  // Managed content ------------------------------------------------------
-  if (storage) {
-    const homeNames = storage.homes.slice(0, 12);
-    grid.appendChild(
-      card({
-        title: "Managed content",
-        subtitle: "What RAST currently stores",
-        children: [
-          h(
-            "div",
-            { class: "stat-row" },
-            h(
-              "div",
-              { class: "stat-inline" },
-              h("div", { class: "stat-label" }, "Files on disk"),
-              h("div", { class: "stat-value-sm" }, formatBytes(storage.usedBytes)),
-            ),
-            h(
-              "div",
-              { class: "stat-inline" },
-              h("div", { class: "stat-label" }, "User homes"),
-              h("div", { class: "stat-value-sm" }, String(storage.homes.length)),
-            ),
-            h(
-              "div",
-              { class: "stat-inline" },
-              h("div", { class: "stat-label" }, "Shared folders"),
-              h("div", { class: "stat-value-sm" }, String(storage.sharedFolders.length)),
-            ),
-          ),
-          homeNames.length > 0
-            ? h(
-                "div",
-                { class: "chip-row" },
-                ...homeNames.map((name) => h("span", { class: "chip" }, iconSvg("folder", 13), name)),
-                storage.homes.length > homeNames.length
-                  ? h("span", { class: "chip chip-more" }, `+${storage.homes.length - homeNames.length} more`)
-                  : null,
-              )
-            : h("div", { class: "small faint" }, "No user home directories found."),
-        ],
-      }),
+      valueRow("Data directory", codeValue(pick("dataDir"))),
+      valueRow("Storage directory", codeValue(pick("storageDir"))),
+      h("div", { class: "banner banner-warn" }, "Detailed storage locations require the /api/settings/storage endpoint."),
     );
   }
+  const locations: Node[] = [panelSection("Locations", locationRows)];
 
-  // Quota note -----------------------------------------------------------
-  grid.appendChild(
-    card({
-      title: "Quotas",
-      subtitle: "Enforced on upload, copy and restore",
-      children: [
-        h(
-          "p",
-          { class: "muted small" },
-          "Each account has a storage quota (0 means unlimited). RAST blocks writes that would exceed a user's quota and exposes usage here for administrators.",
-        ),
+  // Usage by account -------------------------------------------------------
+  const usage: Node[] = [
+    panelSection("Quotas", [
+      hint(
+        "Each account has a storage quota (0 means unlimited). RAST blocks uploads, copies and restores that would go over a quota, so nobody can fill the disk by accident.",
+      ),
+      h(
+        "div",
+        { class: "syn-toolbar" },
         h(
           "button",
-          {
-            class: "btn btn-sm",
-            type: "button",
-            onClick: () => {
-              ctx.openApp("controlpanel", { tab: "users" });
-            },
-          },
+          { class: "btn btn-sm", type: "button", onClick: () => ctx.openApp("controlpanel", { tab: "users" }) },
           iconSvg("users", 15),
           "Manage users & quotas",
         ),
-      ],
-    }),
-  );
-
+      ),
+    ]),
+  ];
   if (usersPage) {
     const sorted = [...usersPage.items].sort((a, b) => b.usedBytes - a.usedBytes);
     const tableBody = h("tbody");
@@ -398,37 +321,33 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
       h("thead", {}, h("tr", {}, h("th", {}, "User"), h("th", {}, "Quota usage"), h("th", { class: "num" }, "Used"), h("th", { class: "hide-sm" }, "Last sign-in"))),
       tableBody,
     );
-    grid.appendChild(
-      h(
-        "div",
-        { class: "cp-span-2" },
-        card({
-          title: "Per-user usage",
-          subtitle:
-            usersPage.total > usersPage.items.length
-              ? `Showing the first ${usersPage.items.length} of ${usersPage.total} accounts`
-              : `${usersPage.items.length} account${usersPage.items.length === 1 ? "" : "s"}`,
-          children: [h("div", { class: "table-wrap" }, table)],
-          padded: false,
-        }),
-      ),
+    usage.push(
+      panelSection("Per-user usage", [
+        hint(
+          usersPage.total > usersPage.items.length
+            ? `Who uses the most space. Showing the first ${usersPage.items.length} of ${usersPage.total} accounts.`
+            : `Who uses the most space, largest first (${usersPage.items.length} account${usersPage.items.length === 1 ? "" : "s"}).`,
+        ),
+        h("div", { class: "table-wrap" }, table),
+      ]),
     );
   } else if (firstError && firstError.status === "rejected") {
-    grid.appendChild(
-      h(
-        "div",
-        { class: "cp-span-2" },
-        card({
-          title: "Per-user usage",
-          children: [
-            h("div", { class: "error-state inline-state" }, h("div", { class: "error-detail" }, errorMessage(firstError.reason))),
-          ],
-        }),
-      ),
+    usage.push(
+      panelSection("Per-user usage", [
+        h("div", { class: "error-state inline-state" }, h("div", { class: "error-detail" }, errorMessage(firstError.reason))),
+      ]),
     );
   }
 
-  host.appendChild(grid);
+  const panes: Record<string, Node[]> = { overview, locations, usage };
+  const body = h("div", { class: "syn-body" }, ...panes[adminTab]!);
+  const strip = tabStrip(STORAGE_TABS, adminTab, (id) => {
+    adminTab = id;
+    strip.set(id);
+    ctx.saveState({ tab: "storage", section: id });
+    body.replaceChildren(...panes[id]!);
+  });
+  host.appendChild(h("div", { class: "syn-page" }, strip.el, body));
 
   // Realtime: quota/file/account events change the numbers shown here. Views
   // refetch in place (debounced); there is no routine Refresh button.
@@ -455,13 +374,7 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
     };
   });
 
-  if (!host.dataset.sectionScrolled) {
-    host.dataset.sectionScrolled = "1";
-    scrollToSection(host, tab.section);
-  }
-
   return () => {
     disposeTabRealtime(host);
-    delete host.dataset.sectionScrolled;
   };
 }

@@ -1,5 +1,5 @@
 // Control Panel → Hardware: pure view helpers (docs/BROWSER-DESIGN.md §17.10).
-// The page builds its tiles, rows and switches from these functions; they
+// The page builds its rows and switches from these functions; they
 // read the three answers tolerantly (a missing or malformed field gives a
 // calm default) so tests prove them without a browser.
 
@@ -10,6 +10,8 @@ import type {
   HardwareGrantApp,
   HardwareGrantDevice,
   HardwareGrants,
+  HardwareInstall,
+  HardwareInstallPackage,
   HardwareKind,
   HardwareLease,
   HardwareLeases,
@@ -134,6 +136,12 @@ export function parseGrants(raw: unknown): HardwareGrants {
   return { devices: list(e.devices, parseGrantDevice), apps: list(e.apps, parseGrantApp) };
 }
 
+function parseInstallPackage(raw: unknown): HardwareInstallPackage | null {
+  const e = obj(raw);
+  const name = str(e.package);
+  return name ? { package: name, version: strOrNull(e.version) } : null;
+}
+
 function parseVideoRow(raw: unknown): HardwareVideoRow | null {
   const e = obj(raw);
   const codec = str(e.codec);
@@ -150,7 +158,21 @@ function parseVideoRow(raw: unknown): HardwareVideoRow | null {
     failure: strOrNull(e.failure),
     error: strOrNull(e.error),
     hint: strOrNull(e.hint),
+    install: parseInstallPackage(e.install),
   };
+}
+
+function parseInstalls(raw: unknown): HardwareInstall[] {
+  return (Array.isArray(raw) ? raw : []).flatMap((item) => {
+    const e = obj(item);
+    const base = parseInstallPackage(e);
+    if (!base) return [];
+    const fixes = (Array.isArray(e.fixes) ? e.fixes : []).map((f) => {
+      const x = obj(f);
+      return { device: str(x.device), pciAddress: strOrNull(x.pciAddress), api: str(x.api), codec: str(x.codec), direction: str(x.direction, "encode") };
+    });
+    return [{ ...base, fixes, installing: e.installing === true, jobId: strOrNull(e.jobId) }];
+  });
 }
 
 /** `GET /api/hardware` and the answer of the Rescan. */
@@ -180,6 +202,7 @@ export function parseReport(raw: unknown): HardwareReport {
       ];
     }),
     video: (Array.isArray(e.video) ? e.video : []).map(parseVideoRow).filter((r): r is HardwareVideoRow => r !== null),
+    install: parseInstalls(e.install),
     probe: {
       state: str(probe.state, "waiting"),
       message: strOrNull(probe.message),
@@ -219,18 +242,24 @@ export function apiLabel(api: string): string {
   }
 }
 
-/** "1 encoder in use" / "All free". */
+/** "1 video" / "Nothing". What is using the encoders now. */
 export function inUseValue(leases: readonly HardwareLease[]): string {
-  if (leases.length === 0) return "All free";
-  return `${leases.length} encoder${leases.length === 1 ? "" : "s"} in use`;
+  if (leases.length === 0) return "Nothing";
+  return `${leases.length} video${leases.length === 1 ? "" : "s"} being encoded`;
 }
 
-/** "1 app allowed" / "Choose apps". An app counts once it may use a device that is there. */
+/** "1 app" / "None yet". An app counts once it may use a device that is there. */
 export function appsValue(apps: readonly HardwareGrantApp[], devices: readonly HardwareGrantDevice[] = []): string {
   const present = new Set(devices.filter((d) => d.present).map((d) => d.key));
   const allowed = apps.filter((a) => a.devices.some((key) => devices.length === 0 || present.has(key))).length;
-  if (allowed === 0) return "Choose apps";
-  return `${allowed} app${allowed === 1 ? "" : "s"} allowed`;
+  if (allowed === 0) return "None yet";
+  return `${allowed} app${allowed === 1 ? "" : "s"}`;
+}
+
+/** The devices that can encode now: "2 of 3 devices". */
+export function readyValue(devices: readonly HardwareDevice[]): { ready: number; text: string } {
+  const ready = devices.filter((d) => d.codecs.length > 0).length;
+  return { ready, text: `${devices.length} device${devices.length === 1 ? "" : "s"}` };
 }
 
 /** "Checked 5 min ago", "Checking…" or "Not checked yet". */
@@ -241,25 +270,29 @@ export function checkedText(scannedAt: number | null, scanning: boolean): string
   return ago === "just now" ? "Checked just now" : `Checked ${ago}`;
 }
 
-/** "H.264 1920×1080 · 60 fps". */
+/** "H.264 · 1920×1080 · 60 fps". */
 export function leaseLine(lease: Pick<HardwareLease, "codec" | "width" | "height" | "fps">): string {
-  return `${codecLabel(lease.codec)} ${lease.width}×${lease.height} · ${lease.fps} fps`;
+  return `${codecLabel(lease.codec)} · ${lease.width}×${lease.height} · ${lease.fps} fps`;
 }
 
-/** "Ends 1 encode" / "Ends 3 encodes". */
+/** "Ends 1 video encode" / "Ends 3 video encodes". */
 export function endsText(count: number): string {
-  return `Ends ${count} encode${count === 1 ? "" : "s"}`;
+  return `Ends ${count} video encode${count === 1 ? "" : "s"}`;
 }
 
-// ---- Device tiles ---------------------------------------------------------------
+// ---- Device status ---------------------------------------------------------------
 
-export type TileTone = "ok" | "off" | "warn";
+/** The heading of a device's section: its model, or "Processor (CPU)". */
+export function deviceTitle(device: Pick<HardwareDevice, "kind" | "label">): string {
+  return device.kind === "cpu" ? "Processor (CPU)" : device.label;
+}
 
-export interface DeviceTile {
-  value: string;
-  tone: TileTone;
-  /** True when no codec is confirmed and a driver package is missing. */
-  needsDriver: boolean;
+/** The Type row: what kind of encoder the device is. */
+export function deviceType(device: Pick<HardwareDevice, "kind" | "label" | "vendor">): string {
+  if (device.kind === "gpu") return "Graphics card (GPU)";
+  if (device.kind === "v4l2") return "Video encoder chip";
+  const cores = device.label.replace(/^CPU\s*·\s*/, "");
+  return cores && cores !== device.label ? `Processor, encodes in software (${cores})` : "Processor, encodes in software";
 }
 
 /** The monitor's reading that belongs to a device (a GPU only). */
@@ -272,36 +305,46 @@ function pct(value: number): string {
   return `${Math.round(Math.min(100, Math.max(0, value)))} %`;
 }
 
-/**
- * The value of a device tile: "Load 12 % · 1 of 4 in use", "Idle · 4 free",
- * "Asleep · 4 free" or "Needs a driver package".
- */
-export function deviceTile(device: HardwareDevice, monitor: MonitorGpu | null = null): DeviceTile {
-  const free = Math.max(0, device.slots - device.used);
+export type StatusTone = "ok" | "off" | "warn";
+
+export interface DeviceStatus {
+  text: string;
+  tone: StatusTone;
+  /** True when no codec is confirmed and software is missing. */
+  needsSoftware: boolean;
+}
+
+/** The Status row of a device: "Ready", "1 of 4 in use", "Asleep" or "Needs software". */
+export function deviceStatus(device: HardwareDevice, monitor: MonitorGpu | null = null): DeviceStatus {
   const state = monitor?.state ?? device.state;
   if (device.codecs.length === 0 && (device.message || !device.available)) {
-    return { value: "Needs a driver package", tone: "warn", needsDriver: true };
+    return { text: "Needs software to encode video", tone: "warn", needsSoftware: true };
   }
-  if (device.slots === 0) return { value: "Not taking work", tone: "off", needsDriver: false };
-  const load = monitor && monitor.state === "awake" ? monitor.loadPercent : null;
+  if (device.slots === 0) return { text: "Turned off for apps (0 videos at once)", tone: "off", needsSoftware: false };
   const inUse = `${device.used} of ${device.slots} in use`;
-  if (state === "asleep") return { value: `Asleep · ${free} free`, tone: "off", needsDriver: false };
-  if (state === "unavailable") return { value: "No reading", tone: "off", needsDriver: false };
-  if (device.used > 0) {
-    return { value: load !== null ? `Load ${pct(load)} · ${inUse}` : inUse, tone: "ok", needsDriver: false };
-  }
-  if (load !== null && load >= 1) return { value: `Load ${pct(load)} · ${free} free`, tone: "ok", needsDriver: false };
-  if (state === "waiting") return { value: `Waiting · ${free} free`, tone: "off", needsDriver: false };
-  return { value: `Idle · ${free} free`, tone: "ok", needsDriver: false };
+  if (state === "asleep") return { text: device.used > 0 ? inUse : "Asleep, wakes when an app needs it", tone: device.used > 0 ? "ok" : "off", needsSoftware: false };
+  if (state === "unavailable") return { text: "No reading", tone: "off", needsSoftware: false };
+  if (device.used > 0) return { text: inUse, tone: "ok", needsSoftware: false };
+  if (state === "waiting") return { text: "Waiting for the first reading", tone: "off", needsSoftware: false };
+  return { text: "Ready", tone: "ok", needsSoftware: false };
 }
 
 // ---- Device page ----------------------------------------------------------------------
 
+export type CodecStatus = "works" | "needs" | "restart" | "unsupported" | "other";
+
 export interface CodecRow {
   codec: string;
+  /** Works, needs a package (button), needs the root helper restarted, is not offered by the device, or did not confirm. */
+  status: CodecStatus;
   confirmed: boolean;
-  /** "H.264 · VA-API · vah264enc", or "HEVC · VA-API" while unconfirmed. */
-  text: string;
+  /** "H.264". */
+  label: string;
+  /** "VA-API · vah264enc" for a working codec. */
+  detail: string;
+  /** The package the Install button adds. */
+  install: HardwareInstallPackage | null;
+  /** The probe's own words about what is missing. */
   hint: string | null;
 }
 
@@ -315,23 +358,38 @@ export function videoRowsFor(device: Pick<HardwareDevice, "key" | "kind">, rows:
   });
 }
 
-/** Confirmed encodes first, then the codecs that need something installed. */
+/** Why the Install button is missing for a row that names a package. */
+export const RESTART_HELPER_TEXT = "Restart rast-terminal.service, then Rescan, to install from here.";
+
+/** Confirmed encodes first, then the codecs that need something installed or that the device lacks. */
 export function codecRows(device: Pick<HardwareDevice, "key" | "kind">, rows: readonly HardwareVideoRow[]): CodecRow[] {
   const mine = videoRowsFor(device, rows);
   const confirmed = mine
     .filter((r) => r.confirmed)
     .map<CodecRow>((r) => ({
       codec: r.codec,
+      status: "works",
       confirmed: true,
-      text: [codecLabel(r.codec), apiLabel(r.api), r.element].filter(Boolean).join(" · "),
+      label: codecLabel(r.codec),
+      detail: [apiLabel(r.api), r.element].filter(Boolean).join(" · "),
+      install: null,
       hint: null,
     }));
-  const seen = new Set(confirmed.map((r) => `${r.codec}`));
+  const seen = new Set(confirmed.map((r) => r.codec));
   const missing: CodecRow[] = [];
   for (const r of mine) {
     if (r.confirmed || seen.has(r.codec)) continue;
     seen.add(r.codec);
-    missing.push({ codec: r.codec, confirmed: false, text: `${codecLabel(r.codec)} · ${apiLabel(r.api)}`, hint: r.hint ?? r.error });
+    const status: CodecStatus = r.install ? "needs" : r.hint ? "restart" : r.failure === "missing-element" || r.failure === null ? "unsupported" : "other";
+    missing.push({
+      codec: r.codec,
+      status,
+      confirmed: false,
+      label: codecLabel(r.codec),
+      detail: apiLabel(r.api),
+      install: r.install,
+      hint: r.hint ?? r.error,
+    });
   }
   return [...confirmed, ...missing];
 }
@@ -360,7 +418,7 @@ export function driverText(gpu: HardwareReport["gpus"][number] | undefined): str
   return gpu.nvidiaDriver && gpu.driver === "nvidia" ? `nvidia ${gpu.nvidiaDriver}` : gpu.driver;
 }
 
-// ---- "At once" ----------------------------------------------------------------------------
+// ---- "Videos at once" ----------------------------------------------------------------------------
 
 export type SlotsInput = { ok: true; slots: number | null } | { ok: false; error: string };
 
@@ -370,7 +428,7 @@ export function defaultSlotsLabel(slotsDefault: number): string {
 }
 
 /**
- * The "At once" field: empty (or the default's number) means the default
+ * The "Videos at once" field: empty (or the default's number) means the default
  * (`null` for the PUT); a whole number 0–32 is that many.
  */
 export function parseSlotsInput(text: string, slotsDefault: number): SlotsInput {

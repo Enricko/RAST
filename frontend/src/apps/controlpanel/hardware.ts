@@ -1,45 +1,71 @@
 // Control Panel → Hardware (docs/BROWSER-DESIGN.md §17.10): the devices that
-// encode video, who uses them and which apps may. Overview (a tile per device,
-// In use, Apps), a page per device, In use and Apps. Everything updates live:
-// the monitor feeds the load, `hardware.changed`, `hardware.leases`,
-// `hardware.grants` and `package.changed` re-read what changed.
+// encode video, who uses them and which apps may, in the NAS style of Control
+// Panel → Network and Security. Tabs General, Devices, In use and Apps; each
+// says in plain words what it is for. Missing encoder software installs from
+// the page (POST /api/hardware/install, followed as a job). Everything
+// updates live: the monitor feeds the load, `hardware.changed`,
+// `hardware.leases`, `hardware.grants` and `package.changed` re-read what
+// changed, and `job.*` events follow an install.
 
 import "./hardware.css";
 import { ApiError, apiErrorMessage } from "../../core/api";
-import { badge, switchControl } from "../../core/components";
+import { badge, banner, switchControl } from "../../core/components";
 import { h } from "../../core/dom";
-import { relativeTime } from "../../core/format";
+import { formatTime, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
-import type { HardwareDevice, HardwareGrants, HardwareLease, HardwareLeases, HardwareReport, MonitorGpu, MonitorSnapshot } from "../../core/types";
+import type {
+  HardwareDevice,
+  HardwareGrants,
+  HardwareInstall,
+  HardwareInstallPackage,
+  HardwareLease,
+  HardwareLeases,
+  HardwareReport,
+  MonitorGpu,
+  MonitorSnapshot,
+} from "../../core/types";
 import { confirmDialog, modal } from "../../core/ui";
 import { parseGpus } from "../monitor/gpu";
 import type { TabRenderContext } from "./common";
 import {
-  appsOnDevice,
   appsValue,
   checkedText,
+  codecLabel,
   codecRows,
   defaultSlotsLabel,
-  deviceTile,
+  deviceStatus,
+  deviceTitle,
+  deviceType,
   driverText,
   endsText,
   engineLoadText,
   grantSwitches,
   inUseValue,
   leaseLine,
+  MAX_SLOTS,
   memoryText,
   monitorFor,
   parseGrants,
   parseLeases,
   parseReport,
   parseSlotsInput,
+  readyValue,
+  RESTART_HELPER_TEXT,
   slotsFieldValue,
-  MAX_SLOTS,
+  type CodecRow,
 } from "./hardware-view";
-import { applyBar, emptyList, hint, panelSection, toolButton, valueRow } from "./panel";
+import { emptyList, hint, liveLabel, panelSection, tabStrip, toolButton, valueRow } from "./panel";
 
-const DEVICE_PREFIX = "device:";
+const TABS = [
+  { id: "general", label: "General" },
+  { id: "devices", label: "Devices" },
+  { id: "inuse", label: "In use" },
+  { id: "apps", label: "Apps" },
+];
+
+const NVIDIA_NOTE =
+  "Installs the NVIDIA video encoding library that matches the driver now running. Nothing else on the server changes; if apt would change the driver, the install stops and says so.";
 
 interface Data {
   report: HardwareReport;
@@ -48,15 +74,31 @@ interface Data {
   gpus: MonitorGpu[];
 }
 
+interface JobEvent {
+  id?: string;
+  message?: string;
+  error?: string;
+}
+
+/** Older links name the pages differently (`overview`, `device:<key>`). */
+function tabFor(section: string | undefined): string {
+  if (section && TABS.some((t) => t.id === section)) return section;
+  if (section?.startsWith("device:")) return "devices";
+  return "general";
+}
+
 export async function renderHardwareTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
-  const open = tab.open ?? (() => undefined);
-  let section = tab.section ?? "overview";
+  let current = tabFor(tab.section);
   let disposed = false;
-  /** Slot text typed on a device page, kept while the page redraws. */
+  /** Videos-at-once text typed on a device, kept while the page redraws. */
   let slotsDraft: { key: string; text: string } | null = null;
   /** Small updates (load, "Checked … ago") that follow the monitor and the clock. */
   let liveHooks: Array<() => void> = [];
+  /** Installs this page started: package → job id. */
+  const started = new Map<string, string>();
+  const jobLines = new Map<string, string>();
+  let installError: string | null = null;
 
   const [report, leases, grants, gpus] = await Promise.all([
     ctx.api.get<unknown>("/api/hardware").then(parseReport),
@@ -69,8 +111,18 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   ]);
   const data: Data = { report, leases, grants, gpus };
 
-  const body = h("div", { class: "hw-page" });
-  host.replaceChildren(body);
+  const checkedLabel = liveLabel();
+  actions.replaceChildren(checkedLabel);
+  const body = h("div", { class: "syn-body" });
+  const strip = tabStrip(TABS, current, (id) => setTab(id));
+  host.replaceChildren(h("div", { class: "syn-page" }, strip.el, body));
+
+  function setTab(id: string): void {
+    current = id;
+    strip.set(id);
+    ctx.saveState({ tab: "hardware", section: id });
+    draw();
+  }
 
   // ---- Reading ------------------------------------------------------------------
   const readReport = async (): Promise<void> => {
@@ -93,37 +145,56 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
 
   const device = (key: string): HardwareDevice | undefined => data.leases.devices.find((d) => d.key === key);
   const leasesOn = (key: string): HardwareLease[] => data.leases.leases.filter((l) => l.device === key);
-
-  // ---- Pieces ---------------------------------------------------------------------
-  const go = (next: string): void => open("hardware", next);
-
-  const backLink = (): HTMLElement =>
-    h("button", { class: "hw-back", type: "button", onClick: () => go("overview") }, iconSvg("chevronLeft", 14), h("span", {}, "Hardware"));
-
-  const tile = (icon: string, label: string, value: string, tone: "ok" | "off" | "warn", action: string, onClick: () => void): { el: HTMLElement; setValue: (text: string, tone: "ok" | "off" | "warn") => void } => {
-    const valueEl = h("strong", { class: "hw-tile-value", title: value }, value);
-    const el = h(
-      "section",
-      { class: `hw-tile is-${tone}` },
-      h("span", { class: "hw-tile-icon" }, iconSvg(icon, 20)),
-      h("span", { class: "hw-tile-label small muted" }, label),
-      valueEl,
-      h("button", { class: "btn btn-sm", type: "button", onClick }, action),
-    );
-    return {
-      el,
-      setValue: (text, next) => {
-        valueEl.textContent = text;
-        valueEl.title = text;
-        el.className = `hw-tile is-${next}`;
-      },
-    };
+  const labelOf = (key: string): string => {
+    const d = device(key);
+    return d ? deviceTitle(d) : key === "cpu" ? "Processor (CPU)" : key;
   };
 
+  // ---- Installs -------------------------------------------------------------------
+  const suggestion = (name: string): HardwareInstall | undefined => data.report.install.find((i) => i.package === name);
+  const jobOf = (name: string): string | null => suggestion(name)?.jobId ?? started.get(name) ?? null;
+  const installing = (name: string): boolean => Boolean(suggestion(name)?.installing) || started.has(name);
+  const anyBusy = (): boolean => data.report.scanning || data.report.install.some((i) => i.installing) || started.size > 0;
+
+  const startInstall = async (pkg: HardwareInstallPackage): Promise<void> => {
+    installError = null;
+    try {
+      const { jobId } = await ctx.api.post<{ jobId: string }>("/api/hardware/install", { package: pkg.package });
+      started.set(pkg.package, jobId);
+    } catch (error) {
+      installError = apiErrorMessage(error);
+    }
+    await reload(["report"]);
+    if (!disposed) draw();
+  };
+
+  /** An Install button, or the install's live progress while it runs. */
+  const installControl = (pkg: HardwareInstallPackage): HTMLElement => {
+    if (installing(pkg.package)) {
+      const jobId = jobOf(pkg.package);
+      return h(
+        "span",
+        { class: "syn-install hw-install", role: "status", ariaLive: "polite" },
+        h("span", { class: "spinner" }),
+        h(
+          "span",
+          { class: "syn-install-text" },
+          h("strong", {}, `Installing ${pkg.package}…`),
+          h("span", { class: "small muted", dataset: jobId ? { jobLine: jobId } : {} }, (jobId && jobLines.get(jobId)) || "Starting apt"),
+        ),
+      );
+    }
+    const button = h("button", { class: "btn btn-primary btn-sm", type: "button", ariaLabel: `Install ${pkg.package}`, onClick: () => void startInstall(pkg) }, iconSvg("download", 14), "Install") as HTMLButtonElement;
+    button.disabled = anyBusy();
+    if (button.disabled) button.title = "An install or a scan is running";
+    return button;
+  };
+
+  // ---- Pieces ---------------------------------------------------------------------
   const endLease = async (lease: HardwareLease): Promise<void> => {
     const ok = await confirmDialog({
-      title: "End this encode",
-      message: `${lease.app.name} is encoding ${leaseLine(lease)} for ${lease.user.displayName}. The app learns that it ended.`,
+      title: "End this video encode",
+      message: `${lease.app.name} is encoding ${leaseLine(lease)} for ${lease.user.displayName}. The app learns that it ended and usually starts a new one.`,
       confirmLabel: "End",
       danger: true,
       within: ctx.root,
@@ -141,9 +212,9 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   const setGrant = async (appId: string, appName: string, key: string, label: string, allowed: boolean, count: number): Promise<boolean> => {
     if (!allowed && count > 0) {
       const ok = await confirmDialog({
-        title: `Take ${label} back from ${appName}`,
+        title: `Turn off ${label} for ${appName}`,
         message: `${endsText(count)} on this device now.`,
-        confirmLabel: "Take back",
+        confirmLabel: "Turn off",
         danger: true,
         within: ctx.root,
       });
@@ -161,8 +232,8 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   };
 
   /** A switch for one app on one device; it settles back when the change is refused or cancelled. */
-  const grantSwitch = (appId: string, appName: string, key: string, label: string, allowed: boolean, leaseCount: number, ariaLabel: string): HTMLElement => {
-    const control = switchControl({ label: ariaLabel, checked: allowed });
+  const grantSwitch = (appId: string, appName: string, key: string, label: string, allowed: boolean, leaseCount: number): HTMLElement => {
+    const control = switchControl({ label: `${appName} may use ${label}`, checked: allowed });
     control.input.addEventListener("change", () => {
       const want = control.isChecked();
       control.input.disabled = true;
@@ -178,67 +249,12 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     return control.el;
   };
 
-  const leaseRow = (lease: HardwareLease, withDevice: boolean): HTMLElement => {
-    const where = withDevice ? (device(lease.device)?.label ?? lease.device) : null;
-    return h(
-      "div",
-      { class: "hw-row" },
-      h(
-        "div",
-        { class: "hw-row-main" },
-        h("strong", { class: "hw-row-title" }, lease.app.name),
-        h(
-          "span",
-          { class: "small muted" },
-          [lease.user.displayName || lease.user.username, leaseLine(lease), where, `since ${relativeTime(lease.startedAt)}`.replace("since just now", "just now")].filter(Boolean).join(" · "),
-        ),
-      ),
-      h("button", { class: "btn btn-sm", type: "button", onClick: () => void endLease(lease) }, "End"),
-    );
-  };
-
-  // ---- Overview ------------------------------------------------------------------------
-  const drawOverview = (): HTMLElement[] => {
-    const tiles: HTMLElement[] = [];
-    for (const d of data.leases.devices) {
-      const mon = (): MonitorGpu | null => monitorFor(d, data.gpus);
-      const view = deviceTile(d, mon());
-      const t = tile(d.kind === "cpu" ? "activity" : "gpu", d.label, view.value, view.tone, "Details", () => go(DEVICE_PREFIX + d.key));
-      liveHooks.push(() => {
-        const next = device(d.key);
-        if (!next) return;
-        const v = deviceTile(next, monitorFor(next, data.gpus));
-        t.setValue(v.value, v.tone);
-      });
-      tiles.push(t.el);
-    }
-    const used = data.leases.leases.length;
-    tiles.push(tile("list", "In use", inUseValue(data.leases.leases), used ? "ok" : "off", "View", () => go("inuse")).el);
-    const apps = appsValue(data.grants.apps, data.grants.devices);
-    tiles.push(tile("apps", "Apps", apps, apps === "Choose apps" ? "off" : "ok", "Manage", () => go("apps")).el);
-    const notes: Array<HTMLElement | null> = [
-      data.report.probe.skipping.length ? hint("Devices in use keep their results while the scan runs.") : null,
-      !["done", "waiting"].includes(data.report.probe.state) && data.report.probe.message ? hint(data.report.probe.message) : null,
-    ];
-    return [h("div", { class: "hw-tiles" }, ...tiles), ...notes.filter((n): n is HTMLElement => n !== null)];
-  };
-
-  // ---- Header actions (Overview) --------------------------------------------------------
-  const rescanButton = toolButton("Rescan", () => void rescan());
-  const checked = h("span", { class: "hw-checked small muted" });
-  const paintChecked = (): void => {
-    checked.textContent = checkedText(data.report.scannedAt, data.report.scanning);
-    rescanButton.disabled = data.report.scanning;
-  };
-
   const rescan = async (): Promise<void> => {
-    rescanButton.disabled = true;
     try {
       data.report = parseReport(await ctx.api.post<unknown>("/api/hardware/rescan"));
-      paintChecked();
       if (!disposed) draw();
     } catch (error) {
-      paintChecked();
+      if (!disposed) draw();
       if (error instanceof ApiError && error.code === "in_use") {
         modal({
           title: "Encoders are in use",
@@ -246,7 +262,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
           within: ctx.root,
           actions: [
             { label: "Close", variant: "ghost", onClick: (close) => close() },
-            { label: "Show in use", variant: "primary", onClick: (close) => (close(), go("inuse")) },
+            { label: "Show in use", variant: "primary", onClick: (close) => (close(), setTab("inuse")) },
           ],
         });
       } else {
@@ -255,215 +271,286 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     }
   };
 
-  // ---- Device page ------------------------------------------------------------------------
-  const drawDevice = (key: string): HTMLElement[] => {
-    const d = device(key);
-    if (!d) {
-      return [backLink(), emptyList("This device is no longer here. Choose another from Hardware.")];
+  // ---- General ----------------------------------------------------------------------
+  const suggestionText = (s: HardwareInstall): string => {
+    const parts = new Map<string, Set<string>>();
+    for (const fix of s.fixes.filter((f) => f.direction === "encode")) {
+      const where = fix.pciAddress ? labelOf(fix.pciAddress) : fix.device === "cpu" ? "Processor (CPU)" : fix.device;
+      const codecs = parts.get(where) ?? new Set<string>();
+      codecs.add(codecLabel(fix.codec));
+      parts.set(where, codecs);
     }
+    return [...parts].map(([where, codecs]) => `${[...codecs].join(", ")} on ${where}`).join(" · ");
+  };
+
+  const generalTab = (): HTMLElement[] => {
+    const { ready, text } = readyValue(data.leases.devices);
+    const checked = h("span", {});
+    const button = toolButton("Rescan", () => void rescan());
+    liveHooks.push(() => {
+      checked.textContent = checkedText(data.report.scannedAt, data.report.scanning);
+      button.disabled = data.report.scanning || data.report.install.some((i) => i.installing);
+    });
+    liveHooks[liveHooks.length - 1]!();
+    // Only what encoders need is offered here; decoding libraries are not part of this page.
+    const missing = data.report.install.filter((s) => s.fixes.some((f) => f.direction === "encode"));
+    const helperOld = missing.length === 0 && data.report.video.some((r) => r.direction === "encode" && !r.confirmed && r.hint && !r.install);
+    const notes: Array<HTMLElement | null> = [
+      data.report.probe.skipping.length ? hint("Devices in use keep their results while the scan runs.") : null,
+      !["done", "waiting"].includes(data.report.probe.state) && data.report.probe.message ? hint(data.report.probe.message) : null,
+    ];
+    return [
+      panelSection("General", [
+        hint(
+          "Apps such as RAST Browser show video by encoding it. An encoder is part of a graphics card (GPU) or the processor (CPU). Here you see the encoders this server has, choose which apps may use each one, and see what is using them now.",
+        ),
+        valueRow("Encoders ready", h("span", {}, String(ready), h("span", { class: "muted" }, ` of ${text}`))),
+        valueRow("In use now", inUseValue(data.leases.leases)),
+        valueRow("Apps allowed", appsValue(data.grants.apps, data.grants.devices)),
+        valueRow("Last checked", checked, button),
+        hint("Rescan tests each encoder again. Use it after installing a driver or changing hardware."),
+        ...notes,
+      ]),
+      missing.length || helperOld
+        ? panelSection("Missing software", [
+            hint("Some encoders need software that is not installed yet. Install it here and the server checks the encoders again by itself."),
+            ...missing.map((s) => valueRow(`Needs ${s.package}`, suggestionText(s), installControl(s))),
+            missing.some((s) => s.package.startsWith("libnvidia-")) ? hint(NVIDIA_NOTE) : null,
+            helperOld ? hint(RESTART_HELPER_TEXT) : null,
+          ])
+        : null,
+    ].filter((b): b is HTMLElement => b !== null);
+  };
+
+  // ---- Devices ----------------------------------------------------------------------
+  const codecLine = (d: HardwareDevice, r: CodecRow): HTMLElement => {
+    const what = d.kind === "gpu" ? "this GPU" : d.kind === "cpu" ? "this processor" : "this device";
+    let status: Array<Node | string>;
+    switch (r.status) {
+      case "works":
+        status = r.detail ? ["Works", h("span", { class: "muted" }, ` ${r.detail}`)] : ["Works"];
+        break;
+      case "needs":
+        status = [h("span", { class: "hw-needs" }, `Needs ${r.install!.package}`), installControl(r.install!)];
+        break;
+      case "restart":
+        status = [h("span", { class: "hw-needs" }, "Needs more software")];
+        break;
+      case "unsupported":
+        status = [h("span", { class: "muted" }, `Not supported by ${what}`)];
+        break;
+      default:
+        status = [h("span", { class: "muted" }, "Could not be confirmed")];
+    }
+    return h("div", { class: "hw-codec" }, h("strong", { class: "hw-codec-name" }, r.label), ...status);
+  };
+
+  const deviceSection = (d: HardwareDevice): HTMLElement => {
     const gpu = data.report.gpus.find((g) => g.pciAddress === d.key);
     const mon = (): MonitorGpu | null => monitorFor(d, data.gpus);
-
     const load = h("span", {}, engineLoadText(d, mon()));
     const memory = h("span", {}, memoryText(mon()));
+    const status = h("span", {}, deviceStatus(d, mon()).text);
     liveHooks.push(() => {
       const now = device(d.key) ?? d;
       load.textContent = engineLoadText(now, monitorFor(now, data.gpus));
       memory.textContent = memoryText(monitorFor(now, data.gpus));
+      status.textContent = deviceStatus(now, monitorFor(now, data.gpus)).text;
     });
 
-    const details: Node[] = [];
+    const rows: Array<Node | null> = [valueRow("Type", deviceType(d))];
     if (d.kind === "gpu") {
-      details.push(valueRow("Driver", driverText(gpu)), valueRow("PCI address", h("span", { class: "mono" }, d.key)));
-      details.push(valueRow("Render node", gpu?.renderNode ? h("span", { class: "mono" }, gpu.renderNode.startsWith("/") ? gpu.renderNode : `/dev/dri/${gpu.renderNode}`) : "None"));
-      details.push(valueRow("Video engine load", load), valueRow("Memory", memory));
+      rows.push(valueRow("Driver", driverText(gpu)), valueRow("PCI address", h("span", { class: "mono" }, d.key)));
+      rows.push(valueRow("Render node", gpu?.renderNode ? h("span", { class: "mono" }, gpu.renderNode.startsWith("/") ? gpu.renderNode : `/dev/dri/${gpu.renderNode}`) : "None"));
+      rows.push(valueRow("Video engine load", load), valueRow("Memory", memory));
     } else if (d.kind === "v4l2") {
-      details.push(valueRow("Node", h("span", { class: "mono" }, `/dev/${d.key}`)));
-    } else {
-      details.push(valueRow("Kind", "Software encoding on the CPU"));
+      rows.push(valueRow("Node", h("span", { class: "mono" }, `/dev/${d.key}`)));
     }
+    rows.push(valueRow("Status", status));
 
-    const rows = codecRows(d, data.report.video);
-    // One hint per distinct text: a missing driver package is the same advice for every codec.
+    // Encodes
+    const codecs = codecRows(d, data.report.video);
     const shown = new Set<string>();
-    const hintFor = (text: string | null): string | null => {
+    const once = (text: string | null): HTMLElement | null => {
       if (!text || shown.has(text)) return null;
       shown.add(text);
-      return text;
+      return hint(text);
     };
-    const encodes = rows.length
-      ? h(
-          "div",
-          { class: "hw-codecs" },
-          ...rows.map((r) => {
-            const note = hintFor(r.hint);
-            return h(
-              "div",
-              { class: `hw-codec${r.confirmed ? "" : " is-missing"}` },
-              h("span", { class: "hw-codec-text mono" }, r.text),
-              r.confirmed ? badge("Works", "ok") : badge("Needs a package", "warn"),
-              note ? h("span", { class: "hw-codec-hint small muted" }, note) : null,
-            );
-          }),
-        )
-      : null;
-    const messageText = hintFor(d.message);
-    const messageHint = messageText ? hint(messageText) : null;
+    const notes: Array<HTMLElement | null> = [];
+    for (const r of codecs) {
+      if (r.status === "needs" && r.install!.package.startsWith("libnvidia-")) notes.push(once(NVIDIA_NOTE));
+      if (r.status === "restart") notes.push(once(r.hint), once(RESTART_HELPER_TEXT));
+      if (r.status === "other") notes.push(once(r.hint));
+    }
+    const hasInstallRow = codecs.some((r) => r.status === "needs" || r.status === "restart");
+    if (!hasInstallRow) notes.push(once(d.message));
+    rows.push(
+      codecs.length
+        ? valueRow("Encodes", h("div", { class: "hw-codecs" }, ...codecs.map((r) => codecLine(d, r))))
+        : valueRow("Encodes", h("span", { class: "muted" }, "No encoder confirmed on this device yet")),
+      ...notes,
+    );
 
-    // At once
+    // Videos at once
     const input = h("input", {
       class: "input syn-number hw-slots",
       type: "text",
       inputMode: "numeric",
       placeholder: defaultSlotsLabel(d.slotsDefault),
-      ariaLabel: "Encodes at once",
+      ariaLabel: `Videos at once on ${deviceTitle(d)}`,
       autocomplete: "off",
       spellcheck: false,
+      dataset: { device: d.key },
     }) as HTMLInputElement;
     const saved = slotsFieldValue(d);
     input.value = slotsDraft && slotsDraft.key === d.key ? slotsDraft.text : saved;
     const error = h("span", { class: "hw-field-error small", role: "alert" });
-    const bar = applyBar({
-      onReset: () => {
-        input.value = saved;
-        slotsDraft = null;
-        sync();
-      },
-      onApply: async () => {
-        const parsed = parseSlotsInput(input.value, d.slotsDefault);
-        if (!parsed.ok) return;
-        try {
-          const next = parseLeases({ devices: [await ctx.api.put<unknown>(`/api/hardware/devices/${encodeURIComponent(d.key)}/slots`, { slots: parsed.slots })] }).devices[0];
-          slotsDraft = null;
-          if (next) data.leases.devices = data.leases.devices.map((x) => (x.key === next.key ? next : x));
-          if (!disposed) draw();
-        } catch (e) {
-          error.textContent = apiErrorMessage(e);
-        }
-      },
+    const reset = toolButton("Reset", () => {
+      input.value = saved;
+      slotsDraft = null;
+      sync();
     });
-    const sync = (): void => {
+    const apply = toolButton("Apply", () => void applySlots(), { primary: true });
+    let busy = false;
+    const applySlots = async (): Promise<void> => {
+      const parsed = parseSlotsInput(input.value, d.slotsDefault);
+      if (!parsed.ok || busy) return;
+      busy = true;
+      apply.classList.add("is-busy");
+      sync();
+      try {
+        const next = parseLeases({ devices: [await ctx.api.put<unknown>(`/api/hardware/devices/${encodeURIComponent(d.key)}/slots`, { slots: parsed.slots })] }).devices[0];
+        slotsDraft = null;
+        if (next) data.leases.devices = data.leases.devices.map((x) => (x.key === next.key ? next : x));
+        if (!disposed) draw();
+      } catch (e) {
+        error.textContent = apiErrorMessage(e);
+      } finally {
+        busy = false;
+        apply.classList.remove("is-busy");
+        sync();
+      }
+    };
+    function sync(): void {
       const parsed = parseSlotsInput(input.value, d.slotsDefault);
       error.textContent = parsed.ok ? "" : parsed.error;
       const same = input.value.trim() === saved;
-      bar.setDirty(parsed.ok && !same);
+      reset.disabled = same || busy;
+      apply.disabled = !parsed.ok || same || busy;
       slotsDraft = same ? null : { key: d.key, text: input.value };
-    };
+    }
     input.addEventListener("input", sync);
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
-        (bar.el.querySelector(".btn-primary") as HTMLButtonElement | null)?.click();
+        if (!apply.disabled) apply.click();
       }
     });
     sync();
+    rows.push(
+      h(
+        "div",
+        { class: "syn-field" },
+        h("span", { class: "syn-field-label" }, "Videos at once"),
+        h("span", { class: "syn-field-control" }, input, h("span", { class: "syn-unit muted" }, `0 to ${MAX_SLOTS}`)),
+        h("span", { class: "hw-buttons" }, reset, apply),
+      ),
+      error,
+      hint(
+        `How many videos apps may encode on this device at the same time. Each 1080p video at 60 fps counts as one. ${d.used} of ${d.slots} in use now.`,
+      ),
+    );
 
-    const appsList = data.grants.apps.length
-      ? h(
-          "div",
-          { class: "hw-switches" },
-          ...data.grants.apps.map((app) =>
-            h(
-              "div",
-              { class: "hw-row" },
-              h("div", { class: "hw-row-main" }, h("strong", { class: "hw-row-title" }, app.name), h("span", { class: "small muted" }, app.running ? "Running" : "Stopped")),
-              grantSwitch(app.appId, app.name, d.key, d.label, app.devices.includes(d.key), leasesOn(d.key).filter((l) => l.app.id === app.appId).length, `${app.name} may use ${d.label}`),
-            ),
-          ),
-        )
-      : emptyList("Apps with a server program appear here");
-
+    // In use on this device
     const mine = leasesOn(d.key);
-    const allowed = appsOnDevice(d.key, data.grants.apps).length;
+    if (mine.length) {
+      for (const l of mine) {
+        rows.push(
+          valueRow("In use", [l.app.name, l.user.displayName || l.user.username, leaseLine(l), `since ${relativeTime(l.startedAt)}`.replace("since just now", "just now")].join(" · "), toolButton("End", () => void endLease(l))),
+        );
+      }
+    } else {
+      rows.push(valueRow("In use", h("span", { class: "muted" }, "Nothing")));
+    }
+    return panelSection(deviceTitle(d), rows);
+  };
+
+  const devicesTab = (): HTMLElement[] =>
+    data.leases.devices.length
+      ? [
+          hint("Each section is one encoder this server has. Video engine load and Status follow the device live."),
+          ...data.leases.devices.map(deviceSection),
+        ]
+      : [emptyList("No video encoders were found on this server.")];
+
+  // ---- In use -----------------------------------------------------------------------
+  const inUseTab = (): HTMLElement[] => [
+    panelSection("In use now", [
+      hint("Apps reserve an encoder while they stream video for someone. End stops that reservation; the app usually starts a new one."),
+      ...(data.leases.leases.length
+        ? data.leases.leases.map((l) =>
+            valueRow(
+              l.app.name,
+              [l.user.displayName || l.user.username, leaseLine(l), labelOf(l.device), `since ${relativeTime(l.startedAt)}`.replace("since just now", "just now")].join(" · "),
+              toolButton("End", () => void endLease(l)),
+            ),
+          )
+        : [emptyList("Nothing is using an encoder right now.")]),
+    ]),
+  ];
+
+  // ---- Apps -------------------------------------------------------------------------
+  const appsTab = (): HTMLElement[] => {
+    const intro = hint("An app may use only the encoders you allow here. Apps start with none. Turning one off stops what the app is encoding on it.");
+    if (!data.grants.apps.length) return [intro, emptyList("Apps with a server program appear here")];
     return [
-      backLink(),
-      h("h3", { class: "hw-device-title" }, d.label),
-      panelSection("Device", details),
-      panelSection("Encodes", [encodes, messageHint, rows.length === 0 && !messageText ? hint("No encode was confirmed on this device yet.") : null]),
-      panelSection("At once", [
-        h(
-          "div",
-          { class: "syn-field" },
-          h("span", { class: "syn-field-label" }, "Encodes at once"),
-          h("span", { class: "syn-field-control" }, input, h("span", { class: "syn-unit muted" }, `0 to ${MAX_SLOTS}`)),
+      intro,
+      ...data.grants.apps.map((app) =>
+        panelSection(
+          app.name,
+          grantSwitches(app, data.grants.devices, data.leases.leases).map((s) => valueRow(s.label, grantSwitch(app.appId, app.name, s.key, s.label, s.allowed, s.leases))),
+          { aside: badge(app.running ? "Running" : "Stopped", app.running ? "ok" : "neutral") },
         ),
-        error,
-        hint(`Each 1080p 60 fps encode takes one. ${d.used} of ${d.slots} in use.`),
-        bar.el,
-      ]),
-      panelSection(`Apps (${allowed} allowed)`, [appsList]),
-      panelSection("In use", [mine.length ? h("div", { class: "hw-list" }, ...mine.map((l) => leaseRow(l, false))) : hint("All free")]),
+      ),
     ];
   };
 
-  // ---- In use ------------------------------------------------------------------------------------
-  const drawInUse = (): HTMLElement[] => [
-    backLink(),
-    panelSection("In use", [data.leases.leases.length ? h("div", { class: "hw-list" }, ...data.leases.leases.map((l) => leaseRow(l, true))) : emptyList("All free")]),
-  ];
-
-  // ---- Apps ----------------------------------------------------------------------------------------
-  const drawApps = (): HTMLElement[] => {
-    const list = data.grants.apps.length
-      ? h(
-          "div",
-          { class: "hw-list" },
-          ...data.grants.apps.map((app) => {
-            const switches = grantSwitches(app, data.grants.devices, data.leases.leases);
-            return h(
-              "div",
-              { class: "hw-app" },
-              h(
-                "div",
-                { class: "hw-app-head" },
-                h("strong", { class: "hw-row-title" }, app.name),
-                badge(app.running ? "Running" : "Stopped", app.running ? "ok" : "neutral"),
-              ),
-              h(
-                "div",
-                { class: "hw-switches" },
-                ...switches.map((s) =>
-                  h(
-                    "div",
-                    { class: "hw-switch-row" },
-                    h("span", { class: "hw-switch-label" }, s.label),
-                    grantSwitch(app.appId, app.name, s.key, s.label, s.allowed, s.leases, `${app.name} may use ${s.label}`),
-                  ),
-                ),
-              ),
-            );
-          }),
-        )
-      : emptyList("Apps with a server program appear here");
-    return [backLink(), panelSection("Apps", [hint("Choose the devices each app may use for video encoding."), list])];
-  };
-
-  // ---- Drawing ----------------------------------------------------------------------------------------
+  // ---- Drawing ----------------------------------------------------------------------
   function draw(): void {
     liveHooks = [];
-    const scroll = host.scrollTop;
-    const focused = document.activeElement instanceof HTMLInputElement && body.contains(document.activeElement) ? document.activeElement.classList.contains("hw-slots") : false;
-    actions.replaceChildren(...(section === "overview" || !section ? [checked, rescanButton] : []));
-    paintChecked();
-    let blocks: HTMLElement[];
-    if (section.startsWith(DEVICE_PREFIX)) blocks = drawDevice(section.slice(DEVICE_PREFIX.length));
-    else if (section === "inuse") blocks = drawInUse();
-    else if (section === "apps") blocks = drawApps();
-    else blocks = drawOverview();
-    body.replaceChildren(...blocks);
-    host.scrollTop = scroll;
-    if (focused) (body.querySelector(".hw-slots") as HTMLInputElement | null)?.focus();
+    checkedLabel.lastChild!.textContent = `Live · ${formatTime(Date.now())}`;
+    const scroller = host.closest<HTMLElement>(".cp-content");
+    const top = scroller?.scrollTop ?? 0;
+    const focusedKey = document.activeElement instanceof HTMLInputElement && body.contains(document.activeElement) ? (document.activeElement.dataset.device ?? null) : null;
+    const problem = installError
+      ? banner({
+          kind: "error",
+          title: "The install did not finish",
+          message: installError,
+          action: h("button", { class: "btn btn-sm", type: "button", onClick: () => ((installError = null), draw()) }, "Dismiss"),
+        })
+      : null;
+    const parts = current === "devices" ? devicesTab() : current === "inuse" ? inUseTab() : current === "apps" ? appsTab() : generalTab();
+    body.replaceChildren(...(problem ? [problem] : []), ...parts);
+    if (scroller) scroller.scrollTop = top;
+    if (focusedKey) body.querySelector<HTMLInputElement>(`input[data-device="${CSS.escape(focusedKey)}"]`)?.focus();
   }
   draw();
 
-  // ---- Live ----------------------------------------------------------------------------------------------
+  // ---- Live -------------------------------------------------------------------------
   const realtime = getRealtime(ctx.events);
   const readAll = debounceTask(() => void reload(["report", "leases", "grants"]), 400);
   const readLeasesSoon = debounceTask(() => void reload(["leases", "grants"]), 250);
   const readGrantsSoon = debounceTask(() => void reload(["grants", "leases"]), 250);
   const paintLive = (): void => {
     for (const hook of liveHooks) hook();
-    paintChecked();
+  };
+  const watching = (id: string | undefined): id is string => Boolean(id) && (data.report.install.some((i) => i.jobId === id) || [...started.values()].includes(id!));
+  const finish = (event: JobEvent | null | undefined, ok: boolean): void => {
+    if (!watching(event?.id)) return;
+    for (const [name, id] of started) if (id === event!.id) started.delete(name);
+    if (!ok) installError = event!.error ?? "The install stopped.";
+    readAll.run();
   };
   const stops = [
     realtime.on<MonitorSnapshot>("monitor", (snapshot) => {
@@ -474,9 +561,16 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     realtime.on("hardware.leases", () => readLeasesSoon.run()),
     realtime.on("hardware.grants", () => readGrantsSoon.run()),
     realtime.on("package.changed", () => readGrantsSoon.run()),
+    realtime.on<JobEvent>("job.progress", (event) => {
+      if (!event?.id || !event.message || !watching(event.id)) return;
+      jobLines.set(event.id, event.message);
+      for (const el of host.querySelectorAll<HTMLElement>(`[data-job-line="${CSS.escape(event.id)}"]`)) el.textContent = event.message;
+    }),
+    realtime.on<JobEvent>("job.done", (event) => finish(event, true)),
+    realtime.on<JobEvent>("job.failed", (event) => finish(event, false)),
     realtime.onResync(() => readAll.run()),
   ];
-  const clock = window.setInterval(paintChecked, 30_000);
+  const clock = window.setInterval(paintLive, 30_000);
 
   return () => {
     disposed = true;

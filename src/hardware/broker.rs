@@ -836,6 +836,7 @@ mod tests {
                     failure: None,
                     error: None,
                     hint: None,
+                    install: None,
                     ms: None,
                     bytes: None,
                     kept: false,

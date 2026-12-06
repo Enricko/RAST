@@ -12,6 +12,7 @@ import { relativeTime } from "../../core/format";
 import { formField, validateRequiredText } from "../../core/forms";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
+import { hint } from "./panel";
 import type { GroupDetail, GroupInput, GroupSummary, Page, Share, User } from "../../core/types";
 import { contextMenu, modal } from "../../core/ui";
 import {
@@ -20,7 +21,6 @@ import {
   ALWAYS_ALLOWED_APPS,
   RULE_APPS,
   createSaveWorkflow,
-  pageIntro,
   type TabRenderContext,
 } from "./common";
 import {
@@ -72,9 +72,8 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
   let unavailable = false;
   let openEditor: GroupEditorHandle | null = null;
 
-  const intro = pageIntro(
-    "Groups",
-    "Groups grant shared-folder and application access to their members. Explicit No Access always wins over a grant; administrator role checks still apply.",
+  const intro = hint(
+    "Groups give a set of people the same access to shared folders and apps, so you set it once instead of per person. An explicit No access always wins over a grant.",
   );
   const search = h("input", {
     class: "input users-search",

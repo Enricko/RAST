@@ -2914,3 +2914,34 @@ recommended option (a).
 | 8 | Grants after an uninstall | (a) Removed; a reinstall starts with none. (b) Kept, as group app rules are |
 | 9 | An account per lease | (a) Required (`userId`), so access loss and the activity log follow a person. (b) Optional, for an app's own background work |
 | 10 | The live check's two apps | (a) RAST AI and RAST Web on prod, granted for the check and taken back after, with the maintainer's OK. (b) Only on a run-local instance, seeded with this server's cached probe (its RAST runs outside `rast.service`, so the helper answers it no probe) |
+
+### 17.17 Follow-up: Install button
+
+The maintainer asked why "needs a package" leaves the installing to them.
+A video row now carries `install` beside `hint`: `{package, version}` for a
+package on a fixed list (the GStreamer plugin packages, `gstreamer1.0-libav`,
+the Intel and Mesa VA drivers, `libnvidia-encode-<major>` and
+`libnvidia-decode-<major>`), or `null`. A missing element whose plugin and
+driver files are present gets `null`: the page says "Not supported by this
+GPU". `GET /api/hardware` adds the distinct packages as top-level `install`.
+The stored probe stays compatible (`install` defaults to `null`, format 1);
+rows stored before the button show their hint until the next scan.
+
+`POST /api/hardware/install {package}` (administrators, CSRF) accepts only a
+package the current probe suggests: 404 `not_suggested` otherwise, 409
+`in_progress` while an install or a scan runs. It starts a job that runs apt
+in the unit `rast-component-hw-<package>` through the root helper (the
+server-components code, shared), then starts a Rescan. The script is built
+from validated tokens only. Before any install apt simulates it
+(`apt-get -s`) and the script refuses when a package would be removed.
+NVIDIA libraries add the §12 rule: the script finds the candidate whose
+upstream version equals the loaded kernel module's (`apt-cache madison`),
+simulates that exact version and refuses when the plan would upgrade,
+downgrade or remove any installed package ("apt would also change the NVIDIA
+driver; install it at a time the server can restart"). Only then does it
+install `<package>=<version>`. The check fails closed (only grep's "no
+match" goes on), apt's output is read with `printf`, the unit runs with
+`LC_ALL=C.UTF-8`, and the real install adds `--no-remove`, so a plan that
+changed while apt waited for the dpkg lock still removes nothing (and,
+without `--allow-downgrades`, downgrades nothing). The install claim is
+released when the job ends, never runs or panics.

@@ -17,6 +17,7 @@ use crate::{
     error::AppError,
     hardware::{
         grants::{self, valid_device_key},
+        install::{self, Refusal},
         lease_service::AdminDevice,
         leases::{EndReason, Lease},
         Rescan,
@@ -31,6 +32,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/hardware", get(get_hardware))
         .route("/api/hardware/rescan", post(rescan))
+        .route(
+            "/api/hardware/install",
+            post(install).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
         .route("/api/hardware/leases", get(list_leases))
         .route("/api/hardware/leases/{lease_id}", delete(end_lease))
         .route(
@@ -82,6 +87,41 @@ async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -
     )
     .await;
     Json(state.hardware.report().await).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallBody {
+    package: String,
+}
+
+/// POST /api/hardware/install `{package}`: installs a package the current
+/// probe suggests (a video row's `install`), as a job → `{jobId}`. 409
+/// `in_progress` while an install or a scan runs, 404 `not_suggested` for
+/// any other name. The CSRF token is checked by the protected router.
+async fn install(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    body: Bytes,
+) -> Response {
+    let Some(body) = parse_object::<InstallBody>(&body) else {
+        return AppError::bad_request("package is the name of a suggested package").into_response();
+    };
+    match install::start(&state, &admin.0, ip.as_string(), &body.package).await {
+        Ok(job_id) => Json(json!({ "jobId": job_id })).into_response(),
+        Err(Refusal::InProgress) => fail(
+            StatusCode::CONFLICT,
+            "in_progress",
+            "An install or a scan is running; try again when it is done.",
+        ),
+        Err(Refusal::NotSuggested) => fail(
+            StatusCode::NOT_FOUND,
+            "not_suggested",
+            "The last scan does not suggest this package.",
+        ),
+        Err(Refusal::Failed(error)) => error.into_response(),
+    }
 }
 
 /// An error answer in RAST's shape with a code of this API's own.

@@ -2,7 +2,7 @@
 // quota, password reset and session management.
 
 import { ApiError, apiErrorMessage } from "../../core/api";
-import { badge, card, pager, segmented, switchControl } from "../../core/components";
+import { badge, pager, switchControl } from "../../core/components";
 import { debounce, h } from "../../core/dom";
 import {
   bytesToGib,
@@ -53,6 +53,7 @@ import {
   type ShareRef,
 } from "./access-ui";
 import { renderGroupsView } from "./groups";
+import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 const DEFAULT_PER_PAGE = 25;
@@ -73,23 +74,13 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
   let disposed = false;
   let loadToken = 0;
 
-  const intro = h(
-    "div",
-    { class: "cp-intro" },
-    h("h2", { class: "cp-intro-title" }, "Your groups & access"),
-    h(
-      "p",
-      { class: "cp-intro-detail muted" },
-      "Read-only summary of the groups your account belongs to and the applications allowed for you.",
-    ),
-  );
-  const content = h("div", { class: "cp-grid" });
-  host.append(intro, content);
+  const content = h("div", { class: "syn-body" });
+  host.append(h("div", { class: "syn-page" }, content));
 
   async function load(): Promise<void> {
     const token = ++loadToken;
     content.replaceChildren(
-      h("div", { class: "loading-block cp-span-2" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading your groups…")),
+      h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading your groups…")),
     );
     try {
       const access = await ctx.api.get<EffectiveAccess>("/api/access/me", { page: 1, perPage: 25 });
@@ -97,66 +88,41 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
       const groups = access.groups ?? [];
       const apps = (access.apps ?? []).filter((app) => app.fallback !== "not-installed");
 
-      const groupBody: Array<Node> =
+      const groupBody: Array<Node> = [
+        hint("Groups give their members access to shared folders and apps. These are the groups you belong to; an administrator manages them."),
         groups.length > 0
-          ? [
-              h(
-                "div",
-                { class: "chip-row" },
-                ...groups.map((group) => h("span", { class: "chip" }, iconSvg("users", 13), group.name)),
-              ),
-            ]
-          : [h("div", { class: "muted small" }, "Your account is not a member of any group.")];
+          ? h(
+              "div",
+              { class: "chip-row" },
+              ...groups.map((group) => h("span", { class: "chip" }, iconSvg("users", 13), group.name)),
+            )
+          : emptyList("Your account is not a member of any group."),
+      ];
 
-      const appRows = h("tbody");
-      for (const app of apps) {
-        const statusEl = app.allowed
-          ? app.readOnly
-            ? badge("Read-only", "info")
-            : badge("Allowed", "ok")
-          : badge("Restricted", "neutral");
-        appRows.appendChild(
-          h(
-            "tr",
-            {},
-            h("td", {}, app.label || app.appId),
-            h("td", {}, statusEl),
-          ),
-        );
-      }
+      const appBody: Array<Node> = [
+        hint("Which apps you may open, and whether you can change things in them or only look."),
+        ...(apps.length > 0
+          ? apps.map((app) =>
+              valueRow(
+                app.label || app.appId,
+                app.allowed ? (app.readOnly ? badge("Read-only", "info") : badge("Allowed", "ok")) : badge("Restricted", "neutral"),
+              ),
+            )
+          : [emptyList("No application rules reported.")]),
+      ];
 
       content.replaceChildren(
-        card({
-          title: "Group memberships",
-          subtitle: groups.length === 0 ? "No groups" : `${groups.length} group${groups.length === 1 ? "" : "s"}`,
-          actions: badge("Read-only", "neutral"),
-          children: groupBody,
+        panelSection("Group memberships", groupBody, {
+          aside: h("span", { class: "small muted" }, groups.length === 0 ? "No groups" : `${groups.length} group${groups.length === 1 ? "" : "s"}`),
         }),
-        card({
-          title: "Application access",
-          subtitle: "Effective permissions for your account",
-          children: [
-            apps.length > 0
-              ? h(
-                  "div",
-                  { class: "table-wrap" },
-                  h(
-                    "table",
-                    { class: "table" },
-                    h("thead", {}, h("tr", {}, h("th", {}, "Application"), h("th", {}, "Access"))),
-                    appRows,
-                  ),
-                )
-              : h("div", { class: "muted small" }, "No application rules reported."),
-          ],
-        }),
+        panelSection("Application access", appBody),
       );
     } catch (error) {
       if (disposed || token !== loadToken) return;
       content.replaceChildren(
         h(
           "div",
-          { class: "error-state cp-span-2" },
+          { class: "error-state" },
           h("div", { class: "error-title" }, "Could not load your groups"),
           h("div", { class: "error-detail" }, apiErrorMessage(error)),
           h("button", { class: "btn btn-sm", type: "button", onClick: () => void load() }, "Retry"),
@@ -193,32 +159,20 @@ export async function renderUsersTab(tab: TabRenderContext): Promise<() => void>
   let switched = false;
 
   const content = h("div", { class: "users-groups-content" });
-  const control = segmented<"users" | "groups">({
-    items: [
-      { value: "users", label: "Users", icon: "users" },
-      { value: "groups", label: "Groups", icon: "share" },
+  const strip = tabStrip(
+    [
+      { id: "users", label: "Users" },
+      { id: "groups", label: "Groups" },
     ],
-    value: active,
-    ariaLabel: "Users and groups sections",
-    onChange: (value) => {
-      active = value;
+    active,
+    (id) => {
+      active = id as "users" | "groups";
+      strip.set(id);
+      ctx.saveState({ tab: "users", section: id });
       void switchView();
     },
-  });
-  const switchHint = h(
-    "div",
-    { class: "cp-subtabs-hint small muted" },
-    "Users: accounts, groups, direct overrides and effective access. Groups: shared-folder and application rules for their members.",
   );
-  host.append(
-    h(
-      "div",
-      { class: "cp-subtabs" },
-      h("div", { class: "cp-subtabs-row" }, control.el),
-      switchHint,
-    ),
-    content,
-  );
+  host.append(h("div", { class: "syn-page" }, strip.el, content));
 
   async function switchView(): Promise<void> {
     if (cleanup) {
@@ -279,15 +233,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
   host.replaceChildren();
   actions.replaceChildren();
 
-  const intro = h(
-    "div",
-    { class: "cp-intro" },
-    h("h2", { class: "cp-intro-title" }, "User accounts"),
-    h(
-      "p",
-      { class: "cp-intro-detail muted" },
-      "Create accounts, assign roles and quotas, reset passwords and revoke sessions. Disabling an account preserves its files.",
-    ),
+  const intro = hint(
+    "The people who can sign in to this server. Create accounts, set roles and storage limits, reset passwords and sign people out. Disabling an account keeps its files.",
   );
 
   const singleAdminBanner = h("div", { class: "banner banner-warn", hidden: true, role: "status" });
