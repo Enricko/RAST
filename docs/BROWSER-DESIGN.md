@@ -12,7 +12,8 @@ Status: phase 0, 2026-12-05. The spike is throwaway code on branch
 is the interface. Cells marked *pending* come from runs still to do.
 Section 1 holds the decisions; the rest is the evidence and the contract
 for later phases. Phase 1 (hardware detection) is planned in §15, phase 2
-(live GPU metrics) in §16.
+(live GPU metrics) in §16, phase 3 (hardware broker, host API 12, Control
+Panel → Hardware) in §17.
 
 ## 1. Decision summary
 
@@ -2086,3 +2087,790 @@ Where the code as built differs from §16.1-§16.17 (the code is the record):
 - **One thread until the drop.** `rast hardware metrics` is handled in
   `main()` before the async runtime exists; the capability drop refuses to
   run with more than one thread (§16.5).
+
+## 17. Phase 3 plan: hardware broker, host API 12, Control Panel → Hardware
+
+Status: plan, 2026-12-06, branch `feat/hardware-broker` (from main 61a34d1).
+Nothing is built yet; the maintainer sees the API shape (§17.3, written to be
+read on its own) before any code. Phase 3 lets app packages lease video
+encoders from a broker in RAST, lets administrators choose which apps may use
+which device and see what is in use (Control Panel → Hardware), and lets
+packages take WebSockets through RAST's checks. It adds host API 12, one table
+(schema 34), one helper level (`hardware` 3), no `rast.toml` key and no crate.
+
+### 17.1 Scope
+
+The plan's phase 3 is leases, grants and the page. §4 and §12 added the
+session launcher and the WebSocket pass-through to host API 12. This plan
+keeps the pass-through in phase 3 and moves the launcher to phase 4, together
+with the network rules of §9 that its browser unit needs:
+
+| Part | Phase | Host API | Why there |
+| --- | --- | --- | --- |
+| Capabilities (`GET /v1/hardware`), `video-encode` leases, the broker, slots per device | 3 | 12 | The plan's phase 3 |
+| Grants: which apps may use which device | 3 | admin API | The plan's phase 3 |
+| Control Panel → Hardware, with phase 1's Rescan button | 3 | — | §15.13 #1 |
+| WebSocket pass-through for paths a manifest declares | 3 | 12 | Needs only RAST; phase 4's window uses it from its first day |
+| Rescan beside leases (a skip list for the helper's probe) | 3 | — | §15.13 #9 |
+| Session launcher: helper op, browser and stream unit templates from RAST, the leased node bound into the stream unit, one session per account, revoke stops sessions, start and stop in the activity log | 4 | 13 | Its units run phase 4's programs (capture, encode, CDP relay); only with them can its tests run real work |
+| The browser unit's own netns (pasta with `--no-map-gw`), nftables deny list, own resolver, allow-listed `/run`, three users (§9, §14 "Session launcher details") | 4, in the launcher's first commit | 13 | Chromium starts only inside these rules, so they arrive in the same release as the launcher |
+| `render` leases | when GPU drawing returns (§1, §5) | later | The MVP draws in software |
+
+Why this split:
+
+- **Every release is safe.** A launcher reaches the server's loopback and
+  private ranges through Chromium unless the deny list exists. Shipping the
+  launcher and the deny list together in phase 4 keeps that true; phase 5
+  keeps the security review, parity (§13) and the move away from RAST Web.
+- **Versions only add.** Phase 3 deploys like every change, so prod answers
+  `hostApi: 12` from then on. The launcher's routes arrive as 13 with phase 4.
+  §1, §4 and §12 are updated to "12 + 13" once the maintainer decides
+  (§17.16 #1).
+- **A lease in phase 3 is a reservation.** It holds room on a device and
+  tells the package which API and GStreamer element to use. The device itself
+  reaches a process only in phase 4, when the launcher binds the leased node
+  into the session's stream unit (§17.5).
+
+Rough size: phase 3 is about 2,500–3,000 lines of Rust with tests and
+1,000–1,200 lines of TypeScript, in 14 tasks (§17.12). Phase 4 then adds about
+2,500 lines in RAST for the launcher, besides the `rast-browser` package. The
+alternative, the launcher with its deny list in phase 3, makes phase 3 about
+twice as large and tests its units with placeholder programs until phase 4.
+
+### 17.2 Decisions
+
+| Question | Decision |
+| --- | --- |
+| Host API version | 12: `/v1/hardware`, leases and the WebSocket pass-through. `/v1/info` answers `hostApi: 12`; routes and answers of 1–11 stay as they are. The manifest's `app.server.hostApi` stays 1 (`HOST_API_VERSIONS`): it names the contract a server speaks, and a package reads `/v1/info` to learn which routes exist |
+| Who holds a lease | The app package (app id and package id of the running server) for one account (`userId`, required). Sessions arrive with 13; a session then takes the lease ids it uses |
+| How long a lease lives | Until the app's `DELETE`; the app's server stops or restarts (its pid changes); RAST stops; the grant is taken back; the account loses the app, is deactivated or deleted; the device leaves or becomes unavailable; an administrator ends it. Without heartbeats: the server's own lifetime bounds a lease, and limits bound a leaky server |
+| Where leases live | In memory, in `Hardware`. A RAST restart restarts every package server (`BindsTo`), so leases start fresh with them |
+| What a lease answers | The plan's `{leaseId, api, device}`, plus `codec`, `element`, size, `slots`. `device` is `{id, kind, vendor, label}`: `gpu0` (Resource Monitor's ids), `video11` or `cpu`. Node paths, PCI addresses and driver versions stay with RAST: package servers keep `PrivateDevices`, and in 13 the launcher looks the node up in RAST's own lease table by lease id |
+| `api` values | `nvenc`, `vaapi`, `v4l2`, `software`, the values `video::Api` has sent in `/api/hardware` since phase 1. The plan's `v4l2m2m` names the same encoder; `v4l2` keeps one vocabulary across both APIs and is exact, since only memory-to-memory nodes are ever tested for encode. Docs say "V4L2 memory-to-memory" |
+| Broker order | API rank (NVENC, VA-API, V4L2, software; §11), then the least used share of slots, then awake before asleep, then live encoder load, then id (§17.6) |
+| Slots | Per device, in 1080p60 encodes: a lease costs ⌈width × height × fps ÷ (1920 × 1080 × 60)⌉, at least 1. Defaults by API: NVENC 4, VA-API 4, V4L2 1, software max(1, ⌊cores ÷ 4⌋) (§11). Administrators set 0–32 per device in the page (DB setting `hardware.slots`); no table of cards |
+| Another program on the GPU | A GPU whose live encoder load is 90 % or more (Resource Monitor's sample, at most two intervals old) counts as full |
+| Software fallback | When the request allows it (`software`, default true) and the app may use the CPU, software is an ordinary answer with `api: "software"`. Otherwise the answer is 409 `full` or `no_encoder` |
+| Grants | Per app and device in `app_grants` (migration 0034), bound to app id and package id; none by default; the CPU is a device too. Removed when the package is uninstalled. `PRIVILEGED_HOST_APPS` (compile-time, command routes) stays as it is and is unrelated |
+| Taking a grant back | In the same request: the row goes, the app's leases on that device end, events and activity log follow. In 13 the sessions holding them stop too |
+| Rescan beside leases | The probe skips devices that have leases; they keep their earlier results (helper `hardware` 3, a checked skip list). With an older helper, a Rescan while leases exist answers 409 `in_use` |
+| GPU sleep | Leasing opens no device and calls no NVML; the broker reads the GPU sampler's cache. A lease alone keeps no GPU awake (§17.8) |
+| WebSocket pass-through | Only for paths the signed manifest lists (`app.server.webSockets`). Checked like `src/api/terminal.rs`: same-origin `Origin`, the CSRF token in a first message RAST keeps, the session and access re-checked every 60 s and at once on `access.changed` and `session.changed` |
+| Administrator API | Under `/api/hardware/…`: leases, slots, grants; administrators only, CSRF on changes |
+| Events | `hardware.leases`, `hardware.grants` (administrators). `hardware.changed` and `terminal.changed` join `KNOWN_EVENTS` |
+| The page | Control Panel → Hardware, group System, administrators only; tiles in Mail's style, details on pages of their own |
+| Settings | DB settings managed in the page; no `rast.toml` key |
+| Crates | No new crate. `tokio-tungstenite` (already in `Cargo.lock` through axum's `ws`, 0.29) becomes a direct dependency for RAST's side of the pass-through toward the app |
+
+### 17.3 API shape
+
+This is the contract for phase 3. The rest of §17 says how RAST builds it.
+
+**Terms**
+
+- *Device*: something that encodes video: a GPU (`kind: "gpu"`), a V4L2
+  memory-to-memory encoder (`"v4l2"`), or the CPU (`"cpu"`, software
+  encoding). Packages know a device by its `id`: `gpu0`, `gpu1`, … (the ids
+  Resource Monitor shows, in PCI address order), the node name (`video11`),
+  or `cpu`. Administrators also see its `key`: the PCI address of a GPU
+  (`0000:01:00.0`), the node name, or `cpu`.
+- *Grant*: an administrator allowed an app package to use a device. Apps
+  start with none.
+- *Lease*: an app holds room on a device for one account's work.
+- *Slots*: how many 1080p60 encodes a device takes at once: 4 for a GPU, 1
+  for a V4L2 encoder, a quarter of the CPU's cores (at least 1) for
+  software, until an administrator sets another number. A lease costs
+  ⌈width × height × fps ÷ (1920 × 1080 × 60)⌉ slots, at least 1.
+
+Errors use RAST's shape, `{"error": {"code": "…", "message": "…"}}`.
+Messages are for people; programs branch on `code`. Times are Unix
+milliseconds.
+
+#### Package routes (host API 12, over `host.sock`)
+
+Who: an app package's server, as for every host API route (the peer is the
+app's own user, and the request carries `Authorization: Bearer
+<RAST_APP_TOKEN>`).
+
+**`GET /v1/info`**: as before, with `"hostApi": 12`.
+
+**`GET /v1/hardware`**: what this app may use. Every app may ask; without a
+grant the list is empty.
+
+```json
+{
+  "granted": true,
+  "kinds": ["video-encode"],
+  "limits": { "maxWidth": 4096, "maxHeight": 4096, "maxFps": 60, "leasesPerAccount": 2, "leasesPerApp": 32 },
+  "probe": { "state": "done", "scannedAt": 1796529600000 },
+  "devices": [
+    {
+      "id": "gpu0", "kind": "gpu", "vendor": "intel", "label": "Intel GPU", "state": "awake",
+      "encode": [
+        { "api": "vaapi", "codec": "h264", "element": "vah264enc" },
+        { "api": "vaapi", "codec": "hevc", "element": "vah265enc" }
+      ],
+      "slots": 4, "free": 3
+    },
+    {
+      "id": "cpu", "kind": "cpu", "vendor": null, "label": "CPU", "state": null,
+      "encode": [ { "api": "software", "codec": "h264", "element": "x264enc" } ],
+      "slots": 1, "free": 1
+    }
+  ]
+}
+```
+
+- `devices` lists the devices granted to this app, including those that
+  confirmed nothing (`encode: []`).
+- `label` is vendor level ("Intel GPU", "NVIDIA GPU", numbered when a vendor
+  repeats; "Video encoder"; "CPU"), as Resource Monitor shows accounts that
+  are not administrators.
+- `state` is Resource Monitor's (`awake`, `idle`, `asleep`, `unavailable`,
+  `waiting`); null for V4L2 and the CPU.
+- `free`: slots no app holds now.
+- `probe.state` is phase 1's (`waiting`, `done`, `helper-off`,
+  `helper-old`, `no-tool`, `failed`).
+- The answer holds no PCI address, node path, driver or library version,
+  hint, or other app's name.
+
+**`POST /v1/hardware/leases`**: lease an encoder.
+
+```json
+{ "kind": "video-encode", "userId": 7, "codec": "h264", "width": 1920, "height": 1080, "fps": 60, "software": true }
+```
+
+| Field | Rule |
+| --- | --- |
+| `kind` | `video-encode` (`render` is reserved, §17.16 #2) |
+| `userId` | the account the work is for: active, and allowed to open this app now |
+| `codec` | `h264`, `hevc` or `av1` |
+| `width`, `height` | even integers, 16–4096 |
+| `fps` | integer, 1–60 |
+| `software` | optional, default `true`: a software encoder is an acceptable answer |
+
+Any other field: 400. RAST picks the device among those granted to the app
+that confirmed the codec and have room: the best API first (NVENC, VA-API,
+V4L2, software), then the least used device, an awake GPU before a sleeping
+one; software only when `software` allows it (§17.6). Answer, 200:
+
+```json
+{
+  "leaseId": "hl_q8KX2m4TfJ1vZ7bNc0rW5a",
+  "kind": "video-encode", "userId": 7,
+  "api": "vaapi", "codec": "h264", "element": "vah264enc",
+  "device": { "id": "gpu0", "kind": "gpu", "vendor": "intel", "label": "Intel GPU" },
+  "width": 1920, "height": 1080, "fps": 60, "slots": 1,
+  "startedAt": 1796529600000
+}
+```
+
+- `api`: `nvenc`, `vaapi`, `v4l2` (V4L2 memory-to-memory) or `software`.
+- `element`: the GStreamer encoder the probe confirmed on that device. A
+  unit that sees only that device finds it under this name (§15.5).
+- `leaseId`: opaque, at most 64 characters. RAST answers about a lease only
+  to the app holding it.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `bad_request` | a field is missing, unknown or out of range |
+| 400 | `unsupported_kind` | `kind` is `render` or any other kind |
+| 403 | `not_granted` | the app may use no device ("an administrator allows apps to use encoders in Control Panel → Hardware") |
+| 403 | `no_access` | the account is inactive or may not open this app |
+| 404 | `unknown_user` | no such account |
+| 409 | `no_encoder` | none of the app's devices confirmed this codec (with `software: false`, the CPU is left out) |
+| 409 | `full` | every device that can do it is full: its slots are taken, or another program keeps its encoder 90 % busy |
+| 409 | `too_many_leases` | the app holds 32 leases, or 2 for this account |
+| 503 | `hardware_pending` | RAST has no probe result yet (first start, or new drivers); `error.retryAfterSecs` is 30 |
+
+**`GET /v1/hardware/leases?since=<revision>&waitSecs=<0-60>`**: this app's
+leases, and those RAST ended. Both parameters are optional. When `since`
+equals the current revision, the answer waits up to `waitSecs` (default 0)
+for a change.
+
+```json
+{
+  "revision": 15,
+  "leases": [ { "leaseId": "hl_q8KX2m4TfJ1vZ7bNc0rW5a", "kind": "video-encode", "…": "as the POST answers" } ],
+  "ended": [ { "leaseId": "hl_Zp3…", "reason": "revoked", "endedAt": 1796529660000 } ]
+}
+```
+
+- `ended`: the app's leases that ended in the last 10 minutes, newest first,
+  at most 64. `reason` is `released` (the app's `DELETE`), `revoked` (the
+  grant was taken back), `ended-by-admin`, `access-lost` (the account),
+  `device-gone` or `server-stopped`.
+- `revision` counts changes to this app's leases.
+- 400 `bad_request` for a `waitSecs` outside 0–60 or a `since` that is not
+  an integer.
+
+**`DELETE /v1/hardware/leases/{leaseId}`**: end a lease. 200
+`{"ended": true}`; when RAST ended it already in the last 10 minutes, 200
+`{"ended": false, "reason": "revoked"}`; otherwise 404 `unknown_lease`
+(another app's lease reads the same as none).
+
+#### WebSocket pass-through (host API 12)
+
+Who: an account signed in to RAST that may open the app, from the RAST page.
+The app declares the paths in its signed manifest:
+
+```json
+"server": {
+  "executable": "bin/rast-browser", "hostApi": 1,
+  "apiPrefix": "/api/browser", "eventPrefix": "browser.",
+  "webSockets": ["/api/browser/ws"]
+}
+```
+
+`webSockets` holds 1–4 exact paths below `apiPrefix`, each 1–4 segments of
+lower-case letters, digits, `.`, `_` and `-` (≤ 64 characters each). RASTs
+without host API 12 refuse the field (the manifest's `deny_unknown_fields`);
+a package using it sets `minRastVersion` to the first RAST with 12. A
+WebSocket request to any other path goes through the plain proxy as today:
+RAST drops `Upgrade`, and the app sees an ordinary `GET`.
+
+**Opening.** The page opens `wss://<RAST>/api/browser/ws`, with no query
+string and no subprotocol. Before upgrading, RAST runs the sign-in and access
+layers of every `/api/` route, then checks that `Origin` is the RAST page
+(`same_origin`, as for terminals), that the path has no query string, that
+the app's server runs, and the socket limits.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 101 | — | upgraded |
+| 400 | `bad_request` | a query string |
+| 401 | `unauthorized` | not signed in |
+| 403 | `forbidden` | another site's `Origin`, or the account may not open the app |
+| 429 | `too_many_sockets` | 8 open for this account and app, or 64 for the app |
+| 503 | `unavailable` | the app's server is not running |
+
+**First message.** Within 10 s the page sends one text message:
+
+```json
+{ "type": "rast.start", "csrf": "<the session's CSRF token>" }
+```
+
+RAST checks it and keeps it: the app never receives it. RAST then connects to
+the app and sends `{"type": "rast.ready"}`. From then on every message passes
+unchanged in both directions, text as text and binary as binary. Before
+`rast.ready`, RAST may send `{"type": "rast.error", "code": "…", "message":
+"…"}` and close.
+
+| Close code (from RAST) | When |
+| --- | --- |
+| 1009 | a message over its limit |
+| 1011 | the app's server is unreachable, or took no WebSocket within 10 s |
+| 4401 | the session ended (signed out, expired, revoked): checked every 60 s and at once on `session.changed` |
+| 4403 | the CSRF token was wrong, or the account lost the app: checked every 60 s and at once on `access.changed` |
+| 4408 | no `rast.start` within 10 s |
+
+Close frames from either end pass through with their code and reason. When
+RAST closes with 4401 or 4403, the app's side gets the same code.
+
+**What the app sees.** On `app.sock`, after RAST checked the socket's
+owner: `GET /api/browser/ws` with `Upgrade: websocket`, `Host: rast-app`,
+`X-Rast-Token`, `X-Rast-User` (`{id, username, displayName, role, admin}`)
+and `X-Rast-Client-Ip`. Cookies, `Authorization`, `Origin` and any
+`X-Rast-*` the browser sent stay with RAST. The app checks `X-Rast-Token` as
+for every request and answers 101 within 10 s.
+
+**Limits.** Browser → app 1 MiB per message, app → browser 8 MiB. RAST keeps
+at most 16 messages in flight each way, so a slow side slows the other and the
+app sees its own send queue grow (§6). RAST pings both sides every 30 s
+(Cloudflare Tunnel closes idle sockets) and closes both after 90 s without an
+answer.
+
+#### Administrator routes (the RAST page)
+
+Administrators only; other accounts get 403. Changes need the CSRF token and
+pass the Origin check (the protected router's middleware).
+
+**`GET /api/hardware`**: phase 1's report. `video[]` rows that a Rescan kept
+carry `"kept": true`, and `probe.kept` counts them.
+
+**`POST /api/hardware/rescan`**: phase 1's, and devices with leases are
+skipped (they keep their results; `probe.skipping` lists their keys while the
+scan runs). With a helper older than `hardware` 3 while leases exist: 409
+`in_use` ("2 encoders are in use. Restart rast-terminal.service to rescan
+around them, or end them first").
+
+**`GET /api/hardware/leases`**: devices with their slots and use, and every
+lease.
+
+```json
+{
+  "revision": 41,
+  "devices": [
+    {
+      "key": "0000:00:02.0", "id": "gpu0", "kind": "gpu", "vendor": "intel", "label": "UHD Graphics 630",
+      "apis": ["vaapi"], "codecs": ["h264", "hevc"], "available": true, "message": null,
+      "state": "awake", "encoderPercent": 6.0,
+      "slots": 4, "slotsDefault": 4, "used": 1, "apps": 1
+    },
+    {
+      "key": "0000:01:00.0", "id": "gpu1", "kind": "gpu", "vendor": "nvidia", "label": "GeForce GTX 1660 Ti",
+      "apis": [], "codecs": [], "available": true,
+      "message": "Install libnvidia-encode-595 at 595.112.07, the loaded driver's version (Debian/Ubuntu name). …",
+      "state": "asleep", "encoderPercent": null,
+      "slots": 4, "slotsDefault": 4, "used": 0, "apps": 0
+    },
+    {
+      "key": "cpu", "id": "cpu", "kind": "cpu", "vendor": null, "label": "CPU · 6 cores",
+      "apis": ["software"], "codecs": ["h264"], "available": true, "message": null,
+      "state": null, "encoderPercent": null,
+      "slots": 1, "slotsDefault": 1, "used": 0, "apps": 1
+    }
+  ],
+  "leases": [
+    {
+      "leaseId": "hl_q8KX2m4TfJ1vZ7bNc0rW5a",
+      "app": { "id": "browser", "name": "RAST Browser" },
+      "user": { "id": 7, "username": "maya", "displayName": "Maya" },
+      "kind": "video-encode", "codec": "h264", "width": 1920, "height": 1080, "fps": 60,
+      "api": "vaapi", "element": "vah264enc", "device": "0000:00:02.0", "slots": 1,
+      "startedAt": 1796529600000
+    }
+  ]
+}
+```
+
+`codecs`: the codecs the device confirmed for encode. `message`: why it
+encodes nothing (phase 1's problem or hint). `apps`: how many apps may use
+it. A lease's `device` here is the device's `key`; `label` is the model.
+
+**`DELETE /api/hardware/leases/{leaseId}`**: 200 `{"ended": true}`, or 404
+`unknown_lease`. The app reads the reason `ended-by-admin`.
+
+**`PUT /api/hardware/devices/{key}/slots`** with `{"slots": 1}` (0–32; 0
+leases nothing there) or `{"slots": null}` (the default): 200 with the device
+as `GET /api/hardware/leases` shows it. Running leases stay; new ones wait
+for room. 400 `bad_request`, 404 `unknown_device`.
+
+**`GET /api/hardware/grants`**:
+
+```json
+{
+  "devices": [
+    { "key": "0000:00:02.0", "id": "gpu0", "kind": "gpu", "label": "UHD Graphics 630", "present": true },
+    { "key": "0000:01:00.0", "id": "gpu1", "kind": "gpu", "label": "GeForce GTX 1660 Ti", "present": true },
+    { "key": "cpu", "id": "cpu", "kind": "cpu", "label": "CPU · 6 cores", "present": true }
+  ],
+  "apps": [
+    { "appId": "browser", "packageId": "rast-browser", "name": "RAST Browser", "running": true,
+      "devices": ["0000:00:02.0", "cpu"], "leases": 1 }
+  ]
+}
+```
+
+`apps` lists installed app packages that have a server program. A grant for
+a device that left stays listed, with `present: false`.
+
+**`PUT /api/hardware/grants/{appId}/{key}`** with `{"allowed": true}` or
+`{"allowed": false}`: 200 `{"appId": "browser", "key": "cpu", "allowed":
+false, "endedLeases": 1}`. Taking a grant back ends the app's leases on that
+device in the same request. 400 `bad_request`; 404 `unknown_app` (no
+installed app package with a server has that id); 404 `unknown_device`
+(only with `allowed: true`).
+
+#### Events (administrators' open pages)
+
+| Kind | Data | When |
+| --- | --- | --- |
+| `hardware.leases` | `{revision, used}` | a lease starts or ends, or slots change; at most one per second |
+| `hardware.grants` | `{appId}` | a grant changes, or a package with grants is uninstalled |
+| `hardware.changed` | `{scanning}` | phase 1's, now also in `KNOWN_EVENTS` |
+
+Packages learn about ended leases from `GET /v1/hardware/leases` (it waits
+up to 60 s).
+
+#### Activity log
+
+| Action | Actor | Object | Detail, for example |
+| --- | --- | --- | --- |
+| `hardware.grant` | the administrator | the app | "UHD Graphics 630 (0000:00:02.0)" |
+| `hardware.revoke` | the administrator, or whoever uninstalled the package | the app | "CPU; 1 lease ended" |
+| `hardware.slots` | the administrator | the device key | "UHD Graphics 630: 4 → 1" |
+| `hardware.lease.start` | the account (`userId`) | the app | "H.264 1920×1080 at 60 fps on UHD Graphics 630 (vaapi)". A refusal is the same action with result `failure` and its code, at most one per app, account and code per minute |
+| `hardware.lease.end` | the account; the administrator for `revoked` and `ended-by-admin` | the app | "revoked after 12 min"; a clean RAST stop records `rast-stopped` for open leases |
+| `hardware.rescan` | the administrator | the server | phase 1's, plus the devices skipped |
+
+No entry holds a URL, a WebSocket message or a page title.
+
+#### The `hostApi` 12 note for `docs/APP-PACKAGES.md`
+
+> `hostApi` 12 adds video encoders and WebSockets. `GET /v1/hardware` lists
+> the devices an administrator allowed the app to use (Control Panel →
+> Hardware) and what each encodes. `POST /v1/hardware/leases` with `{kind:
+> "video-encode", userId, codec, width, height, fps, software?}` leases an
+> encoder for one account's work and answers `{leaseId, api, element,
+> device, …}`, where `api` is `nvenc`, `vaapi`, `v4l2` (V4L2
+> memory-to-memory) or `software`; RAST picks the device and answers 409
+> `full` when every fitting device is in use. `DELETE
+> /v1/hardware/leases/{leaseId}` ends a lease, and `GET /v1/hardware/leases`
+> tells which leases RAST ended and why. A lease reserves room on the device;
+> the app's own server keeps running without device access. Paths listed in
+> `app.server.webSockets` take WebSocket connections from the RAST page,
+> checked like RAST's terminals: the page's first message carries the CSRF
+> token, which RAST keeps, and the account arrives in `X-Rast-User`.
+
+### 17.4 Module layout
+
+| File | Does | Runs in |
+| --- | --- | --- |
+| `migrations/0034_app_grants.sql` | The `app_grants` table (§17.7) | — |
+| `src/hardware/grants.rs` | Grant rows; the `hardware.slots` setting | `rast.service` |
+| `src/hardware/broker.rs` | Pure: request checks, cost, device views, order, choice, refusals, default slots | `rast.service` |
+| `src/hardware/leases.rs` | The lease table: limits, ends and reasons, the ended list, revisions and waiters | `rast.service` |
+| `src/hardware/mod.rs` | `Hardware` holds the leases; device views from the inventory, the probe and the GPU sampler; the broker task (events, 60 s sweep); Rescan's skip list and kept results | `rast.service` |
+| `src/hardware/probe.rs`, `src/hardware/video.rs` | The skip list in the helper's plan | the helper |
+| `src/terminal/{mod,helper,unit}.rs` | `Probe { skip }`, `HARDWARE_VERSION` 3, the status line | the helper, CLI |
+| `src/apphost/host_hardware.rs` | The host API 12 routes | `rast.service` |
+| `src/apphost/host_api.rs` | `hostApi: 12`, the module's rows marked *12*, routes merged | `rast.service` |
+| `src/apphost/ws.rs` | The WebSocket pass-through | `rast.service` |
+| `src/apphost/proxy.rs` | `to_app` hands declared upgrades to `ws.rs`; everything else as before | `rast.service` |
+| `src/apphost/mod.rs` | Socket counts; a stopped server or a new pid ends the app's leases | `rast.service` |
+| `src/packages/manifest.rs`, `docs/rast-package.schema.json` | `app.server.webSockets` | — |
+| `src/packages/service.rs` | Uninstall removes the app's grants | `rast.service` |
+| `src/api/hardware.rs` | The administrator routes | `rast.service` |
+| `src/access/mod.rs` | `event_app`: `hardware.*` → `controlpanel` | `rast.service` |
+| `frontend/src/apps/controlpanel/hardware-view.ts` | Pure view helpers: tile text, lease lines, grant switches, parsing | browser |
+| `frontend/src/apps/controlpanel/hardware.ts`, `hardware.css` | The page | browser |
+| `frontend/src/apps/controlpanel/index.ts` | Tab, group, search entries | browser |
+| `frontend/src/core/sse.ts`, `frontend/src/core/types.ts` | Events, types | browser |
+
+The broker takes its inputs as values, so its tests run on phase 1's
+fixtures (`nvidia`, `amd`, `intel-igpu`, `intel-xe`, `rpi-v4l2`, `no-gpu`)
+with their `probe.json` outcomes. GPU ids come from the function that gives
+Resource Monitor its ids (`monitor::gpu::candidates`, made `pub(crate)`), so
+`gpu1` means the same card in both places.
+
+### 17.5 Leases
+
+- `Lease {id, app_id, package_id, server_pid, user_id, kind, codec, width,
+  height, fps, api, element, device_key, slots, started_at}`. The id is
+  `hl_` and 22 base64url characters (128 random bits) from RAST's token
+  generator.
+- The table is a `BTreeMap` behind a mutex in `Hardware`, with per app an
+  ended list (10 minutes, 64 entries) and a revision behind a
+  `tokio::sync::watch`. At most 4 requests per app wait on it; a fifth
+  answers at once.
+- Choosing and inserting happen under the one mutex, so two requests never
+  take the same last slot.
+
+| A lease ends when | Where RAST notices |
+| --- | --- |
+| The app sends `DELETE` | the host route |
+| An administrator takes the grant back, or ends the lease | the administrator route, in the same request |
+| The app's server stops, or its pid changes (systemd restarted it) | `supervise`'s status update in `apphost/mod.rs`, and `AppHost::sync` when it removes the app |
+| The account is deactivated, deleted or loses the app | the broker task, at once on `access.changed` and `user.changed`, and every 60 s (as `sandbox::spawn_access_sweeper`), through `access::app_access` |
+| The device leaves the inventory, becomes unavailable (a driver mismatch) or confirms the codec no more | after each inventory read or scan merge, and when the sampler reports `unavailable` |
+| RAST stops | the graceful shutdown records `rast-stopped` |
+
+**In host API 13** (phase 4), a session names its lease ids when it starts.
+The launcher reads each lease's device from RAST's own table and binds that
+node into the stream unit (`DeviceAllow`; NVIDIA adds `nvidiactl`,
+`nvidia<minor>` and `nvidia-uvm`) with `RAST_VIDEO_ELEMENT` set. A session's
+end ends its leases; a lease's end stops its session. The stream unit opens
+the encoder only while it encodes (the window is visible), so a hidden
+session keeps its lease and its GPU sleeps.
+
+### 17.6 The broker
+
+`broker::choose(&Request, &[DeviceView], &[Lease]) -> Result<Choice,
+Refusal>` is pure. `DeviceView`s are built per request from:
+
+- the inventory: GPUs Resource Monitor lists (drivers `nvidia`, `amdgpu`,
+  `i915`, `xe`), V4L2 memory-to-memory nodes, the CPU's core count;
+- the probe's `video[]`: confirmed `encode` rows give `api`, `codec` and
+  `element` per device;
+- the GPU sampler (`state.monitor.gpu().gpus()`): `state` and
+  `encoderPercent`, from its cache (no I/O);
+- the app's grants and the slot settings.
+
+Steps:
+
+1. **Check the request** (fields, ranges) and the account (exists, active,
+   `access::app_access` allows the app). The app's limits: 32 leases, 2 per
+   account.
+2. **Candidates:** devices the app may use whose probe confirmed `encode`
+   of the codec; a GPU must be `available` (a render node, no driver
+   mismatch) and not `unavailable` in the sampler. The CPU only with
+   `software: true`. None → `no_encoder` (or `not_granted` when the app has
+   no grant at all).
+3. **Room:** `used + cost ≤ slots`, and a GPU's live `encoderPercent` below
+   90 (null, `idle` and `asleep` read as 0). None left → `full`.
+4. **Order:** API rank (NVENC 0, VA-API 1, V4L2 2, software 3), then
+   `used ÷ slots` (least used first), then `awake`/`idle` before `asleep` (a
+   sleeping GPU is woken only when an awake one of the same rank is
+   fuller), then live encoder load, then id. The first wins.
+
+Sizes and frame rates: the probe tests 1280×720 at 30 fps, and per-device
+limits are unknown, so every confirmed device is taken to encode up to
+4096×4096 at 60 fps. Cards whose driver caps encode sessions below their
+slots: the administrator lowers the slots; phase 4's stream unit reports an
+encoder that refuses to open, and its window falls back to the next lease.
+
+On this server today (§15.11: NVENC unconfirmed, VA-API on the Intel GPU,
+x264 on the CPU, 6 cores), with both devices granted: H.264 1080p60 leases 1–4
+go to `gpu0` (vaapi), the fifth to `cpu` (software), the sixth is refused
+`full`; AV1 is refused `no_encoder`.
+
+### 17.7 Grants
+
+```sql
+-- What an administrator allowed an app package to use (Control Panel →
+-- Hardware). `permission` is `hardware:<device key>`: `hardware:0000:00:02.0`,
+-- `hardware:video11`, `hardware:cpu`. Phase 4 adds the session launcher's.
+-- Rows belong to the package that was installed then (`package_id`).
+CREATE TABLE app_grants (
+    app_id     TEXT    NOT NULL,
+    package_id TEXT    NOT NULL,
+    permission TEXT    NOT NULL,
+    granted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    granted_at INTEGER NOT NULL,
+    PRIMARY KEY (app_id, permission)
+);
+```
+
+- A row applies only while the running app comes from `package_id`, as
+  `PRIVILEGED_HOST_APPS` binds RAST AI by app and package id.
+- A `permission` column, not a device column: phase 4's launcher grant
+  (`sessions`) goes in the same table and the same page.
+- `PackageService::uninstall` deletes the app's rows when no version of the
+  package is left, records `hardware.revoke` and publishes `hardware.grants`.
+  Package management can be granted to groups, so a reinstall starts with
+  no grant.
+- Lease requests read the app's rows with one indexed query; nothing is
+  cached, so a change takes effect at the next request.
+- Schema 34: `deploy-build.sh` backs up the database before the migration,
+  and a rollback restores that backup first.
+
+### 17.8 Rescan, GPU sleep and leases
+
+**Rescan (§15.13 #9).** Test encodes on a device that encodes for a session
+would disturb it, and on a card with a session cap they could fail and
+report the device wrongly. So:
+
+- The helper's probe takes an optional skip list:
+  `{"op":"hardware","action":{"do":"probe","skip":["0000:00:02.0","video11"]}}`.
+  `HardwareAction::Probe { skip }` with `#[serde(default)]`, so `{"do":
+  "probe"}` parses as before. Each entry is a checked string, a PCI address
+  (`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`) or a V4L2 node name
+  (`^video[0-9]{1,3}$`), at most 16. The helper drops those devices' tests
+  from the plan it builds from its own sysfs read; an entry it does not know
+  changes nothing. `deny_unknown_fields` stays.
+- `HARDWARE_VERSION` 3 with `HARDWARE_PROBE_SKIP_SINCE` 3. RAST sends `skip`
+  only to a helper at 3 or later. `rast terminal status` adds "rescans
+  around devices in use".
+- RAST keeps the earlier `video[]` rows of skipped devices (`kept: true`) and
+  stores the probe with `partial: true`; the next start then probes fully
+  even with the same fingerprint (no leases exist then).
+- The CPU's tests always run (two short runs at `CPUWeight=20`).
+- Leases go on during a scan, from the last results. A device leased after
+  the scan started may see one test encode next to its session for about a
+  second.
+- The first probe after a start without a cached result (new drivers)
+  answers leases with 503 `hardware_pending`. With a cached probe, leases
+  are served from the first second.
+
+**GPU sleep.** The 30 s rest rule of §16.4 stays the only reader of GPU
+state. The broker reads the sampler's cache, never NVML or sysfs, and a lease
+opens no device. A GPU wakes when phase 4's stream unit encodes on it and
+rests again when the encode stops, lease or not. The order of §17.6 prefers
+an awake GPU over a sleeping one of the same rank and use.
+
+### 17.9 WebSocket pass-through
+
+- **Where.** `to_app` in `proxy.rs` checks first whether the request is a
+  WebSocket upgrade (`GET`, `Upgrade: websocket`, `Sec-WebSocket-Key`) for
+  one of the app's `webSockets` paths, and hands it to `ws::relay`.
+  Everything else is unchanged: `HOP_BY_HOP` still drops `Upgrade` and
+  `Connection`, and hyper's client keeps HTTP/1 without upgrades.
+- **Before the upgrade:** `require_auth` and `enforce_app_policy` (the
+  protected router's layers), `may_open` (as for HTTP), `same_origin` (moved
+  from `api/terminal.rs` to a shared place), no query string, the server
+  running, the socket counts (RAII guards in `AppHost`, per app and per
+  account). Window sessions of host API 8 reach only File Station, Mail,
+  Resource Monitor or Activity Logs, so they reach no package's socket.
+- **The browser's side:** axum's `WebSocketUpgrade` with
+  `max_message_size(1 MiB)`; the first message within 10 s,
+  `csrf::verify_token` against the session.
+- **The app's side:** `connect(app)` as for HTTP (the socket's owner is
+  checked before a byte is written), then
+  `tokio_tungstenite::client_async_with_config` over the Unix stream with
+  the identity headers, `max_message_size` 8 MiB, a 10 s timeout.
+- **While open:** two pumps with bounded channels (16 messages each way), a
+  60 s ticker, and a subscription to the event bus filtered to the account
+  (`access.changed`, `session.changed`) and the app (`package.changed`). A
+  re-check reads the session row (not revoked or expired, the account
+  active; read only, as `still_admin` without the role), `may_open`, and
+  that `state.apps.get(app_id)` is still the same `Arc<App>`.
+- **Logs:** a tracing line at open and close with app id, account id, close
+  code and seconds. Message bodies are never logged; the path is the
+  declared one and carries no query.
+
+### 17.10 Control Panel → Hardware
+
+Calm and NAS-style, built from Mail's tiles (`mail.ts`: icon, label, value,
+state, one action) and the panel helpers in `panel.ts`.
+
+- **Place:** tab `hardware`, label "Hardware", icon `gpu`, `adminOnly:
+  true`, in group System after Storage: `["storage", "hardware",
+  "components", "update", "settings"]`. Search entries: the page ("hardware
+  gpu graphics video encoder nvenc vaapi v4l2 codec h264 hevc av1 devices
+  rescan"), In use ("in use encoders leases end"), Apps ("apps allowed
+  permission grant devices gpu cpu").
+- **Overview**, the tab's first page:
+  - the header's action slot: **Rescan**, with a muted "Checked 5 min ago"
+    or "Checking…". A 409 `in_use` opens a dialog inside the window with
+    **Show in use** and **Close**;
+  - one tile per device: the model, the value "Load 12 % · 1 of 4 in use",
+    "Idle · 4 free", "Asleep · 4 free" or "Needs a driver package", action
+    **Details**;
+  - tile **In use**: "1 encoder in use" or "All free", action **View**;
+  - tile **Apps**: "1 app allowed" or "Choose apps", action **Manage**.
+- **Device page:** a back link; rows for driver, PCI address, render node,
+  video engine load (live) and memory; what it encodes ("H.264 · VA-API ·
+  vah264enc"), with phase 1's hint where a codec is missing; "At once" (a
+  number field 0–32 with "Default (4)", Reset / Apply); the apps allowed to
+  use it (a switch each); its leases with **End**.
+- **In use page:** one row per lease: app, account, "H.264 1920×1080 · 60
+  fps", device, since when; **End** asks inside the window first.
+- **Apps page:** one row per app package with a server: its name, running
+  or stopped, and a switch per device. Turning one off while leases exist
+  asks first ("Ends 1 encode"). With no such app: "Apps with a server program
+  appear here".
+- **Live:** `getRealtime` for `monitor` (tile load), `hardware.changed`,
+  `hardware.leases`, `hardware.grants` and `package.changed`, through
+  `debounceTask` as `components.ts` does. No Refresh button.
+- **Accounts that are not administrators** see no Hardware tab; the routes
+  answer them 403. Resource Monitor keeps showing them the GPUs.
+- Light and dark themes; at phone width the tiles stack one per row.
+
+### 17.11 Tests
+
+| Area | Tests |
+| --- | --- |
+| Broker | `hardware::broker::tests::{only_confirmed_codecs_are_candidates, rank_then_share_of_slots, awake_before_asleep_within_a_rank, a_busy_encoder_counts_as_full, cost_follows_size_and_fps, full_devices_fall_back_to_software, software_only_when_asked_and_granted, unavailable_and_mismatched_gpus_are_skipped, refusals_say_full_or_no_encoder, default_slots_per_api_and_cores, lowered_slots_keep_running_leases, each_fixture_gives_its_devices}` |
+| Leases | `hardware::leases::tests::{two_apps_lease_at_once, limits_per_app_and_account, release_frees_room, revoking_ends_that_device_only, a_stopped_server_ends_its_leases, ended_leases_are_kept_ten_minutes, a_change_wakes_a_waiter, waiters_are_bounded}` |
+| Grants | `hardware::grants::tests::{grants_round_trip, rows_bind_the_package_id, uninstall_removes_the_rows, slot_settings_round_trip}` |
+| Wiring | `hardware::tests::{device_views_from_the_nvidia_fixture, the_sampler_state_reaches_the_broker, lost_access_ends_leases_at_once, a_gone_device_ends_its_leases, a_partial_probe_runs_fully_at_the_next_start}` |
+| Host API 12 | `tests/api_e2e.rs::{host_api_12_lists_granted_devices_only, hardware_capabilities_hide_addresses_and_versions, a_lease_needs_a_grant, lease_requests_are_strict, two_apps_lease_encoders_at_once, a_full_device_is_refused_cleanly, an_app_ends_only_its_own_leases, render_leases_are_reserved, leases_wait_for_changes}`, with two apps from `App::for_tests` |
+| Administrator API | `tests/api_e2e.rs::{hardware_leases_grants_and_slots_are_for_administrators, revoking_a_grant_ends_the_apps_leases, an_administrator_ends_a_lease, slots_are_checked, hardware_changes_are_audited}` |
+| Pass-through | `apphost::ws::tests::{undeclared_paths_keep_the_plain_proxy, another_sites_origin_is_refused, query_strings_are_refused, the_start_message_needs_csrf_within_ten_seconds, the_start_message_never_reaches_the_app, identity_headers_reach_the_app, text_and_binary_pass_both_ways, oversized_messages_close_with_1009, sign_out_closes_with_4401, lost_access_closes_with_4403_at_once, socket_limits, a_slow_browser_slows_the_app}`, against a fake app on a temporary `app.sock` |
+| Manifest | `packages::manifest::tests::web_sockets_are_exact_paths_below_the_prefix`; the schema test |
+| Helper | `terminal::tests::requests_are_strict` (good: `{"do":"probe"}`, a skip list with an address and a node; refused: a path, `renderD128`, 17 entries, a malformed address, another field); `hardware::probe::tests::skipped_devices_are_left_out_of_the_plan`; `hardware::tests::{rescan_skips_leased_devices, rescan_with_leases_and_an_old_helper_is_refused}`; the `terminal::unit` status line |
+| Events | `tests/event_kinds.rs`, extended to `publish_admin`, `publish_scoped` and `EVENT` constants, so `hardware.changed` is checked too |
+| Frontend | `frontend/tests/controlpanel-hardware.test.ts`: tile text for awake, idle, asleep, unavailable and "needs a driver package"; slots text; lease lines; grant switches with a device that left; parsing of the three answers |
+
+### 17.12 Tasks
+
+Each Rust task ends with `cargo fmt --all -- --check`, `cargo clippy
+--locked --all-targets -- -D warnings` and its tests; each frontend task with
+`npm run typecheck` and `npm test` in `frontend/`. Run them as `lufria` with
+`TMPDIR=/home/lufria/.cache/rast-tmp`. The test-runner runs the full suite
+after each task.
+
+| # | Task | Owner | Files | Done when | After |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Grants table and store, slot settings | implementer | `migrations/0034_app_grants.sql`, `src/hardware/grants.rs` | the grants tests | — |
+| 2 | Broker | implementer | `src/hardware/broker.rs`, `src/monitor/gpu.rs` (`candidates` made `pub(crate)`) | the broker tests | — |
+| 3 | Lease table | implementer | `src/hardware/leases.rs` | the lease tests | 2 |
+| 4 | Wiring: device views, broker task, server-stop and uninstall hooks, shutdown entries | implementer | `src/hardware/mod.rs`, `src/apphost/mod.rs`, `src/packages/service.rs`, `src/main.rs` | the wiring tests; the uninstall test in `tests/packages_e2e.rs` checks the rows are gone | 1, 3 |
+| 5 | Host API 12 routes | implementer | `src/apphost/host_hardware.rs`, `src/apphost/host_api.rs`, `tests/api_e2e.rs` | the host API 12 tests | 4 |
+| 6 | Administrator routes, audit, events, `KNOWN_EVENTS` | implementer | `src/api/hardware.rs`, `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs`, `tests/api_e2e.rs` | the administrator API and events tests | 5 |
+| 7 | Manifest `webSockets` | implementer | `src/packages/manifest.rs`, `docs/rast-package.schema.json` | the manifest tests | — |
+| 8 | WebSocket pass-through | implementer | `src/apphost/ws.rs`, `src/apphost/proxy.rs`, `src/apphost/mod.rs`, `src/api/terminal.rs` (`same_origin` shared), `Cargo.toml` | the pass-through tests; `scripts/generate-third-party-licenses.sh --check` passes | 7 |
+| 9 | Rescan beside leases (helper `hardware` 3) | implementer | `src/terminal/{mod,helper,unit}.rs`, `src/hardware/{probe,video,mod}.rs`, `src/api/hardware.rs` | the helper tests | 4 |
+| 10 | Types and view helpers | ui-builder | `frontend/src/core/types.ts`, `frontend/src/apps/controlpanel/hardware-view.ts`, `frontend/tests/controlpanel-hardware.test.ts` | the frontend tests | §17.3 (can start at once) |
+| 11 | Overview and device page | ui-builder | `frontend/src/apps/controlpanel/{hardware.ts,hardware.css,index.ts}` | with `scripts/run-local.sh`, its database seeded with this server's `hardware.probe` row (same machine, same fingerprint, so the cached probe confirms VA-API and x264 without the helper): the tab under System, a tile per device, Rescan, the device page with slots; screenshots light, dark and at phone width | 6, 10 |
+| 12 | In use and Apps pages | ui-builder | the same files | on that instance, with leases made through an installed app's host socket (`curl`, same-user mode): switches grant and take back, End ends a lease, both pages follow changes made from another window without a reload | 11 |
+| 13 | Docs | implementer | `docs/APP-PACKAGES.md` (the `hostApi` 12 note, `webSockets`), `docs/API.md`, `docs/TERMINAL.md` (`hardware` 3), `docs/ARCHITECTURE.md`, `docs/GROUPS.md` (event kinds), `CHANGELOG.md`, this section's status, §1/§4/§12 per the maintainer's answer to §17.16 #1 | coordinator review | 12 |
+| 14 | Rollout and live check | coordinator | — | §17.13, §17.14 | 13 |
+
+### 17.13 Rollout
+
+1. PR from `feat/hardware-broker`; review with §17.15; merge.
+2. `~/rast-automation/deploy-build.sh` (local build, no release). It backs
+   up the database; the migration adds `app_grants` (schema 34). RAST
+   restarts, package servers restart with it, the helper keeps running.
+   Expected: Control Panel → Hardware under System; no grants, no leases;
+   RAST AI and RAST Web work as before; `/v1/info` says 12.
+3. The helper restart (open root shells end) waits for the maintainer's OK.
+   Until then a Rescan while leases exist answers 409 `in_use`; prod has no
+   leases until phase 4 or the live check.
+4. Live check, §17.14.
+5. Rollback: restore the database from step 2's backup first (schema 33),
+   then `rast.rollback-build`. A package that asked for host API 12 (none on
+   prod) reads 11 again.
+
+Nothing else changes on prod: no `rast.toml` key, no package, no apt
+package.
+
+### 17.14 Live check on this server
+
+| Check | Expected |
+| --- | --- |
+| Control Panel → Hardware | Tiles: UHD Graphics 630 with live load and "4 free"; GeForce GTX 1660 Ti "Asleep" with "Needs a driver package" (the device page names `libnvidia-encode-595`); CPU "1 free"; In use "All free"; Apps "Choose apps", listing RAST AI and RAST Web without devices |
+| The page open for 2 min | the NVIDIA GPU's `runtime_status` stays `suspended` |
+| An account that is not an administrator | no Hardware tab; `GET /api/hardware/leases` answers 403 |
+| Two apps, with the maintainer's OK: grant RAST AI and RAST Web `gpu0` and `cpu`, set `gpu0` to 1 slot, then lease through their host sockets as their own users (`rast-app-agent`, `rast-app-rastweb`): `sudo -u rast-app-agent curl --unix-socket …/host/host.sock -H @- …`, with the `Authorization` header on stdin, so the token stays out of every argv | RAST AI → `vaapi` on `gpu0`; RAST Web → `software` on `cpu`; a second RAST AI lease for another account → 409 `full`; taking RAST Web's `cpu` grant back ends its lease and `GET /v1/hardware/leases` shows `revoked`; the activity log shows grants, two starts, the refusal, the revoke and the end; the page follows without a reload. Afterwards the grants are taken back and the slots reset |
+| WebSocket pass-through, on a `scripts/run-local.sh` instance with a small echo package made for the check (its manifest declares `webSockets`) | the RAST page opens and echoes; another `Origin` gets 403; a wrong CSRF token closes with 4403; signing out closes within 60 s (4401); removing the account's access closes at once (4403) |
+| Rescan with a lease, after the helper restart (maintainer's OK) | the leased device keeps its results (`kept`), the others are probed; no `rast-hwprobe-*` unit left |
+
+### 17.15 Security notes for the reviewer
+
+- `rast.service` is unchanged: `PrivateDevices`, the empty capability set,
+  `NoNewPrivileges`, `MemoryMax=1G` and the address families stay. Package
+  units keep `PrivateDevices`.
+- A lease opens no device and gives no node path. It is a reservation that
+  phase 4's launcher turns into device access from RAST's own table, never
+  from what a package sends.
+- Lease requests carry enums and bounded integers only; RAST chooses the
+  device, API and element. A package names no device, path or element.
+- Grants: administrators only, CSRF and Origin checked, audited, bound to
+  app id and package id, removed at uninstall, none by default (the CPU
+  included). Taking one back ends the leases in the same request.
+- `/v1/hardware` shows an app only its granted devices, at vendor level,
+  without PCI addresses, node paths, driver versions or hints, and without
+  other apps.
+- The pass-through is opt-in per exact path in the signed manifest. Before
+  the upgrade: sign-in, access layer, `may_open`, same-origin `Origin`, no
+  query string, socket limits. The CSRF token travels in the first message,
+  which RAST keeps. Session and access are re-checked every 60 s and at once
+  on `access.changed` and `session.changed`; message sizes and messages in
+  flight are bounded; cookies and the browser's credentials stay with RAST;
+  the app's socket owner is checked before a byte is written. The HTTP proxy
+  is unchanged for every other request.
+- The helper's skip list can only remove tests: entries are checked
+  patterns, matched against the helper's own sysfs read, at most 16;
+  `deny_unknown_fields` stays.
+- Bounds: 32 leases per app, 2 per account and app; 4 waiters per app; 64
+  ended entries per app for 10 minutes; 8 sockets per account and app, 64
+  per app; 1 MiB and 8 MiB per message; one refusal entry per app, account
+  and code per minute.
+- No log holds a URL, a WebSocket message, a token or a page title.
+- No new crate, port, `rast.toml` key or route prefix (`hardware` is
+  reserved since phase 1). One table.
+
+### 17.16 Open questions
+
+Decided by the maintainer on 2026-12-06: questions 1, 4, 6 and 10 as
+recommended (the launcher in phase 4 as host API 13 with §9's network rules
+in its first commit; NVENC 4, VA-API 4, V4L2 1 and CPU max(1, ⌊cores ÷ 4⌋)
+slots; the CPU needs a grant; the live check on prod with RAST AI and RAST
+Web, granted for the check and taken back after). The rest keep the
+recommended option (a).
+
+| # | Question | Options, recommended first |
+| --- | --- | --- |
+| 1 | Where the session launcher goes | (a) Phase 4 as host API 13, with §9's netns, nftables deny list and resolver in its first commit; phase 3 builds leases, grants, the broker, the page and the pass-through (§17.1). (b) Phase 3 builds the launcher API and helper op with the deny list now: about twice the size, units tested with placeholder programs until phase 4 |
+| 2 | `render` leases | (a) Reserved (400 `unsupported_kind`) until GPU drawing returns with zero-copy (§1, §5). (b) Built now, with render slots per GPU |
+| 3 | API rank against load | (a) Rank first, the least used device within a rank (NVENC measured 6 ms faster than VA-API, §2.4). (b) The least used device first, rank as the tie-break |
+| 4 | Default slots | (a) NVENC 4, VA-API 4, V4L2 1, CPU max(1, ⌊cores ÷ 4⌋), changed per device in the page. (b) Unlimited until an administrator sets a number. (c) 1 per device until set |
+| 5 | Rescan while leases exist | (a) Skip leased devices (helper `hardware` 3; works after a helper restart, which phase 4 needs anyway). (b) Refuse, with "End leases and rescan" in the page (no helper change). (c) Wait until the leases end |
+| 6 | Software encoding and grants | (a) The CPU is a device that needs a grant. (b) Every app may lease software slots |
+| 7 | Which WebSocket paths | (a) Only those in the signed manifest's `webSockets`. (b) Any path below `apiPrefix`, for every app |
+| 8 | Grants after an uninstall | (a) Removed; a reinstall starts with none. (b) Kept, as group app rules are |
+| 9 | An account per lease | (a) Required (`userId`), so access loss and the activity log follow a person. (b) Optional, for an app's own background work |
+| 10 | The live check's two apps | (a) RAST AI and RAST Web on prod, granted for the check and taken back after, with the maintainer's OK. (b) Only on a run-local instance, seeded with this server's cached probe (its RAST runs outside `rast.service`, so the helper answers it no probe) |
