@@ -368,8 +368,42 @@ export interface ComponentHealth {
   detail: string;
 }
 
+export type GpuState = "awake" | "idle" | "asleep" | "unavailable" | "waiting";
+
+export interface GpuEngines {
+  render: number | null;
+  video: number | null;
+  videoEnhance: number | null;
+  copy: number | null;
+}
+
+/** One entry of the monitor snapshot's `gpus` (docs/BROWSER-DESIGN.md §16.8). */
+export interface MonitorGpu {
+  id: string;
+  /** Administrators only. */
+  pciAddress?: string | null;
+  vendor: "nvidia" | "amd" | "intel" | string;
+  label: string;
+  state: GpuState;
+  source?: "nvml" | "pmu" | "sysfs" | null;
+  loadPercent: number | null;
+  encoderPercent: number | null;
+  decoderPercent: number | null;
+  engines?: GpuEngines | null;
+  memoryUsedBytes: number | null;
+  memoryTotalBytes: number | null;
+  memoryShared?: boolean;
+  temperatureC: number | null;
+  powerWatts: number | null;
+  clockMhz: number | null;
+  /** Administrators only: what the reading needs. */
+  needs?: "helper" | "helper-restart" | "unit" | null;
+  message?: string | null;
+}
+
 export interface MonitorSnapshot {
   ts: number;
+  gpus?: MonitorGpu[];
   unavailable?: boolean;
   reason?: string;
   host?: MonitorHost;
