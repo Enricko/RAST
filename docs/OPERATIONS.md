@@ -41,6 +41,50 @@ with `systemctl restart systemd-journald`. Increase log detail with
 `/etc/rast/rast.env`, then restart the service. Debug logs can include client
 IPs and paths — do not leave them on permanently.
 
+### App servers
+
+Each app package's server program (RAST AI, RAST Web) runs as its own system
+user `rast-app-<app id>` in its own unit, `rast-app-<app id>.service`, which the
+root helper starts ([TERMINAL.md](TERMINAL.md#app-servers)).
+
+```bash
+systemctl list-units 'rast-app-*'                  # one unit per app with a server
+sudo journalctl -u rast-app-agent -f               # the program's own log, not rast.service's
+sudo systemctl status rast-app-agent.service
+```
+
+- Logs are per unit. `journalctl -u rast.service` shows RAST's side only; App
+  Center's **Show log** shows the last lines of a stopped server.
+- Limits come from the unit (memory 1 G, 256 tasks). To change one, add a
+  drop-in in `/etc/systemd/system/rast-app-<app id>.service.d/`, run
+  `systemctl daemon-reload` and restart `rast.service` (it stops the units
+  and starts them again).
+- The data stays at `<data_dir>/apps/<app id>/data`, owned by the app's user
+  (0700). Dump a package's database as that user. For RAST AI:
+
+  ```bash
+  stamp=$(date +%Y%m%d-%H%M%S)
+  sudo -u rast-app-agent sqlite3 /var/lib/rast/apps/agent/data/agent.db \
+    ".backup '/var/lib/rast/apps/agent/data/agent-$stamp.db'"
+  sudo mv /var/lib/rast/apps/agent/data/agent-$stamp.db <dump folder>/
+  ```
+
+  The user writes only inside its own `data/`, so the dump goes there first
+  and `mv` moves it out. Dump a package database before a package release or
+  a RAST rollback.
+- A package's user and data stay when the package is uninstalled. RAST keeps
+  them; remove them by hand only after taking a backup.
+- `sudo -u rast rast doctor` and `sudo -u rast rast terminal status` show the
+  root helper as not answering, because the helper accepts only
+  `rast.service`'s processes and root. Run them as root: `sudo rast doctor`,
+  `sudo rast terminal status`. A healthy helper says "runs app servers as
+  their own users".
+- When App Center says **App servers need the root helper**, turn it on with
+  `sudo rast terminal enable`. When it says **This app is waiting for the root
+  helper**, the helper is from before app servers: run `sudo systemctl restart
+  rast-terminal.service` (open Terminal shells end). RAST asks the helper
+  every 30 seconds and starts the servers once it serves `apps`.
+
 ## Monitoring and alerting
 
 Recommended minimum:
@@ -516,6 +560,7 @@ existing encrypted app secrets unreadable. Procedure if rotation is required:
 | --- | --- |
 | Service fails to start | `journalctl -u rast.service -n 100`; TOML syntax/unknown keys; directory ownership; port conflicts (`ss -ltnp \| grep 8720`) |
 | `/healthz` returns `degraded` | Database path/permissions or disk full; run `rast doctor`; check `journalctl` for SQLite errors |
+| An app's server is stopped (RAST AI, RAST Web) | App Center's notice; `journalctl -u rast-app-<app id>`; the root helper serves `apps` (`sudo rast terminal status`, restart `rast-terminal.service` after an update); [App servers](#app-servers) |
 | Web UI loads but API calls fail | Proxy path rules, `/api` routing, CSP/CORS misconfiguration; check browser console and proxy logs |
 | SSE (live monitor/jobs) frozen | Proxy buffering (`proxy_buffering off`, `X-Accel-Buffering: no`, Caddy `flush_interval -1`) |
 | Login blocked | Rate limiting, or a lockout of the name from that address (15 min after repeated failures; other addresses still sign in); check `login_attempts`, wait, sign in from another address, or reset the password (which ends the lockouts) |

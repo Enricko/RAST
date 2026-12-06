@@ -62,6 +62,15 @@ unconfined (the shells are the point of it), and listens on
 - the directory and the socket belong to the `rast` group (`0750`/`0660`), and
   every connection's peer uid must be the `rast` account's (or root's) — the
   Docker worker account, also in that group, is refused;
+- a peer with the `rast` uid must also run in `rast.service`'s cgroup (the
+  helper reads `/proc/<pid>/cgroup` of the peer, checked against its pidfd).
+  Root is allowed from anywhere. Other processes of the `rast` account
+  (a `sudo -u rast` shell, a cron job) are refused, so `sudo -u rast rast
+  terminal status` and `sudo -u rast rast doctor` show the helper as not
+  answering; run them as root (`sudo rast terminal status`);
+- `RAST_TERMINAL_PEER_UNIT` names the unit (default `rast.service`). An empty
+  value turns the cgroup check off, for tests and for a development helper
+  that runs as a normal user;
 - the web server decides who is an administrator (and re-checks every
   minute while a shell is shown); the helper keeps each shell's owner and
   lets only that account list, reattach or end it;
@@ -125,6 +134,39 @@ The restart ends every open root shell.
 For development, `RAST_TERMINAL_SOCKET` moves the socket and
 `RAST_TERMINAL_PEER_USER` names the account allowed to connect (the helper's
 shells then run as whoever starts it).
+
+## App servers
+
+The helper runs the server program of each app package under a system user of
+its own ([APP-PACKAGES.md](APP-PACKAGES.md#the-server-program)). RAST sends an
+`app` request, one JSON line each way, with one of these actions:
+
+| `do` | Fields | What the helper does | Answer |
+| --- | --- | --- | --- |
+| `prepare` | `app` | creates (or adopts) the user `rast-app-<app>`, makes the folders `apps/<app>/{data,app,host}` with their owners and modes, removes sockets of the older layout, and hands `data/` to the user once | `{user, uid, gid, rastGid, created, migrated, skipped, skippedTotal, dataDir}` |
+| `start` | `app`, `package`, `version`, `executable`, `rastVersion`, `hostApi`, `token`, `rustLog?`, `env?` | runs `rast-app-<app>.service` with `systemd-run` from a fixed template (own user, own view of the data folder, without capabilities, memory limits, own journal) | `{unit, pid}` |
+| `stop` | `app` | stops the unit and removes its secret files and stale socket | `{was}` |
+| `status` | none | lists every `rast-app-*` unit | `{apps: [{app, active, sub, pid, restarts, since, exit, lines}]}`; `lines` holds the last 3 journal lines of a unit that is not running |
+| `open-socket` | `app` | sets mode 0660 on the app's `app.sock` when its user owns it (for programs that set 0600) | `{changed}` |
+
+Every field is checked when the request is read, and the helper builds paths
+and the unit from its own settings and these checked values. The helper
+takes `data_dir` and `storage_dir` from RAST's configuration
+(`RAST_CONFIG`, default `/etc/rast/rast.toml`). `executable` must be a
+regular file in the package's version folder, owned by `rast` or root and
+closed to writes by group and others.
+
+The token and the OAuth client variables (`env`: up to 16 names of the form
+`RAST_<NAME>_CLIENT_ID` and `_CLIENT_SECRET`) go into files only root reads,
+`/run/rast-apps/<app>/env` and `token`, never into the unit's properties. The
+unit hands the token to the program as the credential `rast-app-token`.
+
+`status` shows `"apps": 1` once the helper serves this op. `rast terminal
+status` and `rast doctor` then say "runs app servers as their own users";
+otherwise they say "app servers after `sudo systemctl restart
+rast-terminal.service`". Until the helper serves `apps`, app servers stay
+stopped. Only the root helper serves the op; the Docker worker's sandbox
+helper refuses it. A restart of the helper leaves the app units running.
 
 ## Server folders in File Station
 

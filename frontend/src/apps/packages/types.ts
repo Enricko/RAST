@@ -241,6 +241,17 @@ export interface HostInfo {
   rastVersion: string;
 }
 
+/** A package app server's status (`server` in GET /api/appfiles, `app.server`). */
+export interface AppServerStatus {
+  state: "starting" | "running" | "restarting" | "stopped" | "none" | string;
+  pid?: number | null;
+  restarts: number;
+  lastError?: string | null;
+  since: number;
+  /** `helper` or `helper-restart` while the root helper cannot run app servers. */
+  needs?: "helper" | "helper-restart" | string;
+}
+
 /** One of RAST's own apps: built-in ones are always installed. */
 export interface AppPackage {
   id: string;

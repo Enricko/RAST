@@ -36,9 +36,9 @@ use tokio::{
 };
 
 use super::{
-    socket_path, valid_env, valid_run_id, valid_session_id, HardwareAction, Request, RunOutput,
-    SessionInfo, DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND, MAX_RUN_SECS,
-    MAX_SESSIONS, RUN_OUTPUT, SCROLLBACK,
+    socket_path, valid_env, valid_run_id, valid_session_id, AppAction, HardwareAction, Request,
+    RunOutput, SessionInfo, DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND,
+    MAX_RUN_SECS, MAX_SESSIONS, RUN_OUTPUT, SCROLLBACK,
 };
 use crate::{
     docker::exec::{clamp_size, read_frame, read_line_capped, write_frame, Frame},
@@ -171,6 +171,15 @@ pub trait Launcher: Send + Sync + 'static {
             "hardware probes come from the root helper",
         ))
     }
+    /// An app server's user, folders or unit ([`Request::App`]): the root
+    /// helper only, never the sandboxes' worker.
+    async fn app(&self, action: AppAction) -> Result<Value, Refusal> {
+        let _ = action;
+        Err(Refusal::new(
+            "unsupported",
+            "app servers come from the root helper",
+        ))
+    }
     /// `owner` lost access: their shells were ended, clean up after them.
     async fn forget(&self, owner: i64) {
         let _ = owner;
@@ -183,11 +192,21 @@ pub struct HostLauncher(pub ShellSpec);
 #[async_trait]
 impl Launcher for HostLauncher {
     async fn status(&self) -> Value {
-        json!({
+        let mut status = json!({
             "user": self.0.user,
             "files": super::FILES_VERSION,
             "hardware": super::HARDWARE_VERSION,
-        })
+        });
+        #[cfg(target_os = "linux")]
+        {
+            status["apps"] = json!(super::APPS_VERSION);
+        }
+        status
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn app(&self, action: AppAction) -> Result<Value, Refusal> {
+        super::apps::serve_host(action).await
     }
 
     fn serves_files(&self) -> bool {
@@ -971,6 +990,14 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             },
             Err(refusal) => refuse(&mut writer, refusal).await,
         },
+        Request::App { action } => match helper.launcher.app(action).await {
+            Ok(state) => {
+                let mut answer = json!({"ok": true});
+                merge(&mut answer, state);
+                let _ = respond(&mut writer, answer).await;
+            }
+            Err(refusal) => refuse(&mut writer, refusal).await,
+        },
         Request::Status => {
             let open = helper.lock().len();
             let mut answer = json!({
@@ -1286,11 +1313,195 @@ async fn attach(
     let _ = session.cmd.try_send(Cmd::Detach { viewer });
 }
 
+/// The unit RAST's own account must run in (`RAST_TERMINAL_PEER_UNIT`,
+/// default `rast.service`): besides the uid, a peer is read from its cgroup.
+/// It refuses other processes that run as RAST's account outside the unit: a
+/// `sudo -u rast` shell, a cron job. An app server in same-user mode is a
+/// child of RAST inside `rast.service` and passes; that mode is for
+/// development only.
+#[derive(Debug, Clone)]
+pub struct PeerUnit {
+    unit: String,
+    /// Where `<pid>/cgroup` is read (`/proc`; a fixture in tests).
+    proc_root: PathBuf,
+}
+
+/// Why a peer was not let in.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerRefusal {
+    /// It runs outside the unit.
+    OtherUnit,
+    /// It ended (or its pid was reused) while it was being looked at.
+    Gone,
+    /// Its cgroup could not be read.
+    Unreadable,
+}
+
+impl PeerUnit {
+    pub fn new(unit: impl Into<String>) -> Self {
+        Self {
+            unit: unit.into(),
+            proc_root: PathBuf::from("/proc"),
+        }
+    }
+
+    /// The unit named by `RAST_TERMINAL_PEER_UNIT`: `rast.service` when it is
+    /// not set, none when it is empty (tests and development), an error for a
+    /// name that is not a unit name.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var("RAST_TERMINAL_PEER_UNIT") {
+            Err(_) if cfg!(target_os = "linux") => Ok(Some(Self::new("rast.service"))),
+            Err(_) => Ok(None),
+            Ok(unit) if unit.is_empty() => Ok(None),
+            Ok(unit) => {
+                let valid = unit.len() <= 100
+                    && unit.len() > 1
+                    && !unit.contains('/')
+                    && unit.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':')
+                    });
+                if valid {
+                    Ok(Some(Self::new(unit)))
+                } else {
+                    Err(format!(
+                        "RAST_TERMINAL_PEER_UNIT ({unit:?}) is not a unit name"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Whether the connected process (`pid` from `SO_PEERCRED`) runs in the
+    /// unit. The pid is checked against the peer's pidfd (`SO_PEERPIDFD`,
+    /// Linux 6.5): a process that ended while its cgroup was read, and a pid
+    /// that was reused, are refused. Kernels without the option fall back to
+    /// the process' start time.
+    #[cfg(target_os = "linux")]
+    pub fn allows(&self, stream: &UnixStream, pid: Option<i32>) -> Result<(), PeerRefusal> {
+        let pidfd = peer_pidfd(stream.as_raw_fd());
+        let pid = match &pidfd {
+            Some(fd) => pidfd_pid(fd.as_raw_fd()).ok_or(PeerRefusal::Gone)?,
+            None => pid.filter(|pid| *pid > 0).ok_or(PeerRefusal::Unreadable)?,
+        };
+        let started = || {
+            std::fs::read_to_string(self.proc_root.join(pid.to_string()).join("stat"))
+                .ok()
+                .and_then(|stat| {
+                    // Field 22 (starttime) comes after the parenthesised name.
+                    let after = &stat[stat.rfind(')')? + 1..];
+                    after.split_whitespace().nth(19).map(str::to_string)
+                })
+        };
+        let before = if pidfd.is_none() { started() } else { None };
+        let cgroup = std::fs::read_to_string(self.proc_root.join(pid.to_string()).join("cgroup"))
+            .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                PeerRefusal::Gone
+            } else {
+                PeerRefusal::Unreadable
+            }
+        })?;
+        match &pidfd {
+            // Still the same process now: the cgroup was its own.
+            Some(fd) => {
+                if pidfd_pid(fd.as_raw_fd()) != Some(pid) {
+                    return Err(PeerRefusal::Gone);
+                }
+            }
+            None => {
+                if before.is_none() || started() != before {
+                    return Err(PeerRefusal::Gone);
+                }
+            }
+        }
+        if cgroup_in_unit(&cgroup, &self.unit) {
+            Ok(())
+        } else {
+            Err(PeerRefusal::OtherUnit)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn allows(&self, _stream: &UnixStream, _pid: Option<i32>) -> Result<(), PeerRefusal> {
+        Err(PeerRefusal::Unreadable)
+    }
+}
+
+/// `SO_PEERPIDFD`.
+#[cfg(target_os = "linux")]
+const SO_PEERPIDFD: libc::c_int = 77;
+
+/// A pidfd of the process on the other end of the socket, as it was when it
+/// connected; none on kernels before 6.5.
+#[cfg(target_os = "linux")]
+fn peer_pidfd(socket: std::os::fd::RawFd) -> Option<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let mut fd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes one int into `fd`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            (&mut fd as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    // SAFETY: on success the kernel made a new descriptor for us.
+    (rc == 0 && fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The pid a pidfd stands for (`Pid:` of its fdinfo); none once the process
+/// ended.
+#[cfg(target_os = "linux")]
+fn pidfd_pid(fd: std::os::fd::RawFd) -> Option<i32> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    let pid: i32 = info
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Whether the contents of a `/proc/<pid>/cgroup` put the process in `unit`
+/// (or below it): the cgroup v2 line (`0::/system.slice/rast.service`) names
+/// the unit after nothing but slices. A `rast.service` somewhere else (a
+/// user's own manager) does not count.
+pub fn cgroup_in_unit(cgroup: &str, unit: &str) -> bool {
+    let Some(path) = cgroup.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return false;
+    };
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        if part == unit {
+            return true;
+        }
+        if !part.ends_with(".slice") {
+            return false;
+        }
+    }
+    false
+}
+
 /// Accept connections from `allowed` uids (and root) until `shutdown`.
 pub async fn serve(
     helper: Arc<Helper>,
     listener: UnixListener,
     allowed_uid: u32,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    serve_checked(helper, listener, allowed_uid, None, shutdown).await
+}
+
+/// [`serve`], and a peer with `allowed_uid` also has to run in `peer_unit`'s
+/// cgroup (root does not).
+pub async fn serve_checked(
+    helper: Arc<Helper>,
+    listener: UnixListener,
+    allowed_uid: u32,
+    peer_unit: Option<PeerUnit>,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(shutdown);
@@ -1299,8 +1510,20 @@ pub async fn serve(
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
                 match stream.peer_cred() {
-                    Ok(cred) if cred.uid() == allowed_uid || cred.uid() == 0 => {
+                    Ok(cred) if cred.uid() == 0 => {
                         tokio::spawn(serve_connection(helper.clone(), stream));
+                    }
+                    Ok(cred) if cred.uid() == allowed_uid => {
+                        match peer_unit.as_ref().map_or(Ok(()), |unit| unit.allows(&stream, cred.pid())) {
+                            Ok(()) => {
+                                tokio::spawn(serve_connection(helper.clone(), stream));
+                            }
+                            Err(why) => tracing::warn!(
+                                pid = ?cred.pid(),
+                                ?why,
+                                "refused a terminal connection from outside the RAST service"
+                            ),
+                        }
                     }
                     Ok(cred) => {
                         tracing::warn!(uid = cred.uid(), "refused a terminal connection from another account");
@@ -1326,6 +1549,7 @@ pub async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let peer = passwd_by_name(&peer_name)
         .ok_or_else(|| format!("account {peer_name} (RAST_TERMINAL_PEER_USER) does not exist"))?;
     let shell = ShellSpec::for_current_user()?;
+    let peer_unit = PeerUnit::from_env()?;
     // SAFETY: geteuid never fails.
     let root = unsafe { libc::geteuid() } == 0;
 
@@ -1353,6 +1577,7 @@ pub async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         shell = %shell.program.display(),
         user = %shell.user,
         peer = %peer_name,
+        peer_unit = peer_unit.as_ref().map_or("any", |unit| unit.unit.as_str()),
         "terminal helper listening"
     );
 
@@ -1364,10 +1589,11 @@ pub async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             _ = tokio::signal::ctrl_c() => {},
         }
     };
-    serve(
+    serve_checked(
         Helper::new(Arc::new(HostLauncher(shell)), Limits::HOST),
         listener,
         peer.uid,
+        peer_unit,
         shutdown,
     )
     .await;
@@ -2012,6 +2238,339 @@ mod tests {
             host.status().await["hardware"],
             crate::terminal::HARDWARE_VERSION
         );
+    }
+
+    /// A launcher whose app side is `Apps` on a fixture (fake accounts and
+    /// programs); it counts the `status` requests it served.
+    #[cfg(target_os = "linux")]
+    struct AppsLauncher {
+        apps: Arc<crate::terminal::apps::Apps>,
+        statuses: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait]
+    impl Launcher for AppsLauncher {
+        async fn status(&self) -> Value {
+            self.statuses.fetch_add(1, Ordering::SeqCst);
+            json!({"user": "test", "apps": crate::terminal::APPS_VERSION})
+        }
+        async fn command(&self, _: i64, _: &str) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn run_command(
+            &self,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+            _: Duration,
+        ) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn app(&self, action: AppAction) -> Result<Value, Refusal> {
+            crate::terminal::apps::serve_with(self.apps.clone(), action).await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn app_ops_over_the_socket() {
+        use crate::terminal::{
+            apps::tests::{apps_in, Root},
+            AppEnv, AppId, Executable, HostApi, PackageId, Token, VersionText,
+        };
+        let root = Root::new("socket");
+        let (apps, host) = apps_in(&root);
+        let program = root.path("data/packages/runtimes/ai-agent/1.20.0/bin");
+        std::fs::create_dir_all(&program).unwrap();
+        std::fs::write(program.join("rast-ai-agent"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            program.join("rast-ai-agent"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let statuses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (socket, stop, server) = serve_launcher(
+            "apps",
+            Arc::new(AppsLauncher {
+                apps: Arc::new(apps),
+                statuses,
+            }),
+        )
+        .await;
+        let client = TerminalClient::new(&socket);
+        assert_eq!(
+            client.status().await.unwrap()["apps"],
+            crate::terminal::APPS_VERSION
+        );
+        let id = AppId::new("agent").unwrap();
+        let prepared = client
+            .app(AppAction::Prepare { app: id.clone() })
+            .await
+            .unwrap();
+        assert_eq!(prepared["ok"], true);
+        assert_eq!(prepared["user"], "rast-app-agent");
+        assert_eq!(prepared["created"], true);
+        let token = Token::new("cd".repeat(32)).unwrap();
+        let started = client
+            .app(AppAction::Start {
+                app: id.clone(),
+                package: PackageId::new("ai-agent").unwrap(),
+                version: VersionText::new("1.20.0").unwrap(),
+                executable: Executable::new("bin/rast-ai-agent").unwrap(),
+                rast_version: VersionText::new("0.12.0").unwrap(),
+                host_api: HostApi::new(11).unwrap(),
+                token: token.clone(),
+                rust_log: None,
+                env: AppEnv::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(started["unit"], "rast-app-agent.service");
+        // The fake systemd-run ran with the fixed program and no secret.
+        let run = host
+            .calls()
+            .into_iter()
+            .find(|c| c[0] == crate::terminal::apps::SYSTEMD_RUN)
+            .expect("systemd-run was asked");
+        assert!(!run.join(" ").contains(token.as_str()));
+        let listed = client.app(AppAction::Status {}).await.unwrap();
+        assert_eq!(listed["apps"], json!([]));
+        let stopped = client.app(AppAction::Stop { app: id }).await.unwrap();
+        assert_eq!(stopped["ok"], true);
+
+        // Refusals keep their codes; requests with extras do not parse.
+        let value = raw_request(
+            client.socket(),
+            r#"{"op":"app","action":{"do":"open-socket","app":"agent"}}"#,
+        )
+        .await;
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "not_found", "no socket yet");
+        for bad in [
+            r#"{"op":"app","action":{"do":"prepare","app":"agent","user":"root"}}"#,
+            r#"{"op":"app","action":{"do":"stop","app":"../etc"}}"#,
+            r#"{"op":"app","action":{"do":"status","unit":"ssh.service"}}"#,
+        ] {
+            let value = raw_request(client.socket(), bad).await;
+            assert_eq!(value["ok"], false, "{bad}");
+            assert_eq!(value["code"], "invalid", "{bad}");
+        }
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn sandbox_helpers_refuse_apps() {
+        let (socket, stop, server) = serve_launcher("apps-sandbox", Arc::new(SandboxLike)).await;
+        let client = TerminalClient::new(&socket);
+        assert!(client.status().await.unwrap().get("apps").is_none());
+        for action in [
+            AppAction::Status {},
+            AppAction::Prepare {
+                app: crate::terminal::AppId::new("agent").unwrap(),
+            },
+        ] {
+            assert!(matches!(
+                client.app(action).await,
+                Err(TerminalError::Refused { code, .. }) if code == "unsupported"
+            ));
+        }
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+
+        // The root helper's launcher says it serves apps (where it can).
+        let host = HostLauncher(test_shell());
+        #[cfg(target_os = "linux")]
+        assert_eq!(host.status().await["apps"], crate::terminal::APPS_VERSION);
+        #[cfg(not(target_os = "linux"))]
+        assert!(host.status().await.get("apps").is_none());
+    }
+
+    #[test]
+    fn cgroups_name_the_unit_after_nothing_but_slices() {
+        let line = |path: &str| format!("0::{path}\n");
+        for yes in [
+            "/system.slice/rast.service",
+            "/system.slice/rast.service/",
+            "/system.slice/rast.service/sub/group",
+            "/rast.service",
+            "/system.slice/system-rast.slice/rast.service",
+        ] {
+            assert!(cgroup_in_unit(&line(yes), "rast.service"), "{yes}");
+        }
+        for no in [
+            "/",
+            "",
+            "/system.slice/rast-terminal.service",
+            "/system.slice/not-rast.service",
+            "/system.slice/rast.service.d",
+            "/system.slice/rast.servic",
+            "/system.slice/ssh.service/rast.service",
+            "/user.slice/user-980.slice/user@980.service/app.slice/rast.service",
+            "/user.slice/user-1000.slice/session-3.scope",
+            "/system.slice/rast-app-agent.service",
+        ] {
+            assert!(!cgroup_in_unit(&line(no), "rast.service"), "{no}");
+        }
+        // Only the unified hierarchy's line counts; a v1 listing does not.
+        assert!(!cgroup_in_unit(
+            "12:cpu:/system.slice/rast.service\n1:name=systemd:/system.slice/rast.service\n",
+            "rast.service"
+        ));
+        assert!(cgroup_in_unit(
+            "1:name=systemd:/other\n0::/system.slice/rast.service\n",
+            "rast.service"
+        ));
+        assert!(!cgroup_in_unit("", "rast.service"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peers_outside_rasts_unit_are_refused() {
+        // A fixture /proc: `<pid>/cgroup` of this test process.
+        let dir = std::env::temp_dir().join(format!("rast-term-cg-{}", std::process::id()));
+        let me = std::process::id();
+        let cgroup = dir.join(me.to_string()).join("cgroup");
+        std::fs::create_dir_all(cgroup.parent().unwrap()).unwrap();
+        let socket = dir.join("h.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // SAFETY: getuid never fails.
+        let uid = unsafe { libc::getuid() };
+        let statuses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let helper = Helper::new(
+            Arc::new(AppsLauncher {
+                apps: Arc::new(
+                    crate::terminal::apps::tests::apps_in(
+                        &crate::terminal::apps::tests::Root::new("peer"),
+                    )
+                    .0,
+                ),
+                statuses: statuses.clone(),
+            }),
+            Limits {
+                total: 8,
+                per_owner: 3,
+            },
+        );
+        let check = PeerUnit {
+            unit: "rast.service".into(),
+            proc_root: dir.clone(),
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(serve_checked(helper, listener, uid, Some(check), async {
+            let _ = stopped.await;
+        }));
+        let client = TerminalClient::new(&socket);
+        let served = || statuses.load(Ordering::SeqCst);
+
+        // In the unit: served.
+        std::fs::write(&cgroup, "0::/system.slice/rast.service\n").unwrap();
+        client.status().await.unwrap();
+        assert_eq!(served(), 1);
+        // Below the unit's cgroup too.
+        std::fs::write(&cgroup, "0::/system.slice/rast.service/x\n").unwrap();
+        client.status().await.unwrap();
+        assert_eq!(served(), 2);
+
+        // Same uid, another cgroup: a shell, a cron job, another service.
+        for other in [
+            "0::/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/system.slice/rast-app-agent.service\n",
+            "0::/user.slice/user-980.slice/user@980.service/app.slice/rast.service\n",
+            "1:name=systemd:/system.slice/rast.service\n",
+            "",
+        ] {
+            std::fs::write(&cgroup, other).unwrap();
+            assert!(
+                matches!(client.status().await, Err(TerminalError::Io(_))),
+                "{other:?}"
+            );
+        }
+        // No cgroup to read: refused.
+        std::fs::remove_file(&cgroup).unwrap();
+        assert!(client.status().await.is_err());
+        assert_eq!(served(), 2, "nothing else was served");
+
+        // The real /proc: this test process is not in rast.service.
+        std::fs::create_dir_all(cgroup.parent().unwrap()).unwrap();
+        let real = PeerUnit::new("rast.service");
+        assert!(real.proc_root == std::path::Path::new("/proc"));
+        let (a, b) = UnixStream::pair().unwrap();
+        assert_eq!(
+            real.allows(&a, Some(me as i32)),
+            Err(PeerRefusal::OtherUnit),
+            "a socket pair's peer is this process"
+        );
+        drop(b);
+
+        // A peer that ended before it was looked at is refused, whatever
+        // its pid's cgroup file says (here: a fixture that says it is in
+        // the unit).
+        if std::path::Path::new("/usr/bin/python3").exists() {
+            let _ = stop.send(());
+            server.await.unwrap();
+            let _ = std::fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).unwrap();
+            let mut child = std::process::Command::new("/usr/bin/python3")
+                .arg("-I")
+                .arg("-c")
+                .arg(
+                    "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ns.send(b'{\"op\":\"status\"}\\n')",
+                )
+                .arg(&socket)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let gone = child.id();
+            child.wait().unwrap();
+            let fixture = dir.join(gone.to_string());
+            std::fs::create_dir_all(&fixture).unwrap();
+            std::fs::write(fixture.join("cgroup"), "0::/system.slice/rast.service\n").unwrap();
+            // Not the same pid as ours, so it is a different user's check:
+            // the python process ran as this uid.
+            let before = served();
+            let helper = Helper::new(
+                Arc::new(AppsLauncher {
+                    apps: Arc::new(
+                        crate::terminal::apps::tests::apps_in(
+                            &crate::terminal::apps::tests::Root::new("peer2"),
+                        )
+                        .0,
+                    ),
+                    statuses: statuses.clone(),
+                }),
+                Limits {
+                    total: 8,
+                    per_owner: 3,
+                },
+            );
+            let (stop2, stopped2) = oneshot::channel::<()>();
+            let server = tokio::spawn(serve_checked(
+                helper,
+                listener,
+                uid,
+                Some(PeerUnit {
+                    unit: "rast.service".into(),
+                    proc_root: dir.clone(),
+                }),
+                async {
+                    let _ = stopped2.await;
+                },
+            ));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(served(), before, "a peer that ended is refused");
+            let _ = stop2.send(());
+            server.await.unwrap();
+        } else {
+            let _ = stop.send(());
+            server.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

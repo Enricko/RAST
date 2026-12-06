@@ -75,3 +75,23 @@ fn scanner_handles_multiline_calls() {
     let src = "x.publish(\n    \"package.catalog\",\n json!({}));\nevents.publish(\"noop\", v);\nself.publish(KIND, v);";
     assert_eq!(published_kinds(src), vec!["package.catalog".to_string()]);
 }
+
+/// App servers' status changes reach the browser as `app.server` (to
+/// administrators). The supervisor names the kind through a constant, which
+/// the scanner above does not see, so this checks it is there and the value
+/// is the documented one.
+#[test]
+fn app_server_status_changes_are_published_as_app_server() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert_eq!(rast::apphost::SERVER_EVENT, "app.server");
+    let supervisor = fs::read_to_string(root.join("src/apphost/mod.rs")).unwrap();
+    assert!(
+        supervisor.contains("SERVER_EVENT,\n            EventScope::Admin"),
+        "the supervisor publishes SERVER_EVENT to administrators only"
+    );
+    let known = known_events(&fs::read_to_string(root.join("frontend/src/core/sse.ts")).unwrap());
+    assert!(
+        known.iter().any(|kind| kind == rast::apphost::SERVER_EVENT),
+        "app.server is missing from KNOWN_EVENTS (frontend/src/core/sse.ts)"
+    );
+}

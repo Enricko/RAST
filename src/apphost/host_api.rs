@@ -1,5 +1,6 @@
 //! The host API: what an app's server may ask RAST for, over its own
-//! `host.sock` (0600 in a 0700 folder), each request carrying
+//! `host.sock` (0660 in the app's `host/` folder, which only RAST can write
+//! to; the peer must be the app's own user), each request carrying
 //! `Authorization: Bearer <RAST_APP_TOKEN>`. Routes are under `/v1/…`;
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
@@ -39,17 +40,28 @@
 //!
 //! File and command routes act as the account `userId`, with its rights.
 //!
+//! The command and session routes (`/v1/terminal/*`, `/v1/sandbox/*`,
+//! `/v1/users/{id}/window-sessions…`) answer only RAST AI (app `agent` of
+//! package `ai-agent`, see [`PRIVILEGED_HOST_APPS`]): any other app gets 403
+//! with the code `not_granted`. `/v1/sandbox/*` keeps its per-account
+//! sandbox check. The administrator rule for `/v1/terminal/*` is deferred:
+//! RAST AI's fixed jobs move to narrow helper routes first
+//! (docs/PACKAGE-USERS.md §11).
+//!
 //! Later versions add routes; a route of a version never changes meaning.
 
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{header, HeaderValue},
+    extract::{
+        connect_info::Connected, ConnectInfo, DefaultBodyLimit, Path, Query, Request, State,
+    },
+    http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::IncomingStream,
     Extension, Json, Router,
 };
 use serde::Deserialize;
@@ -67,31 +79,75 @@ use crate::{
     state::AppState,
 };
 
+/// Apps the command and session routes answer: `(app id, package id)`.
+/// RAST AI only. The package id is the one of the signed install, not a name
+/// an app picks.
+pub const PRIVILEGED_HOST_APPS: &[(&str, &str)] = &[("agent", "ai-agent")];
+
+/// Whether `app` may use the command and session routes.
+pub fn is_privileged(app: &App) -> bool {
+    PRIVILEGED_HOST_APPS
+        .iter()
+        .any(|(app_id, package_id)| app.app_id == *app_id && app.package_id == *package_id)
+}
+
+/// The user id of the process on the other end of a host API connection.
+#[derive(Clone, Copy, Debug)]
+struct PeerUid(Option<u32>);
+
+impl Connected<IncomingStream<'_, UnixListener>> for PeerUid {
+    fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
+        Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
+    }
+}
+
 /// Listen on the app's `host.sock` until the app stops.
 pub async fn serve(
     state: AppState,
     app: Arc<App>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let path = app.host_socket();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    let router = routes()
+    // The folder decides who connects: the package's group (setgid) in
+    // own-user mode, RAST alone in same-user mode.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(serve_on(
+        listener,
+        guarded(routes(), app).with_state(state),
+        stop,
+    ))
+}
+
+/// The checks every host API request passes, in this order: the peer is the
+/// app's user, then the app's token.
+fn guarded<S: Clone + Send + Sync + 'static>(router: Router<S>, app: Arc<App>) -> Router<S> {
+    router
         .layer(middleware::from_fn(require_token))
+        .layer(middleware::from_fn(require_peer))
         .layer(Extension(app))
-        .with_state(state);
-    Ok(tokio::spawn(async move {
+}
+
+fn serve_on(
+    listener: UnixListener,
+    router: Router,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         let shutdown = async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
         };
-        if let Err(error) = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown)
-            .await
+        if let Err(error) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<PeerUid>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
         {
             tracing::warn!(%error, "app host API stopped");
         }
-    }))
+    })
 }
 
 pub fn routes() -> Router<AppState> {
@@ -101,11 +157,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/users/{id}", get(user))
         .route("/v1/users/{id}/apps/{app_id}", get(user_app))
         .route("/v1/users/{id}/apps", get(user_apps))
-        .route("/v1/users/{id}/window-sessions", post(window_session_open))
-        .route(
-            "/v1/users/{id}/window-sessions/{session_id}",
-            axum::routing::delete(window_session_close),
-        )
         .route("/v1/users/{id}/desktop/windows", post(desktop_window_add))
         .route("/v1/users/{id}/desktop/pages", get(desktop_pages))
         .route(
@@ -118,12 +169,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/events", post(events))
         .route("/v1/notifications", post(notifications_push))
         .route("/v1/audit", post(audit_entry))
-        .route("/v1/terminal/status", get(terminal_status))
-        .route("/v1/terminal/run", post(terminal_run))
-        .route("/v1/terminal/run-result", post(terminal_run_result))
-        .route("/v1/sandbox/{user_id}", get(sandbox_allowed))
-        .route("/v1/sandbox/run", post(sandbox_run))
-        .route("/v1/sandbox/run-result", post(sandbox_run_result))
         .route("/v1/files/list", post(files_list))
         .route("/v1/files/read", post(files_read))
         .route("/v1/files/search", post(files_search))
@@ -138,10 +183,61 @@ pub fn routes() -> Router<AppState> {
                 .put(files_put_bytes)
                 .layer(DefaultBodyLimit::max(MAX_BYTES + 64 * 1024)),
         )
+        .merge(privileged_routes())
         .merge(crate::api::webstorage::host_routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
+}
+
+/// The command and session routes, for [`PRIVILEGED_HOST_APPS`] only.
+fn privileged_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/users/{id}/window-sessions", post(window_session_open))
+        .route(
+            "/v1/users/{id}/window-sessions/{session_id}",
+            axum::routing::delete(window_session_close),
+        )
+        .route("/v1/terminal/status", get(terminal_status))
+        .route("/v1/terminal/run", post(terminal_run))
+        .route("/v1/terminal/run-result", post(terminal_run_result))
+        .route("/v1/sandbox/{user_id}", get(sandbox_allowed))
+        .route("/v1/sandbox/run", post(sandbox_run))
+        .route("/v1/sandbox/run-result", post(sandbox_run_result))
+        .route_layer(middleware::from_fn(require_grant))
+}
+
+async fn require_grant(request: Request, next: Next) -> Response {
+    let Some(app) = request.extensions().get::<Arc<App>>().cloned() else {
+        return AppError::Unauthorized("no app").into_response();
+    };
+    if !is_privileged(&app) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {
+                "code": "not_granted",
+                "message": "this app may not run commands or open window sessions on the server",
+            }})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// The connection's peer must be the app's own user (RAST's in same-user
+/// mode); until RAST knows that user, nobody is.
+async fn require_peer(
+    ConnectInfo(peer): ConnectInfo<PeerUid>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(app) = request.extensions().get::<Arc<App>>().cloned() else {
+        return AppError::Unauthorized("no app").into_response();
+    };
+    match (peer.0, app.peer_uid()) {
+        (Some(peer), Some(expected)) if peer == expected => next.run(request).await,
+        _ => AppError::Forbidden("this socket answers the app's own user only").into_response(),
+    }
 }
 
 async fn require_token(request: Request, next: Next) -> Response {
@@ -1232,6 +1328,8 @@ async fn files_mkdir(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_live_windows_source_is_a_path_below_the_apps_prefix() {
         let ok = |s: &str| super::live_source(s, "/api/ai");
@@ -1253,5 +1351,64 @@ mod tests {
             assert!(!ok(bad), "{bad}");
         }
         assert!(!ok(&format!("/api/ai/{}", "x".repeat(600))));
+    }
+
+    /// One GET of `/v1/ping` over the host socket: the status.
+    async fn ping(socket: &std::path::Path, token: &str) -> u16 {
+        use http_body_util::Empty;
+        use hyper_util::rt::TokioIo;
+        let stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("connect");
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = hyper::Request::builder()
+            .uri("/v1/ping")
+            .header(header::HOST, "rast-app")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Empty::<Bytes>::new())
+            .expect("request");
+        sender
+            .send_request(request)
+            .await
+            .expect("answer")
+            .status()
+            .as_u16()
+    }
+
+    #[tokio::test]
+    async fn host_api_refuses_other_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = serde_json::from_value(
+            json!({"id": "probe", "window": {"entry": "index.js", "sdk": 1}}),
+        )
+        .unwrap();
+        let app = App::for_tests("probe", spec, dir.path().to_path_buf());
+        let socket = dir.path().join("host.sock");
+        let router = guarded(
+            Router::new().route("/v1/ping", get(|| async { "pong" })),
+            app.clone(),
+        );
+        let (stop, stopped) = watch::channel(false);
+        let task = serve_on(UnixListener::bind(&socket).unwrap(), router, stopped);
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+
+        // Until RAST knows the app's user, nobody is: not even the right token.
+        assert_eq!(ping(&socket, &app.token).await, 403);
+        // Another user's process (here: any user but this test's own).
+        app.trust_peer(me.wrapping_add(1), true);
+        assert_eq!(ping(&socket, &app.token).await, 403);
+        // The app's own user: then the token decides, as ever.
+        app.trust_peer(me, true);
+        assert_eq!(ping(&socket, "wrong").await, 401);
+        assert_eq!(ping(&socket, &app.token).await, 200);
+
+        let _ = stop.send(true);
+        let _ = task.await;
     }
 }

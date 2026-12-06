@@ -67,6 +67,7 @@ applied by `src/config.rs`.
 | `packages_check_interval_minutes` | integer | `360` | 0–10080; `0` disables automatic checks, including the one at start (the refresh button, *Check for updates*, still works) | `RAST_PACKAGES_CHECK_INTERVAL_MINUTES` |
 | `packages_shell_path` | bool | `true` | Put the official App Center defaults (`<data_dir>/packages/bin`) first on every login shell's PATH through `/etc/profile.d/rast-packages.sh` (commands of imported third-party packages, `<data_dir>/packages/imported-bin`, come after the system's own and never on root's PATH), and let other users read the installed runtimes (the data directory and package root get only the traverse bit for others). Applied by `sudo rast packages path sync`, which the installer and `rast update` run | `RAST_PACKAGES_SHELL_PATH` |
 | `packages_system_wide` | bool | `false` | Also link the official defaults into `/usr/local/bin`, so `sudo`, systemd services, cron (`/etc/crontab`) and scripts run them, not only login shells. A root watcher (`rast-packages-links.path`) re-links after every change. apt files are never changed (`/usr/local/bin` only shadows `/usr/bin`); a command installed there by hand is moved aside to `.rast-displaced.<name>` and put back by *Use the system version* or *Uninstall*. Only the commands of official PHP, Node.js, Go and Python are linked. Root then runs files the `rast` account can change. Needs `packages_shell_path`; applied by `sudo rast packages path sync` | `RAST_PACKAGES_SYSTEM_WIDE` |
+| `app_servers_same_user` | boolean | `false` | Development only: package servers run as RAST's own user, without users of their own (the default gives each its own user through the root helper). RAST logs a warning at every start. With it off, app servers stay stopped until the root helper serves them (`sudo rast terminal enable`; `sudo systemctl restart rast-terminal.service` after an update). `scripts/run-local.sh` sets it | `RAST_APP_SERVERS_SAME_USER` |
 | `packages_github_token` | string | unset | Optional token for GitHub API lookups by Install from GitHub (rate limit only; public repositories need no token). Never printed by `rast config` | `RAST_PACKAGES_GITHUB_TOKEN` |
 
 ## Environment variables
@@ -99,6 +100,7 @@ accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (case-insensitive).
 | `RAST_PACKAGES_CHECK_INTERVAL_MINUTES` | `packages_check_interval_minutes` | 0–10080 |
 | `RAST_PACKAGES_SHELL_PATH` | `packages_shell_path` | `true`/`false` |
 | `RAST_PACKAGES_SYSTEM_WIDE` | `packages_system_wide` | `true`/`false` |
+| `RAST_APP_SERVERS_SAME_USER` | `app_servers_same_user` | `true`/`false`; development only |
 | `RAST_PACKAGES_GITHUB_TOKEN` | `packages_github_token` | Secret; prefer the environment file over the TOML file |
 
 Additional variables that are **not** configuration-file keys:

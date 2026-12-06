@@ -92,6 +92,9 @@ pub struct FileConfig {
     /// Also link the defaults into /usr/local/bin so sudo, services and
     /// scripts run them (needs `packages_shell_path`; root-run link step).
     pub packages_system_wide: Option<bool>,
+    /// Run app packages' server programs as RAST's own user (development
+    /// only; default off: the root helper runs each under a user of its own).
+    pub app_servers_same_user: Option<bool>,
 }
 
 /// Fully resolved configuration.
@@ -120,6 +123,9 @@ pub struct Config {
     pub packages_github_token: Option<String>,
     pub packages_shell_path: bool,
     pub packages_system_wide: bool,
+    /// App servers run as RAST's own user, not under the root helper
+    /// (`docs/PACKAGE-USERS.md` §5). For development only.
+    pub app_servers_same_user: bool,
     /// Config file that was actually loaded, if any.
     pub loaded_from: Option<PathBuf>,
 }
@@ -354,6 +360,13 @@ impl Config {
             parse_env_bool(&env, "RAST_PACKAGES_SYSTEM_WIDE", file.packages_system_wide)?
                 .unwrap_or(false);
 
+        let app_servers_same_user = parse_env_bool(
+            &env,
+            "RAST_APP_SERVERS_SAME_USER",
+            file.app_servers_same_user,
+        )?
+        .unwrap_or(false);
+
         if data_dir.as_os_str().is_empty() || storage_dir.as_os_str().is_empty() {
             return Err(ConfigError::Invalid(
                 "data_dir and storage_dir must not be empty".into(),
@@ -384,6 +397,7 @@ impl Config {
             packages_github_token,
             packages_shell_path,
             packages_system_wide,
+            app_servers_same_user,
             loaded_from,
         })
     }
@@ -563,6 +577,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
         packages_check_interval_minutes: u64,
         packages_shell_path: bool,
         packages_system_wide: bool,
+        app_servers_same_user: bool,
         // packages_github_token is a secret and is never written here.
     }
     let ex = Example {
@@ -588,6 +603,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
         packages_check_interval_minutes: cfg.packages_check_interval_minutes,
         packages_shell_path: cfg.packages_shell_path,
         packages_system_wide: cfg.packages_system_wide,
+        app_servers_same_user: cfg.app_servers_same_user,
     };
     let body = toml::to_string_pretty(&ex).unwrap_or_default();
     format!(
@@ -671,6 +687,32 @@ mod tests {
             .iter()
             .any(|w| w.contains("packages_system_wide")));
         assert!(!config(true, false).packages_links_enabled());
+    }
+
+    #[test]
+    fn app_servers_same_user_from_file_and_env() {
+        let cfg = Config::from_parts(None, FileConfig::default(), no_env).unwrap();
+        assert!(!cfg.app_servers_same_user, "off by default");
+        let file = || FileConfig::from_toml_str("app_servers_same_user = true").unwrap();
+        let cfg = Config::from_parts(None, file(), no_env).unwrap();
+        assert!(cfg.app_servers_same_user);
+        let env = |k: &str| match k {
+            "RAST_APP_SERVERS_SAME_USER" => Some("0".into()),
+            _ => None,
+        };
+        let cfg = Config::from_parts(None, file(), env).unwrap();
+        assert!(!cfg.app_servers_same_user, "the environment wins");
+        let env = |k: &str| match k {
+            "RAST_APP_SERVERS_SAME_USER" => Some("1".into()),
+            _ => None,
+        };
+        let cfg = Config::from_parts(None, FileConfig::default(), env).unwrap();
+        assert!(cfg.app_servers_same_user);
+        let env = |k: &str| match k {
+            "RAST_APP_SERVERS_SAME_USER" => Some("maybe".into()),
+            _ => None,
+        };
+        assert!(Config::from_parts(None, FileConfig::default(), env).is_err());
     }
 
     #[test]

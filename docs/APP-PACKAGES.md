@@ -149,15 +149,38 @@ an `app` section; the `runtime` section is optional:
 
 ## The server program
 
-RAST starts the default version's `executable` as its own user, with a
-cleared environment and restarts (1 s up to 60 s apart) when it stops:
+RAST has the default version's `executable` run as a system user of its own,
+`rast-app-<app id>` (ids over 22 characters get a shortened name with a hash),
+in a systemd unit of the same name, `rast-app-<app id>.service`. RAST's root
+helper creates the user and starts the unit (`docs/TERMINAL.md`, the `app`
+op); the unit clears the environment and systemd restarts the program (1 s
+up to 60 s apart) when it stops. The unit stops when `rast.service` stops,
+and RAST starts it again with a new token. Apps without a server program
+(window only) have neither a user, a unit nor a host socket.
+
+Without a root helper that serves `apps`, the server stays stopped and App
+Center tells an administrator to turn the helper on or restart it. RAST asks
+again every 30 seconds. The setting `app_servers_same_user` (development
+only, `docs/CONFIGURATION.md`) runs the program as RAST's own user instead.
+
+What the program sees:
+
+- Its own folders under RAST's data folder: its version folder (read only),
+  `data/` (read and write), `app/` and `host/`. `/var/lib/rast` shows only
+  those folders.
+- A `/tmp` of its own, a read-only system, a private `/dev`, an empty
+  capability set, and its own limits (memory 1 G, 256 tasks). Operators tune them with a drop-in
+  in `/etc/systemd/system/rast-app-<app id>.service.d/`.
+- The network as before: the internet, the LAN and loopback.
+- Its output in its own journal: `journalctl -u rast-app-<app id>`. App
+  Center shows the last lines when the server stopped.
 
 | Variable | Meaning |
 | --- | --- |
-| `RAST_APP_SOCKET` | where the app listens (HTTP/1.1 over a Unix socket) |
-| `RAST_HOST_SOCKET` | RAST's host API |
-| `RAST_APP_TOKEN` | this start's secret: RAST sends it as `X-Rast-Token`, the app as `Authorization: Bearer` |
-| `RAST_APP_DATA` | the app's own folder (0700), kept across updates |
+| `RAST_APP_SOCKET` | where the app listens (HTTP/1.1 over a Unix socket): `<data dir>/apps/<app id>/app/app.sock` |
+| `RAST_HOST_SOCKET` | RAST's host API: `<data dir>/apps/<app id>/host/host.sock` |
+| `RAST_APP_TOKEN` | this start's secret: RAST sends it as `X-Rast-Token`, the app as `Authorization: Bearer`. The same secret is the credential `$CREDENTIALS_DIRECTORY/rast-app-token`; read the credential first and keep `RAST_APP_TOKEN` as the fallback for older RASTs |
+| `RAST_APP_DATA` | the app's own folder (0700, owned by the app's user, also `HOME` and the working directory), kept across updates |
 | `RAST_APP_ID`, `RAST_APP_VERSION`, `RAST_VERSION`, `RAST_HOST_API` | what runs |
 | `RAST_<NAME>_CLIENT_ID`, `RAST_<NAME>_CLIENT_SECRET` | passed on from RAST's own environment when set there (e.g. `/etc/rast/rast.env`): OAuth clients for the app's sign-ins, such as RAST AI's `RAST_ANTIGRAVITY_CLIENT_*`, `RAST_GEMINI_CLI_CLIENT_*` and `RAST_IFLOW_CLIENT_*`. Nothing else of RAST's environment reaches the app; restart `rast.service` after changing them |
 
@@ -165,6 +188,27 @@ Requests below `apiPrefix` reach the app after RAST's sign-in, CSRF and access
 checks, without cookies or `Authorization`, with `X-Rast-Token`,
 `X-Rast-User` (JSON `{id, username, displayName, role, admin}`) and
 `X-Rast-Client-Ip`. Cookies the app sets stay out of the browser.
+
+Sockets. Each lives in a folder of its own, so the setgid folder gives the
+socket the other side's group:
+
+| Socket | Folder | Who creates it | Who connects |
+| --- | --- | --- | --- |
+| `app/app.sock` | `rast-app-<app id>:rast`, 2750 | the app | RAST, through the `rast` group |
+| `host/host.sock` | `rast:rast-app-<app id>`, 2750 | RAST (mode 0660) | the app, through its own group |
+
+- Listen on `app.sock` with a group-reachable mode such as 0660 (RAST AI
+  1.21.0 sets it), and remove a stale socket file first. A unit starts with
+  `UMask=0007`, so a program that sets no mode (RAST Web) gets a
+  group-reachable socket from the umask.
+- The app can only connect to `host.sock`; the folder is read only for it.
+- Each side checks the other's user after connecting: RAST drops a
+  connection to `app.sock` whose peer is not the app's user before it writes
+  a byte, and the host API answers only the app's user and then checks the
+  token.
+- A program from before this (RAST AI up to 1.20.0) sets 0600 on `app.sock`.
+  When a connect fails with a permission error, RAST asks the helper once
+  per socket to open it to the `rast` group (`open-socket`).
 
 ## Host API v1
 
@@ -177,6 +221,17 @@ Station's checks, quota and live updates), commands (as root through the
 Terminal helper, or in an account's sandbox), and RAST AI's one-time data
 handover (`src/apphost/migrate.rs`). A version's routes never change meaning;
 new routes come with later versions.
+
+The command and session routes are for RAST AI only (app `agent` of package
+`ai-agent`, set in `PRIVILEGED_HOST_APPS` in `src/apphost/host_api.rs`):
+`/v1/terminal/status`, `/v1/terminal/run`, `/v1/terminal/run-result`,
+`/v1/sandbox/{userId}`, `/v1/sandbox/run`, `/v1/sandbox/run-result`,
+`POST /v1/users/{id}/window-sessions` and `DELETE
+/v1/users/{id}/window-sessions/{sessionId}`. Any other app gets 403 with the
+code `not_granted`. `/v1/sandbox/*` keeps its per-account sandbox check. An
+administrator rule for `/v1/terminal/*` is planned, after RAST AI's document
+conversion, browser and guarded read-only commands get routes of their own.
+The `hostApi` notes below describe these routes as RAST AI uses them.
 
 `hostApi` 2 (in `/v1/info`) adds what a window of a web page app on the
 server needs (RAST AI's app windows, which keep working in WordCraft when

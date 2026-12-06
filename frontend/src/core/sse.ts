@@ -48,6 +48,7 @@ const KNOWN_EVENTS = [
   "app.status",
   "app.changed",
   "app.deploy",
+  "app.server",
   "app.logs",
   "docker.changed",
   "docker.inventory",

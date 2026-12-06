@@ -30,6 +30,8 @@
 //! when it does. The web server decides who may (administrators, and the
 //! accounts an administrator allowed).
 
+#[cfg(target_os = "linux")]
+pub mod apps;
 pub mod files;
 pub mod helper;
 pub mod unit;
@@ -168,6 +170,10 @@ pub enum Request {
     /// finds the devices itself. Only the root helper serves it; its status
     /// says `hardware` then.
     Hardware { action: HardwareAction },
+    /// Run an app package's server program as a system user of its own, in a
+    /// transient unit (`docs/PACKAGE-USERS.md`). Only the root helper serves
+    /// it; its status says `apps` then.
+    App { action: AppAction },
 }
 
 /// The version of [`HardwareAction`] the root helper serves (its status'
@@ -184,6 +190,284 @@ pub enum HardwareAction {
     /// unit one: serde's `deny_unknown_fields` ignores extra fields next to
     /// the tag of a unit variant.
     Probe {},
+}
+
+/// The version of [`AppAction`] the root helper serves (its status' `apps`).
+pub const APPS_VERSION: u32 = 1;
+
+/// A string that passed its check: a request with a bad one does not parse,
+/// so nothing unchecked reaches a path, an argument list or a unit.
+macro_rules! checked_string {
+    ($(#[$doc:meta])* $name:ident, $check:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, String> {
+                let value = value.into();
+                let check: fn(&str) -> Result<(), &'static str> = $check;
+                check(&value).map_err(str::to_string)?;
+                Ok(Self(value))
+            }
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = String;
+            fn try_from(value: String) -> Result<Self, String> {
+                Self::new(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> String {
+                value.0
+            }
+        }
+    };
+}
+
+checked_string!(
+    /// An app id: the manifest's rule (1-40 of `a-z`, `0-9`, `-`, not ending
+    /// in `-`).
+    AppId,
+    |v| crate::packages::manifest::is_id(v, 40)
+        .then_some(())
+        .ok_or("not an app id")
+);
+checked_string!(
+    /// A package id: the manifest's rule.
+    PackageId,
+    |v| crate::packages::manifest::is_id(v, 40)
+        .then_some(())
+        .ok_or("not a package id")
+);
+checked_string!(
+    /// A package or RAST version: parses as a version, only `0-9A-Za-z.+-`,
+    /// starts with a digit, at most 64 characters.
+    VersionText,
+    |v| {
+        let ok = v.len() <= 64
+            && v.starts_with(|c: char| c.is_ascii_digit())
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+            && !v.contains("..")
+            && crate::packages::version::Version::parse(v).is_some();
+        ok.then_some(()).ok_or("not a version")
+    }
+);
+checked_string!(
+    /// A program inside its version folder: a safe relative path of
+    /// `A-Za-z0-9._/+-`, at most 255 characters.
+    Executable,
+    |v| {
+        let ok = crate::packages::manifest::is_safe_relative_path(v)
+            && v.bytes().all(
+                |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'+' | b'-'),
+            );
+        ok.then_some(()).ok_or("not a safe relative path")
+    }
+);
+checked_string!(
+    /// An app run's token: 64 lowercase hex characters.
+    Token,
+    |v| {
+        let ok = v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        ok.then_some(()).ok_or("not a token")
+    }
+);
+checked_string!(
+    /// A `RUST_LOG` filter: at most 256 of `A-Za-z0-9_=,:.-`.
+    RustLog,
+    |v| {
+        let ok = v.len() <= 256
+            && v.bytes().all(
+                |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b',' | b':' | b'.' | b'-'),
+            );
+        ok.then_some(()).ok_or("not a log filter")
+    }
+);
+
+// The token is a secret: it never shows in a debug line.
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(<hidden>)")
+    }
+}
+impl std::fmt::Debug for AppId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AppId({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for PackageId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PackageId({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for VersionText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VersionText({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for Executable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Executable({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for RustLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RustLog({:?})", self.0)
+    }
+}
+
+/// The host API version an app server is told: 1-999.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct HostApi(u32);
+
+impl HostApi {
+    pub fn new(value: u32) -> Result<Self, String> {
+        if (1..=999).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err("host API versions are 1-999".into())
+        }
+    }
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for HostApi {
+    type Error = String;
+    fn try_from(value: u32) -> Result<Self, String> {
+        Self::new(value)
+    }
+}
+
+impl From<HostApi> for u32 {
+    fn from(value: HostApi) -> u32 {
+        value.0
+    }
+}
+
+/// Most variables [`AppAction::Start`] carries besides the token.
+pub const MAX_APP_ENV: usize = 16;
+
+/// The OAuth client variables an app gets from RAST's environment
+/// (`RAST_<NAME>_CLIENT_ID` and `_CLIENT_SECRET`): at most [`MAX_APP_ENV`];
+/// values of 1-1024 characters from `A-Za-z0-9._~+/=:-`, so a value cannot
+/// hold a quote, `$`, backslash, space or newline and the env file cannot
+/// gain lines. Secrets: the values stay out of debug lines.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "BTreeMap<String, String>",
+    into = "BTreeMap<String, String>"
+)]
+pub struct AppEnv(BTreeMap<String, String>);
+
+impl AppEnv {
+    pub fn new(vars: BTreeMap<String, String>) -> Result<Self, String> {
+        if vars.len() > MAX_APP_ENV {
+            return Err(format!("at most {MAX_APP_ENV} variables"));
+        }
+        for (name, value) in &vars {
+            if !valid_client_variable(name) {
+                return Err("only RAST_<NAME>_CLIENT_ID and _CLIENT_SECRET".into());
+            }
+            if value.is_empty()
+                || value.len() > 1024
+                || !value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b':' | b'-')
+                })
+            {
+                return Err("a value is 1-1024 of A-Za-z0-9._~+/=:-".into());
+            }
+        }
+        Ok(Self(vars))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.iter()
+    }
+}
+
+impl TryFrom<BTreeMap<String, String>> for AppEnv {
+    type Error = String;
+    fn try_from(vars: BTreeMap<String, String>) -> Result<Self, String> {
+        Self::new(vars)
+    }
+}
+
+impl From<AppEnv> for BTreeMap<String, String> {
+    fn from(env: AppEnv) -> Self {
+        env.0
+    }
+}
+
+impl std::fmt::Debug for AppEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+/// `RAST_<NAME>_CLIENT_ID` or `_CLIENT_SECRET`, `NAME` of `A-Z`, `0-9`, `_`
+/// (the variables RAST passes on to apps), at most 64 characters.
+fn valid_client_variable(name: &str) -> bool {
+    let stem = name.strip_prefix("RAST_").and_then(|rest| {
+        rest.strip_suffix("_CLIENT_ID")
+            .or_else(|| rest.strip_suffix("_CLIENT_SECRET"))
+    });
+    name.len() <= 64
+        && stem.is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+/// What [`Request::App`] does. Every field is checked when the request is
+/// read; paths and the unit are built by the helper from its own settings
+/// and these checked values only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum AppAction {
+    /// The app's user and folders (created or adopted, owners moved once):
+    /// `{user, uid, gid, rastGid, created, migrated, skipped, dataDir}`.
+    Prepare { app: AppId },
+    /// Run the app's server in `rast-app-<app>.service`: `{unit, pid}`. The
+    /// token and `env` go to files only root reads, never to the unit's
+    /// properties.
+    Start {
+        app: AppId,
+        package: PackageId,
+        version: VersionText,
+        executable: Executable,
+        #[serde(rename = "rastVersion")]
+        rast_version: VersionText,
+        #[serde(rename = "hostApi")]
+        host_api: HostApi,
+        token: Token,
+        #[serde(default, rename = "rustLog", skip_serializing_if = "Option::is_none")]
+        rust_log: Option<RustLog>,
+        #[serde(default, skip_serializing_if = "AppEnv::is_empty")]
+        env: AppEnv,
+    },
+    /// Stop the app's unit and remove its secret files: `{was}`.
+    Stop { app: AppId },
+    /// Every app unit's state: `{apps: [...]}`. An empty struct variant: see
+    /// [`HardwareAction::Probe`].
+    Status {},
+    /// Make the app's own socket reachable by the `rast` group: `{changed}`.
+    OpenSocket { app: AppId },
 }
 
 /// The version of [`FileAction`] the root helper serves (its status' `files`).
@@ -451,6 +735,15 @@ impl TerminalClient {
                 crate::hardware::probe::BUDGET + Duration::from_secs(20),
                 MAX_HARDWARE_LINE,
             ),
+            // Chowning a whole data folder takes its time; starting a unit
+            // waits for `systemd-run`; the rest is quick.
+            Request::App { action } => match action {
+                AppAction::Prepare { .. } => (Duration::from_secs(600), MAX_LINE),
+                AppAction::Start { .. } | AppAction::Stop { .. } => {
+                    (Duration::from_secs(90), MAX_LINE)
+                }
+                _ => (Duration::from_secs(30), MAX_LINE),
+            },
             _ => (RESPONSE_TIMEOUT, MAX_LINE),
         };
         let answer = tokio::time::timeout(wait, read_line_capped(&mut reader, cap))
@@ -498,6 +791,12 @@ impl TerminalClient {
             })
             .await?;
         serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
+    }
+
+    /// Do `action` for an app package's server (see [`Request::App`]). An
+    /// older helper refuses; check `status`' `apps` first.
+    pub async fn app(&self, action: AppAction) -> Result<Value, TerminalError> {
+        Ok(self.request(&Request::App { action }).await?.0)
     }
 
     /// Read `length` bytes of a server file from `offset`: its `{size,
@@ -783,6 +1082,212 @@ mod tests {
             r#"{"user":1}"#,
         ] {
             assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
+        app_requests_are_strict();
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn start_line(extra: &str) -> String {
+        format!(
+            r#"{{"op":"app","action":{{"do":"start","app":"agent","package":"ai-agent","version":"1.20.0","executable":"bin/rast-ai-agent","rastVersion":"0.12.0","hostApi":11,"token":"{TOKEN}"{extra}}}}}"#
+        )
+    }
+
+    /// The `app` op's cases of [`requests_are_strict`].
+    fn app_requests_are_strict() {
+        let start: Request = serde_json::from_str(&start_line(
+            r#","rustLog":"info","env":{"RAST_ANTIGRAVITY_CLIENT_ID":"id-1","RAST_ANTIGRAVITY_CLIENT_SECRET":"s3cr3t.~+/=:-"}"#,
+        ))
+        .unwrap();
+        let Request::App {
+            action:
+                AppAction::Start {
+                    app,
+                    executable,
+                    host_api,
+                    env,
+                    ..
+                },
+        } = &start
+        else {
+            panic!("{start:?}");
+        };
+        assert_eq!(
+            (app.as_str(), executable.as_str(), host_api.get()),
+            ("agent", "bin/rast-ai-agent", 11)
+        );
+        assert_eq!(env.iter().count(), 2);
+        // The secrets stay out of debug lines, and the request round-trips.
+        let shown = format!("{start:?}");
+        assert!(
+            !shown.contains(TOKEN) && !shown.contains("s3cr3t"),
+            "{shown}"
+        );
+        let again: Request = serde_json::from_str(&serde_json::to_string(&start).unwrap()).unwrap();
+        assert_eq!(again, start);
+
+        for good in [
+            r#"{"op":"app","action":{"do":"prepare","app":"agent"}}"#,
+            r#"{"op":"app","action":{"do":"stop","app":"a"}}"#,
+            r#"{"op":"app","action":{"do":"status"}}"#,
+            r#"{"op":"app","action":{"do":"open-socket","app":"rastweb"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(good).is_ok(), "{good}");
+        }
+        assert_eq!(
+            serde_json::to_string(&Request::App {
+                action: AppAction::Status {}
+            })
+            .unwrap(),
+            r#"{"op":"app","action":{"do":"status"}}"#
+        );
+        let long = "a".repeat(41);
+        let mut bad: Vec<String> = [
+            // Extra fields at every level.
+            r#"{"op":"app","action":{"do":"prepare","app":"agent","user":"root"}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":"agent","path":"/etc"}}"#,
+            r#"{"op":"app","action":{"do":"stop","app":"agent","unit":"ssh.service"}}"#,
+            r#"{"op":"app","action":{"do":"status","property":"User=root"}}"#,
+            r#"{"op":"app","action":{"do":"status","command":"id"}}"#,
+            r#"{"op":"app","action":{"do":"open-socket","app":"agent","path":"/x"}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":"agent"},"user":1}"#,
+            r#"{"op":"app","do":"prepare","app":"agent"}"#,
+            // Other actions, missing parts, wrong shapes.
+            r#"{"op":"app","action":{"do":"exec","command":"id"}}"#,
+            r#"{"op":"app","action":{"do":"Prepare","app":"agent"}}"#,
+            r#"{"op":"app","action":{"do":"prepare"}}"#,
+            r#"{"op":"app","action":{}}"#,
+            r#"{"op":"app","action":"status"}"#,
+            r#"{"op":"app"}"#,
+            // App ids.
+            r#"{"op":"app","action":{"do":"prepare","app":"a/b"}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":".."}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":"../etc"}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":"Agent"}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":"agent-"}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":""}}"#,
+            r#"{"op":"app","action":{"do":"prepare","app":"a b"}}"#,
+            r#"{"op":"app","action":{"do":"stop","app":"a;id"}}"#,
+        ]
+        .map(str::to_string)
+        .into();
+        bad.push(format!(
+            r#"{{"op":"app","action":{{"do":"prepare","app":"{long}"}}}}"#
+        ));
+        // Start: extra fields, then every field wrong in turn.
+        bad.push(start_line(r#","user":"root""#));
+        bad.push(start_line(r#","unit":"x.service""#));
+        bad.push(start_line(r#","path":"/etc""#));
+        bad.push(start_line(r#","property":"User=root""#));
+        bad.push(start_line(r#","command":"id""#));
+        for (from, to) in [
+            (r#""package":"ai-agent""#, r#""package":"Ai/Agent""#),
+            (r#""package":"ai-agent""#, r#""package":"""#),
+            (r#""version":"1.20.0""#, r#""version":"1.20 0""#),
+            (r#""version":"1.20.0""#, r#""version":"1.20.0'""#),
+            (r#""version":"1.20.0""#, r#""version":"1.20.0\"x""#),
+            (r#""version":"1.20.0""#, r#""version":"../1.0""#),
+            (r#""version":"1.20.0""#, r#""version":"""#),
+            (r#""version":"1.20.0""#, r#""version":"1.0.0;id""#),
+            (r#""rastVersion":"0.12.0""#, r#""rastVersion":"0.12 0""#),
+            (
+                r#""executable":"bin/rast-ai-agent""#,
+                r#""executable":"/bin/sh""#,
+            ),
+            (
+                r#""executable":"bin/rast-ai-agent""#,
+                r#""executable":"../x""#,
+            ),
+            (
+                r#""executable":"bin/rast-ai-agent""#,
+                r#""executable":"bin/../x""#,
+            ),
+            (
+                r#""executable":"bin/rast-ai-agent""#,
+                r#""executable":"bin//x""#,
+            ),
+            (
+                r#""executable":"bin/rast-ai-agent""#,
+                r#""executable":"bin/a b""#,
+            ),
+            (
+                r#""executable":"bin/rast-ai-agent""#,
+                r#""executable":"bin/$x""#,
+            ),
+            (r#""executable":"bin/rast-ai-agent""#, r#""executable":"""#),
+            (r#""hostApi":11"#, r#""hostApi":0"#),
+            (r#""hostApi":11"#, r#""hostApi":1000"#),
+            (r#""hostApi":11"#, r#""hostApi":"11""#),
+            (r#""hostApi":11"#, r#""hostApi":-1"#),
+        ] {
+            bad.push(start_line("").replace(from, to));
+        }
+        let uppercase = TOKEN.to_uppercase();
+        for token in [
+            "".to_string(),
+            "abc".to_string(),
+            uppercase,
+            format!("{TOKEN}0"),
+            TOKEN.replace('0', "g"),
+            TOKEN.replace('1', "\\n"),
+        ] {
+            bad.push(start_line("").replace(TOKEN, &token));
+        }
+        for extra in [
+            r#","rustLog":"info\nX=1""#,
+            r#","rustLog":"info 'x'""#,
+            r#","rustLog":"$HOME""#,
+            // Environment names outside the rule, and too many.
+            r#","env":{"PATH":"x"}"#,
+            r#","env":{"LD_PRELOAD":"/x.so"}"#,
+            r#","env":{"RAST_APP_TOKEN":"abc"}"#,
+            r#","env":{"RAST__CLIENT_ID":"a"}"#,
+            r#","env":{"RAST_x_CLIENT_ID":"a"}"#,
+            r#","env":{"RAST_A_CLIENT_ID ":"a"}"#,
+            r#","env":{"RAST_A_CLIENT_IDX":"a"}"#,
+            // Values with a newline, quote, `$`, backslash, space; empty.
+            r#","env":{"RAST_A_CLIENT_ID":"a\nB=1"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"a\"b"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"a'b"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"$HOME"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"a\\b"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"a b"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"a#b"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":"a%b"}"#,
+            r#","env":{"RAST_A_CLIENT_ID":""}"#,
+            r#","env":{"RAST_A_CLIENT_ID":1}"#,
+            r#","env":["RAST_A_CLIENT_ID"]"#,
+        ] {
+            bad.push(start_line(extra));
+        }
+        let many: Vec<String> = (0..17)
+            .map(|i| format!(r#""RAST_V{i}_CLIENT_ID":"x""#))
+            .collect();
+        bad.push(start_line(&format!(r#","env":{{{}}}"#, many.join(","))));
+        bad.push(start_line(&format!(
+            r#","env":{{"RAST_A_CLIENT_ID":"{}"}}"#,
+            "x".repeat(1025)
+        )));
+        for line in &bad {
+            assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+        }
+        // The limits themselves are fine.
+        let many: Vec<String> = (0..16)
+            .map(|i| format!(r#""RAST_V{i}_CLIENT_ID":"x""#))
+            .collect();
+        for ok in [
+            start_line(&format!(r#","env":{{{}}}"#, many.join(","))),
+            start_line(&format!(
+                r#","env":{{"RAST_A_CLIENT_ID":"{}"}}"#,
+                "x".repeat(1024)
+            )),
+            start_line("").replace(
+                r#""app":"agent""#,
+                &format!(r#""app":"{}""#, "a".repeat(40)),
+            ),
+        ] {
+            assert!(serde_json::from_str::<Request>(&ok).is_ok(), "{ok}");
         }
     }
 
