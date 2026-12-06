@@ -110,13 +110,16 @@ pub fn start_script(install: &Install) -> Option<String> {
         return None;
     }
     let package = &install.package;
-    // No single quote may appear: the script sits inside `sh -c '…'`.
+    // No single quote may appear: the script sits inside `sh -c '…'`. No
+    // `${` either: systemd-run expands `${NAME}` in the command line itself
+    // (an unknown name becomes empty), before the shell sees it.
     let mut inner = String::from("apt-get update -q || true; ");
     let (target, guard, refusal) = match &install.version {
         Some(version) => {
             inner.push_str(&format!(
                 "ver=\"\"; for v in $(apt-cache madison {package} | cut -d\"|\" -f2 | tr -d \" \"); do \
-                 u=${{v#*:}}; u=${{u%%-*}}; if [ \"$u\" = \"{version}\" ]; then ver=\"$v\"; break; fi; done; \
+                 u=$(printf \"%s\" \"$v\" | sed -e \"s/^[0-9]*://\" -e \"s/-[^-]*$//\"); \
+                 if [ \"$u\" = \"{version}\" ]; then ver=\"$v\"; break; fi; done; \
                  if [ -z \"$ver\" ]; then echo \"E: apt has no {package} at {version}, the version of the loaded driver\"; exit 1; fi; "
             ));
             (
@@ -506,6 +509,11 @@ mod tests {
             "{script}"
         );
         assert!(script.contains(r#"[ "$u" = "595.112.07" ]"#), "{script}");
+        // The epoch and the Debian revision come off with sed.
+        assert!(
+            script.contains(r#"sed -e "s/^[0-9]*://" -e "s/-[^-]*$//""#),
+            "{script}"
+        );
         assert!(
             script.contains(
                 r#"apt-get -s install --no-install-recommends "libnvidia-encode-595=$ver""#
@@ -543,6 +551,9 @@ mod tests {
             assert_eq!(script.matches('\'').count(), 4, "{script}");
             let body = script.split("/bin/sh -c '").nth(1).unwrap();
             assert!(!body.trim_end_matches('\'').contains('\''), "{script}");
+            // systemd-run would expand `${…}` itself (unknown names become
+            // empty), so the body uses none.
+            assert!(!body.contains("${"), "{script}");
             // The tokens that came from the suggestion are plain.
             let tokens = [Some(install.package.as_str()), install.version.as_deref()];
             for token in tokens.into_iter().flatten() {
