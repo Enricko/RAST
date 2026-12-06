@@ -85,6 +85,46 @@ sudo systemctl status rast-app-agent.service
   rast-terminal.service` (open Terminal shells end). RAST asks the helper
   every 30 seconds and starts the servers once it serves `apps`.
 
+### GPU metrics
+
+Resource Monitor's GPU cards read NVIDIA load and Intel engine load through
+`rast-gpu-metrics.service`, a transient unit that the root helper starts
+([TERMINAL.md](TERMINAL.md#gpu-metrics)). AMD values and Intel's clock come
+from `/sys`, read by `rast.service`, so a server with AMD GPUs only never
+starts the unit.
+
+```bash
+systemctl status rast-gpu-metrics.service      # absent on a server without NVIDIA or Intel GPU counters
+sudo journalctl -u rast-gpu-metrics -f         # the unit's own log
+sudo rast terminal status                      # "reads GPU load" once the helper serves it
+```
+
+- **Start:** RAST asks the root helper for a sample every monitor interval
+  (`monitor_interval_secs`, 5 seconds by default). The helper starts the unit
+  on the first request when an NVIDIA GPU or an Intel GPU with engine counters
+  is present. There is nothing to enable.
+- **Stop:** the unit stops with `rast.service` (`BindsTo`). The first request
+  after RAST starts again starts it from the new binary. The helper also stops
+  it when the server has no GPU to read, and restarts it when the GPUs or the
+  interval change or its sample stops updating. A crash restarts the unit
+  with a backoff of up to 5 minutes. The journal logs a change once and
+  never a reading.
+- **Sleeping GPUs stay asleep.** A laptop's NVIDIA GPU powers down when
+  nothing uses it, and each query wakes it. The monitor therefore reads a GPU
+  that is asleep not at all, and a GPU that reads idle twice in a row rests
+  for 30 seconds without being read. The card shows "Asleep" or "Idle", and
+  load that starts during a rest can show up to 30 seconds late. A GPU that
+  something else keeps awake (a display, a CUDA program, an encode) is read
+  every interval.
+- **Needs a helper restart:** a root helper started before GPU metrics lacks
+  the `metrics` action. Administrators see "Load needs a helper restart" on
+  the cards and `needs: "helper-restart"` in the snapshot. Run `sudo systemctl
+  restart rast-terminal.service`. The restart ends open root shells. RAST asks again within 30 seconds. When the helper is
+  off, the cards say "Load needs the root helper": `sudo rast terminal
+  enable`.
+- **Limits:** memory 96 M, 16 tasks. A unit that fails shows its last journal
+  line as the cards' message for administrators.
+
 ## Monitoring and alerting
 
 Recommended minimum:

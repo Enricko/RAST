@@ -1402,8 +1402,13 @@ Also: no accelerators, no V4L2 nodes; disks `nvme0n1` (nvme, 256 GB) and
 
 ## 16. Phase 2 plan: live GPU metrics
 
-Status: planned 2026-12-06 on branch `feat/gpu-metrics` (from main
-a0f3fe9); no code yet. Phase 2 gives Resource Monitor a GPU panel: per GPU
+Status: built 2026-12-06 on branch `feat/gpu-metrics` (from main a0f3fe9),
+tasks 1-13: readers, PMU and NVML (b7b8d26), the metrics unit, helper op,
+sampler, snapshot and history (acb0b14), the GPU panel (d2bbb17) and the docs
+(task 13, uncommitted when written). Rollout and the live check (task 14,
+§16.14, §16.15) are still open, and AMD and Intel xe are verified on
+fixtures only. The text below is the plan; "Differences from the plan" at the
+end of this section lists where the code differs. Phase 2 gives Resource Monitor a GPU panel: per GPU
 its load, video engine load, video memory, temperature, power and clock,
 updated with every `monitor` sample, and `metric=gpu` in the history
 endpoint. Servers without a GPU show no panel. Phase 2 adds no host API, no
@@ -2036,3 +2041,33 @@ default.
 | 7 | The helper restart on prod (open root shells end) | At deploy, with the maintainer's OK |
 | 8 | `nouveau`, `radeon` and virtual GPUs are left out. | Left out |
 | 9 | VRAM of discrete Intel GPUs (xe exposes it outside sysfs's plain files) | Null in phase 2 |
+
+### 16.18 Differences from the plan
+
+Where the code as built differs from §16.1-§16.17 (the code is the record):
+
+- **`needs` values.** Besides `helper` and `helper-restart`, `needs` is `unit`
+  whenever the unit has no usable sample: the helper did not answer, the unit
+  failed or restarts, the sample was refused or out of date, or an Intel
+  GPU's counters could not be opened. In the last case the GPU stays `awake`
+  with its clock, `source` is `sysfs` and `message` carries the reason.
+- **Where the unit is recognised.** `in_metrics_unit()` accepts exactly the
+  line `0::/system.slice/rast-gpu-metrics.service` in `/proc/self/cgroup`. It
+  guards against running the command by hand and is not a security boundary.
+- **Intel power** is computed by RAST from `energy1_input` deltas between two
+  ticks (`readings::watts_from_energy`), not by the unit. The first tick after
+  a start has no power value.
+- **NVIDIA driver mismatch.** An NVIDIA GPU whose probe found a module and
+  library mismatch shows `unavailable` with the probe's problem text, and RAST
+  does not ask the helper for it. A server whose only GPUs are of this kind or
+  AMD sends no `metrics` request.
+- **The helper's NVIDIA device set** needs `/dev/nvidiactl` and one
+  `/dev/nvidia<minor>` per GPU (the minor from sysfs), each a real character
+  device. A DRM render node is not needed.
+- **The helper's `status` is asked** until it answers with `hardware` of 2 or
+  more; after that RAST sends `metrics` only, and asks `status` again when the
+  helper refuses (`unsupported`), is off or stops answering. The plan's "at
+  most every 30 s" applies while the level is not known to be ready.
+- **A unit with nothing to sample** (no NVIDIA GPU with a node, no Intel PMU in
+  its own view) prints "there is no GPU to sample here" and exits 0, so
+  `Restart=on-failure` leaves it stopped.

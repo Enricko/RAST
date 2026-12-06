@@ -167,7 +167,10 @@ See [Terminal](TERMINAL.md) for the details.
 ## Resource Monitor, Docker, Backup Center and Activity Logs
 
 - **Resource Monitor**: live CPU, memory, swap, disks, network and
-  containers.
+  containers. A server with a GPU also shows one card per GPU with its load,
+  video memory, temperature and power where the GPU reports them. A GPU that is
+  asleep shows "Asleep", and an idle one "Idle"; load that starts while a GPU
+  rests can take up to 30 seconds to show.
 - **Docker**: run Docker Compose stacks; start and stop them and read
   their logs. Docker work goes through RAST's own worker, separate from the web
   server.
