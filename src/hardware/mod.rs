@@ -34,6 +34,7 @@ pub mod disks;
 pub mod gpu;
 pub mod grants;
 pub mod inspect;
+pub mod install;
 pub mod lease_service;
 pub mod leases;
 pub mod metrics;
@@ -303,6 +304,8 @@ struct Shared {
     skipping: Vec<String>,
     /// The last stored probe, so a scan reads the database once.
     cache: Option<Arc<Stored>>,
+    /// The Install button's package that is being installed.
+    installing: Option<install::Running>,
 }
 
 /// The server's hardware: the inventory read from `/sys` and `/proc`, and the
@@ -352,6 +355,7 @@ impl Hardware {
                 scanned_at: None,
                 skipping: Vec::new(),
                 cache: None,
+                installing: None,
             }),
             leases: Arc::new(leases::Leases::new()),
             sampling: std::sync::OnceLock::new(),
@@ -678,6 +682,7 @@ impl Hardware {
             shared.scanning,
             shared.scanned_at,
             &shared.skipping,
+            shared.installing.as_ref(),
         )
     }
 }
@@ -738,11 +743,13 @@ fn build_report(
     scanning: bool,
     scanned_at: Option<i64>,
     skipping: &[String],
+    installing: Option<&install::Running>,
 ) -> Value {
     let mut gpus = inventory.gpus.clone();
     let mut v4l2 = inventory.v4l2.clone();
     let mut video = Value::Array(Vec::new());
     let mut summary = video::Summary::default();
+    let mut install_rows = Value::Array(Vec::new());
     let mut details = json!({
         "tools": {"gstreamer": null},
         "tests": 0, "confirmed": 0, "kept": 0, "units": 0, "skipped": 0,
@@ -757,6 +764,7 @@ fn build_report(
         merge_v4l2(&mut v4l2, &answer.v4l2);
         summary = video::summary(&answer.video);
         video = json!(answer.video);
+        install_rows = install::report(&answer.video, installing);
         details = json!({
             "tools": answer.tools,
             "tests": answer.video.len(),
@@ -783,6 +791,7 @@ fn build_report(
         "disks": inventory.disks,
         "video": video,
         "summary": summary,
+        "install": install_rows,
         "probe": details,
     })
 }

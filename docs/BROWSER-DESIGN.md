@@ -2893,6 +2893,32 @@ package.
 - No new crate, port, `rast.toml` key or route prefix (`hardware` is
   reserved since phase 1). One table.
 
+### 17.17 Follow-up: Install button
+
+The maintainer asked why "needs a package" leaves the installing to them.
+A video row now carries `install` beside `hint`: `{package, version}` for a
+package on a fixed list (the GStreamer plugin packages, `gstreamer1.0-libav`,
+the Intel and Mesa VA drivers, `libnvidia-encode-<major>` and
+`libnvidia-decode-<major>`), or `null`. A missing element whose plugin and
+driver files are present gets `null`: the page says "Not supported by this
+GPU". `GET /api/hardware` adds the distinct packages as top-level `install`.
+The stored probe stays compatible (`install` defaults to `null`, format 1);
+rows stored before the button show their hint until the next scan.
+
+`POST /api/hardware/install {package}` (administrators, CSRF) accepts only a
+package the current probe suggests: 404 `not_suggested` otherwise, 409
+`in_progress` while an install or a scan runs. It starts a job that runs apt
+in the unit `rast-component-hw-<package>` through the root helper (the
+server-components code, shared), then starts a Rescan. The script is built
+from validated tokens only. Before any install apt simulates it
+(`apt-get -s`) and the script refuses when a package would be removed.
+NVIDIA libraries add the §12 rule: the script finds the candidate whose
+upstream version equals the loaded kernel module's (`apt-cache madison`),
+simulates that exact version and refuses when the plan would upgrade,
+downgrade or remove any installed package ("apt would also change the NVIDIA
+driver; install it at a time the server can restart"). Only then does it
+install `<package>=<version>`.
+
 ### 17.16 Open questions
 
 Decided by the maintainer on 2026-12-06: questions 1, 4, 6 and 10 as
