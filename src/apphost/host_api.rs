@@ -43,10 +43,11 @@
 //! The command and session routes (`/v1/terminal/*`, `/v1/sandbox/*`,
 //! `/v1/users/{id}/window-sessions…`) answer only RAST AI (app `agent` of
 //! package `ai-agent`, see [`PRIVILEGED_HOST_APPS`]): any other app gets 403
-//! with the code `not_granted`. `/v1/terminal/run` and
-//! `/v1/terminal/run-result` also need `userId` to be an active
-//! administrator (403 `administrator_required`); `/v1/sandbox/*` keeps its
-//! per-account sandbox check.
+//! with the code `not_granted`. `/v1/sandbox/*` keeps its per-account
+//! sandbox check. RAST AI also runs fixed jobs (document conversion, its
+//! browser) and guarded read-only commands as root for ordinary accounts,
+//! so `/v1/terminal/*` does not require an administrator yet; that waits
+//! for narrow routes for those jobs (docs/PACKAGE-USERS.md §11).
 //!
 //! Later versions add routes; a route of a version never changes meaning.
 
@@ -222,18 +223,6 @@ async fn require_grant(request: Request, next: Next) -> Response {
             .into_response();
     }
     next.run(request).await
-}
-
-/// 403 `administrator_required`: the command runs as root for the account.
-fn administrators_only() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({"error": {
-            "code": "administrator_required",
-            "message": "commands as root run only for administrators",
-        }})),
-    )
-        .into_response()
 }
 
 /// The connection's peer must be the app's own user (RAST's in same-user
@@ -1026,15 +1015,12 @@ async fn run_result(
     state: &AppState,
     client: crate::terminal::TerminalClient,
     body: RunResultBody,
-    administrators_only_please: bool,
 ) -> Response {
     if !crate::terminal::valid_run_id(&body.run_id) {
         return AppError::bad_request("a run id is 1-64 letters, digits, - and _").into_response();
     }
-    match acting_user(state, body.user_id).await {
-        Ok(user) if administrators_only_please && !user.is_admin() => return administrators_only(),
-        Ok(_) => {}
-        Err(error) => return error.into_response(),
+    if let Err(error) = acting_user(state, body.user_id).await {
+        return error.into_response();
     }
     match client
         .run_result(body.user_id, &body.run_id, body.wait_secs)
@@ -1054,13 +1040,7 @@ async fn terminal_run_result(
     State(state): State<AppState>,
     Json(body): Json<RunResultBody>,
 ) -> Response {
-    run_result(
-        &state,
-        crate::terminal::TerminalClient::default(),
-        body,
-        true,
-    )
-    .await
+    run_result(&state, crate::terminal::TerminalClient::default(), body).await
 }
 
 async fn sandbox_run_result(
@@ -1068,7 +1048,7 @@ async fn sandbox_run_result(
     Json(body): Json<RunResultBody>,
 ) -> Response {
     let client = crate::sandbox::client(&state.config);
-    run_result(&state, client, body, false).await
+    run_result(&state, client, body).await
 }
 
 async fn terminal_run(State(state): State<AppState>, Json(body): Json<RunBody>) -> Response {
@@ -1080,10 +1060,6 @@ async fn terminal_run(State(state): State<AppState>, Json(body): Json<RunBody>) 
         Ok(user) => user,
         Err(error) => return error.into_response(),
     };
-    // As root for the account: administrators only.
-    if !user.is_admin() {
-        return administrators_only();
-    }
     let name = user.username.to_ascii_lowercase();
     match crate::terminal::TerminalClient::default()
         .run_with(

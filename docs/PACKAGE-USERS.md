@@ -49,7 +49,7 @@ Every app, window-only too, gets a `host.sock` today.
 | Logs | The unit's own journal: `journalctl -u rast-app-<id>`. App Center shows the last lines on failure. |
 | Without the helper | Package servers stay stopped, with a notice. An explicit setting, `app_servers_same_user = true`, keeps today's same-uid mode for development, with a loud warning. `scripts/run-local.sh` sets it. |
 | Helper peers | Also check the peer's cgroup: only processes in `rast.service` (and root). |
-| Host API | Command and session routes (`/v1/terminal/*`, `/v1/sandbox/*`, `/v1/users/{id}/window-sessions`) only for granted apps (RAST AI), hard-coded in RAST. `/v1/terminal/*` also needs `userId` to be an active administrator; `/v1/sandbox/*` keeps its per-account sandbox check. Other apps get 403 (§10). |
+| Host API | Command and session routes (`/v1/terminal/*`, `/v1/sandbox/*`, `/v1/users/{id}/window-sessions`) only for granted apps (RAST AI), hard-coded in RAST. `/v1/sandbox/*` keeps its per-account sandbox check. Other apps get 403 `not_granted` (§10). An administrator rule for `/v1/terminal/*` waits (§11). |
 | Schema | No `rast.db` or `agent.db` change. No host API version bump: 12 stays reserved for RAST Browser phase 3. |
 
 ## 3. What packages need today
@@ -508,7 +508,7 @@ the same restart, so one restart covers both.
   commands as root for whatever account id the app names, with no
   administrator check in RAST: RAST AI checks that itself (`guard.rs`,
   Chrome and LibreOffice units). Before this plan, any package token could
-  use them. Task 9 limits them to RAST AI and to active administrators. RAST AI keeps that power by
+  use them. Task 9 limits them to RAST AI. RAST AI keeps that power by
   design, so its own isolation matters most for RAST Web and future
   packages. `/v1/files/*` still acts as any account for every app with a
   server; that trust stays.
@@ -550,7 +550,8 @@ Decided by the maintainer on 2026-12-05:
 | --- | --- |
 | System users | Static users `rast-app-<id>` through `useradd`, as planned |
 | Without the helper | App servers stay stopped until the helper serves `apps`; same-user mode only for development (`app_servers_same_user`, `run-local.sh`) |
-| Host API grants | Hard-coded: only RAST AI, and `/v1/terminal/*` only for active administrators |
+| Host API grants | Hard-coded: only RAST AI |
+| Administrator rule for `/v1/terminal/*` | Waits. RAST AI runs root commands for ordinary accounts in three places (guarded read-only commands in `tools.rs`, document conversion in `convert.rs`, its browser in `browser.rs`). First those jobs get narrow helper routes with fixed templates, like the hardware probe; then `/v1/terminal/*` becomes administrators only |
 | Logs | Each unit's own journal |
 
 Still open:

@@ -3965,25 +3965,21 @@ async fn host_api_privileged_routes_are_for_granted_apps() {
     }
     assert_eq!(window_session_count(&server).await, 0);
 
-    // RAST AI: commands as root only for an administrator's account.
-    for (uri, body) in [
-        (
-            "/v1/terminal/run",
-            json!({"userId": alice, "command": "true", "timeoutSecs": 5}),
-        ),
-        (
+    // RAST AI passes the grant for an ordinary account and an
+    // administrator alike (the helper decides after: 409 or 503 here, never
+    // a 403). The administrator rule waits for narrow routes for RAST AI's
+    // fixed jobs (docs/PACKAGE-USERS.md §11).
+    for user in [alice, admin] {
+        let (status, answer) = call(
+            &granted,
+            "POST",
             "/v1/terminal/run-result",
-            json!({"userId": alice, "runId": "abc", "waitSecs": 0}),
-        ),
-    ] {
-        let (status, answer) = call(&granted, "POST", uri, body).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");
-        assert_eq!(
-            answer["error"]["code"], "administrator_required",
-            "{answer}"
-        );
+            json!({"userId": user, "runId": "abc", "waitSecs": 0}),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{answer}");
     }
-    // A turned-off administrator is not one.
+    // A turned-off account is refused.
     server
         .create_user("retired", ADMIN_PASSWORD, Role::Admin)
         .await;
@@ -4001,20 +3997,6 @@ async fn host_api_privileged_routes_are_for_granted_apps() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
-    assert_ne!(
-        answer["error"]["code"], "administrator_required",
-        "{answer}"
-    );
-    // An administrator's account passes this gate (the helper decides
-    // after: 409 or 503 here, never this 403).
-    let (status, answer) = call(
-        &granted,
-        "POST",
-        "/v1/terminal/run-result",
-        json!({"userId": admin, "runId": "abc", "waitSecs": 0}),
-    )
-    .await;
-    assert_ne!(status, StatusCode::FORBIDDEN, "{answer}");
 
     // The sandbox routes keep their own per-account check, not the
     // administrator rule: an ordinary account asks and is told (Docker is
@@ -4031,10 +4013,6 @@ async fn host_api_privileged_routes_are_for_granted_apps() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
     assert_ne!(answer["error"]["code"], "not_granted", "{answer}");
-    assert_ne!(
-        answer["error"]["code"], "administrator_required",
-        "{answer}"
-    );
 
     // Routes that are not privileged stay open to every app.
     let (status, answer) = call(&others[0], "GET", "/v1/info", json!({})).await;
