@@ -146,6 +146,13 @@ an `app` section; the `runtime` section is optional:
   (`HOST_API_SEGMENTS` in `src/packages/manifest.rs`).
 - `server.eventPrefix`: the only live event kinds and audit actions the app
   may publish.
+- `server.webSockets` (RAST with host API 12): 1 to 4 exact paths below
+  `apiPrefix` that take WebSocket connections from the RAST page, each 1 to 4
+  segments of lower-case letters, digits, `.`, `_` and `-` (64 characters at
+  most). A RAST without host API 12 refuses the field, so a package that uses
+  it sets `minRastVersion` to the first RAST with 12. A WebSocket request to
+  any other path goes through the plain proxy, which drops `Upgrade`. See the
+  `hostApi` 12 note below.
 
 ## The server program
 
@@ -406,6 +413,83 @@ A desktop page counts as open while its live updates are connected
 (`/api/events?page=<id>`); a page in a hidden tab takes a request after one
 in view had the chance. The person's clicks and keys in the frame reach
 the window as `{kind: "activity"}` messages of RAST's web bridge.
+
+`hostApi` 12 adds video encoders and WebSockets. `GET /v1/hardware` lists
+the devices an administrator allowed the app to use (Control Panel →
+Hardware, one grant per app and device; the CPU is a device too) and what
+each encodes. It answers an empty list while the app has no grant. Labels
+are vendor level ("Intel GPU", "NVIDIA GPU", "Video encoder", "CPU"), and the
+answer holds no PCI address, node path, driver version or other app's name.
+`POST /v1/hardware/leases` with `{kind: "video-encode", userId, codec, width,
+height, fps, software?}` leases an encoder for one account's work and answers
+`{leaseId, api, codec, element, device, …}`, where `api` is `nvenc`, `vaapi`,
+`v4l2` (V4L2 memory-to-memory) or `software`. RAST picks the device: the best
+API first, then the least used device, an awake GPU before a sleeping one;
+software only when `software` is true (the default) and the CPU is granted.
+`kind` is `video-encode` (`render` answers 400 `unsupported_kind`); `codec` is
+`h264`, `hevc` or `av1`; `width` and `height` are even, 16 to 4096; `fps` is
+1 to 60; any other field answers 400. A lease costs ⌈width × height × fps ÷
+(1920 × 1080 × 60)⌉ slots on the device, at least 1. The default slots are
+4 for NVENC, 4 for VA-API, 1 for V4L2 and max(1, ⌊cores ÷ 4⌋) for the CPU;
+an administrator sets 0 to 32 per device. A GPU whose encoder another
+program keeps 90 % busy counts as full. Refusals:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `bad_request`, `unsupported_kind` | a field is missing, unknown or out of range; `kind` is not `video-encode` |
+| 403 | `not_granted` | the app may use no device |
+| 403 | `no_access` | the account is inactive or may not open the app |
+| 404 | `unknown_user` | no such account |
+| 409 | `no_encoder` | none of the app's devices confirmed the codec |
+| 409 | `full` | every device that could encode it is full |
+| 409 | `too_many_leases` | the app holds 32 leases, or 2 for this account |
+| 503 | `hardware_pending` | RAST has no probe result yet; `error.retryAfterSecs` is 30 |
+| 503 | `unavailable` | the app's server has no running process yet; ask again once it runs |
+
+`DELETE /v1/hardware/leases/{leaseId}` ends a lease (`{ended: true}`; `{ended:
+false, reason}` when RAST ended it in the last 10 minutes; 404
+`unknown_lease` for any other id, another app's lease included).
+`GET /v1/hardware/leases?since=<revision>&waitSecs=<0-60>` lists the app's
+leases with a `revision`, and the leases RAST ended in the last 10 minutes
+(`ended`, newest first, 64 at most) with their `reason`: `released`,
+`revoked` (the grant was taken back), `ended-by-admin`, `access-lost`,
+`device-gone` or `server-stopped`. With `since` equal to the current
+revision, the answer waits up to `waitSecs` for a change. A lease lasts until
+the app ends it or one of these reasons applies; a RAST restart restarts the
+app's server and leases start again with it. A lease reserves room on the
+device: the app's own server keeps running without device access.
+
+`webSockets` paths take connections from the RAST page at
+`wss://<RAST>/api/<prefix>/…`, with no query string and no subprotocol.
+Before the upgrade RAST runs the sign-in and access checks of every `/api/`
+route and checks that `Origin` is the RAST page, that the account may open
+the app, that the app's server runs and that the socket limits hold. The
+answers are 400 `bad_request` (a query string), 401 `unauthorized`, 403
+`forbidden`, 429 `too_many_sockets` (8 open for an account and app, 32 for
+an app, 32 for the server) and 503 `unavailable`. Within 10 seconds the page
+sends `{"type": "rast.start", "csrf": "<token>"}`. RAST checks the token and
+keeps the message, connects to the app, and sends the page
+`{"type": "rast.ready"}`. From then on text and binary messages pass
+unchanged in both directions, at most 1 MiB from the page and 8 MiB from the
+app, with at most 16 messages in flight each way and byte budgets per socket,
+account, app and server. RAST pings both sides every 30 seconds and closes
+after 90 seconds without an answer. It closes with these codes:
+
+| Close code | When |
+| --- | --- |
+| 1008 | one send took over 15 seconds |
+| 1009 | a message over its limit |
+| 1011 | the app's server is unreachable, took no WebSocket within 10 seconds, or restarted |
+| 4401 | the session ended (checked every 60 seconds, and at once on `session.changed`) |
+| 4403 | the CSRF token was wrong, or the account lost the app, changed role, name or display name, or has a password change or 2FA enrollment pending (checked every 60 seconds, and at once on `access.changed`, `user.changed` and `settings.changed`) |
+| 4408 | no `rast.start` within 10 seconds |
+
+The app receives `GET <path>` with `Upgrade: websocket`, `X-Rast-Token`,
+`X-Rast-User` and `X-Rast-Client-Ip`, on `app.sock`; cookies,
+`Authorization`, `Origin` and the page's own `X-Rast-*` headers stay with
+RAST. The app answers 101 within 10 seconds. Close frames pass through with
+their code and reason. RAST's logs hold the app, the account, the close code
+and the duration, and no message.
 
 ## Window SDK v1
 

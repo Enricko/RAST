@@ -11,6 +11,46 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Hardware broker, host API 12 and Control Panel → Hardware.** App packages
+  lease video encoders from RAST. `GET /v1/hardware` lists the devices an
+  administrator allowed the app to use, and `POST /v1/hardware/leases`
+  reserves room on one for an account's work (`video-encode`; the answer names
+  the API, `nvenc`, `vaapi`, `v4l2` or `software`, and the GStreamer element).
+  RAST picks the device: NVENC, VA-API, V4L2, then software, the least used
+  device within an API, an awake GPU before a sleeping one. A lease opens no
+  device and keeps no GPU awake. `DELETE /v1/hardware/leases/{leaseId}` ends
+  one, and `GET /v1/hardware/leases` tells which leases RAST ended and why.
+  Apps start with no grant, and the CPU needs one too. Grants are per app
+  package and device (table `app_grants`, schema 34) and go with the package
+  when it is uninstalled. Devices take 4 slots (NVENC, VA-API), 1 (V4L2) or
+  max(1, ⌊cores ÷ 4⌋) (CPU) of 1080p60 encodes by default; administrators set
+  0 to 32 per device. Control Panel → Hardware (System group, administrators)
+  shows a tile per device, what is in use with an End button, and a switch per
+  app and device, and follows changes live. New administrator routes
+  (`GET /api/hardware/leases`, `DELETE /api/hardware/leases/{leaseId}`, `PUT
+  /api/hardware/devices/{key}/slots`, `GET /api/hardware/grants`, `PUT
+  /api/hardware/grants/{appId}/{key}`), live events `hardware.leases` and
+  `hardware.grants`, and the activity log actions `hardware.grant`,
+  `hardware.revoke`, `hardware.slots`, `hardware.lease.start`,
+  `hardware.lease.end`. `hardware.changed` and `terminal.changed` are now in
+  the known event kinds. See [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md) and
+  [docs/API.md](docs/API.md#hardware-admin).
+- **WebSocket pass-through for app packages.** A manifest lists up to four
+  paths in `app.server.webSockets`, and RAST takes the page's WebSocket on
+  those paths to the package's server after the sign-in and access checks, a
+  same-origin `Origin` and socket limits (8 per account and app, 32 per app, 32
+  per server). The page's first message carries the CSRF token, which RAST
+  keeps. Session and access are checked again every minute and at once on
+  changes. Messages pass unchanged, up to 1 MiB from the page and 8 MiB from
+  the app, within byte budgets. Close codes: 1008, 1009, 1011, 4401, 4403 and
+  4408. A package that uses the field sets `minRastVersion` to the first RAST
+  with host API 12.
+- **Rescan beside leased devices.** Rescan skips devices that apps hold
+  leases on and keeps their earlier results (`"kept": true`). The root helper's
+  `hardware` version is now 3; an existing helper needs `sudo systemctl
+  restart rast-terminal.service` (open root shells end). Until then Rescan
+  answers 409 `in_use` while leases exist. See
+  [docs/TERMINAL.md](docs/TERMINAL.md#hardware-probe).
 - **Live GPU metrics in Resource Monitor.** A GPU section shows one card per
   GPU with its load, video engine load, video memory, temperature, power and
   clock where the GPU reports them, updated with every `monitor` sample. The

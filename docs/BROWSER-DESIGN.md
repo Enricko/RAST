@@ -13,7 +13,10 @@ is the interface. Cells marked *pending* come from runs still to do.
 Section 1 holds the decisions; the rest is the evidence and the contract
 for later phases. Phase 1 (hardware detection) is planned in §15, phase 2
 (live GPU metrics) in §16, phase 3 (hardware broker, host API 12, Control
-Panel → Hardware) in §17.
+Panel → Hardware) in §17. Phases 1 and 2 are built and deployed. Phase 3 is
+built on branch `feat/hardware-broker` and reviewed: host API 12 carries
+hardware leases and the WebSocket pass-through. Host API 13 carries the
+session launcher, with §9's network rules in its first commit (phase 4).
 
 ## 1. Decision summary
 
@@ -24,7 +27,7 @@ tabs, address bar ── HTTPS / WSS ──────► rast.service: sign-in
 canvas ◄──────── W: H.264 frames ─────── │  /api/<prefix>/ → rast-browser server program
                                          │  (WebSocket pass-through, host API 12)
                                          │      │ sessions, signalling, CDP control
-                                         │      ▼ root helper starts two units per session
+                                         │      ▼ root helper starts two units per session (host API 13)
 <video> ◄─────── R: WebRTC (UDP) ─────── stream unit: host netns, leased encoder
 input ─── data channel or WebSocket ───► │  XDamage-gated capture → H.264 → W or R
                                          │  XTest keys and mouse
@@ -42,7 +45,7 @@ input ─── data channel or WebSocket ───► │  XDamage-gated captur
 | Session cap, this server | 4 running sessions, 1 per account, ≤ 10 tabs, 2 GB per browser. Other servers: §11. |
 | Transport | Start on W (H.264 over WebSocket, decoded with WebCodecs). Try WebRTC in parallel (host + srflx + optional administrator TURN); switch when ICE connects with lower RTT and loss. This reverses the plan's ladder (§6). |
 | Exposure through Cloudflare | A browser stream reachable from the internet sits behind RAST's sign-in (product) or Cloudflare Access (spike). A token in the URL alone is not enough. |
-| RAST core scope | Phase 3 adds a session launcher and WebSocket pass-through for packages (host API 12). Phases 1–2 probe devices through the root helper (§4, §12). |
+| RAST core scope | Phase 3 adds hardware leases and a WebSocket pass-through for packages (host API 12). Phase 4 adds the session launcher (host API 13), with the network rules of §9 in its first commit. Phases 1–2 probe devices through the root helper (§4, §12). |
 
 | Measure | Plan target | Measured on the test server | Status |
 | --- | --- | --- | --- |
@@ -616,9 +619,14 @@ Between the units, all in a runtime folder only the session's users reach:
 - **Audio (phase 4):** a per-session PulseAudio (or PipeWire) null sink
   whose socket lives in the same folder.
 
-**Host API 12** (phase 3) adds, besides the plan's hardware leases:
+**Host API 12** (phase 3) adds the plan's hardware leases (`video-encode`;
+`render` is reserved until GPU drawing returns) and the WebSocket
+pass-through. **Host API 13** (phase 4) adds the session launcher, whose
+first commit also carries the network rules of this section (the browser
+unit's own netns, the nftables deny list and the own resolver), so Chromium
+starts only inside them. The launcher:
 
-- **Session launcher.** A permission the administrator grants per package
+- **Session launcher** (host API 13). A permission the administrator grants per package
   (shown with what it allows: units, the host network for the stream unit,
   devices); packages without it start no sessions. RAST's root helper
   starts a session's two units from templates in RAST, never from
@@ -628,10 +636,12 @@ Between the units, all in a runtime folder only the session's users reach:
   account, the group's settings and the session's leases. One session per
   account; leases end with the session; revoking the app's grant stops its
   sessions. Session start and stop go to the activity log.
-- **Lease kinds:** `video-encode` (plan) and `render` (Chrome's GPU
-  drawing). The browser unit gets the render node, the stream unit the
-  encoder.
-- **WebSocket pass-through** under `apiPrefix`, checked like
+- **Lease kinds:** `video-encode` (host API 12) and `render` (Chrome's GPU
+  drawing, later). The browser unit gets the render node, the stream unit the
+  encoder; the launcher reads the leased node from RAST's own lease table by
+  lease id.
+- **WebSocket pass-through** (host API 12, built in phase 3) for the paths a
+  manifest lists in `app.server.webSockets` below `apiPrefix`, checked like
   `src/api/terminal.rs`: same-origin `Origin`, the CSRF token in the first
   message, session and access re-checked every minute, socket closed when
   either is gone.
@@ -814,7 +824,7 @@ Phase 5 requirements. The spike follows most of them already
 | --- | --- | --- |
 | The app "ships Chromium" | It uses the Chrome or Chromium deb the administrator installs | Same-day security updates from the vendor; Chromium builds exceed RAST's CI runners; the snap does not fit |
 | Phase 4 fallback order: WebRTC UDP → TURN → WebSocket | W first, WebRTC as an upgrade | Most installs sit behind Cloudflare Tunnel, which carries no UDP; W gives the first frame at once |
-| Phase 3: hardware leases | Leases (`video-encode`, `render`) + session launcher + WebSocket pass-through, all in host API 12 | `rast.service`'s hardening forces per-session units; the proxy drops WebSocket upgrades |
+| Phase 3: hardware leases | Host API 12: leases (`video-encode`; `render` reserved) + WebSocket pass-through (phase 3). Host API 13: the session launcher, with §9's netns, nftables deny list and resolver in its first commit (phase 4) | `rast.service`'s hardening forces per-session units; the proxy drops WebSocket upgrades; the launcher ships only together with the rules that keep Chromium off the server's own network (§17.1, §17.16 #1) |
 | Phases 1–2: test encodes and NVML inside RAST | Through the root helper in a transient unit | `rast.service` has `PrivateDevices`; phase 1 keeps it and adds one fixed helper request (§15) |
 | Phase 1: confirm codecs by a test encode | Also name the missing userspace (iHD non-free or i965; `libnvidia-encode` at the driver's exact version), install nothing | apt's NVIDIA candidate would update the driver |
 | Phase 4: GStreamer + webrtcbin with the leased encoder | In a stream unit separate from Chromium, with damage-gated capture and backpressure before the encoder | §2.4, §9 |
@@ -2090,9 +2100,9 @@ Where the code as built differs from §16.1-§16.17 (the code is the record):
 
 ## 17. Phase 3 plan: hardware broker, host API 12, Control Panel → Hardware
 
-Status: plan, 2026-12-06, branch `feat/hardware-broker` (from main 61a34d1).
-Nothing is built yet; the maintainer sees the API shape (§17.3, written to be
-read on its own) before any code. Phase 3 lets app packages lease video
+Status: built and reviewed, 2026-12-06, on branch `feat/hardware-broker` (from
+main 61a34d1); not merged or deployed yet. The text below is the plan; §17.3
+states the final contract. Phase 3 lets app packages lease video
 encoders from a broker in RAST, lets administrators choose which apps may use
 which device and see what is in use (Control Panel → Hardware), and lets
 packages take WebSockets through RAST's checks. It adds host API 12, one table
@@ -2507,13 +2517,17 @@ No entry holds a URL, a WebSocket message or a page title.
 > encoder for one account's work and answers `{leaseId, api, element,
 > device, …}`, where `api` is `nvenc`, `vaapi`, `v4l2` (V4L2
 > memory-to-memory) or `software`; RAST picks the device and answers 409
-> `full` when every fitting device is in use. `DELETE
+> `full` when every fitting device is in use, and 503 `unavailable` while the
+> app's server has no running process. `DELETE
 > /v1/hardware/leases/{leaseId}` ends a lease, and `GET /v1/hardware/leases`
 > tells which leases RAST ended and why. A lease reserves room on the device;
 > the app's own server keeps running without device access. Paths listed in
 > `app.server.webSockets` take WebSocket connections from the RAST page,
 > checked like RAST's terminals: the page's first message carries the CSRF
 > token, which RAST keeps, and the account arrives in `X-Rast-User`.
+
+The final text is in `docs/APP-PACKAGES.md` (the `hostApi` 12 note and the
+`server.webSockets` field).
 
 ### 17.4 Module layout
 
