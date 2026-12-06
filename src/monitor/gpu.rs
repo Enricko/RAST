@@ -628,13 +628,15 @@ pub struct GpuTask {
 }
 
 /// The panel's GPUs, in PCI address order.
-struct Candidate<'a> {
-    gpu: &'a Gpu,
-    vendor: Vendor,
-    id: String,
+pub(crate) struct Candidate<'a> {
+    pub(crate) gpu: &'a Gpu,
+    pub(crate) vendor: Vendor,
+    pub(crate) id: String,
 }
 
-fn candidates(inventory: &Inventory) -> Vec<Candidate<'_>> {
+/// The panel's GPUs with their `gpuN` ids; the hardware broker names devices
+/// the same way.
+pub(crate) fn candidates(inventory: &Inventory) -> Vec<Candidate<'_>> {
     inventory
         .gpus
         .iter()

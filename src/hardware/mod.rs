@@ -25,10 +25,13 @@ use crate::{
 
 use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
 
+pub mod broker;
 pub mod detect;
 pub mod disks;
 pub mod gpu;
+pub mod grants;
 pub mod inspect;
+pub mod leases;
 pub mod metrics;
 pub mod metrics_unit;
 pub mod nvml;
