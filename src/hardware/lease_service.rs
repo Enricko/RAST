@@ -45,7 +45,7 @@ pub const GRANTS_EVENT: &str = "hardware.grants";
 /// in this many milliseconds.
 const REFUSAL_WINDOW_MS: i64 = 60_000;
 /// The refusal memory keeps at most this many entries, and at most
-/// [`REFUSALS_PER_APP`] of one app.
+/// [`REFUSALS_PER_APP`] of one app; only stale entries (a minute old) go.
 const REFUSALS_MAX: usize = 1024;
 const REFUSALS_PER_APP: usize = 64;
 /// The least time between two `hardware.leases` events.
@@ -66,18 +66,6 @@ pub struct Sampling {
 /// The refusals the activity log holds this minute: app, account and code
 /// to the time of the entry.
 pub type Refusals = HashMap<(String, i64, &'static str), i64>;
-
-/// Drops the oldest entry `of` accepts.
-fn evict_oldest(seen: &mut Refusals, of: impl Fn(&(String, i64, &'static str)) -> bool) {
-    let oldest = seen
-        .iter()
-        .filter(|(key, _)| of(key))
-        .min_by_key(|(_, at)| **at)
-        .map(|(key, _)| key.clone());
-    if let Some(key) = oldest {
-        seen.remove(&key);
-    }
-}
 
 /// Why a lease was not made.
 #[derive(Debug)]
@@ -431,18 +419,17 @@ impl Hardware {
             {
                 return;
             }
-            // Room for the new entry: stale ones go first, then the oldest
-            // of this app past its own share, then the oldest of all, so
-            // one app's refusals cannot keep another's out.
+            // Room for the new entry: stale entries go. An app at its own
+            // share with every entry fresh (or a full memory) logs nothing
+            // more this minute, so one app cannot crowd out the others and
+            // each key is still logged once a minute.
             if seen.len() >= REFUSALS_PER_APP {
                 seen.retain(|_, at| now - *at < REFUSAL_WINDOW_MS);
             }
-            let mine = seen.keys().filter(|k| k.0 == app_id).count();
-            if mine >= REFUSALS_PER_APP {
-                evict_oldest(&mut seen, |k| k.0 == app_id);
-            }
-            if seen.len() >= REFUSALS_MAX {
-                evict_oldest(&mut seen, |_| true);
+            if seen.len() >= REFUSALS_MAX
+                || seen.keys().filter(|k| k.0 == app_id).count() >= REFUSALS_PER_APP
+            {
+                return;
             }
             seen.insert(key, now);
         }
@@ -502,6 +489,27 @@ impl Hardware {
             this.ended(&ended, EndReason::ServerStopped.as_str(), None)
                 .await;
         });
+    }
+
+    /// A package with no version left: the grants made for it go, and each
+    /// of its apps (those of the removed manifest and any app id its grants
+    /// name, from earlier versions) is revoked as by [`Self::revoke_app`].
+    pub async fn revoke_package(&self, package_id: &str, app_ids: &[String], actor: &AuthUser) {
+        let mut ids: Vec<String> = app_ids.to_vec();
+        match grants::apps_of_package(&self.db, package_id).await {
+            Ok(named) => ids.extend(named),
+            Err(error) => {
+                tracing::warn!(%error, package = package_id, "cannot read hardware grants")
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        for app_id in &ids {
+            self.revoke_app(app_id, actor).await;
+        }
+        if let Err(error) = grants::remove_package(&self.db, package_id).await {
+            tracing::warn!(%error, package = package_id, "cannot remove hardware grants");
+        }
     }
 
     /// An uninstalled package's app: its grants go, its leases end
@@ -1029,7 +1037,7 @@ mod tests {
         }
         {
             let seen = rig.hardware.refusals.lock().unwrap();
-            assert!(seen.len() <= REFUSALS_PER_APP + 1, "{}", seen.len());
+            assert_eq!(seen.len(), REFUSALS_PER_APP + 1);
             assert!(seen.contains_key(&("mail".to_string(), 1, "not_granted")));
         }
         // The memory still holds `mail`'s entry: a repeat stays out of the log.
@@ -1041,6 +1049,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mail, 1);
+        // The flood logged its share and no more; another app still logs.
+        let browser: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'hardware.lease.start' AND object_id = 'browser'",
+        )
+        .fetch_one(&rig.hardware.db)
+        .await
+        .unwrap();
+        assert_eq!(browser, REFUSALS_PER_APP as i64);
+        rig.hardware.audit_refusal("files", 1, "full").await;
+        assert!(rig.hardware.refusals.lock().unwrap().contains_key(&(
+            "files".to_string(),
+            1,
+            "full"
+        )));
+        // A stale entry makes room for a new one.
+        {
+            let mut seen = rig.hardware.refusals.lock().unwrap();
+            let key = ("browser".to_string(), 1000, "not_granted");
+            *seen.get_mut(&key).unwrap() -= REFUSAL_WINDOW_MS + 1;
+        }
+        rig.hardware.audit_refusal("browser", 5000, "full").await;
+        let seen = rig.hardware.refusals.lock().unwrap();
+        assert!(seen.contains_key(&("browser".to_string(), 5000, "full")));
+        assert!(!seen.contains_key(&("browser".to_string(), 1000, "not_granted")));
     }
 
     #[tokio::test]

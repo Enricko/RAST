@@ -2342,7 +2342,7 @@ the app's server runs, and the socket limits.
 | 400 | `bad_request` | a query string |
 | 401 | `unauthorized` | not signed in |
 | 403 | `forbidden` | another site's `Origin`, or the account may not open the app |
-| 429 | `too_many_sockets` | 8 open for this account and app, or 64 for the app |
+| 429 | `too_many_sockets` | 8 open for this account and app, 32 for the app, or 64 for the server (all apps together) |
 | 503 | `unavailable` | the app's server is not running |
 
 **First message.** Within 10 s the page sends one text message:
@@ -2359,10 +2359,11 @@ unchanged in both directions, text as text and binary as binary. Before
 
 | Close code (from RAST) | When |
 | --- | --- |
+| 1008 | "too slow": one send to this socket took over 15 s (a page that stopped reading); the socket closes on both sides and its bytes go back to the budgets |
 | 1009 | a message over its limit |
 | 1011 | the app's server is unreachable, or took no WebSocket within 10 s |
 | 4401 | the session ended (signed out, expired, revoked): checked every 60 s and at once on `session.changed` |
-| 4403 | the CSRF token was wrong, or the account lost the app: checked every 60 s and at once on `access.changed` |
+| 4403 | the CSRF token was wrong, or the account lost the app, changed role, name or display name, or has a password change or 2FA enrollment pending: checked every 60 s and at once on `access.changed`, `user.changed` and `settings.changed` |
 | 4408 | no `rast.start` within 10 s |
 
 Close frames from either end pass through with their code and reason. When
@@ -2702,7 +2703,9 @@ an awake GPU over a sleeping one of the same rank and use.
   the identity headers, `max_message_size` 8 MiB, a 10 s timeout.
 - **While open:** two pumps with bounded channels (16 messages each way), a
   60 s ticker, and a subscription to the event bus filtered to the account
-  (`access.changed`, `session.changed`) and the app (`package.changed`). A
+  (`access.changed`, `session.changed`, `user.changed`) and the app
+  (`package.changed`, `app.server`), and to `settings.changed` (turning on
+  mandatory 2FA closes the sockets of accounts without it at once). A
   re-check reads the session row (not revoked or expired, the account
   active; read only, as `still_admin` without the role), `may_open`, and
   that `state.apps.get(app_id)` is still the same `Arc<App>`.
@@ -2839,22 +2842,29 @@ package.
   the upgrade: sign-in, access layer, `may_open`, same-origin `Origin`, no
   query string, socket limits. The CSRF token travels in the first message,
   which RAST keeps. Session and access are re-checked every 60 s and at once
-  on `access.changed`, `session.changed`, `user.changed`, `package.changed`
-  and the app's status event; a change of the account's role, name or display
+  on `access.changed`, `session.changed`, `user.changed`, `package.changed`,
+  `settings.changed` and the app's status event; a change of the account's role, name or display
   name (the identity the app was told), a pending password change or 2FA
   enrollment closes with 4403; message sizes, messages in flight and bytes in
-  flight (16 MiB per direction and socket, 64 MiB per app) are bounded; cookies and the browser's credentials stay with RAST;
+  flight (16 MiB per direction and socket, 16 MiB per account and app, 64 MiB
+  per app, 128 MiB per server) are bounded, and a send that takes over 15 s
+  closes its socket with 1008; cookies and the browser's credentials stay
+  with RAST;
   the app's socket owner is checked before a byte is written. The HTTP proxy
   is unchanged for every other request.
 - The helper's skip list can only remove tests: entries are checked
   patterns, matched against the helper's own sysfs read, at most 16;
   `deny_unknown_fields` stays.
 - Bounds: 32 leases per app, 2 per account and app; 4 waiters per app; 64
-  ended entries per app for 10 minutes; 8 sockets per account and app, 64
-  per app; 1 MiB and 8 MiB per message; 16 MiB per direction and socket and
-  64 MiB per app in flight (at most 640 MiB held per app with every socket
-  waiting, below `MemoryMax=1G`); one refusal entry per app, account and
-  code per minute, 64 entries per app and 1024 in all (the oldest go first).
+  ended entries per app for 10 minutes; 8 sockets per account and app, 32
+  per app, 64 per server; 1 MiB and 8 MiB per message; bytes in flight 16 MiB
+  per direction and socket, 16 MiB per account and app, 64 MiB per app and
+  128 MiB per server. The bound is per server: 128 MiB of budgets plus one
+  message per direction waiting for budget on each of the 64 sockets, 64 × (1
+  + 8) MiB = 576 MiB, is 704 MiB, below `MemoryMax=1G`. One refusal entry per
+  app, account and code per minute, at most 64 entries per app and 1024 in
+  all; only entries older than a minute are dropped, and an app at its share
+  with fresh entries logs no more that minute.
 - Grants of a V4L2 device are keyed by its node name (`video11`) in phase 3.
   Before phase 4 binds V4L2 nodes, grants move to a stable key (driver + bus
   info), since node numbers can change across boots.

@@ -280,6 +280,8 @@ pub struct AppHost {
     sync: Arc<tokio::sync::Mutex<()>>,
     /// The root helper that runs app servers.
     helper: Arc<TerminalClient>,
+    /// What the pass-through's sockets of all apps share.
+    ws: Arc<ws::Shared>,
 }
 
 impl AppHost {

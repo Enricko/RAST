@@ -141,6 +141,28 @@ pub async fn remove_app(pool: &SqlitePool, app_id: &str) -> AppResult<Vec<String
     Ok(devices)
 }
 
+/// The app ids that hold hardware grants made for `package_id`.
+pub async fn apps_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<Vec<String>> {
+    let ids = sqlx::query_scalar(
+        "SELECT DISTINCT app_id FROM app_grants WHERE package_id = ? AND permission LIKE 'hardware:%'",
+    )
+    .bind(package_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids)
+}
+
+/// Removes every hardware grant made for a package, whatever app id it
+/// names (an earlier version may have had another). The number removed.
+pub async fn remove_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
+    let done =
+        sqlx::query("DELETE FROM app_grants WHERE package_id = ? AND permission LIKE 'hardware:%'")
+            .bind(package_id)
+            .execute(pool)
+            .await?;
+    Ok(done.rows_affected())
+}
+
 /// The device keys granted to the running app: rows of its app id made for
 /// its package id only. One indexed query.
 pub async fn devices_for(

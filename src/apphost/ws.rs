@@ -21,12 +21,16 @@
 //!    flight each way), pings both sides every 30 s and closes after 90 s
 //!    without an answer;
 //! 4. every 60 s, and at once on `session.changed`, `user.changed`,
-//!    `access.changed`, `package.changed` and `app.server`, the session and
+//!    `access.changed`, `package.changed`, `settings.changed` and
+//!    `app.server`, the session and
 //!    the account's access to the app are checked: 4401 (session gone) or
 //!    4403 (access lost, or the account's role, name or display name no
 //!    longer match what the app was told, or a password change or 2FA
 //!    enrollment is pending), toward the page and the app alike; 1011 when
-//!    a sync replaced the app.
+//!    a sync replaced the app. A send that takes longer than 15 s closes the
+//!    socket with 1008 ("too slow"), so a page that stops reading frees the
+//!    byte budgets it holds (16 MiB per direction and socket, 16 MiB per
+//!    account and app, 64 MiB per app, 128 MiB per server).
 //!
 //! Messages, addresses and query strings are never logged.
 
@@ -86,21 +90,29 @@ const FROM_PAGE_MAX: usize = 1024 * 1024;
 const FROM_APP_MAX: usize = 8 * 1024 * 1024;
 /// Messages in flight in each direction.
 const IN_FLIGHT: usize = 16;
-/// Bytes in flight (queued or being written) in each direction of a socket,
-/// and across all the sockets of an app, both directions together. A
-/// reader takes a message's length from both before it forwards the
-/// message and reads the next one; the writer gives it back after the
-/// message is written. A page that stops reading therefore holds the app's
-/// sends back (and a socket cannot take more than its share).
+/// Bytes in flight (queued or being written), counted per direction of a
+/// socket, per account across its sockets of an app, per app and per
+/// server, both directions together. A reader takes a message's length from
+/// all four (in that order) before it forwards the message and reads the
+/// next one; the writer gives it back after the message is written. A page
+/// that stops reading therefore holds the app's sends back, and it holds at
+/// most [`ACCOUNT_BYTES`] of what other accounts share. A writer that cannot
+/// finish one send within [`WRITE_STALL`] closes its socket (1008) and gives
+/// the bytes back.
 ///
-/// What an app's sockets hold, at most: the app budget, 64 MiB, plus one
-/// message per direction waiting for budget on each of the [`PER_APP`] = 64
-/// sockets, 64 × (1 MiB from the page + 8 MiB from the app) = 576 MiB;
-/// 640 MiB together, below rast.service's MemoryMax of 1 GiB. The second
-/// part is reached only when every socket waits at once; with room in the
-/// budgets, a socket holds what is in flight (at most 16 messages, 32 MiB).
+/// What a server's sockets hold, at most: the server budget, 128 MiB, plus
+/// one message per direction waiting for budget on each of the
+/// [`PER_SERVER`] = 64 sockets, 64 × (1 MiB from the page + 8 MiB from the
+/// app) = 576 MiB; 704 MiB together, below rast.service's MemoryMax of
+/// 1 GiB. The second part is reached only when every socket waits at once.
 const SOCKET_BYTES: usize = 16 * 1024 * 1024;
+const ACCOUNT_BYTES: usize = 16 * 1024 * 1024;
 const APP_BYTES: usize = 64 * 1024 * 1024;
+const SERVER_BYTES: usize = 128 * 1024 * 1024;
+/// One send to a side takes at most this long.
+const WRITE_STALL: Duration = Duration::from_secs(15);
+/// A reader that waits for budget shows the controller it is alive this often.
+const WAIT_REFRESH: Duration = Duration::from_secs(5);
 /// Both sides are pinged this often (Cloudflare Tunnel closes idle sockets)
 /// and closed after [`DEAD_AFTER`] without a frame.
 const PING_EVERY: Duration = Duration::from_secs(30);
@@ -109,9 +121,10 @@ const DEAD_AFTER: Duration = Duration::from_secs(90);
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
 /// How long a closing socket may take to finish its closing handshake.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
-/// Open sockets for one account and app, and for one app.
+/// Open sockets for one account and app, for one app and for the server.
 const PER_ACCOUNT: usize = 8;
-const PER_APP: usize = 64;
+const PER_APP: usize = 32;
+const PER_SERVER: usize = 64;
 
 /// Events after which the session and the access are checked at once.
 const RECHECK_KINDS: &[&str] = &[
@@ -119,6 +132,8 @@ const RECHECK_KINDS: &[&str] = &[
     "user.changed",
     "access.changed",
     "package.changed",
+    // The mandatory 2FA policy is a setting.
+    "settings.changed",
     // An app's server changed state: after a sync replaced the `App`, the
     // old one stops and publishes this, so the socket ends at once.
     super::SERVER_EVENT,
@@ -127,6 +142,7 @@ const RECHECK_KINDS: &[&str] = &[
 const SESSION_ENDED: (u16, &str) = (4401, "session ended");
 const ACCESS_LOST: (u16, &str) = (4403, "access removed");
 const APP_RESTARTED: (u16, &str) = (1011, "the app was restarted");
+const TOO_SLOW: (u16, &str) = (1008, "too slow");
 
 #[cfg(test)]
 static START_TIMEOUT_MS_FOR_TESTS: AtomicU64 = AtomicU64::new(10_000);
@@ -140,11 +156,51 @@ fn start_timeout() -> Duration {
 
 // ---- socket counts ----------------------------------------------------------
 
+/// What all apps' sockets share: their number and the server's byte budget
+/// ([`SERVER_BYTES`]).
+pub struct Shared {
+    open: std::sync::atomic::AtomicUsize,
+    bytes: Arc<Semaphore>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            open: Default::default(),
+            bytes: Arc::new(Semaphore::new(SERVER_BYTES)),
+        }
+    }
+}
+
+impl Shared {
+    fn take(&self) -> bool {
+        let mut now = self.open.load(Ordering::SeqCst);
+        loop {
+            if now >= PER_SERVER {
+                return false;
+            }
+            match self
+                .open
+                .compare_exchange(now, now + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => now = actual,
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The WebSockets an app has open through the pass-through.
 pub struct Sockets {
     counts: Mutex<Counts>,
     /// What is left of the app's byte budget ([`APP_BYTES`]).
     bytes: Arc<Semaphore>,
+    /// [`WRITE_STALL`], in milliseconds (a test shortens it).
+    stall_ms: AtomicU64,
 }
 
 impl Default for Sockets {
@@ -152,6 +208,7 @@ impl Default for Sockets {
         Self {
             counts: Mutex::default(),
             bytes: Arc::new(Semaphore::new(APP_BYTES)),
+            stall_ms: AtomicU64::new(WRITE_STALL.as_millis() as u64),
         }
     }
 }
@@ -160,28 +217,40 @@ impl Default for Sockets {
 struct Counts {
     total: usize,
     per_account: HashMap<i64, usize>,
+    /// What is left of each account's share ([`ACCOUNT_BYTES`]) while it has
+    /// sockets open.
+    account_bytes: HashMap<i64, Arc<Semaphore>>,
 }
 
-/// One open socket in an app's count; the count goes down when it drops.
+/// One open socket in an app's count and the server's; the counts go down
+/// when it drops.
 struct SocketGuard {
     app: Arc<App>,
+    shared: Arc<Shared>,
     account: i64,
 }
 
 impl SocketGuard {
-    fn take(app: &Arc<App>, account: i64) -> Option<Self> {
-        app.sockets
-            .take(account, PER_ACCOUNT, PER_APP)
-            .then(|| Self {
-                app: app.clone(),
-                account,
-            })
+    fn take(shared: &Arc<Shared>, app: &Arc<App>, account: i64) -> Option<Self> {
+        if !shared.take() {
+            return None;
+        }
+        if !app.sockets.take(account, PER_ACCOUNT, PER_APP) {
+            shared.release();
+            return None;
+        }
+        Some(Self {
+            app: app.clone(),
+            shared: shared.clone(),
+            account,
+        })
     }
 }
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         self.app.sockets.release(self.account);
+        self.shared.release();
     }
 }
 
@@ -194,8 +263,32 @@ impl Sockets {
             return false;
         }
         counts.per_account.insert(account, mine + 1);
+        counts
+            .account_bytes
+            .entry(account)
+            .or_insert_with(|| Arc::new(Semaphore::new(ACCOUNT_BYTES)));
         counts.total += 1;
         true
+    }
+
+    fn write_stall(&self) -> Duration {
+        Duration::from_millis(self.stall_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn set_write_stall(&self, stall: Duration) {
+        self.stall_ms
+            .store(stall.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// The account's share of the byte budget (it has a socket open).
+    fn account_bytes(&self, account: i64) -> Arc<Semaphore> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts
+            .account_bytes
+            .entry(account)
+            .or_insert_with(|| Arc::new(Semaphore::new(ACCOUNT_BYTES)))
+            .clone()
     }
 
     fn release(&self, account: i64) {
@@ -204,6 +297,7 @@ impl Sockets {
             *mine -= 1;
             if *mine == 0 {
                 counts.per_account.remove(&account);
+                counts.account_bytes.remove(&account);
             }
             counts.total = counts.total.saturating_sub(1);
         }
@@ -265,7 +359,7 @@ pub(super) async fn open(
         ))
         .into_response();
     }
-    let Some(guard) = SocketGuard::take(app, user.id) else {
+    let Some(guard) = SocketGuard::take(&state.apps.ws, app, user.id) else {
         return too_many_sockets();
     };
     let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, state).await {
@@ -500,10 +594,11 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
     {
         return Some(ACCESS_LOST);
     }
-    match crate::auth::totp::enrollment_pending(&ctx.state.db, current.role, current.id).await {
-        Ok(true) => return Some(ACCESS_LOST),
-        Ok(false) => {}
-        Err(_) => return None,
+    // A database error ends nothing, and the rest of the check goes on.
+    if let Ok(true) =
+        crate::auth::totp::enrollment_pending(&ctx.state.db, current.role, current.id).await
+    {
+        return Some(ACCESS_LOST);
     }
     if let Ok(false) = proxy::may_open(&ctx.state, &current, &ctx.app).await {
         return Some(ACCESS_LOST);
@@ -548,13 +643,16 @@ impl Out {
 /// (given back when the writer is done with it, or the queue is dropped).
 struct Queued {
     out: Out,
-    _held: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    _held: Vec<OwnedSemaphorePermit>,
 }
 
 impl Queued {
     /// A frame that takes no budget.
     fn free(out: Out) -> Self {
-        Self { out, _held: None }
+        Self {
+            out,
+            _held: Vec::new(),
+        }
     }
 }
 
@@ -572,6 +670,8 @@ enum Note {
     Closed(Side, Close),
     TooBig,
     End(Side),
+    /// A writer could not finish a send in time.
+    Slow,
 }
 
 /// Close codes that may travel on the wire (RFC 6455 §7.4).
@@ -644,25 +744,58 @@ fn to_app(out: Out) -> AppMessage {
     }
 }
 
-/// Takes `bytes` from the socket's budget and the app's, in that order.
-async fn take_bytes(
-    socket: &Arc<Semaphore>,
-    app: &Arc<Semaphore>,
-    bytes: usize,
-) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-    // A message is at most 8 MiB, below both budgets.
+/// The byte budgets a reader takes from: the socket's, the account's, the
+/// app's and the server's.
+#[derive(Clone)]
+struct Budgets {
+    socket: Arc<Semaphore>,
+    account: Arc<Semaphore>,
+    app: Arc<Semaphore>,
+    server: Arc<Semaphore>,
+}
+
+/// Takes `bytes` from every budget, in that order.
+async fn take_bytes(budgets: &Budgets, bytes: usize) -> Option<Vec<OwnedSemaphorePermit>> {
+    // A message is at most 8 MiB, below every budget.
     let bytes = u32::try_from(bytes).ok()?;
-    let mine = socket.clone().acquire_many_owned(bytes).await.ok()?;
-    let theirs = app.clone().acquire_many_owned(bytes).await.ok()?;
-    Some((mine, theirs))
+    let mut held = Vec::with_capacity(4);
+    for budget in [
+        &budgets.socket,
+        &budgets.account,
+        &budgets.app,
+        &budgets.server,
+    ] {
+        held.push(budget.clone().acquire_many_owned(bytes).await.ok()?);
+    }
+    Some(held)
+}
+
+/// Waits for `wait`, marking the side as alive every `every`: a reader that
+/// waits for budget has a peer that just sent it a message.
+async fn alive_while<T>(
+    wait: impl std::future::Future<Output = T>,
+    seen: &AtomicU64,
+    since: Instant,
+    every: Duration,
+) -> T {
+    tokio::pin!(wait);
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            out = &mut wait => return out,
+            _ = tick.tick() => seen.store(since.elapsed().as_millis() as u64, Ordering::Relaxed),
+        }
+    }
 }
 
 /// Where a reader's messages go: the other side's queue, and the byte
-/// budgets (the socket's, then the app's) they are taken from.
+/// budgets they are taken from.
 struct Lane {
     queue: mpsc::Sender<Queued>,
-    socket: Arc<Semaphore>,
-    app: Arc<Semaphore>,
+    budgets: Budgets,
+    /// How often a reader that waits shows it is alive.
+    refresh: Duration,
 }
 
 /// Reads one side until it ends. Messages go to the other side's queue once
@@ -694,8 +827,17 @@ async fn read_side<S, M, E>(
                 if !forwarding {
                     continue;
                 }
-                let held = take_bytes(&to.socket, &to.app, out.len()).await;
-                if held.is_none() || to.queue.send(Queued { out, _held: held }).await.is_err() {
+                let forwarded = alive_while(
+                    async {
+                        let held = take_bytes(&to.budgets, out.len()).await?;
+                        to.queue.send(Queued { out, _held: held }).await.ok()
+                    },
+                    &seen,
+                    since,
+                    to.refresh,
+                )
+                .await;
+                if forwarded.is_none() {
                     forwarding = false;
                     if !noted {
                         noted = true;
@@ -724,11 +866,14 @@ async fn read_side<S, M, E>(
 
 /// Writes one side's queue and gives each message's bytes back to the
 /// budgets once it is written. Control frames (pings, a forced close) go first;
-/// the writer ends after it sent a close.
+/// the writer ends after it sent a close, or after a send took longer than
+/// [`WRITE_STALL`] (reported as [`Note::Slow`]).
 async fn write_side<S, M>(
     mut sink: S,
     mut data: mpsc::Receiver<Queued>,
     mut control: mpsc::UnboundedReceiver<Out>,
+    notes: mpsc::UnboundedSender<Note>,
+    stall: Duration,
     build: fn(Out) -> M,
 ) where
     S: Sink<M> + Unpin,
@@ -736,17 +881,23 @@ async fn write_side<S, M>(
     loop {
         let (out, held) = tokio::select! {
             biased;
-            Some(out) = control.recv() => (out, None),
+            Some(out) = control.recv() => (out, Vec::new()),
             queued = data.recv() => match queued {
                 Some(Queued { out, _held }) => (out, _held),
                 None => break,
             },
         };
         let last = matches!(out, Out::Close(_));
-        let sent = sink.send(build(out)).await;
+        // A side that takes nothing for this long is closed with its bytes.
+        let sent = tokio::time::timeout(stall, sink.send(build(out))).await;
         drop(held);
-        if sent.is_err() || last {
-            break;
+        match sent {
+            Ok(Ok(())) if !last => {}
+            Ok(_) => break,
+            Err(_) => {
+                let _ = notes.send(Note::Slow);
+                break;
+            }
         }
     }
 }
@@ -764,9 +915,15 @@ async fn relay(
     let (app_sink, app_stream) = app_socket.split();
     let (to_app_queue, app_data) = mpsc::channel(IN_FLIGHT);
     let (to_page_queue, page_data) = mpsc::channel(IN_FLIGHT);
-    let app_bytes = ctx.app.sockets.bytes.clone();
-    let page_socket = Arc::new(Semaphore::new(SOCKET_BYTES));
-    let app_socket_bytes = Arc::new(Semaphore::new(SOCKET_BYTES));
+    let stall = ctx.app.sockets.write_stall();
+    let budgets = |socket: Arc<Semaphore>| Budgets {
+        socket,
+        account: ctx.app.sockets.account_bytes(ctx.user.id),
+        app: ctx.app.sockets.bytes.clone(),
+        server: ctx.state.apps.ws.bytes.clone(),
+    };
+    let page_budgets = budgets(Arc::new(Semaphore::new(SOCKET_BYTES)));
+    let app_budgets = budgets(Arc::new(Semaphore::new(SOCKET_BYTES)));
     let (app_control, app_control_rx) = mpsc::unbounded_channel();
     let (page_control, page_control_rx) = mpsc::unbounded_channel();
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
@@ -775,15 +932,29 @@ async fn relay(
     let seen_app = Arc::new(AtomicU64::new(0));
 
     let mut tasks = JoinSet::new();
-    tasks.spawn(write_side(page_sink, page_data, page_control_rx, to_page));
-    tasks.spawn(write_side(app_sink, app_data, app_control_rx, to_app));
+    tasks.spawn(write_side(
+        page_sink,
+        page_data,
+        page_control_rx,
+        notes_tx.clone(),
+        stall,
+        to_page,
+    ));
+    tasks.spawn(write_side(
+        app_sink,
+        app_data,
+        app_control_rx,
+        notes_tx.clone(),
+        stall,
+        to_app,
+    ));
     tasks.spawn(read_side(
         page_stream,
         Side::Page,
         Lane {
             queue: to_app_queue.clone(),
-            socket: page_socket,
-            app: app_bytes.clone(),
+            budgets: page_budgets,
+            refresh: WAIT_REFRESH,
         },
         notes_tx.clone(),
         seen_page.clone(),
@@ -795,8 +966,8 @@ async fn relay(
         Side::App,
         Lane {
             queue: to_page_queue.clone(),
-            socket: app_socket_bytes,
-            app: app_bytes,
+            budgets: app_budgets,
+            refresh: WAIT_REFRESH,
         },
         notes_tx,
         seen_app.clone(),
@@ -834,6 +1005,10 @@ async fn relay(
                 Some(Note::TooBig) => {
                     both(1009, "message too big");
                     break 1009;
+                }
+                Some(Note::Slow) => {
+                    both(TOO_SLOW.0, TOO_SLOW.1);
+                    break TOO_SLOW.0;
                 }
                 Some(Note::End(Side::Page)) => {
                     let _ = app_control.send(Out::Close(Some((1001, "going away".into()))));
@@ -1638,12 +1813,10 @@ mod tests {
         )
         .await
         .unwrap();
-        change_account(
-            &rig,
-            "UPDATE users SET display_name = display_name || ? WHERE id = ?",
-            "",
-        )
-        .await;
+        // The setting alone tells the sockets: no account row changes.
+        rig.state
+            .events
+            .publish_admin("settings.changed", json!({"keys": ["requireTwoFactor"]}));
         closes_with_4403_on_both_sides(&rig, socket).await;
     }
 
@@ -1682,7 +1855,7 @@ mod tests {
     /// Runs `read_side` over `sizes` into a queue nobody empties yet.
     fn reader(
         sizes: &[usize],
-        budget: (Arc<Semaphore>, Arc<Semaphore>),
+        budgets: Budgets,
     ) -> (
         tokio::task::JoinHandle<()>,
         mpsc::Receiver<Queued>,
@@ -1696,8 +1869,8 @@ mod tests {
             Side::App,
             Lane {
                 queue: to,
-                socket: budget.0,
-                app: budget.1,
+                budgets,
+                refresh: WAIT_REFRESH,
             },
             notes,
             Arc::new(AtomicU64::new(0)),
@@ -1705,6 +1878,17 @@ mod tests {
             data_of,
         ));
         (task, rx, notes_rx)
+    }
+
+    /// Budgets with the given socket and app semaphores; the account's and
+    /// the server's have room.
+    fn budgets(socket: &Arc<Semaphore>, app: &Arc<Semaphore>) -> Budgets {
+        Budgets {
+            socket: socket.clone(),
+            account: Arc::new(Semaphore::new(1000)),
+            app: app.clone(),
+            server: Arc::new(Semaphore::new(1000)),
+        }
     }
 
     /// Lets the spawned tasks run until they wait.
@@ -1720,7 +1904,7 @@ mod tests {
         // socket's 8 bytes, the third waits.
         let socket = Arc::new(Semaphore::new(8));
         let app = Arc::new(Semaphore::new(100));
-        let (task, mut rx, _notes) = reader(&[4, 4, 4], (socket.clone(), app.clone()));
+        let (task, mut rx, _notes) = reader(&[4, 4, 4], budgets(&socket, &app));
         settle().await;
         assert_eq!(socket.available_permits(), 0);
         assert_eq!(app.available_permits(), 92);
@@ -1743,9 +1927,9 @@ mod tests {
         let app = Arc::new(Semaphore::new(10));
         let one = Arc::new(Semaphore::new(100));
         let two = Arc::new(Semaphore::new(100));
-        let (first, rx1, _n1) = reader(&[6], (one.clone(), app.clone()));
+        let (first, rx1, _n1) = reader(&[6], budgets(&one, &app));
         settle().await;
-        let (second, mut rx2, _n2) = reader(&[6], (two.clone(), app.clone()));
+        let (second, mut rx2, _n2) = reader(&[6], budgets(&two, &app));
         settle().await;
         // The second socket waits for the first one's share.
         assert!(first.is_finished() && !second.is_finished());
@@ -1781,6 +1965,220 @@ mod tests {
         })
         .await
         .expect("the budget is whole again");
+    }
+
+    #[test]
+    fn the_server_takes_64_sockets_across_all_apps() {
+        let shared = Arc::new(Shared::default());
+        for _ in 0..PER_SERVER {
+            assert!(shared.take());
+        }
+        assert!(!shared.take(), "one more than the server takes");
+        shared.release();
+        assert!(shared.take());
+        assert_eq!(shared.bytes.available_permits(), SERVER_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_full_app_gives_the_servers_place_back() {
+        let rig = Rig::start().await;
+        let shared = Arc::new(Shared::default());
+        let guards: Vec<_> = (0..PER_ACCOUNT)
+            .map(|_| SocketGuard::take(&shared, &rig.app, 1).expect("a place"))
+            .collect();
+        // The ninth socket of the account is refused and leaves no count.
+        assert!(SocketGuard::take(&shared, &rig.app, 1).is_none());
+        assert_eq!(shared.open.load(Ordering::SeqCst), PER_ACCOUNT);
+        drop(guards);
+        assert_eq!(shared.open.load(Ordering::SeqCst), 0);
+        assert_eq!(rig.app.sockets.open(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_reports_slow_and_gives_its_bytes_back() {
+        // A side that never takes a message.
+        let sink = Box::pin(futures::sink::unfold((), |(), _: u8| {
+            futures::future::pending::<Result<(), ()>>()
+        }));
+        let (queue, data) = mpsc::channel(IN_FLIGHT);
+        let (_control, control_rx) = mpsc::unbounded_channel();
+        let (notes, mut notes_rx) = mpsc::unbounded_channel();
+        let budget = Arc::new(Semaphore::new(10));
+        let held = vec![budget.clone().acquire_many_owned(10).await.unwrap()];
+        queue
+            .send(Queued {
+                out: Out::Ping,
+                _held: held,
+            })
+            .await
+            .unwrap();
+        let writer = tokio::spawn(write_side(
+            sink,
+            data,
+            control_rx,
+            notes,
+            Duration::from_millis(50),
+            |_| 0u8,
+        ));
+        let note = tokio::time::timeout(Duration::from_secs(5), notes_rx.recv())
+            .await
+            .expect("within the timeout");
+        assert!(matches!(note, Some(Note::Slow)));
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer ends")
+            .unwrap();
+        assert_eq!(budget.available_permits(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_waits_for_budget_is_still_alive() {
+        let socket = Arc::new(Semaphore::new(4));
+        let app = Arc::new(Semaphore::new(100));
+        let (to, _rx) = mpsc::channel(IN_FLIGHT);
+        let (notes, _notes_rx) = mpsc::unbounded_channel();
+        let seen = Arc::new(AtomicU64::new(0));
+        let since = Instant::now() - Duration::from_secs(1000);
+        // The second message waits for budget nobody gives back.
+        let stream = futures::stream::iter(vec![bytes_of(4), bytes_of(4)]);
+        let task = tokio::spawn(read_side(
+            stream,
+            Side::App,
+            Lane {
+                queue: to,
+                budgets: budgets(&socket, &app),
+                refresh: Duration::from_millis(10),
+            },
+            notes,
+            seen.clone(),
+            since,
+            data_of,
+        ));
+        settle().await;
+        let first = seen.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        assert!(
+            seen.load(Ordering::Relaxed) >= first + 50,
+            "{first} -> {}",
+            seen.load(Ordering::Relaxed)
+        );
+        task.abort();
+    }
+
+    /// Another account, allowed to open the app.
+    async fn second_account(rig: &Rig) -> (String, String) {
+        crate::users::create(
+            &rig.state.db,
+            &rig.state.config,
+            "sari",
+            PASSWORD,
+            Role::User,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'sari'")
+            .fetch_one(&rig.state.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at)
+             VALUES (?, 'agent', 'allow', 0)",
+        )
+        .bind(id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+        crate::access::bump_generation();
+        rig.login("sari").await
+    }
+
+    /// Pages that send and never read, so the app's echoes pile up: the
+    /// halves are kept, the senders run on their own.
+    async fn stalled_pages(
+        rig: &Rig,
+        count: usize,
+        messages: usize,
+    ) -> (Vec<tokio::task::JoinHandle<()>>, Vec<impl Sized>) {
+        let mut senders = Vec::new();
+        let mut kept = Vec::new();
+        for _ in 0..count {
+            let (mut sink, stream) = rig.ready().await.split();
+            senders.push(tokio::spawn(async move {
+                for _ in 0..messages {
+                    let big = Msg::Binary(vec![9u8; FROM_PAGE_MAX].into());
+                    if sink.send(big).await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            }));
+            kept.push(stream);
+        }
+        (senders, kept)
+    }
+
+    #[tokio::test]
+    async fn a_stalled_account_leaves_another_accounts_socket_alone() {
+        let rig = Rig::start().await;
+        let sari = second_account(&rig).await;
+        let mut mine = rig
+            .connect(WS, Some(&sari), Some("https://rast.test"))
+            .await
+            .expect("upgrade");
+        send_start(&mut mine, &sari.1).await;
+        assert_eq!(next_text(&mut mine).await, r#"{"type":"rast.ready"}"#);
+
+        // The administrator's pages stop reading. Together they hold at
+        // most one account's share, however many there are.
+        let (senders, _pages) = stalled_pages(&rig, 4, 24).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while APP_BYTES - rig.app.sockets.bytes.available_permits() < 4 << 20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stalled pages hold bytes");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = APP_BYTES - rig.app.sockets.bytes.available_permits();
+        assert!(held <= ACCOUNT_BYTES, "{held} bytes held");
+
+        // The other account's socket still works, and is still open.
+        for round in 0..3 {
+            let text = format!("hello {round}");
+            mine.send(Msg::Text(text.clone().into())).await.unwrap();
+            assert_eq!(next_text(&mut mine).await, text);
+        }
+        assert_eq!(rig.app.sockets.open(), 5);
+        for sender in senders {
+            sender.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_stops_reading_is_closed_when_its_send_stalls() {
+        let rig = Rig::start().await;
+        rig.app.sockets.set_write_stall(Duration::from_millis(300));
+        let (senders, _pages) = stalled_pages(&rig, 1, 40).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while rig.app.sockets.bytes.available_permits() != APP_BYTES
+                || rig.app.sockets.open() != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the socket is closed and the budget whole again");
+        assert_eq!(
+            rig.state.apps.ws.bytes.available_permits(),
+            SERVER_BYTES,
+            "the server's budget too"
+        );
+        for sender in senders {
+            sender.abort();
+        }
     }
 
     #[tokio::test]
@@ -1821,14 +2219,17 @@ mod tests {
             !sockets.take(1, PER_ACCOUNT, PER_APP),
             "9th for one account"
         );
-        // Other accounts fill the app up to 64.
-        for account in 2..=8 {
+        // Other accounts fill the app up to its limit.
+        for account in 2..=(PER_APP / PER_ACCOUNT) as i64 {
             for _ in 0..PER_ACCOUNT {
                 assert!(sockets.take(account, PER_ACCOUNT, PER_APP));
             }
         }
         assert_eq!(sockets.open(), PER_APP);
-        assert!(!sockets.take(9, PER_ACCOUNT, PER_APP), "65th for the app");
+        assert!(
+            !sockets.take(9, PER_ACCOUNT, PER_APP),
+            "one more than the app takes"
+        );
         sockets.release(1);
         assert!(sockets.take(9, PER_ACCOUNT, PER_APP));
     }
@@ -1857,7 +2258,13 @@ mod tests {
         assert_eq!(FROM_PAGE_MAX, 1 << 20);
         assert_eq!(FROM_APP_MAX, 8 << 20);
         assert_eq!(IN_FLIGHT, 16);
-        assert_eq!((PER_ACCOUNT, PER_APP), (8, 64));
+        assert_eq!((PER_ACCOUNT, PER_APP, PER_SERVER), (8, 32, 64));
+        assert_eq!(
+            (SOCKET_BYTES, ACCOUNT_BYTES, APP_BYTES, SERVER_BYTES),
+            (16 << 20, 16 << 20, 64 << 20, 128 << 20)
+        );
+        assert_eq!(WRITE_STALL, Duration::from_secs(15));
+        assert_eq!(TOO_SLOW, (1008, "too slow"));
         assert_eq!(PING_EVERY, Duration::from_secs(30));
         assert_eq!(DEAD_AFTER, Duration::from_secs(90));
         assert_eq!(RECHECK_EVERY, Duration::from_secs(60));

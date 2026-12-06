@@ -1500,6 +1500,10 @@ async fn removing_the_last_version_removes_the_apps_hardware_grants() {
     rast::hardware::grants::allow(db, "mail", "hwapp", "cpu", None)
         .await
         .unwrap();
+    // A grant for an app id an earlier version had.
+    rast::hardware::grants::allow(db, "oldmail", "hwapp", "cpu", None)
+        .await
+        .unwrap();
     let mut events = server.state.events.subscribe();
 
     let (status, body) = server
@@ -1532,13 +1536,25 @@ async fn removing_the_last_version_removes_the_apps_hardware_grants() {
         .await
         .unwrap()
         .is_empty());
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM app_grants WHERE package_id = 'hwapp'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(left, 0, "grants of earlier app ids go too");
     let revoke: Vec<(String, String)> = sqlx::query_as(
-        "SELECT username, object_id FROM audit_logs WHERE action = 'hardware.revoke'",
+        "SELECT username, object_id FROM audit_logs WHERE action = 'hardware.revoke' ORDER BY id",
     )
     .fetch_all(db)
     .await
     .unwrap();
-    assert_eq!(revoke, [("admin".to_string(), "mail".to_string())]);
+    assert_eq!(
+        revoke,
+        [
+            ("admin".to_string(), "mail".to_string()),
+            ("admin".to_string(), "oldmail".to_string())
+        ]
+    );
     let mut grants_event = false;
     while let Ok(event) = events.try_recv() {
         grants_event |= event.kind == "hardware.grants" && event.data["appId"] == "mail";

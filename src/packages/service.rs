@@ -2365,7 +2365,7 @@ impl PackageManager {
         )
         .await;
         if package_gone {
-            self.package_removed(user, &app_ids).await;
+            self.package_removed(user, id, &app_ids).await;
         }
         self.events.publish(
             "package.changed",
@@ -2378,11 +2378,9 @@ impl PackageManager {
     /// its last one): the grants and leases of its apps end with it, so a
     /// reinstall starts with none (`docs/BROWSER-DESIGN.md` §17.7). The
     /// activity log names the account that removed it.
-    async fn package_removed(&self, user: &AuthUser, app_ids: &[String]) {
+    async fn package_removed(&self, user: &AuthUser, package_id: &str, app_ids: &[String]) {
         if let Some(hardware) = self.hardware.get() {
-            for app_id in app_ids {
-                hardware.revoke_app(app_id, user).await;
-            }
+            hardware.revoke_package(package_id, app_ids, user).await;
         }
     }
 
@@ -2502,7 +2500,7 @@ impl PackageManager {
             )),
         )
         .await;
-        self.package_removed(user, &app_ids).await;
+        self.package_removed(user, id, &app_ids).await;
         self.events.publish(
             "package.changed",
             json!({"packageId": id, "reason": "uninstalled"}),
