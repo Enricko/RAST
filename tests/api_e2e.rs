@@ -3848,8 +3848,8 @@ async fn host_api_4_keeps_commands_by_run_id() {
 }
 
 /// The command and session routes answer RAST AI (app `agent` of package
-/// `ai-agent`) only, and `/v1/terminal/run` and `run-result` act as
-/// administrators only.
+/// `ai-agent`) only. The administrator rule for `/v1/terminal/*` is deferred
+/// (docs/PACKAGE-USERS.md §11), so an ordinary account passes the grant too.
 #[tokio::test]
 async fn host_api_privileged_routes_are_for_granted_apps() {
     let server = TestServer::start().await;

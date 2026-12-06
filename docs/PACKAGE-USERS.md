@@ -12,11 +12,10 @@ code differs from this plan, the code wins; §12 lists the differences.
 
 ## 1. Why
 
-Package servers ran under RAST's own user, as children of `rast serve`
-inside `rast.service` (`supervise` in `src/apphost/mod.rs`). Each package
-now gets a user of its own: it sees only its own folders and reaches RAST
-only through its two sockets and the host API. Packages come signed from
-the catalog; a user per package keeps each one inside its own space.
+Each package server gets a user of its own and a unit that shows it its own
+folders; it talks to RAST through its two sockets and the host API.
+Packages come signed from the catalog; a user per package keeps each one
+inside its own space.
 
 Prod today (2026-12-05):
 
@@ -139,8 +138,6 @@ The maintainer must OK that the helper adds system users (§11).
 - Inside the unit the paths are the same as outside:
   `TemporaryFileSystem=/var/lib/rast:ro` hides all of RAST's data, and the
   binds put back only the package's own folders and its version folder.
-  `rast.db`, `secret.key`, `packages/`, `backups/`, other apps and Docker
-  apps are not there.
 - The traverse bits (0751, 0711) only matter on the host side. Every folder
   under them is 0700 or 2750 with no access for others.
 - RAST no longer chmods `<id>/` or creates `data/` in own-user mode
@@ -359,8 +356,10 @@ must run in `rast.service`'s cgroup: the helper reads
 `RAST_TERMINAL_PEER_UNIT` names the unit (default `rast.service`; empty
 turns the check off, for tests and development).
 
-- It refuses other processes running as `rast`: a package server in
-  same-user mode, `sudo -u rast` shells, cron jobs.
+- It refuses other processes running as `rast` outside the unit:
+  `sudo -u rast` shells, cron jobs. A package server in same-user mode is a
+  child of RAST inside `rast.service` and passes; same-user mode is for
+  development only.
 - A cgroup beats `MainPID`: RAST's helper calls come from its main
   process, but the backup snapshot and future helpers may not.
 - `sudo -u rast rast terminal status` stops working; `sudo rast terminal
@@ -371,7 +370,7 @@ turns the check off, for tests and development).
 | Where | Behaviour |
 | --- | --- |
 | Helper off or old, setting off (default, prod) | App servers stay stopped. App Center: "App servers need the root helper: `sudo rast terminal enable`" or "… restart rast-terminal.service". Window-only apps work. RAST retries every 30 s |
-| `app_servers_same_user = true` (`RAST_APP_SERVERS_SAME_USER=1`) | Today's mode: child processes as RAST's uid. At start RAST logs a warning: "app servers run as RAST's own user: they reach RAST's data and its root helper; for development only". App Center and `rast doctor` show it |
+| `app_servers_same_user = true` (`RAST_APP_SERVERS_SAME_USER=1`) | Development mode: child processes as RAST's uid. At start RAST logs a warning: "development only: package servers run as RAST's own user, without users of their own". App Center and `rast doctor` show it |
 | `scripts/run-local.sh` | sets `RAST_APP_SERVERS_SAME_USER=1` |
 | Tests | unit tests use a fake helper on a temporary socket (like the hardware tests); host API e2e tests call the routes directly (`App::for_tests`) and need neither mode |
 
@@ -508,14 +507,10 @@ the same restart, so one restart covers both.
 
 - **Separation.** A package server has its own uid: the helper socket
   answers only RAST's processes (file mode, peer uid and cgroup), and the
-  unit shows the package only its own folders, so `rast.db`, `secret.key`,
-  `/etc/rast`, people's files, other packages' data and RAST's environment
-  stay out of its view.
-- **Host API command routes.** They run commands as root for the account id
-  the app names; RAST AI applies its own rules for ordinary accounts
-  (`guard.rs`, Chrome and LibreOffice units). Task 9 makes them RAST AI's
-  only. RAST AI keeps that power by design, so its own isolation matters
-  most for RAST Web and future packages. `/v1/files/*` still acts as any account for every app with a
+  unit shows the package only its own folders.
+- **Host API command routes.** Task 9 makes them RAST AI's only. The
+  administrator rule is deferred: RAST AI's fixed jobs move to narrow helper
+  routes first. `/v1/files/*` still acts as any account for every app with a
   server; that trust stays.
 - **No secrets in unit properties.** They are world-readable over D-Bus.
   Review that the token and client secrets appear only in
@@ -544,8 +539,8 @@ the same restart, so one restart covers both.
   names. A helper restart leaves units alone.
 - **Same-user mode** is opt-in, logged at every start, and shown in App
   Center and `rast doctor`.
-- **Left open.** Package servers still reach loopback services (RAST's
-  port, other local daemons) and the LAN, as today.
+- **Network.** Package servers keep the host's network; their network
+  limits are a later step.
 
 ## 11. Decided and open
 
@@ -556,7 +551,7 @@ Decided by the maintainer on 2026-12-05:
 | System users | Static users `rast-app-<id>` through `useradd`, as planned |
 | Without the helper | App servers stay stopped until the helper serves `apps`; same-user mode only for development (`app_servers_same_user`, `run-local.sh`) |
 | Host API grants | Hard-coded: only RAST AI |
-| Administrator rule for `/v1/terminal/*` | Waits. RAST AI runs root commands for ordinary accounts in three places (guarded read-only commands in `tools.rs`, document conversion in `convert.rs`, its browser in `browser.rs`). First those jobs get narrow helper routes with fixed templates, like the hardware probe; then `/v1/terminal/*` becomes administrators only |
+| Administrator rule for `/v1/terminal/*` | Waits. RAST AI's fixed jobs move to narrow helper routes first, with fixed templates like the hardware probe; then `/v1/terminal/*` becomes administrators only |
 | Logs | Each unit's own journal |
 
 Still open:

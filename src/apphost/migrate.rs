@@ -35,8 +35,10 @@ const AI_SETTINGS: [&str; 2] = ["ai.search", "ai.serverAccess"];
 /// Set once the app has taken the data (its time, Unix ms).
 pub const HANDED_OVER: &str = "apps.agent.handedOverAt";
 
+/// RAST AI, by the same app and package pair as the command routes (an app
+/// named `agent` from another package is not RAST AI).
 fn only_agent(app: &App) -> AppResult<()> {
-    if app.app_id == "agent" {
+    if super::host_api::is_privileged(app) {
         Ok(())
     } else {
         Err(AppError::Forbidden("only RAST AI takes this data"))
@@ -154,4 +156,26 @@ pub async fn done(
     db::set_setting(&state.db, HANDED_OVER, &at).await?;
     tracing::info!("RAST AI's data was handed to its Package Center app");
     Ok(Json(json!({ "handedOverAt": at })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(app_id: &str, package_id: &str) -> Arc<App> {
+        let spec = serde_json::from_value(
+            json!({"id": app_id, "window": {"entry": "index.js", "sdk": 1}}),
+        )
+        .unwrap();
+        App::for_tests_in_package(app_id, package_id, spec, std::path::PathBuf::from("/x"))
+    }
+
+    #[test]
+    fn only_rast_ai_of_its_own_package_takes_the_data() {
+        assert!(only_agent(&app("agent", "ai-agent")).is_ok());
+        // The app id alone is not enough, nor the package alone.
+        assert!(only_agent(&app("agent", "other-package")).is_err());
+        assert!(only_agent(&app("other", "ai-agent")).is_err());
+        assert!(only_agent(&app("probe", "probe")).is_err());
+    }
 }

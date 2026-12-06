@@ -167,8 +167,7 @@ What the program sees:
 
 - Its own folders under RAST's data folder: its version folder (read only),
   `data/` (read and write), `app/` and `host/`. `/var/lib/rast` shows only
-  those folders; RAST's database, secret key, other apps' data, people's
-  files, `/etc/rast`, the helper's socket and the Docker socket are hidden.
+  those folders.
 - A `/tmp` of its own, a read-only system, a private `/dev`, an empty
   capability set, and its own limits (memory 1 G, 256 tasks). Operators tune them with a drop-in
   in `/etc/systemd/system/rast-app-<app id>.service.d/`.

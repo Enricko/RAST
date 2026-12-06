@@ -387,8 +387,9 @@ fn media_type(file: &std::path::Path) -> &'static str {
     }
 }
 
-/// What the desktop needs to add an app window.
-pub fn window_view(state: &AppState, app: &App) -> Value {
+/// What the desktop needs to add an app window. `lastError` (the unit's last
+/// journal lines) goes to administrators only.
+pub fn window_view(state: &AppState, app: &App, admin: bool) -> Value {
     let base = format!(
         "/api/appfiles/{}/{}/{}/",
         app.app_id, app.version, app.revision
@@ -411,8 +412,17 @@ pub fn window_view(state: &AppState, app: &App) -> Value {
         "opens": window.opens,
         "web": web_page(state, app),
         "apiPrefix": app.api_prefix(),
-        "server": app.status(),
+        "server": server_view(app.status(), admin),
     })
+}
+
+/// A server's status as an account may see it: the journal lines in
+/// `lastError` stay with administrators.
+fn server_view(mut status: crate::apphost::ServerStatus, admin: bool) -> Value {
+    if !admin {
+        status.last_error = None;
+    }
+    json!(status)
 }
 
 /// GET /api/appfiles — the installed apps' windows (each account sees the
@@ -421,7 +431,7 @@ pub async fn windows(State(state): State<AppState>, user: AuthUser) -> AppResult
     let mut out = Vec::new();
     for app in state.apps.list() {
         if may_open(&state, &user, &app).await? {
-            out.push(window_view(&state, &app));
+            out.push(window_view(&state, &app, user.is_admin()));
         }
     }
     Ok(Json(json!({ "apps": out })))
@@ -622,6 +632,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn last_error_is_for_administrators_only() {
+        let failed = crate::apphost::ServerStatus {
+            state: "restarting".into(),
+            last_error: Some("exit status 1\nprovider key rejected for chat 42".into()),
+            ..Default::default()
+        };
+        let admin = server_view(failed.clone(), true);
+        assert!(admin["lastError"].as_str().unwrap().contains("chat 42"));
+        let other = server_view(failed.clone(), false);
+        assert!(other["lastError"].is_null(), "{other}");
+        assert_eq!(other["state"], "restarting");
+    }
 
     #[test]
     fn the_bridge_goes_in_before_the_end_of_the_body() {

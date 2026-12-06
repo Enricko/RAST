@@ -686,11 +686,9 @@ packages_shell_path = true
 # env: RAST_PACKAGES_SYSTEM_WIDE
 packages_system_wide = false
 
-# Run app packages' server programs (RAST AI, RAST Web) as RAST's own user
-# instead of under the root helper, which gives each its own system user.
-# For development only (scripts/run-local.sh sets it): a program that runs as
-# RAST's user reaches RAST's data and its root helper. With this off, app
-# servers stay stopped until the helper (`sudo rast terminal enable`, then
+# Development only: package servers run as RAST's own user, without users of
+# their own. Set it with scripts/run-local.sh. With this off, app servers stay
+# stopped until the helper (`sudo rast terminal enable`, then
 # `sudo systemctl restart rast-terminal.service` after an update) serves them.
 # env: RAST_APP_SERVERS_SAME_USER
 # app_servers_same_user = false

@@ -822,6 +822,8 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
                 }
                 if view.last_error.is_some() {
                     s.last_error = view.last_error.clone();
+                } else if view.state == "running" {
+                    s.last_error = None;
                 }
             });
             if view.state == "stopped" {
@@ -859,7 +861,7 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
 async fn supervise_same_user(state: AppState, app: Arc<App>, server: AppServer) {
     tracing::warn!(
         app = %app.app_id,
-        "app servers run as RAST's own user: they reach RAST's data and its root helper; for development only"
+        "development only: package servers run as RAST's own user, without users of their own"
     );
     let mut stop = app.stop.subscribe();
     if let Err(error) = prepare_dir(&app.dir) {
@@ -1495,14 +1497,14 @@ mod tests {
         let error = status.last_error.unwrap();
         assert!(error.contains("exit status 1") && error.contains("cannot read its config"));
 
-        // It runs again: the pid and the state follow, the last error stays.
+        // It runs again: the pid and the state follow, the last error clears.
         helper.script().unit = Some(running("probe", 777));
         eventually("running again", || {
             let s = app.status();
             s.state == "running" && s.pid == Some(777)
         })
         .await;
-        assert!(app.status().last_error.is_some());
+        assert_eq!(app.status().last_error, None);
         assert_eq!(helper.actions().iter().filter(|a| *a == "start").count(), 1);
 
         // Every change was published.

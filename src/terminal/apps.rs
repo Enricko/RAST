@@ -98,6 +98,8 @@ pub struct Account {
     pub shell: String,
     /// The primary group's name.
     pub group: Option<String>,
+    /// Every group the user belongs to (its primary group included).
+    pub groups: Vec<u32>,
 }
 
 /// What an existing user must be like to be taken over.
@@ -110,17 +112,21 @@ pub struct Rules {
 }
 
 /// An existing user is adopted only when it is what the helper would have
-/// made: the marker comment, the `nologin` shell, a primary group of its own
-/// name, and a system uid that is neither 0 nor RAST's.
+/// made: the marker comment, exactly the `nologin` shell, a primary group of
+/// its own name and no other group, and a system uid that is neither 0 nor
+/// RAST's.
 pub fn adoptable(account: &Account, app: &str, rules: Rules) -> Result<(), String> {
     if account.comment != format!("RAST app {app}") {
         return Err("it is not marked as this app's user".into());
     }
-    if Path::new(&account.shell).file_name() != Some(OsStr::new("nologin")) {
+    if account.shell != NOLOGIN && account.shell != "/sbin/nologin" {
         return Err("it has a login shell".into());
     }
     if account.group.as_deref() != Some(account.name.as_str()) {
         return Err("its primary group is not its own".into());
+    }
+    if account.groups != [account.gid] {
+        return Err("it belongs to other groups".into());
     }
     if account.uid == 0 || account.gid == 0 || account.uid >= rules.uid_max {
         return Err("it is not a system user".into());
@@ -213,6 +219,7 @@ impl Host for SystemHost {
             comment: text(entry.pw_gecos),
             shell: text(entry.pw_shell),
             group: group_name(entry.pw_gid),
+            groups: group_list(&name, entry.pw_gid),
         })
     }
 
@@ -278,6 +285,25 @@ impl Host for SystemHost {
             stderr: err.join().unwrap_or_default(),
         }
     }
+}
+
+/// Every group of the user, its primary group included (`getgrouplist`).
+/// Unreadable: an empty list, which no rule accepts.
+fn group_list(user: &std::ffi::CStr, gid: u32) -> Vec<u32> {
+    let mut count: libc::c_int = 32;
+    for _ in 0..4 {
+        let mut groups = vec![0 as libc::gid_t; usize::try_from(count).unwrap_or(32)];
+        // SAFETY: a NUL terminated name and a buffer of `count` group ids.
+        let rc = unsafe { libc::getgrouplist(user.as_ptr(), gid, groups.as_mut_ptr(), &mut count) };
+        if rc >= 0 {
+            groups.truncate(usize::try_from(count).unwrap_or(0));
+            groups.sort_unstable();
+            groups.dedup();
+            return groups;
+        }
+        // Too small: `count` is the number needed.
+    }
+    Vec::new()
 }
 
 fn group_name(gid: u32) -> Option<String> {
@@ -531,6 +557,8 @@ pub struct WalkReport {
 struct Walk {
     uid: u32,
     gid: u32,
+    /// RAST's uid: the only other owner whose entries are taken over.
+    rast_uid: u32,
     dev: u64,
     report: WalkReport,
 }
@@ -549,6 +577,12 @@ impl Walk {
         if let Some(paths) = &mut self.report.changed_paths {
             paths.push(path.to_string());
         }
+    }
+
+    /// Entries of RAST (the package ran as RAST's user until now) and of the
+    /// package user itself are taken over; anyone else's stay as they are.
+    fn mine(&self, owner: u32) -> bool {
+        owner == self.rast_uid || owner == self.uid
     }
 
     fn dir(&mut self, dir: &OwnedFd, rel: &str, depth: usize) -> io::Result<()> {
@@ -570,6 +604,10 @@ impl Walk {
                 continue;
             }
             if sys::is(&st, libc::S_IFDIR) {
+                if !self.mine(st.st_uid) {
+                    self.skip(&path, "another owner");
+                    continue;
+                }
                 if depth >= MAX_DEPTH {
                     self.skip(&path, "too deep");
                     continue;
@@ -583,8 +621,13 @@ impl Walk {
                     }
                     Err(error) => return Err(error),
                 };
-                if sys::fstat(child.as_raw_fd())?.st_dev != self.dev {
+                let opened = sys::fstat(child.as_raw_fd())?;
+                if opened.st_dev != self.dev {
                     self.skip(&path, "another file system");
+                    continue;
+                }
+                if !self.mine(opened.st_uid) {
+                    self.skip(&path, "another owner");
                     continue;
                 }
                 self.dir(&child, &path, depth + 1)?;
@@ -618,10 +661,14 @@ impl Walk {
                 self.skip(&path, "changed while walking");
                 continue;
             }
-            if kind == libc::S_IFREG && now.st_nlink > 1 {
+            if now.st_nlink > 1 {
                 // Maybe one of RAST's own files, linked in while the package
                 // ran as RAST's user.
                 self.skip(&path, "more than one link");
+                continue;
+            }
+            if !self.mine(now.st_uid) {
+                self.skip(&path, "another owner");
                 continue;
             }
             sys::fchown_path(fd.as_raw_fd(), self.uid, self.gid)?;
@@ -651,13 +698,32 @@ fn swapped(error: &io::Error) -> bool {
 
 /// Give everything under the folder `root` to `uid`:`gid`, the folder itself
 /// last (an interrupted walk finds it still unchanged and runs again).
-/// Descriptors only, no link followed, one file system; regular files with
-/// more than one link, device files and other mounts are left and listed.
-pub fn chown_tree(root: &OwnedFd, uid: u32, gid: u32, keep_paths: bool) -> io::Result<WalkReport> {
+/// Descriptors only, no link followed, one file system; entries of any owner
+/// but `rast_uid` and `uid`, entries with more than one link (directories
+/// apart), device files and other mounts are left and listed. A folder `root`
+/// of another owner (neither of the two, nor the helper's own user, which
+/// makes new ones) is refused.
+pub fn chown_tree(
+    root: &OwnedFd,
+    uid: u32,
+    gid: u32,
+    rast_uid: u32,
+    keep_paths: bool,
+) -> io::Result<WalkReport> {
+    let top = sys::fstat(root.as_raw_fd())?;
+    // SAFETY: geteuid never fails.
+    let helper = unsafe { libc::geteuid() };
+    if ![rast_uid, uid, helper].contains(&top.st_uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the folder belongs to another user",
+        ));
+    }
     let mut walk = Walk {
         uid,
         gid,
-        dev: sys::fstat(root.as_raw_fd())?.st_dev,
+        rast_uid,
+        dev: top.st_dev,
         report: WalkReport {
             changed_paths: keep_paths.then(Vec::new),
             ..WalkReport::default()
@@ -904,6 +970,22 @@ impl Apps {
     }
 
     fn prepare(&self, app: &str) -> Result<Value, Refusal> {
+        // A Docker app's folder (`apps/<slug>/compose.yaml`) is never a
+        // package's: nothing is made or handed over there.
+        match std::fs::symlink_metadata(self.app_dir(app).join("compose.yaml")) {
+            Ok(_) => {
+                return Err(Refusal::new(
+                    "docker_app_folder",
+                    format!("apps/{app} is a Docker app's folder"),
+                ))
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(io_failed("look for compose.yaml", error)),
+        }
         let (account, created) = self.ensure_user(app)?;
         let rast = (self.settings.rast_uid, self.settings.rast_gid);
         let root = sys::open_dir(&self.settings.data_dir)
@@ -935,7 +1017,7 @@ impl Apps {
         let mut migrated = false;
         let mut report = WalkReport::default();
         if st.st_uid != account.uid || st.st_gid != account.gid {
-            report = chown_tree(&data, account.uid, account.gid, false)
+            report = chown_tree(&data, account.uid, account.gid, rast.0, false)
                 .map_err(|e| io_failed("hand the data folder over", e))?;
             migrated = !fresh_data;
             tracing::info!(
@@ -1714,6 +1796,7 @@ pub(crate) mod tests {
                             comment,
                             shell: NOLOGIN.into(),
                             group: Some(name.clone()),
+                            groups: vec![egid()],
                             name,
                         },
                     );
@@ -1831,6 +1914,7 @@ pub(crate) mod tests {
             comment: format!("RAST app {app}"),
             shell: NOLOGIN.into(),
             group: Some(name.clone()),
+            groups: vec![996],
             name,
             uid: 996,
             gid: 996,
@@ -1856,6 +1940,15 @@ pub(crate) mod tests {
         with(&|a| a.comment = "RAST app agent ".into());
         with(&|a| a.shell = "/bin/bash".into());
         with(&|a| a.shell = String::new());
+        // Shells that only end in nologin, or lead somewhere else.
+        with(&|a| a.shell = "/tmp/nologin".into());
+        with(&|a| a.shell = "/usr/sbin/nologin ".into());
+        with(&|a| a.shell = "nologin".into());
+        // Members of other groups, or of none (an unreadable list).
+        with(&|a| a.groups = vec![996, 27]);
+        with(&|a| a.groups = vec![27, 996]);
+        with(&|a| a.groups = vec![27]);
+        with(&|a| a.groups = Vec::new());
         with(&|a| a.group = Some("users".into()));
         with(&|a| a.group = None);
         with(&|a| a.uid = 0);
@@ -1863,7 +1956,7 @@ pub(crate) mod tests {
         with(&|a| a.uid = 1000);
         with(&|a| a.uid = 1001);
         with(&|a| a.uid = 980);
-        // Another shell path ending in nologin is the same thing.
+        // The other usual path of nologin is the same thing.
         let mut other = account("agent");
         other.shell = "/sbin/nologin".into();
         assert_eq!(adoptable(&other, "agent", rules), Ok(()));
@@ -2033,7 +2126,7 @@ pub(crate) mod tests {
         let _sock = UnixListener::bind(tree.join("sub/s.sock")).unwrap();
 
         let fd = sys::open_dir(&tree).unwrap();
-        let report = chown_tree(&fd, euid(), egid(), true).unwrap();
+        let report = chown_tree(&fd, euid(), egid(), euid(), true).unwrap();
         let mut changed = report.changed_paths.clone().unwrap();
         changed.sort();
         assert_eq!(
@@ -2068,9 +2161,123 @@ pub(crate) mod tests {
         assert_eq!(fs::read(outside.path("folder/inner")).unwrap(), b"x");
         assert_eq!(report.changed, changed.len() as u64);
         // Run again: the same, nothing breaks.
-        let again = chown_tree(&fd, euid(), egid(), false).unwrap();
+        let again = chown_tree(&fd, euid(), egid(), euid(), false).unwrap();
         assert_eq!(again.changed, report.changed);
         assert_eq!(again.skipped_total, 3);
+    }
+
+    #[test]
+    fn chown_walk_takes_over_only_rast_and_package_owners() {
+        let root = Root::new("walk-owners");
+        let tree = root.path("data");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("plain"), b"a").unwrap();
+        fs::write(tree.join("sub/file"), b"b").unwrap();
+        let fifo = CString::new(tree.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("plain", tree.join("link")).unwrap();
+        let fd = sys::open_dir(&tree).unwrap();
+        let walk = |uid: u32, rast_uid: u32| {
+            let mut walk = Walk {
+                uid,
+                gid: egid(),
+                rast_uid,
+                dev: sys::fstat(fd.as_raw_fd()).unwrap().st_dev,
+                report: WalkReport::default(),
+            };
+            walk.dir(&fd, "", 0).unwrap();
+            walk.report
+        };
+        // Everything belongs to this user, who is neither RAST nor the
+        // package user here: nothing is touched, a folder is not entered.
+        let report = walk(euid() + 5, euid() + 6);
+        assert_eq!(report.changed, 0);
+        let mut skipped = report.skipped;
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            [
+                "fifo (another owner)",
+                "link (another owner)",
+                "plain (another owner)",
+                "sub (another owner)",
+            ]
+        );
+        // The same user as RAST, or as the package: all taken over.
+        for (uid, rast) in [(euid(), euid() + 6), (euid(), euid())] {
+            let report = walk(uid, rast);
+            assert_eq!(
+                (report.changed, report.skipped_total),
+                (5, 0),
+                "{uid}/{rast}"
+            );
+        }
+        // The folder itself is the helper's, RAST's or the package's.
+        let other = chown_tree(&fd, euid(), egid(), euid() + 6, false).unwrap();
+        assert_eq!((other.changed, other.skipped_total), (6, 0));
+    }
+
+    #[test]
+    fn chown_walk_skips_every_hard_linked_non_directory() {
+        let root = Root::new("walk-nlink");
+        let tree = root.path("data");
+        fs::create_dir_all(&tree).unwrap();
+        let fifo = tree.join("fifo");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        fs::hard_link(&fifo, tree.join("fifo-again")).unwrap();
+        std::os::unix::fs::symlink("x", tree.join("link")).unwrap();
+        fs::hard_link(tree.join("link"), tree.join("link-again")).unwrap();
+        let _sock = UnixListener::bind(tree.join("s.sock")).unwrap();
+        fs::hard_link(tree.join("s.sock"), tree.join("s-again")).unwrap();
+        fs::write(tree.join("alone"), b"x").unwrap();
+        let fd = sys::open_dir(&tree).unwrap();
+        let report = chown_tree(&fd, euid(), egid(), euid(), true).unwrap();
+        let mut changed = report.changed_paths.unwrap();
+        changed.sort();
+        assert_eq!(changed, ["", "alone"]);
+        let mut skipped = report.skipped;
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            [
+                "fifo (more than one link)",
+                "fifo-again (more than one link)",
+                "link (more than one link)",
+                "link-again (more than one link)",
+                "s-again (more than one link)",
+                "s.sock (more than one link)",
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_refuses_a_docker_app_folder() {
+        let root = Root::new("docker-folder");
+        let (apps, host) = apps_in(&root);
+        let dir = root.path("data/apps/shop");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("compose.yaml"), b"services: {}\n").unwrap();
+        fs::write(dir.join(".env"), b"A=1\n").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = apps
+            .serve(AppAction::Prepare { app: app("shop") })
+            .unwrap_err();
+        assert_eq!(error.code, "docker_app_folder");
+        // No user, no folder made or changed.
+        assert!(host.calls().iter().all(|c| c[0] != USERADD));
+        assert_eq!(mode(&dir), 0o755);
+        assert!(!dir.join("data").exists() && !dir.join("app").exists());
+        // A dangling link of that name counts as well.
+        let linked = root.path("data/apps/other");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink("nowhere", linked.join("compose.yaml")).unwrap();
+        let error = apps
+            .serve(AppAction::Prepare { app: app("other") })
+            .unwrap_err();
+        assert_eq!(error.code, "docker_app_folder");
     }
 
     fn start_action(id: &str) -> Start<'static> {
@@ -2823,7 +3030,11 @@ while True:
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let _old_socket = UnixListener::bind(data.join("sub/old.sock")).unwrap();
         fs::create_dir_all(base.join("mount-src")).unwrap();
+        // RAST's own, so the mount (not the owner) is why it is skipped.
+        std::os::unix::fs::chown(base.join("mount-src"), Some(rast.uid), Some(rast.gid)).unwrap();
         fs::write(base.join("mount-src/inside"), b"other file system").unwrap();
+        // Someone else's file: left alone.
+        fs::write(data.join("root-file"), b"root's").unwrap();
         fs::create_dir_all(data.join("mnt")).unwrap();
         let (code, text) = run(&[
             "/usr/bin/mount",
@@ -2837,9 +3048,10 @@ while True:
         for path in [&apps_dir, &app_dir, &data] {
             std::os::unix::fs::chown(path, Some(rast.uid), Some(rast.gid)).unwrap();
         }
-        for entry in ["agent.db", "sub", "sub/deep", "fifo"] {
+        for entry in ["agent.db", "sub", "sub/deep", "fifo", "sub/old.sock"] {
             std::os::unix::fs::chown(data.join(entry), Some(rast.uid), Some(rast.gid)).unwrap();
         }
+        std::os::unix::fs::lchown(data.join("to-passwd"), Some(rast.uid), Some(rast.gid)).unwrap();
         let old_top_socket = UnixListener::bind(app_dir.join("app.sock")).unwrap();
         drop(old_top_socket);
 
@@ -2888,6 +3100,7 @@ while True:
         let skipped = prepared["skipped"].to_string();
         assert!(skipped.contains("linked (more than one link)"), "{skipped}");
         assert!(skipped.contains("mnt (another mount)"), "{skipped}");
+        assert!(skipped.contains("root-file (another owner)"), "{skipped}");
         let owner = |path: &Path| {
             let meta = fs::symlink_metadata(path).unwrap();
             (meta.uid(), meta.gid(), meta.mode() & 0o7777)
@@ -2904,6 +3117,11 @@ while True:
         assert_eq!(owner(&data.join("sub/old.sock")).0, uid);
         assert_eq!(owner(&data.join("to-passwd")).0, uid, "the link itself");
         assert_eq!(owner(Path::new("/etc/passwd")).0, 0, "what it points to");
+        assert_eq!(
+            owner(&data.join("root-file")).0,
+            0,
+            "someone else's file stays theirs"
+        );
         assert_eq!(
             owner(&outside).0,
             rast.uid,

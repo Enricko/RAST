@@ -44,10 +44,9 @@
 //! `/v1/users/{id}/window-sessions…`) answer only RAST AI (app `agent` of
 //! package `ai-agent`, see [`PRIVILEGED_HOST_APPS`]): any other app gets 403
 //! with the code `not_granted`. `/v1/sandbox/*` keeps its per-account
-//! sandbox check. RAST AI also runs fixed jobs (document conversion, its
-//! browser) and guarded read-only commands as root for ordinary accounts,
-//! so `/v1/terminal/*` does not require an administrator yet; that waits
-//! for narrow routes for those jobs (docs/PACKAGE-USERS.md §11).
+//! sandbox check. The administrator rule for `/v1/terminal/*` is deferred:
+//! RAST AI's fixed jobs move to narrow helper routes first
+//! (docs/PACKAGE-USERS.md §11).
 //!
 //! Later versions add routes; a route of a version never changes meaning.
 

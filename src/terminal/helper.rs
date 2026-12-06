@@ -1315,8 +1315,10 @@ async fn attach(
 
 /// The unit RAST's own account must run in (`RAST_TERMINAL_PEER_UNIT`,
 /// default `rast.service`): besides the uid, a peer is read from its cgroup.
-/// It refuses other processes that run as RAST's account: an app server in
-/// same-user mode, a `sudo -u rast` shell, a cron job.
+/// It refuses other processes that run as RAST's account outside the unit: a
+/// `sudo -u rast` shell, a cron job. An app server in same-user mode is a
+/// child of RAST inside `rast.service` and passes; that mode is for
+/// development only.
 #[derive(Debug, Clone)]
 pub struct PeerUnit {
     unit: String,
