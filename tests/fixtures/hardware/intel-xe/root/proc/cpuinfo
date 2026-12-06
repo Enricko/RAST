@@ -1,0 +1,197 @@
+processor	: 0
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 0
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 1
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 0
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 2
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 1
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 3
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 1
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 4
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 2
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 5
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 2
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 6
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 3
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 7
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 3
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 8
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 4
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 9
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 4
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 10
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 5
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 11
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 5
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 12
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 6
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 13
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 7
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 14
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 8
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 15
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 9
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 16
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 10
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 17
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 11
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 18
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 12
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 19
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 13
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 20
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 14
+cpu cores	: 16
+flags		: fpu aes avx avx2
+
+processor	: 21
+vendor_id	: GenuineIntel
+model name	: Intel(R) Core(TM) i5-14400
+physical id	: 0
+siblings	: 22
+core id		: 15
+cpu cores	: 16
+flags		: fpu aes avx avx2
