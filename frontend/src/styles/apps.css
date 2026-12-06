@@ -5201,3 +5201,30 @@ button.pkg-pill {
     animation: none;
   }
 }
+
+/* App server notice on a package's page */
+.pkg-server-notice:empty {
+  display: none;
+}
+
+.pkg-server-log summary {
+  cursor: pointer;
+  margin-top: 6px;
+  font-size: var(--font-size-sm);
+  color: var(--text-dim);
+}
+
+.pkg-server-log-text {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 9em;
+  overflow: auto;
+  border-radius: var(--radius);
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--font-size-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}

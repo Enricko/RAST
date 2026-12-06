@@ -44,6 +44,7 @@ import {
 } from "./format";
 import type {
   AppPackage,
+  AppServerStatus,
   ArtifactView,
   CatalogStatus,
   ConsumerView,
@@ -100,6 +101,10 @@ class PackageCenterApp {
   private componentGrid: HTMLElement | null = null;
   private componentSection: HTMLElement | null = null;
   private selectedId: string | null = null;
+  /** Package app servers' status by app id (administrators; kept live by `app.server`). */
+  private readonly servers = new Map<string, AppServerStatus>();
+  /** Apps whose server log is open on their page. */
+  private readonly openLogs = new Set<string>();
   /** The RAST app whose page is open (instead of a package's). */
   private selectedApp: string | null = null;
   /** Apps this account can open now (their tiles offer Open). */
@@ -363,6 +368,13 @@ class PackageCenterApp {
     for (const kind of ["job.queued", "job.start", "job.progress", "job.done", "job.failed", "job.cancelled"]) {
       this.lc.add(this.realtime.on<JobEvent>(kind, (data) => this.onJob(kind, data)));
     }
+    this.lc.add(
+      this.realtime.on<{ app?: string; server?: AppServerStatus }>("app.server", (data) => {
+        if (!data?.app || !data.server || !this.ctx.store.isAdmin()) return;
+        this.servers.set(data.app, data.server);
+        this.paintServerNotices(data.app);
+      }),
+    );
     this.lc.add(this.realtime.onResync(() => this.sync.run()));
     this.lc.add(this.realtime.on("access.changed", () => {
       this.applyAccess();
@@ -456,10 +468,61 @@ class PackageCenterApp {
 
   // ------------------------------------------------------------------- data
 
+  /** App servers' status (administrators only); a failed read keeps what is known. */
+  private async loadServers(): Promise<void> {
+    if (!this.ctx.store.isAdmin()) {
+      this.servers.clear();
+      return;
+    }
+    try {
+      const body = await this.ctx.api.get<{ apps: Array<{ appId: string; server?: AppServerStatus }> }>("/api/appfiles");
+      this.servers.clear();
+      for (const app of body.apps ?? []) if (app.server) this.servers.set(app.appId, app.server);
+    } catch {
+      /* the next event or reload brings it */
+    }
+  }
+
+  /** The notice for an app whose server cannot run (empty when it can). */
+  private serverNotice(appId: string): HTMLElement {
+    const host = h("div", { class: "pkg-server-notice", dataset: { serverNotice: appId } });
+    this.fillServerNotice(host, appId);
+    return host;
+  }
+
+  private fillServerNotice(host: HTMLElement, appId: string): void {
+    clear(host);
+    const status = this.servers.get(appId);
+    if (!status || !this.ctx.store.isAdmin()) return;
+    if (status.needs === "helper") {
+      host.appendChild(banner("warning", "App servers need the root helper", "Turn on rast-terminal.service."));
+    } else if (status.needs === "helper-restart") {
+      host.appendChild(banner("warning", "This app is waiting for the root helper", "Restart rast-terminal.service to run this app."));
+    } else if (status.lastError && status.state !== "running" && status.state !== "starting" && status.state !== "none") {
+      const log = h("details", { class: "pkg-server-log" }, h("summary", {}, "Show log"), h("pre", { class: "pkg-server-log-text" }, status.lastError));
+      if (this.openLogs.has(appId)) log.setAttribute("open", "");
+      log.addEventListener("toggle", () => {
+        if (log.hasAttribute("open")) this.openLogs.add(appId);
+        else this.openLogs.delete(appId);
+      });
+      const note = banner("error", "This app's server stopped", "RAST restarts it when it can.");
+      note.querySelector(".banner-body")?.appendChild(log);
+      host.appendChild(note);
+    }
+  }
+
+  /** Update the open page's notice in place: selection and scroll stay. */
+  private paintServerNotices(appId: string): void {
+    for (const host of this.main.querySelectorAll<HTMLElement>(`[data-server-notice="${CSS.escape(appId)}"]`)) {
+      this.fillServerNotice(host, appId);
+    }
+  }
+
   private async reload(): Promise<void> {
     if (this.disposed || this.denied) return;
     try {
       this.overview = await this.ctx.api.get<Overview>("/api/packages");
+      await this.loadServers();
       this.loadError = null;
       this.checking = this.overview.catalog.checking;
       // Forget live jobs the server no longer reports as active.
@@ -1197,6 +1260,7 @@ class PackageCenterApp {
     const p = detail.package;
     const sections: Array<HTMLElement | null> = [
       this.hero(p),
+      p.appId && p.installed.length > 0 ? this.serverNotice(p.appId) : null,
       p.description ? h("p", { class: "pkg-about" }, p.description) : null,
       this.infoSection(p),
       this.versionsSection(p),

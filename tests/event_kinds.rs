@@ -89,4 +89,9 @@ fn app_server_status_changes_are_published_as_app_server() {
         supervisor.contains("SERVER_EVENT,\n            EventScope::Admin"),
         "the supervisor publishes SERVER_EVENT to administrators only"
     );
+    let known = known_events(&fs::read_to_string(root.join("frontend/src/core/sse.ts")).unwrap());
+    assert!(
+        known.iter().any(|kind| kind == rast::apphost::SERVER_EVENT),
+        "app.server is missing from KNOWN_EVENTS (frontend/src/core/sse.ts)"
+    );
 }
