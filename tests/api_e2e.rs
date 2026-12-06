@@ -8786,3 +8786,478 @@ async fn leases_wait_for_changes() {
         assert_eq!(answer["error"]["code"], "bad_request");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Administrator hardware routes (docs/BROWSER-DESIGN.md §17.3)
+// ---------------------------------------------------------------------------
+
+/// Two running apps of two packages, each with a server program.
+async fn two_server_apps(server: &TestServer) -> (HostApp, HostApp) {
+    rast::access::set_app_installed(&server.state.db, "agent", true)
+        .await
+        .expect("install agent");
+    let spec = |id: &str| -> rast::packages::manifest::AppSpec {
+        serde_json::from_value(json!({
+            "id": id,
+            "window": {"entry": "index.js", "sdk": 1},
+            "server": {
+                "executable": "bin/run", "hostApi": 1,
+                "apiPrefix": format!("/api/{id}x"), "eventPrefix": format!("{id}x."),
+            },
+        }))
+        .unwrap()
+    };
+    let make = |id: &str, package: &str| {
+        let app = rast::apphost::App::for_tests_in_package(
+            id,
+            package,
+            spec(id),
+            server.state.config.data_dir.join(format!("apps/{id}")),
+        );
+        server.state.apps.insert_for_tests(app.clone());
+        app
+    };
+    (make("agent", "ai-agent"), make("mail", "pkg-mail"))
+}
+
+async fn admin_call(
+    server: &TestServer,
+    session: &Session,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, _, value) = server
+        .request(method, uri, body, session.headers_with_csrf())
+        .await;
+    (status, value)
+}
+
+async fn audit_rows(server: &TestServer, action: &str) -> Vec<(String, String, String, String)> {
+    sqlx::query_as(
+        "SELECT username, object_id, result, detail FROM audit_logs WHERE action = ? ORDER BY id",
+    )
+    .bind(action)
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn hardware_leases_grants_and_slots_are_for_administrators() {
+    std::env::set_var(
+        "RAST_TERMINAL_SOCKET",
+        "/nonexistent/rast-terminal-test.sock",
+    );
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let (agent, _mail) = two_server_apps(&server).await;
+    let address = seed_hardware(&server);
+    grant_device(&server, &agent, &address).await;
+    let (st, lease) = lease_for(&server, &agent, server.user_id("admin").await).await;
+    assert_eq!(st, StatusCode::OK, "{lease}");
+    let lease_id = lease["leaseId"].as_str().unwrap().to_string();
+
+    let slots = format!("/api/hardware/devices/{address}/slots");
+    let grant = format!("/api/hardware/grants/agent/{address}");
+    let end = format!("/api/hardware/leases/{lease_id}");
+    let routes: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", "/api/hardware/leases".into(), None),
+        ("DELETE", end.clone(), None),
+        ("PUT", slots, Some(json!({"slots": 2}))),
+        ("GET", "/api/hardware/grants".into(), None),
+        ("PUT", grant, Some(json!({"allowed": false}))),
+    ];
+    for (method, path, body) in &routes {
+        // Signed out.
+        let (status, _, _) = server
+            .request(method, path, body.clone(), HeaderMap::new())
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        // An account that is not an administrator.
+        let (status, _, _) = server
+            .request(method, path, body.clone(), alice.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} for a user");
+        // An administrator without the CSRF token: changes are refused.
+        if *method != "GET" {
+            let (status, _, _) = server
+                .request(method, path, body.clone(), admin.headers())
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} no CSRF");
+        }
+    }
+    // Nothing changed: the lease is still there and no entry was written.
+    assert_eq!(server.state.hardware.leases().all().len(), 1);
+    assert!(audit_rows(&server, "hardware.slots").await.is_empty());
+    assert!(audit_rows(&server, "hardware.revoke").await.is_empty());
+    assert!(audit_rows(&server, "hardware.lease.end").await.is_empty());
+
+    // The administrator reads the devices, the lease and the grants.
+    let (status, _, body) = server
+        .request("GET", "/api/hardware/leases", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["revision"].as_u64().unwrap() >= 1);
+    let devices = body["devices"].as_array().unwrap();
+    let gpu = devices
+        .iter()
+        .find(|d| d["key"] == address.as_str())
+        .unwrap();
+    assert_eq!(gpu["id"], "gpu0");
+    assert_eq!(gpu["kind"], "gpu");
+    assert_eq!(gpu["vendor"], "intel");
+    assert_eq!(gpu["apis"], json!(["vaapi"]));
+    assert_eq!(gpu["codecs"], json!(["h264"]));
+    assert_eq!(gpu["available"], true);
+    assert_eq!(gpu["slots"], 4);
+    assert_eq!(gpu["slotsDefault"], 4);
+    assert_eq!(gpu["used"], 1);
+    assert_eq!(gpu["apps"], 1);
+    let cpu = devices.iter().find(|d| d["key"] == "cpu").unwrap();
+    assert_eq!(cpu["kind"], "cpu");
+    assert_eq!(cpu["apis"], json!(["software"]));
+    assert!(cpu["label"].as_str().unwrap().starts_with("CPU · "));
+    assert!(cpu["slotsDefault"].as_u64().unwrap() >= 1);
+    assert_eq!(cpu["apps"], 0);
+    let leases = body["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1, "{body}");
+    assert_eq!(leases[0]["leaseId"], lease_id.as_str());
+    assert_eq!(leases[0]["app"]["id"], "agent");
+    assert_eq!(leases[0]["user"]["username"], "admin");
+    assert_eq!(leases[0]["device"], address.as_str());
+    assert_eq!(leases[0]["api"], "vaapi");
+    assert_eq!(leases[0]["slots"], 1);
+
+    let (status, _, body) = server
+        .request("GET", "/api/hardware/grants", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let apps = body["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 2, "{body}");
+    assert_eq!(apps[0]["appId"], "agent");
+    assert_eq!(apps[0]["packageId"], "ai-agent");
+    assert_eq!(apps[0]["devices"], json!([address.as_str()]));
+    assert_eq!(apps[0]["leases"], 1);
+    assert_eq!(apps[1]["devices"], json!([]));
+    assert!(body["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["present"] == true));
+}
+
+#[tokio::test]
+async fn revoking_a_grant_ends_the_apps_leases() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let admin_id = server.user_id("admin").await;
+    let (agent, mail) = two_server_apps(&server).await;
+    let address = seed_hardware(&server);
+    let grant = |app: &str, key: &str| format!("/api/hardware/grants/{app}/{key}");
+
+    // No grant yet: the app is refused, then allowed by the administrator.
+    let (status, body) = lease_for(&server, &agent, admin_id).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    for app in ["agent", "mail"] {
+        let (status, body) = admin_call(
+            &server,
+            &admin,
+            "PUT",
+            &grant(app, &address),
+            Some(json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"appId": app, "key": address, "allowed": true, "endedLeases": 0})
+        );
+    }
+    let (status, first) = lease_for(&server, &agent, admin_id).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = lease_for(&server, &mail, admin_id).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    // Taking the grant back ends that app's lease in the same request.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        &grant("agent", &address),
+        Some(json!({"allowed": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"appId": "agent", "key": address, "allowed": false, "endedLeases": 1})
+    );
+    let (_, listed) = host_call(&server, &agent, "GET", "/v1/hardware/leases", None).await;
+    assert_eq!(listed["leases"], json!([]), "{listed}");
+    assert_eq!(listed["ended"][0]["leaseId"], first["leaseId"]);
+    assert_eq!(listed["ended"][0]["reason"], "revoked");
+    let (status, caps) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(caps["devices"], json!([]));
+    // The other app keeps its grant and its lease.
+    let (_, other) = host_call(&server, &mail, "GET", "/v1/hardware/leases", None).await;
+    assert_eq!(other["leases"].as_array().unwrap().len(), 1, "{other}");
+    assert_eq!(other["ended"], json!([]));
+
+    // The grants page follows.
+    let (_, _, grants) = server
+        .request("GET", "/api/hardware/grants", None, admin.headers())
+        .await;
+    assert_eq!(grants["apps"][0]["devices"], json!([]));
+    assert_eq!(grants["apps"][1]["devices"], json!([address.as_str()]));
+
+    // Taking back again changes nothing and writes nothing more.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        &grant("agent", &address),
+        Some(json!({"allowed": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["endedLeases"], 0);
+
+    // Audit: who, which app, which device; no URL anywhere.
+    let grants = audit_rows(&server, "hardware.grant").await;
+    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert!(grants
+        .iter()
+        .all(|(user, _, result, detail)| user == "admin"
+            && result == "success"
+            && detail.contains(&format!("({address})"))));
+    assert_eq!(
+        grants.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+        ["agent", "mail"]
+    );
+    let revokes = audit_rows(&server, "hardware.revoke").await;
+    assert_eq!(revokes.len(), 1, "{revokes:?}");
+    assert_eq!(revokes[0].0, "admin");
+    assert_eq!(revokes[0].1, "agent");
+    assert!(revokes[0].3.ends_with("; 1 lease ended"), "{revokes:?}");
+    let ends = audit_rows(&server, "hardware.lease.end").await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].0, "admin");
+    assert!(ends[0].3.starts_with("revoked after "), "{ends:?}");
+    for rows in [&grants, &revokes, &ends] {
+        assert!(rows.iter().all(|r| !r.3.contains("://")), "{rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_administrator_ends_a_lease() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let admin_id = server.user_id("admin").await;
+    let (agent, _mail) = two_server_apps(&server).await;
+    let address = seed_hardware(&server);
+    grant_device(&server, &agent, &address).await;
+    let (_, lease) = lease_for(&server, &agent, admin_id).await;
+    let id = lease["leaseId"].as_str().unwrap();
+    let uri = format!("/api/hardware/leases/{id}");
+
+    let (status, body) = admin_call(&server, &admin, "DELETE", &uri, None).await;
+    assert_eq!((status, &body), (StatusCode::OK, &json!({"ended": true})));
+    let (_, listed) = host_call(&server, &agent, "GET", "/v1/hardware/leases", None).await;
+    assert_eq!(listed["leases"], json!([]));
+    assert_eq!(listed["ended"][0]["reason"], "ended-by-admin");
+    let (_, caps) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
+    assert_eq!(caps["devices"][0]["free"], 4);
+
+    let (status, body) = admin_call(&server, &admin, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "unknown_lease");
+
+    let ends = audit_rows(&server, "hardware.lease.end").await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!((ends[0].0.as_str(), ends[0].1.as_str()), ("admin", "agent"));
+    assert!(ends[0].3.starts_with("ended-by-admin after "), "{ends:?}");
+    assert!(!ends[0].3.contains("://"));
+}
+
+#[tokio::test]
+async fn slots_are_checked() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let admin_id = server.user_id("admin").await;
+    let (agent, _mail) = two_server_apps(&server).await;
+    let address = seed_hardware(&server);
+    grant_device(&server, &agent, &address).await;
+    let (status, lease) = lease_for(&server, &agent, admin_id).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    let uri = format!("/api/hardware/devices/{address}/slots");
+
+    // 0 slots: the running lease stays, new ones are refused as full.
+    let (status, body) = admin_call(&server, &admin, "PUT", &uri, Some(json!({"slots": 0}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["key"], address.as_str());
+    assert_eq!(body["slots"], 0);
+    assert_eq!(body["slotsDefault"], 4);
+    assert_eq!(body["used"], 1);
+    assert_eq!(server.state.hardware.leases().all().len(), 1);
+    let (status, refused) = lease_for(&server, &agent, admin_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "full");
+    let (_, listed) = host_call(&server, &agent, "GET", "/v1/hardware/leases", None).await;
+    assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["ended"], json!([]));
+
+    // A number again, then the default.
+    let (_, body) = admin_call(&server, &admin, "PUT", &uri, Some(json!({"slots": 32}))).await;
+    assert_eq!(body["slots"], 32);
+    let (status, body) =
+        admin_call(&server, &admin, "PUT", &uri, Some(json!({"slots": null}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["slots"], 4);
+
+    // Out of range, wrong type, missing or extra fields: 400.
+    for bad in [
+        json!({"slots": 33}),
+        json!({"slots": -1}),
+        json!({"slots": "4"}),
+        json!({"slots": 1.5}),
+        json!({}),
+        json!({"slots": 1, "extra": true}),
+        json!([1]),
+    ] {
+        let (status, body) = admin_call(&server, &admin, "PUT", &uri, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "bad_request");
+    }
+    // A device that is not there.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        "/api/hardware/devices/0000:09:00.0/slots",
+        Some(json!({"slots": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "unknown_device");
+
+    let rows = audit_rows(&server, "hardware.slots").await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r.0 == "admin" && r.1 == address));
+    let details: Vec<&str> = rows.iter().map(|r| r.3.as_str()).collect();
+    assert!(details[0].ends_with(": 4 → 0"), "{details:?}");
+    assert!(details[1].ends_with(": 0 → 32"), "{details:?}");
+    assert!(details[2].ends_with(": 32 → 4"), "{details:?}");
+    assert!(details.iter().all(|d| !d.contains("://")));
+}
+
+#[tokio::test]
+async fn grants_name_known_apps_and_devices() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (_agent, _mail) = two_server_apps(&server).await;
+    // An app without a server program is no candidate.
+    let window_only = rast::apphost::App::for_tests(
+        "notes",
+        serde_json::from_value(json!({"id": "notes", "window": {"entry": "index.js", "sdk": 1}}))
+            .unwrap(),
+        server.state.config.data_dir.join("apps/notes"),
+    );
+    server.state.apps.insert_for_tests(window_only);
+    let address = seed_hardware(&server);
+    let grant = |app: &str, key: &str| format!("/api/hardware/grants/{app}/{key}");
+    let allow = json!({"allowed": true});
+
+    for app in ["nothing", "notes"] {
+        for body in [json!({"allowed": true}), json!({"allowed": false})] {
+            let (status, answer) =
+                admin_call(&server, &admin, "PUT", &grant(app, "cpu"), Some(body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{app}: {answer}");
+            assert_eq!(answer["error"]["code"], "unknown_app");
+        }
+    }
+    for key in ["0000:09:00.0", "video99", "gpu0", "not%20a%20key"] {
+        let (status, answer) = admin_call(
+            &server,
+            &admin,
+            "PUT",
+            &grant("agent", key),
+            Some(allow.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{key}: {answer}");
+        assert_eq!(answer["error"]["code"], "unknown_device");
+    }
+    // Taking back a device that is not known is not an error.
+    let (status, answer) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        &grant("agent", "video99"),
+        Some(json!({"allowed": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["endedLeases"], 0);
+    // A malformed body is 400.
+    for body in [
+        json!({}),
+        json!({"allowed": "yes"}),
+        json!({"allowed": true, "x": 1}),
+        json!([true]),
+    ] {
+        let (status, answer) = admin_call(
+            &server,
+            &admin,
+            "PUT",
+            &grant("agent", &address),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "bad_request");
+    }
+    assert!(audit_rows(&server, "hardware.grant").await.is_empty());
+
+    // The CPU needs its own grant, and a grant for a device that left stays
+    // listed with present: false.
+    let (status, _) = admin_call(&server, &admin, "PUT", &grant("agent", "cpu"), Some(allow)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (agent, _) = two_server_apps(&server).await;
+    grant_device(&server, &agent, "video11").await;
+    let (_, _, body) = server
+        .request("GET", "/api/hardware/grants", None, admin.headers())
+        .await;
+    let gone = body["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["key"] == "video11")
+        .expect("video11 listed");
+    assert_eq!(gone["present"], false);
+    assert!(body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["appId"] != "notes"));
+    let detail = &audit_rows(&server, "hardware.grant").await[0].3;
+    assert_eq!(detail, "CPU");
+}

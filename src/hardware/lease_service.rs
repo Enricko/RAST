@@ -110,6 +110,39 @@ impl Sources {
     }
 }
 
+/// A device as the administrator's page shows it.
+#[derive(Debug, Clone)]
+pub struct AdminDevice {
+    pub view: DeviceView,
+    /// The model, or `CPU · 6 cores`.
+    pub label: String,
+    /// Why the device encodes nothing (the probe's hint or error).
+    pub message: Option<String>,
+    pub default_slots: u32,
+    /// How many apps may use it.
+    pub apps: usize,
+}
+
+/// The probe's hint (or error) for a device that confirmed no encode.
+fn device_message(sources: &Sources, view: &DeviceView) -> Option<String> {
+    use super::video::{Api, Direction};
+    let mut rows = sources.video.iter().filter(|r| {
+        r.direction == Direction::Encode
+            && match view.kind {
+                DeviceKind::Gpu => r.pci_address.as_deref() == Some(view.key.as_str()),
+                DeviceKind::V4l2 => {
+                    r.api == Api::V4l2 && r.device.rsplit('/').next() == Some(view.key.as_str())
+                }
+                DeviceKind::Cpu => r.api == Api::Software && r.device == "cpu",
+            }
+    });
+    rows.find_map(|r| r.hint.clone().or_else(|| r.error.clone()))
+        .or_else(|| {
+            (!view.available)
+                .then(|| "This device has no usable render node or driver.".to_string())
+        })
+}
+
 fn codec_name(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "H.264",
@@ -241,6 +274,40 @@ impl Hardware {
             .find(|v| v.key == key)
             .map(|v| v.label)
             .unwrap_or_else(|| key.to_string())
+    }
+
+    /// Every device as administrators see it: the model name (`CPU · 6
+    /// cores` for the CPU), what it confirmed, why it encodes nothing, its
+    /// slots with the default, and how many apps may use it.
+    pub async fn admin_devices(&self) -> Vec<AdminDevice> {
+        let sources = self.sources().await;
+        let slots = grants::slot_settings(&self.db).await;
+        let rows = grants::list(&self.db).await.unwrap_or_default();
+        let cores = sources.inventory.cpu.cores.max(1);
+        sources
+            .views(&[], &slots, &self.leases.used())
+            .into_iter()
+            .map(|view| {
+                let apps = rows.iter().filter(|g| g.device == view.key).count();
+                let message = if view.encode.is_empty() {
+                    device_message(&sources, &view)
+                } else {
+                    None
+                };
+                let label = if view.kind == DeviceKind::Cpu {
+                    format!("CPU · {cores} core{}", if cores == 1 { "" } else { "s" })
+                } else {
+                    view.label.clone()
+                };
+                AdminDevice {
+                    default_slots: super::broker::effective_slots(None, view.kind, cores),
+                    label,
+                    message,
+                    apps,
+                    view,
+                }
+            })
+            .collect()
     }
 
     /// An audit entry for an account: its id and name (an account that is
