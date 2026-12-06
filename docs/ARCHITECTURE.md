@@ -87,6 +87,22 @@ at most 64 KiB. At most 4 terminals run at once, a terminal without keyboard
 input for 60 minutes is closed, and closing the connection hangs up the shell.
 The web server bridges each session to a WebSocket (see `docs/API.md`).
 
+### App package servers
+
+The server program of an app package (RAST AI, RAST Web) runs under a system
+user of its own, `rast-app-<app id>`, in a transient unit
+`rast-app-<app id>.service`. `rast.service` does not start it: it asks the
+root helper (`rast-terminal.service`, the `app` op) to prepare the user and
+folders and to start the unit, then reads the unit's state every few seconds.
+The unit sees only its own folders under the data directory, stops with
+`rast.service`, and logs to its own journal. RAST and the program talk over two
+sockets (`app/app.sock`, `host/host.sock`) and each side checks the other's
+user after connecting. Command and session routes of the host API answer RAST
+AI only. Without a helper that serves `apps`, the servers stay stopped; the
+development setting `app_servers_same_user` runs them as children of RAST
+instead. See [APP-PACKAGES.md](APP-PACKAGES.md#the-server-program) and
+[TERMINAL.md](TERMINAL.md#app-servers).
+
 ## Processes and systemd units
 
 | Unit | Command | User / groups | Purpose |

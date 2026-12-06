@@ -78,6 +78,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `studio.changed` | UserAndAdmin(owner), app `studio` | `{projectId, reason:"created"\|"updated"\|"deleted"\|"started"\|"stopped"\|"exited"\|"undeployed"\|"packaged"}` (Sandbox Studio reloads its projects; `started` reloads the preview in other windows) |
 | `studio.logs` | UserAndAdmin(owner), app `studio` | `{projectId, reason:"output"}` at most every 300 ms while a running project prints (Studio reads `GET …/logs` for the selected project) |
 | `terminal.changed` | User(owner), app `terminal` | `{reason:"opened"\|"closed"\|"exited"}` (Terminal lists the account's shells again: shells opened elsewhere show as tabs, shells closed elsewhere end) |
+| `app.server` | Admin | `{app, server}` when an app package's server program changes state (`server` as in `GET /api/appfiles`: `{state, pid, restarts, lastError, since, needs?}`; `needs` is `helper` or `helper-restart` while the root helper is off or old). App Center updates the app's page and notice in place |
 | `backup.changed` | Admin | `{reason, id?}` |
 | `hardware.changed` | Admin | `{scanning}` when a hardware scan starts (`true`) and when it ends (`false`); pages fetch `GET /api/hardware` again |
 | `system.update` | Admin | `{}` after an update check, an install starting or finishing (Control Panel → Update reloads `GET /api/system/update`) |

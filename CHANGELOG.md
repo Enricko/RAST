@@ -16,9 +16,42 @@ this file by `scripts/changelog-section.sh`.
   devices and disks, with the video codecs confirmed by test encodes that the
   root helper runs. An existing helper needs `sudo systemctl restart
   rast-terminal.service` before codecs are confirmed; open root shells end.
+- **Package servers run under their own users.** The server program of each
+  app package (RAST AI, RAST Web) runs as a system user `rast-app-<app id>`
+  in its own unit, `rast-app-<app id>.service`, which the root helper starts
+  through a new `app` request. The unit sees only the package's own folders
+  under the data directory, stops with `rast.service`, restarts with a backoff
+  and logs to its own journal (`journalctl -u rast-app-<app id>`). RAST and the
+  program use two socket folders, `app/` and `host/`, and each side checks the
+  other's user. The program reads its token from the credential
+  `rast-app-token`; `RAST_APP_TOKEN` stays as the fallback. RAST starts the
+  servers once the root helper serves `apps`: after updating, run `sudo
+  systemctl restart rast-terminal.service` (open root shells end). Until then
+  the servers stay stopped and App Center tells administrators what to do.
+  Dump a package database as its user, for example `sudo -u rast-app-agent
+  sqlite3 … .backup`. The existing data folders change owner on the first
+  start. See [docs/OPERATIONS.md](docs/OPERATIONS.md#app-servers).
+- **`app.server` live event** (administrators): App Center follows an app
+  server's state, and `GET /api/appfiles` carries `server.needs` (`helper` or
+  `helper-restart`) while the root helper is off or from before app servers.
+- **`app_servers_same_user` setting** (`RAST_APP_SERVERS_SAME_USER`), for
+  development only: it runs package servers as RAST's own user, as before,
+  with a warning in the log. `scripts/run-local.sh` sets it.
 
 ### Changed
 
+- **The root helper accepts RAST's own processes and root.** Besides the `rast`
+  uid, a peer must run in `rast.service`'s cgroup
+  (`RAST_TERMINAL_PEER_UNIT`, default `rast.service`; empty turns the check
+  off for development). Other processes of the `rast` account, such as a
+  `sudo -u rast` shell, are refused; run `sudo rast terminal status` and
+  `sudo rast doctor` as root.
+- **Host API command and session routes are for RAST AI only.**
+  `/v1/terminal/*`, `/v1/sandbox/*` and `/v1/users/{id}/window-sessions` answer
+  other apps with 403 `not_granted`. An administrator rule for
+  `/v1/terminal/*` follows later.
+- Window-only apps (Craft apps, Code Editor) have neither a host socket nor a
+  user.
 - **License: RAST is now AGPL-3.0-only** (previously MIT). Releases up to and
   including `v0.12.0` remain MIT for everyone who obtained them (the original
   text is kept in [docs/LEGACY-MIT-LICENSE.md](docs/LEGACY-MIT-LICENSE.md));

@@ -5,24 +5,18 @@ in a systemd unit of its own that RAST's root helper starts. This document
 is the plan: the problem, the decisions, the design, the tasks, and the
 rollout. Update it when a decision changes.
 
-Status: plan, 2026-12-05, branch `fix/package-users` (stacked on
-`feat/hardware-detection`, PR #12). No code yet.
+Status: built, 2026-12-06, branch `fix/package-users` (stacked on
+`feat/hardware-detection`, PR #12). Tasks 1-13 are done (§8); task 14, the
+rollout (§9), waits for the maintainer's OK for the helper restart. Where the
+code differs from this plan, the code wins; §12 lists the differences.
 
-## 1. The problem
+## 1. Why
 
-Package servers share RAST's uid.
-
-- `supervise` in `src/apphost/mod.rs` starts each package's server program
-  as a child of `rast serve`: cleared environment, then `RAST_APP_TOKEN`,
-  `RAST_APP_SOCKET`, `RAST_HOST_SOCKET`, `RAST_APP_DATA` and the OAuth
-  client variables. No uid change, no sandbox of its own. The program runs
-  as `rast`, inside `rast.service`'s cgroup.
-- The root helper (`rast-terminal.service`) accepts any peer with RAST's
-  uid or root (`serve` in `src/terminal/helper.rs`). Its socket is
-  `root:rast 0660` in a `root:rast 0750` folder. A package server passes
-  both checks.
-- As `rast`, a package server also reads what RAST reads: `rast.db`,
-  `secret.key`, other packages' data, and RAST's own `/proc/<pid>/environ`.
+Package servers ran under RAST's own user, as children of `rast serve`
+inside `rast.service` (`supervise` in `src/apphost/mod.rs`). Each package
+now gets a user of its own: it sees only its own folders and reaches RAST
+only through its two sockets and the host API. Packages come signed from
+the catalog; a user per package keeps each one inside its own space.
 
 Prod today (2026-12-05):
 
@@ -441,6 +435,18 @@ Every task ends with `cargo fmt --all -- --check`, `cargo clippy --locked
 | 13 | Docs: `APP-PACKAGES.md` (the server program: own user, socket folders and mode, credential, journal), `TERMINAL.md` (`app` op, cgroup check), `OPERATIONS.md` (journal, dumps as the package user, drop-ins), `CONFIGURATION.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | implementer | docs | coordinator review | 1-9 |
 | 14 | Rollout on prod (§9) | coordinator | — | §9 checks pass; maintainer's OK for the helper restart | 13 |
 
+Done (2026-12-06):
+
+| Tasks | Commit |
+| --- | --- |
+| 1-5 (`app` request, users, `prepare`, unit and ops, cgroup peer check) | `6f0dafd` |
+| 6-8 (setting, supervisor, peer uid checks) | `f43a275` |
+| 9 (host API grants; the administrator rule deferred, §11) | `f43a275`, `9d87971` |
+| 10 (App Center notice) | `31d54ae` |
+| 11, 12 (RAST AI 1.21.0 and RAST Web read the credential; RAST AI sets 0660) | rast-packages `1d06bc0`, branch `fix/package-users` |
+| 13 (docs) | the commit with this change |
+| 14 (rollout) | open: §9 |
+
 ## 9. Rollout and rollback
 
 One maintenance window. It restarts the root helper, which ends open
@@ -500,17 +506,16 @@ the same restart, so one restart covers both.
 
 ## 10. Security notes for the reviewer
 
-- **What this closes.** A package server no longer shares RAST's uid: the
-  helper socket refuses it twice (file mode and peer uid, plus the cgroup
-  check), and it cannot read `rast.db`, `secret.key`, `/etc/rast`, people's
-  files, other packages' data or RAST's environment.
-- **What it does not close by itself.** The host API's command routes run
-  commands as root for whatever account id the app names, with no
-  administrator check in RAST: RAST AI checks that itself (`guard.rs`,
-  Chrome and LibreOffice units). Before this plan, any package token could
-  use them. Task 9 limits them to RAST AI. RAST AI keeps that power by
-  design, so its own isolation matters most for RAST Web and future
-  packages. `/v1/files/*` still acts as any account for every app with a
+- **Separation.** A package server has its own uid: the helper socket
+  answers only RAST's processes (file mode, peer uid and cgroup), and the
+  unit shows the package only its own folders, so `rast.db`, `secret.key`,
+  `/etc/rast`, people's files, other packages' data and RAST's environment
+  stay out of its view.
+- **Host API command routes.** They run commands as root for the account id
+  the app names; RAST AI applies its own rules for ordinary accounts
+  (`guard.rs`, Chrome and LibreOffice units). Task 9 makes them RAST AI's
+  only. RAST AI keeps that power by design, so its own isolation matters
+  most for RAST Web and future packages. `/v1/files/*` still acts as any account for every app with a
   server; that trust stays.
 - **No secrets in unit properties.** They are world-readable over D-Bus.
   Review that the token and client secrets appear only in
@@ -569,3 +574,16 @@ Still open:
    rast-app-agent`; `sudo -u rast rast terminal …` stops working with the
    cgroup check (root still works). The maintainer's notes need the new
    commands.
+
+## 12. Where the code differs from this plan
+
+- The administrator rule for `/v1/terminal/*` is deferred (§11); only the
+  RAST AI grant is built.
+- `prepare` also answers `skippedTotal` (the list in `skipped` is capped).
+- `status` asks systemctl for `--timestamp=unix`.
+- Same-user mode logs its warning at every start. App Center and `rast doctor`
+  do not show it.
+- The packages read the credential first and keep `RAST_APP_TOKEN` as the
+  fallback; they leave the environment variable in place.
+- `sudo -u rast rast doctor` shows the helper as not answering (cgroup check);
+  run it as root.
