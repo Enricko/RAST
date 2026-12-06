@@ -1,0 +1,49 @@
+{
+  "version": "1.28.2",
+  "nvml": null,
+  "v4l2": null,
+  "units": {
+    "vaapi /dev/dri/renderD128 vah264enc": {
+      "exit": 0,
+      "bytes": 833799,
+      "header": true,
+      "ms": 640,
+      "stderr": ""
+    },
+    "vaapi /dev/dri/renderD128 vah265enc": {
+      "exit": 0,
+      "bytes": 1824966,
+      "header": true,
+      "ms": 730,
+      "stderr": ""
+    },
+    "vaapi /dev/dri/renderD128 vaav1enc": {
+      "exit": 0,
+      "bytes": 702114,
+      "header": true,
+      "ms": 810,
+      "stderr": ""
+    },
+    "vaapi /dev/dri/renderD128 vah264dec": {
+      "exit": 0,
+      "bytes": 0,
+      "header": false,
+      "ms": 610,
+      "stderr": ""
+    },
+    "software cpu x264enc": {
+      "exit": 0,
+      "bytes": 321561,
+      "header": true,
+      "ms": 668,
+      "stderr": ""
+    },
+    "software cpu openh264dec": {
+      "exit": 0,
+      "bytes": 0,
+      "header": false,
+      "ms": 1040,
+      "stderr": ""
+    }
+  }
+}

@@ -88,6 +88,7 @@ pub const HOST_API_SEGMENTS: &[&str] = &[
     "docker",
     "terminal",
     "network",
+    "hardware",
     "ws",
     "health",
     "update",
@@ -1505,6 +1506,10 @@ pub(crate) mod tests {
             (
                 "RAST's own API",
                 Box::new(|v| v["app"]["server"]["apiPrefix"] = "/api/files".into()),
+            ),
+            (
+                "the hardware API",
+                Box::new(|v| v["app"]["server"]["apiPrefix"] = "/api/hardware".into()),
             ),
             (
                 "deep prefix",

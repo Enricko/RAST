@@ -79,6 +79,8 @@ pub const MAX_RUN_ENV_BYTES: usize = 16 * 1024;
 pub const RUN_OUTPUT: usize = 64 * 1024;
 /// Largest `run` answer line (output escaped as JSON).
 const MAX_RUN_LINE: usize = 1024 * 1024;
+/// Largest hardware probe answer line.
+const MAX_HARDWARE_LINE: usize = 1024 * 1024;
 
 /// The helper's socket (`RAST_TERMINAL_SOCKET`, for tests and development).
 pub fn socket_path() -> PathBuf {
@@ -161,6 +163,27 @@ pub enum Request {
     /// Station's Server folders). Only the root helper serves it; its status
     /// says `files` then.
     Files { user: i64, action: FileAction },
+    /// Test encodes and device queries for `rast.service`'s hardware report
+    /// (`docs/BROWSER-DESIGN.md` §15.4). Takes no parameters: the helper
+    /// finds the devices itself. Only the root helper serves it; its status
+    /// says `hardware` then.
+    Hardware { action: HardwareAction },
+}
+
+/// The version of [`HardwareAction`] the root helper serves (its status'
+/// `hardware`).
+pub const HARDWARE_VERSION: u32 = 1;
+
+/// What [`Request::Hardware`] does. No variant has a field: nothing from a
+/// request reaches a device path or an argument list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum HardwareAction {
+    /// Run the probe (or join the one that runs) and answer
+    /// [`crate::hardware::probe::Answer`]. An empty struct variant, not a
+    /// unit one: serde's `deny_unknown_fields` ignores extra fields next to
+    /// the tag of a unit variant.
+    Probe {},
 }
 
 /// The version of [`FileAction`] the root helper serves (its status' `files`).
@@ -423,6 +446,11 @@ impl TerminalClient {
                 }
                 _ => (Duration::from_secs(60), MAX_RUN_LINE * 16),
             },
+            // The probe's budget and the units' last wait; one short line.
+            Request::Hardware { .. } => (
+                crate::hardware::probe::BUDGET + Duration::from_secs(20),
+                MAX_HARDWARE_LINE,
+            ),
             _ => (RESPONSE_TIMEOUT, MAX_LINE),
         };
         let answer = tokio::time::timeout(wait, read_line_capped(&mut reader, cap))
@@ -458,6 +486,18 @@ impl TerminalClient {
     /// [`Request::Files`]); [`FileAction::Read`] goes through [`Self::read_file`].
     pub async fn files(&self, user: i64, action: FileAction) -> Result<Value, TerminalError> {
         Ok(self.request(&Request::Files { user, action }).await?.0)
+    }
+
+    /// The hardware probe's answer (waits for one that runs): test encodes
+    /// and device queries as root, in transient units. An older helper
+    /// refuses; check `status`' `hardware` first.
+    pub async fn hardware_probe(&self) -> Result<crate::hardware::probe::Answer, TerminalError> {
+        let (value, ..) = self
+            .request(&Request::Hardware {
+                action: HardwareAction::Probe {},
+            })
+            .await?;
+        serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
     }
 
     /// Read `length` bytes of a server file from `offset`: its `{size,
@@ -705,6 +745,36 @@ mod tests {
         );
         let kill: Request = serde_json::from_str(r#"{"op":"kill-user","user":7}"#).unwrap();
         assert_eq!(kill, Request::KillUser { user: 7 });
+        let probe: Request =
+            serde_json::from_str(r#"{"op":"hardware","action":{"do":"probe"}}"#).unwrap();
+        assert_eq!(
+            probe,
+            Request::Hardware {
+                action: HardwareAction::Probe {}
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&probe).unwrap(),
+            r#"{"op":"hardware","action":{"do":"probe"}}"#
+        );
+        for bad in [
+            // Extra fields, paths, devices, elements and commands.
+            r#"{"op":"hardware","action":{"do":"probe","device":"/dev/dri/renderD128"}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","path":"/etc/shadow"}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","element":"x264enc"}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","command":"id"}}"#,
+            r#"{"op":"hardware","action":{"do":"probe"},"user":1}"#,
+            r#"{"op":"hardware","action":{"do":"probe"},"path":"/dev/null"}"#,
+            r#"{"op":"hardware","action":{"do":"exec","command":"id"}}"#,
+            r#"{"op":"hardware","action":{"do":"nvml"}}"#,
+            r#"{"op":"hardware","action":{"do":"Probe"}}"#,
+            r#"{"op":"hardware","action":{}}"#,
+            r#"{"op":"hardware","action":"probe"}"#,
+            r#"{"op":"hardware"}"#,
+            r#"{"op":"hardware","do":"probe"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
         for bad in [
             r#"{"op":"exec","cmd":"id"}"#,
             r#"{"op":"open","user":1,"userName":"a","cols":80,"rows":24,"command":"id"}"#,

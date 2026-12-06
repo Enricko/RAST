@@ -19,6 +19,7 @@ pub mod events;
 pub mod files;
 pub mod fonts;
 pub mod groups;
+pub mod hardware;
 pub mod host_terminal;
 pub mod jobs;
 pub mod logs;
@@ -67,6 +68,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(monitor::routes())
         .merge(backup::routes())
         .merge(security::routes())
+        .merge(hardware::routes())
         .merge(network::routes())
         .merge(packages::routes())
         .merge(webstorage::routes())

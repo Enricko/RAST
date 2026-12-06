@@ -11,7 +11,7 @@ Status: phase 0, 2026-12-05. The spike is throwaway code on branch
 `spike/browser-stream` (`spike/browser/`, never merged); its `PROTOCOL.md`
 is the interface. Cells marked *pending* come from runs still to do.
 Section 1 holds the decisions; the rest is the evidence and the contract
-for later phases.
+for later phases. Phase 1 (hardware detection) is planned in §15.
 
 ## 1. Decision summary
 
@@ -813,7 +813,7 @@ Phase 5 requirements. The spike follows most of them already
 | The app "ships Chromium" | It uses the Chrome or Chromium deb the administrator installs | Same-day security updates from the vendor; Chromium builds exceed RAST's CI runners; the snap does not fit |
 | Phase 4 fallback order: WebRTC UDP → TURN → WebSocket | W first, WebRTC as an upgrade | Most installs sit behind Cloudflare Tunnel, which carries no UDP; W gives the first frame at once |
 | Phase 3: hardware leases | Leases (`video-encode`, `render`) + session launcher + WebSocket pass-through, all in host API 12 | `rast.service`'s hardening forces per-session units; the proxy drops WebSocket upgrades |
-| Phases 1–2: test encodes and NVML inside RAST | Through the root helper in a transient unit | `rast.service` has `PrivateDevices`; relaxing it is the alternative, decided in phase 1 |
+| Phases 1–2: test encodes and NVML inside RAST | Through the root helper in a transient unit | `rast.service` has `PrivateDevices`; phase 1 keeps it and adds one fixed helper request (§15) |
 | Phase 1: confirm codecs by a test encode | Also name the missing userspace (iHD non-free or i965; `libnvidia-encode` at the driver's exact version), install nothing | apt's NVIDIA candidate would update the driver |
 | Phase 4: GStreamer + webrtcbin with the leased encoder | In a stream unit separate from Chromium, with damage-gated capture and backpressure before the encoder | §2.4, §9 |
 | Phase 5: netns + nftables | Plus its own resolver, the host's addresses denied (fail closed), allow-listed `/run`, three users | Spike security review (§9) |
@@ -869,3 +869,532 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | P1–P3 runs | Done 2026-12-05 from the maintainer's Mac: P1 home Wi-Fi, P2 and P2b phone hotspot, P3 Cloudflare Tunnel + Access (§2.5). TURN rows not run (no key) | TURN over UDP and TLS 443 once a key exists | 4 |
 | Audio | Unmeasured | Null sink → Opus; measure lip sync and added latency | 4 |
 | Spike clean-up | Units, state folders and the extracted NVENC libraries remain. The spike hostname's Tunnel ingress was removed after P3 (2026-12-05); its DNS route and Cloudflare Access application remain | Remove after the runs, with the maintainer's OK | 0 |
+
+## 15. Phase 1 plan: hardware detection
+
+Status: built on branch `feat/hardware-detection`; tasks 1–11 done. Phase 1 adds no host API and no UI. It gives administrators an
+API that lists the CPU, memory, GPUs, accelerators, V4L2 devices and disks,
+and the video codecs each device confirmed with a one-second test encode.
+
+### 15.1 Decisions
+
+| Question | Decision |
+| --- | --- |
+| What runs inside `rast.service` | Everything read from `/sys` and `/proc`. Checked in the running service's mount namespace as `rast`: `/sys/bus/pci/devices`, `/sys/class/drm`, `/sys/class/accel`, `/sys/block`, `/sys/module/nvidia/version`, `/proc/cpuinfo`, `/proc/driver/nvidia/…` and the library links under `/usr/lib` are all readable. |
+| What needs the root helper | `/dev`. Inside `rast.service` it holds only pseudo devices (`PrivateDevices`): no `/dev/dri`, `/dev/nvidia*`, `/dev/video*` or `/dev/accel`. Test encodes, NVML and V4L2 capability queries go through the root helper (`rast-terminal.service`), each in its own transient unit. `rast.service`'s hardening stays as it is. |
+| The helper request | One new op with no parameters: `{"op":"hardware","action":{"do":"probe"}}`. The helper finds the devices itself (§15.4). |
+| Encoder tool | GStreamer (`gst-launch-1.0`): the stack the stream unit uses in phase 4, so a confirmed codec means the element RAST Browser will use produced a stream. ffmpeg is not used. Without `gst-launch-1.0` the probe reports "unconfirmed: no encoder tool installed". |
+| NVML | `dlopen("libnvidia-ml.so.1")` through `libc`, which RAST already uses, in RAST's own binary run as `rast hardware nvml` inside a unit (§15.6). No new crate. |
+| Cache | The helper's answer is kept in memory and in the `settings` table (key `hardware.probe`) with a fingerprint of drivers and userspace. No schema change, so no database dump is needed. |
+| When it runs | The inventory is read at once in the background. Test encodes run 20 s after start, only when the fingerprint changed, and on every Rescan. Startup never waits. |
+| API | `GET /api/hardware` (administrators) and `POST /api/hardware/rescan` (administrators, CSRF). The Rescan button comes with phase 3's Control Panel page. |
+
+### 15.2 Module layout
+
+| File | Does | Runs in |
+| --- | --- | --- |
+| `src/hardware/mod.rs` | `Hardware`, held in `AppState`: cache, scan, Rescan, merge, report JSON, `hardware.changed` events, `spawn()` | `rast.service` |
+| `src/hardware/detect.rs` | `Inventory::read(root, memory)`: CPU, accelerators, V4L2 nodes, NVIDIA versions, userspace files, kernel release, fingerprint; calls `gpu` and `disks` | `rast.service` and the helper |
+| `src/hardware/gpu.rs` | PCI display controllers with their card and render nodes, driver and names | both |
+| `src/hardware/disks.rs` | Whole disks: NVMe, SSD or HDD | `rast.service` |
+| `src/hardware/video.rs` | The test plan (pure), unit argv, output check, failure classes, hints, summary | both |
+| `src/hardware/probe.rs` | The helper's side: device node checks, the `Runner` (systemd-run), budget, answer | the helper; `rast hardware probe` |
+| `src/hardware/inspect.rs` | NVML (`dlopen`) and V4L2 ioctls | only inside units |
+| `src/api/hardware.rs` | The two routes | `rast.service` |
+
+The plan named four files. `probe.rs` and `inspect.rs` keep root-only code
+and device-opening code in files of their own.
+
+Every reader takes a root path: `/` in production,
+`tests/fixtures/hardware/<case>/root` in tests. Memory is the one input
+without a root path: sysinfo reads `/proc/meminfo` itself, so tests pass
+the numbers in.
+
+Hidden CLI (`rast hardware …`), dispatched before the configuration is
+loaded, like `rast package`:
+
+| Command | Who | Does |
+| --- | --- | --- |
+| `rast hardware inventory` | anyone | Prints the in-process inventory as JSON |
+| `rast hardware probe` | root | Runs the helper's probe from a shell and prints the merged report: the live check without restarting the helper |
+| `rast hardware nvml` | inside a unit | Prints NVML's answer (§15.6) |
+| `rast hardware v4l2 videoN…` | inside a unit | Prints the nodes' capabilities and formats (§15.6) |
+
+### 15.3 What is read
+
+| Data | Read from, under the root | Notes |
+| --- | --- | --- |
+| CPU | `proc/cpuinfo` (≤ 4 MiB) | x86: `model name`, `vendor_id`; threads = `processor` entries, cores = distinct (`physical id`, `core id`), sockets = distinct `physical id`; flags `avx2`, `avx512f` (→ `avx512`), `aes`. ARM: `Features` (`aes`); cores = threads = processors; model from a small `CPU part` table (0xd03 Cortex-A53, 0xd05 A55, 0xd08 A72, 0xd0b A76, 0xd0c Neoverse-N1), else "ARM 0x41:0xd08". `Serial` lines are never read out. |
+| Memory | sysinfo: total and swap total | Usage stays in Resource Monitor |
+| GPUs | `sys/bus/pci/devices/*` with `class` 0x03xxxx: `vendor`, `device`, `subsystem_vendor`, `subsystem_device`, `boot_vga`, the `driver` link's last part, folder names in `drm/` (`card<N>`, `renderD<N>`, each with `dev` = "226:N") | The card and render node come from the device's own `drm/` folder, never from numbering. On this server `card0` is the NVIDIA card and `card1` the Intel GPU, while `renderD128` is Intel and `renderD129` NVIDIA. `/dev/dri/by-path` also keeps a stale `simple-framebuffer` link to `card0` from boot. A display controller without a render node (a server's BMC VGA) is listed as `available: false`, "display only". |
+| GPU names | `usr/share/misc/pci.ids` or `usr/share/hwdata/pci.ids`; for NVIDIA `proc/driver/nvidia/gpus/<addr>/information` (`Model`) | For display only. A name never decides a codec. |
+| NVIDIA | `sys/module/nvidia/version`; `proc/driver/nvidia/gpus/<addr>/information` (`Device Minor` → `/dev/nvidia<N>`); the links `libnvidia-ml.so.1`, `libnvidia-encode.so.1`, `libnvcuvid.so.1`, `libcuda.so.1` in `usr/lib/x86_64-linux-gnu`, `usr/lib/aarch64-linux-gnu`, `usr/lib64`, `usr/lib` (version = the link target's suffix) | Mismatch: the module's version differs from a present library's. The GPU is then `available: false`; NVENC and NVML do not run; `problem` names both versions and says to restart the server (phase 0: 595.99.02 loaded, 595.112.07 installed). The `GPU UUID` line is never read out. |
+| Accelerators | `sys/class/accel/accel*`: `dev`, the `device` link → PCI address → vendor, device, driver | Listed, not tested |
+| V4L2 nodes | `sys/class/video4linux/video*`: `name`, `dev`, the `device/driver` link | Nodes driven by `uvcvideo` (cameras) are listed and never opened |
+| Disks | `sys/block/*`: `size` × 512, `removable`, `queue/rotational`, `device/model` (MMC: `device/name`); the `sys/block/<name>` link text | `nvme*` → `nvme`; otherwise rotational 0 → `ssd`, 1 → `hdd`. Skipped: `loop`, `ram`, `zram`, `dm-`, `md`, `sr`, `fd`, `nbd`, `zd`, `mtdblock`, size 0. Transport from the link text: `/usb` usb, `/ata` sata, `/nvme` nvme, `/mmc` mmc, `/virtio` virtio, else other. USB bridges often report a wrong `rotational`; the kind follows the kernel. Serial numbers are never read. |
+| Userspace | `usr/bin/gst-launch-1.0`; `libgst{va,nvcodec,video4linux2,x264,openh264,libav,videoparsersbad}.so` in `usr/lib/<multiarch>/gstreamer-1.0` or `usr/lib64/gstreamer-1.0`; VA drivers `usr/lib/<multiarch>/dri/*_drv_video.so` | For hints and the fingerprint (name, size, mtime) |
+| Kernel | `proc/sys/kernel/osrelease` | For the fingerprint |
+
+The sysfs readers open only the attribute files named here, never
+`config`, `rom`, `resource*`, `reset`, `remove` or `rescan`. Each read is
+capped at 64 KiB, except `proc/cpuinfo`.
+
+### 15.4 The helper request
+
+One JSON line each way, like every helper op:
+
+```
+→ {"op":"hardware","action":{"do":"probe"}}
+← {"ok":true,"format":1,"state":"done","startedAt":…,"finishedAt":…,"tools":{…},"nvml":…,"v4l2":[…],"video":[…],"units":17,"skipped":0}
+← {"ok":false,"code":"unsupported","message":"hardware probes come from the root helper"}
+```
+
+- `Request::Hardware { action: HardwareAction }` in `src/terminal/mod.rs`,
+  with `HardwareAction::Probe` and no fields. Both enums keep
+  `deny_unknown_fields`: a request naming a path, device, element or
+  command is malformed.
+- Versioning works like Server folders' `files`: the root helper's
+  `status` gains `"hardware": 1` (`HARDWARE_VERSION`). RAST asks `status`
+  first. A helper without `hardware` gives probe state `helper-old`
+  ("restart rast-terminal.service to confirm video codecs; open root shells
+  end"). An absent helper gives `helper-off` ("turn on the root helper:
+  `sudo rast terminal enable`").
+- `Launcher::hardware()` refuses by default (`unsupported`). Only
+  `HostLauncher` serves it, so the Docker worker's sandbox helper refuses.
+- The helper runs one probe at a time. A request that arrives during a
+  probe gets that probe's answer when it ends.
+- The helper reads `/sys` itself with the same readers (root `/`), checks
+  each `/dev` node (§15.5) and builds the plan from fixed templates.
+  Nothing from the request reaches an argv.
+- `TerminalClient::hardware_probe()` waits up to `BUDGET + 20 s` = 140 s
+  for one answer line of at most 1 MiB.
+- `rast terminal status` adds "confirms video codecs", or "video codec
+  checks after `sudo systemctl restart rast-terminal`".
+
+### 15.5 Test encodes
+
+**APIs.** The kernel driver picks which API to try; only the test decides
+a codec.
+
+| API | Tried on | Nodes bound into the unit | Elements, in order; the next is tried only when GStreamer lacks the element |
+| --- | --- | --- | --- |
+| VA-API | every render node whose driver is not `nvidia` | `/dev/dri/renderDN` | H.264 `vah264enc`, `vah264lpenc`; HEVC `vah265enc`, `vah265lpenc`; AV1 `vaav1enc`, `vaav1lpenc`; decode H.264 `vah264dec` |
+| NVENC, NVDEC | GPUs with driver `nvidia`, unless the versions mismatch | the render node, `/dev/nvidiactl`, `/dev/nvidia<minor>`, `/dev/nvidia-uvm` | `nvh264enc`, `nvcudah264enc`; `nvh265enc`, `nvcudah265enc`; `nvav1enc`, `nvcudaav1enc`; decode `nvh264dec` |
+| V4L2 M2M | nodes whose `VIDIOC_QUERYCAP` device caps include `VIDEO_M2M` or `VIDEO_M2M_MPLANE` | `/dev/videoN` | `v4l2h264enc` or `v4l2h265enc` when the node offers `H264` or `HEVC` on its capture queue; `v4l2h264dec` when it takes `H264` on its output queue |
+| Software | always | none | H.264 `x264enc tune=zerolatency speed-preset=ultrafast`, `openh264enc`; decode H.264 `avdec_h264`, `openh264dec` |
+
+Codecs tested: H.264, HEVC and AV1 encode, and H.264 decode, per device.
+Software: H.264 only (the CPU path). The V4L2 format lists are the driver's
+claims and only choose which tests run; the tests confirm.
+
+A unit sees only its own node, so GStreamer registers that node's elements
+under their plain names (`vah264enc`, `v4l2h264enc`), whatever the node's
+number.
+
+**Pipelines**, as argv tokens without a shell:
+
+| Kind | `gst-launch-1.0` arguments |
+| --- | --- |
+| Encode | `-q videotestsrc num-buffers=30 pattern=smpte ! video/x-raw,width=1280,height=720,framerate=30/1 ! videoconvert ! {enc} ! {parse} ! {caps} ! fdsink fd=1`, with `h264parse` + `video/x-h264,stream-format=byte-stream`, `h265parse` + `video/x-h265,stream-format=byte-stream`, or `av1parse` + `video/x-av1,stream-format=obu-stream` |
+| Decode | `-q videotestsrc num-buffers=30 ! video/x-raw,width=1280,height=720,framerate=30/1 ! videoconvert ! {software H.264 encoder} ! h264parse ! {dec} ! fakesink` |
+| Version | `--version` (the first unit of a probe; its second line gives the GStreamer version) |
+
+30 frames at 30 fps are one second of video.
+
+**Confirmed** means, for an encode: exit 0, at least 1 KiB on stdout, and a
+sequence header in the first 64 KiB (H.264 NAL type 7, HEVC NAL type 33,
+AV1 OBU type 1). For a decode: exit 0. Stdout is read to its end and
+counted; the first 64 KiB are kept. Of stderr the last 64 KiB are kept,
+and its last line, without control characters and cut to 240 characters,
+becomes `error`.
+
+**Failure classes:** `missing-element` (stderr says `no element "X"`),
+`failed` (another non-zero exit), `no-output` (exit 0 without a sequence
+header), `timeout`, `no-device` (node missing, or not the expected
+character device), `driver-mismatch` (not run), `skipped` (budget spent).
+
+**The unit.** One per test, started by the helper with `systemd-run` by its
+absolute path:
+
+```
+/usr/bin/systemd-run --quiet --wait --pipe --collect
+  --unit=rast-hwprobe-<scan>-<nn> --description="RAST hardware test"
+  -p DynamicUser=yes -p PrivateNetwork=yes -p IPAddressDeny=any -p RestrictAddressFamilies=AF_UNIX
+  -p PrivateDevices=yes -p BindPaths=<node> -p "DeviceAllow=<node> rw" (per node)
+  -p SupplementaryGroups=render (DRM) or video (V4L2)
+  -p CapabilityBoundingSet= -p ProtectHome=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes
+  -p ProtectKernelLogs=yes -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes
+  -p ProtectProc=invisible -p RestrictNamespaces=yes -p RestrictRealtime=yes -p LockPersonality=yes
+  -p SystemCallArchitectures=native -p LimitCORE=0 -p UMask=0077
+  -p MemoryMax=512M -p TasksMax=128 -p CPUWeight=20 -p RuntimeMaxSec=15 -p TimeoutStopSec=2
+  --setenv=GST_REGISTRY=/tmp/gst-registry.bin --setenv=GST_PLUGIN_PATH_1_0= --setenv=GST_PLUGIN_PATH=
+  --setenv=HOME=/tmp --setenv=XDG_CACHE_HOME=/tmp --setenv=LANG=C.UTF-8
+  -- /usr/bin/gst-launch-1.0 …
+```
+
+- `DynamicUser` gives a fresh user, a private `/tmp` and a read-only
+  system. GStreamer builds its registry fresh in that `/tmp` for each
+  test, so a registry cached while a library was missing never hides an
+  element (the phase 0 lesson), and it sees only the bound node.
+- `LD_LIBRARY_PATH` is never set. Phase 0's extracted-library workaround is
+  not repeated: a missing or mismatched library is reported, with a hint.
+- `MemoryDenyWriteExecute` stays off: GStreamer's ORC and CUDA generate
+  code.
+- Checked on this server on 2026-12-05 with these properties: `/dev` in the
+  unit holds only the bound `renderD128`; VA-API H.264 gave 833 799 bytes in
+  0.64 s, HEVC 1 824 966 bytes in 0.73 s, VA-API decode 0.61 s, x264
+  321 561 bytes in 0.67 s, openh264 decode 0.59 s, `--version` 0.47 s. A
+  missing element fails in about 0.45 s (2.1 s for NVIDIA, which starts
+  CUDA). `nvidia-smi` answered in a unit with only `nvidiactl` and
+  `nvidia0` bound.
+
+**Device nodes.** Names must match `renderD[0-9]{3}`, `video[0-9]{1,3}` or
+`nvidia[0-9]{1,2}`. Each `/dev` path is checked with `lstat`, so links are
+refused: a character device with major 226 (DRM), 81 (V4L2) or 195
+(NVIDIA; `nvidia-uvm` may have any major). Render and video nodes must also
+have the `rdev` their sysfs `dev` names. Otherwise the test is `no-device`.
+
+**Limits.** One probe at a time. At most 48 test units per probe. The whole
+probe gets 120 s (`BUDGET`); what is left after that is `skipped`. A unit
+gets 15 s (`RuntimeMaxSec`); the helper waits 20 s for `systemd-run`, then
+stops the unit with `systemctl stop`. Tests run one after another, in the
+plan's order: VA-API, NVENC, V4L2 M2M, software.
+
+**Hints.** RAST computes them from the userspace files it reads, and
+installs nothing. Package names are Debian and Ubuntu ones; the hint says
+so.
+
+| Failure | Hint |
+| --- | --- |
+| No `gst-launch-1.0` | Probe state `no-tool`: "unconfirmed: no encoder tool installed (`gstreamer1.0-tools`)" |
+| VA-API element missing, no `libgstva.so` | `gstreamer1.0-plugins-bad` |
+| VA-API element missing, driver `i915` or `xe`, no `iHD_drv_video.so` | `intel-media-va-driver-non-free` (iHD); `i965-va-driver` for older GPUs |
+| VA-API element missing, driver `amdgpu` or `radeon`, no `radeonsi_drv_video.so` | `mesa-va-drivers` |
+| NVENC element missing, no `libgstnvcodec.so` | `gstreamer1.0-plugins-bad` |
+| NVENC element missing, no `libnvidia-encode.so.1` | `libnvidia-encode-<major>` at the loaded driver's version; apt may update the driver as well, and then the server needs a restart |
+| NVDEC element missing, no `libnvcuvid.so.1` | `libnvidia-decode-<major>` at the loaded driver's version |
+| Version mismatch | Restart the server: driver `<module>` is loaded, its libraries are `<libraries>` |
+| V4L2 element missing, no `libgstvideo4linux2.so` | `gstreamer1.0-plugins-good` |
+| Software encode: neither `x264enc` nor `openh264enc` | `gstreamer1.0-plugins-ugly` |
+| Software decode: neither `avdec_h264` nor `openh264dec` | `gstreamer1.0-libav` |
+| `h265parse` or `av1parse` missing | `gstreamer1.0-plugins-bad` |
+
+A missing element whose plugin and driver files are present gets no hint:
+the driver offers no such encoder on that device.
+
+### 15.6 NVML and V4L2 in units
+
+Up to two more units per probe run RAST's own binary: the helper's own
+file (`/proc/self/exe`; after a deploy replaced it in place, the file now
+at that path), checked on every probe to be root-owned and not writable by
+group or others, with every parent folder the same. They
+have the test unit's properties, with `RuntimeMaxSec=10`, `MemoryMax=256M`
+and `TasksMax=32`. Each prints one JSON object.
+
+| Command | Bound nodes | Prints |
+| --- | --- | --- |
+| `rast hardware nvml` | `nvidiactl`, and `nvidia<minor>` of each NVIDIA GPU | `{format, driverVersion, nvmlVersion, cudaVersion, gpus:[{pciAddress, name, memoryTotalBytes, encoderSessions, encoderCapacity:{h264, hevc, av1}}], error}` |
+| `rast hardware v4l2 videoN…` | the named nodes (not `uvcvideo`) | `{format, nodes:[{node, card, driver, m2m, encodes:["H264", …], decodes:["H264", …]}]}` |
+
+**NVML.** `dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)` and `dlsym`
+of `nvmlInit_v2`, `nvmlShutdown`, `nvmlErrorString`,
+`nvmlSystemGetDriverVersion`, `nvmlSystemGetNVMLVersion`,
+`nvmlSystemGetCudaDriverVersion_v2`, `nvmlDeviceGetCount_v2`,
+`nvmlDeviceGetHandleByIndex_v2`, `nvmlDeviceGetPciInfo_v3`,
+`nvmlDeviceGetName`, `nvmlDeviceGetMemoryInfo`,
+`nvmlDeviceGetEncoderCapacity` and `nvmlDeviceGetEncoderStats` (all
+exported by 595.112.07 here). A missing symbol leaves its field null. A
+missing library gives `error: "libnvidia-ml.so.1 is not installed"`;
+`nvmlInit_v2` returning 18 gives "driver/library version mismatch". Bus ids
+such as `00000000:01:00.0` become `0000:01:00.0`. The UUID is not read.
+
+Why not `nvml-wrapper`: it also loads the library at runtime (through
+`libloading`), but it brings `nvml-wrapper-sys`, `libloading`,
+`wrapcenum-derive` (with `darling` and `syn`) and `static_assertions`, and a
+regenerated license inventory, for 13 calls on plain types. A binding of
+about 150 lines over `libc` covers them. Either way the code lives in the
+one `rast` binary and runs only in the unit. Choosing `nvml-wrapper` later
+means running `scripts/generate-third-party-licenses.sh` (CI runs it with
+`--check`).
+
+**V4L2.** `open(O_RDWR | O_NONBLOCK | O_CLOEXEC)`, then `VIDIOC_QUERYCAP`
+(`0x80685600`, 104 bytes; use `device_caps` when `V4L2_CAP_DEVICE_CAPS` is
+set). M2M means `0x8000` (`VIDEO_M2M`) or `0x4000` (`VIDEO_M2M_MPLANE`).
+`VIDIOC_ENUM_FMT` (`0xc0405602`, 64 bytes) runs over the capture and output
+queues (types 9 and 10 for multi-planar nodes, else 1 and 2), index 0–63.
+Fourccs are reported as text; `H264` and `HEVC` choose tests.
+
+### 15.7 Cache, start and Rescan
+
+- `AppState.hardware: Arc<Hardware>` holds the last report, whether a scan
+  runs, and the last error. Only `AppState::new` builds an `AppState`, so
+  one field is added there.
+- **A scan:** (1) read the inventory in `spawn_blocking` (milliseconds);
+  (2) compute the fingerprint: SHA-256 (`sha2`) over `PROBE_FORMAT`, the
+  kernel release, each GPU's address, ids, driver and render node, the V4L2
+  nodes and drivers, the NVIDIA versions, and each userspace file's name,
+  size and mtime; (3) unless forced, reuse a stored `hardware.probe` with
+  the same fingerprint (`fromCache: true`); (4) otherwise ask the helper
+  (`status`, then `probe`) and store `{fingerprint, probe}`; (5) merge, add
+  hints and the summary, and publish `hardware.changed`
+  (`EventScope::Admin`, `{scanning}`) when the scan starts and ends.
+- **Start:** `rast::hardware::spawn(state)` in `serve()`, beside
+  `rast::security::spawn`. It is not called from `AppState::new`, so tests
+  that build a state start no probe. It reads the inventory at once and
+  runs an unforced scan 20 s later.
+- **GET** never waits for a scan. Before the first inventory read ends, it
+  reads the inventory itself.
+- **Rescan** is a forced scan. One scan runs at a time: a Rescan during a
+  scan answers with the running scan's state.
+- Deploys with the same drivers reuse the stored probe. A driver update, a
+  new kernel or a new GStreamer plugin changes the fingerprint and brings a
+  new probe at the next start. `PROBE_FORMAT` is raised when the probe's
+  logic changes.
+- **Summary:** `h264Encoders` lists the confirmed H.264 encoders in the
+  broker's order (NVENC, VA-API, V4L2 M2M, software; §11). A server
+  without a GPU shows software only.
+- `hardware.changed` reaches open pages through `EventStream`'s attach on
+  subscribe; it joins `KNOWN_EVENTS` (`frontend/src/core/sse.ts`) with the
+  phase 3 page.
+
+### 15.8 API
+
+| Method | Path | Who | Answer |
+| --- | --- | --- | --- |
+| GET | `/api/hardware` | administrators (`AdminUser`) | The report below. Always 200; never waits for a scan. |
+| POST | `/api/hardware/rescan` | administrators, CSRF (the middleware) | Starts a forced scan unless one runs, then answers the report with `scanning: true`. Audited as `hardware.rescan`. |
+
+`hardware` joins `HOST_API_SEGMENTS` in `src/packages/manifest.rs`, so no
+app package can take `/api/hardware` as its `apiPrefix`. `app_for_path`
+stays unchanged: the routes check the role themselves, like
+`/api/security`.
+
+Probe states: `waiting` (before the first scan), `done`, `helper-off`,
+`helper-old`, `no-tool`, `failed`. Messages say what to do.
+
+Example from this server, assembled from the readings and test encodes of
+2026-12-05 (NVML's capacity values are illustrative):
+
+```json
+{
+  "scannedAt": 1796471980000,
+  "scanning": false,
+  "cpu": {
+    "model": "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz",
+    "vendor": "GenuineIntel",
+    "architecture": "x86_64",
+    "sockets": 1,
+    "cores": 6,
+    "threads": 12,
+    "flags": { "avx2": true, "avx512": false, "aes": true }
+  },
+  "memory": { "totalBytes": 32953618432, "swapTotalBytes": 4294963200 },
+  "gpus": [
+    {
+      "pciAddress": "0000:00:02.0", "class": "0x030000",
+      "vendorId": "8086", "deviceId": "3e9b", "subsystem": "1043:1871",
+      "vendor": "Intel", "name": "CoffeeLake-H GT2 [UHD Graphics 630]",
+      "driver": "i915", "bootVga": true,
+      "card": "card1", "renderNode": "/dev/dri/renderD128",
+      "available": true, "problem": null, "nvidia": null
+    },
+    {
+      "pciAddress": "0000:01:00.0", "class": "0x030000",
+      "vendorId": "10de", "deviceId": "2191", "subsystem": "1043:110f",
+      "vendor": "NVIDIA", "name": "NVIDIA GeForce GTX 1660 Ti",
+      "driver": "nvidia", "bootVga": false,
+      "card": "card0", "renderNode": "/dev/dri/renderD129",
+      "available": true, "problem": null,
+      "nvidia": {
+        "kernelModule": "595.112.07",
+        "libraries": { "nvidia-ml": "595.112.07", "cuda": "595.112.07", "nvidia-encode": null, "nvcuvid": null },
+        "mismatch": false,
+        "deviceMinor": 0,
+        "nvml": {
+          "name": "NVIDIA GeForce GTX 1660 Ti", "driverVersion": "595.112.07", "cudaVersion": "13.2",
+          "memoryTotalBytes": 6442450944, "encoderSessions": 0,
+          "encoderCapacity": { "h264": 100, "hevc": 100, "av1": null }, "error": null
+        }
+      }
+    }
+  ],
+  "accelerators": [],
+  "v4l2": [],
+  "disks": [
+    { "name": "nvme0n1", "kind": "nvme", "transport": "nvme", "model": "WDC PC SN520 SDAPNUW-256G-1002", "sizeBytes": 256060514304, "removable": false },
+    { "name": "sda", "kind": "hdd", "transport": "sata", "model": "ST1000LX015-1U71", "sizeBytes": 1000204886016, "removable": false }
+  ],
+  "video": [
+    { "device": "/dev/dri/renderD128", "pciAddress": "0000:00:02.0", "api": "vaapi", "codec": "h264", "direction": "encode", "element": "vah264enc", "confirmed": true, "failure": null, "error": null, "hint": null, "ms": 636, "bytes": 833799 },
+    { "device": "/dev/dri/renderD128", "pciAddress": "0000:00:02.0", "api": "vaapi", "codec": "hevc", "direction": "encode", "element": "vah265enc", "confirmed": true, "failure": null, "error": null, "hint": null, "ms": 726, "bytes": 1824966 },
+    { "device": "/dev/dri/renderD128", "pciAddress": "0000:00:02.0", "api": "vaapi", "codec": "av1", "direction": "encode", "element": null, "confirmed": false, "failure": "missing-element", "error": "GStreamer has no vaav1enc or vaav1lpenc for this device", "hint": null, "ms": 940, "bytes": null },
+    { "device": "/dev/dri/renderD128", "pciAddress": "0000:00:02.0", "api": "vaapi", "codec": "h264", "direction": "decode", "element": "vah264dec", "confirmed": true, "failure": null, "error": null, "hint": null, "ms": 606, "bytes": null },
+    { "device": "/dev/dri/renderD129", "pciAddress": "0000:01:00.0", "api": "nvenc", "codec": "h264", "direction": "encode", "element": null, "confirmed": false, "failure": "missing-element", "error": "GStreamer has no nvh264enc or nvcudah264enc", "hint": "Install libnvidia-encode-595 at 595.112.07, the loaded driver's version (Debian/Ubuntu name). apt may update the driver as well; then restart the server.", "ms": 4200, "bytes": null },
+    { "device": "/dev/dri/renderD129", "pciAddress": "0000:01:00.0", "api": "nvenc", "codec": "hevc", "direction": "encode", "element": null, "confirmed": false, "failure": "missing-element", "error": "GStreamer has no nvh265enc or nvcudah265enc", "hint": "Install libnvidia-encode-595 at 595.112.07, …", "ms": 4200, "bytes": null },
+    { "device": "/dev/dri/renderD129", "pciAddress": "0000:01:00.0", "api": "nvenc", "codec": "av1", "direction": "encode", "element": null, "confirmed": false, "failure": "missing-element", "error": "GStreamer has no nvav1enc or nvcudaav1enc", "hint": "Install libnvidia-encode-595 at 595.112.07, …", "ms": 4200, "bytes": null },
+    { "device": "/dev/dri/renderD129", "pciAddress": "0000:01:00.0", "api": "nvenc", "codec": "h264", "direction": "decode", "element": null, "confirmed": false, "failure": "missing-element", "error": "GStreamer has no nvh264dec", "hint": "Install libnvidia-decode-595 at 595.112.07, the loaded driver's version (Debian/Ubuntu name).", "ms": 2100, "bytes": null },
+    { "device": "cpu", "pciAddress": null, "api": "software", "codec": "h264", "direction": "encode", "element": "x264enc", "confirmed": true, "failure": null, "error": null, "hint": null, "ms": 668, "bytes": 321561 },
+    { "device": "cpu", "pciAddress": null, "api": "software", "codec": "h264", "direction": "decode", "element": "openh264dec", "confirmed": true, "failure": null, "error": null, "hint": null, "ms": 1040, "bytes": null }
+  ],
+  "summary": {
+    "h264Encoders": [
+      { "api": "vaapi", "device": "/dev/dri/renderD128", "element": "vah264enc" },
+      { "api": "software", "device": "cpu", "element": "x264enc" }
+    ]
+  },
+  "probe": {
+    "state": "done", "message": null, "fromCache": false,
+    "startedAt": 1796471980000, "finishedAt": 1796472002000,
+    "tools": { "gstreamer": "1.28.2" },
+    "tests": 10, "confirmed": 5, "units": 17, "skipped": 0
+  }
+}
+```
+
+`v4l2` entries: `{node, name, driver, m2m, encodes, decodes}`; `m2m` and
+the format lists are null until the helper has looked. `accelerators`
+entries: `{node, pciAddress, vendorId, deviceId, vendor, driver}`.
+
+### 15.9 Fixtures
+
+`tests/fixtures/hardware/<case>/root/` is a fake `/`;
+`tests/fixtures/hardware/<case>/probe.json` holds the unit outcomes a fake
+`Runner` returns for that machine. Unit tests in `src/hardware` find them
+through `env!("CARGO_MANIFEST_DIR")`.
+
+Links are real relative symlinks committed to git; CI runs on Linux only,
+and names with `:` are fine there. Every link resolves inside the fixture,
+except `driver` links and NVIDIA library links, which the readers only read
+as text. Device nodes cannot live in git: `dev/…` entries are empty regular
+files, accepted only by `DevCheck::Fixture`, which exists only under
+`#[cfg(test)]`. Production uses `DevCheck::Real` (§15.5).
+
+**Common files**
+
+| Path under `root/` | Content |
+| --- | --- |
+| `proc/cpuinfo` | Trimmed: x86 keeps `processor`, `vendor_id`, `model name`, `physical id`, `core id`, `cpu cores`, `siblings` and a short `flags` line with the tested flags; ARM keeps `processor`, `Features`, `CPU implementer`, `CPU part` and the board's `Model` line. No `Serial`. |
+| `proc/sys/kernel/osrelease` | A kernel release |
+| `sys/devices/…/<addr>/` | `class`, `vendor`, `device`, `subsystem_vendor`, `subsystem_device`, `boot_vga` (display controllers), `driver` → `…/bus/pci/drivers/<name>`, `drm/card<N>/dev`, `drm/renderD<N>/dev` |
+| `sys/bus/pci/devices/<addr>` | Link to that folder |
+| `sys/class/accel/accel<N>/` | `dev`; `device` → the PCI folder |
+| `sys/class/video4linux/video<N>/` | `name`, `dev`; `device` → a parent folder whose `driver` link names the driver |
+| `sys/devices/…/block/<disk>/` | `size`, `removable`, `queue/rotational`, `device/model` (a plain folder is fine); `sys/block/<disk>` → link to it |
+| `usr/bin/gst-launch-1.0`, `usr/lib/<multiarch>/gstreamer-1.0/libgst*.so`, `usr/lib/<multiarch>/dri/*_drv_video.so` | Empty files |
+| `usr/share/misc/pci.ids` | A few lines: the case's vendors and devices |
+| `dev/…` | Empty files standing in for the nodes |
+
+`probe.json`: `{"version": "1.28.2" or null, "nvml": {…}, "v4l2": {…},
+"units": {"<api> <device> <element>": {"exit", "bytes", "header", "ms",
+"stderr"}}}`. Any unit not listed answers exit 1 with `no element "<element>"`
+in about 450 ms.
+
+**Cases**
+
+| Case | Machine | Devices and files beyond the common ones | Expected |
+| --- | --- | --- | --- |
+| `no-gpu` | Rack server: Xeon E-2236 (6 cores, 12 threads; `aes avx avx2`), ASPEED BMC VGA, SATA disks | PCI `0000:03:00.0` class 0x030000, 1a03:2000, driver `ast`, `drm/card0` only (no render node); PCI `0000:00:17.0` class 0x010601 (AHCI, not a GPU); disks `sda` (hdd, via `ata1`), `sdb` (hdd), `sdc` (ssd), `loop0`, `md0`; plugins `x264`, `openh264`; `dev/dri/card0` | GPU listed, "display only"; plan = software encode and decode only; `h264Encoders` = software; `loop0` and `md0` skipped |
+| `intel-igpu` | Laptop: Core Ultra 7 155H (16 cores, 22 threads; no AVX-512), Arc iGPU, NPU | PCI `0000:00:02.0` 8086:7d55 `i915`, `card0` + `renderD128`; PCI `0000:00:0b.0` class 0x120000, 8086:7d1d `intel_vpu`, `sys/class/accel/accel0`; `nvme0n1`; plugins `va`, `x264`, `openh264`, `videoparsersbad`; `dri/iHD_drv_video.so`; `dev/dri/{card0,renderD128}`, `dev/accel/accel0`; outcomes: VA H.264, HEVC, AV1 encode and H.264 decode pass | Accelerator `accel0` listed; plan = VA-API ×4 + software; `h264Encoders` = VA-API, software |
+| `amd` | Desktop: Ryzen 9 7950X (16 cores, 32 threads; `avx512f`), Radeon RX 7600, Raphael iGPU | PCI `0000:03:00.0` 1002:7480 `amdgpu`, `card0` + `renderD128`, `boot_vga` 1; PCI `0000:03:00.1` class 0x040300 (HDMI audio, not a GPU); PCI `0000:12:00.0` 1002:164e `amdgpu`, `card1` + `renderD129`; `nvme0n1`; `sda` a USB SSD (link through `usb2`, rotational 0); `dri/radeonsi_drv_video.so`; outcomes: AV1 encode passes on `renderD128` only | Two VA-API device groups; `avx512` true; `sda` = ssd over usb |
+| `nvidia` | This server: i7-9750H, UHD 630 + GTX 1660 Ti Mobile | PCI `0000:00:02.0` 8086:3e9b `i915`, `card1` + `renderD128`, `boot_vga` 1; PCI `0000:01:00.0` 10de:2191 `nvidia`, `card0` + `renderD129`; `sys/module/nvidia/version` 595.112.07; `proc/driver/nvidia/gpus/0000:01:00.0/information` (`Model`, `Device Minor: 0`); links `libnvidia-ml.so.1` and `libcuda.so.1` → `….595.112.07`, no `libnvidia-encode.so.1` or `libnvcuvid.so.1`; plugins `va`, `nvcodec`, `x264`, `openh264`, `video4linux2`, `videoparsersbad`; `dri/{iHD,i965}_drv_video.so`; disks `nvme0n1`, `sda` (hdd via `ata1`), `dm-0`, `loop0`; `dev/dri/{card0,card1,renderD128,renderD129}`, `dev/{nvidia0,nvidiactl,nvidia-uvm}`; outcomes as measured (§15.8) | Cards and render nodes pair by PCI address; VA-API not tried on `renderD129`; NVENC binds `renderD129`, `nvidiactl`, `nvidia0`, `nvidia-uvm`; NVENC hints name `libnvidia-encode-595` at 595.112.07. In a temporary copy with the module at 595.99.02: GPU unavailable, NVENC and NVML not run. In a copy with `libnvidia-encode.so.1` added: no encode hint |
+| `rpi-v4l2` | Raspberry Pi 4 Model B, 64-bit (4 × Cortex-A72, no `aes`) | PCI `0000:01:00.0` class 0x0c0330, 1106:3483 `xhci_hcd` (USB, not a GPU); `sys/class/video4linux/video{10,11,12,18,31}` named `bcm2835-codec-{decode,encode,isp,image_fx,encode_image}`, driver `bcm2835-codec`; `video0` a USB camera, driver `uvcvideo`; `mmcblk0`; plugins `video4linux2`, `x264`, `openh264` under `usr/lib/aarch64-linux-gnu`; `dev/video{0,10,11,12,18,31}`; `probe.json` `v4l2`: all five codec nodes M2M, `video11` encodes `H264`, `video10` decodes `H264`; outcomes: `v4l2h264enc` on `video11` and `v4l2h264dec` on `video10` pass | `gpus` empty; `video0` never inspected; plan = V4L2 H.264 encode on `/dev/video11`, decode on `/dev/video10`, software; `h264Encoders` = V4L2 M2M, software; `mmcblk0` = ssd over mmc |
+
+### 15.10 Tasks
+
+Every task is for the implementer; phase 1 has no UI, so there is no
+ui-builder task. Each task ends with `cargo fmt --all -- --check`,
+`cargo clippy --locked --all-targets -- -D warnings` and its tests, run as
+`lufria` with `TMPDIR=/home/lufria/.cache/rast-tmp`.
+
+| # | Task | Files | Done when | After |
+| --- | --- | --- | --- | --- |
+| 1 | Fixtures for the five cases | `tests/fixtures/hardware/**`; `src/lib.rs` (`pub mod hardware`) and `src/hardware/mod.rs` holding only this test | `hardware::tests::fixtures_have_the_files_the_readers_need` passes (it also checks that the links are symlinks) | — |
+| 2 | Types, CPU, memory input | `src/hardware/{mod,detect}.rs` | `hardware::detect::tests::cpu_from_each_fixture` | 1 |
+| 3 | GPUs, names, NVIDIA versions and mismatch | `src/hardware/{gpu,detect}.rs` | `hardware::gpu::tests::{display_controllers_from_each_fixture, cards_and_render_nodes_pair_by_pci_address, names_from_pci_ids_when_present}`, `hardware::detect::tests::nvidia_versions_and_mismatch` | 2 |
+| 4 | Accelerators, V4L2 nodes, disks | `src/hardware/{detect,disks}.rs` | `hardware::detect::tests::{accelerators_from_sysfs, v4l2_nodes_mark_cameras}`, `hardware::disks::tests::kinds_and_transports_from_each_fixture` | 2 |
+| 5 | Inventory, userspace, fingerprint; `rast hardware inventory` | `src/hardware/detect.rs`, `src/main.rs` | `hardware::detect::tests::{inventory_reads_every_fixture, fingerprint_follows_drivers_and_userspace}`; on this server the command shows `card1`/`renderD128` for 0000:00:02.0 and `card0`/`renderD129` for 0000:01:00.0 | 3, 4 |
+| 6 | Test plan, unit argv, output check, failures, hints, summary | `src/hardware/video.rs` | `hardware::video::tests::{plan_for_each_fixture, unit_argv_is_fixed, output_check_finds_sequence_headers, failures_are_classified, hints_name_the_missing_userspace, summary_follows_the_broker_order}` | 5 |
+| 7 | NVML and V4L2 in units; `rast hardware nvml`, `rast hardware v4l2` | `src/hardware/inspect.rs`, `src/main.rs` | `hardware::inspect::tests::{missing_nvml_reads_as_not_installed, bus_ids_are_normalised, v4l2_ioctl_numbers_and_fourccs}`; the ignored `nvml_on_this_server` passes by hand | 2 |
+| 8 | The probe; `rast hardware probe` | `src/hardware/probe.rs`, `src/main.rs` | `hardware::probe::tests::{fake_probe_for_each_fixture, budget_skips_the_rest, device_nodes_must_be_character_devices, one_probe_at_a_time}`; the ignored `live_probe_on_this_server` passes as root | 6, 7 |
+| 9 | Helper op, status version, client, status line | `src/terminal/{mod,helper,unit}.rs` | `terminal::tests::requests_are_strict` (new good and bad cases), `terminal::helper::tests::{hardware_probe_over_the_socket, sandbox_helpers_refuse_hardware}`, the `terminal::unit` status-line test | 8 |
+| 10 | `Hardware` service: cache, start, scan, Rescan, events | `src/hardware/mod.rs`, `src/state.rs`, `src/main.rs` | `hardware::tests::{helper_off_reports_the_inventory, old_helper_asks_for_a_restart, probe_is_cached_by_fingerprint, rescan_ignores_the_cache, one_scan_at_a_time}` against a fake helper on a temporary socket | 9 |
+| 11 | API routes, reserved segment, audit | `src/api/{hardware,mod}.rs`, `src/packages/manifest.rs` | `tests/api_e2e.rs::hardware_is_for_administrators_and_rescan_needs_csrf` (sets `RAST_TERMINAL_SOCKET` to the same absent path as the terminal test); the manifest test refuses `/api/hardware` | 10 |
+| 12 | Docs | `docs/API.md`, `docs/TERMINAL.md`, `docs/ARCHITECTURE.md` (code map), `CHANGELOG.md` (`[Unreleased]` → Added), this section's status | Coordinator review | 11 |
+| 13 | Live check on this server | — (coordinator) | §15.11 matches. `sudo /usr/local/bin/rast hardware probe` after a deploy; `GET /api/hardware` only after the helper restart, with the maintainer's OK | 12 |
+
+The code differs from the plan in three places, and the code is the
+reference. `HardwareAction::Probe {}` keeps the wire form `{"do":"probe"}`.
+A helper failure reports as `failed` and is not cached; only `done` and
+`no-tool` probes are stored. Rescan answers right after queueing the scan,
+with `scanning: true`.
+
+### 15.11 Live check on this server
+
+| Device | API | Test | Expected |
+| --- | --- | --- | --- |
+| `renderD128`, 0000:00:02.0, UHD 630, `card1` | VA-API | H.264 encode | confirmed, `vah264enc` |
+| | | HEVC encode | confirmed, `vah265enc` |
+| | | AV1 encode | `missing-element`, no hint (Gen 9 has no AV1 encoder) |
+| | | H.264 decode | confirmed, `vah264dec` |
+| `renderD129`, 0000:01:00.0, GTX 1660 Ti, `card0` | NVENC | H.264, HEVC, AV1 encode | `missing-element`; hint `libnvidia-encode-595` at 595.112.07 (it is not installed system-wide) |
+| | NVDEC | H.264 decode | `missing-element`; hint `libnvidia-decode-595` |
+| | NVML | — | name, driver 595.112.07, CUDA 13.2, 6 GiB, 0 encoder sessions; `mismatch: false` |
+| cpu | software | H.264 encode, decode | confirmed, `x264enc` and `openh264dec` (`avdec_h264` is absent) |
+
+Also: no accelerators, no V4L2 nodes; disks `nvme0n1` (nvme, 256 GB) and
+`sda` (hdd over sata, 1 TB), with `dm-0` and the loops skipped;
+`h264Encoders` = VA-API, software; about 22 s and 17 units; no
+`rast-hwprobe-*` unit left afterwards (`systemctl list-units
+'rast-hwprobe-*'`).
+
+### 15.12 Security notes for the reviewer
+
+- `rast.service` is unchanged: `PrivateDevices`, `NoNewPrivileges`,
+  `RestrictNamespaces`, `MemoryMax=1G` and the address families stay. It
+  gains reads of `/sys` and `/proc` files it could already read.
+- The helper already runs any command as root for `rast.service` (`run`),
+  so the new op does not widen what a compromised `rast.service` can do.
+  It exists so probe work is never a shell string, takes no input, and
+  runs with less privilege than `run`.
+- The root helper opens no device and loads no vendor library. GStreamer,
+  NVML and the V4L2 ioctls run in transient units: `DynamicUser`, no
+  network (`PrivateNetwork`, `IPAddressDeny=any`, `AF_UNIX` only),
+  `PrivateDevices` with only the bound nodes, an empty capability set, a
+  read-only system, no home, no core dumps, memory, task and time limits,
+  `--collect`.
+- Device paths come from the helper's own sysfs read, match fixed name
+  patterns, and must be character devices with the expected major and
+  `rdev` (`lstat`, no links). `DevCheck::Fixture`, the only check that
+  accepts regular files, exists only in test builds.
+- Pipelines and unit properties come from fixed templates; element names
+  come from fixed lists. `systemd-run` and `gst-launch-1.0` are called by
+  absolute path, without a shell. `LD_LIBRARY_PATH` is never set; GStreamer
+  loads system plugins only (`GST_PLUGIN_PATH*` empty) with a fresh
+  registry per unit.
+- Bounds: one probe at a time, ≤ 48 units, 120 s per probe, 15 s per unit;
+  stdout counted with 64 KiB kept, stderr 64 KiB kept, `error` ≤ 240
+  characters.
+- `GET` is for administrators; `POST` needs an administrator and the CSRF
+  token (the protected router's middleware), is audited
+  (`hardware.rescan`), and starts at most one scan. Events are
+  administrator-scoped.
+- The report holds no serial numbers, GPU UUIDs, MAC addresses or URLs.
+  The sysfs readers never touch `config`, `rom`, `resource*`, `reset`,
+  `remove` or `rescan`. Logs record counts and durations only.
+- `HOST_API_SEGMENTS` gains `hardware`: a stricter manifest check. No
+  catalog package uses that prefix.
+- No new crate, port, file or schema. The cache is one `settings` row.
+
+### 15.13 Open questions
+
+| # | Question | Plan's default |
+| --- | --- | --- |
+| 1 | The Rescan button: with phase 3's Control Panel → Hardware page, or a small page earlier? | Phase 3 (ui-builder then; calm tiles, details on their own page) |
+| 2 | Production's helper must restart (open root shells end) before `GET /api/hardware` shows codecs; until then `helper-old`. | Ask the maintainer; the live check uses `sudo rast hardware probe` |
+| 3 | NVENC here stays unconfirmed without `libnvidia-encode-595` at 595.112.07. apt's candidate may move the driver too (§2.1). Install it, with a restart, or leave it reported? | Leave it reported |
+| 4 | GStreamer only; ffmpeg is neither used nor reported. | Yes |
+| 5 | Platform GPUs (the Pi's `v3d`, Arm Mali, Jetson) are left out of `gpus[]`, which lists PCI display controllers as the plan says. List them with `bus: "platform"`? | Leave out in phase 1 |
+| 6 | Memory comes from sysinfo, the one input without a root path, or from `<root>/proc/meminfo`? | sysinfo, as the plan says |
+| 7 | Codecs: H.264, HEVC, AV1 encode and H.264 decode. Add VP9, or HEVC/AV1 decode? | No |
+| 8 | Pi: whether `v4l2h264enc` needs `/dev/dma_heap/*` inside a unit is unverified (no Pi here). A Pi 5 has no H.264 encoder and reports the CPU path. | Verify on a Pi before release notes say "Raspberry Pi" |
+| 9 | Phase 3: a Rescan while sessions hold encoder leases would disturb them. | The broker skips leased devices or waits; decided in phase 3 |
