@@ -31,6 +31,7 @@ use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
 pub mod broker;
 pub mod detect;
 pub mod disks;
+pub mod distro;
 pub mod gpu;
 pub mod grants;
 pub mod inspect;
@@ -39,6 +40,7 @@ pub mod lease_service;
 pub mod leases;
 pub mod metrics;
 pub mod metrics_unit;
+pub mod needs;
 pub mod nvml;
 pub mod pmu;
 pub mod probe;
@@ -295,6 +297,13 @@ pub enum Rescan {
     Started { skipped: Vec<String> },
 }
 
+/// When the distribution was read, below which root, and what it said.
+type DistroCache = (
+    std::time::Instant,
+    PathBuf,
+    Arc<(distro::System, distro::Repositories)>,
+);
+
 struct Shared {
     inventory: Option<Arc<Inventory>>,
     probe: ProbeView,
@@ -328,6 +337,12 @@ pub struct Hardware {
     /// A fixture root that later inventory reads use instead of `root`
     /// (tests that start a whole server; see [`Hardware::read_root_for_tests`]).
     test_root: std::sync::OnceLock<PathBuf>,
+    /// The distribution and its repositories, read at most every 10 s.
+    distro: Mutex<Option<DistroCache>>,
+    /// Finds the package that owns the loaded NVIDIA driver's files.
+    owner: Mutex<Arc<dyn distro::OwnerLookup>>,
+    /// The owners found, per inventory fingerprint and driver version.
+    owners: Mutex<std::collections::BTreeMap<(String, String), Option<needs::DriverOwner>>>,
 }
 
 impl Hardware {
@@ -342,6 +357,7 @@ impl Hardware {
         memory: Option<Memory>,
         client: Option<TerminalClient>,
     ) -> Self {
+        let root_is_system = root == std::path::Path::new("/");
         Self {
             db,
             events,
@@ -361,6 +377,14 @@ impl Hardware {
             sampling: std::sync::OnceLock::new(),
             refusals: Mutex::default(),
             test_root: std::sync::OnceLock::new(),
+            distro: Mutex::new(None),
+            // A fixture root has no installed packages to ask about.
+            owner: Mutex::new(if root_is_system {
+                Arc::new(distro::SystemOwner)
+            } else {
+                Arc::new(distro::NoOwner)
+            }),
+            owners: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -675,6 +699,14 @@ impl Hardware {
             Some(inventory) => inventory,
             None => self.read_inventory().await,
         };
+        let rows = self
+            .lock()
+            .probe
+            .answer
+            .clone()
+            .map(|answer| answer.video.clone())
+            .unwrap_or_default();
+        let ctx = self.install_context(&inventory, &rows).await;
         let shared = self.lock();
         build_report(
             &inventory,
@@ -683,6 +715,7 @@ impl Hardware {
             shared.scanned_at,
             &shared.skipping,
             shared.installing.as_ref(),
+            &ctx,
         )
     }
 }
@@ -744,6 +777,7 @@ fn build_report(
     scanned_at: Option<i64>,
     skipping: &[String],
     installing: Option<&install::Running>,
+    ctx: &install::Context,
 ) -> Value {
     let mut gpus = inventory.gpus.clone();
     let mut v4l2 = inventory.v4l2.clone();
@@ -763,8 +797,8 @@ fn build_report(
         }
         merge_v4l2(&mut v4l2, &answer.v4l2);
         summary = video::summary(&answer.video);
-        video = json!(answer.video);
-        install_rows = install::report(&answer.video, installing);
+        video = install::rows_json(&answer.video, ctx);
+        install_rows = install::report(&answer.video, probe.state == "no-tool", ctx, installing);
         details = json!({
             "tools": answer.tools,
             "tests": answer.video.len(),
@@ -783,6 +817,7 @@ fn build_report(
     json!({
         "scannedAt": scanned_at,
         "scanning": scanning,
+        "system": ctx.system.to_json(),
         "cpu": inventory.cpu,
         "memory": inventory.memory,
         "gpus": gpus,

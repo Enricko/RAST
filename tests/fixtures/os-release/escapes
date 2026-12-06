@@ -1,0 +1,9 @@
+# a comment
+NAME="Odd \"Quoted\" Linux"
+ID='my-distro'
+ID_LIKE="Debian  bad!token  ubuntu"
+VERSION_ID="1.2"
+PRETTY_NAME="Odd \"Quoted\" \$HOME \\ Linux"
+VARIANT_ID=
+this line has no equals
+UNKNOWN_KEY=x

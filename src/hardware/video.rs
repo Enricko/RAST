@@ -8,7 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{detect::Inventory, install::Install};
+use super::{
+    detect::Inventory,
+    distro::{classify as classify_os, Family},
+    needs::{LegacyInstall, Need, NeedId},
+};
 
 /// `systemd-run`, called by absolute path.
 pub const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
@@ -762,11 +766,15 @@ pub struct VideoResult {
     pub failure: Option<Failure>,
     pub error: Option<String>,
     pub hint: Option<String>,
-    /// The package the Install button adds (from the fixed list in
-    /// [`super::install`]), set where `hint` names one. Absent in probes
-    /// stored before the button existed.
-    #[serde(default)]
-    pub install: Option<Install>,
+    /// What the row needs, set where `hint` names it; RAST turns it into a
+    /// package for the distribution it reads (`docs/BROWSER-DESIGN.md`
+    /// §17.18.3). Absent in rows stored before needs existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<Need>,
+    /// The package §17.17's build named: read from rows stored before needs
+    /// existed (see [`VideoResult::need_of`]), never written by new rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<LegacyInstall>,
     pub ms: Option<u64>,
     pub bytes: Option<u64>,
     /// The device was in use during the last Rescan: this row is from an
@@ -777,6 +785,17 @@ pub struct VideoResult {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+impl VideoResult {
+    /// The row's need: its own, else the one §17.17's package maps to.
+    pub fn need_of(&self) -> Option<Need> {
+        self.need.clone().or_else(|| {
+            self.install.as_ref().and_then(|legacy| {
+                super::needs::legacy_need(legacy, self.api, self.error.as_deref())
+            })
+        })
+    }
 }
 
 fn base_result(test: &Test) -> VideoResult {
@@ -791,6 +810,7 @@ fn base_result(test: &Test) -> VideoResult {
         failure: None,
         error: None,
         hint: None,
+        need: None,
         install: None,
         ms: None,
         bytes: None,
@@ -809,54 +829,77 @@ pub fn not_run(test: &Test, failure: Failure, error: &str) -> VideoResult {
     result
 }
 
-/// What a hint says and the package it names, when RAST may install it.
-type Hint = (String, Option<Install>);
+/// What a hint says and the need it names.
+type Hint = (String, Need);
 
-/// The package that carries `plugin`, with the note on package names.
-fn package_hint(package: &str) -> Hint {
-    (
-        format!("Install {package} (Debian/Ubuntu package name)."),
-        Install::new(package, None),
-    )
+/// The hint and the need for `id`.
+fn need_hint(id: NeedId) -> Hint {
+    let need = Need::new(id);
+    (need.hint(), need)
 }
 
-fn driver_major(version: &str) -> &str {
-    version.split('.').next().unwrap_or(version)
+/// Whether a userspace file sits at exactly `path` (`/usr/lib64/dri/…`).
+fn has_path(inv: &Inventory, path: &str) -> bool {
+    inv.userspace.iter().any(|f| f.path == path)
+}
+
+/// Whether the system is a dnf one (Fedora, the RHEL family).
+fn on_dnf(inv: &Inventory) -> bool {
+    classify_os(&inv.os).is_some_and(|(family, _)| family == Family::Dnf)
+}
+
+/// Fedora's own Mesa leaves out the H.264 and HEVC VA-API codecs and its
+/// Intel media driver the non-free encoder kernels; RPM Fusion's builds
+/// (`dri-freeworld`, `dri-nonfree`) carry them. True when `driver` is there
+/// only as the distribution's build in `usr/lib64/dri`.
+fn only_the_distribution_build(inv: &Inventory, driver: &str, full_folder: &str) -> bool {
+    has_path(inv, &format!("/usr/lib64/dri/{driver}"))
+        && !has_path(inv, &format!("/usr/lib64/{full_folder}/{driver}"))
 }
 
 /// The hint for a missing element, from the userspace files RAST read, and
-/// the package the Install button adds. A missing element whose plugin and
-/// driver files are present gets neither: the driver offers no such encoder
-/// on that device.
+/// the need it names. A missing element whose plugin and driver files are
+/// present gets neither: the driver offers no such encoder on that device.
 fn hint(test: &Test, missing: &str, inv: &Inventory) -> Option<Hint> {
     if matches!(missing, "h264parse" | "h265parse" | "av1parse") {
-        return Some(package_hint("gstreamer1.0-plugins-bad"));
+        return Some(need_hint(NeedId::GstParsers));
     }
     match test.api {
         Api::Vaapi => {
             if !has_plugin(inv, "libgstva.so") {
-                return Some(package_hint("gstreamer1.0-plugins-bad"));
+                return Some(need_hint(NeedId::GstVa));
             }
             let driver = test.driver.as_deref();
-            if matches!(driver, Some("i915" | "xe")) && !has_plugin(inv, "iHD_drv_video.so") {
-                // i965-va-driver serves older GPUs: the page names it, and
-                // the button installs the current driver.
-                return Some((
-                    "Install intel-media-va-driver-non-free (iHD), or i965-va-driver for older GPUs (Debian/Ubuntu package names)."
-                        .to_string(),
-                    Install::new("intel-media-va-driver-non-free", None),
-                ));
+            let intel = matches!(driver, Some("i915" | "xe"));
+            let amd = matches!(driver, Some("amdgpu" | "radeon"));
+            if intel && !has_plugin(inv, "iHD_drv_video.so") {
+                return Some(need_hint(NeedId::IntelVaDriver));
             }
-            if matches!(driver, Some("amdgpu" | "radeon"))
-                && !has_plugin(inv, "radeonsi_drv_video.so")
-            {
-                return Some(package_hint("mesa-va-drivers"));
+            if amd && !has_plugin(inv, "radeonsi_drv_video.so") {
+                return Some(need_hint(NeedId::AmdVaDriver));
+            }
+            // On a dnf system the distribution's own driver build has no
+            // such encoder: the full build is the fix, not "unsupported".
+            if on_dnf(inv) {
+                let h26x = matches!(test.codec, Codec::H264 | Codec::Hevc);
+                if intel
+                    && test.direction == Direction::Encode
+                    && only_the_distribution_build(inv, "iHD_drv_video.so", "dri-nonfree")
+                {
+                    return Some(need_hint(NeedId::IntelVaDriver));
+                }
+                if amd
+                    && h26x
+                    && only_the_distribution_build(inv, "radeonsi_drv_video.so", "dri-freeworld")
+                {
+                    return Some(need_hint(NeedId::AmdVaDriver));
+                }
             }
             None
         }
         Api::Nvenc => {
             if !has_plugin(inv, "libgstnvcodec.so") {
-                return Some(package_hint("gstreamer1.0-plugins-bad"));
+                return Some(need_hint(NeedId::GstNvcodec));
             }
             let nvidia = inv
                 .gpus
@@ -864,39 +907,30 @@ fn hint(test: &Test, missing: &str, inv: &Inventory) -> Option<Hint> {
                 .find(|g| Some(g.pci_address.as_str()) == test.pci_address.as_deref())
                 .and_then(|g| g.nvidia.as_ref())?;
             let version = nvidia.kernel_module.as_deref()?;
-            let major = driver_major(version);
-            if test.direction == Direction::Encode {
-                nvidia.libraries.nvidia_encode.is_none().then(|| {
-                    (
-                        format!(
-                            "Install libnvidia-encode-{major} at {version}, the loaded driver's version (Debian/Ubuntu name). apt may update the driver as well; then restart the server."
-                        ),
-                        Install::new(&format!("libnvidia-encode-{major}"), Some(version)),
-                    )
-                })
+            let (id, missing_library) = if test.direction == Direction::Encode {
+                (
+                    NeedId::NvidiaEncode,
+                    nvidia.libraries.nvidia_encode.is_none(),
+                )
             } else {
-                nvidia.libraries.nvcuvid.is_none().then(|| {
-                    (
-                        format!(
-                            "Install libnvidia-decode-{major} at {version}, the loaded driver's version (Debian/Ubuntu name)."
-                        ),
-                        Install::new(&format!("libnvidia-decode-{major}"), Some(version)),
-                    )
-                })
-            }
+                (NeedId::NvidiaDecode, nvidia.libraries.nvcuvid.is_none())
+            };
+            let need = Need::nvidia(id, version).filter(|_| missing_library)?;
+            Some((need.hint(), need))
         }
-        Api::V4l2 => (!has_plugin(inv, "libgstvideo4linux2.so"))
-            .then(|| package_hint("gstreamer1.0-plugins-good")),
+        Api::V4l2 => {
+            (!has_plugin(inv, "libgstvideo4linux2.so")).then(|| need_hint(NeedId::GstV4l2))
+        }
         Api::Software => {
             if test.direction == Direction::Decode
                 && missing == element_name(test.feeder.unwrap_or(X264))
             {
-                return Some(package_hint("gstreamer1.0-plugins-ugly"));
+                return Some(need_hint(NeedId::H264Encoder));
             }
-            Some(package_hint(if test.direction == Direction::Encode {
-                "gstreamer1.0-plugins-ugly"
+            Some(need_hint(if test.direction == Direction::Encode {
+                NeedId::H264Encoder
             } else {
-                "gstreamer1.0-libav"
+                NeedId::H264Decoder
             }))
         }
     }
@@ -931,9 +965,9 @@ pub fn conclude(test: &Test, attempts: &[Attempt], inv: &Inventory) -> VideoResu
             } else {
                 result.error = Some(format!("GStreamer has no {missing}"));
             }
-            if let Some((text, install)) = hint(test, missing, inv) {
+            if let Some((text, need)) = hint(test, missing, inv) {
                 result.hint = Some(text);
-                result.install = install;
+                result.need = Some(need);
             }
         }
         Verdict::Failed(line) => {
@@ -1446,15 +1480,19 @@ mod tests {
         conclude(test, &attempts, inv)
     }
 
+    fn need_id(row: &VideoResult) -> Option<NeedId> {
+        row.need.as_ref().map(|n| n.id)
+    }
+
     #[test]
-    fn hints_name_the_missing_userspace() {
+    fn hints_name_needs() {
         let inv = Inventory::read(&fixture_root("nvidia"), Memory::default());
 
         // Plugins and drivers are present: the GPU offers no AV1 encoder.
         let av1 = missing_row(&inv, Api::Vaapi, 2);
         assert_eq!(av1.failure, Some(Failure::MissingElement));
         assert_eq!(av1.hint, None);
-        assert_eq!(av1.install, None);
+        assert_eq!(av1.need, None);
 
         // NVENC and NVDEC: the libraries at the loaded driver's version.
         let enc = missing_row(&inv, Api::Nvenc, 0);
@@ -1462,25 +1500,21 @@ mod tests {
             enc.error.as_deref(),
             Some("GStreamer has no nvh264enc or nvcudah264enc")
         );
-        let hint = enc.hint.unwrap();
+        let hint = enc.hint.clone().unwrap();
         assert!(
-            hint.contains("libnvidia-encode-595 at 595.112.07"),
+            hint.contains("NVIDIA video encoding library at 595.112.07"),
             "{hint}"
         );
-        assert!(hint.contains("restart the server"));
-        assert_eq!(
-            enc.install,
-            Install::new("libnvidia-encode-595", Some("595.112.07"))
-        );
+        assert_eq!(enc.need, Need::nvidia(NeedId::NvidiaEncode, "595.112.07"));
+        // New rows write the need only.
+        assert_eq!(enc.install, None);
         let dec = missing_row(&inv, Api::Nvenc, 3);
         assert!(dec
             .hint
+            .clone()
             .unwrap()
-            .contains("libnvidia-decode-595 at 595.112.07"));
-        assert_eq!(
-            dec.install,
-            Install::new("libnvidia-decode-595", Some("595.112.07"))
-        );
+            .contains("NVIDIA video decoding library at 595.112.07"));
+        assert_eq!(dec.need, Need::nvidia(NeedId::NvidiaDecode, "595.112.07"));
 
         // With the encode library present there is no encode hint.
         let (_dir, root) = copy_root("nvidia");
@@ -1488,7 +1522,7 @@ mod tests {
         std::os::unix::fs::symlink("libnvidia-encode.so.595.112.07", lib).unwrap();
         let with_lib = Inventory::read(&root, Memory::default());
         assert_eq!(missing_row(&with_lib, Api::Nvenc, 0).hint, None);
-        assert_eq!(missing_row(&with_lib, Api::Nvenc, 0).install, None);
+        assert_eq!(missing_row(&with_lib, Api::Nvenc, 0).need, None);
 
         // Missing plugin files.
         let (_dir, root) = copy_root("nvidia");
@@ -1499,11 +1533,13 @@ mod tests {
             std::fs::remove_file(root.join(file)).unwrap();
         }
         let bare = Inventory::read(&root, Memory::default());
-        for (api, nth) in [(Api::Vaapi, 0), (Api::Nvenc, 0)] {
+        for (api, nth, id) in [
+            (Api::Vaapi, 0, NeedId::GstVa),
+            (Api::Nvenc, 0, NeedId::GstNvcodec),
+        ] {
             let row = missing_row(&bare, api, nth);
-            let hint = row.hint.unwrap();
-            assert!(hint.contains("gstreamer1.0-plugins-bad"), "{hint}");
-            assert_eq!(row.install, Install::new("gstreamer1.0-plugins-bad", None));
+            assert!(row.hint.clone().unwrap().contains(id.label()));
+            assert_eq!(need_id(&row), Some(id));
         }
 
         // VA drivers by kernel driver.
@@ -1515,26 +1551,21 @@ mod tests {
         .unwrap();
         let no_ihd = Inventory::read(&root, Memory::default());
         let row = missing_row(&no_ihd, Api::Vaapi, 0);
-        let hint = row.hint.unwrap();
-        assert!(hint.contains("intel-media-va-driver-non-free"), "{hint}");
-        assert_eq!(
-            row.install,
-            Install::new("intel-media-va-driver-non-free", None)
-        );
+        assert!(row.hint.clone().unwrap().contains("Intel VA-API driver"));
+        assert_eq!(need_id(&row), Some(NeedId::IntelVaDriver));
 
         let (_dir, amd_root) = copy_root("amd");
         std::fs::remove_file(amd_root.join("usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so"))
             .unwrap();
         let amd = Inventory::read(&amd_root, Memory::default());
         let row = missing_row(&amd, Api::Vaapi, 0);
-        let hint = row.hint.unwrap();
-        assert!(hint.contains("mesa-va-drivers"), "{hint}");
-        assert_eq!(row.install, Install::new("mesa-va-drivers", None));
+        assert!(row.hint.clone().unwrap().contains("AMD VA-API driver"));
+        assert_eq!(need_id(&row), Some(NeedId::AmdVaDriver));
 
         // V4L2.
         let pi = inventory_with_probe("rpi-v4l2", &fixture_root("rpi-v4l2"));
         assert_eq!(missing_row(&pi, Api::V4l2, 0).hint, None);
-        assert_eq!(missing_row(&pi, Api::V4l2, 0).install, None);
+        assert_eq!(missing_row(&pi, Api::V4l2, 0).need, None);
         let (_dir, pi_root) = copy_root("rpi-v4l2");
         std::fs::remove_file(
             pi_root.join("usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstvideo4linux2.so"),
@@ -1543,20 +1574,24 @@ mod tests {
         let mut pi = Inventory::read(&pi_root, Memory::default());
         pi.v4l2 = inventory_with_probe("rpi-v4l2", &fixture_root("rpi-v4l2")).v4l2;
         let row = missing_row(&pi, Api::V4l2, 0);
-        let hint = row.hint.unwrap();
-        assert!(hint.contains("gstreamer1.0-plugins-good"), "{hint}");
-        assert_eq!(row.install, Install::new("gstreamer1.0-plugins-good", None));
+        assert!(row.hint.clone().unwrap().contains("GStreamer V4L2 plugin"));
+        assert_eq!(need_id(&row), Some(NeedId::GstV4l2));
 
         // Software encode and decode, and the parsers.
         let soft_enc = missing_row(&inv, Api::Software, 0);
-        assert!(soft_enc.hint.unwrap().contains("gstreamer1.0-plugins-ugly"));
-        assert_eq!(
-            soft_enc.install,
-            Install::new("gstreamer1.0-plugins-ugly", None)
-        );
+        assert!(soft_enc
+            .hint
+            .clone()
+            .unwrap()
+            .contains("Software H.264 encoder"));
+        assert_eq!(need_id(&soft_enc), Some(NeedId::H264Encoder));
         let soft_dec = missing_row(&inv, Api::Software, 1);
-        assert!(soft_dec.hint.unwrap().contains("gstreamer1.0-libav"));
-        assert_eq!(soft_dec.install, Install::new("gstreamer1.0-libav", None));
+        assert!(soft_dec
+            .hint
+            .clone()
+            .unwrap()
+            .contains("Software H.264 decoder"));
+        assert_eq!(need_id(&soft_dec), Some(NeedId::H264Decoder));
         let tests = plan(&inv);
         let hevc = tests.iter().find(|t| t.codec == Codec::Hevc).unwrap();
         let row = conclude(
@@ -1569,8 +1604,12 @@ mod tests {
             &inv,
         );
         assert_eq!(row.error.as_deref(), Some("GStreamer has no h265parse"));
-        assert!(row.hint.unwrap().contains("gstreamer1.0-plugins-bad"));
-        assert_eq!(row.install, Install::new("gstreamer1.0-plugins-bad", None));
+        assert!(row
+            .hint
+            .clone()
+            .unwrap()
+            .contains("GStreamer video parsers"));
+        assert_eq!(need_id(&row), Some(NeedId::GstParsers));
 
         // A version mismatch names both versions and says to restart.
         let (_dir, root) = copy_root("nvidia");
@@ -1583,14 +1622,71 @@ mod tests {
         let (failure, message) = test.preset.clone().unwrap();
         let row = not_run(&test, failure, &message);
         assert_eq!(row.failure, Some(Failure::DriverMismatch));
-        // A restart fixes a mismatch: no package to install.
-        assert_eq!(row.install, None);
+        // A restart fixes a mismatch: nothing to install.
+        assert_eq!(row.need, None);
         let hint = row.hint.unwrap();
         assert!(
             hint.contains("Restart the server")
                 && hint.contains("595.99.02")
                 && hint.contains("595.112.07")
         );
+    }
+
+    #[test]
+    fn builds_without_encoders_need_the_full_driver() {
+        // Fedora with RPM Fusion's Mesa: its build has the H.264 encoder, so
+        // a missing element means the GPU offers none.
+        let full = Inventory::read(&fixture_root("fedora-amd"), Memory::default());
+        assert_eq!(full.os.id.as_deref(), Some("fedora"));
+        assert_eq!(missing_row(&full, Api::Vaapi, 0).need, None);
+
+        // Only the distribution's own Mesa (`usr/lib64/dri`): the H.264 and
+        // HEVC rows need the full driver; AV1 stays "not supported".
+        let (_dir, root) = copy_root("fedora-amd");
+        std::fs::remove_dir_all(root.join("usr/lib64/dri-freeworld")).unwrap();
+        let own = Inventory::read(&root, Memory::default());
+        for nth in [0, 1, 3] {
+            let row = missing_row(&own, Api::Vaapi, nth);
+            assert_eq!(need_id(&row), Some(NeedId::AmdVaDriver), "{nth}");
+            assert!(row.hint.unwrap().contains("AMD VA-API driver"));
+        }
+        let av1 = missing_row(&own, Api::Vaapi, 2);
+        assert_eq!((av1.hint, av1.need), (None, None));
+
+        // The same files on a system that is not dnf-based: no such rule.
+        std::fs::write(root.join("etc/os-release"), "ID=arch\n").unwrap();
+        let other = Inventory::read(&root, Memory::default());
+        assert_eq!(missing_row(&other, Api::Vaapi, 0).need, None);
+        // A system without os-release (older fixtures) either.
+        let none = Inventory::read(&fixture_root("amd"), Memory::default());
+        assert_eq!(none.os, Default::default());
+        assert_eq!(missing_row(&none, Api::Vaapi, 0).need, None);
+
+        // Fedora's Intel media driver has no non-free encoder kernels:
+        // encoders need RPM Fusion's, decoding does not.
+        let (_dir, root) = copy_root("fedora-amd");
+        std::fs::remove_dir_all(root.join("usr/lib64/dri-freeworld")).unwrap();
+        std::fs::write(root.join("usr/lib64/dri/iHD_drv_video.so"), "").unwrap();
+        let intel_inv = Inventory::read(&root, Memory::default());
+        let intel_test = plan(&intel_inv)
+            .into_iter()
+            .find(|t| t.api == Api::Vaapi && t.direction == Direction::Encode)
+            .unwrap();
+        let mut intel_test = intel_test;
+        intel_test.driver = Some("i915".to_string());
+        let attempts = vec![classify(
+            &intel_test,
+            "vah264enc",
+            &out(Some(1), 0, b"", "no element \"vah264enc\""),
+        )];
+        let row = conclude(&intel_test, &attempts, &intel_inv);
+        assert_eq!(need_id(&row), Some(NeedId::IntelVaDriver));
+        // RPM Fusion's own build present: nothing more to install.
+        std::fs::create_dir_all(root.join("usr/lib64/dri-nonfree")).unwrap();
+        std::fs::write(root.join("usr/lib64/dri-nonfree/iHD_drv_video.so"), "").unwrap();
+        let full_intel = Inventory::read(&root, Memory::default());
+        let row = conclude(&intel_test, &attempts, &full_intel);
+        assert_eq!(row.need, None);
     }
 
     #[test]
@@ -1607,6 +1703,7 @@ mod tests {
                 failure: None,
                 error: None,
                 hint: None,
+                need: None,
                 install: None,
                 ms: None,
                 bytes: None,
@@ -1703,6 +1800,7 @@ mod tests {
             failure: None,
             error: None,
             hint: None,
+            need: None,
             install: None,
             ms: Some(ms),
             bytes: None,

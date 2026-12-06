@@ -9019,7 +9019,8 @@ async fn hardware_install_takes_only_suggested_packages() {
     let admin = server.login("admin", ADMIN_PASSWORD).await;
     let alice = server.login("alice", USER_PASSWORD).await;
     seed_hardware(&server);
-    // A row that names a package, beside the seeded ones.
+    // A row stored by an earlier build (it names a Debian package). The
+    // intel-igpu fixture root reads as Ubuntu with apt.
     {
         use rast::hardware::{detect::Inventory, Memory};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -9061,9 +9062,23 @@ async fn hardware_install_takes_only_suggested_packages() {
     let (_, _, report) = server
         .request("GET", "/api/hardware", None, admin.headers())
         .await;
-    assert_eq!(report["install"][0]["package"], "gstreamer1.0-plugins-ugly");
+    assert_eq!(
+        report["install"][0]["package"], "gstreamer1.0-plugins-ugly",
+        "{}",
+        report["system"]
+    );
     assert_eq!(report["install"][0]["installing"], false);
+    assert_eq!(report["install"][0]["manager"], "apt");
+    assert_eq!(report["install"][0]["source"], "distro");
+    assert_eq!(report["install"][0]["needs"][0], "h264-encoder");
     assert_eq!(report["video"][0]["install"]["version"], Value::Null);
+    assert_eq!(report["video"][0]["install"]["manager"], "apt");
+    assert_eq!(report["video"][0]["need"]["id"], "h264-encoder");
+    assert_eq!(report["system"]["id"], "ubuntu");
+    assert_eq!(report["system"]["family"], "apt");
+    assert_eq!(report["system"]["flavor"], "ubuntu");
+    assert_eq!(report["system"]["manager"], "apt");
+    assert_eq!(report["system"]["immutable"], false);
 
     // Anything else is 404, and nothing is audited.
     for name in [

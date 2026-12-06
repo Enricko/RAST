@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    disks, gpu, Accelerator, Cpu, CpuFlags, Disk, Gpu, Memory, NvidiaInfo, NvidiaLibraries,
-    UserspaceFile, V4l2Node, PROBE_FORMAT,
+    disks,
+    distro::{self, OsInfo},
+    gpu, Accelerator, Cpu, CpuFlags, Disk, Gpu, Memory, NvidiaInfo, NvidiaLibraries, UserspaceFile,
+    V4l2Node, PROBE_FORMAT,
 };
 
 /// Cap for every sysfs/procfs attribute read.
@@ -24,7 +26,7 @@ const CPUINFO_CAP: u64 = 4 * 1024 * 1024;
 /// Multiarch directory names under `usr/lib`.
 const MULTIARCH: [&str; 2] = ["x86_64-linux-gnu", "aarch64-linux-gnu"];
 /// Directories searched for the NVIDIA library links.
-const NVIDIA_LIB_DIRS: [&str; 4] = [
+pub(crate) const NVIDIA_LIB_DIRS: [&str; 4] = [
     "usr/lib/x86_64-linux-gnu",
     "usr/lib/aarch64-linux-gnu",
     "usr/lib64",
@@ -53,6 +55,10 @@ pub struct Inventory {
     pub v4l2: Vec<V4l2Node>,
     pub disks: Vec<Disk>,
     pub userspace: Vec<UserspaceFile>,
+    /// The distribution (`/etc/os-release`), as the helper and RAST read it.
+    /// Absent in answers of an older build.
+    #[serde(default)]
+    pub os: OsInfo,
     pub fingerprint: String,
 }
 
@@ -74,6 +80,7 @@ impl Inventory {
             v4l2: read_v4l2(root),
             disks: disks::read(root),
             userspace: read_userspace(root),
+            os: distro::read_os_release(root).info(),
             fingerprint: String::new(),
         };
         inventory.fingerprint = fingerprint(&inventory);
@@ -407,14 +414,31 @@ pub(crate) fn read_userspace(root: &Path) -> Vec<UserspaceFile> {
         .iter()
         .map(|m| format!("usr/lib/{m}/gstreamer-1.0"))
         .collect();
+    // Fedora, the RHEL family and openSUSE use `lib64`; Arch has no multiarch folder.
     plugin_dirs.push("usr/lib64/gstreamer-1.0".to_string());
+    plugin_dirs.push("usr/lib/gstreamer-1.0".to_string());
     for dir in plugin_dirs {
         for plugin in GST_PLUGINS {
             push_file(root, format!("{dir}/libgst{plugin}.so"), &mut out);
         }
     }
-    for multiarch in MULTIARCH {
-        let dir = format!("usr/lib/{multiarch}/dri");
+    // VA drivers: Debian's multiarch folders, Arch's `usr/lib/dri`, `usr/lib64/dri`
+    // (Fedora, the RHEL family, openSUSE) and RPM Fusion's `dri-nonfree` and
+    // `dri-freeworld`.
+    let mut dri_dirs: Vec<String> = MULTIARCH
+        .iter()
+        .map(|m| format!("usr/lib/{m}/dri"))
+        .collect();
+    dri_dirs.extend(
+        [
+            "usr/lib/dri",
+            "usr/lib64/dri",
+            "usr/lib64/dri-nonfree",
+            "usr/lib64/dri-freeworld",
+        ]
+        .map(str::to_string),
+    );
+    for dir in dri_dirs {
         let Ok(read) = fs::read_dir(root.join(&dir)) else {
             continue;
         };
@@ -721,6 +745,58 @@ mod tests {
         assert_eq!(inventory(&fixture_root("no-gpu")).gpus.len(), 1);
         assert!(inventory(&fixture_root("rpi-v4l2")).gpus.is_empty());
         assert_eq!(inventory(&fixture_root("amd")).gpus.len(), 2);
+    }
+
+    #[test]
+    fn arch_and_fedora_folders_are_read() {
+        let paths = |case: &str| -> Vec<String> {
+            inventory(&fixture_root(case))
+                .userspace
+                .into_iter()
+                .map(|f| f.path)
+                .collect()
+        };
+        // Fedora: `lib64`, the distribution's drivers and RPM Fusion's.
+        let fedora = paths("fedora-amd");
+        for want in [
+            "/usr/lib64/gstreamer-1.0/libgstva.so",
+            "/usr/lib64/gstreamer-1.0/libgstvideoparsersbad.so",
+            "/usr/lib64/dri/radeonsi_drv_video.so",
+            "/usr/lib64/dri-freeworld/radeonsi_drv_video.so",
+        ] {
+            assert!(fedora.iter().any(|p| p == want), "missing {want}");
+        }
+        // Arch: no multiarch folder.
+        let arch = paths("arch-intel");
+        for want in [
+            "/usr/lib/gstreamer-1.0/libgstva.so",
+            "/usr/lib/gstreamer-1.0/libgstx264.so",
+            "/usr/lib/dri/iHD_drv_video.so",
+        ] {
+            assert!(arch.iter().any(|p| p == want), "missing {want}");
+        }
+        // The distribution is part of the inventory.
+        let os = inventory(&fixture_root("fedora-amd")).os;
+        assert_eq!(os.id.as_deref(), Some("fedora"));
+        assert_eq!(os.platform_id.as_deref(), Some("platform:f44"));
+        assert!(os.id_like.is_empty());
+        assert_eq!(
+            inventory(&fixture_root("arch-intel")).os.id.as_deref(),
+            Some("arch")
+        );
+        assert_eq!(inventory(&fixture_root("nvidia")).os, OsInfo::default());
+        let json = serde_json::to_value(inventory(&fixture_root("fedora-amd"))).unwrap();
+        assert_eq!(json["os"]["platformId"], "platform:f44");
+        // An answer of an older build has no `os`, and RPM Fusion's folders
+        // join the fingerprint like the others.
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("os");
+        let old: Inventory = serde_json::from_value(old).unwrap();
+        assert_eq!(old.os, OsInfo::default());
+        let (_dir, root) = copy_root("fedora-amd");
+        let before = inventory(&root).fingerprint;
+        std::fs::remove_dir_all(root.join("usr/lib64/dri-freeworld")).unwrap();
+        assert_ne!(before, inventory(&root).fingerprint);
     }
 
     #[test]

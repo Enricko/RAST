@@ -1,0 +1,28 @@
+{
+  "version": "1.28.2",
+  "nvml": null,
+  "v4l2": null,
+  "units": {
+    "software cpu openh264enc": {
+      "exit": 0,
+      "bytes": 180000,
+      "header": true,
+      "ms": 410,
+      "stderr": ""
+    },
+    "software cpu openh264dec": {
+      "exit": 0,
+      "bytes": 0,
+      "header": false,
+      "ms": 1040,
+      "stderr": ""
+    },
+    "vaapi /dev/dri/renderD128 vaav1enc": {
+      "exit": 0,
+      "bytes": 650000,
+      "header": true,
+      "ms": 820,
+      "stderr": ""
+    }
+  }
+}

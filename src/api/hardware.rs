@@ -98,7 +98,8 @@ struct InstallBody {
 /// POST /api/hardware/install `{package}`: installs a package the current
 /// probe suggests (a video row's `install`), as a job → `{jobId}`. 409
 /// `in_progress` while an install or a scan runs, 404 `not_suggested` for
-/// any other name. The CSRF token is checked by the protected router.
+/// any other name, 409 `repository_off` (with the `repository`) while the
+/// package's repository is off. The CSRF token is checked by the protected router.
 async fn install(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -120,6 +121,20 @@ async fn install(
             "not_suggested",
             "The last scan does not suggest this package.",
         ),
+        Err(Refusal::RepositoryOff(repository)) => {
+            let name = repository["name"].as_str().unwrap_or("its repository");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": {
+                        "code": "repository_off",
+                        "message": format!("{name} is off; turn it on, then Rescan."),
+                    },
+                    "repository": repository,
+                })),
+            )
+                .into_response()
+        }
         Err(Refusal::Failed(error)) => error.into_response(),
     }
 }

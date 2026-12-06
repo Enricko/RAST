@@ -1115,12 +1115,12 @@ mod tests {
             .hint
             .as_deref()
             .unwrap()
-            .contains("libnvidia-encode-595 at 595.112.07"));
+            .contains("NVIDIA video encoding library at 595.112.07"));
         assert!(row(&answer, Api::Nvenc, Codec::H264, Direction::Decode, nv)
             .hint
             .as_deref()
             .unwrap()
-            .contains("libnvidia-decode-595"));
+            .contains("NVIDIA video decoding library"));
         let dec = row(
             &answer,
             Api::Software,

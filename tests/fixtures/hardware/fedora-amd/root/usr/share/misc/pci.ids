@@ -1,0 +1,6 @@
+# fixture subset of pci.ids
+1002  Advanced Micro Devices, Inc. [AMD/ATI]
+	7480  Navi 33 [Radeon RX 7600/7600 XT/7600M XT/7600S/7700S / PRO W7600]
+	164e  Raphael
+	ab30  Navi 31 HDMI/DP Audio
+C 00  Unclassified device
