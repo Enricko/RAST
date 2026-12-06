@@ -2,7 +2,7 @@
 // authentication, and active sessions.
 
 import { apiErrorMessage } from "../../core/api";
-import { badge, card, usageBar } from "../../core/components";
+import { badge, usageBar } from "../../core/components";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime, relativeTime } from "../../core/format";
 import { formField, passwordField, validatePassword, validateRequiredText, withButtonBusy } from "../../core/forms";
@@ -17,7 +17,15 @@ import type {
 } from "../../core/types";
 import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
 import { debounceTask, getRealtime } from "../../core/realtime";
-import { describeUserAgent, scrollToSection, type TabRenderContext } from "./common";
+import { describeUserAgent, type TabRenderContext } from "./common";
+import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
+
+const PROFILE_TABS = [
+  { id: "account", label: "Account" },
+  { id: "security", label: "Sign-in & security" },
+  { id: "sessions", label: "Sessions" },
+  { id: "apps", label: "App access" },
+];
 
 /** Each Control Panel profile page's "Revoke session" reopener (see below). */
 const profileDialogs = new WeakMap<TabRenderContext, () => void>();
@@ -47,21 +55,9 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
 
   host.replaceChildren();
   actions.replaceChildren();
-  const intro = h(
-    "div",
-    { class: "cp-intro" },
-    h("h2", { class: "cp-intro-title" }, "Your profile"),
-    h(
-      "p",
-      { class: "cp-intro-detail muted" },
-      "Update how you appear on RAST, manage your password and two-factor authentication, and review where you are signed in.",
-    ),
-  );
-  host.appendChild(intro);
-
   // ---------------------------------------------------------------- identity
   const identity = h("div", { class: "identity" });
-  const details = h("dl", { class: "kv compact" });
+  const details = h("div", { class: "syn-rows" });
   const drawAccount = (u: MeResponse["user"]): void => {
     identity.replaceChildren(
       h("div", { class: "avatar avatar-xl" }, (u.displayName || u.username).slice(0, 1).toUpperCase()),
@@ -81,23 +77,19 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       ),
     );
     details.replaceChildren(
-      h("dt", {}, "Storage quota"),
-      h("dd", {}, usageBar(u.usedBytes, u.quotaBytes, { unlimitedLabel: "no quota" })),
-      h("dt", {}, "Last sign-in"),
-      h("dd", {}, u.lastLoginAt ? `${relativeTime(u.lastLoginAt)} (${formatDateTime(u.lastLoginAt)})` : "Never"),
-      h("dt", {}, "Account created"),
-      h("dd", {}, formatDateTime(u.createdAt)),
-      h("dt", {}, "Quota"),
-      h("dd", {}, u.quotaBytes > 0 ? formatBytes(u.quotaBytes) : "Unlimited"),
+      valueRow("Storage quota", usageBar(u.usedBytes, u.quotaBytes, { unlimitedLabel: "no quota" })),
+      valueRow("Last sign-in", u.lastLoginAt ? `${relativeTime(u.lastLoginAt)} (${formatDateTime(u.lastLoginAt)})` : "Never"),
+      valueRow("Account created", formatDateTime(u.createdAt)),
+      valueRow("Quota", u.quotaBytes > 0 ? formatBytes(u.quotaBytes) : "Unlimited"),
     );
   };
   drawAccount(user);
 
-  const accountCard = card({
-    title: "Account",
-    subtitle: "Read-only account details",
-    children: [identity, details],
-  });
+  const accountCard = panelSection("Account", [
+    hint("Who you are on this server. An administrator manages the role and the storage limit; you can change your display name below."),
+    identity,
+    details,
+  ]);
 
   // ------------------------------------------------------------ display name
   const displayInput = h("input", {
@@ -138,11 +130,11 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       }
     });
   });
-  const displayCard = card({
-    title: "Profile",
-    subtitle: "How your name appears across the workspace",
-    children: [displayField.el, h("div", { class: "row wrap form-actions" }, saveDisplay, displaySaved)],
-  });
+  const displayCard = panelSection("Display name", [
+    hint("The name other people see next to your work, so they can tell who did what."),
+    displayField.el,
+    h("div", { class: "row wrap form-actions" }, saveDisplay, displaySaved),
+  ]);
 
   // ---------------------------------------------------------------- password
   const current = h("input", {
@@ -196,16 +188,13 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       }
     });
   });
-  const passwordCard = card({
-    title: "Password",
-    subtitle: "Changing your password signs out all other sessions",
-    children: [
-      currentField.el,
-      next.el,
-      confirmField.el,
-      h("div", { class: "row wrap form-actions" }, passwordButton),
-    ],
-  });
+  const passwordCard = panelSection("Password", [
+    hint("Choose a long password that you use nowhere else. Changing it signs out every other device, so a stolen sign-in stops working."),
+    currentField.el,
+    next.el,
+    confirmField.el,
+    h("div", { class: "row wrap form-actions" }, passwordButton),
+  ]);
 
   // ------------------------------------------------ two-factor authentication
   const twoFactorHost = h(
@@ -213,11 +202,10 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     { class: "twofa-host" },
     h("div", { class: "loading-block" }, h("span", { class: "spinner" })),
   );
-  const twoFactorCard = card({
-    title: "Two-factor authentication (2FA)",
-    subtitle: "Protect your account with an authenticator app and one-time recovery codes",
-    children: [twoFactorHost],
-  });
+  const twoFactorCard = panelSection("Two-factor authentication (2FA)", [
+    hint("Asks for a 6-digit code from an authenticator app after your password, so a guessed or leaked password alone cannot open your account. Recovery codes let you in if you lose the phone."),
+    twoFactorHost,
+  ]);
   twoFactorCard.id = "security";
 
   function showRecoveryCodesModal(codes: string[], title = "Save your recovery codes"): void {
@@ -580,19 +568,12 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
                 ? h("span", { class: "small muted" }, `Activated ${formatDateTime(status.confirmedAt)}`)
                 : null,
             ),
-            h(
-              "dl",
-              { class: "kv compact" },
-              h("dt", {}, "Method"),
-              h("dd", {}, "Authenticator app (TOTP)"),
-              h("dt", {}, "Recovery codes"),
-              h(
-                "dd",
-                {},
-                status.recoveryCodesRemaining > 0
-                  ? `${status.recoveryCodesRemaining} unused code${status.recoveryCodesRemaining === 1 ? "" : "s"} remaining`
-                  : badge("None left — regenerate now", "warn"),
-              ),
+            valueRow("Method", "Authenticator app (TOTP)"),
+            valueRow(
+              "Recovery codes",
+              status.recoveryCodesRemaining > 0
+                ? `${status.recoveryCodesRemaining} unused code${status.recoveryCodesRemaining === 1 ? "" : "s"} remaining`
+                : badge("None left — regenerate now", "warn"),
             ),
             h(
               "div",
@@ -633,18 +614,20 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   }
 
   // ---------------------------------------------------------------- sessions
-  const sessionsCard = card({
-    title: "Active sessions",
-    subtitle: "Devices currently signed in to your account",
-    actions: [
-      h(
+  const sessionsCard = panelSection(
+    "Active sessions",
+    [
+      hint("Places where your account is signed in now. Sign one out if you do not recognise it."),
+      h("div", { class: "sessions-host" }, h("div", { class: "loading-block" }, h("span", { class: "spinner" }))),
+    ],
+    {
+      aside: h(
         "button",
         { class: "btn btn-sm btn-danger", type: "button", onClick: () => void revokeOtherSessions() },
         "Sign out others",
       ),
-    ],
-    children: [h("div", { class: "sessions-host" }, h("div", { class: "loading-block" }, h("span", { class: "spinner" })))],
-  });
+    },
+  );
   sessionsCard.id = "sessions";
   const sessionsHost = sessionsCard.querySelector<HTMLElement>(".sessions-host");
 
@@ -657,28 +640,36 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     { class: "btn btn-sm btn-primary", type: "button", onClick: () => void openAllowWindowModal() },
     "Allow an app",
   );
-  const consentsCard = card({
-    title: "Apps that open windows as you",
-    subtitle: "Each app opens only the windows you allow, for 12 hours at a time",
-    actions: [allowButton],
-    children: [consentsHost],
-  });
+  const consentsEmpty = emptyList("No app asks to open windows as you.");
+  const consentsCard = panelSection(
+    "Apps that open windows as you",
+    [
+      hint("Some apps, such as RAST AI, can open File Station, Mail or other windows on your behalf. Each app opens only the windows you allow, for 12 hours at a time. Withdraw access whenever you like."),
+      consentsHost,
+    ],
+    { aside: allowButton },
+  );
   consentsCard.id = "window-consents";
-  const consentsWrap = h("div", { class: "cp-span-2", hidden: true }, consentsCard);
   let consentView: WindowConsentView = { consents: [], callers: [], apps: [] };
 
   // ------------------------------------------------------------------ layout
-  const grid = h(
-    "div",
-    { class: "cp-grid" },
-    accountCard,
-    displayCard,
-    passwordCard,
-    twoFactorCard,
-    consentsWrap,
-    h("div", { class: "cp-span-2" }, sessionsCard),
-  );
-  host.appendChild(grid);
+  const panes: Record<string, Node[]> = {
+    account: [accountCard, displayCard],
+    security: [passwordCard, twoFactorCard],
+    sessions: [sessionsCard],
+    apps: [consentsCard],
+  };
+  const legacy: Record<string, string> = { "window-consents": "apps" };
+  const wanted = legacy[tab.section ?? ""] ?? tab.section ?? "";
+  let currentTab = PROFILE_TABS.some((entry) => entry.id === wanted) ? wanted : "account";
+  const tabBody = h("div", { class: "syn-body" }, ...panes[currentTab]!);
+  const strip = tabStrip(PROFILE_TABS, currentTab, (id) => {
+    currentTab = id;
+    strip.set(id);
+    ctx.saveState({ tab: "profile", section: id });
+    tabBody.replaceChildren(...panes[id]!);
+  });
+  host.appendChild(h("div", { class: "syn-page" }, strip.el, tabBody));
 
   // -------------------------------------------------------------- behaviour
   async function loadSessions(quiet = false): Promise<void> {
@@ -794,10 +785,9 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
 
   function drawConsents(view: WindowConsentView): void {
     consentView = view;
-    consentsWrap.hidden = view.callers.length === 0 && view.consents.length === 0;
     allowButton.hidden = view.callers.length === 0 || view.apps.length === 0;
     if (view.consents.length === 0) {
-      consentsHost.replaceChildren(h("div", { class: "table-empty" }, "Apps you allow show here."));
+      consentsHost.replaceChildren(consentsEmpty);
       return;
     }
     consentsHost.replaceChildren(
@@ -837,7 +827,8 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
     try {
       drawConsents(await ctx.api.get<WindowConsentView>("/api/auth/window-consents"));
     } catch {
-      consentsWrap.hidden = true;
+      consentsHost.replaceChildren(consentsEmpty);
+      allowButton.hidden = true;
     }
   }
 
@@ -1016,7 +1007,6 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
   stops.push(() => window.clearInterval(tick));
 
   await Promise.all([loadTwoFactor(), loadSessions(), loadConsents()]);
-  scrollToSection(host, tab.section);
   return () => {
     profileDialogs.get(tab)?.();
     profileDialogs.delete(tab);

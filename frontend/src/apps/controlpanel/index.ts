@@ -57,6 +57,10 @@ interface SearchEntry {
 
 /** What the sidebar's search finds: pages, and the tabs inside them. */
 const SEARCH: SearchEntry[] = [
+  { tab: "profile", section: "security", label: "Sign-in & security", words: "password change two-factor 2fa authenticator recovery codes" },
+  { tab: "profile", section: "sessions", label: "Sessions", words: "sessions devices signed in sign out revoke" },
+  { tab: "profile", section: "apps", label: "App access", words: "apps windows allow consent open as you" },
+  { tab: "users", section: "groups", label: "Groups", words: "groups members shared folder rules application rules" },
   { tab: "profile", words: "account name avatar password two-factor 2fa authenticator sessions sign out devices" },
   { tab: "appearance", words: "theme dark light wallpaper desktop icons taskbar pinned apps colors" },
   { tab: "shares", words: "shared folders permissions access files" },
@@ -77,6 +81,8 @@ const SEARCH: SearchEntry[] = [
   { tab: "mail", section: "sending", label: "Sending", words: "send outgoing mail smtp relay queue gmail" },
   { tab: "mail", section: "dns", label: "DNS records", words: "dns records mx spf dkim check" },
   { tab: "storage", words: "storage disk space volume capacity quota usage" },
+  { tab: "storage", section: "locations", label: "Locations", words: "locations folders paths data directory storage directory homes recycle bin where files are kept" },
+  { tab: "storage", section: "usage", label: "Usage by account", words: "usage by account per user quota space used largest" },
   { tab: "hardware", words: "hardware gpu graphics video encoder nvenc vaapi v4l2 codec h264 hevc av1 devices rescan" },
   { tab: "hardware", section: "devices", label: "Devices", words: "devices gpu cpu graphics card driver install missing software videos at once" },
   { tab: "hardware", section: "inuse", label: "In use", words: "in use encoders reservations end" },
@@ -84,7 +90,7 @@ const SEARCH: SearchEntry[] = [
   { tab: "components", words: "components health host resources database cpu memory install server" },
   { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel" },
   { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs" },
-  { tab: "update", words: "update upgrade version release" },
+  { tab: "update", words: "update upgrade version release helper whats new" },
   { tab: "settings", words: "settings preferences site name login message retention quota server" },
   { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
 ];

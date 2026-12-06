@@ -114,9 +114,13 @@ this file by `scripts/changelog-section.sh`.
 
 - **Control Panel pages with several parts use tabs and sections.** Mail
   (Domain, Receiving, Sending, DNS records), Components (Component health,
-  Host resources, Database) and Settings (Preferences, Server configuration)
-  follow Network's layout, a tab strip with sections of label/value rows, in
-  place of tiles and cards, and keep every action they had.
+  Host resources, Database), Settings (Preferences, Server configuration),
+  Storage (Overview, Locations, Usage by account), Profile (Account, Sign-in
+  & security, Sessions, App access) and Users & Groups follow Network's
+  layout, a tab strip with sections of label/value rows, in place of tiles
+  and cards; Shared folders, Update and Appearance use the same sections.
+  Each part opens with a plain-English line on what it is for, and every
+  action, form and confirmation stays.
 - **The root helper accepts RAST's own processes and root.** Besides the `rast`
   uid, a peer must run in `rast.service`'s cgroup
   (`RAST_TERMINAL_PEER_UNIT`, default `rast.service`; empty turns the check

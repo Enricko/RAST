@@ -2914,58 +2914,7 @@ kbd {
   grid-column: 1 / -1;
 }
 
-/* Control Panel → Update: one status card, the release notes, quiet notes. */
-.update-page {
-  display: grid;
-  gap: 14px;
-  max-width: 760px;
-}
-
-.update-status {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 16px 18px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
-}
-
-.update-status-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  color: var(--ok, var(--accent));
-  background: color-mix(in srgb, currentColor 14%, transparent);
-}
-
-.update-status.is-new .update-status-icon,
-.update-status.is-busy .update-status-icon {
-  color: var(--accent);
-}
-
-.update-status-text {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.update-status-text strong {
-  font-size: 15px;
-}
-
-.update-status-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
+/* Control Panel → Update. */
 .update-reload {
   display: flex;
   align-items: center;
@@ -3009,7 +2958,6 @@ kbd {
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
-.update-note,
 .update-last {
   display: flex;
   align-items: center;
@@ -3017,7 +2965,7 @@ kbd {
   flex-wrap: wrap;
 }
 
-.update-note code {
+.update-row-command code {
   padding: 2px 6px;
   border-radius: 6px;
   background: color-mix(in srgb, var(--text) 8%, transparent);
@@ -3234,21 +3182,6 @@ kbd {
   min-width: 0;
 }
 
-.share-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 14px;
-}
-
-.share-card .card-title {
-  font-size: 15px;
-}
-
-.share-card .card-subtitle {
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
 .share-members {
   display: flex;
   flex-wrap: wrap;
@@ -3272,17 +3205,6 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 130px;
-}
-
-.share-description {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-}
-
-.share-foot {
-  margin-top: auto;
-  padding-top: 2px;
 }
 
 .member-editor {
@@ -3690,10 +3612,6 @@ kbd {
     grid-template-columns: 1fr;
   }
 
-  .share-grid {
-    grid-template-columns: 1fr;
-  }
-
   .logs-filters {
     padding: 8px;
   }
@@ -3977,27 +3895,6 @@ kbd {
    Users & Groups (access policy) — semantic tokens only
    ========================================================================== */
 
-.cp-subtabs {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 14px;
-  min-width: 0;
-}
-
-.cp-subtabs-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.cp-subtabs-hint {
-  max-width: 780px;
-  line-height: 1.45;
-}
-
 .users-groups-content {
   min-width: 0;
 }
@@ -4226,10 +4123,6 @@ kbd {
   .checklist {
     grid-template-columns: 1fr;
     max-height: 200px;
-  }
-
-  .cp-subtabs-row {
-    align-items: flex-start;
   }
 
   .groups-table .group-description {

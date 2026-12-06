@@ -25,7 +25,8 @@ import {
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { confirmDialog, errorMessage } from "../../core/ui";
-import { pageIntro, type TabRenderContext } from "./common";
+import type { TabRenderContext } from "./common";
+import { hint } from "./panel";
 
 function setRootTheme(theme: ThemeSetting): void {
   const resolved = resolveTheme(theme);
@@ -67,7 +68,7 @@ function renderLoadError(tab: TabRenderContext, error: unknown, retry: () => voi
     "Retry",
   );
   tab.host.replaceChildren(
-    pageIntro(null, INTRO_TEXT),
+    h("div", { class: "syn-page" }, h("div", { class: "syn-body" }, hint(INTRO_TEXT),
     h(
       "div",
       { class: "banner banner-error", role: "alert" },
@@ -84,6 +85,7 @@ function renderLoadError(tab: TabRenderContext, error: unknown, retry: () => voi
         h("div", { class: "row wrap" }, retryButton),
       ),
     ),
+    )),
   );
   return () => {};
 }
@@ -303,11 +305,12 @@ async function mountAppearance(tab: TabRenderContext, retry: () => void): Promis
   const unsubscribeDirty = sync.registerDirtySource(() => workflow?.isDirty() ?? false);
 
   // ------------------------------------------------------------------- layout
-  const intro = pageIntro(null, INTRO_TEXT);
+  const intro = hint(INTRO_TEXT);
 
   const saveHost = workflow.el;
   saveHost.classList.add("appearance-save-bar");
-  host.append(intro, conflictHost, saveHost, editor.el);
+  editor.el.classList.add("syn-appearance");
+  host.append(h("div", { class: "syn-page" }, h("div", { class: "syn-body" }, intro, conflictHost, saveHost, editor.el)));
 
   const cleanup = (): void => {
     stopDialog();
