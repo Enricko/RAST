@@ -322,6 +322,9 @@ pub struct Hardware {
     sampling: std::sync::OnceLock<lease_service::Sampling>,
     /// Refusals already in the activity log this minute.
     refusals: Mutex<lease_service::Refusals>,
+    /// A fixture root that later inventory reads use instead of `root`
+    /// (tests that start a whole server; see [`Hardware::read_root_for_tests`]).
+    test_root: std::sync::OnceLock<PathBuf>,
 }
 
 impl Hardware {
@@ -353,7 +356,15 @@ impl Hardware {
             leases: Arc::new(leases::Leases::new()),
             sampling: std::sync::OnceLock::new(),
             refusals: Mutex::default(),
+            test_root: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Makes later inventory reads (a Rescan) read this fixture root, so a
+    /// test's devices stay whatever the machine running it has.
+    #[doc(hidden)]
+    pub fn read_root_for_tests(&self, root: PathBuf) {
+        let _ = self.test_root.set(root);
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -371,7 +382,11 @@ impl Hardware {
 
     /// Reads the inventory (milliseconds, off the async threads).
     async fn read_inventory(&self) -> Arc<Inventory> {
-        let root = self.root.clone();
+        let root = self
+            .test_root
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.root.clone());
         let memory = self.memory;
         let read = tokio::task::spawn_blocking(move || {
             Inventory::read(&root, memory.unwrap_or_else(Memory::system))

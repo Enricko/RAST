@@ -8294,6 +8294,8 @@ fn seed_hardware(server: &TestServer) -> String {
     }))
     .expect("probe answer");
     server.state.hardware.seed_for_tests(inventory, answer);
+    // A Rescan reads the same fixture, whatever GPUs the test machine has.
+    server.state.hardware.read_root_for_tests(root.clone());
     address
 }
 
