@@ -617,7 +617,7 @@ pub struct GpuTask {
     power_reader: PowerReader,
     read_timeout: Duration,
     /// The power-state read of an earlier tick that has not returned.
-    power_pending: Option<JoinHandle<Vec<PowerState>>>,
+    power_pending: Option<JoinHandle<HashMap<String, PowerState>>>,
     helper: HelperState,
     watches: HashMap<String, Watch>,
     pending: HashMap<String, JoinHandle<GpuReading>>,
@@ -695,26 +695,30 @@ impl GpuTask {
     async fn read_power_states(
         &mut self,
         wanted: Vec<(String, Vendor)>,
-    ) -> Vec<(RuntimePm, Option<Rtd3>)> {
+    ) -> HashMap<String, PowerState> {
         if let Some(handle) = &self.power_pending {
             if !handle.is_finished() {
-                return Vec::new();
+                return HashMap::new();
             }
             let handle = self.power_pending.take().expect("present");
             return handle.await.unwrap_or_default();
         }
         let (root, reader) = (self.root.clone(), self.power_reader.clone());
         let mut handle = tokio::task::spawn_blocking(move || {
+            // Keyed by address: a late answer may meet a changed GPU list.
             wanted
-                .iter()
-                .map(|(address, vendor)| reader(&root, address, *vendor))
-                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(address, vendor)| {
+                    let state = reader(&root, &address, vendor);
+                    (address, state)
+                })
+                .collect::<HashMap<_, _>>()
         });
         match tokio::time::timeout(self.read_timeout, &mut handle).await {
             Ok(done) => done.unwrap_or_default(),
             Err(_) => {
                 self.power_pending = Some(handle);
-                Vec::new()
+                HashMap::new()
             }
         }
     }
@@ -759,7 +763,7 @@ impl GpuTask {
         let pmu_gpus = self.intel_pmus(inventory).clone();
 
         // The power state of every GPU: reads that wake nothing.
-        let power: Vec<(RuntimePm, Option<Rtd3>)> = {
+        let power: HashMap<String, PowerState> = {
             let wanted: Vec<(String, Vendor)> = panel
                 .iter()
                 .map(|c| (c.gpu.pci_address.clone(), c.vendor))
@@ -788,9 +792,9 @@ impl GpuTask {
         };
 
         let mut views = Vec::new();
-        for (index, c) in panel.iter().enumerate() {
+        for c in panel.iter() {
             let address = c.gpu.pci_address.as_str();
-            let (pm, rtd3) = power.get(index).copied().unwrap_or((unknown, None));
+            let (pm, rtd3) = power.get(address).copied().unwrap_or((unknown, None));
             let _ = rtd3;
             let label = short_label(c.gpu.name.as_deref(), c.vendor);
             let mut view = GpuView::new(c.id.clone(), address, c.vendor, label);
