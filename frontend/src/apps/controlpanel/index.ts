@@ -1,5 +1,6 @@
 // Control Panel: profile, appearance, users, shared folders, storage, mail,
-// components, network, security (with its Certificate tab), update, settings.
+// hardware, components, network, security (with its Certificate tab), update,
+// settings.
 // The sidebar groups the pages (Personal, File Sharing, Connectivity, System;
 // a group folds away and stays folded) under a search box that finds pages
 // and the tabs inside them ("iptables", "2fa", "dns"). Every value comes from
@@ -12,6 +13,7 @@ import { errorMessage } from "../../core/ui";
 import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
+import { renderHardwareTab } from "./hardware";
 import { renderMailTab } from "./mail";
 import { renderProfileTab } from "./profile";
 import { renderNetworkTab } from "./network";
@@ -42,7 +44,7 @@ const GROUPS: NavGroup[] = [
   { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
   { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
   { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
-  { id: "system", label: "System", tabs: ["storage", "components", "update", "settings"] },
+  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "update", "settings"] },
 ];
 
 interface SearchEntry {
@@ -72,6 +74,9 @@ const SEARCH: SearchEntry[] = [
   { tab: "security", section: "advanced", label: "Advanced", words: "spectre meltdown cpu microcode mitigations" },
   { tab: "mail", words: "mail email smtp imap dkim spf dmarc dns domain addresses" },
   { tab: "storage", words: "storage disk space volume capacity quota usage" },
+  { tab: "hardware", words: "hardware gpu graphics video encoder nvenc vaapi v4l2 codec h264 hevc av1 devices rescan" },
+  { tab: "hardware", section: "inuse", label: "In use", words: "in use encoders leases end" },
+  { tab: "hardware", section: "apps", label: "Apps", words: "apps allowed permission grant devices gpu cpu" },
   { tab: "components", words: "components health host resources database cpu memory install server" },
   { tab: "update", words: "update upgrade version release" },
   { tab: "settings", words: "settings configuration preferences server" },
@@ -96,6 +101,7 @@ const TABS: TabDefinition[] = [
   { id: "storage", label: "Storage", icon: "disk", adminOnly: false, render: renderStorageTab },
   { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
   { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },
+  { id: "hardware", label: "Hardware", icon: "gpu", adminOnly: true, render: renderHardwareTab },
   { id: "network", label: "Network", icon: "network", adminOnly: true, render: renderNetworkTab },
   { id: "security", label: "Security", icon: "shield", adminOnly: true, render: renderSecurityTab },
   { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
@@ -381,6 +387,8 @@ function tabDescription(tabId: string, isAdmin: boolean): string {
       return "Server name, gateway, DNS, network interfaces and routes";
     case "security":
       return "Sign-in protection, firewall, iptables, fail2ban, auto block and SSL certificates";
+    case "hardware":
+      return "Video encoders, who uses them and which apps may";
     case "update":
       return "RAST version and updates";
     case "settings":

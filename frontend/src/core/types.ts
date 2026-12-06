@@ -699,3 +699,110 @@ export interface ShareInput {
   description?: string;
   members?: Array<{ userId: number; perms: ShareMember["perms"] }>;
 }
+
+// ---- Hardware (Control Panel → Hardware; docs/BROWSER-DESIGN.md §17.3) ----
+
+export type HardwareCodec = "h264" | "hevc" | "av1";
+export type HardwareApi = "nvenc" | "vaapi" | "v4l2" | "software";
+export type HardwareKind = "gpu" | "v4l2" | "cpu";
+
+/** A device as `GET /api/hardware/leases` lists it. */
+export interface HardwareDevice {
+  /** The PCI address of a GPU, the node name, or `cpu`. */
+  key: string;
+  /** What packages call it: `gpu0`, `video11`, `cpu`. */
+  id: string;
+  kind: HardwareKind;
+  vendor: string | null;
+  label: string;
+  apis: string[];
+  codecs: string[];
+  available: boolean;
+  /** Why it encodes nothing. */
+  message: string | null;
+  state: GpuState | null;
+  encoderPercent: number | null;
+  slots: number;
+  slotsDefault: number;
+  used: number;
+  apps: number;
+}
+
+export interface HardwareLease {
+  leaseId: string;
+  app: { id: string; name: string };
+  user: { id: number; username: string; displayName: string };
+  kind: string;
+  codec: string;
+  width: number;
+  height: number;
+  fps: number;
+  api: string;
+  element: string;
+  /** The device's key. */
+  device: string;
+  slots: number;
+  startedAt: number;
+}
+
+export interface HardwareLeases {
+  revision: number;
+  devices: HardwareDevice[];
+  leases: HardwareLease[];
+}
+
+export interface HardwareGrantDevice {
+  key: string;
+  id: string;
+  kind: HardwareKind;
+  label: string;
+  present: boolean;
+}
+
+export interface HardwareGrantApp {
+  appId: string;
+  packageId: string;
+  name: string;
+  running: boolean;
+  /** Keys of the devices the app may use. */
+  devices: string[];
+  leases: number;
+}
+
+export interface HardwareGrants {
+  devices: HardwareGrantDevice[];
+  apps: HardwareGrantApp[];
+}
+
+/** One test encode of the probe (`video[]` of `GET /api/hardware`). */
+export interface HardwareVideoRow {
+  device: string;
+  pciAddress: string | null;
+  api: string;
+  codec: string;
+  direction: string;
+  element: string | null;
+  confirmed: boolean;
+  kept: boolean;
+  failure: string | null;
+  error: string | null;
+  hint: string | null;
+}
+
+/** The parts of `GET /api/hardware` the Hardware page reads. */
+export interface HardwareReport {
+  scannedAt: number | null;
+  scanning: boolean;
+  gpus: Array<{
+    pciAddress: string;
+    name: string | null;
+    vendor: string;
+    driver: string | null;
+    renderNode: string | null;
+    available: boolean;
+    problem: string | null;
+    nvidiaDriver: string | null;
+  }>;
+  video: HardwareVideoRow[];
+  probe: { state: string; message: string | null; skipping: string[]; kept: number };
+}
