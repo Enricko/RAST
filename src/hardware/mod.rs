@@ -31,6 +31,7 @@ pub mod disks;
 pub mod gpu;
 pub mod grants;
 pub mod inspect;
+pub mod lease_service;
 pub mod leases;
 pub mod metrics;
 pub mod metrics_unit;
@@ -286,6 +287,12 @@ pub struct Hardware {
     /// The helper to ask; the configured socket when `None`.
     client: Option<TerminalClient>,
     shared: Mutex<Shared>,
+    /// The video-encode leases apps hold (see [`lease_service`]).
+    leases: leases::SharedLeases,
+    /// The GPU sampler the broker reads; set once at start.
+    sampling: std::sync::OnceLock<lease_service::Sampling>,
+    /// Refusals already in the activity log this minute.
+    refusals: Mutex<lease_service::Refusals>,
 }
 
 impl Hardware {
@@ -313,6 +320,9 @@ impl Hardware {
                 scanned_at: None,
                 cache: None,
             }),
+            leases: Arc::new(leases::Leases::new()),
+            sampling: std::sync::OnceLock::new(),
+            refusals: Mutex::default(),
         }
     }
 
@@ -341,6 +351,8 @@ impl Hardware {
             Inventory::read(std::path::Path::new("/nonexistent"), Memory::default())
         }));
         self.lock().inventory = Some(inventory.clone());
+        // Leases on a device that left end at once.
+        self.sweep_devices().await;
         inventory
     }
 
@@ -396,6 +408,8 @@ impl Hardware {
             shared.scanned_at = Some(crate::db::now_ms());
             shared.scanning = false;
         }
+        // A device that confirms its codec no more ends its leases.
+        self.sweep_devices().await;
         tracing::info!(
             state = %state,
             from_cache,
@@ -535,9 +549,12 @@ impl Hardware {
 /// later, in the background (`rast serve` only: tests that build an
 /// `AppState` start no probe).
 pub fn spawn(state: crate::state::AppState) {
+    lease_service::spawn(state.clone());
     let hardware = state.hardware.clone();
     tokio::spawn(async move {
         hardware.refresh_inventory().await;
+        // A stored probe that fits serves leases from the first second.
+        hardware.adopt_cached_probe().await;
         tokio::time::sleep(START_DELAY).await;
         hardware.scan(false).await;
     });

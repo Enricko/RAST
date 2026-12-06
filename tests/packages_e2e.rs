@@ -1363,3 +1363,86 @@ async fn installs_the_database_lost_are_recorded_again_from_their_files() {
         .await;
     assert_eq!(server.audit("package.recover").await.len(), 1);
 }
+
+/// Uninstalling an app package takes its hardware grants back, ends its
+/// leases (`revoked`) and records `hardware.revoke` under the account that
+/// uninstalled it (docs/BROWSER-DESIGN.md §17.7).
+#[tokio::test]
+async fn uninstall_removes_the_apps_hardware_grants() {
+    let server = Server::start().await;
+    let admin = server.login("admin", Role::Admin).await;
+    let mut raw = version("1.0.0", None);
+    raw["id"] = "hwapp".into();
+    raw["type"] = "app".into();
+    raw["name"] = "Hardware App".into();
+    raw.as_object_mut().unwrap().remove("runtime");
+    raw["app"] = json!({
+        "id": "mail",
+        "window": {"entry": "index.js", "sdk": 1},
+        "server": {"executable": "bin/hwapp", "hostApi": 1, "apiPrefix": "/api/hwapp", "eventPrefix": "hwapp."}
+    });
+    let m = manifest::parse(&serde_json::to_vec(&raw).unwrap()).expect("app manifest");
+    let root = server.state.packages.layout.version_dir("hwapp", "1.0.0");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let target = server.state.packages.host.target.clone();
+    store::record_install(
+        &server.state.db,
+        store::NewVersion {
+            manifest: &m,
+            source: "official",
+            source_repo: None,
+            target: &target,
+            artifact_url: &m.artifacts[0].url,
+            artifact_sha256: &m.artifacts[0].sha256,
+            release_tag: None,
+            install_path: &root.display().to_string(),
+            size_bytes: 10,
+            check_output: "",
+            installed_by: "admin",
+            installed_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let db = &server.state.db;
+    for key in ["cpu", "video11"] {
+        rast::hardware::grants::allow(db, "mail", "hwapp", key, None)
+            .await
+            .unwrap();
+    }
+    // Another app's grant stays.
+    rast::hardware::grants::allow(db, "agent", "ai-agent", "cpu", None)
+        .await
+        .unwrap();
+    let mut events = server.state.events.subscribe();
+
+    let (status, body) = server
+        .request("DELETE", "/api/packages/hwapp?confirm=hwapp", None, admin)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(rast::hardware::grants::devices_for(db, "mail", "hwapp")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        rast::hardware::grants::devices_for(db, "agent", "ai-agent")
+            .await
+            .unwrap(),
+        ["cpu"]
+    );
+    let revoke: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT username, object_id, detail FROM audit_logs WHERE action = 'hardware.revoke'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(revoke.len(), 1, "{revoke:?}");
+    assert_eq!(revoke[0].0, "admin");
+    assert_eq!(revoke[0].1, "mail");
+    let mut grants_event = false;
+    while let Ok(event) = events.try_recv() {
+        grants_event |= event.kind == "hardware.grants" && event.data["appId"] == "mail";
+    }
+    assert!(grants_event, "hardware.grants is published");
+}

@@ -108,6 +108,9 @@ pub struct PackageManager {
     profile: RwLock<std::path::PathBuf>,
     busy: Arc<Mutex<HashSet<String>>>,
     check_lock: tokio::sync::Mutex<()>,
+    /// Revokes an uninstalled app's hardware grants and leases; set once by
+    /// `AppState::new`.
+    hardware: std::sync::OnceLock<Arc<crate::hardware::Hardware>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -376,11 +379,17 @@ impl PackageManager {
             profile: RwLock::new(std::path::PathBuf::from(shell::PROFILE_SCRIPT)),
             busy: Arc::new(Mutex::new(HashSet::new())),
             check_lock: tokio::sync::Mutex::new(()),
+            hardware: std::sync::OnceLock::new(),
             config,
             db,
             events,
             jobs,
         })
+    }
+
+    /// Lets an uninstall revoke the app's hardware grants and leases.
+    pub fn attach_hardware(&self, hardware: Arc<crate::hardware::Hardware>) {
+        let _ = self.hardware.set(hardware);
     }
 
     /// Shims of imported packages that an older RAST put among the official
@@ -2392,6 +2401,13 @@ impl PackageManager {
             return Err(AppError::conflict(message));
         }
         let versions = store::versions(&self.db, Some(id)).await?;
+        // The apps this package ran: their hardware grants go with it.
+        let mut app_ids: Vec<String> = versions
+            .iter()
+            .filter_map(|v| v.manifest.app.as_ref().map(|a| a.id.clone()))
+            .collect();
+        app_ids.sort();
+        app_ids.dedup();
         let default = row.default_version.clone();
         // The default goes last: until then its commands keep working.
         let mut order: Vec<_> = versions.iter().collect();
@@ -2467,6 +2483,13 @@ impl PackageManager {
             )),
         )
         .await;
+        // No version is left: grants and leases of its apps end with it, so a
+        // reinstall starts with none (`docs/BROWSER-DESIGN.md` §17.7).
+        if let Some(hardware) = self.hardware.get() {
+            for app_id in &app_ids {
+                hardware.revoke_app(app_id, user).await;
+            }
+        }
         self.events.publish(
             "package.changed",
             json!({"packageId": id, "reason": "uninstalled"}),

@@ -413,6 +413,8 @@ impl GpuHistory {
 #[derive(Default)]
 struct Cache {
     gpus: Vec<GpuView>,
+    /// When `store` last ran.
+    stored: Option<Instant>,
     history: GpuHistory,
 }
 
@@ -438,6 +440,12 @@ impl GpuSampler {
         let mut cache = self.lock();
         cache.history.push(&views, ts);
         cache.gpus = views;
+        cache.stored = Some(Instant::now());
+    }
+
+    /// How long ago the views were stored; `None` before the first store.
+    pub fn age(&self) -> Option<Duration> {
+        self.lock().stored.map(|at| at.elapsed())
     }
 
     pub fn gpus(&self) -> Vec<GpuView> {
