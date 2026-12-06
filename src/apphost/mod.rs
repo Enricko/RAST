@@ -1152,6 +1152,15 @@ pub(crate) mod fake {
                 .map(|a| a["do"].as_str().unwrap_or("?").to_string())
                 .collect()
         }
+
+        /// [`Self::actions`] without the supervisor's `status` polls, which
+        /// come every [`POLL`] and so land anywhere in a slow run.
+        pub fn lifecycle(&self) -> Vec<String> {
+            self.actions()
+                .into_iter()
+                .filter(|a| a != "status")
+                .collect()
+        }
     }
 
     fn answer(script: &Mutex<Script>, request: &Value) -> Value {
@@ -1342,7 +1351,7 @@ mod tests {
 
         eventually("running", || app.status().state == "running").await;
         assert_eq!(app.status().pid, Some(4242));
-        assert_eq!(helper.actions(), ["prepare", "start"], "in this order");
+        assert_eq!(helper.lifecycle(), ["prepare", "start"], "in this order");
         {
             let script = helper.script();
             let start = &script.seen[1];
@@ -1369,7 +1378,7 @@ mod tests {
         assert!(saw_running);
 
         stopped(&app, task).await;
-        assert_eq!(helper.actions(), ["prepare", "start", "stop"]);
+        assert_eq!(helper.lifecycle(), ["prepare", "start", "stop"]);
         assert!(!app.host_socket().exists());
     }
 
