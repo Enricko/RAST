@@ -1,0 +1,1572 @@
+//! WebSocket pass-through to an app's server (host API 12;
+//! `docs/BROWSER-DESIGN.md` §17.3 and §17.9).
+//!
+//! An app lists exact paths below its `apiPrefix` in its signed manifest
+//! (`app.server.webSockets`). A WebSocket upgrade to one of them is handled
+//! here; every other request, upgrades to other paths included, goes through
+//! the plain proxy (`proxy::send`), which drops `Upgrade` and `Connection`.
+//!
+//! Before the upgrade, RAST has run the sign-in and access layers of every
+//! `/api/` route and [`super::proxy::may_open`]; [`open`] adds the
+//! same-origin `Origin` check (as for terminals), "no query string", "the
+//! server runs" and the socket limits. After it:
+//!
+//! 1. the page sends `{"type":"rast.start","csrf":"…"}` within 10 s; RAST
+//!    verifies the token against the session and keeps the message;
+//! 2. RAST connects to `app.sock` (the socket's owner is checked before a
+//!    byte is written), sends the upgrade with `Host: rast-app` and the
+//!    `X-Rast-*` identity headers, and takes 101 within 10 s;
+//! 3. RAST sends `{"type":"rast.ready"}` and passes messages both ways
+//!    unchanged (1 MiB from the page, 8 MiB from the app, at most 16 in
+//!    flight each way), pings both sides every 30 s and closes after 90 s
+//!    without an answer;
+//! 4. every 60 s, and at once on `session.changed`, `user.changed`,
+//!    `access.changed` and `package.changed`, the session and the account's
+//!    access to the app are checked: 4401 (session gone) or 4403 (access
+//!    lost), toward the page and the app alike.
+//!
+//! Messages, addresses and query strings are never logged.
+
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{
+        ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
+        FromRequestParts, Request,
+    },
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures::{Sink, SinkExt, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
+use tokio_tungstenite::{
+    client_async_with_config,
+    tungstenite::{
+        self,
+        client::IntoClientRequest,
+        protocol::{frame::coding::CloseCode, frame::CloseFrame as AppCloseFrame, WebSocketConfig},
+        Bytes, Message as AppMessage,
+    },
+    WebSocketStream,
+};
+
+use super::{proxy, App};
+use crate::{
+    api::terminal::same_origin,
+    auth::{csrf, AuthUser, Role},
+    db,
+    error::AppError,
+    state::AppState,
+};
+
+/// The page's first message comes within this time.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// The app's server takes the connection and answers 101 within this time.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest message from the page, and from the app.
+const FROM_PAGE_MAX: usize = 1024 * 1024;
+const FROM_APP_MAX: usize = 8 * 1024 * 1024;
+/// Messages in flight in each direction.
+const IN_FLIGHT: usize = 16;
+/// Both sides are pinged this often (Cloudflare Tunnel closes idle sockets)
+/// and closed after [`DEAD_AFTER`] without a frame.
+const PING_EVERY: Duration = Duration::from_secs(30);
+const DEAD_AFTER: Duration = Duration::from_secs(90);
+/// The session and the account's access are checked this often.
+const RECHECK_EVERY: Duration = Duration::from_secs(60);
+/// How long a closing socket may take to finish its closing handshake.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// Open sockets for one account and app, and for one app.
+const PER_ACCOUNT: usize = 8;
+const PER_APP: usize = 64;
+
+/// Events after which the session and the access are checked at once.
+const RECHECK_KINDS: &[&str] = &[
+    "session.changed",
+    "user.changed",
+    "access.changed",
+    "package.changed",
+];
+
+const SESSION_ENDED: (u16, &str) = (4401, "session ended");
+const ACCESS_LOST: (u16, &str) = (4403, "access removed");
+const APP_RESTARTED: (u16, &str) = (1011, "the app was restarted");
+
+#[cfg(test)]
+static START_TIMEOUT_MS_FOR_TESTS: AtomicU64 = AtomicU64::new(10_000);
+
+fn start_timeout() -> Duration {
+    #[cfg(test)]
+    return Duration::from_millis(START_TIMEOUT_MS_FOR_TESTS.load(Ordering::SeqCst));
+    #[cfg(not(test))]
+    START_TIMEOUT
+}
+
+// ---- socket counts ----------------------------------------------------------
+
+/// The WebSockets an app has open through the pass-through.
+#[derive(Default)]
+pub struct Sockets {
+    counts: Mutex<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    total: usize,
+    per_account: HashMap<i64, usize>,
+}
+
+/// One open socket in an app's count; the count goes down when it drops.
+struct SocketGuard {
+    app: Arc<App>,
+    account: i64,
+}
+
+impl SocketGuard {
+    fn take(app: &Arc<App>, account: i64) -> Option<Self> {
+        app.sockets
+            .take(account, PER_ACCOUNT, PER_APP)
+            .then(|| Self {
+                app: app.clone(),
+                account,
+            })
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.app.sockets.release(self.account);
+    }
+}
+
+impl Sockets {
+    /// Count one more socket for `account` unless a limit is reached.
+    fn take(&self, account: i64, per_account: usize, per_app: usize) -> bool {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = counts.per_account.get(&account).copied().unwrap_or(0);
+        if mine >= per_account || counts.total >= per_app {
+            return false;
+        }
+        counts.per_account.insert(account, mine + 1);
+        counts.total += 1;
+        true
+    }
+
+    fn release(&self, account: i64) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mine) = counts.per_account.get_mut(&account) {
+            *mine -= 1;
+            if *mine == 0 {
+                counts.per_account.remove(&account);
+            }
+            counts.total = counts.total.saturating_sub(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn open(&self) -> usize {
+        self.counts.lock().unwrap().total
+    }
+}
+
+// ---- before the upgrade -------------------------------------------------------
+
+/// Whether `request` is a WebSocket upgrade for one of the paths the app's
+/// signed manifest lists in `webSockets`.
+pub(super) fn is_pass_through(app: &App, request: &Request) -> bool {
+    let declared = app
+        .spec
+        .server
+        .as_ref()
+        .and_then(|server| server.web_sockets.as_ref())
+        .is_some_and(|paths| paths.iter().any(|p| p == request.uri().path()));
+    declared
+        && request.method() == axum::http::Method::GET
+        && has_token(request.headers(), header::UPGRADE, "websocket")
+        && request.headers().contains_key(header::SEC_WEBSOCKET_KEY)
+}
+
+/// Whether a comma separated header holds `token` (ignoring case).
+fn has_token(headers: &HeaderMap, name: header::HeaderName, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case(token))
+}
+
+/// The checks that come before the upgrade, then the upgrade itself.
+pub(super) async fn open(
+    state: &AppState,
+    app: &Arc<App>,
+    user: &AuthUser,
+    ip: IpAddr,
+    request: Request,
+) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    if !same_origin(&parts.headers, &state.config) {
+        return AppError::Forbidden("WebSockets open only from the RAST page itself")
+            .into_response();
+    }
+    if parts.uri.query().is_some() {
+        return AppError::bad_request("a WebSocket address takes no query string").into_response();
+    }
+    if app.status().state != "running" {
+        return AppError::unavailable(format!(
+            "{} is not running; try again in a moment",
+            app.name
+        ))
+        .into_response();
+    }
+    let Some(guard) = SocketGuard::take(app, user.id) else {
+        return too_many_sockets();
+    };
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, state).await {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let ctx = Ctx {
+        state: state.clone(),
+        app: app.clone(),
+        user: user.clone(),
+        ip,
+        path: parts.uri.path().to_string(),
+    };
+    upgrade
+        .max_message_size(FROM_PAGE_MAX)
+        .max_frame_size(FROM_PAGE_MAX)
+        .on_upgrade(move |socket| run(socket, ctx, guard))
+}
+
+fn too_many_sockets() -> Response {
+    let mut response = Json(json!({
+        "error": {
+            "code": "too_many_sockets",
+            "message": "too many connections are open to this app; close one and try again",
+        }
+    }))
+    .into_response();
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+// ---- after the upgrade --------------------------------------------------------
+
+struct Ctx {
+    state: AppState,
+    app: Arc<App>,
+    user: AuthUser,
+    ip: IpAddr,
+    /// The declared path (it has no query string).
+    path: String,
+}
+
+/// Why a socket is refused before it is ready: the `rast.error` the page
+/// reads, and the close code.
+struct Refusal {
+    close: u16,
+    code: &'static str,
+    message: &'static str,
+}
+
+const NO_START: Refusal = Refusal {
+    close: 4408,
+    code: "start_timeout",
+    message: "The connection did not start in time. Reload the page.",
+};
+const BAD_START: Refusal = Refusal {
+    close: 4403,
+    code: "bad_start",
+    message: "The connection did not start correctly. Reload the page.",
+};
+const BAD_CSRF: Refusal = Refusal {
+    close: 4403,
+    code: "forbidden",
+    message: "Your session could not be verified. Reload the page.",
+};
+const UNREACHABLE: Refusal = Refusal {
+    close: 1011,
+    code: "unavailable",
+    message: "The app did not take the connection. Try again in a moment.",
+};
+const TOO_BIG: Refusal = Refusal {
+    close: 1009,
+    code: "too_big",
+    message: "The message is larger than the limit.",
+};
+
+async fn run(mut page: WebSocket, ctx: Ctx, guard: SocketGuard) {
+    let _guard = guard;
+    let started = Instant::now();
+    // Subscribed before anything else, so no change is missed.
+    let events = ctx.state.events.subscribe();
+    let code = match prepare(&mut page, &ctx).await {
+        Ok(app_socket) => relay(page, app_socket, &ctx, events).await,
+        Err(refusal) => {
+            let error = json!({
+                "type": "rast.error", "code": refusal.code, "message": refusal.message
+            });
+            let _ = page.send(Message::Text(error.to_string().into())).await;
+            let _ = page.send(close_message(refusal.close, "")).await;
+            refusal.close
+        }
+    };
+    tracing::info!(
+        app = %ctx.app.app_id,
+        account = ctx.user.id,
+        code,
+        seconds = started.elapsed().as_secs(),
+        "web socket closed"
+    );
+}
+
+/// The start message, the connection to the app and `rast.ready`.
+async fn prepare(page: &mut WebSocket, ctx: &Ctx) -> Result<WebSocketStream<UnixStream>, Refusal> {
+    let first = tokio::time::timeout(start_timeout(), async {
+        loop {
+            match page.recv().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await;
+    let text = match first {
+        Err(_) => return Err(NO_START),
+        Ok(Some(Ok(Message::Text(text)))) => text,
+        Ok(Some(Err(error))) if is_too_big(&error) => return Err(TOO_BIG),
+        Ok(_) => return Err(BAD_START),
+    };
+    let Some(token) = parse_start(text.as_str()) else {
+        return Err(BAD_START);
+    };
+    if !csrf::verify_token(&token, &ctx.state.secrets, &ctx.user.session_id) {
+        return Err(BAD_CSRF);
+    }
+    let app_socket = match tokio::time::timeout(CONNECT_TIMEOUT, connect_app(ctx)).await {
+        Ok(Ok(socket)) => socket,
+        _ => return Err(UNREACHABLE),
+    };
+    // A change during the connecting ends the socket before it is ready.
+    if let Some((close, _)) = check(ctx).await {
+        return Err(Refusal {
+            close,
+            code: if close == 4401 {
+                "unauthorized"
+            } else {
+                "forbidden"
+            },
+            message: "You can no longer use this connection.",
+        });
+    }
+    if page
+        .send(Message::Text(r#"{"type":"rast.ready"}"#.into()))
+        .await
+        .is_err()
+    {
+        return Err(Refusal {
+            close: 1006,
+            code: "gone",
+            message: "",
+        });
+    }
+    Ok(app_socket)
+}
+
+/// The page's first message: `{"type":"rast.start","csrf":"…"}`, nothing
+/// else. The token it carries.
+fn parse_start(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Start {
+        #[serde(rename = "type")]
+        kind: String,
+        csrf: String,
+    }
+    let start: Start = serde_json::from_str(text).ok()?;
+    (start.kind == "rast.start").then_some(start.csrf)
+}
+
+/// The upgrade to the app, as the app sees it: `GET <declared path>` with
+/// `Host: rast-app` and RAST's identity headers, and none of the browser's
+/// cookies, credentials, `Origin` or `X-Rast-*`.
+async fn connect_app(ctx: &Ctx) -> Result<WebSocketStream<UnixStream>, ()> {
+    let stream = proxy::connect(&ctx.app).await.map_err(|_| ())?;
+    let mut request = format!("ws://rast-app{}", ctx.path)
+        .into_client_request()
+        .map_err(|_| ())?;
+    proxy::insert_identity(
+        request.headers_mut(),
+        &ctx.app,
+        &ctx.user,
+        &ctx.ip.to_string(),
+    );
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(FROM_APP_MAX))
+        .max_frame_size(Some(FROM_APP_MAX));
+    client_async_with_config(request, stream, Some(config))
+        .await
+        .map(|(socket, _response)| socket)
+        .map_err(|_| ())
+}
+
+/// The session is still valid and the account still opens the app: `None`,
+/// or the close code and reason. A database error ends nothing.
+async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
+    let row = sqlx::query_as::<_, (String, String, String, i64)>(
+        "SELECT u.username, u.display_name, u.role, u.quota_bytes
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND u.active = 1",
+    )
+    .bind(&ctx.user.session_id)
+    .bind(ctx.user.id)
+    .bind(db::now_ms())
+    .fetch_optional(&ctx.state.db)
+    .await;
+    let (username, display_name, role, quota_bytes) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return Some(SESSION_ENDED),
+        Err(_) => return None,
+    };
+    // The role may have changed since the socket opened.
+    let current = AuthUser {
+        id: ctx.user.id,
+        username,
+        display_name,
+        role: Role::parse(&role).unwrap_or(Role::User),
+        session_id: ctx.user.session_id.clone(),
+        quota_bytes,
+        must_change_password: ctx.user.must_change_password,
+    };
+    if let Ok(false) = proxy::may_open(&ctx.state, &current, &ctx.app).await {
+        return Some(ACCESS_LOST);
+    }
+    let same = ctx
+        .state
+        .apps
+        .get(&ctx.app.app_id)
+        .is_some_and(|now| Arc::ptr_eq(&now, &ctx.app));
+    (!same).then_some(APP_RESTARTED)
+}
+
+// ---- frames and queues ---------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Page,
+    App,
+}
+
+type Close = Option<(u16, String)>;
+
+/// What a side's writer sends.
+enum Out {
+    Text(Bytes),
+    Binary(Bytes),
+    Ping,
+    Close(Close),
+}
+
+/// What a side's reader saw.
+enum In {
+    Data(Out),
+    Alive,
+    Close(Close),
+    TooBig,
+    End,
+}
+
+/// What a reader tells the controller (once).
+enum Note {
+    Closed(Side, Close),
+    TooBig,
+    End(Side),
+}
+
+/// Close codes that may travel on the wire (RFC 6455 §7.4).
+fn forwardable(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
+fn close_message(code: u16, reason: &str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+fn is_too_big(error: &axum::Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<tungstenite::Error>())
+        .is_some_and(|error| matches!(error, tungstenite::Error::Capacity(_)))
+}
+
+fn from_page(item: Result<Message, axum::Error>) -> In {
+    match item {
+        Ok(Message::Text(text)) => In::Data(Out::Text(text.into())),
+        Ok(Message::Binary(bytes)) => In::Data(Out::Binary(bytes)),
+        Ok(Message::Close(frame)) => In::Close(frame.map(|f| (f.code, f.reason.to_string()))),
+        Ok(Message::Ping(_) | Message::Pong(_)) => In::Alive,
+        Err(error) if is_too_big(&error) => In::TooBig,
+        Err(_) => In::End,
+    }
+}
+
+fn from_app(item: Result<AppMessage, tungstenite::Error>) -> In {
+    match item {
+        Ok(AppMessage::Text(text)) => In::Data(Out::Text(text.into())),
+        Ok(AppMessage::Binary(bytes)) => In::Data(Out::Binary(bytes)),
+        Ok(AppMessage::Close(frame)) => {
+            In::Close(frame.map(|f| (u16::from(f.code), f.reason.to_string())))
+        }
+        Ok(_) => In::Alive,
+        Err(tungstenite::Error::Capacity(_)) => In::TooBig,
+        Err(_) => In::End,
+    }
+}
+
+fn to_page(out: Out) -> Message {
+    match out {
+        Out::Text(bytes) => {
+            Message::Text(Utf8Bytes::try_from(bytes).unwrap_or_else(|_| Utf8Bytes::from("")))
+        }
+        Out::Binary(bytes) => Message::Binary(bytes),
+        Out::Ping => Message::Ping(Bytes::new()),
+        Out::Close(Some((code, reason))) => close_message(code, &reason),
+        Out::Close(None) => Message::Close(None),
+    }
+}
+
+fn to_app(out: Out) -> AppMessage {
+    match out {
+        Out::Text(bytes) => AppMessage::Text(
+            tungstenite::Utf8Bytes::try_from(bytes)
+                .unwrap_or_else(|_| tungstenite::Utf8Bytes::from("")),
+        ),
+        Out::Binary(bytes) => AppMessage::Binary(bytes),
+        Out::Ping => AppMessage::Ping(Bytes::new()),
+        Out::Close(Some((code, reason))) => AppMessage::Close(Some(AppCloseFrame {
+            code: CloseCode::from(code),
+            reason: reason.into(),
+        })),
+        Out::Close(None) => AppMessage::Close(None),
+    }
+}
+
+/// Reads one side until it ends. Messages go to the other side's queue (a
+/// full queue holds the reading back, which slows the sender). A close frame
+/// is reported, then reading goes on so the library can answer it.
+async fn read_side<S, M, E>(
+    mut stream: S,
+    side: Side,
+    to: mpsc::Sender<Out>,
+    notes: mpsc::UnboundedSender<Note>,
+    seen: Arc<AtomicU64>,
+    since: Instant,
+    convert: fn(Result<M, E>) -> In,
+) where
+    S: Stream<Item = Result<M, E>> + Unpin,
+{
+    let other = match side {
+        Side::Page => Side::App,
+        Side::App => Side::Page,
+    };
+    let mut noted = false;
+    let mut forwarding = true;
+    while let Some(item) = stream.next().await {
+        seen.store(since.elapsed().as_millis() as u64, Ordering::Relaxed);
+        match convert(item) {
+            In::Alive => {}
+            In::Data(out) => {
+                if forwarding && to.send(out).await.is_err() {
+                    forwarding = false;
+                    if !noted {
+                        noted = true;
+                        let _ = notes.send(Note::End(other));
+                    }
+                }
+            }
+            In::Close(frame) => {
+                forwarding = false;
+                if !noted {
+                    noted = true;
+                    let _ = notes.send(Note::Closed(side, frame));
+                }
+            }
+            In::TooBig => {
+                let _ = notes.send(Note::TooBig);
+                return;
+            }
+            In::End => break,
+        }
+    }
+    if !noted {
+        let _ = notes.send(Note::End(side));
+    }
+}
+
+/// Writes one side's queue. Control frames (pings, a forced close) go first;
+/// the writer ends after it sent a close.
+async fn write_side<S, M>(
+    mut sink: S,
+    mut data: mpsc::Receiver<Out>,
+    mut control: mpsc::UnboundedReceiver<Out>,
+    build: fn(Out) -> M,
+) where
+    S: Sink<M> + Unpin,
+{
+    loop {
+        let out = tokio::select! {
+            biased;
+            Some(out) = control.recv() => out,
+            out = data.recv() => match out {
+                Some(out) => out,
+                None => break,
+            },
+        };
+        let last = matches!(out, Out::Close(_));
+        if sink.send(build(out)).await.is_err() || last {
+            break;
+        }
+    }
+}
+
+/// Passes messages both ways until a side closes or a check fails. The close
+/// code that ended it.
+async fn relay(
+    page: WebSocket,
+    app_socket: WebSocketStream<UnixStream>,
+    ctx: &Ctx,
+    mut events: tokio::sync::broadcast::Receiver<crate::events::Event>,
+) -> u16 {
+    tracing::info!(app = %ctx.app.app_id, account = ctx.user.id, "web socket open");
+    let (page_sink, page_stream) = page.split();
+    let (app_sink, app_stream) = app_socket.split();
+    let (to_app_queue, app_data) = mpsc::channel(IN_FLIGHT);
+    let (to_page_queue, page_data) = mpsc::channel(IN_FLIGHT);
+    let (app_control, app_control_rx) = mpsc::unbounded_channel();
+    let (page_control, page_control_rx) = mpsc::unbounded_channel();
+    let (notes_tx, mut notes) = mpsc::unbounded_channel();
+    let since = Instant::now();
+    let seen_page = Arc::new(AtomicU64::new(0));
+    let seen_app = Arc::new(AtomicU64::new(0));
+
+    let mut tasks = JoinSet::new();
+    tasks.spawn(write_side(page_sink, page_data, page_control_rx, to_page));
+    tasks.spawn(write_side(app_sink, app_data, app_control_rx, to_app));
+    tasks.spawn(read_side(
+        page_stream,
+        Side::Page,
+        to_app_queue.clone(),
+        notes_tx.clone(),
+        seen_page.clone(),
+        since,
+        from_page,
+    ));
+    tasks.spawn(read_side(
+        app_stream,
+        Side::App,
+        to_page_queue.clone(),
+        notes_tx,
+        seen_app.clone(),
+        since,
+        from_app,
+    ));
+
+    let both = |code: u16, reason: &str| {
+        let _ = page_control.send(Out::Close(Some((code, reason.to_string()))));
+        let _ = app_control.send(Out::Close(Some((code, reason.to_string()))));
+    };
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await;
+    let mut recheck = tokio::time::interval(RECHECK_EVERY);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck.tick().await;
+    let shutdown = ctx.state.events.shutdown_signal();
+    tokio::pin!(shutdown);
+
+    let code = loop {
+        tokio::select! {
+            note = notes.recv() => match note {
+                Some(Note::Closed(side, frame)) => {
+                    // The close follows the messages queued before it.
+                    let code = frame.as_ref().map_or(1005, |(code, _)| *code);
+                    let frame = frame.filter(|(code, _)| forwardable(*code));
+                    let queue = match side {
+                        Side::Page => &to_app_queue,
+                        Side::App => &to_page_queue,
+                    };
+                    let _ = tokio::time::timeout(CLOSE_GRACE, queue.send(Out::Close(frame))).await;
+                    break code;
+                }
+                Some(Note::TooBig) => {
+                    both(1009, "message too big");
+                    break 1009;
+                }
+                Some(Note::End(Side::Page)) => {
+                    let _ = app_control.send(Out::Close(Some((1001, "going away".into()))));
+                    break 1006;
+                }
+                Some(Note::End(Side::App)) => {
+                    let _ = page_control.send(Out::Close(Some((
+                        1011,
+                        "the app closed the connection".into(),
+                    ))));
+                    break 1011;
+                }
+                None => break 1006,
+            },
+            _ = ping.tick() => {
+                let now = since.elapsed().as_millis() as u64;
+                let quiet = |seen: &AtomicU64| {
+                    now.saturating_sub(seen.load(Ordering::Relaxed)) > DEAD_AFTER.as_millis() as u64
+                };
+                if quiet(&seen_page) || quiet(&seen_app) {
+                    both(1011, "no answer");
+                    break 1011;
+                }
+                let _ = page_control.send(Out::Ping);
+                let _ = app_control.send(Out::Ping);
+            }
+            _ = recheck.tick() => {
+                if let Some((code, reason)) = check(ctx).await {
+                    both(code, reason);
+                    break code;
+                }
+            }
+            event = events.recv() => {
+                let relevant = match &event {
+                    Ok(event) => RECHECK_KINDS.contains(&event.kind.as_str()),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        both(1001, "RAST is stopping");
+                        break 1001;
+                    }
+                };
+                if relevant {
+                    if let Some((code, reason)) = check(ctx).await {
+                        both(code, reason);
+                        break code;
+                    }
+                }
+            }
+            () = &mut shutdown => {
+                both(1001, "RAST is restarting");
+                break 1001;
+            }
+        }
+    };
+    drop((page_control, app_control, to_app_queue, to_page_queue));
+    // The closing handshakes get a moment; whatever is left stops with the set.
+    let _ = tokio::time::timeout(CLOSE_GRACE, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::{
+        body::Body,
+        http::{header, Request as HttpRequest},
+    };
+    use futures::{SinkExt, StreamExt};
+    use http_body_util::BodyExt;
+    use tokio::net::{TcpStream, UnixListener};
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest, protocol::frame::coding::CloseCode, protocol::CloseFrame,
+        Message as Msg,
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        api,
+        config::{Config, FileConfig},
+    };
+
+    type Client = WebSocketStream<TcpStream>;
+
+    /// What the fake app saw.
+    #[derive(Default)]
+    struct Seen {
+        /// The head of every request (before any upgrade).
+        heads: Vec<String>,
+        /// Text messages as they are, binary ones as `bin:<length>`.
+        messages: Vec<String>,
+        /// Close codes from RAST.
+        closes: Vec<u16>,
+    }
+
+    struct Rig {
+        state: AppState,
+        addr: SocketAddr,
+        app: Arc<App>,
+        seen: Arc<Mutex<Seen>>,
+        admin: (String, String),
+        _dir: tempfile::TempDir,
+        _app_dir: tempfile::TempDir,
+    }
+
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    const PASSWORD: &str = "Test-Password-123!";
+    const WS: &str = "/api/ai/ws";
+
+    impl Rig {
+        async fn start() -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let app_dir = tempfile::tempdir().unwrap();
+            let cfg = Config::from_parts(
+                None,
+                FileConfig {
+                    data_dir: Some(dir.path().join("data")),
+                    storage_dir: Some(dir.path().join("storage")),
+                    public_url: Some("https://rast.test".into()),
+                    secure_cookies: Some(false),
+                    packages_check_interval_minutes: Some(0),
+                    ..Default::default()
+                },
+                |_| None,
+            )
+            .unwrap();
+            let state = AppState::new(cfg).await.unwrap();
+            crate::users::create(
+                &state.db,
+                &state.config,
+                "boss",
+                PASSWORD,
+                Role::Admin,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            crate::access::set_app_installed(&state.db, "agent", true)
+                .await
+                .unwrap();
+
+            // The app: RAST AI's id, with the pass-through on `/api/ai/ws`.
+            let spec = serde_json::from_value(json!({
+                "id": "agent", "window": {"entry": "index.js", "sdk": 1},
+                "server": {"executable": "bin/x", "hostApi": 1, "apiPrefix": "/api/ai",
+                           "eventPrefix": "ai.", "webSockets": [WS]}
+            }))
+            .unwrap();
+            let app = App::for_tests("agent", spec, app_dir.path().to_path_buf());
+            std::fs::create_dir_all(app_dir.path().join("app")).unwrap();
+            app.trust_peer(me(), false);
+            app.set_state_for_tests("running");
+            state.apps.insert_for_tests(app.clone());
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            fake_app(&app, seen.clone());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = api::router(state.clone());
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+            });
+            let mut rig = Rig {
+                state,
+                addr,
+                app,
+                seen,
+                admin: (String::new(), String::new()),
+                _dir: dir,
+                _app_dir: app_dir,
+            };
+            rig.admin = rig.login("boss").await;
+            rig
+        }
+
+        /// The session cookie and the CSRF token.
+        async fn login(&self, username: &str) -> (String, String) {
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": username, "password": PASSWORD}).to_string(),
+                ))
+                .unwrap();
+            let response = api::router(self.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let cookie = response
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (cookie, body["csrfToken"].as_str().unwrap().to_string())
+        }
+
+        /// Open a WebSocket as `session` from `origin`.
+        async fn connect(
+            &self,
+            path: &str,
+            session: Option<&(String, String)>,
+            origin: Option<&str>,
+        ) -> Result<Client, tungstenite::Error> {
+            let mut request = format!("ws://{}{path}", self.addr)
+                .into_client_request()
+                .unwrap();
+            if let Some((cookie, _)) = session {
+                request
+                    .headers_mut()
+                    .insert(header::COOKIE, cookie.parse().unwrap());
+            }
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            let stream = TcpStream::connect(self.addr).await.unwrap();
+            tokio_tungstenite::client_async(request, stream)
+                .await
+                .map(|(socket, _)| socket)
+        }
+
+        /// An upgraded, started and ready socket of the administrator.
+        async fn ready(&self) -> Client {
+            let mut socket = self
+                .connect(WS, Some(&self.admin), Some("https://rast.test"))
+                .await
+                .expect("upgrade");
+            send_start(&mut socket, &self.admin.1).await;
+            assert_eq!(next_text(&mut socket).await, r#"{"type":"rast.ready"}"#);
+            socket
+        }
+
+        fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+            self.seen.lock().unwrap()
+        }
+    }
+
+    async fn send_start(socket: &mut Client, csrf: &str) {
+        let start = json!({"type": "rast.start", "csrf": csrf}).to_string();
+        socket.send(Msg::Text(start.into())).await.unwrap();
+    }
+
+    async fn next_text(socket: &mut Client) -> String {
+        match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+            Ok(Some(Ok(Msg::Text(text)))) => text.as_str().to_string(),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    /// The close code the socket ends with (skipping `rast.error` and data).
+    async fn close_code(socket: &mut Client) -> u16 {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+                Ok(Some(Ok(Msg::Close(Some(frame))))) => return u16::from(frame.code),
+                Ok(Some(Ok(Msg::Close(None)))) => return 1005,
+                Ok(Some(Ok(_))) => continue,
+                other => panic!("expected a close, got {other:?}"),
+            }
+        }
+    }
+
+    /// The fake app: a WebSocket server on the app's socket that records
+    /// what it gets and echoes text and binary. Text `BIG` makes it send 8
+    /// MiB and one byte; `CLOSE` makes it close with 4123. Requests that
+    /// are not WebSocket upgrades get a plain answer.
+    fn fake_app(app: &App, seen: Arc<Mutex<Seen>>) {
+        let listener = UnixListener::bind(app.app_socket()).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; 8192];
+                    let mut text = String::new();
+                    for _ in 0..100 {
+                        use std::os::fd::AsRawFd;
+                        if stream.readable().await.is_err() {
+                            return;
+                        }
+                        let peeked = stream.try_io(tokio::io::Interest::READABLE, || {
+                            // SAFETY: `head` is valid for `head.len()` bytes;
+                            // MSG_PEEK leaves the data for the WebSocket handshake.
+                            let read = unsafe {
+                                libc::recv(
+                                    stream.as_raw_fd(),
+                                    head.as_mut_ptr().cast(),
+                                    head.len(),
+                                    libc::MSG_PEEK,
+                                )
+                            };
+                            if read < 0 {
+                                Err(std::io::Error::last_os_error())
+                            } else {
+                                Ok(read as usize)
+                            }
+                        });
+                        let read = match peeked {
+                            Ok(0) | Err(_) if !matches!(&peeked, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) => {
+                                return
+                            }
+                            Ok(read) => read,
+                            Err(_) => continue,
+                        };
+                        text = String::from_utf8_lossy(&head[..read]).to_string();
+                        if text.contains("\r\n\r\n") {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    seen.lock().unwrap().heads.push(text.clone());
+                    if !text.to_ascii_lowercase().contains("upgrade: websocket") {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut stream = stream;
+                        let _ = stream.read(&mut head).await;
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nplain")
+                            .await;
+                        // Keep-alive: the connection ends when RAST closes it.
+                        while matches!(stream.read(&mut head).await, Ok(n) if n > 0) {}
+                        return;
+                    }
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        match message {
+                            Msg::Text(text) if text.as_str() == "BIG" => {
+                                let big = vec![7u8; FROM_APP_MAX + 1];
+                                let _ = socket.send(Msg::Binary(big.into())).await;
+                            }
+                            Msg::Text(text) if text.as_str() == "CLOSE" => {
+                                let _ = socket
+                                    .send(Msg::Close(Some(CloseFrame {
+                                        code: CloseCode::from(4123),
+                                        reason: "from the app".into(),
+                                    })))
+                                    .await;
+                            }
+                            Msg::Text(text) => {
+                                seen.lock()
+                                    .unwrap()
+                                    .messages
+                                    .push(text.as_str().to_string());
+                                let _ = socket.send(Msg::Text(text)).await;
+                            }
+                            Msg::Binary(bytes) => {
+                                seen.lock()
+                                    .unwrap()
+                                    .messages
+                                    .push(format!("bin:{}", bytes.len()));
+                                let _ = socket.send(Msg::Binary(bytes)).await;
+                            }
+                            Msg::Close(frame) => {
+                                if let Some(frame) = frame {
+                                    seen.lock().unwrap().closes.push(u16::from(frame.code));
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn status_of(result: Result<Client, tungstenite::Error>) -> (StatusCode, String) {
+        match result {
+            Err(tungstenite::Error::Http(response)) => (
+                response.status(),
+                response
+                    .body()
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_default(),
+            ),
+            Ok(_) => panic!("the upgrade went through"),
+            Err(other) => panic!("not an HTTP answer: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn text_and_binary_pass_both_ways() {
+        let rig = Rig::start().await;
+        let mut socket = rig.ready().await;
+        socket.send(Msg::Text("hello".into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, "hello");
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        socket
+            .send(Msg::Binary(bytes.clone().into()))
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+            Ok(Some(Ok(Msg::Binary(echo)))) => assert_eq!(echo.as_ref(), bytes.as_slice()),
+            other => panic!("expected binary, got {other:?}"),
+        }
+        // A close frame from the app passes through with its code.
+        socket.send(Msg::Text("CLOSE".into())).await.unwrap();
+        assert_eq!(close_code(&mut socket).await, 4123);
+        // A close frame from the page reaches the app with its code.
+        let mut other = rig.ready().await;
+        other
+            .send(Msg::Close(Some(CloseFrame {
+                code: CloseCode::from(4000),
+                reason: "bye".into(),
+            })))
+            .await
+            .unwrap();
+        let _ = close_code(&mut other).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.seen().closes.contains(&4000) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app saw 4000");
+    }
+
+    #[tokio::test]
+    async fn the_start_message_never_reaches_the_app() {
+        let rig = Rig::start().await;
+        let mut socket = rig.ready().await;
+        socket.send(Msg::Text("first".into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, "first");
+        assert_eq!(rig.seen().messages, ["first"]);
+    }
+
+    #[tokio::test]
+    async fn identity_headers_reach_the_app() {
+        let rig = Rig::start().await;
+        let mut request = format!("ws://{}{WS}", rig.addr)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert(header::COOKIE, rig.admin.0.parse().unwrap());
+        headers.insert(header::ORIGIN, "https://rast.test".parse().unwrap());
+        headers.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+        headers.insert("x-rast-user", "{\"admin\":false}".parse().unwrap());
+        headers.insert("x-rast-token", "forged".parse().unwrap());
+        let stream = TcpStream::connect(rig.addr).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap();
+        send_start(&mut socket, &rig.admin.1).await;
+        assert_eq!(next_text(&mut socket).await, r#"{"type":"rast.ready"}"#);
+
+        let head = rig
+            .seen()
+            .heads
+            .last()
+            .cloned()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(head.starts_with("get /api/ai/ws http/1.1\r\n"), "{head}");
+        assert!(head.contains("host: rast-app\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("x-rast-token: {}\r\n", rig.app.token)),
+            "{head}"
+        );
+        assert_eq!(head.matches("x-rast-token").count(), 1, "{head}");
+        assert_eq!(head.matches("x-rast-user").count(), 1, "{head}");
+        assert!(head.contains("\"username\":\"boss\""), "{head}");
+        assert!(head.contains("\"admin\":true"), "{head}");
+        assert!(head.contains("x-rast-client-ip: 127.0.0.1\r\n"), "{head}");
+        for left_out in ["cookie", "authorization", "origin", "secret", "forged"] {
+            assert!(!head.contains(left_out), "{left_out}: {head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn undeclared_paths_keep_the_plain_proxy() {
+        let rig = Rig::start().await;
+        let result = rig
+            .connect("/api/ai/other", Some(&rig.admin), Some("https://rast.test"))
+            .await;
+        // The app answered a plain request: no upgrade.
+        let (status, body) = status_of(result);
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "plain"));
+        let head = rig
+            .seen()
+            .heads
+            .last()
+            .cloned()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(head.starts_with("get /api/ai/other http/1.1"), "{head}");
+        // As before: `Upgrade` and `Connection` are dropped, the rest passes.
+        assert!(!head.contains("upgrade:"), "{head}");
+        assert!(!head.contains("connection:"), "{head}");
+        assert!(head.contains("x-rast-token"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn another_sites_origin_is_refused() {
+        let rig = Rig::start().await;
+        for origin in [Some("https://evil.example"), Some("null"), None] {
+            let (status, body) = status_of(rig.connect(WS, Some(&rig.admin), origin).await);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin:?}");
+            assert!(body.contains("\"forbidden\""), "{body}");
+        }
+        assert!(rig.seen().heads.is_empty(), "the app saw nothing");
+    }
+
+    #[tokio::test]
+    async fn the_upgrade_has_its_own_answers_before_it() {
+        let rig = Rig::start().await;
+        let origin = Some("https://rast.test");
+        // Not signed in.
+        let (status, body) = status_of(rig.connect(WS, None, origin).await);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("\"unauthorized\""), "{body}");
+        // A query string.
+        let (status, body) = status_of(
+            rig.connect(&format!("{WS}?token=1"), Some(&rig.admin), origin)
+                .await,
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // The server is not running.
+        rig.app.set_state_for_tests("stopped");
+        let (status, body) = status_of(rig.connect(WS, Some(&rig.admin), origin).await);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("\"unavailable\""), "{body}");
+        rig.app.set_state_for_tests("running");
+        assert!(rig.seen().heads.is_empty(), "the app saw nothing");
+    }
+
+    #[tokio::test]
+    async fn an_account_without_the_app_is_refused() {
+        let rig = Rig::start().await;
+        crate::users::create(
+            &rig.state.db,
+            &rig.state.config,
+            "sari",
+            PASSWORD,
+            Role::User,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let sari = rig.login("sari").await;
+        let (status, _) = status_of(
+            rig.connect(WS, Some(&sari), Some("https://rast.test"))
+                .await,
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_start_message_needs_csrf_within_ten_seconds() {
+        let rig = Rig::start().await;
+        // A wrong token.
+        let mut socket = rig
+            .connect(WS, Some(&rig.admin), Some("https://rast.test"))
+            .await
+            .unwrap();
+        send_start(&mut socket, "not-the-token").await;
+        let error = next_text(&mut socket).await;
+        assert!(error.contains("rast.error"), "{error}");
+        assert_eq!(close_code(&mut socket).await, 4403);
+        // Another shape.
+        let mut socket = rig
+            .connect(WS, Some(&rig.admin), Some("https://rast.test"))
+            .await
+            .unwrap();
+        socket.send(Msg::Text("hello".into())).await.unwrap();
+        assert_eq!(close_code(&mut socket).await, 4403);
+        // No start message at all.
+        START_TIMEOUT_MS_FOR_TESTS.store(1_000, Ordering::SeqCst);
+        let mut socket = rig
+            .connect(WS, Some(&rig.admin), Some("https://rast.test"))
+            .await
+            .unwrap();
+        START_TIMEOUT_MS_FOR_TESTS.store(10_000, Ordering::SeqCst);
+        assert_eq!(close_code(&mut socket).await, 4408);
+        assert!(rig.seen().heads.is_empty(), "the app was never contacted");
+        assert_eq!(rig.app.sockets.open(), 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_messages_close_with_1009() {
+        let rig = Rig::start().await;
+        // From the page: over 1 MiB.
+        let mut socket = rig.ready().await;
+        let big = vec![1u8; FROM_PAGE_MAX + 1];
+        let _ = socket.send(Msg::Binary(big.into())).await;
+        assert_eq!(close_code(&mut socket).await, 1009);
+        // From the app: over 8 MiB.
+        let mut socket = rig.ready().await;
+        socket.send(Msg::Text("BIG".into())).await.unwrap();
+        assert_eq!(close_code(&mut socket).await, 1009);
+        // Messages at the limit pass.
+        let mut socket = rig.ready().await;
+        let exact = vec![2u8; FROM_PAGE_MAX];
+        socket.send(Msg::Binary(exact.into())).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), socket.next()).await {
+            Ok(Some(Ok(Msg::Binary(echo)))) => assert_eq!(echo.len(), FROM_PAGE_MAX),
+            other => panic!("expected the echo, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_closes_with_4401() {
+        let rig = Rig::start().await;
+        let mut socket = rig.ready().await;
+        let logout = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/auth/logout")
+            .header(header::COOKIE, &rig.admin.0)
+            .header("x-csrf-token", &rig.admin.1)
+            .body(Body::empty())
+            .unwrap();
+        let response = api::router(rig.state.clone())
+            .oneshot(logout)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(close_code(&mut socket).await, 4401);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.seen().closes.contains(&4401) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app saw 4401");
+    }
+
+    #[tokio::test]
+    async fn lost_access_closes_with_4403_at_once() {
+        let rig = Rig::start().await;
+        crate::users::create(
+            &rig.state.db,
+            &rig.state.config,
+            "sari",
+            PASSWORD,
+            Role::User,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let sari_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'sari'")
+            .fetch_one(&rig.state.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at)
+             VALUES (?, 'agent', 'allow', 0)",
+        )
+        .bind(sari_id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+        crate::access::bump_generation();
+        let sari = rig.login("sari").await;
+        let mut socket = rig
+            .connect(WS, Some(&sari), Some("https://rast.test"))
+            .await
+            .expect("sari may open the app");
+        send_start(&mut socket, &sari.1).await;
+        assert_eq!(next_text(&mut socket).await, r#"{"type":"rast.ready"}"#);
+        socket.send(Msg::Text("still here".into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, "still here");
+
+        // The rule goes; the account is told through the event bus.
+        sqlx::query("DELETE FROM user_app_rules WHERE user_id = ?")
+            .bind(sari_id)
+            .execute(&rig.state.db)
+            .await
+            .unwrap();
+        crate::access::bump_generation();
+        let told = std::time::Instant::now();
+        rig.state
+            .events
+            .publish_user("access.changed", sari_id, json!({"reason": "test"}));
+        assert_eq!(close_code(&mut socket).await, 4403);
+        assert!(
+            told.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            told.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.seen().closes.contains(&4403) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app saw 4403");
+    }
+
+    #[tokio::test]
+    async fn socket_limits() {
+        let rig = Rig::start().await;
+        let mut open = Vec::new();
+        for _ in 0..PER_ACCOUNT {
+            open.push(rig.ready().await);
+        }
+        assert_eq!(rig.app.sockets.open(), PER_ACCOUNT);
+        let (status, body) = status_of(
+            rig.connect(WS, Some(&rig.admin), Some("https://rast.test"))
+                .await,
+        );
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(body.contains("\"too_many_sockets\""), "{body}");
+        // A socket that ends gives its place back.
+        let mut first = open.remove(0);
+        first.send(Msg::Close(None)).await.unwrap();
+        let _ = close_code(&mut first).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rig.app.sockets.open() >= PER_ACCOUNT {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the place is free again");
+        let _again = rig.ready().await;
+    }
+
+    #[test]
+    fn counts_are_per_account_and_per_app() {
+        let sockets = Sockets::default();
+        for _ in 0..PER_ACCOUNT {
+            assert!(sockets.take(1, PER_ACCOUNT, PER_APP));
+        }
+        assert!(
+            !sockets.take(1, PER_ACCOUNT, PER_APP),
+            "9th for one account"
+        );
+        // Other accounts fill the app up to 64.
+        for account in 2..=8 {
+            for _ in 0..PER_ACCOUNT {
+                assert!(sockets.take(account, PER_ACCOUNT, PER_APP));
+            }
+        }
+        assert_eq!(sockets.open(), PER_APP);
+        assert!(!sockets.take(9, PER_ACCOUNT, PER_APP), "65th for the app");
+        sockets.release(1);
+        assert!(sockets.take(9, PER_ACCOUNT, PER_APP));
+    }
+
+    #[test]
+    fn the_start_message_is_strict() {
+        assert_eq!(
+            parse_start(r#"{"type":"rast.start","csrf":"abc"}"#).as_deref(),
+            Some("abc")
+        );
+        for bad in [
+            r#"{"type":"start","csrf":"abc"}"#,
+            r#"{"type":"rast.start"}"#,
+            r#"{"type":"rast.start","csrf":"abc","extra":1}"#,
+            r#"{"type":"rast.start","csrf":7}"#,
+            r#"{"csrf":"abc"}"#,
+            "rast.start",
+            "",
+        ] {
+            assert!(parse_start(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_and_close_codes_follow_the_contract() {
+        assert_eq!(FROM_PAGE_MAX, 1 << 20);
+        assert_eq!(FROM_APP_MAX, 8 << 20);
+        assert_eq!(IN_FLIGHT, 16);
+        assert_eq!((PER_ACCOUNT, PER_APP), (8, 64));
+        assert_eq!(PING_EVERY, Duration::from_secs(30));
+        assert_eq!(DEAD_AFTER, Duration::from_secs(90));
+        assert_eq!(RECHECK_EVERY, Duration::from_secs(60));
+        assert_eq!(START_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(
+            (
+                NO_START.close,
+                BAD_CSRF.close,
+                UNREACHABLE.close,
+                TOO_BIG.close
+            ),
+            (4408, 4403, 1011, 1009)
+        );
+        assert_eq!((SESSION_ENDED.0, ACCESS_LOST.0), (4401, 4403));
+        for code in [1000, 1001, 1011, 3000, 4401, 4999] {
+            assert!(forwardable(code), "{code}");
+        }
+        for code in [999, 1004, 1005, 1006, 1015, 2999, 5000] {
+            assert!(!forwardable(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn only_websocket_upgrades_to_declared_paths_qualify() {
+        let spec = |sockets: serde_json::Value| {
+            serde_json::from_value(json!({
+                "id": "agent", "window": {"entry": "index.js", "sdk": 1},
+                "server": {"executable": "bin/x", "hostApi": 1, "apiPrefix": "/api/ai",
+                           "eventPrefix": "ai.", "webSockets": sockets}
+            }))
+            .unwrap()
+        };
+        let dir = std::path::PathBuf::from("/nonexistent");
+        let declared = App::for_tests("agent", spec(json!([WS])), dir.clone());
+        let none = App::for_tests("agent", spec(json!(null)), dir);
+        let upgrade = |path: &str, method: &str, key: bool| {
+            let mut builder = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONNECTION, "keep-alive, Upgrade")
+                .header(header::UPGRADE, "WebSocket");
+            if key {
+                builder = builder.header(header::SEC_WEBSOCKET_KEY, "x");
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        assert!(is_pass_through(&declared, &upgrade(WS, "GET", true)));
+        assert!(!is_pass_through(&declared, &upgrade(WS, "POST", true)));
+        assert!(!is_pass_through(&declared, &upgrade(WS, "GET", false)));
+        assert!(!is_pass_through(
+            &declared,
+            &upgrade("/api/ai/ws/", "GET", true)
+        ));
+        assert!(!is_pass_through(
+            &declared,
+            &upgrade("/api/ai/other", "GET", true)
+        ));
+        assert!(!is_pass_through(&none, &upgrade(WS, "GET", true)));
+        let plain = HttpRequest::builder().uri(WS).body(Body::empty()).unwrap();
+        assert!(!is_pass_through(&declared, &plain));
+    }
+}

@@ -108,7 +108,7 @@ pub async fn container_terminal(
 /// Whether the WebSocket request comes from the RAST page: browsers always
 /// send `Origin` on WebSocket requests, and it must name this server (the
 /// configured public URL or the host the request was sent to).
-pub(super) fn same_origin(headers: &HeaderMap, cfg: &Config) -> bool {
+pub(crate) fn same_origin(headers: &HeaderMap, cfg: &Config) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if site.eq_ignore_ascii_case("cross-site") {
             return false;

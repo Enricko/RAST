@@ -8,7 +8,7 @@
 //! `X-Rast-Token` (the app's secret), `X-Rast-User` (JSON: `id`, `username`,
 //! `displayName`, `role`, `admin`) and `X-Rast-Client-Ip`.
 
-use std::{path::Component, sync::atomic::Ordering, time::Duration};
+use std::{path::Component, sync::atomic::Ordering, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -79,7 +79,7 @@ pub async fn hand_to_app(
 
 async fn to_app(
     state: &AppState,
-    app: &App,
+    app: &Arc<App>,
     user: &AuthUser,
     ip: std::net::IpAddr,
     request: Request,
@@ -90,6 +90,13 @@ async fn to_app(
         Ok(true) => {}
         Ok(false) => return AppError::Forbidden("access denied").into_response(),
         Err(error) => return error.into_response(),
+    }
+    // A WebSocket upgrade to one of the paths the app's signed manifest
+    // lists in `webSockets` is passed through (host API 12). Every other
+    // request, WebSocket upgrades to other paths included, goes on as plain
+    // HTTP below: `HOP_BY_HOP` drops `Upgrade` and `Connection`.
+    if super::ws::is_pass_through(app, &request) {
+        return super::ws::open(state, app, user, ip, request).await;
     }
     match send(app, user, &ip.to_string(), request).await {
         Ok(response) => response,
@@ -125,7 +132,7 @@ fn is_the_apps_user(app: &App, stream: &UnixStream) -> bool {
     }
 }
 
-async fn connect(app: &App) -> AppResult<UnixStream> {
+pub(super) async fn connect(app: &App) -> AppResult<UnixStream> {
     // A server that is starting gets a few seconds to open its socket.
     let mut last = None;
     for _ in 0..100 {
@@ -184,16 +191,7 @@ async fn send(app: &App, user: &AuthUser, ip: &str, request: Request) -> AppResu
         .header(header::HOST, "rast-app");
     let headers = builder.headers_mut().expect("fresh request");
     copy_headers(&parts.headers, headers, true);
-    let identity = json!({
-        "id": user.id,
-        "username": user.username,
-        "displayName": user.display_name,
-        "role": user.role.as_str(),
-        "admin": user.is_admin(),
-    });
-    insert(headers, "x-rast-token", &app.token);
-    insert(headers, "x-rast-user", &identity.to_string());
-    insert(headers, "x-rast-client-ip", ip);
+    insert_identity(headers, app, user, ip);
     let outgoing = builder
         .body(body)
         .map_err(|e| AppError::internal(format!("cannot forward the request: {e}")))?;
@@ -206,6 +204,22 @@ async fn send(app: &App, user: &AuthUser, ip: &str, request: Request) -> AppResu
     *response.status_mut() = parts.status;
     copy_headers(&parts.headers, response.headers_mut(), false);
     Ok(response)
+}
+
+/// The headers RAST sets on every request it passes to an app (the
+/// pass-through's upgrade request included): the app's secret, the account
+/// and the client's address.
+pub(super) fn insert_identity(headers: &mut HeaderMap, app: &App, user: &AuthUser, ip: &str) {
+    let identity = json!({
+        "id": user.id,
+        "username": user.username,
+        "displayName": user.display_name,
+        "role": user.role.as_str(),
+        "admin": user.is_admin(),
+    });
+    insert(headers, "x-rast-token", &app.token);
+    insert(headers, "x-rast-user", &identity.to_string());
+    insert(headers, "x-rast-client-ip", ip);
 }
 
 fn insert(headers: &mut HeaderMap, name: &'static str, value: &str) {

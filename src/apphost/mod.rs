@@ -30,6 +30,7 @@ pub mod host_api;
 pub mod host_hardware;
 pub mod migrate;
 pub mod proxy;
+pub mod ws;
 
 use std::{
     collections::BTreeMap,
@@ -134,6 +135,8 @@ pub struct App {
     trust: Mutex<Trust>,
     /// `open-socket` was asked for the current socket.
     socket_opened: AtomicBool,
+    /// The WebSockets open through the pass-through (see [`ws`]).
+    sockets: ws::Sockets,
 }
 
 impl App {
@@ -187,6 +190,7 @@ impl App {
             helper,
             trust: Mutex::new(Trust::default()),
             socket_opened: AtomicBool::new(false),
+            sockets: ws::Sockets::default(),
         }
     }
 
