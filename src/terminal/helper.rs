@@ -42,7 +42,10 @@ use super::{
 };
 use crate::{
     docker::exec::{clamp_size, read_frame, read_line_capped, write_frame, Frame},
-    hardware::probe::{Answer, Prober},
+    hardware::{
+        metrics::{Metrics, MetricsAnswer},
+        probe::{Answer, Prober},
+    },
     pty::{open_pty, read_fd, set_nonblocking, set_window_size, spawn_on_pty, write_fd},
 };
 
@@ -171,6 +174,15 @@ pub trait Launcher: Send + Sync + 'static {
             "hardware probes come from the root helper",
         ))
     }
+    /// The GPU metrics unit's latest sample ([`Request::Hardware`] with
+    /// `metrics`): the root helper only, never the sandboxes' worker.
+    async fn gpu_metrics(&self, interval: u32) -> Result<MetricsAnswer, Refusal> {
+        let _ = interval;
+        Err(Refusal::new(
+            "unsupported",
+            "GPU metrics come from the root helper",
+        ))
+    }
     /// An app server's user, folders or unit ([`Request::App`]): the root
     /// helper only, never the sandboxes' worker.
     async fn app(&self, action: AppAction) -> Result<Value, Refusal> {
@@ -217,6 +229,10 @@ impl Launcher for HostLauncher {
         probe_with(HOST_PROBER.clone()).await
     }
 
+    async fn gpu_metrics(&self, interval: u32) -> Result<MetricsAnswer, Refusal> {
+        metrics_with(host_metrics()?, interval).await
+    }
+
     async fn command(&self, _owner: i64, owner_name: &str) -> Result<Command, Refusal> {
         Ok(self.0.command(owner_name))
     }
@@ -246,6 +262,31 @@ async fn probe_with(prober: Arc<Prober>) -> Result<Arc<Answer>, Refusal> {
     tokio::task::spawn_blocking(move || prober.run())
         .await
         .map_err(|_| Refusal::new("failed", "the hardware probe stopped unexpectedly"))
+}
+
+/// The root helper's metrics side: loaded on the first request (RAST's
+/// config for the folders) and kept until the helper restarts. It has its
+/// own lock, so a probe that runs never holds a metrics request back.
+static HOST_METRICS: std::sync::Mutex<Option<Arc<Metrics>>> = std::sync::Mutex::new(None);
+
+fn host_metrics() -> Result<Arc<Metrics>, Refusal> {
+    let mut slot = HOST_METRICS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(metrics) = &*slot {
+        return Ok(metrics.clone());
+    }
+    let metrics = Arc::new(
+        Metrics::system().map_err(|e| Refusal::new("unavailable", format!("GPU metrics: {e}")))?,
+    );
+    *slot = Some(metrics.clone());
+    Ok(metrics)
+}
+
+/// Answers a metrics request off the async threads (it waits for
+/// `systemctl`).
+async fn metrics_with(metrics: Arc<Metrics>, interval: u32) -> Result<MetricsAnswer, Refusal> {
+    tokio::task::spawn_blocking(move || metrics.request(interval))
+        .await
+        .map_err(|_| Refusal::new("failed", "the GPU metrics request stopped unexpectedly"))
 }
 
 /// No colours, pagers or prompts in output nobody watches live.
@@ -984,6 +1025,23 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
                     refuse(
                         &mut writer,
                         Refusal::new("failed", "the hardware answer could not be written"),
+                    )
+                    .await
+                }
+            },
+            Err(refusal) => refuse(&mut writer, refusal).await,
+        },
+        Request::Hardware {
+            action: HardwareAction::Metrics { interval_secs },
+        } => match helper.launcher.gpu_metrics(interval_secs.get()).await {
+            Ok(answer) => match serde_json::to_value(&answer) {
+                Ok(value) => {
+                    let _ = respond(&mut writer, value).await;
+                }
+                Err(_) => {
+                    refuse(
+                        &mut writer,
+                        Refusal::new("failed", "the GPU metrics answer could not be written"),
                     )
                     .await
                 }
@@ -2199,6 +2257,184 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["code"], "invalid");
 
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    /// Serves the probe (held until released) and the metrics side on a
+    /// fixture: the two never wait for each other.
+    struct BothLauncher {
+        gate: Arc<tokio::sync::Notify>,
+        metrics: Arc<Metrics>,
+        probes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Launcher for BothLauncher {
+        async fn status(&self) -> Value {
+            json!({"user": "test", "hardware": crate::terminal::HARDWARE_VERSION})
+        }
+        async fn command(&self, _: i64, _: &str) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn run_command(
+            &self,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+            _: Duration,
+        ) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            self.gate.notified().await;
+            Err(Refusal::new("failed", "released"))
+        }
+        async fn gpu_metrics(&self, interval: u32) -> Result<MetricsAnswer, Refusal> {
+            metrics_with(self.metrics.clone(), interval).await
+        }
+    }
+
+    /// A `Metrics` on the nvidia fixture whose run folder holds a fresh
+    /// sample, so no `systemctl` runs.
+    fn fixture_metrics() -> (tempfile::TempDir, Arc<Metrics>) {
+        use crate::hardware::metrics::{
+            Clock, GpuState, MetricsSample, SampleGpu, Settings, Source, RUN_DIR, SAMPLE_FILE,
+            SAMPLE_FORMAT,
+        };
+        let (dir, root) = crate::hardware::tests::copy_root("nvidia");
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let metrics = Metrics::new(
+            Box::new(crate::hardware::metrics::tests::FakeHost::default()),
+            Settings {
+                root: root.clone(),
+                sample_dir: run.clone(),
+                data_dir: PathBuf::from("/var/lib/rast"),
+                storage_dir: PathBuf::from("/srv/rast"),
+                peer_unit: "rast.service".into(),
+            },
+            crate::hardware::probe::DevCheck::Fixture(root.clone()),
+            Box::new(|| Ok(PathBuf::from("/usr/local/bin/rast"))),
+            Clock::system(),
+        );
+        let _ = RUN_DIR;
+        let devices = crate::hardware::metrics::discover(&root, &|_| true).sample_devices();
+        let ts = (Clock::system().wall_ms)();
+        let sample = MetricsSample {
+            format: SAMPLE_FORMAT,
+            ts,
+            interval_secs: 5,
+            devices,
+            gpus: vec![SampleGpu::empty(
+                "0000:01:00.0",
+                Source::Nvml,
+                GpuState::Asleep,
+            )],
+        };
+        std::fs::write(run.join(SAMPLE_FILE), serde_json::to_vec(&sample).unwrap()).unwrap();
+        (dir, Arc::new(metrics))
+    }
+
+    #[tokio::test]
+    async fn gpu_metrics_over_the_socket() {
+        use crate::hardware::metrics::{GpuState, UnitStatus};
+        let (_dir, metrics) = fixture_metrics();
+        let launcher = BothLauncher {
+            gate: Arc::new(tokio::sync::Notify::new()),
+            metrics,
+            probes: Arc::default(),
+        };
+        let (socket, stop, server) = serve_launcher("hw-metrics", Arc::new(launcher)).await;
+        let client = TerminalClient::new(&socket);
+        let interval = crate::terminal::MetricsInterval::new(5).unwrap();
+        let answer = client.gpu_metrics(interval).await.unwrap();
+        assert!(answer.ok);
+        assert_eq!(answer.unit, UnitStatus::Running);
+        let sample = answer.sample.expect("a fresh sample");
+        assert_eq!(sample.gpus[0].pci_address, "0000:01:00.0");
+        assert_eq!(sample.gpus[0].state, GpuState::Asleep);
+
+        // The wire form of §16.6, and strict requests.
+        let value = raw_request(
+            &socket,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5}}"#,
+        )
+        .await;
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["format"], 1);
+        assert_eq!(value["unit"], "running");
+        assert!(value["message"].is_null());
+        assert_eq!(value["sample"]["intervalSecs"], 5);
+        for bad in [
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":0}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":61}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":"5"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"unit":"sshd"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"device":"/dev/nvidia0"}}"#,
+        ] {
+            let value = raw_request(&socket, bad).await;
+            assert_eq!(value["ok"], false, "{bad}");
+            assert_eq!(value["code"], "invalid", "{bad}");
+        }
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_probe_does_not_block_metrics() {
+        let (_dir, metrics) = fixture_metrics();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let launcher = BothLauncher {
+            gate: gate.clone(),
+            metrics,
+            probes: probes.clone(),
+        };
+        let (socket, stop, server) = serve_launcher("hw-both", Arc::new(launcher)).await;
+        // A probe is running and waits.
+        let waiting = {
+            let client = TerminalClient::new(&socket);
+            tokio::spawn(async move { client.hardware_probe().await })
+        };
+        for _ in 0..100 {
+            if probes.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        let client = TerminalClient::new(&socket);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.gpu_metrics(crate::terminal::MetricsInterval::new(5).unwrap()),
+        )
+        .await
+        .expect("metrics did not wait for the probe")
+        .unwrap();
+        assert!(answer.sample.is_some());
+        gate.notify_waiters();
+        let _ = waiting.await;
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn sandbox_helpers_refuse_gpu_metrics() {
+        let (socket, stop, server) = serve_launcher("hw-metrics-sb", Arc::new(SandboxLike)).await;
+        let client = TerminalClient::new(&socket);
+        assert!(matches!(
+            client
+                .gpu_metrics(crate::terminal::MetricsInterval::new(5).unwrap())
+                .await,
+            Err(TerminalError::Refused { code, .. }) if code == "unsupported"
+        ));
         let _ = stop.send(());
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());

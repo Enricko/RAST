@@ -1,0 +1,195 @@
+{
+  "kind": "rast-live-native-production-verification",
+  "url": "https://desktop.lufria.tech",
+  "ranAt": "2026-11-23T20:08:24.261Z",
+  "durationMs": 90962,
+  "bootstrap": null,
+  "users": {
+    "alice": {
+      "username": "t-alice",
+      "id": null
+    },
+    "bob": {
+      "username": "t-bob",
+      "id": null
+    }
+  },
+  "checks": [
+    {
+      "id": "prod.health",
+      "what": "production /healthz answers 200",
+      "status": "pass",
+      "detail": "HTTP 200"
+    },
+    {
+      "id": "prod.login.alice",
+      "what": "t-alice signs in through the real form",
+      "status": "fail",
+      "error": "page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n"
+    },
+    {
+      "id": "cleanup.leftover-windows",
+      "what": "no leftover native app window from earlier runs",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "01.launch.applications",
+      "what": "open Google Chrome from the Applications menu",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "02.reset",
+      "what": "close the Applications-launched window first",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "05.session-url",
+      "what": "t-alice's session viewer URL is available",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    }
+  ],
+  "phases": [
+    {
+      "id": "00-preflight",
+      "title": "Production reachability, version and native app availability",
+      "status": "aborted",
+      "startedAt": "2026-11-23T20:06:53.402Z",
+      "durationMs": 90856,
+      "error": "Error: prod.login.alice: page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n\n    at required (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:151:25)\n    at async file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:641:13\n    at async phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:5)\n    at async main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:632:3)"
+    },
+    {
+      "id": "01-native-window",
+      "title": "Applications -> Google Chrome becomes one adopted native window",
+      "status": "aborted",
+      "startedAt": "2026-11-23T20:08:24.258Z",
+      "durationMs": 0,
+      "error": "Error: 01.launch.applications: Cannot read properties of null (reading 'page')\n    at required (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:151:25)\n    at async file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:692:23\n    at async phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:5)\n    at async main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:678:3)"
+    },
+    {
+      "id": "02-appcenter",
+      "title": "App Center tile launch; closing App Center keeps the app window",
+      "status": "aborted",
+      "startedAt": "2026-11-23T20:08:24.258Z",
+      "durationMs": 1,
+      "error": "Error: 02.reset: Cannot read properties of null (reading 'page')\n    at required (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:151:25)\n    at async file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:815:5\n    at async phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:5)\n    at async main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:813:3)"
+    },
+    {
+      "id": "03-multiwindow",
+      "title": "Ctrl+N gives a second independent window; taskbar, drag, resize, minimize, maximize, close",
+      "status": "fail",
+      "startedAt": "2026-11-23T20:08:24.259Z",
+      "durationMs": 1,
+      "error": "TypeError: Cannot read properties of null (reading 'page')\n    at file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:867:51\n    at phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:11)\n    at main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:866:9)"
+    },
+    {
+      "id": "04-refresh",
+      "title": "Page reload re-adopts the same windows without duplicating processes",
+      "status": "fail",
+      "startedAt": "2026-11-23T20:08:24.260Z",
+      "durationMs": 0,
+      "error": "TypeError: Cannot read properties of null (reading 'me')\n    at file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:993:26\n    at phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:11)\n    at main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:992:9)"
+    },
+    {
+      "id": "05-isolation",
+      "title": "Another signed-in user (and anonymous) cannot open t-alice's session URL",
+      "status": "aborted",
+      "startedAt": "2026-11-23T20:08:24.260Z",
+      "durationMs": 0,
+      "error": "Error: 05.session-url: Cannot read properties of null (reading 'page')\n    at required (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:151:25)\n    at async file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:1056:10\n    at async phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:5)\n    at async main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:1053:3)"
+    },
+    {
+      "id": "06-metrics",
+      "title": "Collect session metrics and write the JSON/markdown report",
+      "status": "fail",
+      "startedAt": "2026-11-23T20:08:24.260Z",
+      "durationMs": 0,
+      "error": "TypeError: Cannot read properties of null (reading 'me')\n    at file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:1101:26\n    at phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:11)\n    at main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:1100:9)"
+    }
+  ],
+  "metrics": {},
+  "details": [
+    "credentials loaded for users: alice, bob",
+    "target: https://desktop.lufria.tech",
+    "browser: 156.0.8078.4 (headless: true)",
+    "production RAST 0.18.3 (RAST)"
+  ],
+  "screenshots": [],
+  "failures": [
+    {
+      "id": "prod.login.alice",
+      "what": "t-alice signs in through the real form",
+      "status": "fail",
+      "error": "page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n"
+    },
+    {
+      "id": "00-preflight",
+      "what": "Production reachability, version and native app availability",
+      "status": "fail",
+      "error": "prod.login.alice: page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n"
+    },
+    {
+      "id": "cleanup.leftover-windows",
+      "what": "no leftover native app window from earlier runs",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "01.launch.applications",
+      "what": "open Google Chrome from the Applications menu",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "01-native-window",
+      "what": "Applications -> Google Chrome becomes one adopted native window",
+      "status": "fail",
+      "error": "01.launch.applications: Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "02.reset",
+      "what": "close the Applications-launched window first",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "02-appcenter",
+      "what": "App Center tile launch; closing App Center keeps the app window",
+      "status": "fail",
+      "error": "02.reset: Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "03-multiwindow",
+      "what": "Ctrl+N gives a second independent window; taskbar, drag, resize, minimize, maximize, close",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "04-refresh",
+      "what": "Page reload re-adopts the same windows without duplicating processes",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'me')"
+    },
+    {
+      "id": "05.session-url",
+      "what": "t-alice's session viewer URL is available",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "05-isolation",
+      "what": "Another signed-in user (and anonymous) cannot open t-alice's session URL",
+      "status": "fail",
+      "error": "05.session-url: Cannot read properties of null (reading 'page')"
+    },
+    {
+      "id": "06-metrics",
+      "what": "Collect session metrics and write the JSON/markdown report",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'me')"
+    }
+  ]
+}

@@ -1,0 +1,306 @@
+{
+  "runId": "after-2026-11-24T05-19-49-017",
+  "mode": "after",
+  "url": "https://desktop.lufria.tech",
+  "user": "t-bob",
+  "emulatedMac": false,
+  "startedAt": "2026-11-24T05:19:49.017Z",
+  "finishedAt": "2026-11-24T05:20:25.491Z",
+  "checks": [
+    {
+      "id": "00.login",
+      "what": "signed in through the real form",
+      "status": "pass",
+      "detail": null
+    },
+    {
+      "id": "01.window",
+      "what": "Google Chrome became an adopted native window",
+      "status": "pass",
+      "detail": "win-2 (painted=true, pre-existing=0)"
+    },
+    {
+      "id": "02.focus.desktop",
+      "what": "keyboard focus stays in the RAST desktop document, not the hidden viewer iframe",
+      "status": "pass",
+      "detail": "active=DIV.win-body activeIsViewer=false viewerActive=pasteboard"
+    },
+    {
+      "id": "02.viewer.connected",
+      "what": "the Xpra transport viewer is connected and clipboard-capable",
+      "status": "pass",
+      "detail": "{\"version\":\"1.3.0\",\"connected\":true,\"clipboardEnabled\":true,\"clipboardDirection\":\"both\",\"captureKeyboard\":true,\"keyboardSwap\":false,\"windows\":1}"
+    },
+    {
+      "id": "02.viewer.version",
+      "what": "the deployed transport shim is the new input/clipboard shim",
+      "status": "pass",
+      "detail": "version=1.3.0"
+    },
+    {
+      "id": "02.viewer.keyboard",
+      "what": "keyboard capture is enforced and the macOS Command<->Control swap matches the platform",
+      "status": "pass",
+      "detail": "captureKeyboard=true keyboardSwap=false mac=false"
+    },
+    {
+      "id": "03.addressbar-and-typing",
+      "what": "a pointer click focuses the remote address bar and typed keystrokes reach the application exactly once",
+      "status": "pass",
+      "detail": "clicked at {\"x\":0.45,\"y\":100}; window title now \"\""
+    },
+    {
+      "id": "04.remote-to-browser-clipboard",
+      "what": "copy inside the remote application puts its text on the browser clipboard",
+      "status": "fail",
+      "detail": "expected=\"RASTTYPE49017\" clipboard=\"RAST-SENTINEL-49-017\" token=({\"version\":\"1.3.0\",\"clipboardEnabled\":true,\"clipboardDirection\":\"both\",\"clipboardPending\":0,\"clipboardLastEventAt\":0,\"keyboardSwap\":false,\"captureKeyboard\":true,\"connected\":true})"
+    },
+    {
+      "id": "05.browser-to-remote-clipboard",
+      "what": "browser clipboard text pastes into the remote application (unicode-safe data URL navigated)",
+      "status": "fail",
+      "detail": "window title \"erin wartia - Penelusuran Google - Google Chrome\" does not contain RASTPASTE49017"
+    },
+    {
+      "id": "06.console",
+      "what": "no input/clipboard failure is logged silently in the page console",
+      "status": "pass",
+      "detail": "clean"
+    }
+  ],
+  "observations": [],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/01-desktop-native-window.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/01-window-body.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/03-typed-navigation.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/03-window-after-typing.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/04-remote-copy.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/05-paste-navigation.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-19-49-017/99-final.png"
+  ],
+  "failures": [
+    {
+      "id": "04.remote-to-browser-clipboard",
+      "what": "copy inside the remote application puts its text on the browser clipboard",
+      "detail": "expected=\"RASTTYPE49017\" clipboard=\"RAST-SENTINEL-49-017\" token=({\"version\":\"1.3.0\",\"clipboardEnabled\":true,\"clipboardDirection\":\"both\",\"clipboardPending\":0,\"clipboardLastEventAt\":0,\"keyboardSwap\":false,\"captureKeyboard\":true,\"connected\":true})"
+    },
+    {
+      "id": "05.browser-to-remote-clipboard",
+      "what": "browser clipboard text pastes into the remote application (unicode-safe data URL navigated)",
+      "detail": "window title \"erin wartia - Penelusuran Google - Google Chrome\" does not contain RASTPASTE49017"
+    }
+  ],
+  "exitCode": 1,
+  "focusProbe": {
+    "activeElement": {
+      "tag": "DIV",
+      "id": "",
+      "className": "win-body linux-native-window"
+    },
+    "activeIsViewer": false,
+    "viewerActiveElement": {
+      "tag": "TEXTAREA",
+      "id": "pasteboard",
+      "className": ""
+    },
+    "viewer": {
+      "version": "1.3.0",
+      "connected": true,
+      "clipboardEnabled": true,
+      "clipboardDirection": "both",
+      "captureKeyboard": true,
+      "keyboardSwap": false,
+      "windows": 1
+    },
+    "nativeWindowCount": 1,
+    "adoptedCanvases": 1
+  },
+  "typingProbe": {
+    "typed": "data:text/html,RASTTYPE49017",
+    "title": "",
+    "candidate": {
+      "x": 0.45,
+      "y": 100
+    },
+    "ok": true
+  },
+  "remoteCopy": {
+    "expected": "RASTTYPE49017",
+    "actual": "RAST-SENTINEL-49-017",
+    "exact": false,
+    "changed": false
+  },
+  "remoteCopyDiagnostics": {
+    "toasts": [],
+    "snapshot": {
+      "version": "1.3.0",
+      "clipboardEnabled": true,
+      "clipboardDirection": "both",
+      "clipboardPending": 0,
+      "clipboardLastEventAt": 0,
+      "keyboardSwap": false,
+      "captureKeyboard": true,
+      "connected": true
+    },
+    "consoleTail": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 403 ()"
+      },
+      {
+        "type": "info",
+        "text": "[RAST native shim] loaded v1.3.0 (session key 189714f9602fa596e992d3af06fd5114)"
+      },
+      {
+        "type": "log",
+        "text": "initializing clipboard: enabled= true , poll= true , preferred format= text/plain"
+      },
+      {
+        "type": "log",
+        "text": "got a keyboard layout map: KeyboardLayoutMap"
+      },
+      {
+        "type": "info",
+        "text": "[RAST native shim] captured XpraClient, version 1.3.0"
+      },
+      {
+        "type": "log",
+        "text": "using new navigator.clipboard"
+      },
+      {
+        "type": "log",
+        "text": "clipboard polling:  true"
+      },
+      {
+        "type": "log",
+        "text": "no clipboard write support: no images, navigator.clipboard= Clipboard"
+      },
+      {
+        "type": "log",
+        "text": "clipboard targets:  [text/plain, text/html, UTF8_STRING, TEXT, STRING]"
+      },
+      {
+        "type": "log",
+        "text": "clipboard preferred format:  text/plain"
+      },
+      {
+        "type": "info",
+        "text": "[RAST native shim] released the viewer clipboard autofocus"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 404 ()"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 404 ()"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 404 ()"
+      }
+    ]
+  },
+  "pasteProbe": {
+    "payload": "data:text/html,RASTPASTE49017",
+    "title": "erin wartia - Penelusuran Google - Google Chrome",
+    "ok": false
+  },
+  "pasteDiagnostics": {
+    "toasts": [],
+    "snapshot": {
+      "version": "1.3.0",
+      "clipboardEnabled": true,
+      "clipboardDirection": "both",
+      "clipboardPending": 0,
+      "clipboardLastEventAt": 1795497608412,
+      "keyboardSwap": false,
+      "captureKeyboard": true,
+      "connected": true
+    },
+    "consoleTail": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 403 ()"
+      },
+      {
+        "type": "info",
+        "text": "[RAST native shim] loaded v1.3.0 (session key 189714f9602fa596e992d3af06fd5114)"
+      },
+      {
+        "type": "log",
+        "text": "initializing clipboard: enabled= true , poll= true , preferred format= text/plain"
+      },
+      {
+        "type": "log",
+        "text": "got a keyboard layout map: KeyboardLayoutMap"
+      },
+      {
+        "type": "info",
+        "text": "[RAST native shim] captured XpraClient, version 1.3.0"
+      },
+      {
+        "type": "log",
+        "text": "using new navigator.clipboard"
+      },
+      {
+        "type": "log",
+        "text": "clipboard polling:  true"
+      },
+      {
+        "type": "log",
+        "text": "no clipboard write support: no images, navigator.clipboard= Clipboard"
+      },
+      {
+        "type": "log",
+        "text": "clipboard targets:  [text/plain, text/html, UTF8_STRING, TEXT, STRING]"
+      },
+      {
+        "type": "log",
+        "text": "clipboard preferred format:  text/plain"
+      },
+      {
+        "type": "info",
+        "text": "[RAST native shim] released the viewer clipboard autofocus"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 404 ()"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 404 ()"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 404 ()"
+      }
+    ]
+  },
+  "consoleLog": [
+    {
+      "type": "error",
+      "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 403 ()"
+    },
+    {
+      "type": "error",
+      "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self' 'unsafe-inline' 'unsafe-eval'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 ()"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 ()"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 ()"
+    }
+  ]
+}

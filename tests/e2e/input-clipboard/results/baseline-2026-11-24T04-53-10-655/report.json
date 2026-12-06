@@ -1,0 +1,28 @@
+{
+  "runId": "baseline-2026-11-24T04-53-10-655",
+  "mode": "baseline",
+  "url": "https://desktop.lufria.tech",
+  "user": "t-bob",
+  "emulatedMac": false,
+  "startedAt": "2026-11-24T04:53:10.665Z",
+  "finishedAt": "2026-11-24T04:53:27.748Z",
+  "checks": [
+    {
+      "id": "00.login",
+      "what": "signed in through the real form",
+      "status": "pass",
+      "detail": null
+    }
+  ],
+  "observations": [],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T04-53-10-655/99-final.png"
+  ],
+  "failures": [
+    {
+      "id": "fatal",
+      "what": "page.waitForSelector: Timeout 15000ms exceeded.\nCall log:\n  - waiting for locator('.start-menu') to be visible\n\n    at launchFromApplications (/home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:264:14)\n    at async run (/home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:478:5)\n    at async file:///home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:654:3"
+    }
+  ],
+  "exitCode": 1
+}

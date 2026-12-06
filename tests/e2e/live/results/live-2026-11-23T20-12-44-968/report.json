@@ -1,0 +1,690 @@
+{
+  "kind": "rast-live-native-production-verification",
+  "url": "https://desktop.lufria.tech",
+  "ranAt": "2026-11-23T20:13:01.574Z",
+  "durationMs": 16605,
+  "bootstrap": null,
+  "users": {
+    "alice": {
+      "username": "t-alice",
+      "id": 127
+    },
+    "bob": {
+      "username": "t-bob",
+      "id": 128
+    }
+  },
+  "checks": [
+    {
+      "id": "prod.health",
+      "what": "production /healthz answers 200",
+      "status": "pass",
+      "detail": "HTTP 200"
+    },
+    {
+      "id": "prod.login.alice",
+      "what": "t-alice signs in through the real form",
+      "status": "pass",
+      "detail": {
+        "context": "[object Object]",
+        "page": "[object Object]",
+        "logs": [
+          {
+            "type": "error",
+            "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 403 ()"
+          },
+          {
+            "type": "error",
+            "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self' 'unsafe-inline' 'unsafe-eval'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 403 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 403 ()"
+          },
+          {
+            "type": "error",
+            "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self' 'unsafe-inline' 'unsafe-eval'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          }
+        ],
+        "me": {
+          "user": {
+            "id": 127,
+            "username": "t-alice",
+            "displayName": "t-alice",
+            "role": "user",
+            "superAdmin": false,
+            "active": true,
+            "quotaBytes": 21474836480,
+            "usedBytes": 137760794,
+            "mustChangePassword": false,
+            "createdAt": 1794898106520,
+            "updatedAt": 1794898106520,
+            "lastLoginAt": 1795464766741,
+            "groups": [],
+            "groupIds": []
+          },
+          "csrfToken": "bdd34f492c95ac4769da70047f018e44137733ba96d80cb872bea70ef5427ccd",
+          "sessionExpiresAt": 1796069566772,
+          "features": {
+            "docker": true,
+            "apps": false,
+            "backup": false,
+            "monitor": true,
+            "activityLogs": true,
+            "fileStation": true
+          },
+          "permissions": {
+            "apps": {
+              "applications": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "Docker",
+                "installed": true
+              },
+              "backup": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "Backup Center",
+                "installed": true
+              },
+              "controlpanel": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "Control Panel",
+                "installed": true
+              },
+              "files": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "File Station",
+                "installed": true
+              },
+              "logs": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "Activity Logs",
+                "installed": true
+              },
+              "monitor": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "Resource Monitor",
+                "installed": true
+              },
+              "packages": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "App Center",
+                "installed": true
+              },
+              "terminal": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "Terminal",
+                "installed": true
+              }
+            },
+            "groups": []
+          },
+          "serverTime": 1795464767511
+        }
+      }
+    },
+    {
+      "id": "prod.login.bob",
+      "what": "t-bob signs in (for the cross-user isolation check)",
+      "status": "pass",
+      "detail": {
+        "context": "[object Object]",
+        "page": "[object Object]",
+        "logs": [
+          {
+            "type": "error",
+            "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 403 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 403 ()"
+          },
+          {
+            "type": "error",
+            "text": "Failed to load resource: the server responded with a status of 404 ()"
+          }
+        ],
+        "me": {
+          "user": {
+            "id": 128,
+            "username": "t-bob",
+            "displayName": "t-bob",
+            "role": "user",
+            "superAdmin": false,
+            "active": true,
+            "quotaBytes": 21474836480,
+            "usedBytes": 36864,
+            "mustChangePassword": false,
+            "createdAt": 1794898106927,
+            "updatedAt": 1794898106927,
+            "lastLoginAt": 1795464769062,
+            "groups": [],
+            "groupIds": []
+          },
+          "csrfToken": "e704294c8cbf3ee27fc32f1487cc602f963b9aa968c6cfe96d7e2c207095ea9f",
+          "sessionExpiresAt": 1796069569094,
+          "features": {
+            "docker": true,
+            "apps": false,
+            "backup": false,
+            "monitor": true,
+            "activityLogs": true,
+            "fileStation": true
+          },
+          "permissions": {
+            "apps": {
+              "applications": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "Docker",
+                "installed": true
+              },
+              "backup": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "Backup Center",
+                "installed": true
+              },
+              "controlpanel": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "Control Panel",
+                "installed": true
+              },
+              "files": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "File Station",
+                "installed": true
+              },
+              "logs": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "Activity Logs",
+                "installed": true
+              },
+              "monitor": {
+                "allowed": true,
+                "readOnly": false,
+                "label": "Resource Monitor",
+                "installed": true
+              },
+              "packages": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "App Center",
+                "installed": true
+              },
+              "terminal": {
+                "allowed": false,
+                "readOnly": false,
+                "label": "Terminal",
+                "installed": true
+              }
+            },
+            "groups": []
+          },
+          "serverTime": 1795464769817
+        }
+      }
+    },
+    {
+      "id": "prod.native.enabled",
+      "what": "the server offers the native Linux app API",
+      "status": "pass",
+      "detail": {
+        "appId": "google-chrome",
+        "backend": "native",
+        "status": "ready"
+      }
+    },
+    {
+      "id": "prod.native.session-api",
+      "what": "GET /api/linux-apps/session answers for t-alice",
+      "status": "pass",
+      "detail": {
+        "hasSession": true
+      }
+    },
+    {
+      "id": "cleanup.leftover-windows",
+      "what": "no leftover native app window from earlier runs",
+      "status": "pass",
+      "detail": "none"
+    },
+    {
+      "id": "01.launch.applications",
+      "what": "open Google Chrome from the Applications menu",
+      "status": "pass",
+      "detail": 1795464770769
+    },
+    {
+      "id": "01.window.adopted",
+      "what": "exactly one adopted `.linux-native-window` appears",
+      "status": "pass",
+      "detail": [
+        {
+          "id": "win-2",
+          "appId": "linux:google-chrome:4194307",
+          "title": "New Tab - Google Chrome",
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "rect": {
+            "x": 18,
+            "y": 44,
+            "width": 1447,
+            "height": 798
+          },
+          "native": true,
+          "starting": false,
+          "problem": false,
+          "iframeCount": 0,
+          "visibleIframes": 0,
+          "adopted": [
+            {
+              "wid": "4194307",
+              "canvasCount": 1,
+              "videoCount": 0,
+              "canvases": [
+                {
+                  "width": 1462,
+                  "height": 806,
+                  "clientWidth": 1460,
+                  "clientHeight": 764,
+                  "visible": true
+                }
+              ],
+              "windowheads": [
+                {
+                  "display": "none",
+                  "visible": false
+                }
+              ]
+            }
+          ],
+          "toolbarNodes": []
+        }
+      ]
+    },
+    {
+      "id": "01.window.single",
+      "what": "exactly one RAST window hosts Chrome (no duplicates)",
+      "status": "pass",
+      "detail": "win-2"
+    },
+    {
+      "id": "01.window.native-body",
+      "what": "the window body is `.linux-native-window` with an adopted remote surface",
+      "status": "pass",
+      "detail": "New Tab - Google Chrome | wid 4194307 | canvas 1462x806"
+    },
+    {
+      "id": "01.window.no-iframe",
+      "what": "the app window body contains no iframe (transport stays outside)",
+      "status": "pass",
+      "detail": "0 iframes"
+    },
+    {
+      "id": "01.window.no-xpra-chrome",
+      "what": "no Xpra toolbar/remote-desktop chrome is visible inside the window",
+      "status": "pass",
+      "detail": "no toolbar nodes, Xpra decorations hidden"
+    },
+    {
+      "id": "01.transport.hidden",
+      "what": "the single `.linux-native-session-frame` transport iframe is off-screen and outside every window",
+      "status": "pass",
+      "detail": "off-screen at x=-30000 (right=-28280), outside all windows, display:block"
+    },
+    {
+      "id": "01.surface.only-native",
+      "what": "no remote viewer surface exists outside the adopted window",
+      "status": "pass",
+      "detail": "all visible canvases/videos are inside the app window"
+    },
+    {
+      "id": "02.appcenter",
+      "what": "App Center tile launch path",
+      "status": "skip",
+      "detail": "App Center is admin-only in RAST 0.18.3 (packages app). t-alice: permissions.apps.packages={\"allowed\":false,\"readOnly\":false,\"label\":\"App Center\",\"installed\":true}, GET /api/packages -> HTTP 403. Pass RAST_LIVE_ADMIN_USER/RAST_LIVE_ADMIN_PASSWORD to exercise this path with an administrator."
+    },
+    {
+      "id": "03.ctrl-n",
+      "what": "Ctrl+N inside the Chrome window creates a second independent RAST window",
+      "status": "pass",
+      "detail": "win-2,win-3 (new wid 4194311)"
+    },
+    {
+      "id": "03.taskbar",
+      "what": "each window has its own taskbar entry",
+      "status": "pass",
+      "detail": "New Tab - Google Chrome | New Tab - Google Chrome"
+    },
+    {
+      "id": "03.drag",
+      "what": "a window can be dragged by its title bar",
+      "status": "pass",
+      "detail": "{\"x\":12,\"y\":60,\"width\":1460,\"height\":764} -> {\"x\":-108,\"y\":130,\"width\":1460,\"height\":764}"
+    },
+    {
+      "id": "03.resize",
+      "what": "the window resizes and the remote surface follows",
+      "status": "fail",
+      "error": "window did not resize ({\"x\":-108,\"y\":130,\"width\":1460,\"height\":764} -> {\"x\":-108,\"y\":130,\"width\":1460,\"height\":764})"
+    },
+    {
+      "id": "03.minimize-restore",
+      "what": "the window minimizes and restores",
+      "status": "pass",
+      "detail": "minimized and restored through the taskbar"
+    },
+    {
+      "id": "03.maximize",
+      "what": "the window maximizes to the desktop area",
+      "status": "pass",
+      "detail": "1480x864"
+    },
+    {
+      "id": "03.close-one",
+      "what": "closing one window leaves the other one running",
+      "status": "pass",
+      "detail": "closed win-3; win-2 still adopted"
+    },
+    {
+      "id": "04.before.host",
+      "what": "host state is captured before the reload",
+      "status": "pass",
+      "detail": {
+        "label": "before-refresh",
+        "at": "2026-11-23T20:12:57.473Z",
+        "identity": {
+          "username": "rast-u127",
+          "uid": 200127,
+          "gid": 200127,
+          "home": "/var/lib/rast/linux-users/127"
+        },
+        "sessionUnit": "rast-xpra-u127",
+        "session": {
+          "active": "active",
+          "sub": "running",
+          "mainPid": 2556687,
+          "memoryBytes": 349896704,
+          "tasks": 48,
+          "cpuNs": 10075344000
+        },
+        "appUnits": [
+          {
+            "unit": "rast-app-u200127-google-chrome-3.service",
+            "active": "active",
+            "sub": "running",
+            "memoryBytes": 337395712,
+            "tasks": 205
+          }
+        ],
+        "chromeProcesses": 15
+      }
+    },
+    {
+      "id": "04.before.windows",
+      "what": "the adopted window state is captured before the reload",
+      "status": "pass",
+      "detail": {
+        "count": 1,
+        "ids": [
+          "win-2"
+        ],
+        "wids": [
+          "4194307"
+        ]
+      }
+    },
+    {
+      "id": "04.reload",
+      "what": "the desktop page reloads",
+      "status": "pass",
+      "detail": "reloaded"
+    },
+    {
+      "id": "04.readopted",
+      "what": "the same windows are re-adopted without duplication",
+      "status": "pass",
+      "detail": "1 window(s), same remote window ids"
+    },
+    {
+      "id": "04.after.host",
+      "what": "the same Linux session/processes still run after the reload",
+      "status": "pass",
+      "detail": "unit rast-xpra-u127 active, MainPID 2556687, 16 chrome processes"
+    },
+    {
+      "id": "05.bob.403",
+      "what": "t-bob gets 403 when requesting t-alice's session URL",
+      "status": "pass",
+      "detail": "HTTP 403"
+    },
+    {
+      "id": "05.anonymous.401",
+      "what": "an anonymous browser gets 401 when requesting the session URL",
+      "status": "pass",
+      "detail": "HTTP 401"
+    },
+    {
+      "id": "05.bob.session-own",
+      "what": "t-bob's own session API never returns t-alice's session",
+      "status": "pass",
+      "detail": "HTTP 200 (own session only)"
+    }
+  ],
+  "phases": [
+    {
+      "id": "00-preflight",
+      "title": "Production reachability, version and native app availability",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:12:45.075Z",
+      "durationMs": 5236,
+      "error": null
+    },
+    {
+      "id": "01-native-window",
+      "title": "Applications -> Google Chrome becomes one adopted native window",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:12:50.311Z",
+      "durationMs": 1413,
+      "error": null
+    },
+    {
+      "id": "02-appcenter",
+      "title": "App Center tile launch; closing App Center keeps the app window",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:12:51.724Z",
+      "durationMs": 357,
+      "error": null
+    },
+    {
+      "id": "03-multiwindow",
+      "title": "Ctrl+N gives a second independent window; taskbar, drag, resize, minimize, maximize, close",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:12:52.081Z",
+      "durationMs": 5337,
+      "error": null
+    },
+    {
+      "id": "04-refresh",
+      "title": "Page reload re-adopts the same windows without duplicating processes",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:12:57.418Z",
+      "durationMs": 2937,
+      "error": null
+    },
+    {
+      "id": "05-isolation",
+      "title": "Another signed-in user (and anonymous) cannot open t-alice's session URL",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:13:00.355Z",
+      "durationMs": 786,
+      "error": null
+    },
+    {
+      "id": "06-metrics",
+      "title": "Collect session metrics and write the JSON/markdown report",
+      "status": "pass",
+      "startedAt": "2026-11-23T20:13:01.141Z",
+      "durationMs": 119,
+      "error": null
+    }
+  ],
+  "metrics": {
+    "clickToFirstWindowMs": {
+      "value": 539,
+      "unit": "ms"
+    },
+    "sessionMemoryBytes": {
+      "value": 304336896,
+      "unit": "bytes"
+    },
+    "sessionTasks": {
+      "value": 24,
+      "unit": ""
+    },
+    "appProcessCount": {
+      "value": 16,
+      "unit": ""
+    },
+    "appUnitCount": {
+      "value": 1,
+      "unit": ""
+    },
+    "adoptedWindowCount": {
+      "value": 2,
+      "unit": ""
+    },
+    "refreshReAdoptMs": {
+      "value": 2611,
+      "unit": "ms"
+    },
+    "sessionMemoryBytesAfterRefresh": {
+      "value": 307863552,
+      "unit": "bytes"
+    },
+    "processCountAfterRefresh": {
+      "value": 16,
+      "unit": ""
+    },
+    "adoptedWindowCountFinal": {
+      "value": 1,
+      "unit": ""
+    },
+    "sessionMemoryBytesFinal": {
+      "value": 368148480,
+      "unit": "bytes"
+    },
+    "sessionTasksFinal": {
+      "value": 24,
+      "unit": ""
+    },
+    "processCountFinal": {
+      "value": 16,
+      "unit": ""
+    },
+    "appUnitCountFinal": {
+      "value": 1,
+      "unit": ""
+    },
+    "appUnitsMemoryBytes": {
+      "value": 357765120,
+      "unit": "bytes"
+    }
+  },
+  "details": [
+    "credentials loaded for users: alice, bob",
+    "target: https://desktop.lufria.tech",
+    "browser: 156.0.8078.4 (headless: true)",
+    "production RAST 0.18.3 (RAST)",
+    "t-alice user id 127",
+    "t-bob user id 128",
+    "Google Chrome: id=google-chrome backend=native status=ready",
+    "host state: {\"session\":{\"active\":\"active\",\"sub\":\"running\",\"mainPid\":2556687,\"memoryBytes\":304336896,\"tasks\":24,\"cpuNs\":7572252000},\"appUnits\":[{\"unit\":\"rast-app-u200127-google-chrome-3.service\",\"active\":\"active\",\"sub\":\"running\",\"memoryBytes\":262369280,\"tasks\":198}],\"chromeProcesses\":16}",
+    "session viewer URL: /linux-apps/session/<redacted>/",
+    "final: 1 adopted window(s), session unit rast-xpra-u127 active/running, memory 351.1 MiB, 16 Chrome processes",
+    "closed the verification windows on the t-alice desktop"
+  ],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/00-desktop-signed-in.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/01-desktop-chrome-window.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/01-window-body-closeup.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/02-appcenter-unavailable.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/03-two-chrome-windows.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/03-after-closing-one-window.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/04-after-refresh.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/05-bob-forbidden.png",
+    "/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-12-44-968/05-anonymous-unauthorized.png"
+  ],
+  "failures": [
+    {
+      "id": "03.resize",
+      "what": "the window resizes and the remote surface follows",
+      "status": "fail",
+      "error": "window did not resize ({\"x\":-108,\"y\":130,\"width\":1460,\"height\":764} -> {\"x\":-108,\"y\":130,\"width\":1460,\"height\":764})"
+    }
+  ]
+}

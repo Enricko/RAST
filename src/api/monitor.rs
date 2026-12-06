@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
-    monitor::{DEFAULT_HISTORY_POINTS, HISTORY_CAPACITY},
+    monitor::{MonitorView, DEFAULT_HISTORY_POINTS, HISTORY_CAPACITY},
     state::AppState,
 };
 
@@ -30,6 +30,8 @@ pub fn routes() -> Router<AppState> {
 pub struct HistoryQuery {
     pub metric: Option<String>,
     pub points: Option<String>,
+    /// `gpuN`, only with `metric=gpu`.
+    pub device: Option<String>,
 }
 
 /// May this account see host-wide container inventory?
@@ -47,6 +49,15 @@ pub async fn can_see_containers(state: &AppState, user: &AuthUser) -> bool {
         .unwrap_or(false)
 }
 
+/// What an account sees of the monitor: administrators the GPUs' identity,
+/// accounts with Applications access the container inventory.
+pub async fn view_for(state: &AppState, user: &AuthUser) -> MonitorView {
+    MonitorView {
+        admin: user.is_admin(),
+        containers: can_see_containers(state, user).await,
+    }
+}
+
 /// Validate the requested history metric. Kept separate so it can be unit
 /// tested without building an `AppState`.
 pub fn parse_metric(metric: Option<&str>) -> AppResult<&'static str> {
@@ -54,35 +65,62 @@ pub fn parse_metric(metric: Option<&str>) -> AppResult<&'static str> {
         "cpu" => Ok("cpu"),
         "mem" | "memory" => Ok("mem"),
         "net" | "network" => Ok("net"),
+        "gpu" | "gpus" => Ok("gpu"),
         other => Err(AppError::bad_request(format!(
-            "unsupported monitor metric {other:?} (expected cpu, mem or net)"
+            "unsupported monitor metric {other:?} (expected cpu, mem, net or gpu)"
         ))),
     }
+}
+
+/// `device` is `gpu` and one or two digits, and only for `metric=gpu`.
+pub fn parse_device<'a>(metric: &str, device: Option<&'a str>) -> AppResult<Option<&'a str>> {
+    let Some(device) = device else {
+        return Ok(None);
+    };
+    let digits = device.strip_prefix("gpu").unwrap_or_default();
+    if metric != "gpu" {
+        return Err(AppError::bad_request("device is only for metric=gpu"));
+    }
+    if !(1..=2).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::bad_request(
+            "device must be gpu0, gpu1, … (gpu and one or two digits)",
+        ));
+    }
+    Ok(Some(device))
 }
 
 /// GET /api/monitor/snapshot — latest sample, sampling on demand if the
 /// maintenance timer has not produced one yet.
 pub async fn snapshot(State(state): State<AppState>, user: AuthUser) -> Json<Value> {
-    let can_see_containers = can_see_containers(&state, &user).await;
+    let view = view_for(&state, &user).await;
     let snapshot = match state.monitor.latest() {
         Some(snapshot) => snapshot,
         None => state.monitor.sample().await,
     };
-    Json(crate::monitor::redact_for(can_see_containers, &snapshot))
+    Json(crate::monitor::redact_for(&view, &snapshot))
 }
 
-/// GET /api/monitor/history?metric=cpu|mem|net&points=120
+/// GET /api/monitor/history?metric=cpu|mem|net|gpu&points=120[&device=gpu0]
 pub async fn history(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(query): Query<HistoryQuery>,
 ) -> AppResult<Json<Value>> {
     let metric = parse_metric(query.metric.as_deref())?;
+    let device = parse_device(metric, query.device.as_deref())?;
     let points = crate::api::parse_bounded(
         query.points.as_deref(),
         DEFAULT_HISTORY_POINTS,
         HISTORY_CAPACITY,
     );
+    if metric == "gpu" {
+        // Every account with Resource Monitor access; labels follow the role.
+        return Ok(Json(state.monitor.gpu_history(
+            device,
+            points,
+            user.is_admin(),
+        )));
+    }
     let series = state
         .monitor
         .history(metric, points)
@@ -94,7 +132,7 @@ pub async fn history(
 /// GET /api/monitor/containers — container resource samples. Returns an empty
 /// list (with a reason) when Docker is disabled or the worker is unavailable.
 pub async fn containers(State(state): State<AppState>, user: AuthUser) -> Json<Value> {
-    let can_see_containers = can_see_containers(&state, &user).await;
+    let view = view_for(&state, &user).await;
     let mut body = state.monitor.containers();
     if let Some(snapshot) = state.monitor.latest() {
         if let Some(object) = body.as_object_mut() {
@@ -113,7 +151,7 @@ pub async fn containers(State(state): State<AppState>, user: AuthUser) -> Json<V
             );
         }
     }
-    Json(crate::monitor::redact_for(can_see_containers, &body))
+    Json(crate::monitor::redact_for(&view, &body))
 }
 
 /// Small endpoint summary used by tests and documentation tooling.
@@ -121,6 +159,7 @@ pub fn endpoint_list() -> Value {
     json!([
         "GET /api/monitor/snapshot",
         "GET /api/monitor/history?metric=cpu|mem|net&points=120",
+        "GET /api/monitor/history?metric=gpu&points=60[&device=gpu0]",
         "GET /api/monitor/containers"
     ])
 }
@@ -181,8 +220,38 @@ mod tests {
         assert_eq!(parse_metric(Some("mem")).unwrap(), "mem");
         assert_eq!(parse_metric(Some("memory")).unwrap(), "mem");
         assert_eq!(parse_metric(Some("network")).unwrap(), "net");
+        assert_eq!(parse_metric(Some("gpu")).unwrap(), "gpu");
+        assert_eq!(parse_metric(Some("GPUs")).unwrap(), "gpu");
         let err = parse_metric(Some("disk")).unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.to_string().contains("gpu"),
+            "the message lists gpu: {err}"
+        );
+
+        // `device`: gpu and one or two digits, only with metric=gpu.
+        assert_eq!(parse_device("gpu", None).unwrap(), None);
+        for ok in ["gpu0", "gpu1", "gpu15", "gpu99"] {
+            assert_eq!(parse_device("gpu", Some(ok)).unwrap(), Some(ok));
+        }
+        for bad in [
+            "",
+            "gpu",
+            "gpu123",
+            "GPU0",
+            "gpu-1",
+            "gpu0 ",
+            "card0",
+            "gpu0/../x",
+            "0",
+            "gpua",
+        ] {
+            let err = parse_device("gpu", Some(bad)).unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        for metric in ["cpu", "mem", "net"] {
+            assert!(parse_device(metric, Some("gpu0")).is_err(), "{metric}");
+        }
     }
 
     #[tokio::test]
@@ -216,6 +285,7 @@ mod tests {
             Query(HistoryQuery {
                 metric: Some("mem".into()),
                 points: Some("5".into()),
+                device: None,
             }),
         )
         .await
@@ -230,13 +300,35 @@ mod tests {
             State(state.clone()),
             admin(),
             Query(HistoryQuery {
-                metric: Some("gpu".into()),
+                metric: Some("disk".into()),
                 points: None,
+                device: None,
             }),
         )
         .await
         .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // `gpu` answers 200 for every account; no GPU: available false.
+        for user in [admin(), normal_user()] {
+            let response = history(
+                State(state.clone()),
+                user,
+                Query(HistoryQuery {
+                    metric: Some("gpu".into()),
+                    points: None,
+                    device: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = body_json(response).await;
+            assert_eq!(body["metric"], "gpu");
+            assert_eq!(body["available"], false);
+            assert_eq!(body["devices"], json!([]));
+        }
 
         let response = containers(State(state.clone()), admin())
             .await
@@ -255,5 +347,142 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["containers"], json!([]));
         assert_eq!(body["containersRestricted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn gpu_history_for_every_gpu_and_one() {
+        use crate::monitor::gpu::{GpuView, State as GpuState, Vendor};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(dir.path())).await.unwrap();
+        let view = |id: &str, pci: &str, vendor: Vendor, label: &str, load: f64| {
+            let mut v = GpuView::new(id.into(), pci, vendor, label.into());
+            v.state = GpuState::Awake;
+            v.load_percent = Some(load);
+            v
+        };
+        let gpu = state.monitor.gpu();
+        for load in [4.0, 8.0] {
+            gpu.store(
+                vec![
+                    view(
+                        "gpu0",
+                        "0000:00:02.0",
+                        Vendor::Intel,
+                        "UHD Graphics 630",
+                        load,
+                    ),
+                    view(
+                        "gpu1",
+                        "0000:01:00.0",
+                        Vendor::Nvidia,
+                        "GeForce GTX 1660 Ti",
+                        load + 1.0,
+                    ),
+                ],
+                crate::monitor::now_ms(),
+            );
+        }
+        let ask = |user: AuthUser, device: Option<&str>, points: Option<&str>| {
+            let state = state.clone();
+            let device = device.map(str::to_string);
+            let points = points.map(str::to_string);
+            async move {
+                history(
+                    State(state),
+                    user,
+                    Query(HistoryQuery {
+                        metric: Some("gpu".into()),
+                        points,
+                        device,
+                    }),
+                )
+                .await
+            }
+        };
+
+        let all = body_json(
+            ask(admin(), None, Some("60"))
+                .await
+                .unwrap()
+                .into_response(),
+        )
+        .await;
+        assert_eq!(all["available"], true);
+        assert_eq!(all["retention"], 720);
+        assert_eq!(all["devices"].as_array().unwrap().len(), 2);
+        assert_eq!(all["devices"][1]["label"], "GeForce GTX 1660 Ti");
+        assert_eq!(all["devices"][1]["points"].as_array().unwrap().len(), 2);
+        assert_eq!(all["devices"][1]["points"][1]["value"], 9.0);
+
+        let one = body_json(
+            ask(admin(), Some("gpu1"), Some("1"))
+                .await
+                .unwrap()
+                .into_response(),
+        )
+        .await;
+        assert_eq!(one["device"], "gpu1");
+        assert_eq!(one["vendor"], "nvidia");
+        assert_eq!(one["points"].as_array().unwrap().len(), 1);
+        assert_eq!(one["points"][0]["loadPercent"], 9.0);
+
+        // Other accounts get the vendor labels, in both forms.
+        let other = body_json(
+            ask(normal_user(), None, None)
+                .await
+                .unwrap()
+                .into_response(),
+        )
+        .await;
+        assert_eq!(other["devices"][0]["label"], "Intel GPU");
+        assert_eq!(other["devices"][1]["label"], "NVIDIA GPU");
+        assert!(!other.to_string().contains("GeForce"));
+        let other = body_json(
+            ask(normal_user(), Some("gpu1"), None)
+                .await
+                .unwrap()
+                .into_response(),
+        )
+        .await;
+        assert_eq!(other["label"], "NVIDIA GPU");
+
+        // A well-formed id without a GPU: 200, nothing available.
+        let none = body_json(
+            ask(admin(), Some("gpu7"), None)
+                .await
+                .unwrap()
+                .into_response(),
+        )
+        .await;
+        assert_eq!(none["available"], false);
+        assert_eq!(none["points"], json!([]));
+
+        // A malformed device, or a device with another metric: 400.
+        for bad in ["gpu", "gpu100", "x", "gpu0;"] {
+            let err = ask(admin(), Some(bad), None).await.unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let err = history(
+            State(state.clone()),
+            admin(),
+            Query(HistoryQuery {
+                metric: Some("cpu".into()),
+                points: None,
+                device: Some("gpu0".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // The snapshot carries the same GPUs after the next sample.
+        let sample = state.monitor.sample().await;
+        assert_eq!(sample["gpus"].as_array().unwrap().len(), 2);
+        let non_admin = snapshot(State(state.clone()), normal_user())
+            .await
+            .into_response();
+        let body = body_json(non_admin).await;
+        assert_eq!(body["gpus"][1]["label"], "NVIDIA GPU");
+        assert!(body["gpus"][1].get("pciAddress").is_none());
     }
 }

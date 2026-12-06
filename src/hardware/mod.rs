@@ -20,7 +20,7 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::{
     events::{EventBus, EventScope},
-    terminal::{TerminalClient, TerminalError, HARDWARE_VERSION},
+    terminal::{TerminalClient, TerminalError, HARDWARE_PROBE_SINCE},
 };
 
 use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
@@ -29,6 +29,8 @@ pub mod detect;
 pub mod disks;
 pub mod gpu;
 pub mod inspect;
+pub mod metrics;
+pub mod metrics_unit;
 pub mod nvml;
 pub mod pmu;
 pub mod probe;
@@ -423,7 +425,7 @@ impl Hardware {
             Ok(status) => {
                 let serves = status["hardware"]
                     .as_u64()
-                    .is_some_and(|v| v >= u64::from(HARDWARE_VERSION));
+                    .is_some_and(|v| v >= u64::from(HARDWARE_PROBE_SINCE));
                 if !serves {
                     return ProbeView::without_answer("helper-old", HELPER_OLD);
                 }
@@ -483,6 +485,29 @@ impl Hardware {
             Err(_) => tracing::warn!("could not write the hardware probe"),
         }
         self.lock().cache = Some(Arc::new(stored));
+    }
+
+    /// The inventory, read when it is missing (the GPU sampler's source,
+    /// `docs/BROWSER-DESIGN.md` §16.7).
+    pub async fn inventory(&self) -> Arc<Inventory> {
+        let known = self.lock().inventory.clone();
+        match known {
+            Some(inventory) => inventory,
+            None => self.read_inventory().await,
+        }
+    }
+
+    /// The video memory NVML told the last probe for the GPU at
+    /// `pci_address`: what a sleeping GPU shows as its total.
+    pub fn nvml_memory_total(&self, pci_address: &str) -> Option<u64> {
+        let probe = self.lock().probe.answer.clone()?;
+        probe
+            .nvml
+            .as_ref()?
+            .gpus
+            .iter()
+            .find(|g| g.pci_address.as_deref() == Some(pci_address))
+            .and_then(|g| g.memory_total_bytes)
     }
 
     /// The report of §15.8. Never waits for a scan; before the first
@@ -808,8 +833,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_phase_one_helper_still_probes() {
+        // A helper from before GPU metrics says `hardware: 1`: the probe
+        // asks for version 1 and confirms codecs as before.
+        let helper = FakeHelper::start(Some(HARDWARE_PROBE_SINCE), false);
+        const { assert!(HARDWARE_PROBE_SINCE < crate::terminal::HARDWARE_METRICS_SINCE) };
+        let rig = rig("intel-igpu", Some(helper.client())).await;
+        rig.hardware.scan(false).await;
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "done");
+        assert_eq!(helper.probes(), 1);
+    }
+
+    #[tokio::test]
     async fn probe_is_cached_by_fingerprint() {
-        let helper = FakeHelper::start(Some(HARDWARE_VERSION), false);
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
         let rig = rig("intel-igpu", Some(helper.client())).await;
         rig.hardware.scan(false).await;
         assert_eq!(helper.probes(), 1);
@@ -865,7 +903,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn rescan_ignores_the_cache() {
-        let helper = FakeHelper::start(Some(HARDWARE_VERSION), false);
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
         let rig = rig("no-gpu", Some(helper.client())).await;
         rig.hardware.scan(false).await;
         rig.hardware.scan(false).await;
@@ -877,7 +915,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn one_scan_at_a_time() {
-        let helper = FakeHelper::start(Some(HARDWARE_VERSION), true);
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), true);
         let rig = rig("no-gpu", Some(helper.client())).await;
         assert!(rig.hardware.rescan(), "the first Rescan starts a scan");
         assert!(!rig.hardware.rescan(), "a second one joins it");

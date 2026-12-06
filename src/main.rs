@@ -170,6 +170,13 @@ enum HardwareCommand {
         /// Node names such as video11
         nodes: Vec<String>,
     },
+    /// Internal: live GPU readings; runs only inside RAST's GPU metrics unit
+    #[command(hide = true)]
+    Metrics {
+        /// Seconds between samples
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=60))]
+        interval: u32,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -607,7 +614,7 @@ async fn terminal_command(
 }
 
 fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    use rast::hardware::{detect::Inventory, inspect, probe::Prober, video, Memory};
+    use rast::hardware::{detect::Inventory, inspect, metrics_unit, probe::Prober, video, Memory};
     match cmd {
         HardwareCommand::Inventory => {
             let inventory = Inventory::read(std::path::Path::new("/"), Memory::system());
@@ -629,6 +636,15 @@ fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error
         HardwareCommand::Nvml | HardwareCommand::V4l2 { .. } if !inspect::in_probe_unit() => {
             eprintln!("this command runs only inside RAST's hardware test units");
             Ok(ExitCode::FAILURE)
+        }
+        HardwareCommand::Metrics { .. } if !metrics_unit::in_metrics_unit() => {
+            eprintln!("this command runs only inside RAST's GPU metrics unit");
+            Ok(ExitCode::FAILURE)
+        }
+        HardwareCommand::Metrics { interval } => {
+            // Runs until the unit stops; a lost counter exits 75.
+            let code = metrics_unit::run(interval);
+            Ok(ExitCode::from(code as u8))
         }
         HardwareCommand::Nvml => {
             println!("{}", serde_json::to_string(&inspect::nvml_report())?);
@@ -1033,6 +1049,8 @@ async fn serve(
     // Hardware: the inventory at once, test encodes through the root helper
     // shortly after (only when drivers or userspace changed).
     rast::hardware::spawn(state.clone());
+    // Resource Monitor's GPU panel: its own task and cache.
+    rast::monitor::gpu::spawn(state.clone());
     let app = rast::api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {

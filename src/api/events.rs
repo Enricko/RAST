@@ -120,11 +120,11 @@ pub async fn stream(
             );
         // Container inventory is limited to administrators and accounts that
         // may use Applications (audit finding F8).
-        let can_see_containers = crate::api::monitor::can_see_containers(&state, &user).await;
+        let view = crate::api::monitor::view_for(&state, &user).await;
         let monitor = Event::default()
             .event("monitor")
             .id(hello_seq.to_string())
-            .data(crate::monitor::redact_for(can_see_containers, &snapshot).to_string());
+            .data(crate::monitor::redact_for(&view, &snapshot).to_string());
         if monitor_allowed {
             futures::stream::iter(vec![Ok::<Event, Infallible>(hello), Ok(monitor)])
         } else {
@@ -295,16 +295,20 @@ async fn deliverable(
         return None;
     }
     // Monitor samples are published once for everyone; redact the container
-    // inventory per connection with the account's *current* Applications
-    // access (cached, generation-aware), so a revocation applies to the very
+    // inventory and the GPUs' identity per connection with the account's
+    // *current* role and Applications access (cached, generation-aware), so a revocation applies to the very
     // next sample without reconnecting.
     let payload = if event.kind == "monitor" {
-        let can_see = user.is_admin()
+        let containers = user.is_admin()
             || access::app_access(db, user, "applications")
                 .await
                 .map(|access| access.allowed)
                 .unwrap_or(false);
-        crate::monitor::redact_for(can_see, &event.data)
+        let view = crate::monitor::MonitorView {
+            admin: user.is_admin(),
+            containers,
+        };
+        crate::monitor::redact_for(&view, &event.data)
     } else {
         event.data
     };

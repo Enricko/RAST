@@ -763,7 +763,7 @@ pub struct Apps {
     lock: Mutex<()>,
 }
 
-fn safe_path(path: &Path) -> bool {
+pub(crate) fn safe_path(path: &Path) -> bool {
     let text = path.as_os_str().as_bytes();
     path.is_absolute()
         && text.len() <= 200

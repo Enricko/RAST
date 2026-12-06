@@ -1,0 +1,21 @@
+{
+  "runId": "after-2026-11-24T05-24-13-357",
+  "mode": "after",
+  "url": "https://desktop.lufria.tech",
+  "user": "t-bob",
+  "emulatedMac": false,
+  "startedAt": "2026-11-24T05:24:13.357Z",
+  "finishedAt": "2026-11-24T05:25:43.959Z",
+  "checks": [],
+  "observations": [],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-24-13-357/99-final.png"
+  ],
+  "failures": [
+    {
+      "id": "fatal",
+      "what": "page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.auth-form, .taskbar') to be visible\n\n    at signIn (/home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:232:14)\n    at async run (/home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:698:5)\n    at async file:///home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:901:3"
+    }
+  ],
+  "exitCode": 1
+}

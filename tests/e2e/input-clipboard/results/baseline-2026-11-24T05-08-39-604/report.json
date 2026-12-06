@@ -1,0 +1,71 @@
+{
+  "runId": "baseline-2026-11-24T05-08-39-604",
+  "mode": "baseline",
+  "url": "https://desktop.lufria.tech",
+  "user": "t-bob",
+  "emulatedMac": false,
+  "startedAt": "2026-11-24T05:08:39.605Z",
+  "finishedAt": "2026-11-24T05:08:51.756Z",
+  "checks": [
+    {
+      "id": "00.login",
+      "what": "signed in through the real form",
+      "status": "pass",
+      "detail": null
+    },
+    {
+      "id": "01.window",
+      "what": "Google Chrome became an adopted native window",
+      "status": "pass",
+      "detail": "win-2 (painted=true, pre-existing=0)"
+    },
+    {
+      "id": "02.focus.desktop",
+      "what": "keyboard focus stays in the RAST desktop document, not the hidden viewer iframe",
+      "status": "pass",
+      "detail": "active=DIV.win-body activeIsViewer=false viewerActive=pasteboard"
+    },
+    {
+      "id": "02.viewer.connected",
+      "what": "the Xpra transport viewer is connected and clipboard-capable",
+      "status": "pass",
+      "detail": "{\"version\":\"1.3.0\",\"connected\":true,\"clipboardEnabled\":true,\"clipboardDirection\":\"both\",\"captureKeyboard\":true,\"keyboardSwap\":false,\"windows\":1}"
+    }
+  ],
+  "observations": [
+    "02.viewer.version: viewer shim version 1.3.0"
+  ],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-08-39-604/01-desktop-native-window.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-08-39-604/01-window-body.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-08-39-604/diagnose-after-select-all.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-08-39-604/diagnose-copy.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-08-39-604/99-final.png"
+  ],
+  "failures": [],
+  "exitCode": 0,
+  "focusProbe": {
+    "activeElement": {
+      "tag": "DIV",
+      "id": "",
+      "className": "win-body linux-native-window"
+    },
+    "activeIsViewer": false,
+    "viewerActiveElement": {
+      "tag": "TEXTAREA",
+      "id": "pasteboard",
+      "className": ""
+    },
+    "viewer": {
+      "version": "1.3.0",
+      "connected": true,
+      "clipboardEnabled": true,
+      "clipboardDirection": "both",
+      "captureKeyboard": true,
+      "keyboardSwap": false,
+      "windows": 1
+    },
+    "nativeWindowCount": 1,
+    "adoptedCanvases": 1
+  }
+}
