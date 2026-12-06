@@ -431,7 +431,7 @@ pub(crate) fn unit_script(unit: &str, description: &str, inner: &str) -> String 
     format!(
         "exec systemd-run --quiet --collect --service-type=exec --unit={unit} \
          --description='{description}' --setenv=DEBIAN_FRONTEND=noninteractive \
-         --property=TimeoutStopSec=600 -- /bin/sh -c '{inner}'"
+         --setenv=LC_ALL=C.UTF-8 --property=TimeoutStopSec=600 -- /bin/sh -c '{inner}'"
     )
 }
 

@@ -121,21 +121,22 @@ pub fn start_script(install: &Install) -> Option<String> {
             ));
             (
                 format!("\"{package}=$ver\""),
-                r#"grep -Eq "^(Remv|Purg) |^Inst [^ ]+ \[""#,
+                r#""^(Remv|Purg) |^Inst [^ ]+ \[""#,
                 REFUSED_DRIVER,
             )
         }
-        None => (
-            package.clone(),
-            r#"grep -Eq "^(Remv|Purg) ""#,
-            REFUSED_REMOVAL,
-        ),
+        None => (package.clone(), r#""^(Remv|Purg) ""#, REFUSED_REMOVAL),
     };
+    // The plan check fails closed: only grep's "no match" (1) goes on, so a
+    // grep error stops the install too. printf, not echo: dash's echo reads
+    // backslash escapes in apt's output. The real run adds --no-remove, so
+    // a plan that changed while apt waited for the lock still removes nothing.
     inner.push_str(&format!(
         "sim=$(apt-get -s install --no-install-recommends {target} 2>&1) || \
-         {{ echo \"E: apt could not plan the install of {package}\"; echo \"$sim\" | grep \"^E:\" | tail -n 1; exit 1; }}; \
-         if echo \"$sim\" | {guard}; then echo \"E: {refusal}\"; exit 1; fi; \
-         exec apt-get install -y -q --no-install-recommends -o DPkg::Lock::Timeout=600 {target}"
+         {{ echo \"E: apt could not plan the install of {package}\"; printf \"%s\\n\" \"$sim\" | grep \"^E:\" | tail -n 1; exit 1; }}; \
+         printf \"%s\\n\" \"$sim\" | grep -Eq {guard}; \
+         case $? in 1) ;; *) echo \"E: {refusal}\"; exit 1;; esac; \
+         exec apt-get install -y -q --no-install-recommends --no-remove -o DPkg::Lock::Timeout=600 {target}"
     ));
     Some(unit_script(
         &unit_name(install),
@@ -283,6 +284,17 @@ impl Hardware {
     }
 }
 
+/// The install claim of [`Hardware::begin_install`]. Dropping it releases
+/// the claim on every path: the job's end, a job that never ran (a failed
+/// submit, a dropped request) and a panic inside the job.
+struct InstallClaim(std::sync::Arc<Hardware>);
+
+impl Drop for InstallClaim {
+    fn drop(&mut self) {
+        self.0.end_install();
+    }
+}
+
 /// Starts the install of `package` → the job's id.
 pub async fn start(
     state: &AppState,
@@ -291,8 +303,9 @@ pub async fn start(
     package: &str,
 ) -> Result<String, Refusal> {
     let install = state.hardware.begin_install(package)?;
+    let claim = InstallClaim(state.hardware.clone());
     let Some(script) = start_script(&install) else {
-        state.hardware.end_install();
+        drop(claim);
         return Err(Refusal::Failed(AppError::internal(
             "an unusual package name",
         )));
@@ -301,6 +314,7 @@ pub async fn start(
     let job_state = state.clone();
     let job_install = install.clone();
     let spec = JobSpec::new("hardware.install", move |ctx: JobContext| async move {
+        let claim = claim;
         let result = run_install(&ctx, &actor, &job_install, &script).await;
         let audit_log = AuditLog::new("hardware.install")
             .actor(&actor)
@@ -322,7 +336,7 @@ pub async fn start(
                 tracing::info!(message = %in_use.message, "no rescan after the install");
             }
         }
-        job_state.hardware.end_install();
+        drop(claim);
         result
     })
     .actor(admin)
@@ -332,10 +346,8 @@ pub async fn start(
             state.hardware.set_install_job(&install.package, &job_id);
             Ok(job_id)
         }
-        Err(error) => {
-            state.hardware.end_install();
-            Err(Refusal::Failed(error))
-        }
+        // The dropped job released the claim.
+        Err(error) => Err(Refusal::Failed(error)),
     }
 }
 
@@ -472,10 +484,12 @@ mod tests {
             "{script}"
         );
         assert!(script.contains(r#"grep -Eq "^(Remv|Purg) ""#), "{script}");
+        assert!(script.contains("case $? in 1) ;; *) echo"), "{script}");
+        assert!(!script.contains("echo \"$sim\""), "{script}");
         assert!(script.contains(REFUSED_REMOVAL), "{script}");
         assert!(
             script.contains(
-                "exec apt-get install -y -q --no-install-recommends -o DPkg::Lock::Timeout=600 gstreamer1.0-plugins-bad'"
+                "exec apt-get install -y -q --no-install-recommends --no-remove -o DPkg::Lock::Timeout=600 gstreamer1.0-plugins-bad'"
             ),
             "{script}"
         );
@@ -669,7 +683,10 @@ mod tests {
         assert_eq!(report["install"][0]["installing"], true);
         hardware.set_install_job("libnvidia-encode-595", "job-7");
         assert_eq!(hardware.report().await["install"][0]["jobId"], "job-7");
-        hardware.end_install();
+        // Dropping the claim (a job that ended, never ran or panicked)
+        // releases it.
+        let hardware = Arc::new(hardware);
+        drop(InstallClaim(hardware.clone()));
         assert!(hardware.begin_install("gstreamer1.0-plugins-ugly").is_ok());
     }
 

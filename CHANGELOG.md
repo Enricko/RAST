@@ -25,8 +25,10 @@ this file by `scripts/changelog-section.sh`.
   when it is uninstalled. Devices take 4 slots (NVENC, VA-API), 1 (V4L2) or
   max(1, ⌊cores ÷ 4⌋) (CPU) of 1080p60 encodes by default; administrators set
   0 to 32 per device. Control Panel → Hardware (System group, administrators)
-  shows a tile per device, what is in use with an End button, and a switch per
-  app and device, and follows changes live. New administrator routes
+  has tabs General, Devices, In use and Apps: each device with its codecs
+  (Works, Needs <package>, or Not supported by this GPU), what is in use with
+  an End button, and a switch per app and device, each with a plain-English
+  line on what it is for; it follows changes live. New administrator routes
   (`GET /api/hardware/leases`, `DELETE /api/hardware/leases/{leaseId}`, `PUT
   /api/hardware/devices/{key}/slots`, `GET /api/hardware/grants`, `PUT
   /api/hardware/grants/{appId}/{key}`), live events `hardware.leases` and
@@ -35,6 +37,16 @@ this file by `scripts/changelog-section.sh`.
   `hardware.lease.end`. `hardware.changed` and `terminal.changed` are now in
   the known event kinds. See [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md) and
   [docs/API.md](docs/API.md#hardware-admin).
+- **Install missing video-encoding software from Control Panel → Hardware.**
+  A codec that needs a package shows Install. `POST /api/hardware/install`
+  (administrators) takes only a package the latest probe suggests, from a
+  fixed list (the GStreamer plugin packages, the Intel and AMD VA-API drivers,
+  `libnvidia-encode-<N>` and `libnvidia-decode-<N>`). The root helper runs apt
+  in its own unit like Server components, a job shows apt's progress, and a
+  Rescan follows. apt simulates the install first: NVIDIA libraries install
+  only at the running driver's version and stop when apt would change any
+  installed package; other packages stop when apt would remove one. Activity
+  log action `hardware.install`.
 - **WebSocket pass-through for app packages.** A manifest lists up to four
   paths in `app.server.webSockets`, and RAST takes the page's WebSocket on
   those paths to the package's server after the sign-in and access checks, a
@@ -100,6 +112,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Control Panel pages with several parts use tabs and sections.** Mail
+  (Domain, Receiving, Sending, DNS records), Components (Component health,
+  Host resources, Database) and Settings (Preferences, Server configuration)
+  follow Network's layout, a tab strip with sections of label/value rows, in
+  place of tiles and cards, and keep every action they had.
 - **The root helper accepts RAST's own processes and root.** Besides the `rast`
   uid, a peer must run in `rast.service`'s cgroup
   (`RAST_TERMINAL_PEER_UNIT`, default `rast.service`; empty turns the check

@@ -2893,6 +2893,28 @@ package.
 - No new crate, port, `rast.toml` key or route prefix (`hardware` is
   reserved since phase 1). One table.
 
+### 17.16 Open questions
+
+Decided by the maintainer on 2026-12-06: questions 1, 4, 6 and 10 as
+recommended (the launcher in phase 4 as host API 13 with §9's network rules
+in its first commit; NVENC 4, VA-API 4, V4L2 1 and CPU max(1, ⌊cores ÷ 4⌋)
+slots; the CPU needs a grant; the live check on prod with RAST AI and RAST
+Web, granted for the check and taken back after). The rest keep the
+recommended option (a).
+
+| # | Question | Options, recommended first |
+| --- | --- | --- |
+| 1 | Where the session launcher goes | (a) Phase 4 as host API 13, with §9's netns, nftables deny list and resolver in its first commit; phase 3 builds leases, grants, the broker, the page and the pass-through (§17.1). (b) Phase 3 builds the launcher API and helper op with the deny list now: about twice the size, units tested with placeholder programs until phase 4 |
+| 2 | `render` leases | (a) Reserved (400 `unsupported_kind`) until GPU drawing returns with zero-copy (§1, §5). (b) Built now, with render slots per GPU |
+| 3 | API rank against load | (a) Rank first, the least used device within a rank (NVENC measured 6 ms faster than VA-API, §2.4). (b) The least used device first, rank as the tie-break |
+| 4 | Default slots | (a) NVENC 4, VA-API 4, V4L2 1, CPU max(1, ⌊cores ÷ 4⌋), changed per device in the page. (b) Unlimited until an administrator sets a number. (c) 1 per device until set |
+| 5 | Rescan while leases exist | (a) Skip leased devices (helper `hardware` 3; works after a helper restart, which phase 4 needs anyway). (b) Refuse, with "End leases and rescan" in the page (no helper change). (c) Wait until the leases end |
+| 6 | Software encoding and grants | (a) The CPU is a device that needs a grant. (b) Every app may lease software slots |
+| 7 | Which WebSocket paths | (a) Only those in the signed manifest's `webSockets`. (b) Any path below `apiPrefix`, for every app |
+| 8 | Grants after an uninstall | (a) Removed; a reinstall starts with none. (b) Kept, as group app rules are |
+| 9 | An account per lease | (a) Required (`userId`), so access loss and the activity log follow a person. (b) Optional, for an app's own background work |
+| 10 | The live check's two apps | (a) RAST AI and RAST Web on prod, granted for the check and taken back after, with the maintainer's OK. (b) Only on a run-local instance, seeded with this server's cached probe (its RAST runs outside `rast.service`, so the helper answers it no probe) |
+
 ### 17.17 Follow-up: Install button
 
 The maintainer asked why "needs a package" leaves the installing to them.
@@ -2917,26 +2939,9 @@ upstream version equals the loaded kernel module's (`apt-cache madison`),
 simulates that exact version and refuses when the plan would upgrade,
 downgrade or remove any installed package ("apt would also change the NVIDIA
 driver; install it at a time the server can restart"). Only then does it
-install `<package>=<version>`.
-
-### 17.16 Open questions
-
-Decided by the maintainer on 2026-12-06: questions 1, 4, 6 and 10 as
-recommended (the launcher in phase 4 as host API 13 with §9's network rules
-in its first commit; NVENC 4, VA-API 4, V4L2 1 and CPU max(1, ⌊cores ÷ 4⌋)
-slots; the CPU needs a grant; the live check on prod with RAST AI and RAST
-Web, granted for the check and taken back after). The rest keep the
-recommended option (a).
-
-| # | Question | Options, recommended first |
-| --- | --- | --- |
-| 1 | Where the session launcher goes | (a) Phase 4 as host API 13, with §9's netns, nftables deny list and resolver in its first commit; phase 3 builds leases, grants, the broker, the page and the pass-through (§17.1). (b) Phase 3 builds the launcher API and helper op with the deny list now: about twice the size, units tested with placeholder programs until phase 4 |
-| 2 | `render` leases | (a) Reserved (400 `unsupported_kind`) until GPU drawing returns with zero-copy (§1, §5). (b) Built now, with render slots per GPU |
-| 3 | API rank against load | (a) Rank first, the least used device within a rank (NVENC measured 6 ms faster than VA-API, §2.4). (b) The least used device first, rank as the tie-break |
-| 4 | Default slots | (a) NVENC 4, VA-API 4, V4L2 1, CPU max(1, ⌊cores ÷ 4⌋), changed per device in the page. (b) Unlimited until an administrator sets a number. (c) 1 per device until set |
-| 5 | Rescan while leases exist | (a) Skip leased devices (helper `hardware` 3; works after a helper restart, which phase 4 needs anyway). (b) Refuse, with "End leases and rescan" in the page (no helper change). (c) Wait until the leases end |
-| 6 | Software encoding and grants | (a) The CPU is a device that needs a grant. (b) Every app may lease software slots |
-| 7 | Which WebSocket paths | (a) Only those in the signed manifest's `webSockets`. (b) Any path below `apiPrefix`, for every app |
-| 8 | Grants after an uninstall | (a) Removed; a reinstall starts with none. (b) Kept, as group app rules are |
-| 9 | An account per lease | (a) Required (`userId`), so access loss and the activity log follow a person. (b) Optional, for an app's own background work |
-| 10 | The live check's two apps | (a) RAST AI and RAST Web on prod, granted for the check and taken back after, with the maintainer's OK. (b) Only on a run-local instance, seeded with this server's cached probe (its RAST runs outside `rast.service`, so the helper answers it no probe) |
+install `<package>=<version>`. The check fails closed (only grep's "no
+match" goes on), apt's output is read with `printf`, the unit runs with
+`LC_ALL=C.UTF-8`, and the real install adds `--no-remove`, so a plan that
+changed while apt waited for the dpkg lock still removes nothing (and,
+without `--allow-downgrades`, downgrades nothing). The install claim is
+released when the job ends, never runs or panics.

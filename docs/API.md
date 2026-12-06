@@ -353,7 +353,8 @@ Response (camelCase; trimmed):
   "direction"}], "installing": false, "jobId": null}]`; `installing` and
   `jobId` follow a running install (the page reads `hardware.changed` and the
   job). The install runs apt in its own unit `rast-component-hw-<package>`
-  (the root helper, as for server components), never removes anything, and
+  (the root helper, as for server components), never removes anything
+  (`--no-remove`, after a simulation that refuses removals), and
   NVIDIA libraries install at exactly the loaded module's version: apt
   simulates the install first and a plan that would upgrade, downgrade or
   remove a package ends the job with "apt would also change the NVIDIA driver;
