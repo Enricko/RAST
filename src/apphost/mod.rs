@@ -27,8 +27,10 @@
 //! `package.changed`).
 
 pub mod host_api;
+pub mod host_hardware;
 pub mod migrate;
 pub mod proxy;
+pub mod ws;
 
 use std::{
     collections::BTreeMap,
@@ -133,6 +135,8 @@ pub struct App {
     trust: Mutex<Trust>,
     /// `open-socket` was asked for the current socket.
     socket_opened: AtomicBool,
+    /// The WebSockets open through the pass-through (see [`ws`]).
+    sockets: ws::Sockets,
 }
 
 impl App {
@@ -186,6 +190,7 @@ impl App {
             helper,
             trust: Mutex::new(Trust::default()),
             socket_opened: AtomicBool::new(false),
+            sockets: ws::Sockets::default(),
         }
     }
 
@@ -208,6 +213,13 @@ impl App {
             helper_opens_socket,
         };
         self.socket_opened.store(false, Ordering::SeqCst);
+    }
+    /// Tests: the app's server runs under `pid`.
+    #[doc(hidden)]
+    pub fn set_running_for_tests(&self, pid: u32) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        status.state = "running".into();
+        status.pid = Some(pid);
     }
     #[cfg(test)]
     fn set_state_for_tests(&self, state: &str) {
@@ -268,6 +280,8 @@ pub struct AppHost {
     sync: Arc<tokio::sync::Mutex<()>>,
     /// The root helper that runs app servers.
     helper: Arc<TerminalClient>,
+    /// What the pass-through's sockets of all apps share.
+    ws: Arc<ws::Shared>,
 }
 
 impl AppHost {
@@ -291,6 +305,15 @@ impl AppHost {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Tests: drops an app, as a sync that no longer wants it does.
+    #[doc(hidden)]
+    pub fn remove_for_tests(&self, app_id: &str) {
+        self.apps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(app_id);
     }
 
     /// Run `app` as if installed (no server started): for tests.
@@ -513,6 +536,12 @@ fn change(state: &AppState, app: &App, change: impl FnOnce(&mut ServerStatus)) {
         change(&mut status);
         (before, status.clone())
     };
+    // The app's server stopped, or runs under another pid: leases of the
+    // earlier one end (`docs/BROWSER-DESIGN.md` §17.5).
+    if before.pid != after.pid || before.state != after.state {
+        let running = (after.state == "running").then(|| after.pid.unwrap_or(0));
+        state.hardware.server_changed(&app.app_id, running);
+    }
     let mut same = before;
     same.since = after.since;
     if same != after {
@@ -1536,6 +1565,78 @@ mod tests {
             s.state == "running" && s.pid == Some(4242)
         })
         .await;
+        stopped(&app, task).await;
+    }
+
+    /// A lease belongs to one server process: a restart (another pid) or a
+    /// stop ends it, and the app reads `server-stopped`.
+    #[tokio::test]
+    async fn a_restarted_server_ends_its_leases() {
+        use crate::hardware::{
+            broker::{DeviceKind, DeviceView, Encoder, Request},
+            leases::{EndReason, Holder},
+            video::{Api, Codec},
+        };
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        let app = rig.app(true, helper.client());
+        let task = rig.run(&app);
+        eventually("running", || app.status().state == "running").await;
+        let pid = app.status().pid.expect("pid");
+
+        let leases = rig.state.hardware.leases().clone();
+        let holder = Holder {
+            app_id: app.app_id.clone(),
+            package_id: app.package_id.clone(),
+            server_pid: pid,
+            user_id: 1,
+        };
+        let request = Request {
+            codec: Codec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            software: true,
+        };
+        let cpu = |used: &std::collections::BTreeMap<String, u32>| {
+            vec![DeviceView {
+                key: "cpu".into(),
+                id: "cpu".into(),
+                kind: DeviceKind::Cpu,
+                vendor: None,
+                label: "CPU".into(),
+                granted: true,
+                available: true,
+                state: None,
+                encode: vec![Encoder {
+                    api: Api::Software,
+                    codec: Codec::H264,
+                    element: "x264enc".into(),
+                }],
+                slots: 2,
+                used: used.get("cpu").copied().unwrap_or(0),
+                encoder_percent: None,
+                sample_age: None,
+            }]
+        };
+        let lease = leases
+            .acquire(&holder, &request, Duration::from_secs(10), cpu)
+            .expect("lease");
+
+        // Other status changes of the same process keep it.
+        helper.script().unit = Some(json!({
+            "app": "probe", "active": "active", "sub": "running", "pid": pid,
+            "restarts": 1, "since": 5,
+        }));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(leases.count_for_app(&app.app_id), 1);
+
+        // systemd starts it again under another pid.
+        helper.script().unit = Some(running("probe", 777));
+        eventually("the lease ended", || leases.count_for_app(&app.app_id) == 0).await;
+        let snapshot = leases.snapshot(&app.app_id);
+        assert_eq!(snapshot.ended[0].lease_id, lease.id);
+        assert_eq!(snapshot.ended[0].reason, EndReason::ServerStopped);
         stopped(&app, task).await;
     }
 

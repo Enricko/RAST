@@ -1087,6 +1087,8 @@ async fn serve(
     })
     .await?;
 
+    tracing::info!("shutting down; ending hardware leases");
+    state.hardware.shutdown().await;
     tracing::info!("shutting down; stopping apps");
     state.apps.stop_all().await;
     tracing::info!("shutting down; checkpointing database");

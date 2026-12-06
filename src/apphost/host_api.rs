@@ -5,7 +5,7 @@
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
-//! 11 those marked *11*):
+//! 11 those marked *11*, 12 those marked *12*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -36,6 +36,9 @@
 //! | POST | `/v1/files/bytes` | *2* `{userId, path}` → the file's bytes (`application/octet-stream`, at most 64 MiB; 413 past that) |
 //! | PUT | `/v1/files/bytes?userId=&path=` | *2* the file's new bytes (at most 64 MiB) → `{entry, existed}`, as `/v1/files/write` |
 //! | GET, POST, DELETE | `/v1/users/{id}/webstorage/{appId}/…` | *2* the account's storage of a web page app it may open, as the account's own `/api/webstorage/{appId}/…` (see `api::webstorage`) |
+//! | GET | `/v1/hardware` | *12* `{granted, kinds, limits, probe, devices}`: the video-encode devices an administrator allowed this app to use, at vendor level (see [`super::host_hardware`]) |
+//! | POST, GET | `/v1/hardware/leases` | *12* POST `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, api, element, device, …}`: a lease on an encoder for the account's work (409 `full` when every fitting device is in use); GET `?since&waitSecs` → `{revision, leases, ended}`, waiting up to 60 seconds for a change (see [`super::host_hardware`]) |
+//! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
 //! File and command routes act as the account `userId`, with its rights.
@@ -185,6 +188,7 @@ pub fn routes() -> Router<AppState> {
         )
         .merge(privileged_routes())
         .merge(crate::api::webstorage::host_routes())
+        .merge(super::host_hardware::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
@@ -263,7 +267,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 11,
+        "hostApi": 12,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,

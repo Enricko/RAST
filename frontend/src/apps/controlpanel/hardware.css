@@ -1,0 +1,202 @@
+/* Control Panel → Hardware: tiles like Mail's, rows and switches. */
+
+.hw-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 980px;
+}
+
+.hw-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.hw-tile {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto;
+  column-gap: 12px;
+  row-gap: 2px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.hw-tile-icon {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.hw-tile.is-off .hw-tile-icon {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text-dim);
+}
+
+.hw-tile.is-warn .hw-tile-icon {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.hw-tile-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hw-tile-value {
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.hw-tile .btn {
+  grid-column: 2;
+  justify-self: start;
+  margin-top: 8px;
+}
+
+.hw-checked {
+  white-space: nowrap;
+}
+
+.hw-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: var(--radius-sm, 6px);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.hw-back:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.hw-device-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 690;
+  letter-spacing: -0.015em;
+}
+
+.hw-list,
+.hw-switches,
+.hw-codecs {
+  display: flex;
+  flex-direction: column;
+}
+
+.hw-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.hw-row:last-child {
+  border-bottom: 0;
+}
+
+.hw-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hw-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hw-app {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.hw-app:last-child {
+  border-bottom: 0;
+}
+
+.hw-app-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.hw-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 0;
+}
+
+.hw-switch-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The label of a switch names it for screen readers; the row shows the words. */
+.hw-switch .switch-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.hw-codec {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 5px 0;
+}
+
+.hw-codec-hint {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.hw-slots {
+  width: 130px;
+}
+
+.hw-field-error {
+  display: block;
+  min-height: 0;
+  color: var(--danger, #d33);
+}
+
+.hw-field-error:empty {
+  display: none;
+}
+
+/* Phone width: one tile per row, rows wrap. */
+@container cp (max-width: 560px) {
+  .hw-tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hw-row {
+    flex-wrap: wrap;
+  }
+}

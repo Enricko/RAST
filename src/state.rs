@@ -100,6 +100,9 @@ impl AppState {
         let secrets = Arc::new(secrets);
 
         let hardware = crate::hardware::Hardware::new(db.clone(), events.clone());
+        // The broker reads the GPU sampler's cache; uninstalls revoke grants.
+        hardware.attach_sampler(monitor.gpu(), config.monitor_interval_secs);
+        packages.attach_hardware(hardware.clone());
         let state = Self {
             config,
             db,

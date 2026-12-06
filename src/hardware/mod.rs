@@ -20,15 +20,22 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::{
     events::{EventBus, EventScope},
-    terminal::{TerminalClient, TerminalError, HARDWARE_PROBE_SINCE},
+    terminal::{
+        SkipList, TerminalClient, TerminalError, HARDWARE_PROBE_SINCE, HARDWARE_PROBE_SKIP_SINCE,
+        MAX_PROBE_SKIP,
+    },
 };
 
 use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
 
+pub mod broker;
 pub mod detect;
 pub mod disks;
 pub mod gpu;
+pub mod grants;
 pub mod inspect;
+pub mod lease_service;
+pub mod leases;
 pub mod metrics;
 pub mod metrics_unit;
 pub mod nvml;
@@ -261,6 +268,30 @@ impl ProbeView {
 struct Stored {
     fingerprint: String,
     probe: Answer,
+    /// A Rescan left devices in use out and `probe.video` holds their
+    /// earlier rows (`kept: true`). Such a probe serves leases after a
+    /// start, but the unforced scan of that start does not reuse it: it
+    /// probes every device, as no lease exists yet. Absent in rows written
+    /// before a Rescan could skip devices.
+    #[serde(default)]
+    partial: bool,
+}
+
+/// A Rescan that cannot leave the devices in use alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InUse {
+    /// What the administrator reads (the 409's message).
+    pub message: String,
+}
+
+/// What a Rescan did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rescan {
+    /// A scan was running: the report follows it.
+    Joined,
+    /// A scan started, leaving out these devices (keys of leased devices:
+    /// PCI addresses and V4L2 node names), which keep their earlier results.
+    Started { skipped: Vec<String> },
 }
 
 struct Shared {
@@ -268,6 +299,8 @@ struct Shared {
     probe: ProbeView,
     scanning: bool,
     scanned_at: Option<i64>,
+    /// The devices the running scan leaves out (they have leases).
+    skipping: Vec<String>,
     /// The last stored probe, so a scan reads the database once.
     cache: Option<Arc<Stored>>,
 }
@@ -283,6 +316,15 @@ pub struct Hardware {
     /// The helper to ask; the configured socket when `None`.
     client: Option<TerminalClient>,
     shared: Mutex<Shared>,
+    /// The video-encode leases apps hold (see [`lease_service`]).
+    leases: leases::SharedLeases,
+    /// The GPU sampler the broker reads; set once at start.
+    sampling: std::sync::OnceLock<lease_service::Sampling>,
+    /// Refusals already in the activity log this minute.
+    refusals: Mutex<lease_service::Refusals>,
+    /// A fixture root that later inventory reads use instead of `root`
+    /// (tests that start a whole server; see [`Hardware::read_root_for_tests`]).
+    test_root: std::sync::OnceLock<PathBuf>,
 }
 
 impl Hardware {
@@ -308,9 +350,21 @@ impl Hardware {
                 probe: ProbeView::waiting(),
                 scanning: false,
                 scanned_at: None,
+                skipping: Vec::new(),
                 cache: None,
             }),
+            leases: Arc::new(leases::Leases::new()),
+            sampling: std::sync::OnceLock::new(),
+            refusals: Mutex::default(),
+            test_root: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Makes later inventory reads (a Rescan) read this fixture root, so a
+    /// test's devices stay whatever the machine running it has.
+    #[doc(hidden)]
+    pub fn read_root_for_tests(&self, root: PathBuf) {
+        let _ = self.test_root.set(root);
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -328,7 +382,11 @@ impl Hardware {
 
     /// Reads the inventory (milliseconds, off the async threads).
     async fn read_inventory(&self) -> Arc<Inventory> {
-        let root = self.root.clone();
+        let root = self
+            .test_root
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.root.clone());
         let memory = self.memory;
         let read = tokio::task::spawn_blocking(move || {
             Inventory::read(&root, memory.unwrap_or_else(Memory::system))
@@ -338,6 +396,8 @@ impl Hardware {
             Inventory::read(std::path::Path::new("/nonexistent"), Memory::default())
         }));
         self.lock().inventory = Some(inventory.clone());
+        // Leases on a device that left end at once.
+        self.sweep_devices().await;
         inventory
     }
 
@@ -359,32 +419,78 @@ impl Hardware {
         self.read_inventory().await;
     }
 
+    /// The devices a probe leaves alone, and how many leases they hold:
+    /// the devices of the current leases, without the CPU (its tests always
+    /// run), sorted, at most [`MAX_PROBE_SKIP`].
+    fn leased_devices(&self) -> (Vec<String>, usize) {
+        let leases = self.leases.all();
+        let mut keys: Vec<String> = leases
+            .iter()
+            .map(|l| l.device_key.clone())
+            .filter(|k| k != grants::CPU_KEY && grants::valid_device_key(k))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys.truncate(MAX_PROBE_SKIP);
+        let held = leases
+            .iter()
+            .filter(|l| keys.contains(&l.device_key))
+            .count();
+        (keys, held)
+    }
+
+    /// The hardware version the helper's `status` reports, when it answers.
+    async fn helper_version(&self) -> Option<u64> {
+        let status = self.client().status().await.ok()?;
+        Some(status["hardware"].as_u64().unwrap_or(0))
+    }
+
     /// A scan, unless one runs: read the inventory, reuse the stored probe
     /// with the same fingerprint (unless `force`), else ask the helper.
-    /// Returns whether this call ran the scan.
+    /// Devices with leases are left out of the helper's tests. Returns
+    /// whether this call ran the scan.
     pub async fn scan(&self, force: bool) -> bool {
         if !self.begin() {
             return false;
         }
-        self.run_scan(force).await;
+        let (skip, _) = self.leased_devices();
+        self.run_scan(force, skip).await;
         true
     }
 
     /// A forced scan in the background, unless one runs. The report that
-    /// follows says `scanning: true` either way.
-    pub fn rescan(self: &Arc<Self>) -> bool {
+    /// follows says `scanning: true` either way. Devices with leases keep
+    /// their earlier results (`kept`): the helper leaves their test encodes
+    /// out. A helper older than [`HARDWARE_PROBE_SKIP_SINCE`] cannot, so
+    /// with such leases the Rescan is refused (nothing starts).
+    pub async fn rescan(self: &Arc<Self>) -> Result<Rescan, InUse> {
+        let (skip, held) = self.leased_devices();
+        if !skip.is_empty() && self.helper_lacks_skip().await {
+            return Err(InUse {
+                message: in_use_message(held),
+            });
+        }
         if !self.begin() {
-            return false;
+            return Ok(Rescan::Joined);
         }
         let this = self.clone();
-        tokio::spawn(async move { this.run_scan(true).await });
-        true
+        let skipped = skip.clone();
+        tokio::spawn(async move { this.run_scan(true, skip).await });
+        Ok(Rescan::Started { skipped })
     }
 
-    async fn run_scan(&self, force: bool) {
+    /// True when the helper answers and runs probes but not with a skip list.
+    async fn helper_lacks_skip(&self) -> bool {
+        self.helper_version().await.is_some_and(|version| {
+            version >= u64::from(HARDWARE_PROBE_SINCE)
+                && version < u64::from(HARDWARE_PROBE_SKIP_SINCE)
+        })
+    }
+
+    async fn run_scan(&self, force: bool, skip: Vec<String>) {
         let began = std::time::Instant::now();
         let inventory = self.read_inventory().await;
-        let probe = self.probe(&inventory, force).await;
+        let probe = self.probe(&inventory, force, &skip).await;
         let state = probe.state.clone();
         let from_cache = probe.from_cache;
         {
@@ -392,22 +498,27 @@ impl Hardware {
             shared.probe = probe;
             shared.scanned_at = Some(crate::db::now_ms());
             shared.scanning = false;
+            shared.skipping.clear();
         }
+        // A device that confirms its codec no more ends its leases.
+        self.sweep_devices().await;
         tracing::info!(
             state = %state,
             from_cache,
             force,
+            devices_in_use = skip.len(),
             ms = began.elapsed().as_millis() as u64,
             "hardware scan finished"
         );
         self.publish(false);
     }
 
-    async fn probe(&self, inventory: &Inventory, force: bool) -> ProbeView {
+    async fn probe(&self, inventory: &Inventory, force: bool, skip: &[String]) -> ProbeView {
         if !force {
             if let Some(stored) = self.stored().await {
                 if stored.fingerprint == inventory.fingerprint
                     && stored.probe.format == PROBE_FORMAT
+                    && !stored.partial
                 {
                     return ProbeView {
                         state: stored.probe.state.clone(),
@@ -423,21 +534,46 @@ impl Hardware {
             Err(TerminalError::Off) => return ProbeView::without_answer("helper-off", HELPER_OFF),
             Err(_) => return ProbeView::without_answer("failed", "the root helper did not answer"),
             Ok(status) => {
-                let serves = status["hardware"]
-                    .as_u64()
-                    .is_some_and(|v| v >= u64::from(HARDWARE_PROBE_SINCE));
-                if !serves {
+                let version = status["hardware"].as_u64().unwrap_or(0);
+                if version < u64::from(HARDWARE_PROBE_SINCE) {
                     return ProbeView::without_answer("helper-old", HELPER_OLD);
+                }
+                if !skip.is_empty() && version < u64::from(HARDWARE_PROBE_SKIP_SINCE) {
+                    // This helper would test the devices in use, and RAST
+                    // sends it no skip list: the earlier results stay.
+                    let held = self.leased_devices().1;
+                    let current = self.lock().probe.clone();
+                    return if current.answer.is_some() {
+                        current
+                    } else {
+                        ProbeView::without_answer("failed", &in_use_message(held))
+                    };
                 }
             }
         }
-        match client.hardware_probe().await {
-            Ok(answer) => {
+        let Ok(list) = SkipList::new(skip.to_vec()) else {
+            return ProbeView::without_answer("failed", "the devices in use could not be named");
+        };
+        let earlier = if skip.is_empty() {
+            Vec::new()
+        } else {
+            self.earlier_rows(inventory).await
+        };
+        if !skip.is_empty() {
+            self.lock().skipping = skip.to_vec();
+            // Open pages read `probe.skipping` again.
+            self.publish(true);
+        }
+        match client.hardware_probe_skipping(list).await {
+            Ok(mut answer) => {
+                // The devices in use keep what an earlier probe found.
+                video::keep_earlier(&mut answer.video, &earlier, skip);
                 // Only a finished probe is kept: a failed one is tried again.
                 if matches!(answer.state.as_str(), "done" | "no-tool") {
                     self.store(Stored {
                         fingerprint: inventory.fingerprint.clone(),
                         probe: answer.clone(),
+                        partial: !skip.is_empty(),
                     })
                     .await;
                 }
@@ -458,6 +594,23 @@ impl Hardware {
             Err(TerminalError::Io(_)) => {
                 ProbeView::without_answer("failed", "the root helper did not answer the probe")
             }
+        }
+    }
+
+    /// The results a Rescan keeps for devices in use: the current probe's
+    /// rows, else the stored probe's when its fingerprint fits.
+    async fn earlier_rows(&self, inventory: &Inventory) -> Vec<video::VideoResult> {
+        if let Some(answer) = self.lock().probe.answer.clone() {
+            return answer.video.clone();
+        }
+        match self.stored().await {
+            Some(stored)
+                if stored.fingerprint == inventory.fingerprint
+                    && stored.probe.format == PROBE_FORMAT =>
+            {
+                stored.probe.video.clone()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -524,6 +677,7 @@ impl Hardware {
             &shared.probe,
             shared.scanning,
             shared.scanned_at,
+            &shared.skipping,
         )
     }
 }
@@ -532,12 +686,28 @@ impl Hardware {
 /// later, in the background (`rast serve` only: tests that build an
 /// `AppState` start no probe).
 pub fn spawn(state: crate::state::AppState) {
+    lease_service::spawn(state.clone());
     let hardware = state.hardware.clone();
     tokio::spawn(async move {
         hardware.refresh_inventory().await;
+        // A stored probe that fits serves leases from the first second.
+        hardware.adopt_cached_probe().await;
         tokio::time::sleep(START_DELAY).await;
         hardware.scan(false).await;
     });
+}
+
+/// The 409's message of a Rescan around `held` leases an older helper cannot
+/// leave alone.
+fn in_use_message(held: usize) -> String {
+    let (count, them) = if held == 1 {
+        ("1 encoder is".to_string(), "it")
+    } else {
+        (format!("{held} encoders are"), "them")
+    };
+    format!(
+        "{count} in use. Restart rast-terminal.service to rescan around {them}, or end {them} first"
+    )
 }
 
 /// NVML's answer for the GPU at `pci_address`, in the report's shape.
@@ -567,6 +737,7 @@ fn build_report(
     probe: &ProbeView,
     scanning: bool,
     scanned_at: Option<i64>,
+    skipping: &[String],
 ) -> Value {
     let mut gpus = inventory.gpus.clone();
     let mut v4l2 = inventory.v4l2.clone();
@@ -574,7 +745,7 @@ fn build_report(
     let mut summary = video::Summary::default();
     let mut details = json!({
         "tools": {"gstreamer": null},
-        "tests": 0, "confirmed": 0, "units": 0, "skipped": 0,
+        "tests": 0, "confirmed": 0, "kept": 0, "units": 0, "skipped": 0,
         "startedAt": null, "finishedAt": null,
     });
     if let Some(answer) = &probe.answer {
@@ -590,6 +761,7 @@ fn build_report(
             "tools": answer.tools,
             "tests": answer.video.len(),
             "confirmed": answer.video.iter().filter(|v| v.confirmed).count(),
+            "kept": answer.video.iter().filter(|v| v.kept).count(),
             "units": answer.units,
             "skipped": answer.skipped,
             "startedAt": answer.started_at,
@@ -599,6 +771,7 @@ fn build_report(
     details["state"] = json!(probe.state);
     details["message"] = json!(probe.message);
     details["fromCache"] = json!(probe.from_cache);
+    details["skipping"] = json!(skipping);
     json!({
         "scannedAt": scanned_at,
         "scanning": scanning,
@@ -664,27 +837,39 @@ pub(crate) mod tests {
     /// A helper on a temporary socket that answers `status` and `hardware`
     /// like the real one: `version` is the status' `hardware` (none for an
     /// older helper); `hold` keeps the probe's answer until notified.
-    struct FakeHelper {
+    pub(crate) struct FakeHelper {
         socket: PathBuf,
         probes: Arc<AtomicUsize>,
-        hold: Option<Arc<tokio::sync::Notify>>,
+        /// The `action` of every hardware request, as the helper read it.
+        pub(crate) actions: Arc<std::sync::Mutex<Vec<Value>>>,
+        pub(crate) hold: Option<Arc<tokio::sync::Notify>>,
         _dir: tempfile::TempDir,
     }
 
     impl FakeHelper {
-        fn start(version: Option<u32>, hold: bool) -> Self {
+        pub(crate) fn start(version: Option<u32>, hold: bool) -> Self {
+            Self::start_with(version, hold, fake_answer())
+        }
+
+        /// Like [`Self::start`] with `answer` for a probe; its `video` rows
+        /// of a device in the request's `skip` list are left out, as the
+        /// real helper leaves their tests out.
+        pub(crate) fn start_with(version: Option<u32>, hold: bool, answer: Value) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let socket = dir.path().join("h.sock");
             let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
             let probes = Arc::new(AtomicUsize::new(0));
             let hold = hold.then(|| Arc::new(tokio::sync::Notify::new()));
             let (count, gate) = (probes.clone(), hold.clone());
+            let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = actions.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
                         return;
                     };
                     let (count, gate) = (count.clone(), gate.clone());
+                    let (seen, answer) = (seen.clone(), answer.clone());
                     tokio::spawn(async move {
                         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
                         let (read, mut write) = stream.into_split();
@@ -708,10 +893,30 @@ pub(crate) mod tests {
                             }
                             Some("hardware") => {
                                 count.fetch_add(1, Ordering::SeqCst);
+                                seen.lock().unwrap().push(request["action"].clone());
                                 if let Some(gate) = gate {
                                     gate.notified().await;
                                 }
-                                fake_answer()
+                                let skip: Vec<String> = request["action"]["skip"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|k| k.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let mut answer = answer;
+                                if let Some(rows) = answer["video"].as_array_mut() {
+                                    rows.retain(|row| {
+                                        let device = row["device"].as_str().unwrap_or_default();
+                                        !skip.iter().any(|key| {
+                                            row["pciAddress"].as_str() == Some(key.as_str())
+                                                || device.strip_prefix("/dev/")
+                                                    == Some(key.as_str())
+                                        })
+                                    });
+                                }
+                                answer
                             }
                             _ => {
                                 json!({"ok": false, "code": "invalid", "message": "malformed request"})
@@ -724,16 +929,17 @@ pub(crate) mod tests {
             Self {
                 socket,
                 probes,
+                actions,
                 hold,
                 _dir: dir,
             }
         }
 
-        fn client(&self) -> TerminalClient {
+        pub(crate) fn client(&self) -> TerminalClient {
             TerminalClient::new(&self.socket)
         }
 
-        fn probes(&self) -> usize {
+        pub(crate) fn probes(&self) -> usize {
             self.probes.load(Ordering::SeqCst)
         }
     }
@@ -917,8 +1123,16 @@ pub(crate) mod tests {
     async fn one_scan_at_a_time() {
         let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), true);
         let rig = rig("no-gpu", Some(helper.client())).await;
-        assert!(rig.hardware.rescan(), "the first Rescan starts a scan");
-        assert!(!rig.hardware.rescan(), "a second one joins it");
+        assert_eq!(
+            rig.hardware.rescan().await,
+            Ok(Rescan::Started { skipped: vec![] }),
+            "the first Rescan starts a scan"
+        );
+        assert_eq!(
+            rig.hardware.rescan().await,
+            Ok(Rescan::Joined),
+            "a second one joins it"
+        );
         assert!(!rig.hardware.scan(false).await, "so does a start scan");
         assert_eq!(rig.hardware.report().await["scanning"], true);
         for _ in 0..100 {

@@ -282,13 +282,18 @@ is not built yet or the home folder is over its quota.
 
 The server's CPU, memory, GPUs, accelerators, V4L2 devices and disks, and the
 video codecs that test encodes confirmed ([TERMINAL.md](TERMINAL.md#hardware-probe)).
-Administrators only: without a session both routes answer 401, and other
+Administrators only: without a session these routes answer 401, and other
 accounts get 403. Serial numbers and GPU UUIDs are never read.
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/hardware` | the report below; answers at once, also while a scan runs (`scanning: true`) |
-| POST | `/api/hardware/rescan` | CSRF token required; starts a scan that ignores the stored probe and answers the report right away with `scanning: true`; a scan that already runs is joined (audited `hardware.rescan`) |
+| POST | `/api/hardware/rescan` | CSRF token required; starts a scan that ignores the stored probe and answers the report right away with `scanning: true`; a scan that already runs is joined (audited `hardware.rescan`). Devices that have leases are skipped and keep their earlier results; with a helper older than `hardware` 3 and leases present the answer is 409 `in_use` |
+| GET | `/api/hardware/leases` | the encoders' devices with their slots and use, and every lease (below) |
+| DELETE | `/api/hardware/leases/{leaseId}` | CSRF token required; ends a lease: `{ended: true}`, or 404 `unknown_lease`. The app reads the reason `ended-by-admin` |
+| PUT | `/api/hardware/devices/{key}/slots` | CSRF token required; `{slots: 0-32}` or `{slots: null}` (the default); answers the device as `GET /api/hardware/leases` shows it. Running leases stay; new ones wait for room. 400 `bad_request`, 404 `unknown_device` (audited `hardware.slots`) |
+| GET | `/api/hardware/grants` | the devices and the app packages with a server program, and which device each app may use (below) |
+| PUT | `/api/hardware/grants/{appId}/{key}` | CSRF token required; `{allowed: true\|false}`; answers `{appId, key, allowed, endedLeases}`. Taking a grant back ends the app's leases on that device in the same request. 400 `bad_request`, 404 `unknown_app`, 404 `unknown_device` (only with `allowed: true`); audited `hardware.grant` and `hardware.revoke` |
 
 Response (camelCase; trimmed):
 
@@ -351,9 +356,76 @@ Only `done` and `no-tool` probes are stored (in settings, with a fingerprint of
 the hardware, drivers and codec libraries). A `failed` probe is tried again by
 the next scan. Rescan always asks the helper again.
 
+A device is known by its `key`: the PCI address of a GPU
+(`0000:01:00.0`), the node name of a V4L2 encoder (`video11`) or `cpu`. After a
+Rescan that skipped leased devices, their `video[]` rows carry `"kept": true`
+and `probe.kept` counts them; `probe.skipping` lists their keys while the scan
+runs.
+
+`GET /api/hardware/leases` (camelCase; trimmed):
+
+```json
+{
+  "revision": 41,
+  "devices": [{"key": "0000:00:02.0", "id": "gpu0", "kind": "gpu", "vendor": "intel",
+               "label": "UHD Graphics 630", "apis": ["vaapi"], "codecs": ["h264", "hevc"],
+               "available": true, "message": null, "state": "awake", "encoderPercent": 6.0,
+               "slots": 4, "slotsDefault": 4, "used": 1, "apps": 1}],
+  "leases": [{"leaseId": "hl_q8KX2m4TfJ1vZ7bNc0rW5a",
+              "app": {"id": "browser", "name": "RAST Browser"},
+              "user": {"id": 7, "username": "maya", "displayName": "Maya"},
+              "kind": "video-encode", "codec": "h264", "width": 1920, "height": 1080, "fps": 60,
+              "api": "vaapi", "element": "vah264enc", "device": "0000:00:02.0", "slots": 1,
+              "startedAt": 1796529600000}]
+}
+```
+
+- `codecs` are the codecs the device confirmed for encoding; `message` says why
+  it encodes nothing. `apps` counts the apps that may use it. `slots` is the
+  number in force and `slotsDefault` the default (NVENC 4, VA-API 4, V4L2 1,
+  CPU max(1, ⌊cores ÷ 4⌋)); a lease costs ⌈width × height × fps ÷ (1920 ×
+  1080 × 60)⌉ slots, at least 1, and `used` counts them. A lease's `device`
+  is the device's `key`.
+- Leases live in memory. They end when the app ends them, an administrator
+  ends them or takes the grant back, the app's server stops or restarts, the
+  account loses the app or is deactivated or deleted, the device leaves or
+  becomes unavailable, or RAST stops.
+- Apps reach the same encoders through host API 12
+  ([APP-PACKAGES.md](APP-PACKAGES.md)); package routes are not part of this
+  API.
+
+`GET /api/hardware/grants` (trimmed):
+
+```json
+{
+  "devices": [{"key": "0000:00:02.0", "id": "gpu0", "kind": "gpu",
+               "label": "UHD Graphics 630", "present": true},
+              {"key": "cpu", "id": "cpu", "kind": "cpu", "label": "CPU · 6 cores", "present": true}],
+  "apps": [{"appId": "browser", "packageId": "rast-browser", "name": "RAST Browser",
+            "running": true, "devices": ["0000:00:02.0", "cpu"], "leases": 1}]
+}
+```
+
+Grants are per app package and device, none by default (the CPU needs one
+too). They are removed with the package: when it is uninstalled, or when its
+last version is removed. A grant for a device that left stays listed with
+`present: false`.
+
+Activity log actions: `hardware.rescan` (with the devices skipped),
+`hardware.grant` and `hardware.revoke` (the app; a revoke also records
+the leases it ended, and an uninstall records it too), `hardware.slots` (the
+device key, "UHD Graphics 630: 4 → 1"), `hardware.lease.start` and
+`hardware.lease.end` (filed under the account the work is for; a refusal is
+`hardware.lease.start` with result `failure` and its code, at most once per
+app, account and code per minute; an end records its reason, and `rast-stopped`
+for leases open when RAST stops). Entries carry no URL, message or page title.
+
 Live updates: the `hardware.changed` event (administrators only) with
 `{scanning}` fires when a scan starts and when it ends. Read
-`GET /api/hardware` again when it arrives.
+`GET /api/hardware` again when it arrives. `hardware.leases` (`{revision,
+used}`, at most one per second) fires when a lease starts or ends or slots
+change; `hardware.grants` (`{appId}`) when a grant changes or a package with
+grants is removed. Read `GET /api/hardware/leases` or `/grants` again.
 
 ## RAST AI (app id `agent`)
 
@@ -795,7 +867,8 @@ never appear in the event URL.
 Event kinds include `monitor`, `file.changed`, `file.quota`, `files.resync`,
 `job.*`, `app.changed`, `app.logs`, `docker.changed`, `backup.changed`,
 `audit.created`, `user.changed`, `settings.changed`, `appearance.changed`,
-`package.changed`, `package.catalog`, `hardware.changed`, `ai.delta`, `ai.message`,
+`package.changed`, `package.catalog`, `hardware.changed`, `hardware.leases`,
+`hardware.grants`, `terminal.changed`, `ai.delta`, `ai.message`,
 `ai.conversation`, `ai.config`.
 
 ## Conventions for implementers

@@ -75,6 +75,10 @@ const KNOWN_EVENTS = [
   "security.idle",
   "system.update",
   "session.changed",
+  "hardware.changed",
+  "hardware.leases",
+  "hardware.grants",
+  "terminal.changed",
 ];
 
 const IDLE_DISCONNECT_MS = 30_000;

@@ -413,6 +413,8 @@ impl GpuHistory {
 #[derive(Default)]
 struct Cache {
     gpus: Vec<GpuView>,
+    /// When `store` last ran.
+    stored: Option<Instant>,
     history: GpuHistory,
 }
 
@@ -438,6 +440,12 @@ impl GpuSampler {
         let mut cache = self.lock();
         cache.history.push(&views, ts);
         cache.gpus = views;
+        cache.stored = Some(Instant::now());
+    }
+
+    /// How long ago the views were stored; `None` before the first store.
+    pub fn age(&self) -> Option<Duration> {
+        self.lock().stored.map(|at| at.elapsed())
     }
 
     pub fn gpus(&self) -> Vec<GpuView> {
@@ -628,13 +636,15 @@ pub struct GpuTask {
 }
 
 /// The panel's GPUs, in PCI address order.
-struct Candidate<'a> {
-    gpu: &'a Gpu,
-    vendor: Vendor,
-    id: String,
+pub(crate) struct Candidate<'a> {
+    pub(crate) gpu: &'a Gpu,
+    pub(crate) vendor: Vendor,
+    pub(crate) id: String,
 }
 
-fn candidates(inventory: &Inventory) -> Vec<Candidate<'_>> {
+/// The panel's GPUs with their `gpuN` ids; the hardware broker names devices
+/// the same way.
+pub(crate) fn candidates(inventory: &Inventory) -> Vec<Candidate<'_>> {
     inventory
         .gpus
         .iter()

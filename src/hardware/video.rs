@@ -328,6 +328,54 @@ pub fn plan(inv: &Inventory) -> Vec<Test> {
     out
 }
 
+/// What a skip list names a test's device by: the GPU's PCI address or the
+/// V4L2 node's name (`video11`). The CPU has none: its tests always run.
+fn skip_key(test: &Test) -> Option<&str> {
+    match test.api {
+        Api::Software => None,
+        Api::V4l2 => test.device.strip_prefix("/dev/"),
+        _ => test.pci_address.as_deref(),
+    }
+}
+
+/// [`plan`] without the tests of the devices in `skip` (PCI addresses and
+/// V4L2 node names); an entry that matches no device changes nothing. The
+/// list only removes tests: no entry adds one or changes an argv.
+pub fn plan_skipping(inv: &Inventory, skip: &[String]) -> Vec<Test> {
+    let mut tests = plan(inv);
+    if !skip.is_empty() {
+        tests.retain(|t| !skip_key(t).is_some_and(|key| skip.iter().any(|s| s == key)));
+    }
+    tests
+}
+
+/// Whether `result` is a row of the device `key` names (a PCI address or a
+/// V4L2 node name): what a Rescan keeps for a device in use.
+pub fn result_is_of(result: &VideoResult, key: &str) -> bool {
+    match result.api {
+        Api::Software => false,
+        Api::V4l2 => result.device.strip_prefix("/dev/") == Some(key),
+        _ => result.pci_address.as_deref() == Some(key),
+    }
+}
+
+/// Puts the earlier rows of the devices in `skip` into `rows` (marked
+/// `kept`), after dropping any row of theirs `rows` holds: a Rescan leaves
+/// devices in use alone and shows what the last probe found for them.
+pub fn keep_earlier(rows: &mut Vec<VideoResult>, earlier: &[VideoResult], skip: &[String]) {
+    if skip.is_empty() {
+        return;
+    }
+    rows.retain(|r| !skip.iter().any(|key| result_is_of(r, key)));
+    for row in earlier {
+        if skip.iter().any(|key| result_is_of(row, key)) {
+            let mut kept = row.clone();
+            kept.kept = true;
+            rows.push(kept);
+        }
+    }
+}
+
 // ------------------------------------------------------------- argv
 
 /// `/dev/dri/renderD128`, `/dev/video11`, `/dev/nvidia0`, `/dev/nvidiactl`,
@@ -716,6 +764,14 @@ pub struct VideoResult {
     pub hint: Option<String>,
     pub ms: Option<u64>,
     pub bytes: Option<u64>,
+    /// The device was in use during the last Rescan: this row is from an
+    /// earlier probe.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kept: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn base_result(test: &Test) -> VideoResult {
@@ -732,6 +788,7 @@ fn base_result(test: &Test) -> VideoResult {
         hint: None,
         ms: None,
         bytes: None,
+        kept: false,
     }
 }
 
@@ -1497,6 +1554,7 @@ mod tests {
                 hint: None,
                 ms: None,
                 bytes: None,
+                kept: false,
             };
         let video = vec![
             row(
@@ -1574,5 +1632,58 @@ mod tests {
         assert!(summary(&[]).h264_encoders.is_empty());
         let json = serde_json::to_value(summary(&video[4..5])).unwrap();
         assert_eq!(json["h264Encoders"][0]["device"], "cpu");
+    }
+
+    #[test]
+    fn earlier_rows_of_skipped_devices_are_kept() {
+        let row = |api, device: &str, pci: Option<&str>, ms| VideoResult {
+            device: device.to_string(),
+            pci_address: pci.map(str::to_string),
+            api,
+            codec: Codec::H264,
+            direction: Direction::Encode,
+            element: Some("x".into()),
+            confirmed: true,
+            failure: None,
+            error: None,
+            hint: None,
+            ms: Some(ms),
+            bytes: None,
+            kept: false,
+        };
+        let earlier = vec![
+            row(Api::Vaapi, "/dev/dri/renderD128", Some("0000:00:02.0"), 1),
+            row(Api::V4l2, "/dev/video11", None, 2),
+            row(Api::Nvenc, "/dev/dri/renderD129", Some("0000:01:00.0"), 3),
+            row(Api::Software, "cpu", None, 4),
+        ];
+        let mut rows = vec![
+            row(Api::Nvenc, "/dev/dri/renderD129", Some("0000:01:00.0"), 30),
+            row(Api::Software, "cpu", None, 40),
+            // A row of a skipped device (a joined probe) gives way.
+            row(Api::Vaapi, "/dev/dri/renderD128", Some("0000:00:02.0"), 10),
+        ];
+        let skip = ["0000:00:02.0".to_string(), "video11".to_string()];
+        keep_earlier(&mut rows, &earlier, &skip);
+        let summary: Vec<(Option<u64>, bool)> = rows.iter().map(|r| (r.ms, r.kept)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some(30), false),
+                (Some(40), false),
+                (Some(1), true),
+                (Some(2), true)
+            ]
+        );
+        // The CPU is never kept, and an empty list changes nothing.
+        let mut same = rows.clone();
+        keep_earlier(&mut same, &earlier, &[]);
+        assert_eq!(same, rows);
+        // The `kept` field is written only when set.
+        assert!(serde_json::to_value(&rows[0])
+            .unwrap()
+            .get("kept")
+            .is_none());
+        assert_eq!(serde_json::to_value(&rows[2]).unwrap()["kept"], true);
     }
 }

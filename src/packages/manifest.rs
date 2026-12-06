@@ -436,6 +436,10 @@ pub struct AppServer {
     pub api_prefix: String,
     /// Prefix of the live event types it may publish, e.g. `ai.`.
     pub event_prefix: String,
+    /// Exact paths below `apiPrefix` that take WebSocket connections from
+    /// the RAST page (1 to 4; see [`validate_web_sockets`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_sockets: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1020,6 +1024,55 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
                 server.event_prefix
             ));
         }
+        if let Some(paths) = &server.web_sockets {
+            validate_web_sockets(&server.api_prefix, paths)?;
+        }
+    }
+    Ok(())
+}
+
+/// The most WebSocket paths an app declares.
+const WEB_SOCKETS_MAX: usize = 4;
+/// The most segments below `apiPrefix` in a WebSocket path.
+const WEB_SOCKET_SEGMENTS_MAX: usize = 4;
+/// The longest segment of a WebSocket path.
+const WEB_SOCKET_SEGMENT_LEN: usize = 64;
+
+/// `app.server.webSockets`: 1 to 4 exact paths below `apiPrefix`, each of 1
+/// to 4 segments of lower-case letters, digits, `.`, `_` and `-` (at most 64
+/// characters each), without duplicates or a query.
+fn validate_web_sockets(api_prefix: &str, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() || paths.len() > WEB_SOCKETS_MAX {
+        return Err(format!(
+            "app.server.webSockets lists 1 to {WEB_SOCKETS_MAX} paths"
+        ));
+    }
+    let below = format!("{api_prefix}/");
+    for (i, path) in paths.iter().enumerate() {
+        let Some(rest) = path.strip_prefix(&below) else {
+            return Err(format!(
+                "app.server.webSockets path {path:?} must start with {below:?}"
+            ));
+        };
+        let segments: Vec<&str> = rest.split('/').collect();
+        let ok_segment = |segment: &&str| {
+            !segment.is_empty()
+                && segment.len() <= WEB_SOCKET_SEGMENT_LEN
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
+                && !segment.bytes().all(|b| b == b'.')
+        };
+        if segments.len() > WEB_SOCKET_SEGMENTS_MAX || !segments.iter().all(ok_segment) {
+            return Err(format!(
+                "app.server.webSockets path {path:?} must have 1 to {WEB_SOCKET_SEGMENTS_MAX} segments of lowercase letters, digits, \".\", \"_\" and \"-\" (up to {WEB_SOCKET_SEGMENT_LEN} characters each), with no query"
+            ));
+        }
+        if paths[..i].contains(path) {
+            return Err(format!(
+                "app.server.webSockets lists {path:?} more than once"
+            ));
+        }
     }
     Ok(())
 }
@@ -1444,6 +1497,87 @@ pub(crate) mod tests {
             }),
         );
         v
+    }
+
+    #[test]
+    fn web_sockets_are_exact_paths_below_the_prefix() {
+        let with = |paths: serde_json::Value| {
+            let mut v = sample_app();
+            v["app"]["server"]["webSockets"] = paths;
+            parse_value(&v)
+        };
+        // Absent is fine and stays absent.
+        let m = parse_value(&sample_app()).unwrap();
+        assert_eq!(
+            m.app.as_ref().unwrap().server.as_ref().unwrap().web_sockets,
+            None
+        );
+        assert!(serde_json::to_value(&m).unwrap()["app"]["server"]
+            .get("webSockets")
+            .is_none());
+        // Accepted: one path, four paths, four segments, the allowed characters.
+        let ok = with(serde_json::json!(["/api/ai/ws"])).unwrap();
+        let server = ok.app.as_ref().unwrap().server.clone().unwrap();
+        assert_eq!(server.web_sockets, Some(vec!["/api/ai/ws".to_string()]));
+        assert_eq!(
+            parse_value(&serde_json::to_value(&ok).unwrap()).unwrap(),
+            ok
+        );
+        with(serde_json::json!([
+            "/api/ai/a",
+            "/api/ai/b",
+            "/api/ai/c",
+            "/api/ai/d"
+        ]))
+        .unwrap();
+        with(serde_json::json!(["/api/ai/a/b/c/d"])).unwrap();
+        with(serde_json::json!(["/api/ai/v1.2/live_ws-3"])).unwrap();
+        let long = format!("/api/ai/{}", "a".repeat(64));
+        with(serde_json::json!([long])).unwrap();
+        // Refused.
+        let too_long = format!("/api/ai/{}", "a".repeat(65));
+        for (what, paths) in [
+            ("an empty list", serde_json::json!([])),
+            (
+                "five paths",
+                serde_json::json!([
+                    "/api/ai/a",
+                    "/api/ai/b",
+                    "/api/ai/c",
+                    "/api/ai/d",
+                    "/api/ai/e"
+                ]),
+            ),
+            ("the prefix itself", serde_json::json!(["/api/ai"])),
+            (
+                "a trailing slash on the prefix",
+                serde_json::json!(["/api/ai/"]),
+            ),
+            ("another prefix", serde_json::json!(["/api/other/ws"])),
+            ("a prefix lookalike", serde_json::json!(["/api/ai2/ws"])),
+            ("five segments", serde_json::json!(["/api/ai/a/b/c/d/e"])),
+            ("an empty segment", serde_json::json!(["/api/ai/a//b"])),
+            ("a trailing slash", serde_json::json!(["/api/ai/ws/"])),
+            ("a query", serde_json::json!(["/api/ai/ws?x=1"])),
+            ("a fragment", serde_json::json!(["/api/ai/ws#x"])),
+            ("a dot segment", serde_json::json!(["/api/ai/../files"])),
+            ("a single dot segment", serde_json::json!(["/api/ai/./ws"])),
+            ("an upper-case letter", serde_json::json!(["/api/ai/Ws"])),
+            ("a space", serde_json::json!(["/api/ai/w s"])),
+            ("a percent escape", serde_json::json!(["/api/ai/w%73"])),
+            ("a wildcard", serde_json::json!(["/api/ai/*"])),
+            ("a long segment", serde_json::json!([too_long])),
+            (
+                "a duplicate",
+                serde_json::json!(["/api/ai/ws", "/api/ai/ws"]),
+            ),
+            ("a text instead of a list", serde_json::json!("/api/ai/ws")),
+            ("a number entry", serde_json::json!([5])),
+        ] {
+            assert!(with(paths).is_err(), "{what} was accepted");
+        }
+        // The host API version stays as it is.
+        assert_eq!(HOST_API_VERSIONS, [1]);
     }
 
     #[test]

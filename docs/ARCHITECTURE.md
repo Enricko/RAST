@@ -103,6 +103,28 @@ development setting `app_servers_same_user` runs them as children of RAST
 instead. See [APP-PACKAGES.md](APP-PACKAGES.md#the-server-program) and
 [TERMINAL.md](TERMINAL.md#app-servers).
 
+Host API 12 adds two things for package servers, both inside `rast.service`.
+Video encoders: the hardware broker (`src/hardware/`) hands out leases on the
+devices the probe confirmed. An administrator grants each app package the
+devices it may use (table `app_grants`, the CPU included); a lease reserves
+slots on one device for one account's work, and RAST picks the device (NVENC,
+VA-API, V4L2 memory-to-memory, then software; the least used device within an
+API; an awake GPU before a sleeping one). Leases live in memory, end with the
+app's server, the grant, the account's access or the device, and open no
+device: `rast.service` keeps `PrivateDevices`. The broker reads the GPU
+sampler's cache and calls no vendor library, so a lease keeps no GPU awake.
+Rescan skips leased devices (the helper's `hardware` 3 skip list). WebSockets:
+for the exact paths a signed manifest lists in `app.server.webSockets`, the
+package proxy (`src/apphost/ws.rs`) upgrades the page's socket after the
+sign-in and access layers, a same-origin `Origin` and the socket limits, takes
+the CSRF token from the page's first message, then connects to the app's
+`app.sock` and passes messages in both directions with size limits, bounded
+queues and byte budgets. It re-checks the session and the account's access
+every 60 seconds and at once on the matching events. Every other WebSocket
+request to a package keeps going through the plain proxy, which drops
+`Upgrade`. See [APP-PACKAGES.md](APP-PACKAGES.md) for the contract and
+[API.md](API.md#hardware-admin) for the administrator routes.
+
 ## Processes and systemd units
 
 | Unit | Command | User / groups | Purpose |
@@ -138,7 +160,8 @@ keeps it inactive in that case.
 | `src/worker/` | Privileged worker: Unix-socket JSON-lines server, whitelisted actions |
 | `src/backup/` | Tar.gz backup archives (`db`, `config`, `users`, `apps` scopes), verification, restore, scheduling/retention |
 | `src/packages/` | App Center: manifest schema and validation (`manifest.rs`), signed catalog fetch/verify with anti-rollback (`catalog.rs`), origin-checked downloads (`net.rs`), safe tar.gz/tar.xz/zip extraction (`archive.rs`), staged install, checks and atomic activation (`install.rs`), the sandbox for version checks (`sandbox.rs`), detection of the runtimes the operating system already has (`system.rs`), the login-shell PATH entry and runtime permissions (`shell.rs`), GitHub release inspection (`github.rs`), host detection, persistence and the `PackageManager` service (jobs, events, audit) |
-| `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`) |
+| `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`); and phase 3's hardware broker: grants and slot settings (`grants.rs`), request checks, device choice and refusals (`broker.rs`), the lease table (`leases.rs`), the broker task and the activity log entries (`lease_service.rs`) |
+| `src/apphost/` | App package servers: the unit and socket supervisor, the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`) and the WebSocket pass-through (`ws.rs`) |
 | `src/update.rs` | GitHub-Release self-update with checksum verification, DB backup, atomic binary replacement and rollback of the binary |
 | `src/audit.rs` | Append-only audit log writer |
 | `src/secrets.rs` | Master key at `<data_dir>/secret.key` and purpose-derived keys (CSRF, app-secret encryption) |
@@ -377,6 +400,7 @@ release notes (see [OPERATIONS.md](OPERATIONS.md#updates)).
 | --- | --- |
 | Browser ↔ TLS terminator | TLS terminated by the proxy; RAST only listens on loopback by default |
 | Proxy ↔ RAST | Forwarding headers trusted only from `trusted_proxies` CIDRs |
+| Browser ↔ package WebSocket | Only for paths a signed manifest lists; sign-in and access layers, same-origin `Origin`, no query string and socket limits before the upgrade; CSRF token in the first message, which RAST keeps; session and access re-checked every minute and on events; message sizes, messages in flight and bytes in flight bounded; the app's socket owner checked before a byte is written |
 | RAST ↔ worker | Unix socket, mode 0660, group `rast`, optional peer-uid allowlist (`RAST_WORKER_ALLOWED_UID`, installer sets it), JSON-lines protocol, action whitelist, strict argument validation, timeouts; terminal sessions switch the connection to bounded binary frames |
 | Browser ↔ terminal | WebSocket, admin only, same-origin `Origin` required, CSRF token in the first message, session re-checked every minute, terminal policy checked by the API and again by the worker, every session audited |
 | Worker ↔ Docker | Worker is in the `docker` group — practically root-equivalent; it runs no shell and only whitelisted operations |

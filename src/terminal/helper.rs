@@ -167,8 +167,10 @@ pub trait Launcher: Send + Sync + 'static {
         false
     }
     /// The hardware probe ([`Request::Hardware`]): the root helper only,
-    /// never the sandboxes' worker.
-    async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
+    /// never the sandboxes' worker. `skip` lists the devices (checked keys)
+    /// whose test encodes are left out.
+    async fn hardware(&self, skip: Vec<String>) -> Result<Arc<Answer>, Refusal> {
+        let _ = skip;
         Err(Refusal::new(
             "unsupported",
             "hardware probes come from the root helper",
@@ -225,8 +227,8 @@ impl Launcher for HostLauncher {
         true
     }
 
-    async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
-        probe_with(HOST_PROBER.clone()).await
+    async fn hardware(&self, skip: Vec<String>) -> Result<Arc<Answer>, Refusal> {
+        probe_with(HOST_PROBER.clone(), skip).await
     }
 
     async fn gpu_metrics(&self, interval: u32) -> Result<MetricsAnswer, Refusal> {
@@ -258,8 +260,8 @@ impl Launcher for HostLauncher {
 static HOST_PROBER: LazyLock<Arc<Prober>> = LazyLock::new(|| Arc::new(Prober::system()));
 
 /// Runs `prober` off the async threads (it waits for transient units).
-async fn probe_with(prober: Arc<Prober>) -> Result<Arc<Answer>, Refusal> {
-    tokio::task::spawn_blocking(move || prober.run())
+async fn probe_with(prober: Arc<Prober>, skip: Vec<String>) -> Result<Arc<Answer>, Refusal> {
+    tokio::task::spawn_blocking(move || prober.run_skipping(&skip))
         .await
         .map_err(|_| Refusal::new("failed", "the hardware probe stopped unexpectedly"))
 }
@@ -1015,8 +1017,8 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             }
         }
         Request::Hardware {
-            action: HardwareAction::Probe {},
-        } => match helper.launcher.hardware().await {
+            action: HardwareAction::Probe { skip },
+        } => match helper.launcher.hardware(skip.keys().to_vec()).await {
             Ok(answer) => match serde_json::to_value(&*answer) {
                 Ok(value) => {
                     let _ = respond(&mut writer, value).await;
@@ -2160,8 +2162,8 @@ mod tests {
         ) -> Result<Command, Refusal> {
             Err(Refusal::new("unsupported", "no shells"))
         }
-        async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
-            probe_with(self.0.clone()).await
+        async fn hardware(&self, skip: Vec<String>) -> Result<Arc<Answer>, Refusal> {
+            probe_with(self.0.clone(), skip).await
         }
     }
 
@@ -2288,7 +2290,7 @@ mod tests {
         ) -> Result<Command, Refusal> {
             Err(Refusal::new("unsupported", "no shells"))
         }
-        async fn hardware(&self) -> Result<Arc<Answer>, Refusal> {
+        async fn hardware(&self, _: Vec<String>) -> Result<Arc<Answer>, Refusal> {
             self.probes.fetch_add(1, Ordering::SeqCst);
             self.gate.notified().await;
             Err(Refusal::new("failed", "released"))

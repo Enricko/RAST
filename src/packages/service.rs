@@ -108,6 +108,9 @@ pub struct PackageManager {
     profile: RwLock<std::path::PathBuf>,
     busy: Arc<Mutex<HashSet<String>>>,
     check_lock: tokio::sync::Mutex<()>,
+    /// Revokes an uninstalled app's hardware grants and leases; set once by
+    /// `AppState::new`.
+    hardware: std::sync::OnceLock<Arc<crate::hardware::Hardware>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -376,11 +379,17 @@ impl PackageManager {
             profile: RwLock::new(std::path::PathBuf::from(shell::PROFILE_SCRIPT)),
             busy: Arc::new(Mutex::new(HashSet::new())),
             check_lock: tokio::sync::Mutex::new(()),
+            hardware: std::sync::OnceLock::new(),
             config,
             db,
             events,
             jobs,
         })
+    }
+
+    /// Lets an uninstall revoke the app's hardware grants and leases.
+    pub fn attach_hardware(&self, hardware: Arc<crate::hardware::Hardware>) {
+        let _ = self.hardware.set(hardware);
     }
 
     /// Shims of imported packages that an older RAST put among the official
@@ -2322,6 +2331,10 @@ impl PackageManager {
             .iter()
             .find(|v| v.version == version)
             .map(|v| v.manifest.clone());
+        let app_ids: Vec<String> = manifest
+            .iter()
+            .filter_map(|m| m.app.as_ref().map(|a| a.id.clone()))
+            .collect();
         let layout = self.layout.clone();
         let bin = layout.shim_dir(row.source == "official");
         let (pid, ver) = (id.to_string(), version.to_string());
@@ -2336,7 +2349,7 @@ impl PackageManager {
         .await
         .map_err(|e| AppError::internal(format!("remove task failed: {e}")))?
         .map_err(AppError::internal)?;
-        store::delete_version(&self.db, id, version).await?;
+        let package_gone = store::delete_version(&self.db, id, version).await?;
         audit::record_with_events(
             &self.db,
             &self.events,
@@ -2351,11 +2364,24 @@ impl PackageManager {
                 )),
         )
         .await;
+        if package_gone {
+            self.package_removed(user, id, &app_ids).await;
+        }
         self.events.publish(
             "package.changed",
             json!({"packageId": id, "version": version, "reason": "removed"}),
         );
         Ok(())
+    }
+
+    /// No version of a package is left (`uninstall`, or `remove_version` for
+    /// its last one): the grants and leases of its apps end with it, so a
+    /// reinstall starts with none (`docs/BROWSER-DESIGN.md` §17.7). The
+    /// activity log names the account that removed it.
+    async fn package_removed(&self, user: &AuthUser, package_id: &str, app_ids: &[String]) {
+        if let Some(hardware) = self.hardware.get() {
+            hardware.revoke_package(package_id, app_ids, user).await;
+        }
     }
 
     /// Remove every installed version of a package and its commands. The
@@ -2392,6 +2418,13 @@ impl PackageManager {
             return Err(AppError::conflict(message));
         }
         let versions = store::versions(&self.db, Some(id)).await?;
+        // The apps this package ran: their hardware grants go with it.
+        let mut app_ids: Vec<String> = versions
+            .iter()
+            .filter_map(|v| v.manifest.app.as_ref().map(|a| a.id.clone()))
+            .collect();
+        app_ids.sort();
+        app_ids.dedup();
         let default = row.default_version.clone();
         // The default goes last: until then its commands keep working.
         let mut order: Vec<_> = versions.iter().collect();
@@ -2467,6 +2500,7 @@ impl PackageManager {
             )),
         )
         .await;
+        self.package_removed(user, id, &app_ids).await;
         self.events.publish(
             "package.changed",
             json!({"packageId": id, "reason": "uninstalled"}),

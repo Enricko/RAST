@@ -118,12 +118,26 @@ not reach is reported as `skipped`. One probe runs at a time.
 
 Status shows `"hardware"` with the version of the `hardware` op the helper
 serves: 1 for the probe, 2 for the probe and `metrics` ([GPU
-metrics](#gpu-metrics)). RAST asks for version 1 or higher before it probes, so
+metrics](#gpu-metrics)), 3 for both and the probe's skip list. RAST asks for version 1 or higher before it probes, so
 a helper at version 1 still confirms video codecs. `rast terminal status` and
-`rast doctor` say "confirms video codecs, reads GPU load" at version 2,
-"confirms video codecs, GPU load after `sudo systemctl restart
-rast-terminal.service`" at version 1, and "video codec checks and GPU load
-after `sudo systemctl restart rast-terminal.service`" without `hardware`.
+`rast doctor` say "confirms video codecs, reads GPU load, rescans around
+devices in use" at version 3, the same with "after `sudo systemctl restart
+rast-terminal.service`" at version 2, "confirms video codecs, GPU load after
+`sudo systemctl restart rast-terminal.service`" at version 1, and "video codec
+checks and GPU load after `sudo systemctl restart rast-terminal.service`"
+without `hardware`.
+
+Version 3 lets the probe take a skip list for Rescan around leased devices:
+`{"op":"hardware","action":{"do":"probe","skip":["0000:00:02.0","video11"]}}`.
+`skip` is optional and holds at most 16 entries, each a PCI address or a V4L2
+node name (`video<N>`). The helper checks every entry as a pattern and matches
+it against its own read of `/sys`; a path, a render node or another field
+makes the request malformed. A skip list only removes tests: the skipped
+devices get no test encode and RAST keeps their earlier results (`"kept":
+true` in the report). RAST sends it when apps hold leases on those devices.
+With a helper below version 3 and leases present, Rescan answers 409
+`in_use` ([API.md](API.md#hardware-admin)); `sudo systemctl restart
+rast-terminal.service` enables the skip list.
 
 Updating RAST does not restart the helper. A helper started before this
 existed has no `hardware` in its status, and the hardware report shows
@@ -211,7 +225,8 @@ when the sample has not changed for 60 seconds. A helper that restarts adopts
 a running unit whose sample is fresh and matches. A sleeping NVIDIA GPU is not
 woken: the unit skips it ([OPERATIONS.md](OPERATIONS.md#gpu-metrics)).
 
-Status shows `"hardware": 2` once the helper serves `metrics`. A helper from
+Status shows `"hardware": 2` (3 with the probe's skip list) once the helper
+serves `metrics`. A helper from
 before needs `sudo systemctl restart rast-terminal.service` (open root shells
 end); until then the GPU cards show Intel's clock and NVIDIA's sleep state
 only.

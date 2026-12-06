@@ -177,24 +177,80 @@ pub enum Request {
 }
 
 /// The version of [`HardwareAction`] the root helper serves (its status'
-/// `hardware`). 2 added `metrics`.
-pub const HARDWARE_VERSION: u32 = 2;
+/// `hardware`). 2 added `metrics`; 3 added the probe's skip list.
+pub const HARDWARE_VERSION: u32 = 3;
 /// The first version that serves the probe: RAST asks for this one, so a
 /// helper from before GPU metrics still confirms video codecs.
 pub const HARDWARE_PROBE_SINCE: u32 = 1;
 /// The first version that serves `metrics`.
 pub const HARDWARE_METRICS_SINCE: u32 = 2;
+/// The first version that takes the probe's skip list
+/// ([`HardwareAction::Probe`]). RAST sends `skip` to no older helper.
+pub const HARDWARE_PROBE_SKIP_SINCE: u32 = 3;
+/// The most devices one probe request can skip.
+pub const MAX_PROBE_SKIP: usize = 16;
 
-/// What [`Request::Hardware`] does. No variant has a field: nothing from a
-/// request reaches a device path or an argument list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The devices a probe leaves out: each entry is a PCI address or a V4L2
+/// node name (`video11`), at most [`MAX_PROBE_SKIP`]. A request with any
+/// other entry, or more of them, does not parse. The helper matches the
+/// entries against its own `/sys` read, so the list only removes tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct SkipList(Vec<String>);
+
+impl SkipList {
+    pub fn new(keys: Vec<String>) -> Result<Self, String> {
+        if keys.len() > MAX_PROBE_SKIP {
+            return Err(format!("a probe skips at most {MAX_PROBE_SKIP} devices"));
+        }
+        // `cpu` is a device key of the lease table but never skipped: the
+        // CPU's tests always run.
+        if keys
+            .iter()
+            .any(|k| k == "cpu" || !crate::hardware::grants::valid_device_key(k))
+        {
+            return Err("a skipped device is a PCI address or a video node name".to_string());
+        }
+        Ok(Self(keys))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn keys(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for SkipList {
+    type Error = String;
+    fn try_from(keys: Vec<String>) -> Result<Self, String> {
+        Self::new(keys)
+    }
+}
+
+impl From<SkipList> for Vec<String> {
+    fn from(list: SkipList) -> Vec<String> {
+        list.0
+    }
+}
+
+/// What [`Request::Hardware`] does. Nothing from a request reaches a device
+/// path or an argument list: the fields are a checked skip list and a
+/// checked interval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum HardwareAction {
     /// Run the probe (or join the one that runs) and answer
     /// [`crate::hardware::probe::Answer`]. An empty struct variant, not a
     /// unit one: serde's `deny_unknown_fields` ignores extra fields next to
-    /// the tag of a unit variant.
-    Probe {},
+    /// the tag of a unit variant. `skip` (helper `hardware` 3) names devices
+    /// in use, whose test encodes are left out; absent means none.
+    Probe {
+        #[serde(default, skip_serializing_if = "SkipList::is_empty")]
+        skip: SkipList,
+    },
     /// Start or adopt the GPU metrics unit and answer its sample
     /// ([`crate::hardware::metrics::MetricsAnswer`]). The one value is a
     /// checked interval in seconds; the devices, paths and properties come
@@ -835,9 +891,19 @@ impl TerminalClient {
     /// and device queries as root, in transient units. An older helper
     /// refuses; check `status`' `hardware` first.
     pub async fn hardware_probe(&self) -> Result<crate::hardware::probe::Answer, TerminalError> {
+        self.hardware_probe_skipping(SkipList::default()).await
+    }
+
+    /// The probe, leaving out the devices of `skip`. Only a helper with
+    /// `hardware` of [`HARDWARE_PROBE_SKIP_SINCE`] or later takes a
+    /// non-empty list: RAST checks `status` first.
+    pub async fn hardware_probe_skipping(
+        &self,
+        skip: SkipList,
+    ) -> Result<crate::hardware::probe::Answer, TerminalError> {
         let (value, ..) = self
             .request(&Request::Hardware {
-                action: HardwareAction::Probe {},
+                action: HardwareAction::Probe { skip },
             })
             .await?;
         serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
@@ -1117,13 +1183,62 @@ mod tests {
         assert_eq!(
             probe,
             Request::Hardware {
-                action: HardwareAction::Probe {}
+                action: HardwareAction::Probe {
+                    skip: SkipList::default()
+                }
             }
         );
         assert_eq!(
             serde_json::to_string(&probe).unwrap(),
             r#"{"op":"hardware","action":{"do":"probe"}}"#
         );
+        // The skip list: PCI addresses and V4L2 node names, at most 16.
+        let skipping: Request = serde_json::from_str(
+            r#"{"op":"hardware","action":{"do":"probe","skip":["0000:00:02.0","video11"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            skipping,
+            Request::Hardware {
+                action: HardwareAction::Probe {
+                    skip: SkipList::new(vec!["0000:00:02.0".into(), "video11".into()]).unwrap()
+                }
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&skipping).unwrap(),
+            r#"{"op":"hardware","action":{"do":"probe","skip":["0000:00:02.0","video11"]}}"#
+        );
+        let empty: Request =
+            serde_json::from_str(r#"{"op":"hardware","action":{"do":"probe","skip":[]}}"#).unwrap();
+        assert_eq!(empty, probe);
+        let sixteen = serde_json::to_string(&vec!["video1"; MAX_PROBE_SKIP]).unwrap();
+        let line = format!(r#"{{"op":"hardware","action":{{"do":"probe","skip":{sixteen}}}}}"#);
+        assert!(serde_json::from_str::<Request>(&line).is_ok(), "{line}");
+        let seventeen = serde_json::to_string(&vec!["video1"; MAX_PROBE_SKIP + 1]).unwrap();
+        let line = format!(r#"{{"op":"hardware","action":{{"do":"probe","skip":{seventeen}}}}}"#);
+        assert!(serde_json::from_str::<Request>(&line).is_err(), "{line}");
+        for bad in [
+            // A path, a render node, a node without digits or with too many,
+            // an address with the wrong shape, the CPU, and other types.
+            r#"{"op":"hardware","action":{"do":"probe","skip":["/dev/video11"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["renderD128"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["video"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["video1234"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["0000:00:02"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["0000:00:02.8"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["0000:00:02.0 "]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["0000:0G:02.0"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":["cpu"]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":[""]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":[1]}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":"video11"}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":null}}"#,
+            r#"{"op":"hardware","action":{"do":"probe","skip":[],"path":"/etc"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"skip":["video11"]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
         let metrics: Request =
             serde_json::from_str(r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5}}"#)
                 .unwrap();
