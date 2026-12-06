@@ -168,7 +168,7 @@ below, reads the unit's `sample.json` and answers:
   a failed or restarting unit, cleaned of control characters and cut at 240
   characters.
 - The helper opens `/run/rast-gpu-metrics` and `sample.json` without following
-  links, reads at most 64 KiB, and parses the file into a typed structure with
+  links, requires them to belong to the `rast-gpu-metrics` user, reads at most 64 KiB, and parses the file into a typed structure with
   bounds (at most 16 GPUs, percentages 0 to 100, known PCI addresses). It
   answers with that structure serialized again. The file's text reaches no
   message and no log. A sample that fails a bound is refused whole.
@@ -185,7 +185,7 @@ and the server has something to read. It runs RAST's own binary
 not writable by group or others). The command runs only inside this unit.
 Properties, in short:
 
-- `DynamicUser`, `NoNewPrivileges`, no network, a read-only system, and
+- The fixed system user `rast-gpu-metrics` (made by the helper like the `rast-app-<id>` users; own group, `nologin`, no home), `NoNewPrivileges`, no network, a read-only system, and
   RAST's data, people's files, settings and the helper's and Docker's sockets
   out of sight.
 - `PrivateDevices` with only `/dev/nvidiactl` and the `/dev/nvidia<minor>` of
@@ -194,10 +194,11 @@ Properties, in short:
   read; `MemoryDenyWriteExecute`; `MemoryMax=96M`, `TasksMax=16`.
 - No capabilities. `CAP_PERFMON` is added only for an Intel GPU while
   `perf_event_paranoid` is above 0. The unit opens its counters, then clears
-  every capability set and checks that none is left, before it loads NVML or
-  writes a sample.
+  every capability set and checks that none is left (in its only thread: the
+  command runs before any thread exists and refuses otherwise), before it
+  loads NVML or writes a sample.
 - `RuntimeDirectory=rast-gpu-metrics` (mode 0700): `sample.json` (0600) is
-  readable by the unit's user and root. It is replaced atomically and removed
+  owned by `rast-gpu-metrics` and readable by it and root; the helper reads it only when the folder and the file have that owner. It is replaced atomically and removed
   when the unit stops.
 - `BindsTo=rast.service` and `After=rast.service`: the unit stops with RAST.
   After RAST starts again, its first `metrics` request starts the unit from

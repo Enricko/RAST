@@ -21,7 +21,7 @@ this file by `scripts/changelog-section.sh`.
   address or helper message. NVIDIA load (NVML) and Intel engine load (GPU
   performance counters) come from a new transient unit,
   `rast-gpu-metrics.service`, that the root helper starts from a fixed
-  template: its own dynamic user, no network, only the NVIDIA device nodes, no
+  template: its own fixed system user `rast-gpu-metrics`, no network, only the NVIDIA device nodes, no
   capabilities once its counters are open, and `BindsTo=rast.service`. AMD
   values and Intel's clock are read from `/sys` by RAST. A GPU that sleeps
   stays asleep: it is not read, and one that reads idle twice rests for 30

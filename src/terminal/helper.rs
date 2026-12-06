@@ -2316,6 +2316,7 @@ mod tests {
                 data_dir: PathBuf::from("/var/lib/rast"),
                 storage_dir: PathBuf::from("/srv/rast"),
                 peer_unit: "rast.service".into(),
+                rules: crate::hardware::metrics::tests::test_rules(),
             },
             crate::hardware::probe::DevCheck::Fixture(root.clone()),
             Box::new(|| Ok(PathBuf::from("/usr/local/bin/rast"))),

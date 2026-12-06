@@ -103,6 +103,10 @@ sudo rast terminal status                      # "reads GPU load" once the helpe
   (`monitor_interval_secs`, 5 seconds by default). The helper starts the unit
   on the first request when an NVIDIA GPU or an Intel GPU with engine counters
   is present. There is nothing to enable.
+- **User:** the unit runs as the system user `rast-gpu-metrics` (own group,
+  `nologin`, no home), which the helper creates on the first start. It stays
+  when the unit stops; `sudo userdel rast-gpu-metrics` removes it (it is made
+  again on the next start).
 - **Stop:** the unit stops with `rast.service` (`BindsTo`). The first request
   after RAST starts again starts it from the new binary. The helper also stops
   it when the server has no GPU to read, and restarts it when the GPUs or the

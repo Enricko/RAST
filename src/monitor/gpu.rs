@@ -555,6 +555,24 @@ impl GpuSampler {
 /// Reads one GPU's sysfs values; the real one is [`read_sysfs`].
 pub type Reader = Arc<dyn Fn(&Path, &str, Vendor) -> GpuReading + Send + Sync>;
 
+/// One GPU's runtime power state and, for NVIDIA, the driver's RTD3 line;
+/// the real one is [`read_power`].
+pub type PowerReader = Arc<dyn Fn(&Path, &str, Vendor) -> PowerState + Send + Sync>;
+
+/// A GPU's runtime power state and RTD3 line.
+pub type PowerState = (RuntimePm, Option<Rtd3>);
+
+/// Reads that wake nothing: `runtime_status` and the NVIDIA driver's
+/// `power` file.
+pub fn read_power(root: &Path, address: &str, vendor: Vendor) -> PowerState {
+    (
+        readings::runtime_pm(root, address),
+        (vendor == Vendor::Nvidia)
+            .then(|| readings::nvidia_rtd3(root, address))
+            .flatten(),
+    )
+}
+
 /// AMD's values (its reads can wake the GPU) or Intel's clock and energy.
 pub fn read_sysfs(root: &Path, address: &str, vendor: Vendor) -> GpuReading {
     match vendor {
@@ -596,7 +614,10 @@ pub struct GpuTask {
     /// Seconds between the unit's samples (1–60).
     interval: u32,
     reader: Reader,
+    power_reader: PowerReader,
     read_timeout: Duration,
+    /// The power-state read of an earlier tick that has not returned.
+    power_pending: Option<JoinHandle<Vec<PowerState>>>,
     helper: HelperState,
     watches: HashMap<String, Watch>,
     pending: HashMap<String, JoinHandle<GpuReading>>,
@@ -636,6 +657,8 @@ impl GpuTask {
             client,
             interval: interval.clamp(1, 60),
             reader: Arc::new(read_sysfs),
+            power_reader: Arc::new(read_power),
+            power_pending: None,
             read_timeout: READ_TIMEOUT,
             helper: HelperState {
                 level: Level::Unknown,
@@ -655,6 +678,45 @@ impl GpuTask {
         self.reader = reader;
         self.read_timeout = limit;
         self
+    }
+
+    /// With another power-state reader and limit (tests).
+    #[cfg(test)]
+    fn with_power_reader(mut self, reader: PowerReader, limit: Duration) -> Self {
+        self.power_reader = reader;
+        self.read_timeout = limit;
+        self
+    }
+
+    /// The power state of each wanted GPU, read off the async threads
+    /// within the limit. A read that does not return in time is kept and
+    /// not started again until it has: meanwhile the answer is empty (every
+    /// GPU's state unknown).
+    async fn read_power_states(
+        &mut self,
+        wanted: Vec<(String, Vendor)>,
+    ) -> Vec<(RuntimePm, Option<Rtd3>)> {
+        if let Some(handle) = &self.power_pending {
+            if !handle.is_finished() {
+                return Vec::new();
+            }
+            let handle = self.power_pending.take().expect("present");
+            return handle.await.unwrap_or_default();
+        }
+        let (root, reader) = (self.root.clone(), self.power_reader.clone());
+        let mut handle = tokio::task::spawn_blocking(move || {
+            wanted
+                .iter()
+                .map(|(address, vendor)| reader(&root, address, *vendor))
+                .collect::<Vec<_>>()
+        });
+        match tokio::time::timeout(self.read_timeout, &mut handle).await {
+            Ok(done) => done.unwrap_or_default(),
+            Err(_) => {
+                self.power_pending = Some(handle);
+                Vec::new()
+            }
+        }
     }
 
     /// The Intel GPUs with a PMU, read again when the inventory changes.
@@ -698,26 +760,11 @@ impl GpuTask {
 
         // The power state of every GPU: reads that wake nothing.
         let power: Vec<(RuntimePm, Option<Rtd3>)> = {
-            let root = self.root.clone();
             let wanted: Vec<(String, Vendor)> = panel
                 .iter()
                 .map(|c| (c.gpu.pci_address.clone(), c.vendor))
                 .collect();
-            tokio::task::spawn_blocking(move || {
-                wanted
-                    .iter()
-                    .map(|(address, vendor)| {
-                        (
-                            readings::runtime_pm(&root, address),
-                            (*vendor == Vendor::Nvidia)
-                                .then(|| readings::nvidia_rtd3(&root, address))
-                                .flatten(),
-                        )
-                    })
-                    .collect()
-            })
-            .await
-            .unwrap_or_default()
+            self.read_power_states(wanted).await
         };
         let unknown = RuntimePm {
             status: None,
@@ -1675,6 +1722,46 @@ mod tests {
         let views = task.tick(&inv, &no_total, at(15)).await;
         assert_eq!(views[1].state, State::Asleep);
         assert_eq!(reads.load(Ordering::SeqCst), before, "asleep: never read");
+    }
+
+    #[tokio::test]
+    async fn a_power_state_read_that_never_returns_is_given_up_on() {
+        let (_dir, root) = copy_root("nvidia");
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let g = gate.clone();
+        let reader: PowerReader = Arc::new(move |root, address, vendor| {
+            c.fetch_add(1, Ordering::SeqCst);
+            // Blocks until released (or the sender is gone).
+            let _ = g.lock().unwrap().recv();
+            read_power(root, address, vendor)
+        });
+        let inv = inventory(&root);
+        let mut task =
+            GpuTask::new(root, off(), 5).with_power_reader(reader, Duration::from_millis(80));
+        let base = Instant::now();
+        // The tick returns within the limit, every GPU's state unknown.
+        let began = Instant::now();
+        let views = task.tick(&inv, &no_total, base).await;
+        assert!(began.elapsed() < Duration::from_secs(2), "bounded wait");
+        assert!(!views.is_empty());
+        // The stuck read is kept, not started again, and ticks stay quick.
+        let before = calls.load(Ordering::SeqCst);
+        let began = Instant::now();
+        task.tick(&inv, &no_total, base + Duration::from_secs(5))
+            .await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), before, "one read at a time");
+        // Once it returns, its answer is taken and reading goes on.
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        task.tick(&inv, &no_total, base + Duration::from_secs(10))
+            .await;
+        task.tick(&inv, &no_total, base + Duration::from_secs(15))
+            .await;
+        assert!(calls.load(Ordering::SeqCst) > before);
     }
 
     #[test]

@@ -1597,13 +1597,14 @@ parent folder likewise).
 
 | Property | Value | Why |
 | --- | --- | --- |
-| `DynamicUser` | `yes` | A fresh uid, no user to create or adopt. Implies `PrivateTmp`, `RemoveIPC`, `RestrictSUIDSGID`, `NoNewPrivileges` |
+| `User`, `Group` | `rast-gpu-metrics` | A fixed system user the helper creates (or adopts) with the code that makes `rast-app-<id>` users (`useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment "RAST GPU metrics"`). Adopted only when it is what the helper would have made: that comment, exactly the `nologin` shell, its own primary group and no other, a system uid that is not 0 and not RAST's. `DynamicUser` is not used (§16.18) |
+| `RemoveIPC`, `RestrictSUIDSGID` | `yes` | What `DynamicUser` implied, kept explicit |
 | `BindsTo`, `After` | the helper's peer unit (`rast.service`) | Stops with RAST. RAST's first request after it starts again starts the unit from the new binary |
 | `Restart`, `RestartSec`, `RestartSteps`, `RestartMaxDelaySec`, `StartLimitIntervalSec` | `on-failure`, `5s`, `6`, `300s`, `0` | A crash restarts with backoff up to 5 min |
-| `RuntimeDirectory`, `RuntimeDirectoryMode` | `rast-gpu-metrics`, `0700` | `/run/rast-gpu-metrics/sample.json`: the unit's user and root only; removed when the unit stops |
+| `RuntimeDirectory`, `RuntimeDirectoryMode` | `rast-gpu-metrics`, `0700` | `/run/rast-gpu-metrics/sample.json` (0600): owned by the unit's user, readable by it and root only; removed when the unit stops |
 | `PrivateNetwork`, `IPAddressDeny`, `RestrictAddressFamilies` | `yes`, `any`, `AF_UNIX` | No network (as the probe's units) |
 | `PrivateDevices`, `BindPaths`, `DeviceAllow` | `yes`; `/dev/nvidiactl` and `/dev/nvidia<minor>` of each usable NVIDIA GPU, `rw` | NVML only. No `/dev/dri`, no `nvidia-uvm`, no `nvidia-modeset`. Each node passes `DevCheck::Real` (§15.5: character device, major 195, no link) |
-| `CapabilityBoundingSet`, `AmbientCapabilities` | Both empty; both `CAP_PERFMON` only when an Intel PMU is used and `perf_event_paranoid` > 0 | The unit opens its counters, then clears its permitted, effective, inheritable and ambient sets (`capset`, `PR_CAP_AMBIENT_CLEAR_ALL`) and checks `CapEff` is 0 before it loads NVML or writes a sample. Open counters keep working; new ones are refused |
+| `CapabilityBoundingSet`, `AmbientCapabilities` | Both empty; both `CAP_PERFMON` only when an Intel PMU is used and `perf_event_paranoid` > 0 | The unit opens its counters, then clears its permitted, effective, inheritable and ambient sets (`capset`, `PR_CAP_AMBIENT_CLEAR_ALL`) and checks `CapEff`, `CapPrm`, `CapInh` and `CapAmb` are 0 before it loads NVML or writes a sample. `capset` and the ambient clear change only the calling thread, so the drop runs only while `/proc/self/task` holds exactly one entry (before and after it) and reads the caps back from `/proc/self/task/<tid>/status`; with a second thread it refuses and the unit exits 1. `main()` handles `hardware metrics` before it builds the tokio runtime or sets up logging, so no thread exists until the drop is done. Open counters keep working; new ones are refused |
 | `NoNewPrivileges` | `yes` | |
 | `ProtectSystem`, `ProtectHome`, `PrivateTmp` | `strict`, `yes`, `yes` | Read-only system |
 | `InaccessiblePaths` | `-<data_dir> -<storage_dir> -/etc/rast -/run/rast -/run/rast-terminal -/run/rast-apps -/run/docker.sock -/var/run/docker.sock` | RAST's data, people's files, settings, the helper and Docker, out of sight (paths from the helper's own settings, as for app units) |
@@ -1663,7 +1664,9 @@ The helper's work per request:
    a running unit is stopped.
 2. **Read the sample:** open `/run/rast-gpu-metrics` with `O_DIRECTORY |
    O_NOFOLLOW`, then `sample.json` below it with `O_NOFOLLOW | O_NONBLOCK`;
-   `fstat` must show a regular file; read at most 64 KiB. Parse it into
+   the folder and the file must belong to the uid of the adopted
+   `rast-gpu-metrics` user (no such user: nothing to read; any other owner:
+   refused); `fstat` must show a regular file; read at most 64 KiB. Parse it into
    `MetricsSample` (unknown fields refused; the bounds of §16.8; PCI
    addresses must be GPUs in the helper's own list) and serialize that
    struct again for the answer. The file's text never appears in a message
@@ -1969,9 +1972,9 @@ package, no file outside `/run/rast-gpu-metrics`.
 
 | Check | Expected |
 | --- | --- |
-| `systemctl show rast-gpu-metrics -p DynamicUser,DeviceAllow,CapabilityBoundingSet,AmbientCapabilities,BindsTo,MemoryMax,SystemCallFilter` | As §16.5: `nvidiactl` and `nvidia0` `rw`; `CAP_PERFMON` (the i915 PMU is used and `perf_event_paranoid` is 4) |
-| `grep Cap /proc/<MainPID>/status` | `CapPrm`, `CapEff` and `CapAmb` all 0 after the first sample |
-| `stat -c '%a %U' /run/rast-gpu-metrics /run/rast-gpu-metrics/sample.json` | `700` and `600`, a dynamic user |
+| `systemctl show rast-gpu-metrics -p User,DynamicUser,DeviceAllow,CapabilityBoundingSet,AmbientCapabilities,BindsTo,MemoryMax,SystemCallFilter` | As §16.5: `nvidiactl` and `nvidia0` `rw`; `CAP_PERFMON` (the i915 PMU is used and `perf_event_paranoid` is 4) |
+| `grep Cap /proc/<MainPID>/task/*/status` (every thread) | `CapPrm`, `CapEff`, `CapInh` and `CapAmb` all 0 in each thread after the first sample |
+| `stat -c '%a %U' /run/rast-gpu-metrics /run/rast-gpu-metrics/sample.json` | `700` and `600`, owner `rast-gpu-metrics` (uid from the system range) |
 | NVIDIA idle for 2 min with the unit running | `runtime_status` stays `suspended`; the card shows "Asleep" |
 | One `nvidia-smi` (it wakes the GPU) | Readings within one interval (about 0 %, 47 °C, 17 W, 1 / 6144 MiB), "Idle" after two samples, "Asleep" again within about a minute |
 | Load on the NVIDIA GPU, if available (the spike's ANGLE-on-Vulkan Chrome unit; NVENC needs `libnvidia-encode-595`, §15.13) | Load above 0 % and the card stays live (`held`) |
@@ -1998,7 +2001,7 @@ Release notes name AMD and Arc only after a check on such hardware.
   file from the unit's 0700 runtime folder, without following links, capped
   at 64 KiB, into a strict typed struct with bounds, and answers with that
   struct serialized again. The file's text never reaches a message or a log.
-- The unit: `DynamicUser`, no network, `PrivateDevices` with only
+- The unit: the fixed system user `rast-gpu-metrics` (own group, `nologin`, no home), no network, `PrivateDevices` with only
   `nvidiactl` and `nvidia<minor>`, a read-only system, RAST's data,
   people's files, settings and the helper's sockets inaccessible,
   `@system-service` system calls, `MemoryDenyWriteExecute`, memory and
@@ -2006,7 +2009,9 @@ Release notes name AMD and Arc only after a check on such hardware.
 - `CAP_PERFMON` is the one privilege beyond the NVIDIA nodes. With it a
   process could profile other processes system-wide, so the unit holds it
   only from exec until its GPU counters are open, and clears every
-  capability set before it loads NVML or reads anything else. The counters
+  capability set of its only thread before it loads NVML or reads anything
+  else (the program runs single-threaded until then, and the drop refuses
+  when another thread exists). The counters
   are counting events on the GPU's PMU only (no sampling, no CPU PMU, no
   tracepoints). After the drop the kernel refuses new perf events
   (`perf_event_paranoid` 4). Without an Intel PMU, or with paranoid ≤ 0,
@@ -2071,3 +2076,13 @@ Where the code as built differs from §16.1-§16.17 (the code is the record):
 - **A unit with nothing to sample** (no NVIDIA GPU with a node, no Intel PMU in
   its own view) prints "there is no GPU to sample here" and exits 0, so
   `Restart=on-failure` leaves it stopped.
+- **A fixed user in place of `DynamicUser`.** With systemd 257 and later, a
+  dynamic user's folders under `/run` can be owned by the host's `nobody`
+  (65534), and `RuntimeDirectory` sits directly under `/run`, so any host
+  process running as 65534 could replace `sample.json`. The unit runs as the
+  system user `rast-gpu-metrics`, created by the helper like `rast-app-<id>`
+  (§16.5); the helper reads the sample only when the folder and the file
+  belong to that user. Every other property is unchanged.
+- **One thread until the drop.** `rast hardware metrics` is handled in
+  `main()` before the async runtime exists; the capability drop refuses to
+  run with more than one thread (§16.5).

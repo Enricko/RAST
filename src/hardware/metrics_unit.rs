@@ -79,40 +79,66 @@ const CAP_VERSION_3: u32 = 0x2008_0522;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
 
-/// The real thing: `capset` to nothing, the ambient set cleared, then
-/// `/proc/self/status` read back.
+/// The real thing: `capset` to nothing, the ambient set cleared, then the
+/// capability lines of the one thread read back.
+///
+/// `capset` and the ambient clear change only the calling thread, so the
+/// drop is valid only while the process has exactly one thread. It refuses
+/// (and changes nothing) when `/proc/self/task` lists any other, and checks
+/// again after the drop. `rast` handles `hardware metrics` before it
+/// builds a runtime, so no thread exists until NVML loads.
 pub struct LinuxPrivileges;
 
 impl Privileges for LinuxPrivileges {
     fn drop_all(&mut self) -> Result<(), String> {
-        let header = CapHeader {
-            version: CAP_VERSION_3,
-            pid: 0,
-        };
-        let data = [CapData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        }; 2];
-        // SAFETY: a version 3 header and two data structs, as capset(2) reads.
-        let rc =
-            unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
-        if rc != 0 {
-            return Err("the capability sets could not be cleared".to_string());
-        }
-        // The ambient set may already be empty (an unprivileged unit); an
-        // error here is settled by the check below.
-        // SAFETY: prctl with plain integers.
-        unsafe {
-            libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-        }
-        let status = fs::read_to_string("/proc/self/status")
-            .map_err(|_| "the capability sets could not be read back".to_string())?;
-        if caps_are_zero(&status) {
-            Ok(())
-        } else {
-            Err("a capability is left after the drop".to_string())
-        }
+        drop_all_in(Path::new("/proc/self/task"))
+    }
+}
+
+/// The only thread of the process, from a `/proc/<pid>/task` folder; an
+/// error when there is not exactly one.
+fn only_thread(task_dir: &Path) -> Result<String, String> {
+    let mut ids = fs::read_dir(task_dir)
+        .map_err(|_| "the threads of the process could not be listed".to_string())?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "the threads of the process could not be listed".to_string())?;
+    match (ids.pop(), ids.is_empty()) {
+        (Some(id), true) => Ok(id),
+        _ => Err("another thread exists, so the capabilities are not dropped".to_string()),
+    }
+}
+
+fn drop_all_in(task_dir: &Path) -> Result<(), String> {
+    only_thread(task_dir)?;
+    let header = CapHeader {
+        version: CAP_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: a version 3 header and two data structs, as capset(2) reads.
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+    if rc != 0 {
+        return Err("the capability sets could not be cleared".to_string());
+    }
+    // The ambient set may already be empty (an unprivileged unit); an
+    // error here is settled by the check below.
+    // SAFETY: prctl with plain integers.
+    unsafe {
+        libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+    }
+    // Still one thread, and that thread holds nothing.
+    let tid = only_thread(task_dir)?;
+    let status = fs::read_to_string(task_dir.join(tid).join("status"))
+        .map_err(|_| "the capability sets could not be read back".to_string())?;
+    if caps_are_zero(&status) {
+        Ok(())
+    } else {
+        Err("a capability is left after the drop".to_string())
     }
 }
 
@@ -1036,11 +1062,62 @@ mod tests {
         }
         assert!(!caps_are_zero("Name:\tx\n"), "missing lines are not zero");
         assert!(!caps_are_zero("CapEff:\tzz\n"));
-        // The real drop works for a process that has none, and checks.
-        let mut privileges = LinuxPrivileges;
-        if caps_are_zero(&fs::read_to_string("/proc/self/status").unwrap()) {
-            assert!(privileges.drop_all().is_ok());
+    }
+
+    fn task_fixture(name: &str, tids: &[&str], caps: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rast-task-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for tid in tids {
+            fs::create_dir_all(dir.join(tid)).unwrap();
+            fs::write(dir.join(tid).join("status"), caps).unwrap();
         }
+        dir
+    }
+
+    const ZERO_CAPS: &str = "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n";
+
+    #[test]
+    fn drop_works_for_one_thread_with_nothing_left() {
+        // A process that holds nothing: capset to nothing changes nothing.
+        let own = fs::read_to_string("/proc/self/status").unwrap();
+        if !caps_are_zero(&own) {
+            return;
+        }
+        let dir = task_fixture("one", &["4242"], ZERO_CAPS);
+        assert!(drop_all_in(&dir).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drop_fails_when_the_thread_keeps_a_capability() {
+        let own = fs::read_to_string("/proc/self/status").unwrap();
+        if !caps_are_zero(&own) {
+            return;
+        }
+        let left = ZERO_CAPS.replace("CapEff:\t0000000000000000", "CapEff:\t0000000000800000");
+        let dir = task_fixture("left", &["4242"], &left);
+        assert!(drop_all_in(&dir).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drop_refuses_a_second_thread() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let (up, alive) = std::sync::mpsc::channel::<()>();
+        let second = std::thread::spawn(move || {
+            up.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        alive.recv().unwrap();
+        // The real task folder lists this thread and the other one.
+        let error = LinuxPrivileges.drop_all().unwrap_err();
+        assert!(error.contains("another thread"), "{error}");
+        // A fixture with two threads is refused the same way.
+        let dir = task_fixture("two", &["1", "2"], ZERO_CAPS);
+        assert!(drop_all_in(&dir).is_err());
+        let _ = fs::remove_dir_all(dir);
+        stop.send(()).unwrap();
+        second.join().unwrap();
     }
 
     #[test]

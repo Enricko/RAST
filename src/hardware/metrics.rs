@@ -20,6 +20,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
+        unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -35,7 +36,7 @@ use super::{
     probe::{self, DevCheck},
     video, Gpu,
 };
-use crate::terminal::apps::{self, ExecOutput, Host};
+use crate::terminal::apps::{self, ExecOutput, Host, Rules};
 
 /// The sample's format number.
 pub const SAMPLE_FORMAT: u32 = 1;
@@ -53,6 +54,15 @@ pub const INTERVALS: std::ops::RangeInclusive<u32> = 1..=60;
 pub const UNIT: &str = "rast-gpu-metrics";
 /// The unit's `RuntimeDirectory`.
 pub const RUN_DIR: &str = "/run/rast-gpu-metrics";
+/// The unit's own system user and group, made by the helper. Not
+/// `DynamicUser`: with systemd 257 and later a dynamic user's folder under
+/// /run can belong to the host's `nobody` (65534), and any process of that
+/// uid could replace the sample.
+pub const USER: &str = "rast-gpu-metrics";
+/// The marker comment of [`USER`]: adoption needs exactly this.
+const USER_COMMENT: &str = "RAST GPU metrics";
+/// No home: the user never needs one.
+const USER_HOME: &str = "/nonexistent";
 /// The file the unit writes below [`RUN_DIR`].
 pub const SAMPLE_FILE: &str = "sample.json";
 /// The longest `error` or `message`, in characters.
@@ -436,6 +446,37 @@ pub struct UnitSpec<'a> {
     pub storage_dir: &'a Path,
 }
 
+/// The unit's user: adopted when it is what the helper would have made,
+/// created otherwise. Fails closed with a message.
+pub fn ensure_user(host: &dyn Host, rules: Rules) -> Result<apps::Account, String> {
+    if let Some(account) = host.account(USER) {
+        apps::adoptable_marked(&account, USER_COMMENT, rules)
+            .map_err(|why| format!("{USER} exists and is not the GPU metrics user: {why}"))?;
+        return Ok(account);
+    }
+    let made = host.exec(
+        &apps::useradd_system_argv(USER, Path::new(USER_HOME), USER_COMMENT),
+        START_WAIT,
+    );
+    if !ok(&made) {
+        return Err(format!(
+            "cannot create the user {USER}: {}",
+            complaint(&made)
+        ));
+    }
+    let account = host
+        .account(USER)
+        .ok_or_else(|| format!("{USER} was not created"))?;
+    apps::adoptable_marked(&account, USER_COMMENT, rules)
+        .map_err(|why| format!("{USER} is not the GPU metrics user: {why}"))?;
+    tracing::info!(
+        user = USER,
+        uid = account.uid,
+        "created the GPU metrics user"
+    );
+    Ok(account)
+}
+
 /// The `systemd-run` argument list of §16.5: a fixed template. `Err` names
 /// the value that failed its check.
 pub fn unit_argv(spec: &UnitSpec<'_>) -> Result<Vec<String>, &'static str> {
@@ -468,7 +509,11 @@ pub fn unit_argv(spec: &UnitSpec<'_>) -> Result<Vec<String>, &'static str> {
         "--expand-environment=no".into(),
     ];
     let mut properties: Vec<String> = vec![
-        "DynamicUser=yes".into(),
+        format!("User={USER}"),
+        format!("Group={USER}"),
+        // What DynamicUser implied, kept explicit.
+        "RemoveIPC=yes".into(),
+        "RestrictSUIDSGID=yes".into(),
         format!("BindsTo={}", spec.peer_unit),
         format!("After={}", spec.peer_unit),
         "Restart=on-failure".into(),
@@ -578,8 +623,9 @@ fn open_at(dir: Option<&OwnedFd>, path: &Path, flags: libc::c_int) -> std::io::R
 
 /// The unit's file: the folder opened with `O_DIRECTORY | O_NOFOLLOW`, the
 /// file below it with `O_NOFOLLOW | O_NONBLOCK`; it must be a regular file
-/// of at most [`SAMPLE_CAP`] bytes.
-fn read_file(dir: &Path) -> Result<Vec<u8>, ReadError> {
+/// of at most [`SAMPLE_CAP`] bytes. Folder and file must belong to `uid`,
+/// the unit's user: anything else is `Bad`.
+fn read_file(dir: &Path, uid: u32) -> Result<Vec<u8>, ReadError> {
     let missing = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => ReadError::Missing,
         _ => ReadError::Bad,
@@ -590,6 +636,12 @@ fn read_file(dir: &Path) -> Result<Vec<u8>, ReadError> {
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )
     .map_err(missing)?;
+    let folder_meta = fs::File::from(folder.try_clone().map_err(|_| ReadError::Bad)?)
+        .metadata()
+        .map_err(|_| ReadError::Bad)?;
+    if folder_meta.uid() != uid {
+        return Err(ReadError::Bad);
+    }
     let file = open_at(
         Some(&folder),
         Path::new(SAMPLE_FILE),
@@ -598,7 +650,7 @@ fn read_file(dir: &Path) -> Result<Vec<u8>, ReadError> {
     .map_err(missing)?;
     let file = fs::File::from(file);
     let meta = file.metadata().map_err(|_| ReadError::Bad)?;
-    if !meta.is_file() || meta.len() > SAMPLE_CAP as u64 {
+    if !meta.is_file() || meta.uid() != uid || meta.len() > SAMPLE_CAP as u64 {
         return Err(ReadError::Bad);
     }
     let mut bytes = Vec::new();
@@ -624,6 +676,8 @@ pub struct Settings {
     pub storage_dir: PathBuf,
     /// The unit the metrics unit is bound to (`RAST_TERMINAL_PEER_UNIT`).
     pub peer_unit: String,
+    /// What the unit's user must be like to be adopted.
+    pub rules: Rules,
 }
 
 /// Time, replaceable in tests.
@@ -736,9 +790,20 @@ impl Metrics {
             .ok()
             .filter(|unit| !unit.is_empty())
             .unwrap_or_else(|| apps::DEFAULT_PEER_UNIT.to_string());
+        let peer_name = std::env::var("RAST_TERMINAL_PEER_USER")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| crate::terminal::DEFAULT_PEER_USER.to_string());
+        let peer = crate::terminal::helper::passwd_by_name(&peer_name).ok_or_else(|| {
+            format!("account {peer_name} (RAST_TERMINAL_PEER_USER) does not exist")
+        })?;
         Ok(Self::new(
             Box::new(apps::SystemHost),
             Settings {
+                rules: Rules {
+                    uid_max: 1000,
+                    not_uid: peer.uid,
+                },
                 root: PathBuf::from("/"),
                 sample_dir: PathBuf::from(RUN_DIR),
                 data_dir: config.data_dir,
@@ -838,7 +903,15 @@ impl Metrics {
             return self.not_needed(&mut state);
         }
 
-        let (sample, unreadable) = match read_file(&self.settings.sample_dir) {
+        // The sample counts only from the unit's own user: without that
+        // account there is nothing to read, and a changed account is refused.
+        let read = match self.host.account(USER) {
+            None => Err(ReadError::Missing),
+            Some(account) => apps::adoptable_marked(&account, USER_COMMENT, self.settings.rules)
+                .map_err(|_| ReadError::Bad)
+                .and_then(|()| read_file(&self.settings.sample_dir, account.uid)),
+        };
+        let (sample, unreadable) = match read {
             Ok(bytes) => match MetricsSample::parse(&bytes, &devices.gpus()) {
                 Ok(sample) => (Some(sample), false),
                 Err(_) => (None, true),
@@ -967,6 +1040,9 @@ impl Metrics {
             }
             return answer;
         }
+        if let Err(message) = ensure_user(&*self.host, self.settings.rules) {
+            return MetricsAnswer::new(UnitStatus::Failed, restarts).message(&message);
+        }
         let exe = match (self.own)() {
             Ok(exe) => exe,
             Err(message) => {
@@ -1028,12 +1104,59 @@ pub(crate) mod tests {
         /// Exit status of a call, by its first two words.
         statuses: BTreeMap<String, i32>,
         journal: String,
+        /// The unit's user, once it exists (`useradd` makes it).
+        user: Option<apps::Account>,
     }
 
-    #[derive(Clone, Default)]
+    /// The account the helper would have made, owned by the test's own uid
+    /// (so the files the tests write count as the unit's).
+    pub(crate) fn unit_account() -> apps::Account {
+        // SAFETY: geteuid and getegid never fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        apps::Account {
+            name: USER.into(),
+            uid,
+            gid,
+            comment: USER_COMMENT.into(),
+            shell: apps::NOLOGIN.into(),
+            group: Some(USER.into()),
+            groups: vec![gid],
+        }
+    }
+
+    /// What adopts [`unit_account`] whatever uid the tests run as.
+    pub(crate) fn test_rules() -> Rules {
+        Rules {
+            uid_max: u32::MAX,
+            not_uid: u32::MAX - 1,
+        }
+    }
+
+    #[derive(Clone)]
     pub(crate) struct FakeHost(Arc<Mutex<Fake>>);
 
+    impl Default for FakeHost {
+        fn default() -> Self {
+            Self(Arc::new(Mutex::new(Fake {
+                calls: Vec::new(),
+                show: String::new(),
+                statuses: BTreeMap::new(),
+                journal: String::new(),
+                user: Some(unit_account()),
+            })))
+        }
+    }
+
     impl FakeHost {
+        fn set_user(&self, user: Option<apps::Account>) {
+            self.0.lock().unwrap().user = user;
+        }
+        fn useradds(&self) -> Vec<Vec<String>> {
+            self.calls()
+                .into_iter()
+                .filter(|c| c[0] == apps::USERADD)
+                .collect()
+        }
         fn calls(&self) -> Vec<Vec<String>> {
             self.0.lock().unwrap().calls.clone()
         }
@@ -1060,13 +1183,18 @@ pub(crate) mod tests {
     }
 
     impl Host for FakeHost {
-        fn account(&self, _: &str) -> Option<apps::Account> {
-            None
+        fn account(&self, name: &str) -> Option<apps::Account> {
+            let fake = self.0.lock().unwrap();
+            fake.user.clone().filter(|_| name == USER)
         }
 
         fn exec(&self, argv: &[String], _wait: Duration) -> ExecOutput {
             let mut fake = self.0.lock().unwrap();
             fake.calls.push(argv.to_vec());
+            let key0 = argv.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
+            if argv[0] == apps::USERADD && !fake.statuses.contains_key(&key0) {
+                fake.user = Some(unit_account());
+            }
             let key = argv.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
             if let Some(code) = fake.statuses.get(&key) {
                 return ExecOutput {
@@ -1132,6 +1260,7 @@ pub(crate) mod tests {
                     data_dir: PathBuf::from("/var/lib/rast"),
                     storage_dir: PathBuf::from("/srv/rast"),
                     peer_unit: "rast.service".into(),
+                    rules: test_rules(),
                 },
                 DevCheck::Fixture(root.clone()),
                 own,
@@ -1184,6 +1313,11 @@ pub(crate) mod tests {
         }
     }
 
+    fn own_uid() -> u32 {
+        // SAFETY: geteuid never fails.
+        unsafe { libc::geteuid() }
+    }
+
     fn known() -> Vec<String> {
         vec!["0000:01:00.0".to_string(), "0000:00:02.0".to_string()]
     }
@@ -1233,7 +1367,10 @@ pub(crate) mod tests {
             .map(|w| w[1].as_str())
             .collect();
         for wanted in [
-            "DynamicUser=yes",
+            "User=rast-gpu-metrics",
+            "Group=rast-gpu-metrics",
+            "RemoveIPC=yes",
+            "RestrictSUIDSGID=yes",
             "BindsTo=rast.service",
             "After=rast.service",
             "Restart=on-failure",
@@ -1290,7 +1427,7 @@ pub(crate) mod tests {
         assert!(!properties.iter().any(|p| p.starts_with("ProcSubset")));
         assert!(!properties.iter().any(|p| p.contains("/dev/dri")));
         assert!(!properties.iter().any(|p| p.contains("nvidia-uvm")));
-        assert!(!properties.iter().any(|p| p.starts_with("User=")));
+        assert!(!properties.iter().any(|p| p.starts_with("DynamicUser")));
 
         // Without a PMU: no capability, no perf_event_open.
         let argv = unit_argv(&spec(false, false)).unwrap();
@@ -1409,43 +1546,52 @@ pub(crate) mod tests {
         let (dir, _) = copy_root("no-gpu");
         let run = dir.path().join("run");
         fs::create_dir(&run).unwrap();
-        assert_eq!(read_file(&run), Err(ReadError::Missing));
-        assert_eq!(read_file(&dir.path().join("none")), Err(ReadError::Missing));
+        assert_eq!(read_file(&run, own_uid()), Err(ReadError::Missing));
+        assert_eq!(
+            read_file(&dir.path().join("none"), own_uid()),
+            Err(ReadError::Missing)
+        );
 
         let rig = Rig::new("nvidia");
         let sample = rig.sample(BASE, 5);
         rig.write(&sample);
-        let bytes = read_file(&rig.run).unwrap();
+        let bytes = read_file(&rig.run, own_uid()).unwrap();
         assert_eq!(MetricsSample::parse(&bytes, &known()).unwrap(), sample);
+
+        // The folder and the file must belong to the unit's user.
+        assert_eq!(
+            read_file(&rig.run, own_uid().wrapping_add(1)),
+            Err(ReadError::Bad)
+        );
 
         // A link is not followed, in the file or in the folder.
         fs::remove_file(rig.run.join(SAMPLE_FILE)).unwrap();
         let target = dir.path().join("target.json");
         fs::write(&target, serde_json::to_vec(&sample).unwrap()).unwrap();
         symlink(&target, rig.run.join(SAMPLE_FILE)).unwrap();
-        assert_eq!(read_file(&rig.run), Err(ReadError::Bad));
+        assert_eq!(read_file(&rig.run, own_uid()), Err(ReadError::Bad));
         let linked = dir.path().join("linked-run");
         symlink(&rig.run, &linked).unwrap();
-        assert_eq!(read_file(&linked), Err(ReadError::Bad));
+        assert_eq!(read_file(&linked, own_uid()), Err(ReadError::Bad));
 
         // A folder, a fifo and a file over the cap are refused.
         fs::remove_file(rig.run.join(SAMPLE_FILE)).unwrap();
         fs::create_dir(rig.run.join(SAMPLE_FILE)).unwrap();
-        assert_eq!(read_file(&rig.run), Err(ReadError::Bad));
+        assert_eq!(read_file(&rig.run, own_uid()), Err(ReadError::Bad));
         fs::remove_dir(rig.run.join(SAMPLE_FILE)).unwrap();
         let fifo =
             std::ffi::CString::new(rig.run.join(SAMPLE_FILE).as_os_str().as_bytes()).unwrap();
         // SAFETY: a NUL terminated path and a plain mode.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert_eq!(
-            read_file(&rig.run),
+            read_file(&rig.run, own_uid()),
             Err(ReadError::Bad),
             "a fifo never blocks"
         );
         fs::remove_file(rig.run.join(SAMPLE_FILE)).unwrap();
         let mut big = fs::File::create(rig.run.join(SAMPLE_FILE)).unwrap();
         big.write_all(&vec![b' '; SAMPLE_CAP + 1]).unwrap();
-        assert_eq!(read_file(&rig.run), Err(ReadError::Bad));
+        assert_eq!(read_file(&rig.run, own_uid()), Err(ReadError::Bad));
         // The cap itself is allowed (and then unreadable as JSON).
         assert!(MetricsSample::parse(&vec![b' '; SAMPLE_CAP], &known()).is_err());
     }
@@ -1759,6 +1905,94 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&rig.run).unwrap().count(), 0);
     }
 
+    #[test]
+    fn the_unit_user_is_created_then_adopted() {
+        let rig = Rig::new("nvidia");
+        rig.host.set_user(None);
+        let answer = rig.metrics.request(5);
+        assert_eq!(answer.unit, UnitStatus::Starting);
+        let adds = rig.host.useradds();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(
+            adds[0],
+            apps::useradd_system_argv(USER, Path::new("/nonexistent"), "RAST GPU metrics")
+        );
+        assert_eq!(
+            adds[0],
+            [
+                "/usr/sbin/useradd",
+                "--system",
+                "--user-group",
+                "--no-create-home",
+                "--home-dir",
+                "/nonexistent",
+                "--shell",
+                "/usr/sbin/nologin",
+                "--comment",
+                "RAST GPU metrics",
+                "rast-gpu-metrics"
+            ]
+        );
+        assert_eq!(rig.host.starts().len(), 1);
+        // A user that exists as the helper would make it is adopted.
+        rig.advance(60);
+        rig.host.clear();
+        rig.host.set_show("failed", "failed", 0);
+        rig.metrics.request(5);
+        assert!(rig.host.useradds().is_empty());
+        assert_eq!(rig.host.starts().len(), 1);
+    }
+
+    #[test]
+    fn a_foreign_user_of_that_name_stops_the_start() {
+        type Change = Box<dyn Fn(&mut apps::Account)>;
+        let foreigners: [(&str, Change); 6] = [
+            ("comment", Box::new(|a| a.comment = "someone".into())),
+            ("shell", Box::new(|a| a.shell = "/bin/bash".into())),
+            ("group", Box::new(|a| a.group = Some("users".into()))),
+            ("groups", Box::new(|a| a.groups.push(0))),
+            ("uid 0", Box::new(|a| a.uid = 0)),
+            ("rast's uid", Box::new(|a| a.uid = u32::MAX - 1)),
+        ];
+        for (what, change) in foreigners {
+            let rig = Rig::new("nvidia");
+            let mut account = unit_account();
+            change(&mut account);
+            rig.host.set_user(Some(account));
+            let answer = rig.metrics.request(5);
+            assert_eq!(answer.unit, UnitStatus::Failed, "{what}");
+            assert!(rig.host.useradds().is_empty(), "{what}");
+            assert!(rig.host.starts().is_empty(), "{what}");
+        }
+        // A failing useradd is a failure with its complaint.
+        let rig = Rig::new("nvidia");
+        rig.host.set_user(None);
+        rig.host
+            .0
+            .lock()
+            .unwrap()
+            .statuses
+            .insert("/usr/sbin/useradd --system".into(), 9);
+        let answer = rig.metrics.request(5);
+        assert_eq!(answer.unit, UnitStatus::Failed);
+        assert!(rig.host.starts().is_empty());
+    }
+
+    #[test]
+    fn a_sample_of_another_owner_is_not_read() {
+        let rig = Rig::new("nvidia");
+        rig.write(&rig.sample(BASE, 5));
+        rig.host.set_show("active", "running", 0);
+        assert_eq!(rig.metrics.request(5).unit, UnitStatus::Running);
+        // The unit's user is somebody else: the files are not its own.
+        let mut other = unit_account();
+        other.uid = own_uid().wrapping_add(1).min(u32::MAX - 2);
+        rig.host.set_user(Some(other));
+        let answer = rig.metrics.request(5);
+        assert_ne!(answer.unit, UnitStatus::Running);
+        assert!(answer.sample.is_none());
+    }
+
     /// Root only. Starts the unit through the helper's own template and
     /// reads one sample: `RAST_LIVETEST_BIN=<path to a built rast>
     /// <test binary> --ignored live_metrics_unit_on_this_server`.
@@ -1843,6 +2077,21 @@ pub(crate) mod tests {
             !set.is_empty(),
             "this server has an NVIDIA GPU or an Intel PMU"
         );
+        // The unit's fixed user, made the way the helper makes it. The test
+        // leaves it in place: the caller removes it (`userdel`) afterwards.
+        let rast_account = "rast";
+        let rast_uid =
+            crate::terminal::helper::passwd_by_name(rast_account).map_or(u32::MAX, |p| p.uid);
+        let account = ensure_user(
+            &apps::SystemHost,
+            Rules {
+                uid_max: 1000,
+                not_uid: rast_uid,
+            },
+        )
+        .expect("the unit's user");
+        let unit_uid = account.uid;
+        println!("user: {account:?}");
         let argv = unit_argv(&UnitSpec {
             exe: &exe,
             interval: 2,
@@ -1870,7 +2119,7 @@ pub(crate) mod tests {
         let mut sample = None;
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(500));
-            if let Ok(bytes) = read_file(&dir) {
+            if let Ok(bytes) = read_file(&dir, unit_uid) {
                 if let Ok(s) = MetricsSample::parse(&bytes, &set.gpus()) {
                     sample = Some(s);
                     break;
@@ -1880,6 +2129,7 @@ pub(crate) mod tests {
         for what in [
             "ActiveState",
             "SubState",
+            "User",
             "DynamicUser",
             "CapabilityBoundingSet",
             "AmbientCapabilities",
@@ -1891,12 +2141,20 @@ pub(crate) mod tests {
             println!("{what}={}", show(&unit, what));
         }
         let main_pid = show(&unit, "MainPID");
-        if let Ok(status) = fs::read_to_string(format!("/proc/{main_pid}/status")) {
-            for line in status
-                .lines()
-                .filter(|l| l.starts_with("Cap") || l.starts_with("VmRSS"))
-            {
-                println!("{line}");
+        // Every thread of the main process, not only the first.
+        let tasks: Vec<_> = fs::read_dir(format!("/proc/{main_pid}/task"))
+            .expect("the unit's threads")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        println!("threads of {main_pid}: {tasks:?}");
+        for tid in &tasks {
+            if let Ok(status) = fs::read_to_string(format!("/proc/{main_pid}/task/{tid}/status")) {
+                for line in status
+                    .lines()
+                    .filter(|l| l.starts_with("Cap") || l.starts_with("VmRSS"))
+                {
+                    println!("task {tid}: {line}");
+                }
             }
         }
         let stat = run(&[
@@ -1913,7 +2171,7 @@ pub(crate) mod tests {
         let mut sample = first.clone();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(500));
-            if let Ok(bytes) = read_file(&dir) {
+            if let Ok(bytes) = read_file(&dir, unit_uid) {
                 if let Ok(s) = MetricsSample::parse(&bytes, &set.gpus()) {
                     if s.ts != first.ts {
                         sample = s;
@@ -1932,8 +2190,22 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(intel.load_percent.is_some(), "Intel load after two reads");
         }
-        // Capabilities are gone once the sample exists.
-        let status = fs::read_to_string(format!("/proc/{main_pid}/status")).unwrap();
-        assert!(crate::hardware::metrics_unit::caps_are_zero(&status));
+        // Capabilities are gone from every thread once the sample exists.
+        let tasks: Vec<_> = fs::read_dir(format!("/proc/{main_pid}/task"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for tid in tasks {
+            let status = fs::read_to_string(format!("/proc/{main_pid}/task/{tid}/status")).unwrap();
+            assert!(
+                crate::hardware::metrics_unit::caps_are_zero(&status),
+                "{tid}"
+            );
+        }
+        let folder = fs::metadata(&dir).unwrap();
+        let file = fs::metadata(dir.join(SAMPLE_FILE)).unwrap();
+        assert_eq!((folder.uid(), file.uid()), (unit_uid, unit_uid));
+        assert_eq!(folder.mode() & 0o7777, 0o700);
+        assert_eq!(file.mode() & 0o7777, 0o600);
     }
 }
