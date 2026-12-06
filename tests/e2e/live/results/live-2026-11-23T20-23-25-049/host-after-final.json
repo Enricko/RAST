@@ -1,0 +1,51 @@
+{
+  "capturedAt": "2026-11-23T20:25:04Z",
+  "note": "Final host state a few minutes after the verification finished; app windows were closed through the UI and production changes were NOT made. Left for the Lead's teardown.",
+  "production": {
+    "rast.service": {
+      "active": "active",
+      "sub": "running",
+      "mainPid": 2546758,
+      "memoryBytes": 69611520,
+      "tasks": 14
+    },
+    "rast-worker.service": "active",
+    "rast-native.service": "active",
+    "nativeSessionUnitsStillRunning": [
+      {
+        "unit": "rast-xpra-u126.service",
+        "user": "t-admin",
+        "active": "active",
+        "mainPid": 2573003,
+        "memoryBytes": 332427264,
+        "tasks": 7
+      },
+      {
+        "unit": "rast-xpra-u127.service",
+        "user": "t-alice",
+        "active": "active",
+        "mainPid": 2556687,
+        "memoryBytes": 526180352,
+        "tasks": 8
+      }
+    ],
+    "activeAppUnits": []
+  },
+  "disposableDevInstance": {
+    "note": "task-1 E2E environment at /tmp/rast-e2e (not production, untouched by this run)",
+    "processes": [
+      {
+        "pid": 2532755,
+        "command": "/tmp/rast-e2e/bin/rast --config /tmp/rast-e2e/rast.toml serve"
+      },
+      {
+        "pid": 2468553,
+        "command": "/usr/local/bin/rast --config /tmp/rast-e2e/rast.toml worker"
+      },
+      {
+        "pid": 2468623,
+        "command": "/usr/local/bin/rast --config /tmp/rast-e2e/rast.toml native-helper"
+      }
+    ]
+  }
+}

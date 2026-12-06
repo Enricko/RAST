@@ -1,0 +1,4 @@
+# fixture subset of pci.ids
+8086  Intel Corporation
+	e20b  Battlemage G21 [Arc B580]
+C 00  Unclassified device

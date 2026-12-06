@@ -1,0 +1,28 @@
+{
+  "runId": "after-2026-11-24T05-16-23-936",
+  "mode": "after",
+  "url": "https://desktop.lufria.tech",
+  "user": "t-bob",
+  "emulatedMac": false,
+  "startedAt": "2026-11-24T05:16:23.936Z",
+  "finishedAt": "2026-11-24T05:17:57.828Z",
+  "checks": [
+    {
+      "id": "00.login",
+      "what": "signed in through the real form",
+      "status": "pass",
+      "detail": null
+    }
+  ],
+  "observations": [],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/after-2026-11-24T05-16-23-936/99-final.png"
+  ],
+  "failures": [
+    {
+      "id": "fatal",
+      "what": "Error: Google Chrome did not open an adopted native window\n    at run (file:///home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:700:37)\n    at async file:///home/lufria/RAST/tests/e2e/input-clipboard/run.mjs:881:3"
+    }
+  ],
+  "exitCode": 1
+}

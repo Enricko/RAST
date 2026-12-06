@@ -172,10 +172,12 @@ fn describe_status(status: &serde_json::Value) -> String {
         } else {
             format!("Server folders after `sudo systemctl restart {UNIT}`")
         },
-        if serves("hardware", super::HARDWARE_VERSION) {
-            "confirms video codecs".to_string()
+        if serves("hardware", super::HARDWARE_METRICS_SINCE) {
+            "confirms video codecs, reads GPU load".to_string()
+        } else if serves("hardware", super::HARDWARE_PROBE_SINCE) {
+            format!("confirms video codecs, GPU load after `sudo systemctl restart {UNIT}`")
         } else {
-            format!("video codec checks after `sudo systemctl restart {UNIT}`")
+            format!("video codec checks and GPU load after `sudo systemctl restart {UNIT}`")
         },
         if serves("apps", super::APPS_VERSION) {
             "runs app servers as their own users".to_string()
@@ -219,10 +221,40 @@ mod tests {
         assert!(line.contains("serves Server folders"), "{line}");
         assert!(
             line.contains(
-                "video codec checks after `sudo systemctl restart rast-terminal.service`"
+                "video codec checks and GPU load after `sudo systemctl restart rast-terminal.service`"
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_status_line_says_whether_the_helper_reads_gpu_load() {
+        let status = |hardware: u32| {
+            serde_json::json!({
+                "user": "root", "sessions": 0, "max": 8,
+                "files": super::super::FILES_VERSION,
+                "hardware": hardware,
+                "apps": super::super::APPS_VERSION,
+            })
+        };
+        let line = describe_status(&status(super::super::HARDWARE_METRICS_SINCE));
+        assert!(
+            line.contains("confirms video codecs, reads GPU load"),
+            "{line}"
+        );
+        assert!(!line.contains("restart rast-terminal.service` "), "{line}");
+        // A newer helper than this binary knows reads it too.
+        let line = describe_status(&status(super::super::HARDWARE_VERSION + 1));
+        assert!(line.contains("reads GPU load"), "{line}");
+        // The phase-1 helper confirms codecs and needs a restart for load.
+        let line = describe_status(&status(super::super::HARDWARE_PROBE_SINCE));
+        assert!(
+            line.contains(
+                "confirms video codecs, GPU load after `sudo systemctl restart rast-terminal.service`"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("reads GPU load"), "{line}");
     }
 
     #[test]

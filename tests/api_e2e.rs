@@ -2901,6 +2901,185 @@ async fn sse_monitor_container_inventory_follows_current_access() {
     assert!(!admin_frames.contains("containersRestricted"));
 }
 
+/// Two GPUs in the monitor's cache, as the GPU task would leave them.
+fn store_fixture_gpus(server: &TestServer) {
+    use rast::monitor::gpu::{GpuView, Needs, State, Vendor};
+    let mut intel = GpuView::new(
+        "gpu0".into(),
+        "0000:00:02.0",
+        Vendor::Intel,
+        "UHD Graphics 630".into(),
+    );
+    intel.state = State::Awake;
+    intel.load_percent = Some(4.1);
+    intel.clock_mhz = Some(350);
+    intel.needs = Some(Needs::HelperRestart);
+    intel.message = Some("restart rast-terminal.service to read NVIDIA and Intel load".into());
+    let mut nvidia = GpuView::new(
+        "gpu1".into(),
+        "0000:01:00.0",
+        Vendor::Nvidia,
+        "GeForce GTX 1660 Ti".into(),
+    );
+    nvidia.state = State::Asleep;
+    nvidia.memory_total_bytes = Some(6_442_450_944);
+    let gpu = server.state.monitor.gpu();
+    gpu.store(vec![intel.clone(), nvidia.clone()], 1000);
+    gpu.store(vec![intel, nvidia], 6000);
+}
+
+/// `metric=gpu` follows the Resource Monitor's access: every account with it
+/// reads the history, an account without it is refused, and labels follow
+/// the role.
+#[tokio::test]
+async fn monitor_gpu_history_is_for_monitor_users() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("hana", USER_PASSWORD, Role::User).await;
+    server.create_user("ivan", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let hana = server.login("hana", USER_PASSWORD).await;
+    let ivan = server.login("ivan", USER_PASSWORD).await;
+    let path = "/api/monitor/history?metric=gpu&points=60";
+
+    // No GPU: 200 and nothing available.
+    let (status, _, body) = server.request("GET", path, None, hana.headers()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["metric"], "gpu");
+    assert_eq!(body["available"], false);
+    assert_eq!(body["devices"], json!([]));
+
+    store_fixture_gpus(&server);
+    let (status, _, body) = server.request("GET", path, None, admin.headers()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["available"], true);
+    assert_eq!(body["devices"][1]["label"], "GeForce GTX 1660 Ti");
+    assert_eq!(body["devices"][0]["points"].as_array().unwrap().len(), 2);
+    assert_eq!(body["devices"][0]["points"][1]["value"], 4.1);
+    assert_eq!(body["devices"][1]["points"][1]["state"], "asleep");
+
+    // Other accounts get vendor labels, and no model anywhere.
+    let (status, _, body) = server.request("GET", path, None, hana.headers()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["devices"][0]["label"], "Intel GPU");
+    assert_eq!(body["devices"][1]["label"], "NVIDIA GPU");
+    assert!(!body.to_string().contains("GeForce"), "{body}");
+
+    // One GPU, by id.
+    let (status, _, body) = server
+        .request(
+            "GET",
+            "/api/monitor/history?metric=gpu&device=gpu1&points=1",
+            None,
+            hana.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"], "gpu1");
+    assert_eq!(body["vendor"], "nvidia");
+    assert_eq!(body["label"], "NVIDIA GPU");
+    assert_eq!(body["points"].as_array().unwrap().len(), 1);
+    let (status, _, body) = server
+        .request(
+            "GET",
+            "/api/monitor/history?metric=gpu&device=gpu9",
+            None,
+            hana.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["available"], false);
+    assert_eq!(body["points"], json!([]));
+
+    // Malformed devices and `device` with another metric: 400.
+    for bad in [
+        "/api/monitor/history?metric=gpu&device=gpu",
+        "/api/monitor/history?metric=gpu&device=gpu123",
+        "/api/monitor/history?metric=gpu&device=..%2Fetc",
+        "/api/monitor/history?metric=cpu&device=gpu0",
+    ] {
+        let (status, _, body) = server.request("GET", bad, None, hana.headers()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    // An account without the Resource Monitor is refused.
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", ivan.user_id),
+            Some(json!({"appRules": [{"appId": "monitor", "rule": "none"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = server.request("GET", path, None, ivan.headers()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// The monitor stream carries the GPUs for everyone with Resource Monitor
+/// access; the PCI address, the model and the helper's message reach
+/// administrators only, in the hello sample and in each `monitor` event.
+#[tokio::test]
+async fn sse_monitor_gpu_identity_follows_the_role() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("hana", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let hana = server.login("hana", USER_PASSWORD).await;
+    store_fixture_gpus(&server);
+    // `latest` carries the GPUs: the hello sample reads it.
+    let snapshot = server.state.monitor.sample().await;
+    assert_eq!(snapshot["gpus"].as_array().unwrap().len(), 2);
+
+    let hana_stream = open_sse(&server, &hana).await;
+    let admin_stream = open_sse(&server, &admin).await;
+    server.state.events.publish("monitor", snapshot.clone());
+    let window = std::time::Duration::from_millis(700);
+    let hana_text = collect_sse(hana_stream, window).await;
+    let admin_text = collect_sse(admin_stream, window).await;
+
+    // At least two monitor frames each: the hello sample and the published
+    // one (the maintenance timer may add its own; each is redacted alike).
+    assert!(
+        hana_text.matches("event: monitor").count() >= 2,
+        "{hana_text}"
+    );
+    assert!(
+        admin_text.matches("event: monitor").count() >= 2,
+        "{admin_text}"
+    );
+    for leaked in [
+        "0000:01:00.0",
+        "0000:00:02.0",
+        "GeForce",
+        "UHD Graphics",
+        "rast-terminal",
+        "helper-restart",
+    ] {
+        assert!(
+            !hana_text.contains(leaked),
+            "{leaked} reached an ordinary account: {hana_text}"
+        );
+    }
+    assert!(hana_text.contains("NVIDIA GPU"));
+    assert!(hana_text.contains("Intel GPU"));
+    assert!(hana_text.contains("\"loadPercent\":4.1"), "values stay");
+    assert!(hana_text.contains("\"clockMhz\":350"));
+    for shown in [
+        "0000:01:00.0",
+        "GeForce GTX 1660 Ti",
+        "UHD Graphics 630",
+        "helper-restart",
+        "restart rast-terminal.service",
+    ] {
+        assert!(admin_text.contains(shown), "{shown} missing for admin");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Desktop reliability: shared-folder updates across accounts
 // ---------------------------------------------------------------------------

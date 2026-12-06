@@ -73,17 +73,23 @@ pub fn user_name(app: &str) -> String {
 
 /// The argument list that creates the app's user: fixed, by absolute path.
 pub fn useradd_argv(app: &str, name: &str, data_dir: &Path) -> Vec<String> {
+    useradd_system_argv(name, data_dir, &format!("RAST app {app}"))
+}
+
+/// The same fixed list for any RAST system user: own group, no created home,
+/// `nologin`, the marker `comment` that adoption checks.
+pub fn useradd_system_argv(name: &str, home: &Path, comment: &str) -> Vec<String> {
     vec![
         USERADD.into(),
         "--system".into(),
         "--user-group".into(),
         "--no-create-home".into(),
         "--home-dir".into(),
-        data_dir.display().to_string(),
+        home.display().to_string(),
         "--shell".into(),
         NOLOGIN.into(),
         "--comment".into(),
-        format!("RAST app {app}"),
+        comment.into(),
         name.into(),
     ]
 }
@@ -116,8 +122,13 @@ pub struct Rules {
 /// its own name and no other group, and a system uid that is neither 0 nor
 /// RAST's.
 pub fn adoptable(account: &Account, app: &str, rules: Rules) -> Result<(), String> {
-    if account.comment != format!("RAST app {app}") {
-        return Err("it is not marked as this app's user".into());
+    adoptable_marked(account, &format!("RAST app {app}"), rules)
+}
+
+/// [`adoptable`] for a user with this exact marker comment.
+pub fn adoptable_marked(account: &Account, comment: &str, rules: Rules) -> Result<(), String> {
+    if account.comment != comment {
+        return Err("it is not marked as this RAST user".into());
     }
     if account.shell != NOLOGIN && account.shell != "/sbin/nologin" {
         return Err("it has a login shell".into());
@@ -763,7 +774,7 @@ pub struct Apps {
     lock: Mutex<()>,
 }
 
-fn safe_path(path: &Path) -> bool {
+pub(crate) fn safe_path(path: &Path) -> bool {
     let text = path.as_os_str().as_bytes();
     path.is_absolute()
         && text.len() <= 200

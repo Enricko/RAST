@@ -20,7 +20,7 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::{
     events::{EventBus, EventScope},
-    terminal::{TerminalClient, TerminalError, HARDWARE_VERSION},
+    terminal::{TerminalClient, TerminalError, HARDWARE_PROBE_SINCE},
 };
 
 use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
@@ -29,8 +29,14 @@ pub mod detect;
 pub mod disks;
 pub mod gpu;
 pub mod inspect;
+pub mod metrics;
+pub mod metrics_unit;
+pub mod nvml;
+pub mod pmu;
 pub mod probe;
+pub mod readings;
 pub mod video;
+pub mod watch;
 
 /// Raised when the probe's logic changes, so stored probes are not reused.
 pub const PROBE_FORMAT: u32 = 1;
@@ -419,7 +425,7 @@ impl Hardware {
             Ok(status) => {
                 let serves = status["hardware"]
                     .as_u64()
-                    .is_some_and(|v| v >= u64::from(HARDWARE_VERSION));
+                    .is_some_and(|v| v >= u64::from(HARDWARE_PROBE_SINCE));
                 if !serves {
                     return ProbeView::without_answer("helper-old", HELPER_OLD);
                 }
@@ -479,6 +485,29 @@ impl Hardware {
             Err(_) => tracing::warn!("could not write the hardware probe"),
         }
         self.lock().cache = Some(Arc::new(stored));
+    }
+
+    /// The inventory, read when it is missing (the GPU sampler's source,
+    /// `docs/BROWSER-DESIGN.md` §16.7).
+    pub async fn inventory(&self) -> Arc<Inventory> {
+        let known = self.lock().inventory.clone();
+        match known {
+            Some(inventory) => inventory,
+            None => self.read_inventory().await,
+        }
+    }
+
+    /// The video memory NVML told the last probe for the GPU at
+    /// `pci_address`: what a sleeping GPU shows as its total.
+    pub fn nvml_memory_total(&self, pci_address: &str) -> Option<u64> {
+        let probe = self.lock().probe.answer.clone()?;
+        probe
+            .nvml
+            .as_ref()?
+            .gpus
+            .iter()
+            .find(|g| g.pci_address.as_deref() == Some(pci_address))
+            .and_then(|g| g.memory_total_bytes)
     }
 
     /// The report of §15.8. Never waits for a scan; before the first
@@ -589,7 +618,14 @@ fn build_report(
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
-    pub(crate) const CASES: [&str; 5] = ["no-gpu", "intel-igpu", "amd", "nvidia", "rpi-v4l2"];
+    pub(crate) const CASES: [&str; 6] = [
+        "no-gpu",
+        "intel-igpu",
+        "intel-xe",
+        "amd",
+        "nvidia",
+        "rpi-v4l2",
+    ];
 
     pub(crate) fn case_dir(case: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -797,8 +833,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_phase_one_helper_still_probes() {
+        // A helper from before GPU metrics says `hardware: 1`: the probe
+        // asks for version 1 and confirms codecs as before.
+        let helper = FakeHelper::start(Some(HARDWARE_PROBE_SINCE), false);
+        const { assert!(HARDWARE_PROBE_SINCE < crate::terminal::HARDWARE_METRICS_SINCE) };
+        let rig = rig("intel-igpu", Some(helper.client())).await;
+        rig.hardware.scan(false).await;
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "done");
+        assert_eq!(helper.probes(), 1);
+    }
+
+    #[tokio::test]
     async fn probe_is_cached_by_fingerprint() {
-        let helper = FakeHelper::start(Some(HARDWARE_VERSION), false);
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
         let rig = rig("intel-igpu", Some(helper.client())).await;
         rig.hardware.scan(false).await;
         assert_eq!(helper.probes(), 1);
@@ -854,7 +903,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn rescan_ignores_the_cache() {
-        let helper = FakeHelper::start(Some(HARDWARE_VERSION), false);
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
         let rig = rig("no-gpu", Some(helper.client())).await;
         rig.hardware.scan(false).await;
         rig.hardware.scan(false).await;
@@ -866,7 +915,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn one_scan_at_a_time() {
-        let helper = FakeHelper::start(Some(HARDWARE_VERSION), true);
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), true);
         let rig = rig("no-gpu", Some(helper.client())).await;
         assert!(rig.hardware.rescan(), "the first Rescan starts a scan");
         assert!(!rig.hardware.rescan(), "a second one joins it");
@@ -971,5 +1020,104 @@ pub(crate) mod tests {
         let intel = fixture_root("intel-igpu");
         let accel = intel.join("sys/class/accel/accel0");
         assert!(accel.join("dev").is_file() && is_symlink(&accel.join("device")));
+
+        // The live readers' files (phase 2).
+        let pci = |case: &str, address: &str| {
+            fixture_root(case).join("sys/bus/pci/devices").join(address)
+        };
+        for (case, address, status) in [
+            ("nvidia", "0000:01:00.0", "suspended"),
+            ("nvidia", "0000:00:02.0", "active"),
+            ("amd", "0000:03:00.0", "active"),
+            ("amd", "0000:12:00.0", "active"),
+            ("intel-igpu", "0000:00:02.0", "active"),
+            ("intel-xe", "0000:03:00.0", "active"),
+        ] {
+            let dir = pci(case, address);
+            let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+            assert_eq!(
+                read("power/runtime_status").trim(),
+                status,
+                "{case} {address}"
+            );
+            assert!(!read("power/control").trim().is_empty(), "{case} {address}");
+        }
+        assert!(nvidia
+            .join("proc/driver/nvidia/gpus/0000:01:00.0/power")
+            .is_file());
+        assert!(pci("nvidia", "0000:00:02.0")
+            .join("drm/card1/gt_act_freq_mhz")
+            .is_file());
+        for case in ["nvidia", "intel-igpu"] {
+            let pmu = fixture_root(case).join("sys/bus/event_source/devices/i915");
+            for f in [
+                "type",
+                "cpumask",
+                "format/i915_eventid",
+                "events/rcs0-busy",
+                "events/vcs0-busy",
+                "events/vecs0-busy",
+                "events/bcs0-busy",
+            ] {
+                assert!(pmu.join(f).is_file(), "{case}: i915 PMU lacks {f}");
+            }
+        }
+        for f in ["ccs0-busy", "vcs1-busy"] {
+            assert!(fixture_root("intel-igpu")
+                .join("sys/bus/event_source/devices/i915/events")
+                .join(f)
+                .is_file());
+        }
+        assert!(pci("intel-igpu", "0000:00:02.0")
+            .join("drm/card0/gt_act_freq_mhz")
+            .is_file());
+        for f in [
+            "gpu_busy_percent",
+            "mem_info_vram_used",
+            "mem_info_vram_total",
+        ] {
+            for address in ["0000:03:00.0", "0000:12:00.0"] {
+                assert!(pci("amd", address).join(f).is_file(), "amd {address}: {f}");
+            }
+        }
+        let amd = pci("amd", "0000:03:00.0");
+        for f in [
+            "hwmon/hwmon2/name",
+            "vcn_busy_percent",
+            "hwmon/hwmon2/temp1_input",
+            "hwmon/hwmon2/temp1_label",
+            "hwmon/hwmon2/temp2_label",
+            "hwmon/hwmon2/power1_input",
+            "hwmon/hwmon2/freq1_input",
+        ] {
+            assert!(amd.join(f).is_file(), "amd: {f}");
+        }
+        let igpu = pci("amd", "0000:12:00.0");
+        assert!(igpu.join("hwmon/hwmon3/power1_average").is_file());
+        assert!(!igpu.join("vcn_busy_percent").exists());
+
+        // The new Intel Arc (xe) case.
+        let xe = fixture_root("intel-xe");
+        let gpu = xe.join("sys/bus/pci/devices/0000:03:00.0");
+        assert!(is_symlink(&gpu) && is_symlink(&gpu.join("driver")));
+        assert!(gpu.join("drm/card0/dev").is_file() && gpu.join("drm/renderD128/dev").is_file());
+        assert!(gpu.join("tile0/gt0/freq0/act_freq").is_file());
+        for f in ["energy1_input", "temp2_input", "temp2_label"] {
+            assert!(gpu.join("hwmon/hwmon3").join(f).is_file(), "xe: {f}");
+        }
+        let pmu = xe.join("sys/bus/event_source/devices/xe_0000_03_00.0");
+        for f in [
+            "type",
+            "cpumask",
+            "format/event",
+            "format/gt",
+            "format/engine_class",
+            "format/engine_instance",
+            "events/engine-active-ticks",
+            "events/engine-total-ticks",
+        ] {
+            assert!(pmu.join(f).is_file(), "xe PMU: {f}");
+        }
+        assert!(xe.join("dev/dri/renderD128").is_file());
     }
 }

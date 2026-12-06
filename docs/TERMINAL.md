@@ -116,10 +116,14 @@ with `systemd-run`:
 A probe has a 120 second budget and at most 48 units. What the budget does
 not reach is reported as `skipped`. One probe runs at a time.
 
-Status shows `"hardware": 1` once the helper serves this op. `rast terminal
-status` and `rast doctor` then say "confirms video codecs"; otherwise the
-line says "video codec checks after `sudo systemctl restart
-rast-terminal.service`".
+Status shows `"hardware"` with the version of the `hardware` op the helper
+serves: 1 for the probe, 2 for the probe and `metrics` ([GPU
+metrics](#gpu-metrics)). RAST asks for version 1 or higher before it probes, so
+a helper at version 1 still confirms video codecs. `rast terminal status` and
+`rast doctor` say "confirms video codecs, reads GPU load" at version 2,
+"confirms video codecs, GPU load after `sudo systemctl restart
+rast-terminal.service`" at version 1, and "video codec checks and GPU load
+after `sudo systemctl restart rast-terminal.service`" without `hardware`.
 
 Updating RAST does not restart the helper. A helper started before this
 existed has no `hardware` in its status, and the hardware report shows
@@ -134,6 +138,83 @@ The restart ends every open root shell.
 For development, `RAST_TERMINAL_SOCKET` moves the socket and
 `RAST_TERMINAL_PEER_USER` names the account allowed to connect (the helper's
 shells then run as whoever starts it).
+
+## GPU metrics
+
+The same `hardware` op has a second action, `metrics`, for Resource Monitor's
+GPU cards ([API.md](API.md#gpus)). RAST sends it every monitor interval while
+the server has an NVIDIA GPU or an Intel GPU with engine counters:
+
+```
+{"op":"hardware","action":{"do":"metrics","intervalSecs":5}}
+```
+
+`intervalSecs` is an integer from 1 to 60. A request with another value, a
+string, a missing value or any further field (a device, path, unit or
+command) is malformed, so nothing from the web server reaches a device or an
+argument list. Only the root helper answers it; sandbox helpers refuse it.
+
+The helper loads no vendor library and opens no device. It finds the GPUs and
+their device nodes from its own read of `/sys`, starts or adopts the unit
+below, reads the unit's `sample.json` and answers:
+
+```
+{"ok":true,"format":1,"unit":"running","restarts":0,"message":null,"sample":{…}}
+```
+
+- `unit` is `not-needed` (no GPU to read; a running unit is stopped), `starting`,
+  `running`, `stale` (the sample is older than three intervals), `restarting`
+  (systemd's backoff) or `failed`. `message` carries the last journal line of
+  a failed or restarting unit, cleaned of control characters and cut at 240
+  characters.
+- The helper opens `/run/rast-gpu-metrics` and `sample.json` without following
+  links, requires them to belong to the `rast-gpu-metrics` user, reads at most 64 KiB, and parses the file into a typed structure with
+  bounds (at most 16 GPUs, percentages 0 to 100, known PCI addresses). It
+  answers with that structure serialized again. The file's text reaches no
+  message and no log. A sample that fails a bound is refused whole.
+- Requests are served one at a time. A fresh sample for the same devices and
+  interval is answered without running `systemctl`. The unit starts at most
+  once every 30 seconds.
+
+### The unit
+
+`rast-gpu-metrics.service` is a transient unit that the root helper starts
+with `systemd-run` from a fixed template, the first time RAST asks `metrics`
+and the server has something to read. It runs RAST's own binary
+(`rast hardware metrics --interval=N`, checked as for the probe: root-owned,
+not writable by group or others). The command runs only inside this unit.
+Properties, in short:
+
+- The fixed system user `rast-gpu-metrics` (made by the helper like the `rast-app-<id>` users; own group, `nologin`, no home), `NoNewPrivileges`, no network, a read-only system, and
+  RAST's data, people's files, settings and the helper's and Docker's sockets
+  out of sight.
+- `PrivateDevices` with only `/dev/nvidiactl` and the `/dev/nvidia<minor>` of
+  each usable NVIDIA GPU.
+- `@system-service` system calls, plus `perf_event_open` when an Intel GPU is
+  read; `MemoryDenyWriteExecute`; `MemoryMax=96M`, `TasksMax=16`.
+- No capabilities. `CAP_PERFMON` is added only for an Intel GPU while
+  `perf_event_paranoid` is above 0. The unit opens its counters, then clears
+  every capability set and checks that none is left (in its only thread: the
+  command runs before any thread exists and refuses otherwise), before it
+  loads NVML or writes a sample.
+- `RuntimeDirectory=rast-gpu-metrics` (mode 0700): `sample.json` (0600) is
+  owned by `rast-gpu-metrics` and readable by it and root; the helper reads it only when the folder and the file have that owner. It is replaced atomically and removed
+  when the unit stops.
+- `BindsTo=rast.service` and `After=rast.service`: the unit stops with RAST.
+  After RAST starts again, its first `metrics` request starts the unit from
+  the new binary, so an update never leaves an old unit behind.
+- `Restart=on-failure` with a backoff of up to 5 minutes. The journal shows
+  errors once per change and never values (`journalctl -u rast-gpu-metrics`).
+
+The helper restarts the unit when the GPUs it reads or the interval change, or
+when the sample has not changed for 60 seconds. A helper that restarts adopts
+a running unit whose sample is fresh and matches. A sleeping NVIDIA GPU is not
+woken: the unit skips it ([OPERATIONS.md](OPERATIONS.md#gpu-metrics)).
+
+Status shows `"hardware": 2` once the helper serves `metrics`. A helper from
+before needs `sudo systemctl restart rast-terminal.service` (open root shells
+end); until then the GPU cards show Intel's clock and NVIDIA's sleep state
+only.
 
 ## App servers
 

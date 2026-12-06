@@ -25,6 +25,7 @@ import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realti
 import { AppLifecycle, isAbortError } from "../../components/lifecycle";
 import { createLiveIndicator, type LiveIndicator } from "../../components/live";
 import { banner, renderLoadFailure } from "../../components/states";
+import { gpuAiLine, gpuCardView, gpuSeriesValue, parseGpuHistory, parseGpus } from "./gpu";
 
 const SERIES_POINTS = 60;
 
@@ -48,6 +49,7 @@ interface MetricCard {
   sub: HTMLElement;
   spark: HTMLElement;
   fill?: HTMLElement;
+  bar?: HTMLElement;
   warn?: HTMLElement;
 }
 
@@ -65,6 +67,7 @@ class MonitorApp {
   private readonly contentHost: HTMLElement;
   private readonly bannerHost: HTMLElement;
   private readonly summaryHost: HTMLElement;
+  private readonly gpusHost: HTMLElement;
   private readonly disksHost: HTMLElement;
   private readonly containersHost: HTMLElement;
   private readonly componentsHost: HTMLElement;
@@ -97,6 +100,11 @@ class MonitorApp {
   private disposed = false;
 
   private readonly series: MonitorSeries = { cpu: [], memory: [], swap: [], rx: [], tx: [] };
+  /** One card per GPU id, with the load series that feeds its sparkline. */
+  private readonly gpuCards = new Map<string, MetricCard>();
+  private readonly gpuSeries = new Map<string, number[]>();
+  private gpuGrid: HTMLElement | null = null;
+  private gpuOrder = "";
   private cardCpu: MetricCard | null = null;
   private cardMemory: MetricCard | null = null;
   private cardSwap: MetricCard | null = null;
@@ -133,6 +141,7 @@ class MonitorApp {
 
     this.bannerHost = h("div", { class: "mon-banners" });
     this.summaryHost = h("div", { class: "mon-summary" });
+    this.gpusHost = h("section", { class: "mon-section hidden" });
     this.disksHost = h("section", { class: "mon-section" });
     this.containersHost = h("section", { class: "mon-section" });
     this.componentsHost = h("section", { class: "mon-section" });
@@ -141,6 +150,7 @@ class MonitorApp {
       { class: "app-content mon-content" },
       this.bannerHost,
       this.summaryHost,
+      this.gpusHost,
       this.disksHost,
       this.containersHost,
       this.componentsHost,
@@ -330,7 +340,27 @@ class MonitorApp {
   }
 
   private async loadAllHistory(): Promise<void> {
-    await Promise.all([this.loadHistory("cpu"), this.loadHistory("memory"), this.loadNetworkHistory()]);
+    await Promise.all([this.loadHistory("cpu"), this.loadHistory("memory"), this.loadNetworkHistory(), this.loadGpuHistory()]);
+  }
+
+  /** `metric=gpu` seeds each GPU card's load sparkline. */
+  private async loadGpuHistory(): Promise<void> {
+    try {
+      const payload = await this.ctx.api.get<unknown>("/api/monitor/history", {
+        metric: "gpu",
+        points: SERIES_POINTS,
+      });
+      if (this.disposed) return;
+      for (const [id, values] of Object.entries(parseGpuHistory(payload, SERIES_POINTS))) {
+        if (values.length === 0) continue;
+        // Samples that arrived live in the meantime stay at the end.
+        const live = this.gpuSeries.get(id) ?? [];
+        this.gpuSeries.set(id, [...values, ...live].slice(-SERIES_POINTS));
+      }
+      this.scheduleRender();
+    } catch {
+      // History is an enhancement; the live series still renders without it.
+    }
   }
 
   /** /api/monitor/history supports cpu | mem | net; net fills both network cards. */
@@ -447,6 +477,7 @@ class MonitorApp {
       lines.push(`Network: ${formatSpeed(snap.network.rxBytesPerSec)} in, ${formatSpeed(snap.network.txBytesPerSec)} out`);
     }
     const busy = [...(snap?.containers ?? [])].sort((a, b) => b.cpuPercent - a.cpuPercent).slice(0, 8);
+    for (const g of parseGpus(snap?.gpus)) lines.push(gpuAiLine(g));
     for (const c of busy) lines.push(`Container ${c.name}: CPU ${formatPercent(c.cpuPercent, 1)}, memory ${formatBytes(c.memoryBytes)}`);
     for (const c of snap?.components ?? []) if (c.status !== "ok") lines.push(`Component ${c.name}: ${c.status}${c.detail ? ` (${c.detail})` : ""}`);
     const reading = lines.length ? `Resource Monitor shows now:\n${lines.map((l) => `- ${l}`).join("\n")}\n\n` : "";
@@ -496,6 +527,7 @@ class MonitorApp {
     }
     this.renderBanners();
     this.renderSummary(snapshot);
+    this.renderGpus(snapshot.gpus);
     this.renderDisks(snapshot.disks ?? []);
     const containers = snapshot.containers ?? this.fallbackContainers ?? [];
     this.renderContainers(containers);
@@ -532,6 +564,7 @@ class MonitorApp {
       this.contentHost.append(
         this.bannerHost,
         this.summaryHost,
+        this.gpusHost,
         this.disksHost,
         this.containersHost,
         this.componentsHost,
@@ -569,7 +602,7 @@ class MonitorApp {
     const fill = h("div", { class: "progress-bar" });
     fill.style.width = "0%";
     bar.appendChild(fill);
-    const isBar = label === "Memory" || label === "Swap";
+    const isBar = label === "Memory" || label === "Swap" || icon === "gpu";
     const el = h(
       "div",
       { class: "stat-card mon-card" },
@@ -579,7 +612,8 @@ class MonitorApp {
       isBar ? bar : null,
       spark,
     );
-    return { el, value, sub, spark, fill: isBar ? fill : undefined };
+    if (icon === "gpu") bar.classList.add("hidden");
+    return { el, value, sub, spark, fill: isBar ? fill : undefined, bar: isBar ? bar : undefined };
   }
 
   private renderBanners(): void {
@@ -694,6 +728,55 @@ class MonitorApp {
     clear(card.spark);
     if (series.length > 1) {
       card.spark.appendChild(sparkline(series, { width: 168, height: 34, color: "var(--accent)" }));
+    }
+  }
+
+  /** The GPUs section: hidden without GPUs, else one card each, live from the `monitor` event. */
+  private renderGpus(raw: unknown): void {
+    const gpus = parseGpus(raw);
+    this.gpusHost.classList.toggle("hidden", gpus.length === 0);
+    if (gpus.length === 0) {
+      clear(this.gpusHost);
+      this.gpuCards.clear();
+      this.gpuSeries.clear();
+      this.gpuGrid = null;
+      this.gpuOrder = "";
+      return;
+    }
+    const order = gpus.map((g) => g.id).join(",");
+    if (!this.gpuGrid || order !== this.gpuOrder) {
+      this.gpuOrder = order;
+      clear(this.gpusHost);
+      this.gpuCards.clear();
+      this.gpusHost.appendChild(
+        h(
+          "div",
+          { class: "mon-section-head" },
+          h("h3", { class: "mon-section-title" }, "GPUs"),
+          h("span", { class: "small muted" }, "Load, video engine and memory"),
+        ),
+      );
+      this.gpuGrid = h("div", { class: "stat-grid mon-stat-grid mon-gpu-grid" });
+      for (const gpu of gpus) {
+        const card = this.createCard("gpu", gpu.label, "");
+        card.fill = card.bar?.querySelector<HTMLElement>(".progress-bar") ?? undefined;
+        this.gpuCards.set(gpu.id, card);
+        this.gpuGrid.appendChild(card.el);
+      }
+      this.gpusHost.appendChild(this.gpuGrid);
+    }
+    for (const gpu of gpus) {
+      const card = this.gpuCards.get(gpu.id);
+      if (!card) continue;
+      const view = gpuCardView(gpu);
+      const series = this.gpuSeries.get(gpu.id) ?? [];
+      this.gpuSeries.set(gpu.id, pushSeries(series, gpuSeriesValue(gpu)));
+      const label = card.el.querySelector(".stat-label");
+      if (label && label.lastChild) label.lastChild.textContent = view.label;
+      card.el.title = view.tooltip;
+      card.el.dataset.state = gpu.state;
+      this.updateCard(card, view.value, view.sub, series, view.memoryFraction ?? undefined);
+      card.bar?.classList.toggle("hidden", view.memoryFraction === null);
     }
   }
 

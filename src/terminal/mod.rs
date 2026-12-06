@@ -177,8 +177,13 @@ pub enum Request {
 }
 
 /// The version of [`HardwareAction`] the root helper serves (its status'
-/// `hardware`).
-pub const HARDWARE_VERSION: u32 = 1;
+/// `hardware`). 2 added `metrics`.
+pub const HARDWARE_VERSION: u32 = 2;
+/// The first version that serves the probe: RAST asks for this one, so a
+/// helper from before GPU metrics still confirms video codecs.
+pub const HARDWARE_PROBE_SINCE: u32 = 1;
+/// The first version that serves `metrics`.
+pub const HARDWARE_METRICS_SINCE: u32 = 2;
 
 /// What [`Request::Hardware`] does. No variant has a field: nothing from a
 /// request reaches a device path or an argument list.
@@ -190,6 +195,47 @@ pub enum HardwareAction {
     /// unit one: serde's `deny_unknown_fields` ignores extra fields next to
     /// the tag of a unit variant.
     Probe {},
+    /// Start or adopt the GPU metrics unit and answer its sample
+    /// ([`crate::hardware::metrics::MetricsAnswer`]). The one value is a
+    /// checked interval in seconds; the devices, paths and properties come
+    /// from the helper's own reads.
+    Metrics {
+        #[serde(rename = "intervalSecs")]
+        interval_secs: MetricsInterval,
+    },
+}
+
+/// The seconds between the metrics unit's samples: 1 to 60. A request with
+/// any other value, or a value that is not an integer, does not parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct MetricsInterval(u32);
+
+impl MetricsInterval {
+    pub fn new(secs: u32) -> Result<Self, String> {
+        if crate::hardware::metrics::INTERVALS.contains(&secs) {
+            Ok(Self(secs))
+        } else {
+            Err("the interval is 1 to 60 seconds".to_string())
+        }
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for MetricsInterval {
+    type Error = String;
+    fn try_from(secs: u32) -> Result<Self, String> {
+        Self::new(secs)
+    }
+}
+
+impl From<MetricsInterval> for u32 {
+    fn from(interval: MetricsInterval) -> u32 {
+        interval.0
+    }
 }
 
 /// The version of [`AppAction`] the root helper serves (its status' `apps`).
@@ -730,6 +776,10 @@ impl TerminalClient {
                 }
                 _ => (Duration::from_secs(60), MAX_RUN_LINE * 16),
             },
+            // The metrics unit's sample: a quick, short answer.
+            Request::Hardware {
+                action: HardwareAction::Metrics { .. },
+            } => (RESPONSE_TIMEOUT, crate::hardware::metrics::ANSWER_CAP),
             // The probe's budget and the units' last wait; one short line.
             Request::Hardware { .. } => (
                 crate::hardware::probe::BUDGET + Duration::from_secs(20),
@@ -788,6 +838,24 @@ impl TerminalClient {
         let (value, ..) = self
             .request(&Request::Hardware {
                 action: HardwareAction::Probe {},
+            })
+            .await?;
+        serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
+    }
+
+    /// The GPU metrics unit's latest sample (see
+    /// [`HardwareAction::Metrics`]), waiting 10 s at most. The helper starts
+    /// or adopts the unit; an older helper refuses: check `status`'
+    /// `hardware` against [`HARDWARE_METRICS_SINCE`] first.
+    pub async fn gpu_metrics(
+        &self,
+        interval: MetricsInterval,
+    ) -> Result<crate::hardware::metrics::MetricsAnswer, TerminalError> {
+        let (value, ..) = self
+            .request(&Request::Hardware {
+                action: HardwareAction::Metrics {
+                    interval_secs: interval,
+                },
             })
             .await?;
         serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
@@ -1056,6 +1124,47 @@ mod tests {
             serde_json::to_string(&probe).unwrap(),
             r#"{"op":"hardware","action":{"do":"probe"}}"#
         );
+        let metrics: Request =
+            serde_json::from_str(r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5}}"#)
+                .unwrap();
+        assert_eq!(
+            metrics,
+            Request::Hardware {
+                action: HardwareAction::Metrics {
+                    interval_secs: MetricsInterval::new(5).unwrap()
+                }
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&metrics).unwrap(),
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5}}"#
+        );
+        for secs in [1, 60] {
+            let line =
+                format!(r#"{{"op":"hardware","action":{{"do":"metrics","intervalSecs":{secs}}}}}"#);
+            assert!(serde_json::from_str::<Request>(&line).is_ok(), "{line}");
+        }
+        for bad in [
+            // The interval: 1 to 60, an integer, present.
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":0}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":61}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":-1}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":"5"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5.5}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":null}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","interval_secs":5}}"#,
+            // Nothing names a device, path, unit, PMU or command.
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"device":"/dev/nvidia0"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"path":"/run/x"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"unit":"sshd"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"pmu":"i915"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5,"command":"id"}}"#,
+            r#"{"op":"hardware","action":{"do":"metrics","intervalSecs":5},"user":1}"#,
+            r#"{"op":"hardware","action":{"do":"Metrics","intervalSecs":5}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
         for bad in [
             // Extra fields, paths, devices, elements and commands.
             r#"{"op":"hardware","action":{"do":"probe","device":"/dev/dri/renderD128"}}"#,

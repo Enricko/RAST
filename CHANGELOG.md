@@ -11,6 +11,26 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Live GPU metrics in Resource Monitor.** A GPU section shows one card per
+  GPU with its load, video engine load, video memory, temperature, power and
+  clock where the GPU reports them, updated with every `monitor` sample. The
+  snapshot carries `gpus[]` and a `gpu` component, and `GET
+  /api/monitor/history?metric=gpu[&device=gpuN]` answers the last hour. Servers
+  without a GPU show no section. Every account with Resource Monitor access
+  sees the values; other accounts see labels such as "NVIDIA GPU", and no PCI
+  address or helper message. NVIDIA load (NVML) and Intel engine load (GPU
+  performance counters) come from a new transient unit,
+  `rast-gpu-metrics.service`, that the root helper starts from a fixed
+  template: its own fixed system user `rast-gpu-metrics`, no network, only the NVIDIA device nodes, no
+  capabilities once its counters are open, and `BindsTo=rast.service`. AMD
+  values and Intel's clock are read from `/sys` by RAST. A GPU that sleeps
+  stays asleep: it is not read, and one that reads idle twice rests for 30
+  seconds, so new load can show up to 30 seconds late. The helper's `hardware`
+  version is now 2 (probes still accept 1); an existing helper needs `sudo
+  systemctl restart rast-terminal.service` before NVIDIA and Intel load
+  appear, and open root shells end. AMD and Intel xe GPUs are checked on
+  test data only; no hardware check has run yet. See
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#gpu-metrics).
 - **Hardware API for administrators** (`GET /api/hardware`, `POST
   /api/hardware/rescan`). It lists the CPU, memory, GPUs, accelerators, V4L2
   devices and disks, with the video codecs confirmed by test encodes that the

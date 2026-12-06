@@ -1,0 +1,109 @@
+{
+  "runId": "baseline-2026-11-24T05-02-37-902",
+  "mode": "baseline",
+  "url": "https://desktop.lufria.tech",
+  "user": "t-bob",
+  "emulatedMac": false,
+  "startedAt": "2026-11-24T05:02:37.962Z",
+  "finishedAt": "2026-11-24T05:03:51.504Z",
+  "checks": [
+    {
+      "id": "00.login",
+      "what": "signed in through the real form",
+      "status": "pass",
+      "detail": null
+    },
+    {
+      "id": "01.window",
+      "what": "Google Chrome became an adopted native window",
+      "status": "pass",
+      "detail": "win-2 (painted=false, pre-existing=0)"
+    },
+    {
+      "id": "02.focus.desktop",
+      "what": "keyboard focus stays in the RAST desktop document, not the hidden viewer iframe",
+      "status": "pass",
+      "detail": "active=DIV.win-body activeIsViewer=false viewerActive=pasteboard"
+    },
+    {
+      "id": "02.viewer.connected",
+      "what": "the Xpra transport viewer is connected and clipboard-capable",
+      "status": "pass",
+      "detail": "{\"version\":\"1.3.0\",\"connected\":true,\"clipboardEnabled\":true,\"clipboardDirection\":\"both\",\"captureKeyboard\":true,\"keyboardSwap\":false,\"windows\":1}"
+    },
+    {
+      "id": "03.addressbar",
+      "what": "the pointer click focused the remote application's address bar",
+      "status": "observed-failing",
+      "detail": "could not focus the remote omnibox with a click"
+    },
+    {
+      "id": "06.console",
+      "what": "no input/clipboard failure is logged silently in the page console",
+      "status": "pass",
+      "detail": "clean"
+    }
+  ],
+  "observations": [
+    "the adopted surface did not paint within 45 s; screenshots may be black",
+    "02.viewer.version: viewer shim version 1.3.0"
+  ],
+  "screenshots": [
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-02-37-902/01-desktop-native-window.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-02-37-902/01-window-body.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-02-37-902/03-omnibox-focus-failed.png",
+    "/home/lufria/RAST/tests/e2e/input-clipboard/screenshots/baseline-2026-11-24T05-02-37-902/99-final.png"
+  ],
+  "failures": [],
+  "exitCode": 0,
+  "focusProbe": {
+    "activeElement": {
+      "tag": "DIV",
+      "id": "",
+      "className": "win-body linux-native-window"
+    },
+    "activeIsViewer": false,
+    "viewerActiveElement": {
+      "tag": "TEXTAREA",
+      "id": "pasteboard",
+      "className": ""
+    },
+    "viewer": {
+      "version": "1.3.0",
+      "connected": true,
+      "clipboardEnabled": true,
+      "clipboardDirection": "both",
+      "captureKeyboard": true,
+      "keyboardSwap": false,
+      "windows": 1
+    },
+    "nativeWindowCount": 1,
+    "adoptedCanvases": 1
+  },
+  "consoleLog": [
+    {
+      "type": "error",
+      "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 403 ()"
+    },
+    {
+      "type": "error",
+      "text": "Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self' 'unsafe-inline' 'unsafe-eval'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 ()"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 ()"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 404 ()"
+    }
+  ]
+}

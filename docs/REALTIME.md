@@ -66,7 +66,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 
 | Kind | Scope | Data |
 | --- | --- | --- |
-| `monitor` | Broadcast | host/container snapshot, redacted per account by the stream (Resource Monitor and the desktop widgets share it) |
+| `monitor` | Broadcast | host/container snapshot with `gpus`, redacted per account by the stream (Resource Monitor and the desktop widgets share it); GPU labels, PCI addresses, `needs` and `message` follow the role |
 | `job.queued/start/progress/done/failed/cancelled` | UserAndAdmin(owner) | `{id, kind, progress, total, message, userId, result?, error?}` |
 | `file.changed` | `User(owner)` for homes; `Share(shareId)` for shared folders; recycle-bin purges `User(actor)` | `{op, path, paths:[parent dirs to refetch], userId (actor, `null` for external), shareId? , entry? (without the actor's `readable`/`writable`), source:"api"|"external"}` — copy/move/delete jobs publish the source and destination entries that changed, also when the job fails or is cancelled part-way |
 | `file.quota` | owner | `{usedBytes, quotaBytes, trashBytes, userId}` |

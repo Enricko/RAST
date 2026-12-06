@@ -11,7 +11,8 @@ Status: phase 0, 2026-12-05. The spike is throwaway code on branch
 `spike/browser-stream` (`spike/browser/`, never merged); its `PROTOCOL.md`
 is the interface. Cells marked *pending* come from runs still to do.
 Section 1 holds the decisions; the rest is the evidence and the contract
-for later phases. Phase 1 (hardware detection) is planned in §15.
+for later phases. Phase 1 (hardware detection) is planned in §15, phase 2
+(live GPU metrics) in §16.
 
 ## 1. Decision summary
 
@@ -1398,3 +1399,690 @@ Also: no accelerators, no V4L2 nodes; disks `nvme0n1` (nvme, 256 GB) and
 | 7 | Codecs: H.264, HEVC, AV1 encode and H.264 decode. Add VP9, or HEVC/AV1 decode? | No |
 | 8 | Pi: whether `v4l2h264enc` needs `/dev/dma_heap/*` inside a unit is unverified (no Pi here). A Pi 5 has no H.264 encoder and reports the CPU path. | Verify on a Pi before release notes say "Raspberry Pi" |
 | 9 | Phase 3: a Rescan while sessions hold encoder leases would disturb them. | The broker skips leased devices or waits; decided in phase 3 |
+
+## 16. Phase 2 plan: live GPU metrics
+
+Status: built 2026-12-06 on branch `feat/gpu-metrics` (from main a0f3fe9),
+tasks 1-13: readers, PMU and NVML (b7b8d26), the metrics unit, helper op,
+sampler, snapshot and history (acb0b14), the GPU panel (d2bbb17) and the docs
+(task 13, uncommitted when written). Rollout and the live check (task 14,
+§16.14, §16.15) are still open, and AMD and Intel xe are verified on
+fixtures only. The text below is the plan; "Differences from the plan" at the
+end of this section lists where the code differs. Phase 2 gives Resource Monitor a GPU panel: per GPU
+its load, video engine load, video memory, temperature, power and clock,
+updated with every `monitor` sample, and `metric=gpu` in the history
+endpoint. Servers without a GPU show no panel. Phase 2 adds no host API, no
+schema, no `rast.toml` key and no crate.
+
+### 16.1 Decisions
+
+| Question | Decision |
+| --- | --- |
+| Where privileged reads run | One long-lived transient unit, `rast-gpu-metrics.service`, that the root helper starts from a fixed template (option a). NVML needs `/dev/nvidia*`; the i915/xe PMU needs `CAP_PERFMON` (`perf_event_paranoid` is 4 here). `rast.service` keeps `PrivateDevices` and its empty capability set (option c rejected: it weakens a check). The root helper loads no vendor library and opens no device (option b rejected). |
+| What RAST reads itself | Every `/sys` and `/proc` value that needs no privilege and wakes no GPU: each GPU's runtime power state, AMD's load, VRAM, hwmon temperature and power, Intel's clock, NVIDIA's RTD3 mode. A server with AMD GPUs only never needs the unit or the helper. |
+| How samples reach RAST | The unit writes `sample.json` atomically into its own `RuntimeDirectory` (0700, its dynamic user). Each tick RAST asks the helper `{"op":"hardware","action":{"do":"metrics","intervalSecs":5}}`; the helper starts or adopts the unit, reads and validates the file, and answers with it. Nothing of the unit is reachable by the `rast` user, and the unit never gets the `rast` group. |
+| Cost per tick | One helper round trip and one file read of at most 64 KiB, the same class as App Center's 5 s `status` poll; `systemctl` runs only when the sample is missing, old or from another device set. |
+| Interval | `monitor_interval_secs` (default 5 s) for RAST's GPU task, and for the unit as `intervalSecs` (clamped to 1–60). PMU loads average the whole interval; NVML and AMD give the driver's own short window. A value in a snapshot is at most two intervals old. |
+| Sleeping GPUs | Never woken. `power/runtime_status` is read first; `suspended` gives `asleep` and nothing else is read. Measured here (§16.4): NVML's init, handle lookup and shutdown each wake the GTX 1660 Ti from D3cold, and one query every 5 s keeps it awake, while it sleeps about 16 s after the last call. So a GPU that reads idle twice rests unread for 30 s. |
+| NVML | Bound in RAST's own binary over `libc` (`dlopen`, as §15.6), loaded only in the unit, lazily, when an NVIDIA GPU is already awake. Kept open until the unit stops (holding it open lets fine-grained RTD3 sleep; shutting it down wakes the GPU). Handles by PCI bus id, cached. Nine more functions (§16.3). `nvml-wrapper` stays out for the reasons in §15.6. |
+| Intel engine load | Counting events on the `i915`, `i915_<addr>` or `xe_<addr>` PMU through `perf_event_open`, opened at unit start with `CAP_PERFMON`; the unit then drops every capability before it loads NVML or writes a sample. `intel_gpu_top -J` is not used: not installed here, needs the same privilege, and adds a parser for another program's output. Intel's clock comes from sysfs. |
+| Cache | RAST's GPU task fills a cache and the history; `Monitor::sample()` copies the cache and does no I/O. |
+| History | A ring of 720 points per GPU (1 h at 5 s) beside `SampleHistory`, in memory as today. `metric=gpu` answers every GPU, or one with `device=gpuN`. |
+| Exposure | Every account with Resource Monitor access sees the values. Administrators also see the PCI address, the model and what the helper needs; other accounts see labels such as "NVIDIA GPU" (§16.9). |
+| UI | A GPU section in Resource Monitor: one calm card per GPU, hidden when there is none. No desktop widget in phase 2. |
+| Which GPUs | PCI display controllers driven by `nvidia`, `amdgpu`, `i915` or `xe`. Display-only controllers (BMC VGA), `nouveau`, `radeon` and virtual GPUs (`virtio_gpu`, `qxl`, `bochs`) are left out. |
+| Helper version | `HARDWARE_VERSION` 1 → 2. The probe needs ≥ 1 and metrics ≥ 2, so a phase-1 helper keeps confirming codecs. NVIDIA and Intel load start after `rast-terminal.service` restarts (open root shells end). |
+
+### 16.2 Module layout
+
+| File | Does | Runs in |
+| --- | --- | --- |
+| `src/hardware/readings.rs` | `GpuReading`; the readers that need no privilege, under a root path: runtime PM, NVIDIA's RTD3 mode, AMD, Intel clock (i915, xe), hwmon temperature and power | `rast.service`, the unit |
+| `src/hardware/watch.rs` | The sleep policy of §16.4 as a pure state machine | `rast.service` (AMD), the unit (NVIDIA) |
+| `src/hardware/pmu.rs` | PMU discovery and event parsing under a root path; counters through `perf_event_open` behind a `Pmu` trait; busy % from deltas | the unit |
+| `src/hardware/nvml.rs` | The `Library` wrapper and `symbol!` macro moved out of `inspect.rs` (whose report keeps using them); the metrics session behind an `NvmlApi` trait | the unit (and the probe's `nvml` unit) |
+| `src/hardware/metrics_unit.rs` | `rast hardware metrics --interval N`: the unit's loop, the capability drop, the sample file | the unit |
+| `src/hardware/metrics.rs` | `MetricsSample` (the file's and the answer's shape, with its bounds); the helper's side: device set, unit argv, start or adopt, relay | the helper |
+| `src/monitor/gpu.rs` | `GpuSampler`: task, helper state, merge, ids and labels, cache, history, the snapshot's and history's JSON | `rast.service` |
+| `src/monitor/mod.rs`, `src/api/monitor.rs`, `src/api/events.rs` | `gpus` and the `gpu` component in the snapshot; `MonitorView` redaction; `metric=gpu` | `rast.service` |
+| `frontend/src/apps/monitor/gpu.ts` | Pure view helpers: card text, series per GPU, history parsing | browser |
+| `frontend/src/apps/monitor/index.ts`, `frontend/src/styles/apps.css`, `frontend/src/core/icons.ts`, `frontend/src/core/types.ts` | The GPU section | browser |
+
+As in phase 1, every reader takes a root path: `/` in production, a fixture
+in tests. `rast hardware metrics` is dispatched before the configuration is
+loaded, like the other `rast hardware` commands, and refuses to run unless
+`/proc/self/cgroup` is exactly `0::/system.slice/rast-gpu-metrics.service`
+(`in_metrics_unit()`, like `in_probe_unit()`).
+
+### 16.3 What is read
+
+The power state comes first, for every GPU, in RAST and in the unit:
+`sys/bus/pci/devices/<addr>/power/runtime_status` (`active`, `suspended`,
+…) and `power/control` (`auto` means runtime PM is on). For NVIDIA also
+`proc/driver/nvidia/gpus/<addr>/power`, line `Runtime D3 status`
+(`Enabled (fine-grained)` here). None of these wakes the GPU (checked).
+
+Sysfs paths below are relative to the GPU's PCI folder,
+`sys/bus/pci/devices/<addr>/`, the folder phase 1 reads.
+
+| Value | NVIDIA (`nvidia`), in the unit | AMD (`amdgpu`), in RAST | Intel (`i915`, `xe`) |
+| --- | --- | --- | --- |
+| Load | `nvmlDeviceGetUtilizationRates` `.gpu` | `gpu_busy_percent` | Unit, PMU: the busiest render or compute engine (i915 `rcs<N>-busy`, `ccs<N>-busy` as Δns/Δt; xe `engine-active-ticks`/`engine-total-ticks` for classes render 0 and compute 4) |
+| Encoder | `nvmlDeviceGetEncoderUtilization`; the decoder (`nvmlDeviceGetDecoderUtilization`) goes to `decoderPercent` | `vcn_busy_percent` where the kernel has that file (not verified on hardware), else null | Unit, PMU: the busiest video engine (i915 `vcs<N>-busy`; xe class video-decode 2), which encode and decode share |
+| Engines | — | — | `render`, `video`, `videoEnhance` (`vecs<N>`, xe class 3), `copy` (`bcs<N>`, xe class 1) |
+| VRAM used, total | `nvmlDeviceGetMemoryInfo_v2` (its `used` leaves out reserved memory, as nvidia-smi shows), else `nvmlDeviceGetMemoryInfo` | `mem_info_vram_used`, `mem_info_vram_total` | Integrated (at `0000:00:02.0`): none, `memoryShared: true`. Discrete: null in phase 2 |
+| Temperature | `nvmlDeviceGetTemperature(…, NVML_TEMPERATURE_GPU)`, else `nvmlDeviceGetTemperatureV` | hwmon `temp<N>_input` labelled `edge`, else `temp1_input` (m°C) | Integrated GPUs have no temperature sensor: null. The CPU package's temperature is not shown as the GPU's. Discrete Arc: hwmon `temp<N>_input` labelled `pkg` where the kernel offers it |
+| Power | `nvmlDeviceGetPowerUsage` (mW) | hwmon `power1_input`, else `power1_average` (µW) | Discrete: hwmon Δ`energy1_input`/Δt (µJ). Integrated: null |
+| Clock | `nvmlDeviceGetClockInfo(…, NVML_CLOCK_GRAPHICS)` | hwmon `freq1_input` (Hz) | In RAST: i915 `drm/card<N>/gt_act_freq_mhz`, xe `tile0/gt0/freq0/act_freq` |
+| Encoder sessions | `nvmlDeviceGetEncoderStats` (bound in phase 1) | — | — |
+
+- hwmon is the device's own `hwmon/hwmon*/` folder, never
+  `/sys/class/hwmon` by number. Files are capped at 64 KiB and parsed
+  as integers; percentages are clamped to 0–100.
+- Intel's `rc6_residency_ms` in sysfs is not read: by the driver's source,
+  i915 takes a runtime-PM reference to read it, which would keep a
+  headless iGPU awake. `gt_act_freq_mhz` and the PMU take none (also by
+  the source; unverified here, where the iGPU never suspends).
+- **NVML functions** added, all exported by 595.112.07 here:
+  `nvmlDeviceGetHandleByPciBusId_v2`, `nvmlDeviceGetUtilizationRates`,
+  `nvmlDeviceGetEncoderUtilization`, `nvmlDeviceGetDecoderUtilization`,
+  `nvmlDeviceGetMemoryInfo_v2`, `nvmlDeviceGetTemperature`,
+  `nvmlDeviceGetTemperatureV`, `nvmlDeviceGetPowerUsage`,
+  `nvmlDeviceGetClockInfo`. Reused: `nvmlInit_v2`, `nvmlErrorString`,
+  `nvmlDeviceGetMemoryInfo`, `nvmlDeviceGetEncoderStats`. Versioned
+  structs carry `sizeof | version << 24` (`NVML_STRUCT_VERSION`):
+  `nvmlMemory_v2_t` {version, total, reserved, free, used} is 40 bytes,
+  version 2; `nvmlTemperature_v1_t` {version, sensorType, temperature} is
+  12 bytes, version 1. A test pins both sizes.
+- **When the driver lacks one:** a missing symbol leaves its field null. A
+  call answering `NVML_ERROR_NOT_SUPPORTED` (3) leaves its field null
+  without an error (laptop parts often lack power readings; this one has
+  them). `NVML_ERROR_GPU_IS_LOST` (15) makes the GPU `unavailable` ("the
+  GPU fell off the bus"). Any other code leaves the field null and sets
+  the GPU's `error` to the first such message. A missing library or a
+  version mismatch (18) gives every NVIDIA GPU `unavailable` with phase 1's
+  wording.
+- **PMU discovery** under `sys/bus/event_source/devices/`: `i915` is the
+  integrated i915 GPU; other i915 GPUs are `i915_<addr>` and xe GPUs
+  `xe_<addr>`, with `:` replaced by `_` (`i915_0000_03_00.0`). Read
+  `type` (u32), `cpumask` (the first CPU), `format/*` (`<term>` →
+  `config:<lo>-<hi>`) and `events/*` (comma-separated `<term>=<value>`).
+  The config is built from the format's bit ranges, as `perf` does. i915
+  writes `config=0x2000` (here: `rcs0-busy` 0x0, `vcs0-busy` 0x2000,
+  `vecs0-busy` 0x3000, format `i915_eventid` = `config:0-20`). xe takes
+  `event`, `gt`, `engine_class` and `engine_instance` terms; the unit tries
+  gt 0 and instances 0–7 per class, and keeps those the kernel opens.
+- **Counters:** `perf_event_attr` of 64 bytes (`PERF_ATTR_SIZE_VER0`):
+  `type`, `config`, no sampling, `read_format` 0; `pid` −1, `cpu` = the
+  first of `cpumask`, `PERF_FLAG_FD_CLOEXEC`; one 8-byte `read` per
+  counter; at most 32 counters per GPU. Through `libc::syscall`, no crate.
+  Busy % = Δcounter (ns) ÷ Δmonotonic time; a counter that goes backwards
+  reads 0 for that interval.
+- **Checked on this server**, 2026-12-06: `perf stat -a` counted
+  `i915/rcs0-busy/`, `vcs0-busy`, `vecs0-busy` and `rc6-residency` as root
+  (idle: 0 ns busy, 100 % in RC6), and in a unit with `DynamicUser`,
+  `NoNewPrivileges`, only `CAP_PERFMON`, `SystemCallFilter=@system-service
+  perf_event_open`, `MemoryDenyWriteExecute`, `PrivateDevices` and
+  `PrivateNetwork`. The same unit without the capability was refused.
+  `nvidia-smi` in a unit with §16.5's sandbox (`DynamicUser`, only the two
+  nodes, no capabilities, no network, `@system-service`,
+  `MemoryDenyWriteExecute`, `MemoryMax=96M`, `TasksMax=16`) read 0 % GPU, 0 % encoder,
+  0 % decoder, 1 / 6144 MiB, 47 °C, 17.37 W and 1455 MHz. No unit was left
+  over, and the NVIDIA GPU went back to `suspended` each time.
+
+### 16.4 Keeping GPUs asleep
+
+This server's NVIDIA GPU sits in D3cold (`runtime_status` `suspended`,
+`DynamicPowerManagement: 2`, `Runtime D3 status: Enabled (fine-grained)`)
+whenever nothing uses it. Measured on 2026-12-06 with a script holding
+NVML:
+
+| Step | `runtime_status` |
+| --- | --- |
+| `nvmlInit_v2` while asleep | `active` after 1.6 s: woken |
+| NVML held open, no calls, 30 s | `suspended` again |
+| `nvmlDeviceGetHandleByPciBusId_v2` | `active`: woken |
+| `nvmlDeviceGetUtilizationRates` every 5 s for 40 s | `active` throughout (0 % load) |
+| No calls for 30 s, NVML still open | `suspended` |
+| `nvmlShutdown` | `active`: woken; `suspended` about 22 s later |
+| After one `nvidia-smi` | `suspended` again after about 16 s |
+| Reading `runtime_status` and `/proc/driver/nvidia/gpus/<addr>/{power,information}` | stays `suspended` |
+
+A naive 5 s poll would therefore keep the card awake around the clock (it
+draws about 17 W awake and idle). By the driver's source, AMD's sysfs
+reads take a runtime-PM reference the same way, with a 5 s autosuspend
+delay (no AMD GPU here to measure). `watch.rs`
+applies one policy to every GPU whose reads can wake it: NVIDIA through
+NVML, AMD through sysfs. Intel's PMU counters and `gt_act_freq_mhz` take no
+reference, so Intel GPUs are read every tick.
+
+| State | Each tick | Next |
+| --- | --- | --- |
+| `reading` | read | two idle reads in a row (load ≤ 2 % and video engine ≤ 2 %) → `resting`; a busy read resets the count |
+| `resting` | not read; shown as `idle` | `suspended` → `asleep`; still `active` after 30 s → `held`, read at once |
+| `held` | read (someone else keeps it awake: a display, a CUDA program, an encode) | after 5 min in `held`, two idle reads → `resting` again |
+| `asleep` | not read | `active` again (woken by someone else) → `reading`, read at once |
+
+- From any state, `suspended` → `asleep`.
+- Without runtime PM (`power/control` `on`, or NVIDIA's `Runtime D3
+  status: Disabled`) the policy is off: read every tick.
+- 30 s is about twice this card's idle delay and six times amdgpu's.
+- **NVML session:** opened the first time the policy wants to read an
+  NVIDIA GPU that is `active`, so opening never wakes it; handles are
+  looked up then and cached. It stays open until the unit stops. With
+  coarse-grained RTD3 (`Enabled (coarse-grained)`) an open client may keep
+  the GPU awake, so the unit then shuts NVML down once every NVIDIA GPU is
+  `resting` or `asleep`, and opens it again only when one is `active`
+  (unverified: this server is fine-grained).
+- **Trade-off:** an idle GPU shows "Idle" while it rests, and load that
+  starts during a rest shows up to 30 s late, unless the GPU slept and was
+  woken (then at the next tick). A read that races a suspend wakes the GPU
+  once; two idle reads later it rests again.
+
+### 16.5 The metrics unit
+
+One unit at a time, `rast-gpu-metrics.service`, started by the helper with
+`systemd-run` by its absolute path. It runs RAST's own binary: the helper's
+`/proc/self/exe` (the file now at that path after an in-place deploy),
+checked as in §15.6 (root-owned, not writable by group or others, every
+parent folder likewise).
+
+```
+/usr/bin/systemd-run --quiet --unit=rast-gpu-metrics --description="RAST GPU metrics"
+  --service-type=exec --expand-environment=no
+  -p <each property below>
+  --setenv=LANG=C.UTF-8
+  -- <rast> hardware metrics --interval=<n>
+```
+
+| Property | Value | Why |
+| --- | --- | --- |
+| `User`, `Group` | `rast-gpu-metrics` | A fixed system user the helper creates (or adopts) with the code that makes `rast-app-<id>` users (`useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment "RAST GPU metrics"`). Adopted only when it is what the helper would have made: that comment, exactly the `nologin` shell, its own primary group and no other, a system uid that is not 0 and not RAST's. `DynamicUser` is not used (§16.18) |
+| `RemoveIPC`, `RestrictSUIDSGID` | `yes` | What `DynamicUser` implied, kept explicit |
+| `BindsTo`, `After` | the helper's peer unit (`rast.service`) | Stops with RAST. RAST's first request after it starts again starts the unit from the new binary |
+| `Restart`, `RestartSec`, `RestartSteps`, `RestartMaxDelaySec`, `StartLimitIntervalSec` | `on-failure`, `5s`, `6`, `300s`, `0` | A crash restarts with backoff up to 5 min |
+| `RuntimeDirectory`, `RuntimeDirectoryMode` | `rast-gpu-metrics`, `0700` | `/run/rast-gpu-metrics/sample.json` (0600): owned by the unit's user, readable by it and root only; removed when the unit stops |
+| `PrivateNetwork`, `IPAddressDeny`, `RestrictAddressFamilies` | `yes`, `any`, `AF_UNIX` | No network (as the probe's units) |
+| `PrivateDevices`, `BindPaths`, `DeviceAllow` | `yes`; `/dev/nvidiactl` and `/dev/nvidia<minor>` of each usable NVIDIA GPU, `rw` | NVML only. No `/dev/dri`, no `nvidia-uvm`, no `nvidia-modeset`. Each node passes `DevCheck::Real` (§15.5: character device, major 195, no link) |
+| `CapabilityBoundingSet`, `AmbientCapabilities` | Both empty; both `CAP_PERFMON` only when an Intel PMU is used and `perf_event_paranoid` > 0 | The unit opens its counters, then clears its permitted, effective, inheritable and ambient sets (`capset`, `PR_CAP_AMBIENT_CLEAR_ALL`) and checks `CapEff`, `CapPrm`, `CapInh` and `CapAmb` are 0 before it loads NVML or writes a sample. `capset` and the ambient clear change only the calling thread, so the drop runs only while `/proc/self/task` holds exactly one entry (before and after it) and reads the caps back from `/proc/self/task/<tid>/status`; with a second thread it refuses and the unit exits 1. `main()` handles `hardware metrics` before it builds the tokio runtime or sets up logging, so no thread exists until the drop is done. Open counters keep working; new ones are refused |
+| `NoNewPrivileges` | `yes` | |
+| `ProtectSystem`, `ProtectHome`, `PrivateTmp` | `strict`, `yes`, `yes` | Read-only system |
+| `InaccessiblePaths` | `-<data_dir> -<storage_dir> -/etc/rast -/run/rast -/run/rast-terminal -/run/rast-apps -/run/docker.sock -/var/run/docker.sock` | RAST's data, people's files, settings, the helper and Docker, out of sight (paths from the helper's own settings, as for app units) |
+| `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname` | `yes` | `/sys` and `/proc/sys` become read-only, which is enough |
+| `ProtectProc` | `invisible` | `ProcSubset=pid` stays off: NVML reads `/proc/driver/nvidia` |
+| `RestrictNamespaces`, `RestrictRealtime`, `LockPersonality`, `MemoryDenyWriteExecute` | `yes` | NVML runs with all four (checked) |
+| `SystemCallArchitectures`, `SystemCallFilter`, `SystemCallErrorNumber` | `native`; `@system-service`, plus `perf_event_open` only with a PMU; `EPERM` | `perf_event_open` is otherwise only in `@debug`. `capset` and `prctl` are in `@system-service` |
+| `LimitCORE`, `UMask` | `0`, `0077` | `sample.json` is 0600 |
+| `MemoryHigh`, `MemoryMax`, `TasksMax`, `CPUWeight` | `64M`, `96M`, `16`, `20` | `nvidia-smi` ran within `96M` and 16 tasks; the live check records the unit's RSS |
+| `StandardOutput`, `StandardError`, `SyslogIdentifier`, `LogRateLimitIntervalSec`, `LogRateLimitBurst` | `null`, `journal`, `rast-gpu-metrics`, `60s`, `10` | Errors are logged once per change, never per tick; no values in the journal |
+
+The unit's loop:
+
+1. Read its GPUs from sysfs (`gpu::read("/")`): NVIDIA GPUs whose node is
+   present in the unit, Intel GPUs with a PMU.
+2. Open the PMU counters, then drop every capability.
+3. Every interval, on the monotonic clock: Intel counters → percents;
+   NVIDIA GPUs through the policy, then NVML.
+4. Write `sample.json.tmp` (0600) and rename it over `sample.json`.
+
+- A counter that fails to read (`ENODEV`, the device was unbound) ends the
+  unit with exit 75; systemd restarts it and the counters open again.
+- The unit samples the GPUs it found at start. When the helper's device
+  set changes (§16.6), the helper restarts it.
+
+### 16.6 The helper request
+
+```
+→ {"op":"hardware","action":{"do":"metrics","intervalSecs":5}}
+← {"ok":true,"format":1,"unit":"running","restarts":0,"message":null,"sample":{…}}
+← {"ok":true,"format":1,"unit":"not-needed","restarts":0,"message":null,"sample":null}
+← {"ok":true,"format":1,"unit":"failed","restarts":6,"message":"<last journal line>","sample":null}
+← {"ok":false,"code":"unsupported","message":"GPU metrics come from the root helper"}
+```
+
+- `HardwareAction::Metrics { interval_secs: MetricsInterval }` (wire name
+  `intervalSecs`): a checked integer 1–60, so a bad value does not parse.
+  `deny_unknown_fields` stays: a request naming a device, path, unit, PMU
+  or command is malformed.
+- `HARDWARE_VERSION` = 2, with `HARDWARE_PROBE_SINCE` = 1 and
+  `HARDWARE_METRICS_SINCE` = 2. RAST's probe asks for ≥ 1, as before, so a
+  phase-1 helper still confirms codecs; the GPU sampler asks for ≥ 2.
+- `rast terminal status` adds "reads GPU load", or "GPU load after `sudo
+  systemctl restart rast-terminal.service`".
+- `Launcher::gpu_metrics()` refuses by default (`unsupported`); only
+  `HostLauncher` serves it, so the Docker worker's sandbox helper refuses.
+- `TerminalClient::gpu_metrics(interval)` waits 10 s for one answer line of
+  at most 128 KiB. The probe keeps its 140 s.
+- `unit` is one of `not-needed`, `starting`, `running`, `stale` (the sample
+  is older than three intervals), `restarting` (systemd's backoff),
+  `failed` (with the last journal line).
+
+The helper's work per request:
+
+1. **Device set:** the NVIDIA nodes and Intel PMUs from its own sysfs read
+   (phase 1's readers, root `/`), kept for 60 s. Empty → `not-needed`, and
+   a running unit is stopped.
+2. **Read the sample:** open `/run/rast-gpu-metrics` with `O_DIRECTORY |
+   O_NOFOLLOW`, then `sample.json` below it with `O_NOFOLLOW | O_NONBLOCK`;
+   the folder and the file must belong to the uid of the adopted
+   `rast-gpu-metrics` user (no such user: nothing to read; any other owner:
+   refused); `fstat` must show a regular file; read at most 64 KiB. Parse it into
+   `MetricsSample` (unknown fields refused; the bounds of §16.8; PCI
+   addresses must be GPUs in the helper's own list) and serialize that
+   struct again for the answer. The file's text never appears in a message
+   or a log.
+3. **Fresh** (`ts` within three intervals), the same device set and the
+   same interval → `running` with the sample, without `systemctl`.
+4. **Otherwise** `systemctl show rast-gpu-metrics.service -p
+   ActiveState,SubState,NRestarts,ExecMainStatus`. Not loaded, inactive
+   or failed → `reset-failed`, then start, at most one start per 30 s.
+   Active with another device set or interval, or no new sample for 60 s →
+   stop, then start. `activating`/`auto-restart` → `restarting`. Journal
+   lines through `journalctl -u rast-gpu-metrics -n 3 -o cat --no-pager`,
+   cleaned like App Center's (no control characters, ≤ 240 characters).
+5. One metrics request at a time (a mutex); it never waits for a running
+   probe.
+
+After a helper restart, a running unit with a fresh sample of the same
+devices and interval is adopted, not restarted.
+
+### 16.7 RAST's GPU sampler
+
+- `Monitor` holds `gpu: Arc<GpuSampler>`. `rast::monitor::gpu::spawn(state)`
+  starts its task in `serve()`, beside `rast::hardware::spawn`. Tests that
+  build an `AppState` start no task; their snapshots carry `gpus: []`.
+- **Each tick** (`monitor_interval_secs`):
+  1. Take the inventory from `state.hardware` (new
+     `Hardware::inventory()`, which reads it when missing) and pick the
+     panel's GPUs (§16.1).
+  2. Read sysfs in `spawn_blocking`, AMD through the policy. A read that
+     has not returned after 2 s makes its GPU `unavailable` ("the driver
+     did not answer"); that GPU is skipped until the stuck read returns,
+     so a hung driver never holds two threads.
+  3. When the panel has a usable NVIDIA GPU or an Intel GPU with a PMU,
+     ask the helper: `status` at most every 30 s (for `hardware`), then
+     `metrics`.
+  4. Merge by PCI address: the unit's values win for NVML and PMU fields,
+     sysfs fills the rest. Store the result and push one history point
+     per GPU.
+- **Without the unit**, `needs` says why: `helper` ("turn on the root
+  helper: `sudo rast terminal enable`"), `helper-restart` ("restart
+  rast-terminal.service to read NVIDIA and Intel load; open root shells
+  end"), or `unit` (the helper's message, e.g. the unit failed). AMD keeps
+  every value, Intel keeps its clock, NVIDIA keeps `asleep`/`awake` and its
+  VRAM total.
+- **Ids** are `gpu0`, `gpu1`, … in PCI address order.
+- **Labels** are the inventory's model, shortened: the text in brackets of
+  a `pci.ids` name, its first alternative before `/`, the vendor's name
+  dropped, at most 40 characters, else "<Vendor> GPU".
+  "CoffeeLake-H GT2 [UHD Graphics 630]" → "UHD Graphics 630";
+  "NVIDIA GeForce GTX 1660 Ti" → "GeForce GTX 1660 Ti";
+  "Navi 33 [Radeon RX 7600/7600 XT/…]" → "Radeon RX 7600".
+- **VRAM total of a sleeping NVIDIA GPU:** its last reading in this run,
+  else the probe's NVML `memoryTotalBytes` (new
+  `Hardware::nvml_memory_total(pci)`).
+- **`components`** gains `{"id":"gpu","name":"GPU metrics",…}` when the
+  panel has GPUs: `ok` with "2 GPUs", or `warning` with the `needs`
+  message. Without GPUs it is left out.
+- **History:** `GpuHistory` keeps a `VecDeque<GpuPoint>` of 720
+  (`HISTORY_CAPACITY`) per id, for at most 16 GPUs. `GpuPoint {ts, state,
+  load, encoder, memory_used, temperature, power}` with `Option`s, about
+  64 bytes: 92 KB for two GPUs. A GPU that leaves the inventory loses its
+  ring.
+
+### 16.8 Data shapes and API
+
+**Sample** (`sample.json`, and `sample` in the helper's answer). Values are
+illustrative:
+
+```json
+{
+  "format": 1,
+  "ts": 1796529600000,
+  "intervalSecs": 5,
+  "devices": { "nvidia": ["/dev/nvidiactl", "/dev/nvidia0"], "pmus": ["i915"] },
+  "gpus": [
+    {
+      "pciAddress": "0000:00:02.0", "source": "pmu", "state": "awake",
+      "loadPercent": 4.1, "encoderPercent": 0.0, "decoderPercent": null,
+      "engines": { "render": 4.1, "video": 0.0, "videoEnhance": 0.0, "copy": 0.0 },
+      "memoryUsedBytes": null, "memoryTotalBytes": null,
+      "temperatureC": null, "powerWatts": null, "clockMhz": null, "error": null
+    },
+    {
+      "pciAddress": "0000:01:00.0", "source": "nvml", "state": "asleep",
+      "loadPercent": null, "encoderPercent": null, "decoderPercent": null, "engines": null,
+      "memoryUsedBytes": null, "memoryTotalBytes": null,
+      "temperatureC": null, "powerWatts": null, "clockMhz": null, "error": null
+    }
+  ]
+}
+```
+
+Bounds, checked by the helper and again by RAST on the same struct: at
+most 16 GPUs and 8 device paths; `state` is `awake`, `idle`, `asleep` or
+`unavailable`; `source` is `nvml` or `pmu`; percentages finite and 0–100;
+temperature −40–150 °C; power 0–2000 W; bytes ≤ 2^50; clock ≤ 10 000 MHz;
+`error` ≤ 240 characters without control characters. Anything else refuses
+the whole sample ("the GPU metrics unit wrote an unreadable sample").
+
+**Snapshot** (`GET /api/monitor/snapshot`, the `monitor` event), as an
+administrator sees it on this server after the helper restart, with the
+NVIDIA GPU asleep:
+
+```json
+"gpus": [
+  {
+    "id": "gpu0", "pciAddress": "0000:00:02.0", "vendor": "intel", "label": "UHD Graphics 630",
+    "state": "awake", "source": "pmu",
+    "loadPercent": 4.1, "encoderPercent": 0.0, "decoderPercent": null,
+    "engines": { "render": 4.1, "video": 0.0, "videoEnhance": 0.0, "copy": 0.0 },
+    "memoryUsedBytes": null, "memoryTotalBytes": null, "memoryShared": true,
+    "temperatureC": null, "powerWatts": null, "clockMhz": 350,
+    "needs": null, "message": null
+  },
+  {
+    "id": "gpu1", "pciAddress": "0000:01:00.0", "vendor": "nvidia", "label": "GeForce GTX 1660 Ti",
+    "state": "asleep", "source": null,
+    "loadPercent": null, "encoderPercent": null, "decoderPercent": null, "engines": null,
+    "memoryUsedBytes": null, "memoryTotalBytes": 6442450944, "memoryShared": false,
+    "temperatureC": null, "powerWatts": null, "clockMhz": null,
+    "needs": null, "message": null
+  }
+],
+"components": [ …, { "id": "gpu", "name": "GPU metrics", "status": "ok", "detail": "2 GPUs" } ]
+```
+
+The same NVIDIA GPU during an encode: `"state": "awake", "source": "nvml",
+"loadPercent": 9, "encoderPercent": 6, "decoderPercent": 0,
+"memoryUsedBytes": 220200960, "temperatureC": 52, "powerWatts": 21.4,
+"clockMhz": 1455`. With the phase-1 helper still running, the Intel GPU
+reads `"source": "sysfs", "loadPercent": null, "clockMhz": 350, "needs":
+"helper-restart", "message": "restart rast-terminal.service to read NVIDIA
+and Intel load; open root shells end"`.
+
+- `vendor`: `nvidia`, `amd`, `intel`. `source`: `nvml`, `pmu`, `sysfs` or
+  null.
+- `state`: `awake`; `idle` (resting, §16.4); `asleep`; `unavailable`
+  (version mismatch, lost GPU, stuck driver; `message` says which);
+  `waiting` (no reading yet).
+- `gpus` is always an array; old snapshots without it read as empty.
+
+**History:**
+
+```
+GET /api/monitor/history?metric=gpu&points=60
+{"metric":"gpu","intervalSecs":5,"retention":720,"available":true,
+ "devices":[{"id":"gpu0","vendor":"intel","label":"UHD Graphics 630",
+   "points":[{"ts":1796529600000,"value":4.1,"state":"awake","loadPercent":4.1,"encoderPercent":0.0,
+              "memoryUsedBytes":null,"temperatureC":null,"powerWatts":null}, …]},
+  {"id":"gpu1","vendor":"nvidia","label":"GeForce GTX 1660 Ti","points":[…]}]}
+
+GET /api/monitor/history?metric=gpu&device=gpu1&points=60
+{"metric":"gpu","device":"gpu1","intervalSecs":5,"retention":720,"available":true,
+ "vendor":"nvidia","label":"GeForce GTX 1660 Ti",
+ "points":[{"ts":1796529600000,"value":0,"state":"asleep","loadPercent":null, …}]}
+```
+
+- `value` is `loadPercent`, or 0 while idle, asleep or unknown, so charts
+  get a number.
+- No GPUs: 200 with `"available": false, "devices": []`.
+- `device` must match `gpu[0-9]{1,2}`, and only with `metric=gpu`;
+  otherwise 400. A well-formed id without a GPU: 200 with `"available":
+  false, "points": []`.
+- `parse_metric` accepts `gpu` (and `gpus`); its 400 message lists it.
+  `endpoint_list` and `docs/API.md` show the new form.
+- Access is unchanged: every account with Resource Monitor access
+  (`app_for_path` maps `/api/monitor/*` to `monitor`).
+
+### 16.9 Exposure
+
+Today `redact_for(containers, snapshot)` empties `containers` for accounts
+that may not use Applications and keeps host metrics and disks for
+everyone. Phase 2 changes it to `redact_for(&MonitorView { admin,
+containers }, snapshot)`:
+
+| Field | Administrators | Other accounts with Resource Monitor access |
+| --- | --- | --- |
+| Values: state, load, encoder, decoder, engines, VRAM, temperature, power, clock | yes | yes |
+| `id`, `vendor`, `memoryShared`, `source` | yes | yes |
+| `label` | the model | "NVIDIA GPU", "Intel GPU", "AMD GPU"; numbered when a vendor repeats ("NVIDIA GPU 2") |
+| `pciAddress` | yes | removed |
+| `needs`, `message` | yes | null |
+| `components[gpu].detail` | the text | `available`, `partial` or `unavailable`, like `docker` |
+
+It applies at the places that redact today: the REST snapshot, the SSE
+hello sample and each `monitor` event per connection. The history
+endpoint applies the same label rule. No driver version, UUID or serial
+reaches the monitor for anyone; `/api/hardware` stays the administrators'
+place for those.
+
+### 16.10 UI
+
+Calm and NAS-style, in the Resource Monitor's existing card look:
+
+- **Section:** "GPUs" with a short muted line ("Load, video engine and
+  memory"), between Host resources and Disks. Missing or empty `gpus`
+  hides the whole section: no heading, no empty-state text.
+- **One card per GPU** (`stat-card`):
+  - title: a new `gpu` icon and the label;
+  - value: the load ("4 %"), or "Idle", "Asleep", "—";
+  - one sub line with the parts that are known, joined by " · ":
+    "Encoder 6 %", "1.2 of 6 GiB" or "Shared memory", "52 °C", "21 W".
+    Asleep: "Sleeping · 6 GiB". Unavailable: the message for
+    administrators, "No reading" for others. With `needs`
+    (administrators): "Load needs a helper restart", with the message as
+    the tooltip;
+  - a VRAM bar when used and total are known (as the Memory card, red
+    above 90 %);
+  - a load sparkline of 60 points (5 min at 5 s), seeded from `metric=gpu`
+    history; idle and asleep plot 0.
+- **Ask AI** gets one line per GPU.
+- **Left out of phase 2:** a details page, the engine breakdown, a desktop
+  widget.
+- **Events:** values ride on the existing `monitor` event, so
+  `tests/event_kinds.rs` and `KNOWN_EVENTS` stay unchanged.
+
+### 16.11 Fixtures
+
+Phase 1's `tests/fixtures/hardware/<case>/root` trees gain files, and one
+case is new. Phase-1 tests keep passing.
+
+| Case | Added |
+| --- | --- |
+| `nvidia` | `power/runtime_status` `suspended` and `power/control` `auto` for 0000:01:00.0, `active` for 0000:00:02.0; `proc/driver/nvidia/gpus/0000:01:00.0/power` (fine-grained); `drm/card1/gt_act_freq_mhz` 350 in 0000:00:02.0's folder; `sys/bus/event_source/devices/i915/` with `type` 20, `cpumask` 0, `format/i915_eventid` `config:0-20`, `events/{rcs0,vcs0,vecs0,bcs0}-busy` with this server's values |
+| `amd` | 0000:03:00.0: `gpu_busy_percent` 37, `mem_info_vram_used`/`_total`, `vcn_busy_percent` 12, `hwmon/hwmon2/` with `name` amdgpu, `temp1_input` 54000 + `temp1_label` edge, `temp2_*` junction, `power1_input` 48000000, `freq1_input` 2400000000; `power/{runtime_status,control}` `active`/`auto`. 0000:12:00.0 (iGPU): `gpu_busy_percent` 3, a 512 MiB VRAM carve-out, hwmon with `power1_average` only, no `vcn_busy_percent` |
+| `intel-igpu` | `drm/card0/gt_act_freq_mhz` in 0000:00:02.0's folder; the `i915` PMU with `rcs0`, `ccs0`, `vcs0`, `vcs1`, `vecs0`, `bcs0` busy events |
+| `intel-xe` (new) | Arc B580 (8086:e20b, driver `xe`) at 0000:03:00.0 with `card0` + `renderD128`; `tile0/gt0/freq0/act_freq` in its PCI folder; `hwmon/hwmon3/` with `energy1_input` and a `pkg` temperature; `sys/bus/event_source/devices/xe_0000_03_00.0/` with `type`, `cpumask`, `format/{event,gt,engine_class,engine_instance}` and `events/{engine-active-ticks,engine-total-ticks}`, bit ranges copied from the kernel's `xe_pmu.c` when the fixture is built |
+| `no-gpu`, `rpi-v4l2` | Unchanged: they prove the empty list |
+
+Behind traits, for tests:
+
+- `FakePmu` (`Pmu::open(type, config, cpu)`) answers scripted counter
+  sequences, and refuses absent xe instances.
+- `FakeNvml` (`NvmlApi`: init, handle by bus id, each query, shutdown)
+  answers per PCI address from a script. It covers missing symbols,
+  codes 3, 15 and 18, and records every call, so tests can prove a
+  sleeping GPU is never asked.
+
+### 16.12 Tests
+
+| Area | Tests |
+| --- | --- |
+| Readers | `hardware::readings::tests::{amd_values_from_the_fixture, amd_igpu_reads_power_average_without_vcn, intel_clock_from_i915_and_xe, hwmon_is_the_devices_own, power_from_energy_deltas, nvidia_rtd3_mode_from_proc, sleeping_devices_are_not_read, missing_files_leave_fields_null, values_are_clamped}` |
+| Policy | `hardware::watch::tests::{asleep_is_never_read, two_idle_reads_start_a_rest, a_rest_ends_when_the_gpu_sleeps, awake_after_a_rest_means_held, held_gpus_rest_again_after_five_minutes, busy_reads_reset_the_idle_count, without_runtime_pm_every_tick_reads}` |
+| PMU | `hardware::pmu::tests::{events_build_configs_from_format_bits, i915_and_xe_pmus_map_to_their_gpus, busy_percent_from_counter_deltas, xe_busy_from_active_and_total_ticks, missing_instances_are_skipped, a_counter_going_backwards_reads_zero, perf_attr_is_ver0}`; ignored `i915_pmu_on_this_server` (root) |
+| NVML | `hardware::nvml::tests::{fake_nvml_fills_every_field, missing_symbols_leave_fields_null, not_supported_is_quiet, a_lost_gpu_is_unavailable, memory_v2_before_v1, struct_versions_and_sizes, the_session_opens_only_for_an_awake_gpu, coarse_rtd3_closes_the_session_while_all_rest}`; `hardware::inspect::tests` unchanged on the moved wrapper; ignored `nvml_metrics_on_this_server` (root; wakes the GPU once) |
+| Unit program | `hardware::metrics_unit::tests::{the_sample_is_written_atomically, capabilities_are_dropped_before_nvml_loads, only_inside_the_metrics_unit, a_lost_counter_exits_for_a_restart}` |
+| Helper side | `hardware::metrics::tests::{unit_argv_is_fixed, perfmon_only_with_an_intel_pmu_and_paranoid_above_zero, nvidia_nodes_must_be_character_devices, device_set_for_each_fixture, the_sample_must_be_a_regular_file, hostile_samples_are_refused, a_fresh_sample_needs_no_systemctl, restarts_when_devices_or_interval_change, starts_at_most_every_30_seconds, not_needed_stops_the_unit, adopts_a_running_unit_after_a_helper_restart}` against a fake `Host` that records argv, as in `terminal::apps` |
+| Helper op | `terminal::tests::requests_are_strict` (good `metrics`; refused: `intervalSecs` 0, 61, `"5"` or missing; extra `device`, `path`, `unit`, `pmu`, `command`); `terminal::helper::tests::{gpu_metrics_over_the_socket, sandbox_helpers_refuse_gpu_metrics, a_probe_does_not_block_metrics}`; `terminal::unit::tests::the_status_line_says_whether_the_helper_reads_gpu_load`; `hardware::tests::a_phase_one_helper_still_probes` |
+| Sampler | `monitor::gpu::tests::{no_gpu_fixtures_give_an_empty_list, display_only_and_virtual_gpus_are_left_out, labels_are_short_model_names, helper_off_keeps_sysfs_values, an_old_helper_asks_for_a_restart, unit_values_win_by_pci_address, stale_unit_answers_are_dropped, a_stuck_read_marks_one_gpu_unavailable, a_sleeping_nvidia_gpu_keeps_its_vram_total, history_is_bounded_per_gpu, gone_gpus_lose_their_history}`, on fixtures with a fake helper on a temporary socket |
+| Snapshot, redaction | `monitor::tests::{the_snapshot_carries_gpus_from_the_cache, the_gpu_component_only_with_gpus, redact_for_hides_gpu_identity_from_non_admins}`; `redact_for_hides_container_inventory_for_restricted_accounts` on the new signature |
+| API | `api::monitor::tests::metric_parsing_is_strict` (`gpu` accepted; the `device` rule); `snapshot_history_and_containers_respond` (`gpu` now answers 200); `api::monitor::tests::gpu_history_for_every_gpu_and_one`; `tests/api_e2e.rs::{monitor_gpu_history_is_for_monitor_users, sse_monitor_gpu_identity_follows_the_role}` |
+| Frontend | `frontend/tests/monitor-gpu.test.ts`: card text for awake (all parts, some parts), idle, asleep, unavailable and `needs`; the panel hidden for `undefined` and `[]`; series per id seeded from history and pruned when a GPU leaves; parsing of `devices` |
+| Live (ignored) | `monitor::gpu::tests::live_gpu_readings_on_this_server` (as `lufria`: Intel clock; NVIDIA `asleep`, still `suspended` afterwards); `hardware::metrics::tests::live_metrics_unit_on_this_server` (root: §16.15's unit checks, then stop: no unit and no `/run/rast-gpu-metrics` left) |
+
+### 16.13 Tasks
+
+Each Rust task ends with `cargo fmt --all -- --check`, `cargo clippy
+--locked --all-targets -- -D warnings` and its tests; each frontend task
+with `npm run typecheck` and `npm test` in `frontend/`. Run them as `lufria`
+with `TMPDIR=/home/lufria/.cache/rast-tmp`.
+
+| # | Task | Owner | Files | Done when | After |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Fixtures | implementer | `tests/fixtures/hardware/**` | `hardware::tests::fixtures_have_the_files_the_readers_need` covers the new files and `intel-xe`; every phase-1 test passes | — |
+| 2 | Readers that need no privilege | implementer | `src/hardware/readings.rs`, `src/hardware/mod.rs` | the readers' tests (§16.12) | 1 |
+| 3 | Sleep policy | implementer | `src/hardware/watch.rs` | the policy's tests | — |
+| 4 | PMU | implementer | `src/hardware/pmu.rs` | the PMU tests; `i915_pmu_on_this_server` passes as root | 1 |
+| 5 | NVML metrics | implementer | `src/hardware/nvml.rs`, `src/hardware/inspect.rs` | the NVML tests; `inspect` tests unchanged; `nvml_metrics_on_this_server` passes as root | 3 |
+| 6 | The unit's program and `rast hardware metrics` | implementer | `src/hardware/metrics_unit.rs`, `src/hardware/metrics.rs` (types and bounds), `src/main.rs` | the unit program's tests; outside the unit the command prints that it runs only inside RAST's GPU metrics unit | 2, 4, 5 |
+| 7 | The helper's side | implementer | `src/hardware/metrics.rs` | the helper side's tests | 6 |
+| 8 | Helper op, versions, client, status line | implementer | `src/terminal/{mod,helper,unit}.rs`, `src/hardware/mod.rs` | the helper op's tests and `a_phase_one_helper_still_probes` | 7 |
+| 9 | GPU sampler | implementer | `src/monitor/gpu.rs`, `src/monitor/mod.rs`, `src/hardware/mod.rs` (`inventory()`, `nvml_memory_total()`), `src/main.rs` (spawn) | the sampler's tests | 2, 3, 8 |
+| 10 | Snapshot, redaction, history API | implementer | `src/monitor/mod.rs`, `src/api/{monitor,events}.rs`, `tests/api_e2e.rs` | the snapshot, API and e2e tests; `cargo test` green | 9 |
+| 11 | Types and view helpers | ui-builder | `frontend/src/core/types.ts`, `frontend/src/apps/monitor/gpu.ts`, `frontend/tests/monitor-gpu.test.ts` | `monitor-gpu.test.ts` passes | §16.8 (can start before 10) |
+| 12 | GPU panel | ui-builder | `frontend/src/apps/monitor/index.ts`, `frontend/src/styles/apps.css`, `frontend/src/core/icons.ts` | With `scripts/run-local.sh` on this server: two cards (Intel with its clock, NVIDIA "Asleep"); one `nvidia-smi` turns the NVIDIA card awake within one interval without a reload, and "Asleep" returns within about a minute; no GPU heading with `gpus: []` (proved by `monitor-gpu.test.ts`, as the panel hides through `gpu.ts`); screenshots in light and dark and at phone width | 10, 11 |
+| 13 | Docs | implementer | `docs/API.md` (snapshot `gpus`, `metric=gpu`, `device`), `docs/TERMINAL.md` (the `metrics` op, version 2), `docs/OPERATIONS.md` (`journalctl -u rast-gpu-metrics`, how the unit starts and stops), `docs/ARCHITECTURE.md` (code map), `CHANGELOG.md` (`[Unreleased]` → Added), this section's status | coordinator review | 12 |
+| 14 | Rollout and live check | coordinator | — | §16.14 and §16.15 | 13 |
+
+### 16.14 Rollout
+
+1. PR from `feat/gpu-metrics`; review with §16.16; merge.
+2. `~/rast-automation/deploy-build.sh` (local build, no release). RAST
+   restarts; the helper keeps running. Expected: the panel shows Intel
+   with its clock and `needs: helper-restart`, and NVIDIA "Asleep";
+   `rast terminal status` says "GPU load after `sudo systemctl restart
+   rast-terminal.service`"; `GET /api/hardware` still shows the cached
+   probe.
+3. With the maintainer's OK, `sudo systemctl restart
+   rast-terminal.service`: open root shells end; `rast-app-*` units keep
+   running. Within 30 s RAST asks `metrics` and the helper starts
+   `rast-gpu-metrics.service`.
+4. Live check, §16.15.
+5. Rollback: `rast.rollback-build`. There is no schema change, so there is
+   no database step. The old RAST never asks `metrics`; the unit stops
+   with `rast.service` (`BindsTo`) and does not start again. The new
+   helper keeps serving phase 1's requests.
+
+Nothing else changes on prod: no `rast.toml` key, no package, no apt
+package, no file outside `/run/rast-gpu-metrics`.
+
+### 16.15 Live check on this server
+
+| Check | Expected |
+| --- | --- |
+| `systemctl show rast-gpu-metrics -p User,DynamicUser,DeviceAllow,CapabilityBoundingSet,AmbientCapabilities,BindsTo,MemoryMax,SystemCallFilter` | As §16.5: `nvidiactl` and `nvidia0` `rw`; `CAP_PERFMON` (the i915 PMU is used and `perf_event_paranoid` is 4) |
+| `grep Cap /proc/<MainPID>/task/*/status` (every thread) | `CapPrm`, `CapEff`, `CapInh` and `CapAmb` all 0 in each thread after the first sample |
+| `stat -c '%a %U' /run/rast-gpu-metrics /run/rast-gpu-metrics/sample.json` | `700` and `600`, owner `rast-gpu-metrics` (uid from the system range) |
+| NVIDIA idle for 2 min with the unit running | `runtime_status` stays `suspended`; the card shows "Asleep" |
+| One `nvidia-smi` (it wakes the GPU) | Readings within one interval (about 0 %, 47 °C, 17 W, 1 / 6144 MiB), "Idle" after two samples, "Asleep" again within about a minute |
+| Load on the NVIDIA GPU, if available (the spike's ANGLE-on-Vulkan Chrome unit; NVENC needs `libnvidia-encode-595`, §15.13) | Load above 0 % and the card stays live (`held`) |
+| A 10 s VA-API encode on the Intel GPU (`gst-launch-1.0 videotestsrc num-buffers=600 ! video/x-raw,width=1920,height=1080,framerate=60/1 ! vah264enc ! fakesink`) | Encoder above 0 % on the Intel card and in `metric=gpu` history |
+| The unit's RSS | Recorded; `MemoryHigh` and `MemoryMax` set to about twice it |
+| The next `deploy-build` | The unit restarts with `rast.service` and runs the new binary |
+| A non-administrator's stream | Labels "Intel GPU" and "NVIDIA GPU"; no `pciAddress`, `needs` or `message` |
+
+Not checkable here: AMD, xe, coarse-grained RTD3, and whether Intel's PMU
+lets a headless iGPU sleep (this iGPU drives a display and never suspends).
+Release notes name AMD and Arc only after a check on such hardware.
+
+### 16.16 Security notes for the reviewer
+
+- `rast.service` is unchanged: `PrivateDevices`, the empty capability set,
+  `NoNewPrivileges`, `MemoryMax=1G` and the address families stay. It
+  gains reads of `/sys` and `/proc` files it could already read.
+- The new helper action takes one integer of 1–60. Device nodes, PMUs,
+  paths and properties come from the helper's own sysfs read and a fixed
+  template; nothing from the request reaches an argv except that checked
+  integer. The helper accepts the same peers as before (root, and `rast`
+  inside `rast.service`'s cgroup).
+- The root helper loads no vendor library and opens no device. It reads one
+  file from the unit's 0700 runtime folder, without following links, capped
+  at 64 KiB, into a strict typed struct with bounds, and answers with that
+  struct serialized again. The file's text never reaches a message or a log.
+- The unit: the fixed system user `rast-gpu-metrics` (own group, `nologin`, no home), no network, `PrivateDevices` with only
+  `nvidiactl` and `nvidia<minor>`, a read-only system, RAST's data,
+  people's files, settings and the helper's sockets inaccessible,
+  `@system-service` system calls, `MemoryDenyWriteExecute`, memory and
+  task limits, `BindsTo=rast.service`.
+- `CAP_PERFMON` is the one privilege beyond the NVIDIA nodes. With it a
+  process could profile other processes system-wide, so the unit holds it
+  only from exec until its GPU counters are open, and clears every
+  capability set of its only thread before it loads NVML or reads anything
+  else (the program runs single-threaded until then, and the drop refuses
+  when another thread exists). The counters
+  are counting events on the GPU's PMU only (no sampling, no CPU PMU, no
+  tracepoints). After the drop the kernel refuses new perf events
+  (`perf_event_paranoid` 4). Without an Intel PMU, or with paranoid ≤ 0,
+  the unit gets no capability at all.
+- The binary is RAST's own, checked as in §15.6. `LD_LIBRARY_PATH` is never
+  set; NVML comes from the system's library path, as for the probe.
+- Non-administrators get no PCI address, model or helper message (§16.9).
+  No GPU UUID, serial or driver version enters the monitor.
+- Bounds: one metrics request at a time in the helper; at most one unit
+  start per 30 s, plus systemd's backoff up to 5 min; 16 GPUs; 720 points
+  per GPU in memory; the sample ≤ 64 KiB; the answer ≤ 128 KiB.
+- The sleep policy keeps the monitor from holding GPUs awake; it is not a
+  security boundary.
+- No new crate, port, route prefix, schema, `rast.toml` key or host API
+  version. `HOST_API_SEGMENTS` is unchanged (`monitor` routes exist).
+
+### 16.17 Open questions
+
+Decided by the maintainer on 2026-12-06: questions 1-4 as the plan's
+default ("NVIDIA GPU" for non-administrators, `CAP_PERFMON` for the metrics
+unit, the 30 s rest rule, a desktop widget later). The rest keep the plan's
+default.
+
+| # | Question | Plan's default |
+| --- | --- | --- |
+| 1 | Labels for non-administrators: "NVIDIA GPU", or the model as administrators see it? | "NVIDIA GPU" (no PCI address either way) |
+| 2 | `CAP_PERFMON` at the unit's start for Intel engine load, dropped once the counters are open. Without it, Intel shows its clock only. | Grant it |
+| 3 | The rest rule: an idle GPU shows "Idle", and new load shows up to 30 s late, so the laptop's NVIDIA GPU can sleep. The alternative reads every tick and keeps it awake (about 17 W here). | Rest |
+| 4 | A GPU widget on the desktop: now or later? | Later |
+| 5 | AMD encoder load comes only from `vcn_busy_percent` where the kernel has it; parsing the binary `gpu_metrics` table waits for AMD hardware. AMD and xe are verified on fixtures only. | As planned; release notes name them after a hardware check |
+| 6 | A switch to turn GPU metrics off (`monitor_gpu = false`)? | None in phase 2 (new `rast.toml` keys only after prod runs the version that reads them) |
+| 7 | The helper restart on prod (open root shells end) | At deploy, with the maintainer's OK |
+| 8 | `nouveau`, `radeon` and virtual GPUs are left out. | Left out |
+| 9 | VRAM of discrete Intel GPUs (xe exposes it outside sysfs's plain files) | Null in phase 2 |
+
+### 16.18 Differences from the plan
+
+Where the code as built differs from §16.1-§16.17 (the code is the record):
+
+- **`needs` values.** Besides `helper` and `helper-restart`, `needs` is `unit`
+  whenever the unit has no usable sample: the helper did not answer, the unit
+  failed or restarts, the sample was refused or out of date, or an Intel
+  GPU's counters could not be opened. In the last case the GPU stays `awake`
+  with its clock, `source` is `sysfs` and `message` carries the reason.
+- **Where the unit is recognised.** `in_metrics_unit()` accepts exactly the
+  line `0::/system.slice/rast-gpu-metrics.service` in `/proc/self/cgroup`. It
+  guards against running the command by hand and is not a security boundary.
+- **Intel power** is computed by RAST from `energy1_input` deltas between two
+  ticks (`readings::watts_from_energy`), not by the unit. The first tick after
+  a start has no power value.
+- **NVIDIA driver mismatch.** An NVIDIA GPU whose probe found a module and
+  library mismatch shows `unavailable` with the probe's problem text, and RAST
+  does not ask the helper for it. A server whose only GPUs are of this kind or
+  AMD sends no `metrics` request.
+- **The helper's NVIDIA device set** needs `/dev/nvidiactl` and one
+  `/dev/nvidia<minor>` per GPU (the minor from sysfs), each a real character
+  device. A DRM render node is not needed.
+- **The helper's `status` is asked** until it answers with `hardware` of 2 or
+  more; after that RAST sends `metrics` only, and asks `status` again when the
+  helper refuses (`unsupported`), is off or stops answering. The plan's "at
+  most every 30 s" applies while the level is not known to be ready.
+- **A unit with nothing to sample** (no NVIDIA GPU with a node, no Intel PMU in
+  its own view) prints "there is no GPU to sample here" and exits 0, so
+  `Restart=on-failure` leaves it stopped.
+- **A fixed user in place of `DynamicUser`.** With systemd 257 and later, a
+  dynamic user's folders under `/run` can be owned by the host's `nobody`
+  (65534), and `RuntimeDirectory` sits directly under `/run`, so any host
+  process running as 65534 could replace `sample.json`. The unit runs as the
+  system user `rast-gpu-metrics`, created by the helper like `rast-app-<id>`
+  (§16.5); the helper reads the sample only when the folder and the file
+  belong to that user. Every other property is unchanged.
+- **One thread until the drop.** `rast hardware metrics` is handled in
+  `main()` before the async runtime exists; the capability drop refuses to
+  run with more than one thread (§16.5).

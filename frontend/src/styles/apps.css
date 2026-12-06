@@ -1625,6 +1625,18 @@
   margin-top: 2px;
 }
 
+/* GPU cards: a sleeping, resting or unread GPU shows its state in a calm tone. */
+.mon-gpu-grid .stat-label {
+  min-width: 0;
+}
+
+.mon-gpu-grid .mon-card[data-state="asleep"] .stat-value,
+.mon-gpu-grid .mon-card[data-state="idle"] .stat-value,
+.mon-gpu-grid .mon-card[data-state="unavailable"] .stat-value,
+.mon-gpu-grid .mon-card[data-state="waiting"] .stat-value {
+  color: var(--text-dim);
+}
+
 .mon-spark {
   height: 36px;
   margin-top: 2px;

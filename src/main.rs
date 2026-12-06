@@ -170,6 +170,13 @@ enum HardwareCommand {
         /// Node names such as video11
         nodes: Vec<String>,
     },
+    /// Internal: live GPU readings; runs only inside RAST's GPU metrics unit
+    #[command(hide = true)]
+    Metrics {
+        /// Seconds between samples
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=60))]
+        interval: u32,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -425,6 +432,14 @@ enum UserCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve { bind: None });
+    // The GPU metrics unit drops its capabilities, which only works while
+    // the process has one thread: no runtime and no logging setup before it.
+    if let Command::Hardware {
+        cmd: HardwareCommand::Metrics { interval },
+    } = &command
+    {
+        return hardware_metrics(*interval);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(worker_threads())
@@ -444,6 +459,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `rast hardware metrics`, on the one thread of the process.
+fn hardware_metrics(interval: u32) -> ExitCode {
+    use rast::hardware::metrics_unit;
+    if !metrics_unit::in_metrics_unit() {
+        eprintln!("this command runs only inside RAST's GPU metrics unit");
+        return ExitCode::FAILURE;
+    }
+    // Runs until the unit stops; a lost counter exits 75.
+    ExitCode::from(metrics_unit::run(interval) as u8)
 }
 
 fn worker_threads() -> usize {
@@ -630,6 +656,7 @@ fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error
             eprintln!("this command runs only inside RAST's hardware test units");
             Ok(ExitCode::FAILURE)
         }
+        HardwareCommand::Metrics { .. } => unreachable!("handled in main before any thread"),
         HardwareCommand::Nvml => {
             println!("{}", serde_json::to_string(&inspect::nvml_report())?);
             Ok(ExitCode::SUCCESS)
@@ -1033,6 +1060,8 @@ async fn serve(
     // Hardware: the inventory at once, test encodes through the root helper
     // shortly after (only when drivers or userspace changed).
     rast::hardware::spawn(state.clone());
+    // Resource Monitor's GPU panel: its own task and cache.
+    rast::monitor::gpu::spawn(state.clone());
     let app = rast::api::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.map_err(|e| {

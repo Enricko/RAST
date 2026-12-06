@@ -403,8 +403,9 @@ domain; shared addresses go to accounts and groups. Setup:
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/monitor/snapshot` | latest sample: `{ts, host:{cpuPercent, cpuCores, loadAvg:[...], memoryUsed/Total, swapUsed/Total, uptimeSecs}, disks:[{mount, totalBytes, usedBytes}], network:{rxBytesPerSec, txBytesPerSec, rxTotal, txTotal}, containers:[{name, cpuPercent, memoryBytes}], components:[...]}`, `unavailable` + `reason` when sampling failed |
-| GET | `/api/monitor/history?metric=cpu&points=120` | ring buffer, bounded retention |
+| GET | `/api/monitor/snapshot` | latest sample: `{ts, host:{cpuPercent, cpuCores, loadAvg:[...], memoryUsed/Total, swapUsed/Total, uptimeSecs}, disks:[{mount, totalBytes, usedBytes}], network:{rxBytesPerSec, txBytesPerSec, rxTotal, txTotal}, containers:[{name, cpuPercent, memoryBytes}], gpus:[...], components:[...]}`, `unavailable` + `reason` when sampling failed; `gpus` is described [below](#gpus) |
+| GET | `/api/monitor/history?metric=cpu&points=120` | ring buffer, bounded retention; `metric` is `cpu`, `mem`, `net` or `gpu` |
+| GET | `/api/monitor/history?metric=gpu&points=60[&device=gpu0]` | the GPU history, see [below](#gpus) |
 | GET | `/api/monitor/containers` | container resources (empty when Docker unavailable) |
 
 Container inventory (names/ids/resources) is returned only to administrators
@@ -412,6 +413,77 @@ and accounts allowed to use Applications; other accounts receive
 `containers: []` with `containersRestricted: true` — in REST responses and in
 live `monitor` events, re-evaluated per sample. Disks exclude overlay,
 container-runtime and virtual filesystems for everyone.
+
+### GPUs
+
+`gpus` is always an array, empty on a server without a supported GPU. It lists
+PCI display controllers driven by `nvidia`, `amdgpu`, `i915` or `xe`, in PCI
+address order, with the ids `gpu0`, `gpu1`, … Display-only controllers,
+`nouveau`, `radeon` and virtual GPUs are left out. Entry (trimmed, as an
+administrator sees it):
+
+```json
+{"id": "gpu1", "pciAddress": "0000:01:00.0", "vendor": "nvidia",
+ "label": "GeForce GTX 1660 Ti", "state": "awake", "source": "nvml",
+ "loadPercent": 9, "encoderPercent": 6, "decoderPercent": 0, "engines": null,
+ "memoryUsedBytes": 220200960, "memoryTotalBytes": 6442450944, "memoryShared": false,
+ "temperatureC": 52, "powerWatts": 21.4, "clockMhz": 1455,
+ "needs": null, "message": null}
+```
+
+- `vendor` is `nvidia`, `amd` or `intel`. `label` is the model, shortened.
+- A value the device or driver does not offer is `null`. Integrated Intel GPUs report
+  no temperature, power or video memory (`memoryShared` is `true` for the
+  integrated GPU). Discrete Intel GPUs report a temperature and power where the
+  kernel offers them; RAST computes the power from the energy counter. `engines` (`render`, `video`,
+  `videoEnhance`, `copy`, in percent) comes from Intel GPUs only.
+  `decoderPercent` comes from NVIDIA GPUs.
+- `state`: `awake`; `idle` (resting, see below); `asleep` (runtime power
+  management put the GPU to sleep; no value is read); `unavailable` (a driver
+  version mismatch, a lost GPU or a driver that did not answer; `message` says
+  which); `waiting` (no reading yet).
+- `source`: `nvml` (NVIDIA), `pmu` (Intel engine counters), `sysfs` (values
+  RAST reads itself) or `null`.
+- NVIDIA and Intel load come from the GPU metrics unit through the root
+  helper ([TERMINAL.md](TERMINAL.md#gpu-metrics)). AMD values and Intel's
+  clock come from `/sys`, read by RAST. When the unit has no sample, `needs`
+  says why: `helper` (the root helper is off), `helper-restart` (the helper
+  predates GPU metrics) or `unit` (the unit has no sample or could not open a
+  counter), with the reason in `message`. The other values stay.
+- A GPU that reads idle twice in a row rests: RAST stops reading it for 30
+  seconds, so that it can sleep, and shows `idle`. New load can show up to 30
+  seconds late. A GPU that sleeps is not read until it wakes.
+- Every account with Resource Monitor access sees the values, `id`, `vendor`,
+  `memoryShared` and `source`. Other accounts get `label` as "NVIDIA GPU",
+  "Intel GPU" or "AMD GPU" (numbered when a vendor repeats, "NVIDIA GPU 2"),
+  no `pciAddress`, and `null` for `needs` and `message`. Redaction applies to
+  the REST snapshot and to every `monitor` event.
+- `components` has `{"id":"gpu","name":"GPU metrics",…}` when `gpus` is not
+  empty: `ok` with "2 GPUs", or `warning` with the `needs` message. For
+  accounts that are not administrators `detail` is `available`, `partial` or
+  `unavailable`.
+
+`GET /api/monitor/history?metric=gpu&points=60` answers every GPU:
+
+```json
+{"metric": "gpu", "intervalSecs": 5, "retention": 720, "available": true,
+ "devices": [{"id": "gpu0", "vendor": "intel", "label": "UHD Graphics 630",
+   "points": [{"ts": 1796529600000, "value": 4.1, "state": "awake", "loadPercent": 4.1,
+               "encoderPercent": 0.0, "memoryUsedBytes": null,
+               "temperatureC": null, "powerWatts": null}]}]}
+```
+
+- `device=gpuN` (`gpu` and one or two digits, only with `metric=gpu`; 400
+  otherwise) answers one GPU: `{metric, device, intervalSecs, retention,
+  available, vendor, label, points}`. A well-formed id without a GPU answers
+  200 with `available: false` and `points: []`.
+- `value` is `loadPercent`, or 0 while the GPU is idle, asleep or unknown, so
+  a chart always gets a number.
+- Without GPUs the answer is 200 with `available: false` and `devices: []`.
+- The history is in memory: 720 points per GPU, up to 16 GPUs. A GPU that
+  leaves the server loses its points. `label` follows the same rule as the
+  snapshot.
+- Access is the same as for the other monitor routes.
 
 Live updates: `GET /api/events` (SSE). Events: `monitor` (every interval),
 `job.queued|start|progress|done|failed|cancelled`, `notice`.

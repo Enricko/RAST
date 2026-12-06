@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod gpu;
+
 use serde_json::{json, Value};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
@@ -159,6 +161,9 @@ struct Inner {
 pub struct Monitor {
     interval_secs: u64,
     docker: Option<Arc<DockerManager>>,
+    /// The GPU panel's cache and history, filled by [`gpu::spawn`]'s task;
+    /// `sample()` copies it and does no I/O.
+    gpu: Arc<gpu::GpuSampler>,
     inner: Mutex<Inner>,
 }
 
@@ -172,6 +177,7 @@ impl Monitor {
         Ok(Arc::new(Self {
             interval_secs: cfg.monitor_interval_secs.max(1),
             docker,
+            gpu: gpu::GpuSampler::new(),
             inner: Mutex::new(Inner {
                 system: None,
                 networks: None,
@@ -190,6 +196,17 @@ impl Monitor {
 
     pub fn interval_secs(&self) -> u64 {
         self.interval_secs
+    }
+
+    /// The GPU sampler's cache and history.
+    pub fn gpu(&self) -> Arc<gpu::GpuSampler> {
+        self.gpu.clone()
+    }
+
+    /// `metric=gpu` (§16.8): every GPU, or one with `device`. Administrators
+    /// see the model, other accounts the vendor label.
+    pub fn gpu_history(&self, device: Option<&str>, points: usize, admin: bool) -> Value {
+        self.gpu.history(device, points, self.interval_secs, admin)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -224,7 +241,8 @@ impl Monitor {
 
     /// Return the history for one metric as a chart-friendly series.
     ///
-    /// `metric` must be one of `cpu`, `mem`, `net`; `points` is clamped to the
+    /// `metric` must be one of `cpu`, `mem`, `net` (`gpu` has its own
+    /// [`Monitor::gpu_history`]); `points` is clamped to the
     /// ring buffer capacity.
     pub async fn history(&self, metric: &str, points: usize) -> Option<Value> {
         let points = points.clamp(1, HISTORY_CAPACITY);
@@ -296,6 +314,7 @@ impl Monitor {
             docker_ok,
             docker_reason,
             self.interval_secs,
+            self.gpu.snapshot(),
         );
         inner.latest = Some(snapshot.clone());
         inner.last_sample_at = Some(Instant::now());
@@ -561,21 +580,40 @@ pub fn is_hidden_disk(mount: &str, filesystem: &str) -> bool {
     })
 }
 
-/// Remove container inventory from a monitor snapshot for accounts that are
-/// neither administrators nor allowed to use Applications.
+/// What an account may see of a monitor snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorView {
+    /// Administrators see the GPUs' PCI address, model and what the helper
+    /// needs (`docs/BROWSER-DESIGN.md` §16.9).
+    pub admin: bool,
+    /// Administrators and accounts allowed to use Applications see the
+    /// container inventory.
+    pub containers: bool,
+}
+
+/// Remove what an account may not see from a monitor snapshot: the container
+/// inventory (for accounts that are neither administrators nor allowed to
+/// use Applications) and the GPUs' identity (for everyone but
+/// administrators: vendor labels, no PCI address, no `needs` or `message`).
 ///
 /// The process-wide sampler publishes one shared snapshot; the SSE handler and
 /// the REST handlers call this per authenticated user so only authorized
 /// accounts see host-wide container names/ids. Disks are filtered at sampling
 /// time for everyone (see [`is_hidden_disk`]).
-pub fn redact_for(user_can_see_containers: bool, snapshot: &Value) -> Value {
-    if user_can_see_containers {
+pub fn redact_for(view: &MonitorView, snapshot: &Value) -> Value {
+    if view.admin && view.containers {
         return snapshot.clone();
     }
     let Some(object) = snapshot.as_object() else {
         return snapshot.clone();
     };
     let mut out = object.clone();
+    if !view.admin {
+        gpu::redact_snapshot(&mut out);
+    }
+    if view.containers {
+        return Value::Object(out);
+    }
     out.insert("containers".to_string(), Value::Array(Vec::new()));
     out.insert("containersRestricted".to_string(), Value::Bool(true));
     // The docker component detail can contain worker socket paths / daemon
@@ -611,8 +649,36 @@ fn build_snapshot(
     docker_ok: bool,
     docker_reason: Option<String>,
     interval_secs: u64,
+    (gpus, gpu_component): (Value, Option<Value>),
 ) -> Value {
     let ts = now_ms();
+    let mut snapshot = build_host_snapshot(
+        host,
+        containers,
+        docker_ok,
+        docker_reason,
+        interval_secs,
+        ts,
+    );
+    // `gpus` is always an array; the `gpu` component only with GPUs.
+    snapshot["gpus"] = gpus;
+    if let (Some(component), Some(components)) = (
+        gpu_component,
+        snapshot.get_mut("components").and_then(Value::as_array_mut),
+    ) {
+        components.push(component);
+    }
+    snapshot
+}
+
+fn build_host_snapshot(
+    host: &HostSample,
+    containers: &[Value],
+    docker_ok: bool,
+    docker_reason: Option<String>,
+    interval_secs: u64,
+    ts: i64,
+) -> Value {
     if host.unavailable {
         return json!({
             "ts": ts,
@@ -818,6 +884,7 @@ mod tests {
         Monitor {
             interval_secs: 5,
             docker: None,
+            gpu: gpu::GpuSampler::new(),
             inner: Mutex::new(Inner {
                 system: None,
                 networks: None,
@@ -966,7 +1033,15 @@ mod tests {
             reason: Some("cannot read /proc".into()),
             ..HostSample::default()
         };
-        let snapshot = build_snapshot(&unreachable, &[], false, Some("disabled".into()), 5);
+        let snapshot = build_snapshot(
+            &unreachable,
+            &[],
+            false,
+            Some("disabled".into()),
+            5,
+            (json!([]), None),
+        );
+        assert_eq!(snapshot["gpus"], json!([]), "gpus is always an array");
         assert_eq!(snapshot["unavailable"], true);
         assert_eq!(snapshot["reason"], "cannot read /proc");
         assert!(snapshot["host"].is_null());
@@ -1012,6 +1087,10 @@ mod tests {
         }
     }
 
+    fn view(admin: bool, containers: bool) -> MonitorView {
+        MonitorView { admin, containers }
+    }
+
     #[test]
     fn redact_for_hides_container_inventory_for_restricted_accounts() {
         let snapshot = json!({
@@ -1025,7 +1104,7 @@ mod tests {
             ],
             "host": {"cpuCores": 4},
         });
-        let restricted = redact_for(false, &snapshot);
+        let restricted = redact_for(&view(false, false), &snapshot);
         assert_eq!(restricted["containers"], json!([]));
         assert_eq!(restricted["containersRestricted"], json!(true));
         assert_eq!(
@@ -1034,7 +1113,7 @@ mod tests {
         );
         assert_eq!(restricted["host"]["cpuCores"], 4, "host metrics stay");
 
-        let admin = redact_for(true, &snapshot);
+        let admin = redact_for(&view(true, true), &snapshot);
         assert_eq!(admin["containers"][0]["name"], "other-project-db-1");
         assert!(admin.get("containersRestricted").is_none());
         assert!(admin["components"][0]["detail"]
@@ -1042,8 +1121,172 @@ mod tests {
             .unwrap()
             .contains("/run/rast"));
 
+        // An account that may use Applications sees containers, not GPUs'
+        // identity; a snapshot without `gpus` is left as it is.
+        let apps = redact_for(&view(false, true), &snapshot);
+        assert_eq!(apps["containers"][0]["name"], "other-project-db-1");
+        assert!(apps.get("gpus").is_none());
+
         // Degenerate inputs never panic.
-        assert_eq!(redact_for(false, &json!(null)), json!(null));
-        assert_eq!(redact_for(true, &json!("text")), json!("text"));
+        assert_eq!(redact_for(&view(false, false), &json!(null)), json!(null));
+        assert_eq!(redact_for(&view(true, true), &json!("text")), json!("text"));
+        assert_eq!(
+            redact_for(&view(false, true), &json!("text")),
+            json!("text")
+        );
+    }
+
+    fn gpu_view(id: &str, pci: &str, vendor: gpu::Vendor, label: &str) -> gpu::GpuView {
+        let mut v = gpu::GpuView::new(id.into(), pci, vendor, label.into());
+        v.state = gpu::State::Awake;
+        v.load_percent = Some(9.0);
+        v.memory_used_bytes = Some(1 << 20);
+        v.memory_total_bytes = Some(6 << 30);
+        v.temperature_c = Some(52.0);
+        v.needs = Some(gpu::Needs::HelperRestart);
+        v.message = Some("restart rast-terminal.service to read NVIDIA and Intel load".into());
+        v
+    }
+
+    #[test]
+    fn the_snapshot_carries_gpus_from_the_cache() {
+        let monitor = test_monitor(&[]);
+        let (gpus, component) = monitor.gpu().snapshot();
+        assert_eq!(gpus, json!([]));
+        assert!(component.is_none());
+        monitor.gpu().store(
+            vec![
+                gpu_view(
+                    "gpu0",
+                    "0000:00:02.0",
+                    gpu::Vendor::Intel,
+                    "UHD Graphics 630",
+                ),
+                gpu_view(
+                    "gpu1",
+                    "0000:01:00.0",
+                    gpu::Vendor::Nvidia,
+                    "GeForce GTX 1660 Ti",
+                ),
+            ],
+            1,
+        );
+        let sample = HostSample::default();
+        let snapshot = build_snapshot(&sample, &[], false, None, 5, monitor.gpu().snapshot());
+        assert_eq!(snapshot["gpus"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["gpus"][1]["label"], "GeForce GTX 1660 Ti");
+        assert_eq!(snapshot["gpus"][1]["pciAddress"], "0000:01:00.0");
+        assert_eq!(snapshot["gpus"][1]["loadPercent"], 9.0);
+        assert_eq!(snapshot["gpus"][0]["needs"], "helper-restart");
+    }
+
+    #[test]
+    fn the_gpu_component_only_with_gpus() {
+        let components = |gpus: (Value, Option<Value>)| {
+            build_snapshot(&HostSample::default(), &[], false, None, 5, gpus)["components"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let without = components((json!([]), None));
+        assert!(!without.iter().any(|c| c["id"] == "gpu"));
+        let sampler = gpu::GpuSampler::new();
+        let mut ok = gpu_view("gpu0", "0000:03:00.0", gpu::Vendor::Amd, "Radeon RX 7600");
+        ok.needs = None;
+        ok.message = None;
+        sampler.store(vec![ok.clone(), ok], 1);
+        let with = components(sampler.snapshot());
+        let gpu = with.iter().find(|c| c["id"] == "gpu").unwrap();
+        assert_eq!(gpu["name"], "GPU metrics");
+        assert_eq!(gpu["status"], "ok");
+        assert_eq!(gpu["detail"], "2 GPUs");
+        assert_eq!(with.last().unwrap()["id"], "gpu", "after the others");
+
+        sampler.store(
+            vec![gpu_view("gpu0", "0000:01:00.0", gpu::Vendor::Nvidia, "x")],
+            2,
+        );
+        let warn = components(sampler.snapshot());
+        let gpu = warn.iter().find(|c| c["id"] == "gpu").unwrap();
+        assert_eq!(gpu["status"], "warning");
+        assert!(gpu["detail"]
+            .as_str()
+            .unwrap()
+            .contains("restart rast-terminal"));
+    }
+
+    #[test]
+    fn redact_for_hides_gpu_identity_from_non_admins() {
+        let sampler = gpu::GpuSampler::new();
+        sampler.store(
+            vec![
+                gpu_view(
+                    "gpu0",
+                    "0000:00:02.0",
+                    gpu::Vendor::Intel,
+                    "UHD Graphics 630",
+                ),
+                gpu_view(
+                    "gpu1",
+                    "0000:01:00.0",
+                    gpu::Vendor::Nvidia,
+                    "GeForce GTX 1660 Ti",
+                ),
+                gpu_view(
+                    "gpu2",
+                    "0000:02:00.0",
+                    gpu::Vendor::Nvidia,
+                    "GeForce RTX 4090",
+                ),
+            ],
+            1,
+        );
+        let snapshot = build_snapshot(
+            &HostSample::default(),
+            &[],
+            false,
+            None,
+            5,
+            sampler.snapshot(),
+        );
+        let admin = redact_for(&view(true, true), &snapshot);
+        assert_eq!(admin, snapshot, "administrators see everything");
+
+        let other = redact_for(&view(false, true), &snapshot);
+        let gpus = other["gpus"].as_array().unwrap();
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0]["label"], "Intel GPU");
+        assert_eq!(
+            gpus[1]["label"], "NVIDIA GPU 1",
+            "numbered when a vendor repeats"
+        );
+        assert_eq!(gpus[2]["label"], "NVIDIA GPU 2");
+        for g in gpus {
+            assert!(g.get("pciAddress").is_none(), "{g}");
+            assert!(g["needs"].is_null() && g["message"].is_null(), "{g}");
+            // Values stay.
+            assert_eq!(g["loadPercent"], 9.0);
+            assert_eq!(g["memoryTotalBytes"], 6u64 << 30);
+            assert_eq!(g["state"], "awake");
+            assert!(g["id"].as_str().unwrap().starts_with("gpu"));
+            assert!(g["vendor"].is_string());
+        }
+        let text = other.to_string();
+        for secret in ["0000:01:00.0", "GeForce", "UHD", "rast-terminal"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        let component = other["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "gpu")
+            .unwrap();
+        assert_eq!(component["detail"], "partial", "a warning reads as partial");
+
+        // With containers hidden too, GPU redaction still applies.
+        let both = redact_for(&view(false, false), &snapshot);
+        assert_eq!(both["containersRestricted"], json!(true));
+        assert_eq!(both["gpus"][0]["label"], "Intel GPU");
+        assert!(both["gpus"][0].get("pciAddress").is_none());
     }
 }

@@ -1,0 +1,113 @@
+# RAST live production verification — native Linux apps
+
+- Target: https://desktop.lufria.tech
+- Ran at: 2026-11-23T20:17:30.032Z
+- Duration: 21.8 s
+- Checks: **36 passed, 0 failed, 0 skipped**
+
+## Checks
+
+| Check | Result | Detail |
+|---|---|---|
+| prod.health — production /healthz answers 200 | **PASS** | HTTP 200 |
+| prod.login.alice — t-alice signs in through the real form | **PASS** | {"context":{"_type":"BrowserContext","_guid":"browser-context@18c6a19d6eb5f0444c7acd26e656303e"},"page":{"_type":"Page","_guid":"page@e2bacd32cf29de35dfe9cf369179697c"},"logs":[{"type":"error","text":"Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\" |
+| prod.login.bob — t-bob signs in (for the cross-user isolation check) | **PASS** | {"context":{"_type":"BrowserContext","_guid":"browser-context@aad5465365ccd872dab64aa46394ea66"},"page":{"_type":"Page","_guid":"page@9ee3c663970ff39b119998d5101cd94d"},"logs":[{"type":"error","text":"Loading the script 'https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092' violates the following Content Security Policy directive: \"script-src 'self'\" |
+| prod.native.enabled — the server offers the native Linux app API | **PASS** | {"appId":"google-chrome","backend":"native","status":"ready"} |
+| prod.native.session-api — GET /api/linux-apps/session answers for t-alice | **PASS** | {"hasSession":true} |
+| cleanup.leftover-windows — no leftover native app window from earlier runs | **PASS** | none |
+| 01.launch.applications — open Google Chrome from the Applications menu | **PASS** | 1795465032835 |
+| 01.window.adopted — exactly one adopted `.linux-native-window` appears | **PASS** | [{"id":"win-2","appId":"linux:google-chrome:4194307","title":"New Tab - Google Chrome","focused":true,"minimized":false,"maximized":false,"rect":{"x":29,"y":47,"width":1432,"height":628},"native":true,"starting":false,"problem":false,"iframeCount":0,"visibleIframes":0,"adopted":[{"wid":"4194307","canvasCount":1,"videoCount":0,"canvases":[{"width":1454,"height":638,"clientWidth":1452,"clientHeight" |
+| 01.window.single — exactly one RAST window hosts Chrome (no duplicates) | **PASS** | win-2 |
+| 01.window.native-body — the window body is `.linux-native-window` with an adopted remote surface | **PASS** | New Tab - Google Chrome \| wid 4194307 \| canvas 1454x638 |
+| 01.window.no-iframe — the app window body contains no iframe (transport stays outside) | **PASS** | 0 iframes |
+| 01.window.no-xpra-chrome — no Xpra toolbar/remote-desktop chrome is visible inside the window | **PASS** | no toolbar nodes, Xpra decorations hidden |
+| 01.transport.hidden — the single `.linux-native-session-frame` transport iframe is off-screen and outside every window | **PASS** | off-screen at x=-30000 (right=-28280), outside all windows, display:block |
+| 01.surface.only-native — no remote viewer surface exists outside the adopted window | **PASS** | all visible canvases/videos are inside the app window |
+| 02.reset — no leftover app window before the tile launch | **PASS** | closed 0 window(s) |
+| 02.appcenter.open — App Center opens from Applications | **PASS** | win-1 |
+| 02.tile.launch — the Google Chrome app tile opens the app | **PASS** | 1795465037013 |
+| 02.tile.native-ready — the App Center tile shows Google Chrome as a ready native app | **PASS** | Google Chrome Version 157.0.8103.78-1 NATIVE Open |
+| 02.appcenter.no-viewer — App Center does not embed an app viewer/iframe | **PASS** | 0 iframes, 0 embedded native windows |
+| 02.window.opened — a native Chrome window appears from the App Center tile | **PASS** | win-3 |
+| 02.appcenter.close — closing App Center keeps the Chrome window alive | **PASS** | Chrome window win-3 survived App Center |
+| 03.ctrl-n — Ctrl+N inside the Chrome window creates a second independent RAST window | **PASS** | win-2,win-3 (new wid 4194311) |
+| 03.taskbar — each window has its own taskbar entry | **PASS** | New Tab - Google Chrome \| New Tab - Google Chrome |
+| 03.drag — a window can be dragged by its title bar | **PASS** | {"x":20,"y":60,"width":1452,"height":596} -> {"x":-100,"y":130,"width":1452,"height":596} |
+| 03.resize — the window resizes and the remote surface follows | **PASS** | 1452x596 -> 1342x596 (remote 1340x554) |
+| 03.minimize-restore — the window minimizes and restores | **PASS** | minimized and restored through the taskbar |
+| 03.maximize — the window maximizes to the desktop area | **PASS** | 1480x864 |
+| 03.close-one — closing one window leaves the other one running | **PASS** | closed win-3; win-2 still adopted |
+| 04.before.host — host state is captured before the reload | **PASS** | {"label":"before-refresh","at":"2026-11-23T20:17:25.557Z","identity":{"username":"rast-u127","uid":200127,"gid":200127,"home":"/var/lib/rast/linux-users/127"},"sessionUnit":"rast-xpra-u127","session":{"active":"active","sub":"running","mainPid":2556687,"memoryBytes":466038784,"tasks":26,"cpuNs":28387004000},"appUnits":[{"unit":"rast-app-u200127-google-chrome-5.service","active":"active","sub":"run |
+| 04.before.windows — the adopted window state is captured before the reload | **PASS** | {"count":1,"ids":["win-2"],"wids":["4194307"]} |
+| 04.reload — the desktop page reloads | **PASS** | reloaded |
+| 04.readopted — the same windows are re-adopted without duplication | **PASS** | 1 window(s), same remote window ids |
+| 04.after.host — the same Linux session/processes still run after the reload | **PASS** | unit rast-xpra-u127 active, MainPID 2556687, 14 chrome processes |
+| 05.bob.403 — t-bob gets 403 when requesting t-alice's session URL | **PASS** | HTTP 403 |
+| 05.anonymous.401 — an anonymous browser gets 401 when requesting the session URL | **PASS** | HTTP 401 |
+| 05.bob.session-own — t-bob's own session API never returns t-alice's session | **PASS** | HTTP 200 (own session only) |
+
+## Metrics
+
+| Metric | Value | Unit |
+|---|---|---|
+| clickToFirstWindowMs | 547 | ms |
+| sessionMemoryBytes | 436666368 | bytes |
+| sessionTasks | 26 |  |
+| appProcessCount | 14 |  |
+| appUnitCount | 2 |  |
+| appCenterLaunchMs | 1569 | ms |
+| adoptedWindowCount | 2 |  |
+| refreshReAdoptMs | 2850 | ms |
+| sessionMemoryBytesAfterRefresh | 478232576 | bytes |
+| processCountAfterRefresh | 14 |  |
+| adoptedWindowCountFinal | 1 |  |
+| sessionMemoryBytesFinal | 476803072 | bytes |
+| sessionTasksFinal | 26 |  |
+| processCountFinal | 14 |  |
+| appUnitCountFinal | 1 |  |
+| appUnitsMemoryBytes | 337932288 | bytes |
+
+## Phases
+
+| Phase | Status | Duration |
+|---|---|---|
+| 00-preflight — Production reachability, version and native app availability | **PASS** | 4.0 s |
+| 01-native-window — Applications -> Google Chrome becomes one adopted native window | **PASS** | 1.6 s |
+| 02-appcenter — App Center tile launch; closing App Center keeps the app window | **PASS** | 5.5 s |
+| 03-multiwindow — Ctrl+N gives a second independent window; taskbar, drag, resize, minimize, maximize, close | **PASS** | 6.0 s |
+| 04-refresh — Page reload re-adopts the same windows without duplicating processes | **PASS** | 3.2 s |
+| 05-isolation — Another signed-in user (and anonymous) cannot open t-alice's session URL | **PASS** | 0.7 s |
+| 06-metrics — Collect session metrics and write the JSON/markdown report | **PASS** | 0.1 s |
+
+## Screenshots
+
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/00-desktop-signed-in.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/01-desktop-chrome-window.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/01-window-body-closeup.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/02-app-center.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/02-chrome-after-appcenter-closed.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/03-two-chrome-windows.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/03-after-closing-one-window.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/04-after-refresh.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/05-bob-forbidden.png`
+- `/home/lufria/RAST/tests/e2e/live/screenshots/live-2026-11-23T20-17-08-245/05-anonymous-unauthorized.png`
+
+## Notes
+
+- credentials loaded for users: alice, bob
+- target: https://desktop.lufria.tech
+- browser: 156.0.8078.4 (headless: true)
+- production RAST 0.18.3 (RAST)
+- t-alice user id 127
+- t-bob user id 128
+- Google Chrome: id=google-chrome backend=native status=ready
+- host state: {"session":{"active":"active","sub":"running","mainPid":2556687,"memoryBytes":436666368,"tasks":26,"cpuNs":24499258000},"appUnits":[{"unit":"rast-app-u200126-google-chrome-0.service","active":"active","sub":"running","memoryBytes":467759104,"tasks":200},{"unit":"rast-app-u200127-google-chrome-5.service","active":"active","sub":"running","memoryBytes":255909888,"tasks":188}],"chromeProcesses":14}
+- session viewer URL: /linux-apps/session/<redacted>/
+- App Center check using administrator account t-admin
+- closed the administrator verification window
+- 03.resize note: the first live attempt failed because `.win-resize-se` sat at ~(1354,896), under the ~40px taskbar overlay (desktop 1480x920); the product resize path is fine (dev matrix scenario d asserts RAST + remote Xpra geometry). This run repositions the window and uses the vertically centred `.win-resize-e` handle.
+- resize: {"x":200,"y":90,"width":1452,"height":596} -> {"x":310,"y":90,"width":1342,"height":596}; remote canvas 1450x554 -> 1340x554
+- final: 1 adopted window(s), session unit rast-xpra-u127 active/running, memory 454.7 MiB, 14 Chrome processes
+- closed the verification windows on the t-alice desktop
+
+No failures.

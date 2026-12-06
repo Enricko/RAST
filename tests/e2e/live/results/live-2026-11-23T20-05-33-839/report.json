@@ -1,0 +1,77 @@
+{
+  "kind": "rast-live-native-production-verification",
+  "url": "https://desktop.lufria.tech",
+  "ranAt": "2026-11-23T20:07:04.884Z",
+  "durationMs": 91044,
+  "bootstrap": null,
+  "users": {
+    "alice": {
+      "username": "t-alice",
+      "id": null
+    },
+    "bob": {
+      "username": "t-bob",
+      "id": null
+    }
+  },
+  "checks": [
+    {
+      "id": "prod.health",
+      "what": "production /healthz answers 200",
+      "status": "pass",
+      "detail": "HTTP 200"
+    },
+    {
+      "id": "prod.login.alice",
+      "what": "t-alice signs in through the real form",
+      "status": "fail",
+      "error": "page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n"
+    }
+  ],
+  "phases": [
+    {
+      "id": "00-preflight",
+      "title": "Production reachability, version and native app availability",
+      "status": "aborted",
+      "startedAt": "2026-11-23T20:05:33.935Z",
+      "durationMs": 90948,
+      "error": "Error: prod.login.alice: page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n\n    at required (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:151:25)\n    at async file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:641:13\n    at async phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:5)\n    at async main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:632:3)"
+    },
+    {
+      "id": "06-metrics",
+      "title": "Collect session metrics and write the JSON/markdown report",
+      "status": "fail",
+      "startedAt": "2026-11-23T20:07:04.883Z",
+      "durationMs": 1,
+      "error": "TypeError: Cannot read properties of null (reading 'me')\n    at file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:1101:26\n    at phase (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:160:11)\n    at main (file:///home/lufria/RAST/tests/e2e/live/verify-production.mjs:1100:9)"
+    }
+  ],
+  "metrics": {},
+  "details": [
+    "credentials loaded for users: alice, bob",
+    "target: https://desktop.lufria.tech",
+    "browser: 156.0.8078.4 (headless: true)",
+    "production RAST 0.18.3 (RAST)"
+  ],
+  "screenshots": [],
+  "failures": [
+    {
+      "id": "prod.login.alice",
+      "what": "t-alice signs in through the real form",
+      "status": "fail",
+      "error": "page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n"
+    },
+    {
+      "id": "00-preflight",
+      "what": "Production reachability, version and native app availability",
+      "status": "fail",
+      "error": "prod.login.alice: page.waitForSelector: Timeout 90000ms exceeded.\nCall log:\n  - waiting for locator('.taskbar') to be visible\n"
+    },
+    {
+      "id": "06-metrics",
+      "what": "Collect session metrics and write the JSON/markdown report",
+      "status": "fail",
+      "error": "Cannot read properties of null (reading 'me')"
+    }
+  ]
+}

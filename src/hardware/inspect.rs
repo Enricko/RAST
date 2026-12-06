@@ -8,18 +8,20 @@
 //! never read.
 
 use std::{
-    ffi::{c_char, c_int, c_void, CStr},
+    ffi::{c_char, c_int, CStr},
     fs, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::V4l2Node;
+use super::{
+    nvml::{symbol, Device, Library, NvmlMemory, NVML_ERROR_LIB_RM_VERSION_MISMATCH, NVML_LIBRARY},
+    V4l2Node,
+};
 
 /// The shape of both answers; raised when they change.
 pub const INSPECT_FORMAT: u32 = 1;
-const NVML_LIBRARY: &CStr = c"libnvidia-ml.so.1";
 
 // --------------------------------------------------------------- NVML
 
@@ -81,12 +83,9 @@ fn cuda_text(version: c_int) -> String {
     format!("{}.{}", version / 1000, (version % 1000) / 10)
 }
 
-const NVML_ERROR_LIB_RM_VERSION_MISMATCH: c_int = 18;
 const NVML_ENCODER_QUERY_H264: c_int = 0;
 const NVML_ENCODER_QUERY_HEVC: c_int = 1;
 const NVML_ENCODER_QUERY_AV1: c_int = 2;
-
-type Device = *mut c_void;
 
 #[repr(C)]
 struct NvmlPciInfo {
@@ -97,48 +96,6 @@ struct NvmlPciInfo {
     pci_device_id: u32,
     pci_sub_system_id: u32,
     bus_id: [c_char; 32],
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct NvmlMemory {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
-/// A library handle that closes on drop.
-struct Library(*mut c_void);
-
-impl Library {
-    fn open(name: &CStr) -> Option<Self> {
-        // SAFETY: `name` is a NUL-terminated string; dlopen has no other input.
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        (!handle.is_null()).then(|| Self(handle))
-    }
-
-    fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
-        // SAFETY: the handle is open and `name` is NUL-terminated.
-        let ptr = unsafe { libc::dlsym(self.0, name.as_ptr()) };
-        (!ptr.is_null()).then_some(ptr)
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from dlopen and is closed once.
-        unsafe { libc::dlclose(self.0) };
-    }
-}
-
-/// Looks a symbol up as a function pointer of type `F`.
-macro_rules! symbol {
-    ($lib:expr, $name:literal, $ty:ty) => {
-        $lib.symbol($name).map(|p| {
-            // SAFETY: NVML documents this exact signature for the symbol.
-            unsafe { std::mem::transmute::<*mut c_void, $ty>(p) }
-        })
-    };
 }
 
 fn text_from(buf: &[c_char]) -> Option<String> {

@@ -133,12 +133,12 @@ keeps it inactive in that case.
 | `src/storage/` | Safe path resolution, quota accounting, recycle bin, streaming file operations, shared-folder ACLs |
 | `src/jobs.rs` | Persistent background job queue with bounded concurrency, progress reporting and cooperative cancellation |
 | `src/events.rs` | In-process broadcast bus for Server-Sent Events (`/api/events`) |
-| `src/monitor/` | One process-wide resource sampler (CPU, memory, disks, network, containers) |
+| `src/monitor/` | One process-wide resource sampler (CPU, memory, disks, network, containers) and its GPU sampler (`gpu.rs`: its own task and cache, merge by PCI address, history, per-role redaction) |
 | `src/docker/` | Worker-socket client, compose validation, deployment metadata |
 | `src/worker/` | Privileged worker: Unix-socket JSON-lines server, whitelisted actions |
 | `src/backup/` | Tar.gz backup archives (`db`, `config`, `users`, `apps` scopes), verification, restore, scheduling/retention |
 | `src/packages/` | App Center: manifest schema and validation (`manifest.rs`), signed catalog fetch/verify with anti-rollback (`catalog.rs`), origin-checked downloads (`net.rs`), safe tar.gz/tar.xz/zip extraction (`archive.rs`), staged install, checks and atomic activation (`install.rs`), the sandbox for version checks (`sandbox.rs`), detection of the runtimes the operating system already has (`system.rs`), the login-shell PATH entry and runtime permissions (`shell.rs`), GitHub release inspection (`github.rs`), host detection, persistence and the `PackageManager` service (jobs, events, audit) |
-| `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), and the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`) |
+| `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`) |
 | `src/update.rs` | GitHub-Release self-update with checksum verification, DB backup, atomic binary replacement and rollback of the binary |
 | `src/audit.rs` | Append-only audit log writer |
 | `src/secrets.rs` | Master key at `<data_dir>/secret.key` and purpose-derived keys (CSRF, app-secret encryption) |
@@ -171,7 +171,9 @@ keeps it inactive in that case.
   cooperative cancellation, stale-job recovery on startup.
 * **Monitor** (`src/monitor/`): one sampler per process (not per browser tab),
   interval `RAST_MONITOR_INTERVAL_SECS`, published on the event bus and kept in
-  a bounded in-memory ring buffer for `/api/monitor/history`.
+  a bounded in-memory ring buffer for `/api/monitor/history`. GPUs have their
+  own task and history (`metric=gpu`); the snapshot copies the cache and does
+  no I/O.
 * **Maintenance timer** (`src/state.rs`): every ~5 minutes prunes expired
   sessions, old audit rows (90 days), finished jobs (30 days), login attempts
   (7 days) and expired sessions; the backup scheduler evaluates due backup
