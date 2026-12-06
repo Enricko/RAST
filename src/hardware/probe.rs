@@ -513,12 +513,17 @@ fn gstreamer_version(stdout: &[u8]) -> Option<String> {
 #[derive(Default)]
 struct GateState {
     running: bool,
+    /// The skip list of the probe that runs (sorted, without repeats).
+    skip: Vec<String>,
     epoch: u64,
     last: Option<Arc<Answer>>,
 }
 
 /// Lets one probe run at a time; a caller that arrives during a probe
-/// waits for it and gets its answer.
+/// with the same skip list waits for it and gets its answer. A caller with
+/// another list waits for the probe to end and runs its own, so a device in
+/// use is never tested for it and a Rescan with nothing in use gets every
+/// result.
 #[derive(Default)]
 struct Gate {
     state: Mutex<GateState>,
@@ -607,9 +612,20 @@ impl Prober {
     /// Runs one probe, or waits for the one that runs and returns its
     /// answer.
     pub fn run(&self) -> Arc<Answer> {
+        self.run_skipping(&[])
+    }
+
+    /// [`Self::run`] without the test encodes of the devices in `skip`
+    /// (PCI addresses and V4L2 node names). The listed devices still show
+    /// in the inventory and the V4L2 query; only their tests are left out.
+    pub fn run_skipping(&self, skip: &[String]) -> Arc<Answer> {
+        let mut skip = skip.to_vec();
+        skip.sort();
+        skip.dedup();
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.running {
+        while state.running {
             let epoch = state.epoch;
+            let same = state.skip == skip;
             while state.running && state.epoch == epoch {
                 state = self
                     .gate
@@ -617,19 +633,22 @@ impl Prober {
                     .wait(state)
                     .unwrap_or_else(|e| e.into_inner());
             }
-            return state
-                .last
-                .clone()
-                .unwrap_or_else(|| Arc::new(Answer::failed("the probe stopped unexpectedly")));
+            if same {
+                return state
+                    .last
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Answer::failed("the probe stopped unexpectedly")));
+            }
         }
         state.running = true;
+        state.skip = skip.clone();
         drop(state);
 
         let mut guard = Running {
             gate: &self.gate,
             answer: None,
         };
-        let answer = Arc::new(self.probe_once());
+        let answer = Arc::new(self.probe_once(&skip));
         guard.answer = Some(answer.clone());
         drop(guard);
         answer
@@ -664,7 +683,7 @@ impl Prober {
         }
     }
 
-    fn probe_once(&self) -> Answer {
+    fn probe_once(&self, skip: &[String]) -> Answer {
         let started = now_ms();
         let began = Instant::now();
         let inv = Inventory::read(&self.root, Memory::default());
@@ -702,7 +721,7 @@ impl Prober {
         merge_v4l2(&mut inv.v4l2, &answer.v4l2);
 
         if tool_ok {
-            answer.video = self.tests(&inv, &mut session);
+            answer.video = self.tests(&inv, &mut session, skip);
         }
         answer.skipped = answer
             .video
@@ -714,6 +733,7 @@ impl Prober {
         tracing::info!(
             units = answer.units,
             skipped = answer.skipped,
+            devices_in_use = skip.len(),
             tests = answer.video.len(),
             ms = began.elapsed().as_millis() as u64,
             "hardware probe finished"
@@ -826,9 +846,9 @@ impl Prober {
         }
     }
 
-    fn tests(&self, inv: &Inventory, session: &mut Session) -> Vec<VideoResult> {
+    fn tests(&self, inv: &Inventory, session: &mut Session, skip: &[String]) -> Vec<VideoResult> {
         let mut results = Vec::new();
-        for test in video::plan(inv) {
+        for test in video::plan_skipping(inv, skip) {
             if let Some((failure, message)) = &test.preset {
                 results.push(video::not_run(&test, *failure, message));
                 continue;
@@ -1182,6 +1202,151 @@ mod tests {
             .unwrap()
             .contains("gstreamer1.0-tools"));
         assert!(answer.video.is_empty() && answer.units == 0);
+    }
+
+    /// Lends a [`Fake`] to a prober and keeps it for the test to read.
+    struct Lent(Arc<Fake>);
+    impl Runner for Lent {
+        fn run(&self, unit: &Unit) -> UnitOutput {
+            self.0.run(unit)
+        }
+    }
+
+    fn lent_prober(case: &str) -> (Prober, Arc<Fake>) {
+        let fake = Arc::new(Fake::new(case));
+        let root = fixture_root(case);
+        let prober = Prober::new(
+            root.clone(),
+            Box::new(Lent(fake.clone())),
+            DevCheck::Fixture(root),
+            Ok(PathBuf::from("/usr/local/bin/rast")),
+        );
+        (prober, fake)
+    }
+
+    #[test]
+    fn skipped_devices_are_left_out_of_the_plan() {
+        // The server of §15.11: an Intel iGPU (VA-API) and an NVIDIA card.
+        let inv = Inventory::read(&fixture_root("nvidia"), Memory::default());
+        let addresses: Vec<String> = inv.gpus.iter().map(|g| g.pci_address.clone()).collect();
+        let full = video::plan(&inv);
+        assert!(full.iter().any(|t| t.api == Api::Vaapi));
+        assert!(full.iter().any(|t| t.api == Api::Nvenc));
+        assert_eq!(video::plan_skipping(&inv, &[]), full);
+        // An entry that names no device changes nothing.
+        let unknown = ["0000:ff:00.0".to_string(), "video99".to_string()];
+        assert_eq!(video::plan_skipping(&inv, &unknown), full);
+
+        for gpu in &inv.gpus {
+            let left = video::plan_skipping(&inv, std::slice::from_ref(&gpu.pci_address));
+            assert!(left
+                .iter()
+                .all(|t| t.pci_address.as_deref() != Some(gpu.pci_address.as_str())));
+            assert!(left.len() < full.len(), "{}", gpu.pci_address);
+            // The CPU's tests always run.
+            assert_eq!(left.iter().filter(|t| t.api == Api::Software).count(), 2);
+        }
+        let none = video::plan_skipping(&inv, &addresses);
+        assert!(none.iter().all(|t| t.api == Api::Software), "{none:?}");
+
+        // V4L2 nodes by name; `cpu` is not a skippable key.
+        let pi = Inventory::read(&fixture_root("rpi-v4l2"), Memory::default());
+        let mut pi_inspected = pi.clone();
+        let answer = Fake::new("rpi-v4l2").probe["v4l2"].clone();
+        let nodes: crate::hardware::inspect::V4l2Answer = serde_json::from_value(answer).unwrap();
+        merge_v4l2(&mut pi_inspected.v4l2, &nodes.nodes);
+        let full = video::plan(&pi_inspected);
+        let node = full
+            .iter()
+            .find(|t| t.api == Api::V4l2)
+            .expect("a V4L2 test")
+            .device
+            .clone();
+        let name = node.trim_start_matches("/dev/").to_string();
+        let left = video::plan_skipping(&pi_inspected, std::slice::from_ref(&name));
+        assert!(left.iter().all(|t| t.device != node));
+        assert!(left.iter().any(|t| t.api == Api::V4l2));
+        let left = video::plan_skipping(&pi_inspected, &["cpu".to_string()]);
+        assert_eq!(left, full);
+    }
+
+    #[test]
+    fn a_skipping_probe_runs_no_test_on_the_listed_device() {
+        let inv = Inventory::read(&fixture_root("nvidia"), Memory::default());
+        let va = inv
+            .gpus
+            .iter()
+            .find(|g| g.driver.as_deref() != Some("nvidia"))
+            .expect("the iGPU")
+            .pci_address
+            .clone();
+        let (prober, fake) = lent_prober("nvidia");
+        let answer = prober.run_skipping(std::slice::from_ref(&va));
+        assert_eq!(answer.state, "done");
+        assert!(answer
+            .video
+            .iter()
+            .all(|v| v.pci_address.as_deref() != Some(va.as_str())));
+        assert!(answer.video.iter().any(|v| v.api == Api::Nvenc));
+        assert!(answer
+            .video
+            .iter()
+            .any(|v| v.api == Api::Software && v.confirmed));
+        let seen = fake.seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().all(|k| !k.starts_with("vaapi ")),
+            "no VA-API unit ran: {seen:?}"
+        );
+        // The answer's unit count is what ran: fewer than the full probe.
+        let (full, full_fake) = lent_prober("nvidia");
+        let all = full.run();
+        assert!(all.units > answer.units);
+        assert!(full_fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.starts_with("vaapi ")));
+    }
+
+    #[test]
+    fn a_probe_with_another_skip_list_does_not_join() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gated = Arc::new(Gated {
+            inner: Fake::new("no-gpu"),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let root = fixture_root("no-gpu");
+        let prober = Arc::new(Prober::new(
+            root.clone(),
+            Box::new(Shared(gated.clone())),
+            DevCheck::Fixture(root),
+            Ok(PathBuf::from("/usr/local/bin/rast")),
+        ));
+        let first = {
+            let p = prober.clone();
+            std::thread::spawn(move || p.run())
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("first probe started");
+        let same = {
+            let p = prober.clone();
+            std::thread::spawn(move || p.run_skipping(&[]))
+        };
+        let other = {
+            let p = prober.clone();
+            std::thread::spawn(move || p.run_skipping(&["video11".to_string()]))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        release_tx.send(()).unwrap();
+        let a = first.join().unwrap();
+        let b = same.join().unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "the same list joins");
+        let c = other.join().unwrap();
+        assert!(!Arc::ptr_eq(&a, &c), "another list runs its own probe");
     }
 
     #[test]

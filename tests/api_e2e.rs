@@ -8394,6 +8394,58 @@ async fn host_api_12_lists_granted_devices_only() {
 }
 
 #[tokio::test]
+async fn a_rescan_beside_a_lease_audits_the_devices_it_skips() {
+    // No helper at this address: the scan ends at once, after the request
+    // named the leased device.
+    std::env::set_var(
+        "RAST_TERMINAL_SOCKET",
+        "/nonexistent/rast-terminal-test.sock",
+    );
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let admin_id = server.user_id("admin").await;
+    let (agent, _mail) = two_hardware_apps(&server).await;
+    let address = seed_hardware(&server);
+    grant_device(&server, &agent, &address).await;
+    let (status, body) = lease_for(&server, &agent, admin_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/hardware/rescan",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for _ in 0..100 {
+        let (_, _, body) = server
+            .request("GET", "/api/hardware", None, admin.headers())
+            .await;
+        if body["scanning"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM audit_logs WHERE action = 'hardware.rescan'")
+            .fetch_one(&server.state.db)
+            .await
+            .expect("hardware.rescan is audited");
+    assert_eq!(
+        detail,
+        format!("started a scan, skipping devices in use: {address}")
+    );
+    // The lease is still there.
+    let (_, mine) = host_call(&server, &agent, "GET", "/v1/hardware/leases", None).await;
+    assert_eq!(mine["leases"].as_array().map(Vec::len), Some(1), "{mine}");
+}
+
+#[tokio::test]
 async fn a_lease_needs_a_grant_and_the_request_is_strict() {
     let server = TestServer::start().await;
     server

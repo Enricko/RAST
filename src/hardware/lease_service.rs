@@ -742,6 +742,10 @@ mod tests {
     }
 
     async fn rig(case: &str) -> Rig {
+        rig_with(case, None).await
+    }
+
+    async fn rig_with(case: &str, client: Option<crate::terminal::TerminalClient>) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = crate::db::connect(&dir.path().join("rast.db"), 1)
             .await
@@ -766,7 +770,7 @@ mod tests {
                 total_bytes: 8 << 30,
                 swap_total_bytes: 0,
             }),
-            None,
+            client,
         ));
         let inventory = Inventory::read(
             &fixture_root(case),
@@ -1103,6 +1107,7 @@ mod tests {
                     "h264",
                     "vah264enc"
                 )])),
+                partial: false,
             })
             .await;
         rig.hardware.adopt_cached_probe().await;
@@ -1110,6 +1115,255 @@ mod tests {
             .lease(&holder("browser", 1, 10), &request())
             .await
             .expect("served from the cached probe");
+    }
+
+    /// The helper's answer for a probe of the Intel fixture: its GPU (a row
+    /// that differs from the seeded one) and the CPU.
+    fn helper_rows(address: &str) -> serde_json::Value {
+        let mut gpu = row(
+            "/dev/dri/renderD128",
+            Some(address),
+            "vaapi",
+            "h264",
+            "vah264lpenc",
+        );
+        gpu["ms"] = json!(111);
+        let mut cpu = row("cpu", None, "software", "h264", "x264enc");
+        cpu["ms"] = json!(222);
+        json!([gpu, cpu])
+    }
+
+    async fn leased_gpu(rig: &Rig) {
+        allow(rig, "browser", &rig.address).await;
+        rig.hardware
+            .lease(&holder("browser", 1, 10), &request())
+            .await
+            .expect("lease");
+    }
+
+    async fn wait_for_scan(hardware: &Hardware) {
+        for _ in 0..200 {
+            if !hardware.lock().scanning {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the scan did not end");
+    }
+
+    #[tokio::test]
+    async fn rescan_skips_leased_devices() {
+        use crate::hardware::{tests::FakeHelper, Rescan};
+        let address = Inventory::read(&fixture_root("intel-igpu"), Memory::default()).gpus[0]
+            .pci_address
+            .clone();
+        let helper = FakeHelper::start_with(
+            Some(crate::terminal::HARDWARE_VERSION),
+            true,
+            json!({
+                "ok": true, "format": super::super::PROBE_FORMAT, "state": "done",
+                "message": null, "startedAt": 1000, "finishedAt": 2000,
+                "tools": {"gstreamer": "1.28.2"}, "nvml": null, "v4l2": [],
+                "video": helper_rows(&address), "units": 3, "skipped": 0
+            }),
+        );
+        let rig = rig_with("intel-igpu", Some(helper.client())).await;
+        leased_gpu(&rig).await;
+        let lease = rig.hardware.leases().all()[0].clone();
+
+        let started = rig.hardware.rescan().await;
+        assert_eq!(
+            started,
+            Ok(Rescan::Started {
+                skipped: vec![address.clone()]
+            })
+        );
+        // While the probe runs, the report names the devices it leaves out.
+        for _ in 0..100 {
+            if helper.probes() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let report = rig.hardware.report().await;
+        assert_eq!(report["scanning"], true);
+        assert_eq!(report["probe"]["skipping"], json!([address]));
+        helper.hold.as_ref().unwrap().notify_one();
+        wait_for_scan(&rig.hardware).await;
+
+        // The helper heard the list.
+        assert_eq!(
+            helper.actions.lock().unwrap().clone(),
+            vec![json!({"do": "probe", "skip": [address]})]
+        );
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["state"], "done");
+        assert_eq!(report["probe"]["skipping"], json!([]));
+        assert_eq!(report["probe"]["kept"], 1);
+        assert_eq!(report["probe"]["tests"], 2);
+        let video = report["video"].as_array().unwrap();
+        let gpu = video.iter().find(|v| v["api"] == "vaapi").unwrap();
+        // The earlier row, not the helper's: marked kept.
+        assert_eq!(gpu["kept"], true);
+        assert_eq!(gpu["element"], "vah264enc");
+        assert_eq!(gpu["ms"], 600);
+        // The other devices are the new results, with no `kept` field.
+        let cpu = video.iter().find(|v| v["api"] == "software").unwrap();
+        assert_eq!(cpu["ms"], 222);
+        assert!(cpu.get("kept").is_none(), "{cpu}");
+        // The lease stays; the sweep that follows the scan keeps it.
+        assert_eq!(rig.hardware.leases().all(), vec![lease]);
+
+        // The stored probe is partial; a stored one that fits is adopted for
+        // leases but the next start's unforced scan probes in full.
+        let stored = rig.hardware.stored().await.unwrap();
+        assert!(stored.partial);
+        assert_eq!(stored.probe.video.iter().filter(|v| v.kept).count(), 1);
+        assert!(rig.hardware.leases().all().len() == 1);
+
+        // A second Rescan keeps the kept row again, from the probe it holds.
+        helper.hold.as_ref().unwrap().notify_one();
+        let _ = rig.hardware.rescan().await;
+        for _ in 0..100 {
+            if helper.probes() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        helper.hold.as_ref().unwrap().notify_one();
+        wait_for_scan(&rig.hardware).await;
+        let report = rig.hardware.report().await;
+        assert_eq!(report["probe"]["kept"], 1);
+        assert_eq!(rig.hardware.leases().all().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cpu_lease_alone_skips_nothing() {
+        use crate::hardware::{tests::FakeHelper, Rescan};
+        // Even a helper that takes no skip list is asked as before.
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_PROBE_SINCE), false);
+        let rig = rig_with("intel-igpu", Some(helper.client())).await;
+        allow(&rig, "browser", "cpu").await;
+        // The GPU is not granted, so the lease lands on the CPU.
+        let lease = rig
+            .hardware
+            .lease(&holder("browser", 1, 10), &request())
+            .await
+            .expect("lease");
+        assert_eq!(lease.device_key, "cpu");
+        assert_eq!(
+            rig.hardware.rescan().await,
+            Ok(Rescan::Started { skipped: vec![] })
+        );
+        wait_for_scan(&rig.hardware).await;
+        assert_eq!(
+            helper.actions.lock().unwrap().clone(),
+            vec![json!({"do": "probe"})]
+        );
+        assert_eq!(rig.hardware.report().await["probe"]["kept"], 0);
+    }
+
+    #[tokio::test]
+    async fn rescan_with_leases_and_an_old_helper_is_refused() {
+        use crate::hardware::{tests::FakeHelper, InUse};
+        for version in [
+            crate::terminal::HARDWARE_PROBE_SINCE,
+            crate::terminal::HARDWARE_METRICS_SINCE,
+        ] {
+            const {
+                assert!(
+                    crate::terminal::HARDWARE_METRICS_SINCE
+                        < crate::terminal::HARDWARE_PROBE_SKIP_SINCE
+                )
+            };
+            let helper = FakeHelper::start(Some(version), false);
+            let rig = rig_with("intel-igpu", Some(helper.client())).await;
+            leased_gpu(&rig).await;
+            let refused = rig.hardware.rescan().await;
+            assert_eq!(
+                refused,
+                Err(InUse {
+                    message: "1 encoder is in use. Restart rast-terminal.service to rescan \
+                              around it, or end it first"
+                        .into()
+                })
+            );
+            // Nothing started, nothing was sent, the lease stays.
+            assert!(!rig.hardware.lock().scanning);
+            assert_eq!(helper.probes(), 0);
+            assert_eq!(rig.hardware.leases().all().len(), 1);
+            assert_eq!(rig.hardware.report().await["probe"]["state"], "done");
+
+            // A start scan with the same leases keeps the earlier results
+            // and sends no probe either.
+            assert!(rig.hardware.scan(true).await);
+            assert_eq!(helper.probes(), 0);
+            let report = rig.hardware.report().await;
+            assert_eq!(report["probe"]["state"], "done");
+            assert_eq!(report["video"].as_array().unwrap().len(), 2);
+            assert_eq!(rig.hardware.leases().all().len(), 1);
+
+            // With the lease ended, Rescan is as before: no skip field.
+            let lease = rig.hardware.leases().all()[0].clone();
+            rig.hardware
+                .leases()
+                .end_lease(&lease.id, EndReason::EndedByAdmin);
+            assert!(rig.hardware.rescan().await.is_ok());
+            wait_for_scan(&rig.hardware).await;
+            assert_eq!(
+                helper.actions.lock().unwrap().clone(),
+                vec![json!({"do": "probe"})]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_probe_runs_fully_at_the_next_start() {
+        use crate::hardware::{tests::FakeHelper, Stored};
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
+        let rig = rig_with("intel-igpu", Some(helper.client())).await;
+        let fingerprint = rig
+            .hardware
+            .lock()
+            .inventory
+            .clone()
+            .unwrap()
+            .fingerprint
+            .clone();
+        let mut partial = answer(json!([row(
+            "/dev/dri/renderD128",
+            Some(&rig.address),
+            "vaapi",
+            "h264",
+            "vah264enc"
+        )]));
+        partial.video[0].kept = true;
+        rig.hardware
+            .store(Stored {
+                fingerprint,
+                probe: partial,
+                partial: true,
+            })
+            .await;
+        rig.hardware.lock().probe = crate::hardware::ProbeView::waiting();
+        // The start adopts it, so leases are served at once ...
+        rig.hardware.adopt_cached_probe().await;
+        assert!(!rig.hardware.pending());
+        // ... and the unforced scan still asks the helper.
+        assert!(rig.hardware.scan(false).await);
+        assert_eq!(helper.probes(), 1);
+        assert!(!rig.hardware.stored().await.unwrap().partial);
+        assert_eq!(rig.hardware.report().await["probe"]["kept"], 0);
+    }
+
+    #[test]
+    fn stored_probes_without_the_flag_are_full() {
+        let raw = json!({
+            "fingerprint": "f",
+            "probe": answer(json!([])),
+        });
+        let stored: crate::hardware::Stored = serde_json::from_value(raw).unwrap();
+        assert!(!stored.partial);
     }
 
     #[tokio::test]

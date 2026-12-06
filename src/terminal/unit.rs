@@ -172,8 +172,12 @@ fn describe_status(status: &serde_json::Value) -> String {
         } else {
             format!("Server folders after `sudo systemctl restart {UNIT}`")
         },
-        if serves("hardware", super::HARDWARE_METRICS_SINCE) {
-            "confirms video codecs, reads GPU load".to_string()
+        if serves("hardware", super::HARDWARE_PROBE_SKIP_SINCE) {
+            "confirms video codecs, reads GPU load, rescans around devices in use".to_string()
+        } else if serves("hardware", super::HARDWARE_METRICS_SINCE) {
+            format!(
+                "confirms video codecs, reads GPU load, rescans around devices in use after `sudo systemctl restart {UNIT}`"
+            )
         } else if serves("hardware", super::HARDWARE_PROBE_SINCE) {
             format!("confirms video codecs, GPU load after `sudo systemctl restart {UNIT}`")
         } else {
@@ -242,7 +246,18 @@ mod tests {
             line.contains("confirms video codecs, reads GPU load"),
             "{line}"
         );
-        assert!(!line.contains("restart rast-terminal.service` "), "{line}");
+        // A helper at 2 reads load; the skip list needs the restart.
+        assert!(
+            line.contains(
+                "rescans around devices in use after `sudo systemctl restart rast-terminal.service`"
+            ),
+            "{line}"
+        );
+        let line = describe_status(&status(super::super::HARDWARE_PROBE_SKIP_SINCE));
+        assert!(
+            line.contains("reads GPU load, rescans around devices in use,"),
+            "{line}"
+        );
         // A newer helper than this binary knows reads it too.
         let line = describe_status(&status(super::super::HARDWARE_VERSION + 1));
         assert!(line.contains("reads GPU load"), "{line}");

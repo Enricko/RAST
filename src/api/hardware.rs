@@ -19,6 +19,7 @@ use crate::{
         grants::{self, valid_device_key},
         lease_service::AdminDevice,
         leases::{EndReason, Lease},
+        Rescan,
     },
     state::AppState,
 };
@@ -50,10 +51,25 @@ async fn get_hardware(State(state): State<AppState>, _admin: AdminUser) -> Json<
 }
 
 /// POST /api/hardware/rescan: starts a scan that ignores the stored probe
-/// (unless one runs) and answers the report with `scanning: true`. The
-/// protected router's middleware checks the CSRF token.
-async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -> Json<Value> {
-    let started = state.hardware.rescan();
+/// (unless one runs) and answers the report with `scanning: true`. Devices
+/// with leases are left out and keep their earlier results; a helper that
+/// cannot do that answers 409 `in_use`. The protected router's middleware
+/// checks the CSRF token.
+async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -> Response {
+    let outcome = match state.hardware.rescan().await {
+        Ok(outcome) => outcome,
+        Err(in_use) => return fail(StatusCode::CONFLICT, "in_use", &in_use.message),
+    };
+    let detail = match outcome {
+        Rescan::Joined => "joined a running scan".to_string(),
+        Rescan::Started { skipped } if skipped.is_empty() => "started a scan".to_string(),
+        Rescan::Started { skipped } => {
+            format!(
+                "started a scan, skipping devices in use: {}",
+                skipped.join(", ")
+            )
+        }
+    };
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -61,15 +77,11 @@ async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -
             .actor(&admin.0)
             .ip(ip.as_string())
             .object("hardware", "server")
-            .detail(if started {
-                "started a scan"
-            } else {
-                "joined a running scan"
-            })
+            .detail(&detail)
             .success(),
     )
     .await;
-    Json(state.hardware.report().await)
+    Json(state.hardware.report().await).into_response()
 }
 
 /// An error answer in RAST's shape with a code of this API's own.

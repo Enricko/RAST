@@ -838,6 +838,7 @@ mod tests {
                     hint: None,
                     ms: None,
                     bytes: None,
+                    kept: false,
                 });
                 break;
             }
