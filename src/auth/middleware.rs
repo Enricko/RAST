@@ -155,8 +155,7 @@ pub async fn require_auth(
     // Server-wide mandatory 2FA policy: block all non-enrollment endpoints
     // (including Terminal, Files, Docker, Backups, etc.) until the account
     // finishes setting up an authenticator app.
-    if crate::auth::totp::is_required_for(&state.db, user.role).await
-        && !crate::auth::totp::is_enabled(&state.db, user.id).await?
+    if crate::auth::totp::enrollment_pending(&state.db, user.role, user.id).await?
         && !allowed_during_forced_2fa_setup(req.uri().path())
     {
         return Err(AppError::Forbidden(

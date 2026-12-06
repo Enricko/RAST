@@ -214,6 +214,13 @@ impl App {
         };
         self.socket_opened.store(false, Ordering::SeqCst);
     }
+    /// Tests: the app's server runs under `pid`.
+    #[doc(hidden)]
+    pub fn set_running_for_tests(&self, pid: u32) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        status.state = "running".into();
+        status.pid = Some(pid);
+    }
     #[cfg(test)]
     fn set_state_for_tests(&self, state: &str) {
         self.status.lock().unwrap().state = state.into();
@@ -296,6 +303,15 @@ impl AppHost {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Tests: drops an app, as a sync that no longer wants it does.
+    #[doc(hidden)]
+    pub fn remove_for_tests(&self, app_id: &str) {
+        self.apps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(app_id);
     }
 
     /// Run `app` as if installed (no server started): for tests.

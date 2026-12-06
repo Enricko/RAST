@@ -78,6 +78,17 @@ pub async fn is_required_for(pool: &SqlitePool, role: crate::auth::Role) -> bool
     enforcement_policy(pool).await.applies_to(role)
 }
 
+/// Whether server policy requires `role` to have 2FA and the account has
+/// not finished enrolling: the state in which only enrollment endpoints are
+/// open (`require_auth`), and open WebSockets close.
+pub async fn enrollment_pending(
+    pool: &SqlitePool,
+    role: crate::auth::Role,
+    user_id: i64,
+) -> AppResult<bool> {
+    Ok(is_required_for(pool, role).await && !is_enabled(pool, user_id).await?)
+}
+
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// RFC 4648 Base32 encode (uppercase, no padding) for authenticator apps.

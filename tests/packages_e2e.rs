@@ -1446,3 +1446,109 @@ async fn uninstall_removes_the_apps_hardware_grants() {
     }
     assert!(grants_event, "hardware.grants is published");
 }
+
+/// Records `hwapp` `version` (an app package whose app is `mail`) as installed.
+async fn install_hardware_app(server: &Server, version_text: &str) {
+    let mut raw = version(version_text, None);
+    raw["id"] = "hwapp".into();
+    raw["type"] = "app".into();
+    raw["name"] = "Hardware App".into();
+    raw.as_object_mut().unwrap().remove("runtime");
+    raw["app"] = json!({
+        "id": "mail",
+        "window": {"entry": "index.js", "sdk": 1},
+        "server": {"executable": "bin/hwapp", "hostApi": 1, "apiPrefix": "/api/hwapp", "eventPrefix": "hwapp."}
+    });
+    let m = manifest::parse(&serde_json::to_vec(&raw).unwrap()).expect("app manifest");
+    let root = server
+        .state
+        .packages
+        .layout
+        .version_dir("hwapp", version_text);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let target = server.state.packages.host.target.clone();
+    store::record_install(
+        &server.state.db,
+        store::NewVersion {
+            manifest: &m,
+            source: "official",
+            source_repo: None,
+            target: &target,
+            artifact_url: &m.artifacts[0].url,
+            artifact_sha256: &m.artifacts[0].sha256,
+            release_tag: None,
+            install_path: &root.display().to_string(),
+            size_bytes: 10,
+            check_output: "",
+            installed_by: "admin",
+            installed_at: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Removing the last version of an app package takes its hardware grants
+/// back as an uninstall does; removing another version keeps them.
+#[tokio::test]
+async fn removing_the_last_version_removes_the_apps_hardware_grants() {
+    let server = Server::start().await;
+    let admin = server.login("admin", Role::Admin).await;
+    install_hardware_app(&server, "1.0.0").await;
+    install_hardware_app(&server, "2.0.0").await;
+    let db = &server.state.db;
+    rast::hardware::grants::allow(db, "mail", "hwapp", "cpu", None)
+        .await
+        .unwrap();
+    let mut events = server.state.events.subscribe();
+
+    let (status, body) = server
+        .request(
+            "DELETE",
+            "/api/packages/hwapp/versions/2.0.0?confirm=2.0.0",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        rast::hardware::grants::devices_for(db, "mail", "hwapp")
+            .await
+            .unwrap(),
+        ["cpu"],
+        "another version is left"
+    );
+
+    let (status, body) = server
+        .request(
+            "DELETE",
+            "/api/packages/hwapp/versions/1.0.0?confirm=1.0.0",
+            None,
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(rast::hardware::grants::devices_for(db, "mail", "hwapp")
+        .await
+        .unwrap()
+        .is_empty());
+    let revoke: Vec<(String, String)> = sqlx::query_as(
+        "SELECT username, object_id FROM audit_logs WHERE action = 'hardware.revoke'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(revoke, [("admin".to_string(), "mail".to_string())]);
+    let mut grants_event = false;
+    while let Ok(event) = events.try_recv() {
+        grants_event |= event.kind == "hardware.grants" && event.data["appId"] == "mail";
+    }
+    assert!(grants_event, "hardware.grants is published");
+
+    // A reinstall starts with none.
+    install_hardware_app(&server, "1.0.0").await;
+    assert!(rast::hardware::grants::devices_for(db, "mail", "hwapp")
+        .await
+        .unwrap()
+        .is_empty());
+}

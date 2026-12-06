@@ -4,7 +4,7 @@
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
 //! | GET | `/v1/hardware` | `{granted, kinds, limits, probe, devices}`: the devices an administrator allowed this app to use, with vendor-level labels (no PCI address, node path or driver version), what each encodes and its free slots |
-//! | POST | `/v1/hardware/leases` | `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, kind, userId, api, codec, element, device, width, height, fps, slots, startedAt}`; 400 `bad_request` and `unsupported_kind`, 403 `not_granted` and `no_access`, 404 `unknown_user`, 409 `no_encoder`, `full` and `too_many_leases`, 503 `hardware_pending` |
+//! | POST | `/v1/hardware/leases` | `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, kind, userId, api, codec, element, device, width, height, fps, slots, startedAt}`; 400 `bad_request` and `unsupported_kind`, 403 `not_granted` and `no_access`, 404 `unknown_user`, 409 `no_encoder`, `full` and `too_many_leases`, 503 `hardware_pending` and `unavailable` (the app's server has no running process yet) |
 //! | GET | `/v1/hardware/leases?since&waitSecs` | `{revision, leases, ended}`: this app's leases and those RAST ended in the last ten minutes; with `since` at the current revision the answer waits up to `waitSecs` (0-60) for a change |
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | `{ended: true}`, `{ended: false, reason}` for a lease RAST ended already, or 404 `unknown_lease` |
 //!
@@ -27,7 +27,6 @@ use serde_json::{json, Value};
 
 use super::{host_api, App};
 use crate::{
-    access,
     error::AppError,
     hardware::{
         broker::{DeviceKind, DeviceView, Refusal, Request, MAX_FPS, MAX_SIDE},
@@ -256,9 +255,11 @@ async fn start_lease(
         }
         Err(e) => return e.into_response(),
     };
-    match access::app_access(&state.db, &user, &app.app_id).await {
-        Ok(grant) if grant.allowed => {}
-        Ok(_) | Err(AppError::BadRequest(_)) => {
+    // The same rule as every other route that acts for an account: the app's
+    // window may be admin-only, and the account needs the app.
+    match super::proxy::may_open(&state, &user, &app).await {
+        Ok(true) => {}
+        Ok(false) | Err(AppError::BadRequest(_)) => {
             return refused(
                 &state,
                 &app,
@@ -272,10 +273,23 @@ async fn start_lease(
         Err(e) => return e.into_response(),
     }
 
+    // Every lease belongs to one running server process.
+    let status = app.status();
+    let server_pid = match (status.state.as_str(), status.pid) {
+        ("running", Some(pid)) if pid > 0 => pid,
+        _ => {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the app's server is starting",
+            )
+        }
+    };
+
     let holder = Holder {
         app_id: app.app_id.clone(),
         package_id: app.package_id.clone(),
-        server_pid: app.status().pid.unwrap_or(0),
+        server_pid,
         user_id: user.id,
     };
     match state.hardware.lease(&holder, &request).await {

@@ -2331,6 +2331,10 @@ impl PackageManager {
             .iter()
             .find(|v| v.version == version)
             .map(|v| v.manifest.clone());
+        let app_ids: Vec<String> = manifest
+            .iter()
+            .filter_map(|m| m.app.as_ref().map(|a| a.id.clone()))
+            .collect();
         let layout = self.layout.clone();
         let bin = layout.shim_dir(row.source == "official");
         let (pid, ver) = (id.to_string(), version.to_string());
@@ -2345,7 +2349,7 @@ impl PackageManager {
         .await
         .map_err(|e| AppError::internal(format!("remove task failed: {e}")))?
         .map_err(AppError::internal)?;
-        store::delete_version(&self.db, id, version).await?;
+        let package_gone = store::delete_version(&self.db, id, version).await?;
         audit::record_with_events(
             &self.db,
             &self.events,
@@ -2360,11 +2364,26 @@ impl PackageManager {
                 )),
         )
         .await;
+        if package_gone {
+            self.package_removed(user, &app_ids).await;
+        }
         self.events.publish(
             "package.changed",
             json!({"packageId": id, "version": version, "reason": "removed"}),
         );
         Ok(())
+    }
+
+    /// No version of a package is left (`uninstall`, or `remove_version` for
+    /// its last one): the grants and leases of its apps end with it, so a
+    /// reinstall starts with none (`docs/BROWSER-DESIGN.md` §17.7). The
+    /// activity log names the account that removed it.
+    async fn package_removed(&self, user: &AuthUser, app_ids: &[String]) {
+        if let Some(hardware) = self.hardware.get() {
+            for app_id in app_ids {
+                hardware.revoke_app(app_id, user).await;
+            }
+        }
     }
 
     /// Remove every installed version of a package and its commands. The
@@ -2483,13 +2502,7 @@ impl PackageManager {
             )),
         )
         .await;
-        // No version is left: grants and leases of its apps end with it, so a
-        // reinstall starts with none (`docs/BROWSER-DESIGN.md` §17.7).
-        if let Some(hardware) = self.hardware.get() {
-            for app_id in &app_ids {
-                hardware.revoke_app(app_id, user).await;
-            }
-        }
+        self.package_removed(user, &app_ids).await;
         self.events.publish(
             "package.changed",
             json!({"packageId": id, "reason": "uninstalled"}),

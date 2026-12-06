@@ -21,9 +21,12 @@
 //!    flight each way), pings both sides every 30 s and closes after 90 s
 //!    without an answer;
 //! 4. every 60 s, and at once on `session.changed`, `user.changed`,
-//!    `access.changed` and `package.changed`, the session and the account's
-//!    access to the app are checked: 4401 (session gone) or 4403 (access
-//!    lost), toward the page and the app alike.
+//!    `access.changed`, `package.changed` and `app.server`, the session and
+//!    the account's access to the app are checked: 4401 (session gone) or
+//!    4403 (access lost, or the account's role, name or display name no
+//!    longer match what the app was told, or a password change or 2FA
+//!    enrollment is pending), toward the page and the app alike; 1011 when
+//!    a sync replaced the app.
 //!
 //! Messages, addresses and query strings are never logged.
 
@@ -49,7 +52,11 @@ use axum::{
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::{net::UnixStream, sync::mpsc, task::JoinSet};
+use tokio::{
+    net::UnixStream,
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+};
 use tokio_tungstenite::{
     client_async_with_config,
     tungstenite::{
@@ -79,6 +86,21 @@ const FROM_PAGE_MAX: usize = 1024 * 1024;
 const FROM_APP_MAX: usize = 8 * 1024 * 1024;
 /// Messages in flight in each direction.
 const IN_FLIGHT: usize = 16;
+/// Bytes in flight (queued or being written) in each direction of a socket,
+/// and across all the sockets of an app, both directions together. A
+/// reader takes a message's length from both before it forwards the
+/// message and reads the next one; the writer gives it back after the
+/// message is written. A page that stops reading therefore holds the app's
+/// sends back (and a socket cannot take more than its share).
+///
+/// What an app's sockets hold, at most: the app budget, 64 MiB, plus one
+/// message per direction waiting for budget on each of the [`PER_APP`] = 64
+/// sockets, 64 × (1 MiB from the page + 8 MiB from the app) = 576 MiB;
+/// 640 MiB together, below rast.service's MemoryMax of 1 GiB. The second
+/// part is reached only when every socket waits at once; with room in the
+/// budgets, a socket holds what is in flight (at most 16 messages, 32 MiB).
+const SOCKET_BYTES: usize = 16 * 1024 * 1024;
+const APP_BYTES: usize = 64 * 1024 * 1024;
 /// Both sides are pinged this often (Cloudflare Tunnel closes idle sockets)
 /// and closed after [`DEAD_AFTER`] without a frame.
 const PING_EVERY: Duration = Duration::from_secs(30);
@@ -97,6 +119,9 @@ const RECHECK_KINDS: &[&str] = &[
     "user.changed",
     "access.changed",
     "package.changed",
+    // An app's server changed state: after a sync replaced the `App`, the
+    // old one stops and publishes this, so the socket ends at once.
+    super::SERVER_EVENT,
 ];
 
 const SESSION_ENDED: (u16, &str) = (4401, "session ended");
@@ -116,9 +141,19 @@ fn start_timeout() -> Duration {
 // ---- socket counts ----------------------------------------------------------
 
 /// The WebSockets an app has open through the pass-through.
-#[derive(Default)]
 pub struct Sockets {
     counts: Mutex<Counts>,
+    /// What is left of the app's byte budget ([`APP_BYTES`]).
+    bytes: Arc<Semaphore>,
+}
+
+impl Default for Sockets {
+    fn default() -> Self {
+        Self {
+            counts: Mutex::default(),
+            bytes: Arc::new(Semaphore::new(APP_BYTES)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -426,11 +461,15 @@ async fn connect_app(ctx: &Ctx) -> Result<WebSocketStream<UnixStream>, ()> {
         .map_err(|_| ())
 }
 
-/// The session is still valid and the account still opens the app: `None`,
-/// or the close code and reason. A database error ends nothing.
+/// The session is still valid and the account still opens the app as the
+/// person the app was told about: `None`, or the close code and reason. The
+/// app holds the identity sent at the upgrade (name, display name, role), so
+/// a change to any of them ends the socket too, as does a pending password
+/// change or 2FA enrollment (`require_auth` refuses those accounts every
+/// other route). A database error ends nothing.
 async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
-    let row = sqlx::query_as::<_, (String, String, String, i64)>(
-        "SELECT u.username, u.display_name, u.role, u.quota_bytes
+    let row = sqlx::query_as::<_, (String, String, String, i64, i64)>(
+        "SELECT u.username, u.display_name, u.role, u.quota_bytes, u.must_change_password
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
            AND u.active = 1",
@@ -440,12 +479,11 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
     .bind(db::now_ms())
     .fetch_optional(&ctx.state.db)
     .await;
-    let (username, display_name, role, quota_bytes) = match row {
+    let (username, display_name, role, quota_bytes, must_change) = match row {
         Ok(Some(row)) => row,
         Ok(None) => return Some(SESSION_ENDED),
         Err(_) => return None,
     };
-    // The role may have changed since the socket opened.
     let current = AuthUser {
         id: ctx.user.id,
         username,
@@ -453,8 +491,20 @@ async fn check(ctx: &Ctx) -> Option<(u16, &'static str)> {
         role: Role::parse(&role).unwrap_or(Role::User),
         session_id: ctx.user.session_id.clone(),
         quota_bytes,
-        must_change_password: ctx.user.must_change_password,
+        must_change_password: must_change != 0,
     };
+    if current.username != ctx.user.username
+        || current.display_name != ctx.user.display_name
+        || current.role != ctx.user.role
+        || current.must_change_password
+    {
+        return Some(ACCESS_LOST);
+    }
+    match crate::auth::totp::enrollment_pending(&ctx.state.db, current.role, current.id).await {
+        Ok(true) => return Some(ACCESS_LOST),
+        Ok(false) => {}
+        Err(_) => return None,
+    }
     if let Ok(false) = proxy::may_open(&ctx.state, &current, &ctx.app).await {
         return Some(ACCESS_LOST);
     }
@@ -482,6 +532,30 @@ enum Out {
     Binary(Bytes),
     Ping,
     Close(Close),
+}
+
+impl Out {
+    /// Bytes a message holds in the budgets.
+    fn len(&self) -> usize {
+        match self {
+            Out::Text(bytes) | Out::Binary(bytes) => bytes.len(),
+            Out::Ping | Out::Close(_) => 0,
+        }
+    }
+}
+
+/// What a data queue holds: the message and the byte budget it takes
+/// (given back when the writer is done with it, or the queue is dropped).
+struct Queued {
+    out: Out,
+    _held: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+}
+
+impl Queued {
+    /// A frame that takes no budget.
+    fn free(out: Out) -> Self {
+        Self { out, _held: None }
+    }
 }
 
 /// What a side's reader saw.
@@ -570,13 +644,35 @@ fn to_app(out: Out) -> AppMessage {
     }
 }
 
-/// Reads one side until it ends. Messages go to the other side's queue (a
-/// full queue holds the reading back, which slows the sender). A close frame
-/// is reported, then reading goes on so the library can answer it.
+/// Takes `bytes` from the socket's budget and the app's, in that order.
+async fn take_bytes(
+    socket: &Arc<Semaphore>,
+    app: &Arc<Semaphore>,
+    bytes: usize,
+) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    // A message is at most 8 MiB, below both budgets.
+    let bytes = u32::try_from(bytes).ok()?;
+    let mine = socket.clone().acquire_many_owned(bytes).await.ok()?;
+    let theirs = app.clone().acquire_many_owned(bytes).await.ok()?;
+    Some((mine, theirs))
+}
+
+/// Where a reader's messages go: the other side's queue, and the byte
+/// budgets (the socket's, then the app's) they are taken from.
+struct Lane {
+    queue: mpsc::Sender<Queued>,
+    socket: Arc<Semaphore>,
+    app: Arc<Semaphore>,
+}
+
+/// Reads one side until it ends. Messages go to the other side's queue once
+/// the byte budgets have room for them (a full queue or budget holds the
+/// reading back, which slows the sender). A close frame is reported, then
+/// reading goes on so the library can answer it.
 async fn read_side<S, M, E>(
     mut stream: S,
     side: Side,
-    to: mpsc::Sender<Out>,
+    to: Lane,
     notes: mpsc::UnboundedSender<Note>,
     seen: Arc<AtomicU64>,
     since: Instant,
@@ -595,7 +691,11 @@ async fn read_side<S, M, E>(
         match convert(item) {
             In::Alive => {}
             In::Data(out) => {
-                if forwarding && to.send(out).await.is_err() {
+                if !forwarding {
+                    continue;
+                }
+                let held = take_bytes(&to.socket, &to.app, out.len()).await;
+                if held.is_none() || to.queue.send(Queued { out, _held: held }).await.is_err() {
                     forwarding = false;
                     if !noted {
                         noted = true;
@@ -622,27 +722,30 @@ async fn read_side<S, M, E>(
     }
 }
 
-/// Writes one side's queue. Control frames (pings, a forced close) go first;
+/// Writes one side's queue and gives each message's bytes back to the
+/// budgets once it is written. Control frames (pings, a forced close) go first;
 /// the writer ends after it sent a close.
 async fn write_side<S, M>(
     mut sink: S,
-    mut data: mpsc::Receiver<Out>,
+    mut data: mpsc::Receiver<Queued>,
     mut control: mpsc::UnboundedReceiver<Out>,
     build: fn(Out) -> M,
 ) where
     S: Sink<M> + Unpin,
 {
     loop {
-        let out = tokio::select! {
+        let (out, held) = tokio::select! {
             biased;
-            Some(out) = control.recv() => out,
-            out = data.recv() => match out {
-                Some(out) => out,
+            Some(out) = control.recv() => (out, None),
+            queued = data.recv() => match queued {
+                Some(Queued { out, _held }) => (out, _held),
                 None => break,
             },
         };
         let last = matches!(out, Out::Close(_));
-        if sink.send(build(out)).await.is_err() || last {
+        let sent = sink.send(build(out)).await;
+        drop(held);
+        if sent.is_err() || last {
             break;
         }
     }
@@ -661,6 +764,9 @@ async fn relay(
     let (app_sink, app_stream) = app_socket.split();
     let (to_app_queue, app_data) = mpsc::channel(IN_FLIGHT);
     let (to_page_queue, page_data) = mpsc::channel(IN_FLIGHT);
+    let app_bytes = ctx.app.sockets.bytes.clone();
+    let page_socket = Arc::new(Semaphore::new(SOCKET_BYTES));
+    let app_socket_bytes = Arc::new(Semaphore::new(SOCKET_BYTES));
     let (app_control, app_control_rx) = mpsc::unbounded_channel();
     let (page_control, page_control_rx) = mpsc::unbounded_channel();
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
@@ -674,7 +780,11 @@ async fn relay(
     tasks.spawn(read_side(
         page_stream,
         Side::Page,
-        to_app_queue.clone(),
+        Lane {
+            queue: to_app_queue.clone(),
+            socket: page_socket,
+            app: app_bytes.clone(),
+        },
         notes_tx.clone(),
         seen_page.clone(),
         since,
@@ -683,7 +793,11 @@ async fn relay(
     tasks.spawn(read_side(
         app_stream,
         Side::App,
-        to_page_queue.clone(),
+        Lane {
+            queue: to_page_queue.clone(),
+            socket: app_socket_bytes,
+            app: app_bytes,
+        },
         notes_tx,
         seen_app.clone(),
         since,
@@ -714,7 +828,7 @@ async fn relay(
                         Side::Page => &to_app_queue,
                         Side::App => &to_page_queue,
                     };
-                    let _ = tokio::time::timeout(CLOSE_GRACE, queue.send(Out::Close(frame))).await;
+                    let _ = tokio::time::timeout(CLOSE_GRACE, queue.send(Queued::free(Out::Close(frame)))).await;
                     break code;
                 }
                 Some(Note::TooBig) => {
@@ -1430,6 +1544,243 @@ mod tests {
         })
         .await
         .expect("the app saw 4403");
+    }
+
+    /// The account's row changes under an open socket; the account is told
+    /// through the event bus.
+    async fn change_account(rig: &Rig, sql: &'static str, bind: &str) {
+        let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'boss'")
+            .fetch_one(&rig.state.db)
+            .await
+            .unwrap();
+        sqlx::query(sql)
+            .bind(bind)
+            .bind(id)
+            .execute(&rig.state.db)
+            .await
+            .unwrap();
+        crate::access::bump_generation();
+        rig.state
+            .events
+            .publish_user("user.changed", id, json!({"reason": "test"}));
+    }
+
+    async fn closes_with_4403_on_both_sides(rig: &Rig, mut socket: Client) {
+        let told = std::time::Instant::now();
+        assert_eq!(close_code(&mut socket).await, 4403);
+        assert!(told.elapsed() < Duration::from_secs(3));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.seen().closes.contains(&4403) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app saw 4403");
+    }
+
+    #[tokio::test]
+    async fn a_role_change_closes_with_4403() {
+        let rig = Rig::start().await;
+        // The role the account is demoted to may still open the app.
+        let id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'boss'")
+            .fetch_one(&rig.state.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at)
+             VALUES (?, 'agent', 'allow', 0)",
+        )
+        .bind(id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+        let mut socket = rig.ready().await;
+        socket.send(Msg::Text("still here".into())).await.unwrap();
+        assert_eq!(next_text(&mut socket).await, "still here");
+        change_account(&rig, "UPDATE users SET role = ? WHERE id = ?", "user").await;
+        closes_with_4403_on_both_sides(&rig, socket).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_name_or_display_name_closes_with_4403() {
+        for (sql, value) in [
+            ("UPDATE users SET username = ? WHERE id = ?", "chief"),
+            ("UPDATE users SET display_name = ? WHERE id = ?", "The Boss"),
+        ] {
+            let rig = Rig::start().await;
+            let socket = rig.ready().await;
+            change_account(&rig, sql, value).await;
+            closes_with_4403_on_both_sides(&rig, socket).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_password_change_closes_with_4403() {
+        let rig = Rig::start().await;
+        let socket = rig.ready().await;
+        change_account(
+            &rig,
+            "UPDATE users SET must_change_password = CAST(? AS INTEGER) WHERE id = ?",
+            "1",
+        )
+        .await;
+        closes_with_4403_on_both_sides(&rig, socket).await;
+    }
+
+    #[tokio::test]
+    async fn mandatory_2fa_without_enrollment_closes_with_4403() {
+        let rig = Rig::start().await;
+        let socket = rig.ready().await;
+        crate::db::set_setting(
+            &rig.state.db,
+            crate::auth::totp::TwoFactorPolicy::SETTING_KEY,
+            "admins",
+        )
+        .await
+        .unwrap();
+        change_account(
+            &rig,
+            "UPDATE users SET display_name = display_name || ? WHERE id = ?",
+            "",
+        )
+        .await;
+        closes_with_4403_on_both_sides(&rig, socket).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_app_closes_with_1011_on_its_status_event() {
+        let rig = Rig::start().await;
+        let mut socket = rig.ready().await;
+        // A sync replaced the App; the old one's stop is published.
+        let spec = serde_json::from_value(json!({
+            "id": "agent", "window": {"entry": "index.js", "sdk": 1},
+            "server": {"executable": "bin/x", "hostApi": 1, "apiPrefix": "/api/ai",
+                       "eventPrefix": "ai.", "webSockets": [WS]}
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let newer = App::for_tests("agent", spec, dir.path().to_path_buf());
+        rig.state.apps.insert_for_tests(newer);
+        rig.state.events.publish_scoped(
+            crate::apphost::SERVER_EVENT,
+            crate::events::EventScope::Admin,
+            json!({"app": "agent"}),
+        );
+        assert_eq!(close_code(&mut socket).await, 1011);
+    }
+
+    // ---- byte budgets ---------------------------------------------------------
+
+    fn bytes_of(n: usize) -> Result<Vec<u8>, ()> {
+        Ok(vec![0u8; n])
+    }
+
+    fn data_of(item: Result<Vec<u8>, ()>) -> In {
+        In::Data(Out::Binary(Bytes::from(item.unwrap())))
+    }
+
+    /// Runs `read_side` over `sizes` into a queue nobody empties yet.
+    fn reader(
+        sizes: &[usize],
+        budget: (Arc<Semaphore>, Arc<Semaphore>),
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::Receiver<Queued>,
+        mpsc::UnboundedReceiver<Note>,
+    ) {
+        let (to, rx) = mpsc::channel(IN_FLIGHT);
+        let (notes, notes_rx) = mpsc::unbounded_channel();
+        let stream = futures::stream::iter(sizes.iter().map(|n| bytes_of(*n)).collect::<Vec<_>>());
+        let task = tokio::spawn(read_side(
+            stream,
+            Side::App,
+            Lane {
+                queue: to,
+                socket: budget.0,
+                app: budget.1,
+            },
+            notes,
+            Arc::new(AtomicU64::new(0)),
+            Instant::now(),
+            data_of,
+        ));
+        (task, rx, notes_rx)
+    }
+
+    /// Lets the spawned tasks run until they wait.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_waits_for_the_budget_and_goes_on_when_it_is_written() {
+        // A page that does not read: the first two messages fill the
+        // socket's 8 bytes, the third waits.
+        let socket = Arc::new(Semaphore::new(8));
+        let app = Arc::new(Semaphore::new(100));
+        let (task, mut rx, _notes) = reader(&[4, 4, 4], (socket.clone(), app.clone()));
+        settle().await;
+        assert_eq!(socket.available_permits(), 0);
+        assert_eq!(app.available_permits(), 92);
+        assert!(!task.is_finished());
+        // The writer is done with the first message: the third passes.
+        drop(rx.recv().await.unwrap());
+        settle().await;
+        assert_eq!(socket.available_permits(), 0);
+        assert!(rx.recv().await.is_some() && rx.recv().await.is_some());
+        settle().await;
+        assert!(task.is_finished());
+        assert_eq!(
+            (socket.available_permits(), app.available_permits()),
+            (8, 100)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_app_budget_is_shared_by_sockets_and_comes_back_on_close() {
+        let app = Arc::new(Semaphore::new(10));
+        let one = Arc::new(Semaphore::new(100));
+        let two = Arc::new(Semaphore::new(100));
+        let (first, rx1, _n1) = reader(&[6], (one.clone(), app.clone()));
+        settle().await;
+        let (second, mut rx2, _n2) = reader(&[6], (two.clone(), app.clone()));
+        settle().await;
+        // The second socket waits for the first one's share.
+        assert!(first.is_finished() && !second.is_finished());
+        // (The waiter holds the 4 bytes that were left, as the semaphore queues them.)
+        assert_eq!(app.available_permits(), 0);
+        // The socket ends: its queue is dropped and the bytes come back.
+        drop(rx1);
+        settle().await;
+        assert!(rx2.recv().await.is_some());
+        drop(rx2);
+        settle().await;
+        assert_eq!(app.available_permits(), 10);
+        assert_eq!(one.available_permits(), 100);
+    }
+
+    #[tokio::test]
+    async fn every_byte_comes_back_after_a_socket_closes() {
+        let rig = Rig::start().await;
+        let mut socket = rig.ready().await;
+        socket
+            .send(Msg::Binary(vec![1u8; 100_000].into()))
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Msg::Binary(_)))));
+        socket.send(Msg::Close(None)).await.unwrap();
+        let _ = close_code(&mut socket).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rig.app.sockets.bytes.available_permits() != APP_BYTES
+                || rig.app.sockets.open() != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the budget is whole again");
     }
 
     #[tokio::test]

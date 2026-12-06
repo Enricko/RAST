@@ -2276,12 +2276,13 @@ one; software only when `software` allows it (§17.6). Answer, 200:
 | 400 | `bad_request` | a field is missing, unknown or out of range |
 | 400 | `unsupported_kind` | `kind` is `render` or any other kind |
 | 403 | `not_granted` | the app may use no device ("an administrator allows apps to use encoders in Control Panel → Hardware") |
-| 403 | `no_access` | the account is inactive or may not open this app |
+| 403 | `no_access` | the account is inactive or may not open this app (`proxy::may_open`: an admin-only window is closed to the others) |
 | 404 | `unknown_user` | no such account |
 | 409 | `no_encoder` | none of the app's devices confirmed this codec (with `software: false`, the CPU is left out) |
 | 409 | `full` | every device that can do it is full: its slots are taken, or another program keeps its encoder 90 % busy |
 | 409 | `too_many_leases` | the app holds 32 leases, or 2 for this account |
 | 503 | `hardware_pending` | RAST has no probe result yet (first start, or new drivers); `error.retryAfterSecs` is 30 |
+| 503 | `unavailable` | the app's server has no running process yet ("the app's server is starting"); every lease is bound to a real server pid, so the app asks again once it runs |
 
 **`GET /v1/hardware/leases?since=<revision>&waitSecs=<0-60>`**: this app's
 leases, and those RAST ended. Both parameters are optional. When `since`
@@ -2838,8 +2839,11 @@ package.
   the upgrade: sign-in, access layer, `may_open`, same-origin `Origin`, no
   query string, socket limits. The CSRF token travels in the first message,
   which RAST keeps. Session and access are re-checked every 60 s and at once
-  on `access.changed` and `session.changed`; message sizes and messages in
-  flight are bounded; cookies and the browser's credentials stay with RAST;
+  on `access.changed`, `session.changed`, `user.changed`, `package.changed`
+  and the app's status event; a change of the account's role, name or display
+  name (the identity the app was told), a pending password change or 2FA
+  enrollment closes with 4403; message sizes, messages in flight and bytes in
+  flight (16 MiB per direction and socket, 64 MiB per app) are bounded; cookies and the browser's credentials stay with RAST;
   the app's socket owner is checked before a byte is written. The HTTP proxy
   is unchanged for every other request.
 - The helper's skip list can only remove tests: entries are checked
@@ -2847,8 +2851,16 @@ package.
   `deny_unknown_fields` stays.
 - Bounds: 32 leases per app, 2 per account and app; 4 waiters per app; 64
   ended entries per app for 10 minutes; 8 sockets per account and app, 64
-  per app; 1 MiB and 8 MiB per message; one refusal entry per app, account
-  and code per minute.
+  per app; 1 MiB and 8 MiB per message; 16 MiB per direction and socket and
+  64 MiB per app in flight (at most 640 MiB held per app with every socket
+  waiting, below `MemoryMax=1G`); one refusal entry per app, account and
+  code per minute, 64 entries per app and 1024 in all (the oldest go first).
+- Grants of a V4L2 device are keyed by its node name (`video11`) in phase 3.
+  Before phase 4 binds V4L2 nodes, grants move to a stable key (driver + bus
+  info), since node numbers can change across boots.
+- Activity-log entries filed under an account (`hardware.lease.start`,
+  `hardware.lease.end`) carry the vendor-level device label; entries filed
+  under an administrator (grant, revoke, slots) keep the model.
 - No log holds a URL, a WebSocket message, a token or a page title.
 - No new crate, port, `rast.toml` key or route prefix (`hardware` is
   reserved since phase 1). One table.

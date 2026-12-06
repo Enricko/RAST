@@ -27,7 +27,6 @@ use super::{
     Hardware,
 };
 use crate::{
-    access,
     audit::{self, AuditLog},
     auth::{AuthUser, Role},
     error::AppError,
@@ -45,8 +44,10 @@ pub const GRANTS_EVENT: &str = "hardware.grants";
 /// A refusal is written to the activity log once per app, account and code
 /// in this many milliseconds.
 const REFUSAL_WINDOW_MS: i64 = 60_000;
-/// The refusal memory keeps at most this many entries.
+/// The refusal memory keeps at most this many entries, and at most
+/// [`REFUSALS_PER_APP`] of one app.
 const REFUSALS_MAX: usize = 1024;
+const REFUSALS_PER_APP: usize = 64;
 /// The least time between two `hardware.leases` events.
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// Leases are checked against their device this often.
@@ -65,6 +66,18 @@ pub struct Sampling {
 /// The refusals the activity log holds this minute: app, account and code
 /// to the time of the entry.
 pub type Refusals = HashMap<(String, i64, &'static str), i64>;
+
+/// Drops the oldest entry `of` accepts.
+fn evict_oldest(seen: &mut Refusals, of: impl Fn(&(String, i64, &'static str)) -> bool) {
+    let oldest = seen
+        .iter()
+        .filter(|(key, _)| of(key))
+        .min_by_key(|(_, at)| **at)
+        .map(|(key, _)| key.clone());
+    if let Some(key) = oldest {
+        seen.remove(&key);
+    }
+}
 
 /// Why a lease was not made.
 #[derive(Debug)]
@@ -264,6 +277,28 @@ impl Hardware {
         Ok(views)
     }
 
+    /// The label every account sees for a device: the vendor ("Intel GPU",
+    /// numbered when a vendor repeats), `CPU` for the CPU, or a generic
+    /// name for a device that is not known.
+    pub async fn public_device_label(&self, key: &str) -> String {
+        let sources = self.sources().await;
+        let views = sources.views(&[], &BTreeMap::new(), &BTreeMap::new());
+        let order: Vec<(String, String)> = views
+            .iter()
+            .filter(|v| v.kind == DeviceKind::Gpu)
+            .map(|v| (v.id.clone(), v.vendor.clone().unwrap_or_default()))
+            .collect();
+        let labels = public_labels(&order);
+        match views.iter().find(|v| v.key == key) {
+            Some(view) if view.kind == DeviceKind::Gpu => labels
+                .get(&view.id)
+                .cloned()
+                .unwrap_or_else(|| "GPU".to_string()),
+            Some(view) if view.kind == DeviceKind::Cpu => "CPU".to_string(),
+            _ => "Video device".to_string(),
+        }
+    }
+
     /// The name administrators know a device by (the model of a GPU), or
     /// the key itself when the device is not known.
     pub async fn device_label(&self, key: &str) -> String {
@@ -363,7 +398,9 @@ impl Hardware {
                 _ => LeaseError::Refused(Refusal::NotGranted),
             });
         }
-        let label = self.device_label(&lease.device_key).await;
+        // The entry is filed under the account, which reads its own entries:
+        // the label is the one every account sees.
+        let label = self.public_device_label(&lease.device_key).await;
         let log = self
             .account_log("hardware.lease.start", lease.user_id)
             .await
@@ -387,9 +424,6 @@ impl Hardware {
         let now = crate::db::now_ms();
         {
             let mut seen = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.len() >= REFUSALS_MAX {
-                seen.retain(|_, at| now - *at < REFUSAL_WINDOW_MS);
-            }
             let key = (app_id.to_string(), user_id, code);
             if seen
                 .get(&key)
@@ -397,8 +431,18 @@ impl Hardware {
             {
                 return;
             }
+            // Room for the new entry: stale ones go first, then the oldest
+            // of this app past its own share, then the oldest of all, so
+            // one app's refusals cannot keep another's out.
+            if seen.len() >= REFUSALS_PER_APP {
+                seen.retain(|_, at| now - *at < REFUSAL_WINDOW_MS);
+            }
+            let mine = seen.keys().filter(|k| k.0 == app_id).count();
+            if mine >= REFUSALS_PER_APP {
+                evict_oldest(&mut seen, |k| k.0 == app_id);
+            }
             if seen.len() >= REFUSALS_MAX {
-                return;
+                evict_oldest(&mut seen, |_| true);
             }
             seen.insert(key, now);
         }
@@ -603,8 +647,18 @@ fn publish_leases(events: &EventBus, leases: &super::leases::Leases) {
 pub async fn sweep_access(state: &AppState) {
     let leases = state.hardware.leases();
     for app_id in leases.apps() {
+        // An app RAST no longer has (uninstalled or replaced by a sync that
+        // dropped it): its server is gone, and so are its leases.
+        let Some(app) = state.apps.get(&app_id) else {
+            let ended = leases.end_app(&app_id, EndReason::ServerStopped);
+            state
+                .hardware
+                .ended(&ended, EndReason::ServerStopped.as_str(), None)
+                .await;
+            continue;
+        };
         for user_id in leases.users_of(&app_id) {
-            if account_may_open(state, user_id, &app_id).await {
+            if account_may_open(state, user_id, &app).await {
                 continue;
             }
             let ended = leases.end_user(user_id, Some(&app_id), EndReason::AccessLost);
@@ -616,9 +670,11 @@ pub async fn sweep_access(state: &AppState) {
     }
 }
 
-/// False when the account is gone, turned off or may not open the app. A
-/// database error counts as "may", so a hiccup ends nothing.
-async fn account_may_open(state: &AppState, user_id: i64, app_id: &str) -> bool {
+/// False when the account is gone, turned off or may not open the app (the
+/// rule every route that acts for an account uses: `proxy::may_open`, so an
+/// admin-only window is closed to the others). A database error counts as
+/// "may", so a hiccup ends nothing.
+async fn account_may_open(state: &AppState, user_id: i64, app: &crate::apphost::App) -> bool {
     let row = sqlx::query_as::<_, (String, String, String, i64, i64)>(
         "SELECT username, display_name, role, active, quota_bytes FROM users WHERE id = ?",
     )
@@ -642,10 +698,9 @@ async fn account_may_open(state: &AppState, user_id: i64, app_id: &str) -> bool 
         quota_bytes,
         must_change_password: false,
     };
-    match access::app_access(&state.db, &user, app_id).await {
-        Ok(grant) => grant.allowed,
-        Err(_) => true,
-    }
+    crate::apphost::proxy::may_open(state, &user, app)
+        .await
+        .unwrap_or(true)
 }
 
 /// The broker's task, in `rast serve`: ends leases whose account lost the
@@ -953,8 +1008,39 @@ mod tests {
             "{}",
             log[2].2
         );
-        assert!(log[2].2.ends_with("(vaapi)"), "{}", log[2].2);
+        assert!(log[2].2.ends_with("on Intel GPU (vaapi)"), "{}", log[2].2);
+        // The administrators' name (the model) stays out of an entry that
+        // the account reads.
+        let model = rig.hardware.device_label(&rig.address).await;
+        assert_ne!(model, "Intel GPU");
+        assert!(!log[2].2.contains(&model), "{}", log[2].2);
         assert!(log[3].2.starts_with("released after "), "{}", log[3].2);
+    }
+
+    #[tokio::test]
+    async fn one_app_cannot_fill_the_refusal_memory() {
+        let rig = rig("intel-igpu").await;
+        // `mail` refuses once; `browser` refuses from many accounts.
+        rig.hardware.audit_refusal("mail", 1, "not_granted").await;
+        for user in 0..(REFUSALS_MAX as i64 + 50) {
+            rig.hardware
+                .audit_refusal("browser", 1000 + user, "not_granted")
+                .await;
+        }
+        {
+            let seen = rig.hardware.refusals.lock().unwrap();
+            assert!(seen.len() <= REFUSALS_PER_APP + 1, "{}", seen.len());
+            assert!(seen.contains_key(&("mail".to_string(), 1, "not_granted")));
+        }
+        // The memory still holds `mail`'s entry: a repeat stays out of the log.
+        rig.hardware.audit_refusal("mail", 1, "not_granted").await;
+        let mail: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'hardware.lease.start' AND object_id = 'mail'",
+        )
+        .fetch_one(&rig.hardware.db)
+        .await
+        .unwrap();
+        assert_eq!(mail, 1);
     }
 
     #[tokio::test]

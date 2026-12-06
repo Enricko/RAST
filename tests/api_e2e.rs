@@ -8317,6 +8317,9 @@ async fn two_hardware_apps(server: &TestServer) -> (HostApp, HostApp) {
         server.state.config.data_dir.join("apps/mail"),
     );
     server.state.apps.insert_for_tests(mail.clone());
+    // Every lease belongs to a running server process.
+    agent.set_running_for_tests(4242);
+    mail.set_running_for_tests(4243);
     (agent, mail)
 }
 
@@ -8711,6 +8714,105 @@ async fn an_app_ends_only_its_own_leases() {
 }
 
 #[tokio::test]
+async fn a_lease_needs_a_running_server() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.user_id("admin").await;
+    let (agent, _mail) = two_hardware_apps(&server).await;
+    let address = seed_hardware(&server);
+    grant_device(&server, &agent, &address).await;
+    // A server that starts again has no process yet.
+    agent.set_running_for_tests(0);
+    let (status, answer) = lease_for(&server, &agent, admin).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"]["code"], "unavailable");
+    assert_eq!(answer["error"]["message"], "the app's server is starting");
+    agent.set_running_for_tests(4242);
+    let (status, answer) = lease_for(&server, &agent, admin).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+/// An app whose window is for administrators only does not lease for
+/// another account, and the access sweep ends such a lease.
+#[tokio::test]
+async fn an_admin_only_app_leases_for_administrators_only() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.user_id("admin").await;
+    let alice = server.user_id("alice").await;
+    allow_agent(&server, alice).await;
+    let address = seed_hardware(&server);
+    let spec = |admin_only: bool| -> rast::packages::manifest::AppSpec {
+        serde_json::from_value(json!({
+            "id": "agent",
+            "window": {"entry": "index.js", "sdk": 1, "adminOnly": admin_only}
+        }))
+        .unwrap()
+    };
+    let app_with = |admin_only: bool| {
+        let app = rast::apphost::App::for_tests_in_package(
+            "agent",
+            "ai-agent",
+            spec(admin_only),
+            server.state.config.data_dir.join("apps/agent"),
+        );
+        app.set_running_for_tests(4242);
+        server.state.apps.insert_for_tests(app.clone());
+        app
+    };
+    rast::access::set_app_installed(&server.state.db, "agent", true)
+        .await
+        .unwrap();
+    let open = app_with(false);
+    grant_device(&server, &open, &address).await;
+    let (status, lease) = lease_for(&server, &open, alice).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+
+    // The app's window turns admin-only: the lease of the account that
+    // may no longer open it ends at the next sweep; administrators stay.
+    let (_, admins) = lease_for(&server, &open, admin).await;
+    assert!(admins["leaseId"].is_string(), "{admins}");
+    let closed = app_with(true);
+    rast::hardware::lease_service::sweep_access(&server.state).await;
+    let (_, listed) = host_call(&server, &closed, "GET", "/v1/hardware/leases", None).await;
+    let leases = listed["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1, "{listed}");
+    assert_eq!(leases[0]["leaseId"], admins["leaseId"]);
+    assert_eq!(listed["ended"][0]["leaseId"], lease["leaseId"]);
+    assert_eq!(listed["ended"][0]["reason"], "access-lost");
+    let (status, answer) = lease_for(&server, &closed, alice).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"]["code"], "no_access");
+    let (status, _) = lease_for(&server, &closed, admin).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// The sweep ends the leases of an app RAST no longer has.
+#[tokio::test]
+async fn the_sweep_ends_the_leases_of_an_app_that_is_gone() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.user_id("admin").await;
+    let (agent, _mail) = two_hardware_apps(&server).await;
+    let address = seed_hardware(&server);
+    grant_device(&server, &agent, &address).await;
+    let (status, lease) = lease_for(&server, &agent, admin).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    server.state.apps.remove_for_tests("agent");
+    rast::hardware::lease_service::sweep_access(&server.state).await;
+    let snapshot = server.state.hardware.leases().snapshot("agent");
+    assert!(snapshot.leases.is_empty());
+    assert_eq!(snapshot.ended[0].reason.as_str(), "server-stopped");
+}
+
+#[tokio::test]
 async fn ended_leases_say_why() {
     let server = TestServer::start().await;
     server
@@ -8866,6 +8968,8 @@ async fn two_server_apps(server: &TestServer) -> (HostApp, HostApp) {
             spec(id),
             server.state.config.data_dir.join(format!("apps/{id}")),
         );
+        // Every lease belongs to a running server process.
+        app.set_running_for_tests(4242);
         server.state.apps.insert_for_tests(app.clone());
         app
     };
