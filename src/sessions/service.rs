@@ -325,7 +325,7 @@ pub fn mem_available(meminfo: &str) -> Option<u64> {
 }
 
 /// "Google Chrome 158".
-fn browser_text(name: &str, version: Option<&str>) -> String {
+pub fn browser_text(name: &str, version: Option<&str>) -> String {
     match version
         .and_then(|v| v.split('.').next())
         .filter(|v| !v.is_empty())
@@ -416,6 +416,8 @@ pub struct Sessions {
     root: PathBuf,
     refusals: Mutex<HashMap<(String, i64, &'static str), i64>>,
     requirements: Mutex<Option<Cached>>,
+    /// Free memory a test states instead of `proc/meminfo`.
+    memory_for_tests: Mutex<Option<u64>>,
 }
 
 impl Sessions {
@@ -449,6 +451,7 @@ impl Sessions {
             root,
             refusals: Mutex::new(HashMap::new()),
             requirements: Mutex::new(None),
+            memory_for_tests: Mutex::new(None),
         });
         hardware.attach_sessions(&this);
         this
@@ -473,6 +476,16 @@ impl Sessions {
     pub fn set_client_for_tests(&self, client: TerminalClient) {
         *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
         *self.requirements.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// States the free memory a start sees (tests that run on machines of any
+    /// size); `None` reads `proc/meminfo` again.
+    #[doc(hidden)]
+    pub fn set_memory_for_tests(&self, bytes: Option<u64>) {
+        *self
+            .memory_for_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(bytes).flatten();
     }
 
     /// Puts a running session in the table without the helper (tests of code
@@ -571,6 +584,13 @@ impl Sessions {
     }
 
     fn available_memory(&self) -> Option<u64> {
+        if let Some(bytes) = *self
+            .memory_for_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Some(bytes);
+        }
         let text = std::fs::read_to_string(self.root.join("proc/meminfo")).ok()?;
         mem_available(&text)
     }

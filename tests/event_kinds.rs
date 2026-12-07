@@ -124,10 +124,12 @@ fn hardware_and_terminal_kinds_reach_the_browser() {
         "hardware.grants"
     );
     let known = known_events(&fs::read_to_string(root.join("frontend/src/core/sse.ts")).unwrap());
+    assert_eq!(rast::sessions::service::SESSIONS_EVENT, "hardware.sessions");
     for kind in [
         rast::hardware::EVENT,
         rast::hardware::lease_service::LEASES_EVENT,
         rast::hardware::lease_service::GRANTS_EVENT,
+        rast::sessions::service::SESSIONS_EVENT,
         "terminal.changed",
     ] {
         assert!(known.contains(kind), "{kind} is missing from KNOWN_EVENTS");

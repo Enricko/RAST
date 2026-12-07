@@ -78,6 +78,7 @@ const KNOWN_EVENTS = [
   "hardware.changed",
   "hardware.leases",
   "hardware.grants",
+  "hardware.sessions",
   "terminal.changed",
 ];
 

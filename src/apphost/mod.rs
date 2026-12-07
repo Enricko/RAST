@@ -28,6 +28,7 @@
 
 pub mod host_api;
 pub mod host_hardware;
+pub mod host_sessions;
 pub mod migrate;
 pub mod proxy;
 pub mod ws;
