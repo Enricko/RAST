@@ -725,6 +725,7 @@ fn start_action(app: &App, server: &AppServer) -> Result<AppAction, String> {
             .ok()
             .and_then(|filter| t::RustLog::new(filter).ok()),
         env: client_env(std::env::vars()),
+        sessions: server.sessions.is_some(),
     })
 }
 

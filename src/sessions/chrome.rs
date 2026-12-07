@@ -7,7 +7,14 @@
 //! a function the caller passes in. A package never chooses a flag: the
 //! browser program builds the list from [`flags`] and nothing else.
 
-use std::{fs, io::Read, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 use serde_json::{json, Value};
 
@@ -366,6 +373,77 @@ pub fn read_version(
         .and_then(|package| version_argv(manager, &package))
         .and_then(|argv| run(&argv))
         .and_then(|out| parse_version(manager, &out));
+}
+
+/// The package tools get this long to answer.
+const QUERY_WAIT: Duration = Duration::from_secs(5);
+/// The most output kept of a package tool.
+const QUERY_CAP: usize = 64 * 1024;
+
+/// Runs one package-manager query for [`read_version`]: `argv[0]` is an
+/// absolute program, the environment is empty but `LC_ALL=C` and a plain
+/// `PATH`, stdin is `/dev/null`, stderr is dropped, at most
+/// 64 KiB of output is kept, and the program is stopped after five seconds
+/// (as the owner lookup of `hardware::distro` does). The output when it
+/// exited with success.
+pub fn system_runner(argv: &[String]) -> Option<String> {
+    run_capped(argv, QUERY_WAIT)
+}
+
+fn run_capped(argv: &[String], wait: Duration) -> Option<String> {
+    let (program, args) = argv.split_first()?;
+    if !program.starts_with('/') {
+        return None;
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Drained to its end so a chatty tool never blocks on a full pipe; only
+    // the first bytes are kept.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let room = QUERY_CAP.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..n.min(room)]);
+        }
+        kept
+    });
+    let deadline = Instant::now() + wait;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let kept = reader.join().ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&kept).into_owned())
+}
+
+/// [`read_version`] with [`system_runner`]: what the helper calls.
+pub fn read_version_from_system(browser: &mut Browser, manager: Manager) {
+    read_version(browser, manager, &mut system_runner);
 }
 
 // ---------------------------------------------------------------- the flags
@@ -889,6 +967,47 @@ mod tests {
             seen.iter().all(|c| c.starts_with("/usr/bin/dpkg-query")),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn the_real_runner_is_bounded_and_clean() {
+        let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Output comes back; the environment holds nothing but LC_ALL and PATH.
+        let out = run_capped(&argv(&["/usr/bin/env"]), Duration::from_secs(5)).unwrap();
+        let mut names: Vec<&str> = out.lines().filter_map(|l| l.split('=').next()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["LC_ALL", "PATH"], "{out}");
+        assert!(out.contains("LC_ALL=C"));
+        // Relative programs and failures are no answer.
+        assert_eq!(run_capped(&argv(&["env"]), Duration::from_secs(5)), None);
+        assert_eq!(run_capped(&argv(&[]), Duration::from_secs(5)), None);
+        assert_eq!(
+            run_capped(&argv(&["/usr/bin/false"]), Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            run_capped(&argv(&["/no/such/program"]), Duration::from_secs(5)),
+            None
+        );
+        // A program that outlives its wait is stopped.
+        let began = Instant::now();
+        assert_eq!(
+            run_capped(&argv(&["/usr/bin/sleep", "20"]), Duration::from_millis(200)),
+            None
+        );
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // stdin is /dev/null: `cat` ends at once; output beyond the cap is
+        // read and dropped without blocking the tool.
+        assert_eq!(
+            run_capped(&argv(&["/usr/bin/cat"]), Duration::from_secs(5)).as_deref(),
+            Some("")
+        );
+        let big = run_capped(
+            &argv(&["/usr/bin/head", "-c", "1000000", "/dev/zero"]),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(big.len(), QUERY_CAP);
     }
 
     #[test]

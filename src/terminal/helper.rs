@@ -37,8 +37,8 @@ use tokio::{
 
 use super::{
     socket_path, valid_env, valid_run_id, valid_session_id, AppAction, HardwareAction, Request,
-    RunOutput, SessionInfo, DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE, MAX_RUN_COMMAND,
-    MAX_RUN_SECS, MAX_SESSIONS, RUN_OUTPUT, SCROLLBACK,
+    RunOutput, SessionAction, SessionInfo, DEFAULT_PEER_USER, DETACHED_IDLE, MAX_LINE,
+    MAX_RUN_COMMAND, MAX_RUN_SECS, MAX_SESSIONS, RUN_OUTPUT, SCROLLBACK,
 };
 use crate::{
     docker::exec::{clamp_size, read_frame, read_line_capped, write_frame, Frame},
@@ -210,6 +210,15 @@ pub trait Launcher: Send + Sync + 'static {
             "app servers come from the root helper",
         ))
     }
+    /// Browser sessions ([`Request::Session`]): the root helper only, never
+    /// the sandboxes' worker.
+    async fn session(&self, action: SessionAction) -> Result<Value, Refusal> {
+        let _ = action;
+        Err(Refusal::new(
+            "unsupported",
+            "browser sessions come from the root helper",
+        ))
+    }
     /// `owner` lost access: their shells were ended, clean up after them.
     async fn forget(&self, owner: i64) {
         let _ = owner;
@@ -230,6 +239,8 @@ impl Launcher for HostLauncher {
         #[cfg(target_os = "linux")]
         {
             status["apps"] = json!(super::APPS_VERSION);
+            // Not `sessions`: that key counts open shells.
+            status["session"] = json!(super::SESSION_VERSION);
         }
         status
     }
@@ -237,6 +248,11 @@ impl Launcher for HostLauncher {
     #[cfg(target_os = "linux")]
     async fn app(&self, action: AppAction) -> Result<Value, Refusal> {
         super::apps::serve_host(action).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn session(&self, action: SessionAction) -> Result<Value, Refusal> {
+        super::sessions::serve_host(action).await
     }
 
     fn serves_files(&self) -> bool {
@@ -1145,6 +1161,14 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             }
             Err(refusal) => refuse(&mut writer, refusal).await,
         },
+        Request::Session { action } => match helper.launcher.session(action).await {
+            Ok(state) => {
+                let mut answer = json!({"ok": true});
+                merge(&mut answer, state);
+                let _ = respond(&mut writer, answer).await;
+            }
+            Err(refusal) => refuse(&mut writer, refusal).await,
+        },
         Request::Status => {
             let open = helper.lock().len();
             let mut answer = json!({
@@ -1727,6 +1751,12 @@ pub async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         peer_unit = peer_unit.as_ref().map_or("any", |unit| unit.unit.as_str()),
         "terminal helper listening"
     );
+
+    // No browser session of an earlier helper can be managed any more.
+    #[cfg(target_os = "linux")]
+    if root {
+        super::sessions::sweep_host().await;
+    }
 
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -2717,6 +2747,123 @@ mod tests {
         }
     }
 
+    /// A launcher whose session side is `Sessions` on a fixture (fake
+    /// accounts and programs).
+    #[cfg(target_os = "linux")]
+    struct SessionsLauncher {
+        sessions: Arc<crate::terminal::sessions::Sessions>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait]
+    impl Launcher for SessionsLauncher {
+        async fn status(&self) -> Value {
+            json!({"user": "test", "session": crate::terminal::SESSION_VERSION})
+        }
+        async fn command(&self, _: i64, _: &str) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn run_command(
+            &self,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+            _: Duration,
+        ) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn session(&self, action: SessionAction) -> Result<Value, Refusal> {
+            crate::terminal::sessions::serve_with(self.sessions.clone(), action).await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn session_ops_over_the_socket() {
+        use crate::terminal::{sessions::tests::fixture, AppId, SessionId};
+        let fx = fixture();
+        let sessions = Arc::new(fx.sessions);
+        let (socket, stop, server) = serve_launcher(
+            "sessions",
+            Arc::new(SessionsLauncher {
+                sessions: sessions.clone(),
+            }),
+        )
+        .await;
+        let client = TerminalClient::new(&socket);
+        // The area's version is `session`; `sessions` still counts shells.
+        let status = client.status().await.unwrap();
+        assert_eq!(status["session"], crate::terminal::SESSION_VERSION);
+        assert_eq!(status["sessions"], 0);
+
+        let line = |extra: &str| {
+            format!(
+                r#"{{"op":"session","action":{{"do":"start","app":"browser","package":"rast-browser","version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"kind":"browser",{extra}"audio":true,"locale":"en-US","timezone":"Europe/Berlin","stream":"bin/rast-browser-stream","encoder":{{"device":"cpu","api":"software","element":"x264enc"}}}}}}"#
+            )
+        };
+        // A value out of range is the helper's own `bad_request`; one that
+        // is no checked type does not parse.
+        let odd = raw_request(
+            client.socket(),
+            &line(r#""width":1921,"height":1080,"scale":1,"#),
+        )
+        .await;
+        assert_eq!(odd["ok"], false);
+        assert_eq!(odd["code"], "bad_request");
+        let value = raw_request(
+            client.socket(),
+            &line(r#""width":1920,"height":1080,"scale":7,"#),
+        )
+        .await;
+        assert_eq!(value["code"], "invalid");
+        let started = raw_request(
+            client.socket(),
+            &line(r#""width":1920,"height":1080,"scale":1,"#),
+        )
+        .await;
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["started"], true);
+        assert_eq!(started["browser"]["name"], "Google Chrome");
+
+        let listed = client
+            .browser_session(SessionAction::Status {})
+            .await
+            .unwrap();
+        assert_eq!(listed["sessions"][0]["state"], "running");
+        assert_eq!(listed["ready"], true);
+        // Stop takes it away again.
+        let again = client
+            .browser_session(SessionAction::Stop {
+                app: AppId::new("browser").unwrap(),
+                session: SessionId::new("s3f9a0c41d2b7e655").unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(again["stopped"], true);
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+
+        // The sandboxes' worker and older launchers refuse the whole area.
+        let (socket, stop, server) = serve_launcher("nosessions", Arc::new(SandboxLike)).await;
+        let client = TerminalClient::new(&socket);
+        assert!(matches!(
+            client.browser_session(SessionAction::Status {}).await,
+            Err(TerminalError::Refused { code, .. }) if code == "unsupported"
+        ));
+        assert!(client.status().await.unwrap().get("session").is_none());
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        // The root helper's launcher reports the version.
+        let host = HostLauncher(test_shell());
+        assert_eq!(
+            host.status().await["session"],
+            crate::terminal::SESSION_VERSION
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn app_ops_over_the_socket() {
@@ -2768,6 +2915,7 @@ mod tests {
                 token: token.clone(),
                 rust_log: None,
                 env: AppEnv::default(),
+                sessions: false,
             })
             .await
             .unwrap();
