@@ -4883,3 +4883,13 @@ Also for the reviewer:
 | 9 | Profile location | (a) The hard rule's `<RAST_APP_DATA>/accounts/<id>/profile`, guarded by the helper's walk and the program's check (§18.5). (b) A root-owned `<data_dir>/apps/<app>/profiles/<id>` outside the package's folder: simpler checks, a different path from the hard rule |
 | 10 | Sound on systems with PipeWire only | (a) PulseAudio in phase 4; PipeWire's own server in phase 5; until then those sessions run without sound and say so. (b) Both now |
 | 11 | TURN | (a) Phase 5 with administrator settings (no TURN service is set up yet). (b) Phase 4 with a package-side settings file |
+
+**Answers (2026-12-07).** The maintainer chose (a) for 1, 2, 4 and 8; the
+others follow the recommendation (a). So: W first and R as an upgrade
+inside phase 4; `passt` through the Install row on Control Panel →
+Hardware; the preview installed by hand with a database backup; a fixed
+30-minute idle stop now and its setting in phase 5; the stream program
+named in the signed manifest; RAST's own browser program; static stream
+slot users; the hard rule's profile path; PulseAudio now; TURN in phase 5;
+the Google sign-in smoke check at first light with the CDP detach as the
+fallback.
