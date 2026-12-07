@@ -3352,7 +3352,14 @@ and fails the job.
    starts after line `skip − 1` and must begin with zstd's magic `28 b5 2f
    fd`. Recorded for 595.112.07 `-no-compat32`: `skip=1018`, payload at byte
    160,538, "Uncompressed size : 1065263 KB", "Compression : zstd"; tar names
-   without `./` (`firmware/`, `firmware/gsp_ga10x.bin` first). 535.274.02,
+   without `./` (`firmware/`, `firmware/gsp_ga10x.bin` first) except one
+   folder entry `./` (the tenth), which the reader passes over; any other
+   name with a `.` or `..` part is refused. `rast hardware nvidia-unpack`
+   runs on the process's one thread, before any async runtime, so the unit's
+   `TasksMax=4` holds (checked offline on 2026-12-07: the real 595.112.07
+   file unpacks, and its encode and decode libraries are byte-identical to
+   Ubuntu's `libnvidia-encode-595` and `libnvidia-decode-595`; an NVENC test
+   encode loaded them from RAST's folder through `LD_LIBRARY_PATH`). 535.274.02,
    550.163.01, 570.195.03 and 580.95.05 use zstd too; 470.256.02 uses xz
    (open question 5). It decodes with `ruzstd`, walks the tar with the `tar`
    crate (at most 2 GiB and 4096 entries), and writes out only regular files

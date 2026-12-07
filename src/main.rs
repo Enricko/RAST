@@ -455,6 +455,19 @@ fn main() -> ExitCode {
     {
         return hardware_metrics(*interval);
     }
+    // The unpack unit allows four tasks, fewer than a runtime's workers: it
+    // reads stdin and writes stdout on the main thread alone.
+    if let Command::Hardware {
+        cmd:
+            HardwareCommand::NvidiaUnpack {
+                arch,
+                version,
+                want,
+            },
+    } = &command
+    {
+        return nvidia_unpack(arch, version, want);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(worker_threads())
@@ -485,6 +498,29 @@ fn hardware_metrics(interval: u32) -> ExitCode {
     }
     // Runs until the unit stops; a lost counter exits 75.
     ExitCode::from(metrics_unit::run(interval) as u8)
+}
+
+/// `rast hardware nvidia-unpack`, on the one thread of the process.
+fn nvidia_unpack(arch: &str, version: &str, want: &str) -> ExitCode {
+    use rast::hardware::makeself::{self, Arch, Want};
+    let (Some(arch), Some(want)) = (Arch::parse(arch), Want::parse(want)) else {
+        eprintln!(
+            "nvidia-unpack: --arch is x86_64 or aarch64, --want is encode,decode or encode,decode,cuda"
+        );
+        return ExitCode::FAILURE;
+    };
+    if !rast::hardware::install::valid_version(version) {
+        eprintln!("nvidia-unpack: --version is a driver version such as 595.112.07");
+        return ExitCode::FAILURE;
+    }
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    match makeself::unpack(std::io::stdin().lock(), arch, version, want, &mut out) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("E: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn worker_threads() -> usize {
@@ -672,28 +708,8 @@ fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error
             Ok(ExitCode::FAILURE)
         }
         HardwareCommand::Metrics { .. } => unreachable!("handled in main before any thread"),
-        HardwareCommand::NvidiaUnpack {
-            arch,
-            version,
-            want,
-        } => {
-            use rast::hardware::makeself::{self, Arch, Want};
-            let (Some(arch), Some(want)) = (Arch::parse(&arch), Want::parse(&want)) else {
-                eprintln!("nvidia-unpack: --arch is x86_64 or aarch64, --want is encode,decode or encode,decode,cuda");
-                return Ok(ExitCode::FAILURE);
-            };
-            if !rast::hardware::install::valid_version(&version) {
-                eprintln!("nvidia-unpack: --version is a driver version such as 595.112.07");
-                return Ok(ExitCode::FAILURE);
-            }
-            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-            match makeself::unpack(std::io::stdin().lock(), arch, &version, want, &mut out) {
-                Ok(()) => Ok(ExitCode::SUCCESS),
-                Err(message) => {
-                    eprintln!("E: {message}");
-                    Ok(ExitCode::FAILURE)
-                }
-            }
+        HardwareCommand::NvidiaUnpack { .. } => {
+            unreachable!("handled in main before any thread")
         }
         HardwareCommand::Nvml => {
             println!("{}", serde_json::to_string(&inspect::nvml_report())?);

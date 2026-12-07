@@ -304,6 +304,10 @@ pub fn unpack<R: Read, W: Write>(
             return Err("the payload has too many entries".to_string());
         }
         let path = entry.path_bytes().into_owned();
+        // NVIDIA's own archives start with the folder itself, "./".
+        if matches!(path.as_slice(), b"./" | b".") && entry.header().entry_type().is_dir() {
+            continue;
+        }
         if path.first() == Some(&b'/')
             || path
                 .split(|b| *b == b'/')
@@ -714,6 +718,13 @@ pub(crate) mod tests {
             all.extend(libs_items(V));
             assert!(run(&run_of("x86_64", V, &all), Want::default()).is_err());
         }
+        // The archive's own folder entry, as NVIDIA's installers carry it,
+        // is passed over; the libraries after it are kept.
+        let mut items = vec![Item::Dir("./")];
+        items.extend(libs_items(V));
+        let out = run(&run_of("x86_64", V, &items), Want::default())
+            .expect("the folder entry is passed over");
+        assert_eq!(frames(&out, Want::default()).unwrap().len(), 2);
         // The same name twice.
         let mut items = vec![Item::File(&version_link, elf(62, 3, 100))];
         items.extend(libs_items(V));

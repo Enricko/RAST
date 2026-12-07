@@ -1,7 +1,8 @@
 #!/bin/sh
 # Rebuilds NVIDIA-Linux-x86_64-999.1.2.run: a few KiB shaped like NVIDIA's
-# makeself installer (a shell header, then a zstd compressed tar whose names
-# have no leading ./), holding ELF stubs instead of NVIDIA's libraries. The
+# makeself installer (a shell header, then a zstd compressed tar that opens
+# with its folder entry ./ and names the rest without a leading ./), holding
+# ELF stubs instead of NVIDIA's libraries. The
 # tests of src/hardware/makeself.rs read it; it holds no NVIDIA code.
 #
 # Usage: tests/fixtures/nvidia/make.sh        (needs sh, tar and zstd)
@@ -32,8 +33,8 @@ elf "libnvidia-ptxjitcompiler.so.$version" 1024
 elf "libGLX_nvidia.so.$version" 512
 ln -s "libnvidia-encode.so.$version" libnvidia-encode.so.1
 
-tar --owner=0 --group=0 --numeric-owner --mtime=@0 -cf payload.tar \
-    firmware firmware/gsp_ga10x.bin \
+tar --owner=0 --group=0 --numeric-owner --mtime=@0 --no-recursion -cf payload.tar \
+    ./ firmware firmware/gsp_ga10x.bin \
     "libnvidia-encode.so.$version" libnvidia-encode.so.1 \
     "libnvcuvid.so.$version" "libGLX_nvidia.so.$version" \
     "libcuda.so.$version" "libnvidia-ptxjitcompiler.so.$version"
