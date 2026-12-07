@@ -1,0 +1,18 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugins-bad-free
+# mode: plan
+# note: dnf 4 waits for the other dnf (Waiting for process with pid ...)
+# decision: go-on
+# says: RAST: plan ok
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Waiting for process with pid 382 to finish.
+Dependencies resolved.
+Installing:
+Installing dependencies:
+Transaction Summary
+Install  129 Packages
+Operation aborted.
+[exit 1]

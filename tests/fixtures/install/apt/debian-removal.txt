@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: apt
+# flavor: debian
+# package: gstreamer1.0-tools
+# mode: plan
+# decision: refuse
+# says: E: apt would remove installed packages; nothing was installed
+$ apt-get -s install --no-install-recommends gstreamer1.0-tools
+0 upgraded, 1 newly installed, 1 to remove and 6 not upgraded.
+Remv rast-probe [1.0]
+Inst gstreamer1.0-tools (99.0 localhost [all])
+[exit 0]

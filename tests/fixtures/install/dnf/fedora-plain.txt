@@ -1,0 +1,17 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: fedora
+# package: gstreamer1-plugins-bad-free
+# mode: plan
+# note: dnf 5.4.6, Fedora 44
+# decision: go-on
+# says: RAST: plan ok
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Updating and loading repositories:
+Repositories loaded.
+Installing:
+Installing dependencies:
+Transaction Summary:
+Operation aborted by the user.
+[exit 1]

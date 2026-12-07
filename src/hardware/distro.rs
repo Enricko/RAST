@@ -1087,6 +1087,68 @@ mod tests {
     }
 
     #[test]
+    fn the_ubuntu_owner_line_and_the_versioned_marker() {
+        // Recorded on Ubuntu 26.04: dpkg-query names the package that owns
+        // the versioned file, `libnvidia-compute-595:amd64`.
+        let line =
+            "libnvidia-compute-595:amd64: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07\n";
+        assert_eq!(
+            parse_owner(Manager::Apt, line).as_deref(),
+            Some("libnvidia-compute-595")
+        );
+        // The marker is the versioned file, never the `.so.1` link (whose
+        // owner can be another package, or none).
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("usr/lib/x86_64-linux-gnu");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("libnvidia-ml.so.1"), "").unwrap();
+        assert_eq!(nvidia_marker(dir.path(), "595.112.07"), None);
+        fs::write(lib.join("libnvidia-ml.so.595.112.07"), "").unwrap();
+        assert_eq!(
+            nvidia_marker(dir.path(), "595.112.07").as_deref(),
+            Some("/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07")
+        );
+        for link in ["libnvidia-ml.so.1", "libcuda.so.1", "libnvidia-ml.so"] {
+            let path = format!("/usr/lib/x86_64-linux-gnu/{link}");
+            assert!(!valid_marker(&path, "595.112.07"), "{path}");
+        }
+    }
+
+    #[test]
+    fn rpm_answers_an_unprivileged_user_on_a_read_only_root() {
+        // Recorded as uid 65534 on a read-only root (Fedora 44, Rocky 9):
+        // an owned file names its package, others answer `None`.
+        for name in ["fedora", "rocky9"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/install/rpm/qf-readonly-{name}.txt"));
+            let text = fs::read_to_string(&path).unwrap();
+            let answer = |title: &str| -> String {
+                let rest = text
+                    .split(title)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{title}"));
+                let body = rest.split("\nrc=").next().unwrap();
+                body.trim_start_matches('\n').to_string()
+            };
+            assert_eq!(
+                parse_owner(Manager::Dnf, &answer("uid 65534, read-only root, owned:")).as_deref(),
+                Some("bash"),
+                "{name}"
+            );
+            for title in [
+                "uid 65534, read-only root, not owned:",
+                "uid 65534, owned path that is missing:",
+            ] {
+                assert_eq!(
+                    parse_owner(Manager::Dnf, &answer(title)),
+                    None,
+                    "{name}: {title}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_marker_is_the_first_library_at_the_loaded_version() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

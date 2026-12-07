@@ -1,0 +1,17 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: pacman
+# flavor: arch
+# package: gst-plugin-va
+# mode: plan
+# note: the plan cannot see the conflict; the real run stops at it (arch-removal-full)
+# decision: go-on
+# says: RAST: plan ok
+$ pacman -Qu
+[exit 1]
+$ pacman -S --needed --noconfirm --print-format %n %v gst-plugin-va
+gst-plugin-va 99-1
+[exit 0]
+$ pacman -Q gst-plugin-va
+error: package 'gst-plugin-va' was not found
+[exit 1]

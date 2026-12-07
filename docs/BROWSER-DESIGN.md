@@ -3119,19 +3119,31 @@ Researched on 2026-12-06 with the package managers themselves in throwaway
 containers (Fedora 44 with dnf 5.4.6, Rocky Linux 9.9 with dnf 4.14.0,
 openSUSE Tumbleweed 20261204 with zypper 1.14.102, Arch 2026-11-29 with
 pacman 7.1.0, Debian 12), Fedora's mdapi file lists, archlinux.org file lists
-and RPM Fusion's Fedora 44 trees. Entries marked "to confirm" are checked by
-the container run before the table ships.
+and RPM Fusion's Fedora 44 trees. The container run of 2026-12-06
+(`scripts/test-hardware-install.sh`, §17.18.11) settled these points: `gstreamer-utils`
+exists on Tumbleweed; `libopenh264` needs `repo-openh264` on Leap 16; `rpm -qf`
+answers an unprivileged user on a read-only root (Fedora 44, Rocky 9; fixtures
+`tests/fixtures/install/rpm/`); dnf 4 waits for a lock holder ("Waiting for
+process with pid …"); EL 9's default repositories have no `intel-media-driver`
+(RPM Fusion for EL is needed); Ubuntu's `dpkg-query -S` prints
+`libnvidia-compute-595:amd64: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07`,
+so the marker is the versioned file, never the `.so.1` link (tested in
+`distro::tests::the_ubuntu_owner_line_and_the_versioned_marker`). Not yet
+recorded: Fedora's `h264-decoder`, `intel-media-driver` from RPM Fusion for EL,
+EL 10 AMD VA-API, Mesa-libva codecs, the dnf 5 lock wait, other zypper
+"The following …" headers, dnf 4 `Removing:`/`Downgrading:` lines. AlmaLinux 10
+prints dnf 4's format (`Transaction Summary` without a colon).
 
 | Need | apt: Debian | apt: Ubuntu | dnf: Fedora | dnf: RHEL family | zypper: openSUSE | pacman: Arch |
 | --- | --- | --- | --- | --- | --- | --- |
 | `gst-parsers`, `gst-va`, `gst-nvcodec` | `gstreamer1.0-plugins-bad` | `gstreamer1.0-plugins-bad` | `gstreamer1-plugins-bad-free` (holds `va`, `nvcodec`, `videoparsersbad`) | `gstreamer1-plugins-bad-free` (AppStream 1.22; holds all three) | `gstreamer-plugins-bad` (holds all three and `openh264`) | `gst-plugin-va` for `gst-va`; `gst-plugins-bad-libs` for the parsers and `nvcodec` |
 | `gst-v4l2` | `gstreamer1.0-plugins-good` | same | `gstreamer1-plugins-good` | `gstreamer1-plugins-good` | `gstreamer-plugins-good` | `gst-plugins-good` |
-| `h264-encoder` | `gstreamer1.0-plugins-ugly` (x264) | same (universe) | `gstreamer1-plugin-openh264` (`fedora-cisco-openh264`, on by default) | `gstreamer1-plugin-openh264` (EPEL's `epel-cisco-openh264`) | `gstreamer-plugins-bad` (`openh264enc`; `libopenh264` from `repo-openh264`, on by default; the OSS `gstreamer-plugins-ugly` carries no x264) | `gst-plugins-ugly` (x264) |
-| `h264-decoder` | `gstreamer1.0-libav` | same | `gstreamer1-plugin-openh264` (`openh264dec`; whether ffmpeg-free behind `gstreamer1-plugin-libav` decodes H.264: to confirm) | `gstreamer1-plugin-openh264` (EPEL) | `gstreamer-plugins-bad` (`openh264dec`) | `gst-libav` |
-| `intel-va-driver` | `intel-media-va-driver-non-free` (non-free) | `intel-media-va-driver-non-free` (multiverse) | `intel-media-driver` (RPM Fusion nonfree) | `intel-media-driver` (RPM Fusion nonfree for EL, to confirm) | `intel-media-driver` (OSS) | `intel-media-driver` |
-| `amd-va-driver` | `mesa-va-drivers` | `mesa-va-drivers` | `mesa-va-drivers-freeworld` (RPM Fusion free) | none offered: EL 9's AppStream Mesa has no VA drivers (recorded); EL 10 to confirm | `Mesa-libva` (OSS; codecs to confirm) | `mesa` (the VA drivers live in it now) |
+| `h264-encoder` | `gstreamer1.0-plugins-ugly` (x264) | same (universe) | `gstreamer1-plugin-openh264` (`fedora-cisco-openh264`, on by default) | `gstreamer1-plugin-openh264` (EPEL's `epel-cisco-openh264`) | `gstreamer-plugins-bad` (`openh264enc`; `libopenh264` from `repo-openh264`, on by default (recorded on Leap 16: with it off, `No provider of 'libopenh264' found.`, exit 104); the OSS `gstreamer-plugins-ugly` carries no x264) | `gst-plugins-ugly` (x264) |
+| `h264-decoder` | `gstreamer1.0-libav` | same | `gstreamer1-plugin-openh264` (`openh264dec`; whether ffmpeg-free behind `gstreamer1-plugin-libav` decodes H.264: not yet recorded) | `gstreamer1-plugin-openh264` (EPEL) | `gstreamer-plugins-bad` (`openh264dec`) | `gst-libav` |
+| `intel-va-driver` | `intel-media-va-driver-non-free` (non-free) | `intel-media-va-driver-non-free` (multiverse) | `intel-media-driver` (RPM Fusion nonfree) | `intel-media-driver` (RPM Fusion nonfree for EL: not yet recorded; EL 9's default repositories have none, recorded as `No match for argument: intel-media-driver`) | `intel-media-driver` (OSS) | `intel-media-driver` |
+| `amd-va-driver` | `mesa-va-drivers` | `mesa-va-drivers` | `mesa-va-drivers-freeworld` (RPM Fusion free) | none offered: EL 9's AppStream Mesa has no VA drivers (recorded); EL 10: not yet recorded | `Mesa-libva` (OSS; codecs: not yet recorded) | `mesa` (the VA drivers live in it now) |
 | `nvidia-encode`, `nvidia-decode` | `libnvidia-encode1`, `libnvcuvid1` (non-free) | `libnvidia-encode-<major>[-server]`, `libnvidia-decode-<major>[-server]` (restricted) | `xorg-x11-drv-nvidia[-<branch>xx]-cuda-libs` (RPM Fusion nonfree; both libraries and `libcuda` in one package, epoch 3) or `nvidia-driver-cuda-libs` (NVIDIA's CUDA repository) | as Fedora | `nvidia-video-G06` (driver ≤ 580) or `nvidia-video-G07` (595 and later), NVIDIA's openSUSE repository | NVIDIA's download: `nvidia-utils` always carries both, so a missing one means the driver came from elsewhere |
-| `gst-tools` | `gstreamer1.0-tools` | same | `gstreamer1` | `gstreamer1` | `gstreamer-utils` (to confirm) | `gstreamer` |
+| `gst-tools` | `gstreamer1.0-tools` | same | `gstreamer1` | `gstreamer1` | `gstreamer-utils` (recorded: `gstreamer-utils-1.28.9` on Tumbleweed) | `gstreamer` |
 
 The tables live in `needs.rs` as constants: per family and flavor, per need,
 a list of `{package, repository}` in order. The report takes the first entry
@@ -3166,9 +3178,9 @@ NVIDIA's download.
 - The owner, by RAST itself (unprivileged, `LC_ALL=C`, 5 s, cached per
   fingerprint; `components.rs` runs `dpkg-query` the same way):
   `dpkg-query -S <marker>` (first field, `:amd64` stripped), `rpm -qf --qf
-  "%{NAME}\n" <marker>`; pacman needs none. Whether `rpm -qf` answers inside
-  `rast.service` (read-only system) is checked in the container run; when it
-  does not, the suggestion is NVIDIA's download.
+  "%{NAME}\n" <marker>`; pacman needs none. `rpm -qf` answers as an
+  unprivileged user on a read-only root (recorded); a file nobody owns or a
+  missing one gives no owner, and the suggestion is NVIDIA's download.
 
 | Family | Owner (pattern) | Encode package | Decode package |
 | --- | --- | --- | --- |
@@ -3214,19 +3226,24 @@ rules, enforced by a test over every family, flavor and need:
 | Refresh | `apt-get update -q \|\| true` | `dnf -q makecache \|\| true` | `zypper -n -q refresh \|\| true` (new repository keys are not accepted) | none: never `-Sy` |
 | Exact version (NVIDIA) | `apt-cache madison` loop of §17.17 | `dnf -q repoquery --available <pkg>-<v>` prints a line | the dry run of `"<pkg>=<v>"` exits 104 when absent (recorded: `No provider of 'intel-media-driver=26.2.1' found.`) | — (NVIDIA's download) |
 | Target | `<pkg>` / `"<pkg>=$ver"` | `<pkg>` / `<pkg>-<v>` (recorded: `xorg-x11-drv-nvidia-cuda-libs-620.73.04` resolved to `3:620.73.04-1.fc44`) | `<pkg>` / `"<pkg>=<v>"` (version without release; recorded) | `<pkg>` |
-| Simulate | `apt-get -s install --no-install-recommends <t>` (exit 100 on error) | `dnf install --assumeno --setopt=install_weak_deps=False <t>`; always exits 1 (recorded), so the output decides: a `Transaction Summary` line means a plan, `Nothing to do.` means installed already | `zypper -n --no-refresh install --dry-run --no-recommends <t>` (exit 0; 104 not found) | `test -e /var/lib/pacman/sync/core.db`; `pacman -Qu` must print nothing; then `pacman -S --needed --noconfirm --print-format "%n %v" <t>` |
+| Simulate | `apt-get -s install --no-install-recommends <t>` (exit 100 on error) | `dnf install --assumeno --setopt=install_weak_deps=False <t>`; always exits 1 (recorded), so the output decides: a `Transaction Summary` line means a plan, `Nothing to do.` means installed already | `zypper -n --no-refresh install --dry-run --no-recommends <t>` (exit 0; 104 not found); `Nothing to do.` (recorded, exit 0) means installed already: `RAST: <pkg> is installed already`, exit 0, no install, then the success check | `test -e /var/lib/pacman/sync/core.db`; `pacman -Qu` must print nothing; then `pacman -S --needed --noconfirm --print-format "%n %v" <t>` |
 | Guard (refused) | plain: `^(Remv\|Purg) `; NVIDIA: also `^Inst [^ ]+ \[` (unchanged) | any header `^[A-Z][A-Za-z ]*:$` other than `Updating and loading repositories:`, `Installing:`, `Installing dependencies:`, `Installing weak dependencies:`, `Transaction Summary:`; any `^ +replacing ` line | any `^The following ` line other than `NEW package(s) … going to be installed:` and `… will not be installed` | `pacman -Qu` printed a line (updates waiting); a printed target that `pacman -Q` knows (installed already) |
 | Message | §17.17's | plain: "dnf would also update installed packages; update the server (dnf upgrade), then Install" | "zypper would also change installed packages; update the server (zypper dup or up), then Install" | "pacman lists updates for this server; update it (pacman -Syu), then Install" |
-| Install | `apt-get install -y -q --no-install-recommends --no-remove -o DPkg::Lock::Timeout=600 <t>` | `dnf install -y --setopt=install_weak_deps=False <t>` (without `--allowerasing`, dnf stops rather than erase) | `zypper -n --no-refresh install --no-recommends <t>` | `pacman -S --needed --noconfirm --noprogressbar <t>` (`--noconfirm` answers a conflict's "Remove …? [y/N]" with no, so the transaction stops) |
+| Install | `apt-get install -y -q --no-install-recommends --no-remove -o DPkg::Lock::Timeout=600 <t>` | `dnf install -y --setopt=install_weak_deps=False <t>` (without `--allowerasing`, dnf stops rather than erase) | `zypper -n --no-refresh install --no-recommends <t>` | `out=$(pacman -S --needed --noconfirm --noprogressbar <t> 2>&1)`, printed afterwards, same exit status. The plan (`--print`) cannot see conflicts; the real run stops at one (`--noconfirm` answers "Remove …? [y/N]" with no; recorded: `unresolvable package conflicts detected`, `failed to prepare transaction (conflicting dependencies)`). On a non-zero exit with one of those phrases the script adds `E: pacman would have to remove a conflicting package; nothing was installed` |
 | Lock | `DPkg::Lock::Timeout=600` | dnf waits for another dnf by itself (dnf 4 says "Waiting for process with pid"); dnf 5 checked in the container run; the job's hour bounds both | `ZYPP_LOCK_TIMEOUT=600` before `zypper`; exit 7 → "zypper is busy; try again when the other package tool is done" | a loop of 2 s steps while `/var/lib/pacman/db.lck` exists, up to 600 s, then "pacman is busy (/var/lib/pacman/db.lck)"; a lock left by a crash needs the administrator |
 | Success (helper `run`, not systemd-run) | `dpkg-query -W -f='${db:Status-Abbrev}' <pkg>` = `ii` | `rpm -q <pkg>` (NVIDIA `<pkg>-<v>`), exit 0 | `rpm -q <pkg>` (NVIDIA `<pkg>-<v>`), exit 0 | `pacman -Q <pkg>`, exit 0 |
 
-For NVIDIA packages the dnf and zypper guards are the same (only additions)
-and apt keeps its stricter NVIDIA guard; a refusal exits 3 with the
+apt's plain guard refuses removals only: dependency upgrades go on (live on
+prod, reviewed; the recorded Debian `upgrade` plan goes on for plain packages
+and refuses for NVIDIA libraries). For NVIDIA packages the dnf and zypper
+guards are the same (only additions) and apt keeps its stricter NVIDIA guard; a refusal exits 3 with the
 `RAST: nvidia-download` line instead of `E:`.
 
-Recorded output the guards are tested on (full recordings become
-`tests/fixtures/install/<manager>/<case>.txt`, task 9):
+Recorded output the guards are tested on (trimmed recordings are in
+`tests/fixtures/install/<manager>/<distro>-<case>.txt`: a `# key: value` header
+with manager, flavor, package, mode, decision and the line it says, then the
+tool calls as logged; `guards_on_recorded_output` stubs each tool to answer
+exactly the recorded command lines):
 
 ```
 # apt, Debian 12
@@ -3507,8 +3524,14 @@ follow.
 
 #### 17.18.11 Verification without prod
 
-- **Containers, plan and install.** `scripts/test-hardware-install.sh` (new,
-  test-runner) takes the `plan_only` and full scripts (`inner` part) that an
+- **Containers, plan and install.** `scripts/test-hardware-install.sh` (a
+  maintainer script, not run in CI; usage at its top: `[--out DIR]
+  [--generated DIR] [--host-cgroup] [--list] FAMILY...`, families `debian ubuntu
+  fedora alma10 rocky9 tumbleweed leap16 arch arch-lock rpmqf-fedora
+  rpmqf-rocky9`, and `systemd-debian systemd-rocky` by name only; one container
+  at a time, `--rm`, `nice -n 19 ionice -c 3`, `--cpus 2 --memory 2g`, mounts
+  only the generated scripts read-only and the output folder; case drivers in
+  `scripts/hardware-install-cases/`) takes the `plan_only` and full scripts (`inner` part) that an
   ignored test writes for each family, flavor and need, and runs them with
   `sh` in throwaway containers: `debian:12`, `debian:13`, `ubuntu:24.04`,
   `ubuntu:26.04`, `fedora:44`, `rockylinux/rockylinux:9`, `almalinux:10`,

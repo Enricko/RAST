@@ -1,0 +1,19 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: apt
+# flavor: ubuntu
+# package: gstreamer1.0-plugins-bad
+# mode: full
+# decision: go-on
+$ apt-get update -q
+[exit 0]
+$ apt-get -s install --no-install-recommends gstreamer1.0-plugins-bad
+0 upgraded, 312 newly installed, 0 to remove and 11 not upgraded.
+Inst libexpat1 (2.7.4-1ubuntu0.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Inst libsystemd-shared (259.9-0ubuntu0.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst systemd (259.9-0ubuntu0.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst gstreamer1.0-plugins-bad (1.28.2-1ubuntu1.2 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+[exit 0]
+$ apt-get install -y -q --no-install-recommends --no-remove -o DPkg::Lock::Timeout=600 gstreamer1.0-plugins-bad
+Processing triggers for libc-bin (2.43-2ubuntu2.7) ...
+[exit 0]

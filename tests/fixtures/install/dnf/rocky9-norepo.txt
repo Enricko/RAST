@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: intel-media-driver
+# mode: plan
+# note: EL 9 has no intel-media-driver in its default repositories
+# decision: refuse
+# says: Error: Unable to find a match: intel-media-driver
+$ dnf install --assumeno --setopt=install_weak_deps=False intel-media-driver
+No match for argument: intel-media-driver
+Error: Unable to find a match: intel-media-driver
+[exit 1]

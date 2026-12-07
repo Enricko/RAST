@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: zypper
+# flavor: opensuse
+# package: gstreamer-plugins-bad
+# mode: plan
+# decision: go-on
+# says: RAST: plan ok
+$ zypper -n --no-refresh install --dry-run --no-recommends gstreamer-plugins-bad
+The following 295 NEW packages are going to be installed:
+295 new packages to install.
+Backend:  classic_rpmtrans --dry-run
+[exit 0]

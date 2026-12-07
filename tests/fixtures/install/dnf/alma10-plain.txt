@@ -1,0 +1,17 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugins-bad-free
+# mode: plan
+# note: AlmaLinux 10 prints the dnf 4 format
+# decision: go-on
+# says: RAST: plan ok
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Dependencies resolved.
+Installing:
+Installing dependencies:
+Transaction Summary
+Install  127 Packages
+Operation aborted.
+[exit 1]

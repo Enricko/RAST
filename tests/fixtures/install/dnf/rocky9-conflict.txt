@@ -1,0 +1,16 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugins-bad-free
+# mode: plan
+# note: a real conflict with an installed package (recorded as removal): dnf stops by itself
+# decision: refuse
+# says: E: dnf could not plan the install of gstreamer1-plugins-bad-free
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Error:
+ Problem: problem with installed package rast-probe-1.0-1.noarch
+  - package gstreamer1-plugins-bad-free-99.0-1.noarch from rast-local conflicts with rast-probe provided by rast-probe-1.0-1.noarch from @System
+  - package gstreamer1-plugins-bad-free-99.0-1.noarch from rast-local conflicts with rast-probe provided by rast-probe-1.0-1.noarch from rast-local
+  - cannot install the best candidate for the job
+[exit 1]

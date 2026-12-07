@@ -1,0 +1,14 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: fedora
+# package: gstreamer1
+# mode: plan
+# decision: installed
+# says: RAST: gstreamer1 is installed already
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1
+Updating and loading repositories:
+Repositories loaded.
+Package "gstreamer1-1.28.9-1.fc44.x86_64" is already installed.
+Nothing to do.
+[exit 0]

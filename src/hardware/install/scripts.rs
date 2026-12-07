@@ -42,6 +42,10 @@ const REFUSED_PACMAN: &str =
     "pacman lists updates for this server; update it (pacman -Syu), then Install";
 const BUSY_ZYPPER: &str = "zypper is busy; try again when the other package tool is done";
 const BUSY_PACMAN: &str = "pacman is busy (/var/lib/pacman/db.lck)";
+const CONFLICT_PACMAN: &str =
+    "pacman would have to remove a conflicting package; nothing was installed";
+/// What pacman prints when a conflict stops the real run (recorded, 7.1.0).
+const CONFLICT_PATTERN: &str = "unresolvable package conflicts|conflicting dependencies";
 const NO_LISTS_PACMAN: &str =
     "pacman has no package lists yet; update the server (pacman -Syu), then Install";
 /// Why NVIDIA's download takes over, in the words of the job.
@@ -261,6 +265,7 @@ fn zypper(install: &Install, refuse: &Refuse, mode: Mode) -> String {
          case $rc in 0) ;; 104) {absent};; \
          7) echo \"E: {BUSY_ZYPPER}\"; exit 1;; \
          *) echo \"E: zypper could not plan the install of {package}\"; printf \"%s\\n\" \"$sim\" | tail -n 1; exit 1;; esac; \
+         if printf \"%s\\n\" \"$sim\" | grep -q \"^Nothing to do\"; then echo \"RAST: {package} is installed already\"; exit 0; fi; \
          hdr=$(printf \"%s\\n\" \"$sim\" | grep \"^The following \"); \
          case $? in 0|1) ;; *) {refusal};; esac; \
          printf \"%s\\n\" \"$hdr\" | grep -Evq \"^The following ([0-9]+ )?NEW packages? (is|are) going to be installed:$|^The following .* will not be installed|^$\"; \
@@ -301,7 +306,15 @@ fn pacman(install: &Install, mode: Mode) -> String {
          if [ $? -ne 0 ]; then echo \"E: {REFUSED_PACMAN}\"; exit 1; fi; "
     ));
     inner.push_str(&match mode {
-        Mode::Full => format!("exec pacman -S --needed --noconfirm --noprogressbar {package}"),
+        // The plan cannot see a conflict, but the real run stops at one
+        // (--noconfirm answers "Remove …? [y/N]" with no). Its output is
+        // kept, so one more E: line can name that case for the job.
+        Mode::Full => format!(
+            "out=$(pacman -S --needed --noconfirm --noprogressbar {package} 2>&1); rc=$?; \
+             printf \"%s\\n\" \"$out\"; \
+             if [ $rc -ne 0 ] && printf \"%s\\n\" \"$out\" | grep -Eq \"{CONFLICT_PATTERN}\"; \
+             then echo \"E: {CONFLICT_PACMAN}\"; fi; exit $rc"
+        ),
         Mode::PlanOnly => format!("echo \"{PLAN_OK}\""),
     });
     inner
@@ -571,7 +584,11 @@ mod tests {
             for refresh in ["apt-get update", "dnf -q makecache", "zypper -n -q refresh"] {
                 assert!(!plan.contains(refresh), "{plan}");
             }
-            for real in ["exec apt-get install", "exec dnf install", "exec pacman -S"] {
+            for real in [
+                "exec apt-get install",
+                "exec dnf install",
+                "pacman -S --needed --noconfirm --noprogressbar",
+            ] {
                 assert!(!plan.contains(real), "{plan}");
             }
             assert!(
@@ -823,6 +840,7 @@ mod tests {
             "case $rc in 0) ;; 104) echo \"E: zypper has no package gstreamer-plugins-bad\"; exit 1;; ",
             "7) echo \"E: zypper is busy; try again when the other package tool is done\"; exit 1;; ",
             "*) echo \"E: zypper could not plan the install of gstreamer-plugins-bad\"; printf \"%s\\n\" \"$sim\" | tail -n 1; exit 1;; esac; ",
+            "if printf \"%s\\n\" \"$sim\" | grep -q \"^Nothing to do\"; then echo \"RAST: gstreamer-plugins-bad is installed already\"; exit 0; fi; ",
             "hdr=$(printf \"%s\\n\" \"$sim\" | grep \"^The following \"); ",
             "case $? in 0|1) ;; *) echo \"E: zypper would also change installed packages; update the server (zypper dup or up), then Install\"; exit 1;; esac; ",
             "printf \"%s\\n\" \"$hdr\" | grep -Evq \"^The following ([0-9]+ )?NEW packages? (is|are) going to be installed:$|^The following .* will not be installed|^$\"; ",
@@ -850,7 +868,10 @@ mod tests {
             "[ -n \"$name\" ] || continue; ",
             "if pacman -Q \"$name\" >/dev/null 2>&1; then exit 3; fi; done; ",
             "if [ $? -ne 0 ]; then echo \"E: pacman lists updates for this server; update it (pacman -Syu), then Install\"; exit 1; fi; ",
-            "exec pacman -S --needed --noconfirm --noprogressbar gst-plugin-va"
+            "out=$(pacman -S --needed --noconfirm --noprogressbar gst-plugin-va 2>&1); rc=$?; ",
+            "printf \"%s\\n\" \"$out\"; ",
+            "if [ $rc -ne 0 ] && printf \"%s\\n\" \"$out\" | grep -Eq \"unresolvable package conflicts|conflicting dependencies\"; ",
+            "then echo \"E: pacman would have to remove a conflicting package; nothing was installed\"; fi; exit $rc"
         );
         assert_eq!(pacman, want);
         // Pacman never refreshes the package lists.
@@ -859,9 +880,12 @@ mod tests {
 
     // ---- the guards, run with /bin/sh on recorded output ----------------
     //
-    // The package tools are stubs that print recorded text; the scripts run
-    // as written, so exit statuses and messages are the real ones. (Task 5
-    // moves the recordings to tests/fixtures/install.)
+    // The package tools are stubs that print text; the scripts run as
+    // written, so exit statuses and messages are the real ones.
+    // `guards_on_recorded_output` below uses the recordings in
+    // tests/fixtures/install; `guards_on_stub_output` keeps the hand-written
+    // texts for plans nobody recorded (dnf `replacing`, zypper upgrades and
+    // removals, NVIDIA lookups, a lock that stays).
 
     /// Stub package tools in a temporary folder at the front of `PATH`.
     struct Rig {
@@ -926,7 +950,7 @@ mod tests {
     const NV: &str = "595.112.07";
 
     #[test]
-    fn guards_on_recorded_output() {
+    fn guards_on_stub_output() {
         // ---- apt (recorded, Debian 12)
         let apt = plain(Manager::Apt, Flavor::Debian, "gstreamer1.0-plugins-bad");
         let new = "Inst libssl3 (3.0.22-1~deb12u2 Debian-Security:12/oldstable-security [amd64])\n\
@@ -1291,5 +1315,412 @@ mod tests {
         let (rc, out) = rig.run(&waiting);
         assert_eq!(rc, 1);
         assert!(out.contains("E: pacman is busy ("), "{out}");
+    }
+
+    /// For `scripts/test-hardware-install.sh` (not part of the normal run):
+    /// writes every script the container runs use below `RAST_INSTALL_SCRIPTS_DIR`:
+    /// `bodies/<flavor>/<package>[.nv-fb|.nv-nofb].{plan,full}.sh` (the part
+    /// inside `sh -c '…'`) and `starts/<flavor>/<package>[…].start.sh` (the
+    /// plan-only line `systemd-run` gets). Run with
+    /// `cargo test --lib -- --ignored --exact hardware::install::scripts::tests::write_scripts_for_containers`.
+    #[test]
+    #[ignore = "writes the scripts for scripts/test-hardware-install.sh"]
+    fn write_scripts_for_containers() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("RAST_INSTALL_SCRIPTS_DIR").expect("RAST_INSTALL_SCRIPTS_DIR"),
+        );
+        let mut written = 0;
+        for mut install in all_installs() {
+            // The rpm families keep their libraries in /usr/lib64.
+            if install.marker.is_some() && matches!(install.manager, Manager::Dnf | Manager::Zypper)
+            {
+                install.marker = Some("/usr/lib64/libnvidia-ml.so.595.112.07".into());
+            }
+            let flavor = format!("{:?}", install.flavor).to_lowercase();
+            let name = match (&install.version, install.fallback_nvidia) {
+                (None, _) => install.package.clone(),
+                (Some(_), true) => format!("{}.nv-fb", install.package),
+                (Some(_), false) => format!("{}.nv-nofb", install.package),
+            };
+            for (folder, file, script) in [
+                (
+                    "bodies",
+                    format!("{name}.plan.sh"),
+                    inner_script(&install, NONCE, Mode::PlanOnly),
+                ),
+                (
+                    "bodies",
+                    format!("{name}.full.sh"),
+                    inner_script(&install, NONCE, Mode::Full),
+                ),
+                (
+                    "starts",
+                    format!("{name}.start.sh"),
+                    start_script(&install, NONCE, Mode::PlanOnly),
+                ),
+            ] {
+                let folder = dir.join(folder).join(&flavor);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(file), script.expect("a valid install")).unwrap();
+                written += 1;
+            }
+        }
+        assert!(written > 150, "{written}");
+    }
+
+    // ---- the guards on the recordings in tests/fixtures/install ---------
+
+    /// One recording: a header of `# key: value` lines, then the tool calls
+    /// as the recording script logged them (`$ command`, the output, `[exit N]`).
+    struct Recording {
+        name: String,
+        header: std::collections::BTreeMap<String, String>,
+        calls: Vec<(String, String, i32)>,
+    }
+
+    impl Recording {
+        fn load(path: &std::path::Path) -> Self {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let mut header = std::collections::BTreeMap::new();
+            let mut calls: Vec<(String, String, i32)> = Vec::new();
+            let mut open: Option<(String, String)> = None;
+            for line in text.lines() {
+                if let Some(command) = line.strip_prefix("$ ") {
+                    assert!(open.is_none(), "{path:?}: {command} starts inside a call");
+                    open = Some((command.to_string(), String::new()));
+                } else if let Some(code) = line
+                    .strip_prefix("[exit ")
+                    .and_then(|r| r.strip_suffix(']'))
+                {
+                    let (command, output) = open.take().unwrap_or_else(|| panic!("{path:?}"));
+                    calls.push((command, output, code.parse().unwrap()));
+                } else if let Some((_, output)) = open.as_mut() {
+                    output.push_str(line);
+                    output.push('\n');
+                } else if let Some(rest) = line.strip_prefix("# ") {
+                    if let Some((key, value)) = rest.split_once(": ") {
+                        header.insert(key.to_string(), value.to_string());
+                    }
+                } else {
+                    assert!(line.is_empty(), "{path:?}: stray line {line:?}");
+                }
+            }
+            assert!(open.is_none(), "{path:?}: a call without its exit");
+            Self {
+                name: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                header,
+                calls,
+            }
+        }
+
+        fn field(&self, key: &str) -> &str {
+            self.header
+                .get(key)
+                .unwrap_or_else(|| panic!("{}: no `{key}` in the header", self.name))
+        }
+
+        fn install(&self) -> Install {
+            let manager = match self.field("manager") {
+                "apt" => Manager::Apt,
+                "dnf" => Manager::Dnf,
+                "zypper" => Manager::Zypper,
+                "pacman" => Manager::Pacman,
+                other => panic!("{}: manager {other}", self.name),
+            };
+            let flavor = match self.field("flavor") {
+                "debian" => Flavor::Debian,
+                "ubuntu" => Flavor::Ubuntu,
+                "fedora" => Flavor::Fedora,
+                "el" => Flavor::El,
+                "opensuse" => Flavor::Opensuse,
+                "arch" => Flavor::Arch,
+                other => panic!("{}: flavor {other}", self.name),
+            };
+            let package = self.field("package");
+            match self.header.get("nvidia") {
+                Some(spec) => {
+                    let (version, marker) = spec.split_once(' ').unwrap();
+                    let fallback = self.field("fallback") == "yes";
+                    Install::new(
+                        manager,
+                        flavor,
+                        package,
+                        Some(version),
+                        Some(marker),
+                        fallback,
+                    )
+                }
+                None => Install::new(manager, flavor, package, None, None, false),
+            }
+            .unwrap_or_else(|| panic!("{}: {package} is not an install", self.name))
+        }
+
+        fn mode(&self) -> Mode {
+            match self.field("mode") {
+                "full" => Mode::Full,
+                _ => Mode::PlanOnly,
+            }
+        }
+
+        /// The recorded calls as stub tools. A call is matched by its whole
+        /// argument text, so a script that asks for anything else than what
+        /// was recorded gets exit 99. `rewrite` (`from => to`) turns a
+        /// recording of a test package into the table package; dpkg's own
+        /// `dpkg-query --search --` is what `dpkg -S` runs.
+        fn rig(&self, extra: &[(&str, &str, i32)], rewrite_to: Option<(&str, &str)>) -> Rig {
+            let rig = Rig::new();
+            type Call = (String, String, i32);
+            let mut by_tool: Vec<(String, Vec<Call>)> = Vec::new();
+            let mut calls: Vec<Call> = self.calls.clone();
+            calls.extend(
+                extra
+                    .iter()
+                    .map(|(c, o, rc)| (c.to_string(), o.to_string(), *rc)),
+            );
+            for (mut command, output, rc) in calls {
+                if let Some(rule) = self.header.get("rewrite") {
+                    let (from, to) = rule.split_once(" => ").unwrap();
+                    command = command.replace(from, to);
+                }
+                if let Some((from, to)) = rewrite_to {
+                    command = command.replace(from, to);
+                }
+                if let Some(rest) = command.strip_prefix("dpkg-query --search -- ") {
+                    command = format!("dpkg -S {rest}");
+                }
+                let (tool, args) = command.split_once(' ').unwrap_or((&command, ""));
+                let entry = match by_tool.iter().position(|(t, _)| t == tool) {
+                    Some(i) => &mut by_tool[i].1,
+                    None => {
+                        by_tool.push((tool.to_string(), Vec::new()));
+                        &mut by_tool.last_mut().unwrap().1
+                    }
+                };
+                entry.push((args.to_string(), output, rc));
+            }
+            for (tool, calls) in by_tool {
+                let mut body = String::from("case \"$*\" in\n");
+                for (i, (args, output, rc)) in calls.iter().enumerate() {
+                    let file = rig.path(&format!("{tool}.{i}.out"));
+                    std::fs::write(&file, output).unwrap();
+                    body.push_str(&format!(
+                        "'{}') cat {file}; exit {rc};;\n",
+                        args.replace('\'', "'\\''")
+                    ));
+                }
+                body.push_str("esac\necho \"unrecorded call: $0 $*\" >&2\nexit 99");
+                rig.stub(&tool, &body);
+            }
+            rig
+        }
+    }
+
+    /// What a pacman script needs from the file system: the package lists
+    /// (and, on request, a lock that stays), moved into the rig and, for the
+    /// lock, shortened to one step.
+    fn pacman_in(rig: &Rig, script: &str, lock: bool) -> String {
+        std::fs::write(rig.path("core.db"), "").unwrap();
+        let mut script = script
+            .replace("/var/lib/pacman/db.lck", &rig.path("db.lck"))
+            .replace("/var/lib/pacman/sync/core.db", &rig.path("core.db"));
+        if lock {
+            std::fs::write(rig.path("db.lck"), "").unwrap();
+            script = script
+                .replace("-gt 300", "-gt 1")
+                .replace("sleep 2", "sleep 0");
+        }
+        script
+    }
+
+    /// Runs one recording and returns the decision the script reached.
+    fn judge(recording: &Recording) -> (i32, String) {
+        let install = recording.install();
+        let rig = recording.rig(&[], None);
+        let mut script = inner_script(&install, NONCE, recording.mode()).unwrap();
+        if install.manager == Manager::Pacman {
+            script = pacman_in(&rig, &script, recording.header.contains_key("lock"));
+            let (rc, out) = rig.run(&script);
+            return (
+                rc,
+                out.replace(&rig.path("db.lck"), "/var/lib/pacman/db.lck"),
+            );
+        }
+        rig.run(&script)
+    }
+
+    fn fixture_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/install")
+    }
+
+    #[test]
+    fn guards_on_recorded_output() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut count = 0;
+        for manager in ["apt", "dnf", "zypper", "pacman"] {
+            let mut files: Vec<_> = std::fs::read_dir(fixture_dir().join(manager))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+                .collect();
+            files.sort();
+            for path in files {
+                let recording = Recording::load(&path);
+                let name = format!("{manager}/{}", recording.name);
+                let decision = recording.field("decision").to_string();
+                let says = recording
+                    .header
+                    .get("says")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let (rc, out) = judge(&recording);
+                let e_lines: Vec<&str> = out.lines().filter(|l| l.starts_with("E: ")).collect();
+                match decision.as_str() {
+                    // The plan only adds packages: the guard passes.
+                    "go-on" if recording.mode() == Mode::PlanOnly => {
+                        assert_eq!((rc, out.trim()), (0, says), "{name}: {out}");
+                    }
+                    // A full run: refresh, plan, guard, then the recorded install.
+                    "go-on" => assert!(rc == 0 && e_lines.is_empty(), "{name}: {rc} {out}"),
+                    // Nothing to install: go to the success check.
+                    "installed" => {
+                        assert_eq!(rc, 0, "{name}: {out}");
+                        assert!(
+                            out.contains(says) && !out.contains(PLAN_OK),
+                            "{name}: {out}"
+                        );
+                    }
+                    "refuse" | "no-provider" | "busy" => {
+                        assert_eq!(rc, 1, "{name}: {out}");
+                        assert!(out.contains(says), "{name}: {out}");
+                        assert!(!e_lines.is_empty(), "{name}: no E: line in {out}");
+                    }
+                    "fallback" => {
+                        assert_eq!(rc, FALLBACK_EXIT, "{name}: {out}");
+                        assert!(out.contains(says), "{name}: {out}");
+                        assert!(e_lines.is_empty(), "{name}: {out}");
+                    }
+                    // The real run stopped at a conflict: pacman's own lines
+                    // come through and the job's line is the last E: line.
+                    "conflict" => {
+                        assert_eq!(rc, 1, "{name}: {out}");
+                        assert_eq!(e_lines.last().copied(), Some(says), "{name}: {out}");
+                        assert!(
+                            out.contains("error: failed to prepare transaction"),
+                            "{name}: {out}"
+                        );
+                    }
+                    other => panic!("{name}: decision {other}"),
+                }
+                seen.insert(decision);
+                count += 1;
+            }
+        }
+        assert!(count >= 40, "{count} recordings");
+        for decision in [
+            "go-on",
+            "refuse",
+            "fallback",
+            "installed",
+            "busy",
+            "no-provider",
+            "conflict",
+        ] {
+            assert!(seen.contains(decision), "no recording decides {decision}");
+        }
+    }
+
+    /// apt's plain guard lets dependency upgrades through (live on prod);
+    /// the same recorded plan stops an NVIDIA library, which falls back to
+    /// NVIDIA's download or, without a fallback, says why.
+    #[test]
+    fn an_apt_upgrade_stops_nvidia_libraries_only() {
+        let recording = Recording::load(&fixture_dir().join("apt/debian-upgrade.txt"));
+        let (rc, out) = judge(&recording);
+        assert_eq!((rc, out.trim()), (0, PLAN_OK), "{out}");
+
+        let spec = recording.field("nvidia-variant");
+        let (package, version) = spec.split_once(' ').unwrap();
+        let marker = "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07";
+        let madison = format!(
+            "{package} | {version} | http://localhost/debian bookworm/non-free amd64 Packages\n"
+        );
+        let extra = [
+            (
+                "dpkg -S /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07",
+                "x\n",
+                0,
+            ),
+            ("apt-cache madison libnvidia-encode1", madison.as_str(), 0),
+        ];
+        let rewrite = Some((" gstreamer1.0-tools", " libnvidia-encode1=595.112.07-1"));
+        for (fallback, want_rc, want) in [
+            (
+                true,
+                FALLBACK_EXIT,
+                format!("RAST: nvidia-download {NONCE} apt would also change other packages"),
+            ),
+            (false, 1, format!("E: {REFUSED_DRIVER}")),
+        ] {
+            let install = Install::new(
+                Manager::Apt,
+                Flavor::Debian,
+                package,
+                Some("595.112.07"),
+                Some(marker),
+                fallback,
+            )
+            .unwrap();
+            let rig = recording.rig(&extra, rewrite);
+            let (rc, out) = rig.run(&inner_script(&install, NONCE, Mode::PlanOnly).unwrap());
+            assert_eq!(rc, want_rc, "{out}");
+            assert!(out.contains(&want), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_zypper_run_with_nothing_to_do_goes_to_the_success_check() {
+        // Recorded on Tumbleweed: exit 0 and "Nothing to do." for a package
+        // that is there; the script installs nothing and exits 0, in both
+        // modes (the job's check then finds the package).
+        let recording = Recording::load(&fixture_dir().join("zypper/tumbleweed-installed.txt"));
+        let install = recording.install();
+        for mode in [Mode::PlanOnly, Mode::Full] {
+            let rig = recording.rig(&[], None);
+            let (rc, out) = rig.run(&inner_script(&install, NONCE, mode).unwrap());
+            assert_eq!(rc, 0, "{out}");
+            assert!(
+                out.contains("RAST: gstreamer-utils is installed already")
+                    && !out.contains(PLAN_OK),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pacman_conflict_is_named_by_the_script_only_for_a_conflict() {
+        let recording = Recording::load(&fixture_dir().join("pacman/arch-removal-full.txt"));
+        let install = recording.install();
+        // Another failure of the real run keeps pacman's own lines and
+        // exit status, without the conflict line.
+        let mut other = Recording::load(&fixture_dir().join("pacman/arch-removal-full.txt"));
+        let last = other.calls.len() - 1;
+        other.calls[last] = (
+            other.calls[last].0.clone(),
+            "error: failed retrieving file 'x' from the mirror\n".into(),
+            1,
+        );
+        let rig = other.rig(&[], None);
+        let script = pacman_in(
+            &rig,
+            &inner_script(&install, NONCE, Mode::Full).unwrap(),
+            false,
+        );
+        let (rc, out) = rig.run(&script);
+        assert_eq!(rc, 1, "{out}");
+        assert!(out.contains("failed retrieving file"), "{out}");
+        assert!(!out.contains("conflicting package"), "{out}");
+        // The conflict line has no quote, brace or double dollar.
+        let script = inner_script(&install, NONCE, Mode::Full).unwrap();
+        assert!(script.contains(CONFLICT_PACMAN), "{script}");
     }
 }

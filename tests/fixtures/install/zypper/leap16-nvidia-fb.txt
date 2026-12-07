@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: zypper
+# flavor: opensuse
+# package: nvidia-video-G07
+# mode: plan
+# nvidia: 595.112.07 /usr/lib64/libnvidia-ml.so.595.112.07
+# fallback: yes
+# decision: fallback
+# says: RAST: nvidia-download 0123456789abcdef no package owns the loaded driver libraries
+$ rpm -qf /usr/lib64/libnvidia-ml.so.595.112.07
+error: file /usr/lib64/libnvidia-ml.so.595.112.07: No such file or directory
+[exit 1]

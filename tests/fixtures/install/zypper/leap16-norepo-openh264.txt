@@ -1,0 +1,15 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: zypper
+# flavor: opensuse
+# package: gstreamer-plugins-bad
+# mode: plan
+# rewrite: zypper --no-refresh install --dry-run --no-recommends libopenh264 => zypper -n --no-refresh install --dry-run --no-recommends gstreamer-plugins-bad
+# note: recorded for libopenh264 (needs repo-openh264 on Leap 16, off here): no provider
+# decision: no-provider
+# says: E: zypper has no package gstreamer-plugins-bad
+$ zypper --no-refresh install --dry-run --no-recommends libopenh264
+'libopenh264' not found in package names. Trying capabilities.
+No provider of 'libopenh264' found.
+Nothing to do.
+[exit 104]
