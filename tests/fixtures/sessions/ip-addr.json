@@ -1,0 +1,32 @@
+[
+  {"ifindex": 1, "ifname": "lo", "flags": ["LOOPBACK", "UP", "LOWER_UP"],
+   "addr_info": [
+     {"family": "inet", "local": "127.0.0.1", "prefixlen": 8, "scope": "host", "label": "lo"},
+     {"family": "inet6", "local": "::1", "prefixlen": 128, "scope": "host", "noprefixroute": true}
+   ]},
+  {"ifindex": 2, "ifname": "eth0", "flags": ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"],
+   "addr_info": [
+     {"family": "inet", "local": "192.0.2.10", "prefixlen": 24, "broadcast": "192.0.2.255", "scope": "global", "label": "eth0"},
+     {"family": "inet6", "local": "2001:db8:1:2::10", "prefixlen": 64, "scope": "global", "dynamic": true},
+     {"family": "inet6", "local": "2001:db8:1:2:4c3b:9a1f:77aa:1d02", "prefixlen": 64, "scope": "global", "temporary": true, "dynamic": true},
+     {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"}
+   ]},
+  {"ifindex": 3, "ifname": "eth1", "flags": ["BROADCAST", "UP"],
+   "addr_info": [
+     {"family": "inet", "local": "203.0.113.7", "prefixlen": 8, "scope": "global", "label": "eth1"}
+   ]},
+  {"ifindex": 4, "ifname": "docker0", "flags": ["BROADCAST", "MULTICAST", "UP"],
+   "addr_info": [
+     {"family": "inet", "local": "172.17.0.1", "prefixlen": 16, "scope": "global", "label": "docker0"}
+   ]},
+  {"ifindex": 5, "ifname": "tailscale0", "flags": ["POINTOPOINT", "MULTICAST", "NOARP", "UP"],
+   "addr_info": [
+     {"family": "inet", "local": "100.64.0.5", "prefixlen": 32, "scope": "global", "label": "tailscale0"},
+     {"family": "inet6", "local": "fd7a:115c:a1e0::1", "prefixlen": 128, "scope": "global"}
+   ]},
+  {"ifindex": 6, "ifname": "ppp0", "flags": ["POINTOPOINT", "UP"],
+   "addr_info": [
+     {"family": "inet", "local": "198.51.100.1", "address": "198.51.100.2", "prefixlen": 32, "scope": "global", "label": "ppp0"}
+   ]},
+  {"ifindex": 7, "ifname": "dummy0", "flags": ["BROADCAST", "NOARP"]}
+]

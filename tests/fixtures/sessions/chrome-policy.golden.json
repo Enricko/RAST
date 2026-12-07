@@ -1,0 +1,38 @@
+{
+  "AllowFileSelectionDialogs": true,
+  "AudioCaptureAllowed": false,
+  "BackgroundModeEnabled": false,
+  "BrowserAddPersonEnabled": false,
+  "BrowserGuestModeEnabled": false,
+  "BrowserSignin": 0,
+  "DefaultBrowserSettingEnabled": false,
+  "DefaultFileSystemWriteGuardSetting": 2,
+  "DefaultGeolocationSetting": 2,
+  "DefaultNotificationsSetting": 2,
+  "DefaultSensorsSetting": 2,
+  "DefaultSerialGuardSetting": 2,
+  "DefaultWebBluetoothGuardSetting": 2,
+  "DefaultWebHidGuardSetting": 2,
+  "DefaultWebUsbGuardSetting": 2,
+  "DeveloperToolsAvailability": 2,
+  "DownloadDirectory": "/run/session/downloads",
+  "DownloadRestrictions": 1,
+  "ExtensionInstallBlocklist": [
+    "*"
+  ],
+  "MetricsReportingEnabled": false,
+  "PasswordManagerEnabled": false,
+  "PrintingEnabled": false,
+  "PromptForDownloadLocation": false,
+  "RestoreOnStartup": 1,
+  "SyncDisabled": true,
+  "URLBlocklist": [
+    "file://*",
+    "chrome://*",
+    "devtools://*",
+    "chrome-untrusted://*",
+    "view-source:*"
+  ],
+  "VideoCaptureAllowed": false,
+  "WebRtcIPHandling": "default_public_interface_only"
+}

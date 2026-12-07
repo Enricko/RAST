@@ -574,6 +574,10 @@ fn install_staged(
         if let Some(server) = &app.server {
             archive::executable_inside(&root, &server.executable)
                 .map_err(|e| format!("app server: {e}"))?;
+            if let Some(sessions) = &server.sessions {
+                archive::executable_inside(&root, &sessions.stream)
+                    .map_err(|e| format!("app stream program: {e}"))?;
+            }
         }
     }
     // 5. Version checks in the staging location.

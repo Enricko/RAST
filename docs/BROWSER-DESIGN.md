@@ -4426,7 +4426,7 @@ and these properties; every value comes from the helper's own checks.
 -p ProtectControlGroups=yes -p ProtectHostname=yes -p ProtectClock=yes -p RestrictNamespaces=yes
 -p LockPersonality=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
 -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
--p IPAddressDeny=localhost link-local multicast <the host's addresses with their prefixes>
+-p IPAddressDeny=localhost link-local multicast <each of the host's own addresses alone: /32, /128>
 -p SocketBindDeny=ipv4:tcp ipv6:tcp
 -p TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755
 -p BindReadOnlyPaths=<rs>/config/session.json:/run/session/session.json <rs>/x11:/run/session/x11 <rs>/audio:/run/session/audio
@@ -4811,7 +4811,10 @@ Hard rules and where they hold:
   3 GiB memory floor.
 - ICE: remote candidates on loopback, link-local, multicast or the host's
   addresses dropped, and `IPAddressDeny` on the stream unit; no TCP
-  listener (`SocketBindDeny`).
+  listener (`SocketBindDeny`). The stream unit denies each host address
+  alone, without its prefix, so R reaches clients on the server's own LAN
+  (decided 2026-12-07); the package's server unit already shares the host
+  network, so this adds no reach a package lacks today.
 - Routes and the WebSocket pass RAST's sign-in, CSRF and access checks
   (phase 3's pass-through); attach only by the owning account.
 
