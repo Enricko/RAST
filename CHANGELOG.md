@@ -47,6 +47,29 @@ this file by `scripts/changelog-section.sh`.
   only at the running driver's version and stop when apt would change any
   installed package; other packages stop when apt would remove one. Activity
   log action `hardware.install`.
+- **Install on every distribution, from Control Panel → Hardware.** Install
+  follows the server's own distribution and package manager (apt, dnf,
+  zypper or pacman) instead of apt alone. Each encoder lists a neutral need
+  ("Intel VA-API driver"), and RAST picks the package for the distribution
+  (`system` and each row's `need` in `GET /api/hardware`). Every package manager
+  simulates first and stops when the plan would change an installed package.
+  Packages from third-party repositories (RPM Fusion, EPEL, Debian non-free,
+  Ubuntu multiverse, OpenH264) name the repository with a how-to link while it is
+  off; turning it on stays with the administrator. NVIDIA's video libraries
+  come from NVIDIA at exactly the loaded driver's version when the
+  distribution has no matching package: RAST downloads the installer over
+  HTTPS, checks NVIDIA's checksum, and the root helper keeps only the video
+  libraries, unpacked by RAST's own program in a unit without network (the
+  installer never runs) into a root-owned folder, `<data_dir>/hardware/nvidia/<version>`,
+  that only NVENC test units use. The root helper serves `hardware` 4 with the
+  `nvidia-libs` action (`sudo systemctl restart rast-terminal.service`
+  enables it; until then `POST /api/hardware/install` answers 409
+  `helper_restart` for NVIDIA's download). The activity log's `hardware.install`
+  line names the package, the manager or NVIDIA as the source, the shortened
+  checksum and the files kept. Detection also scans the folders Arch
+  (`/usr/lib`) and Fedora and openSUSE (`/usr/lib64`) use. See
+  [docs/API.md](docs/API.md#hardware-admin), [docs/TERMINAL.md](docs/TERMINAL.md#nvidia-libraries)
+  and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md#hardware--install).
 - **WebSocket pass-through for app packages.** A manifest lists up to four
   paths in `app.server.webSockets`, and RAST takes the page's WebSocket on
   those paths to the package's server after the sign-in and access checks, a

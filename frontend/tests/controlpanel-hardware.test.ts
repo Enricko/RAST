@@ -292,6 +292,33 @@ test("NVIDIA's download, its fallback and its license are described before Insta
   assert.equal(usesNvidiaDownload({ ...distro, fallback: null }), false);
 });
 
+test("only https links to the pages RAST names are kept", () => {
+  const entry = (repository: unknown, licenseUrl: unknown) =>
+    parseReport({
+      install: [{ need: "intel-va-driver", label: "Intel VA-API driver", package: "p", manager: "dnf", source: "distro", repository, licenseUrl }],
+    }).install[0];
+  const repo = (url: unknown) => ({ id: "r", name: "R", enabled: false, url });
+  assert.equal(entry(repo("https://rpmfusion.org/Configuration"), null).repository!.url, "https://rpmfusion.org/Configuration");
+  assert.equal(entry(repo("https://en.opensuse.org/Openh264"), null).repository!.url, "https://en.opensuse.org/Openh264");
+  for (const bad of [
+    "javascript:alert(1)",
+    "http://rpmfusion.org/Configuration",
+    "https://evil.example/Configuration",
+    "https://rpmfusion.org.evil.example/x",
+    "https://user:pw@rpmfusion.org/x",
+    "https://rpmfusion.org:8443/x",
+    "//rpmfusion.org/x",
+    "not a url",
+  ]) {
+    assert.equal(entry(repo(bad), null).repository!.url, null, bad);
+  }
+  const license = "https://download.nvidia.com/XFree86/Linux-x86_64/595.112.07/license.txt";
+  assert.equal(entry(null, license).licenseUrl, license);
+  for (const bad of ["http://download.nvidia.com/x", "https://rpmfusion.org/x", "data:text/html,x", "https://download.nvidia.com.evil.example/x"]) {
+    assert.equal(entry(null, bad).licenseUrl, null, bad);
+  }
+});
+
 test("a need with no package names its project and points to the system's tool", () => {
   const rows = parseReport({
     video: [

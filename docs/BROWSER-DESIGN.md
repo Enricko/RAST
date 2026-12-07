@@ -1048,8 +1048,9 @@ absolute path:
   system. GStreamer builds its registry fresh in that `/tmp` for each
   test, so a registry cached while a library was missing never hides an
   element (the phase 0 lesson), and it sees only the bound node.
-- `LD_LIBRARY_PATH` is never set. Phase 0's extracted-library workaround is
-  not repeated: a missing or mismatched library is reported, with a hint.
+- `LD_LIBRARY_PATH` is set only for NVENC units, only to RAST's checked
+  folder (§17.18.7). Phase 0's extracted-library workaround is not repeated:
+  a missing or mismatched library is reported, with a hint.
 - `MemoryDenyWriteExecute` stays off: GStreamer's ORC and CUDA generate
   code.
 - Checked on this server on 2026-12-05 with these properties: `/dev` in the
@@ -1380,7 +1381,8 @@ Also: no accelerators, no V4L2 nodes; disks `nvme0n1` (nvme, 256 GB) and
   accepts regular files, exists only in test builds.
 - Pipelines and unit properties come from fixed templates; element names
   come from fixed lists. `systemd-run` and `gst-launch-1.0` are called by
-  absolute path, without a shell. `LD_LIBRARY_PATH` is never set; GStreamer
+  absolute path, without a shell. `LD_LIBRARY_PATH` is set only for NVENC
+  units, only to RAST's checked folder (§17.18.7); GStreamer
   loads system plugins only (`GST_PLUGIN_PATH*` empty) with a fresh
   registry per unit.
 - Bounds: one probe at a time, ≤ 48 units, 120 s per probe, 15 s per unit;
@@ -2027,8 +2029,8 @@ Release notes name AMD and Arc only after a check on such hardware.
   tracepoints). After the drop the kernel refuses new perf events
   (`perf_event_paranoid` 4). Without an Intel PMU, or with paranoid ≤ 0,
   the unit gets no capability at all.
-- The binary is RAST's own, checked as in §15.6. `LD_LIBRARY_PATH` is never
-  set; NVML comes from the system's library path, as for the probe.
+- The binary is RAST's own, checked as in §15.6. This unit never gets
+  `LD_LIBRARY_PATH`; NVML comes from the system's library path.
 - Non-administrators get no PCI address, model or helper message (§16.9).
   No GPU UUID, serial or driver version enters the monitor.
 - Bounds: one metrics request at a time in the helper; at most one unit
@@ -2948,7 +2950,9 @@ released when the job ends, never runs or panics.
 
 ### 17.18 Follow-up: Install on every distribution
 
-Status: plan (2026-12-06), on main at 0d7590f.
+Status: built and reviewed, pending deploy (plan 2026-12-06, on main at
+0d7590f; branch `feat/hardware-install-distros`; security review: approve with
+low findings, fixed).
 
 The maintainer decided on 2026-12-06: "One install should install according
 to the server they use, Debian or Ubuntu or anything else, without apt."
@@ -3616,12 +3620,18 @@ The test-runner runs the full suite after each task.
   packages (`--no-remove` on apt; no `--allowerasing` on dnf; `--noconfirm`
   conflicts answer no on pacman; zypper installs the plan it just showed,
   without a refresh between).
-- Repositories are read, never written; RAST adds no keys or sources.
+- Repositories are read, never written; RAST adds no sources and imports no
+  keys itself. dnf and pacman may import the GPG key that an
+  administrator-configured repository names, on first use.
 - The download: one host, HTTPS, NVIDIA's checksum file, strict sizes, hash
-  again in the helper, ELF headers checked. Trust rests on TLS to
+  again in the helper while it copies the file into a sealed `memfd` that the
+  unpack unit reads (the hashed bytes are the unpacked bytes), ELF headers
+  checked, free space checked on both sides. Trust rests on TLS to
   `download.nvidia.com` (open question 3).
 - Unpacking runs RAST's own code in a `DynamicUser` unit without network,
-  devices or the data folder, with memory, task and time limits; NVIDIA's
+  devices or the data folder, with the kernel, control-group, clock, hostname,
+  namespace and `/proc` protections of §17.18.7's unit, memory, task and time
+  limits; NVIDIA's
   installer and its shell header never run. The helper accepts a fixed frame
   of named files only.
 - The folder is root-owned and walked with `O_NOFOLLOW` before every use.
@@ -3637,6 +3647,22 @@ The test-runner runs the full suite after each task.
   768 MiB; header 2 MiB; tar 2 GiB and 4096 entries; kept files 512 MiB;
   unpack unit 256 MiB memory and 300 s; scripts 4096 bytes.
 - No new route prefix, table, `rast.toml` key or port. One crate (`ruzstd`).
+- Known limits (review of 2026-12-07, accepted as they are):
+  - I3: dnf and pacman may import the GPG key that an administrator-configured
+    repository names, on first use; RAST adds no repository and no key.
+  - I4: `hardware/` sits in the `rast`-owned data folder, so the `rast`
+    account could swap the tree between the helper's walk and an NVENC
+    unit's `dlopen`; what it gains is code in a sandboxed unit with GPU
+    access, below what `rast` already reaches through the helper. Phase 4's
+    encoder units revisit this (bind the folder by file descriptor, or a
+    root-only folder outside the data folder).
+  - I6: the `set_*_for_tests` setters are public and `#[doc(hidden)]` in
+    production builds; only `tests/` calls them and no configuration or API
+    reaches them.
+  - I8: with the data folder at 0750 (`packages_shell_path` off), the
+    DynamicUser NVENC units cannot enter it, so libraries from NVIDIA
+    install but the probe still reports NVENC as missing; the default 0751
+    (and this server) is unaffected.
 
 #### 17.18.15 Risks
 

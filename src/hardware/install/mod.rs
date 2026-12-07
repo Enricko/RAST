@@ -886,7 +886,7 @@ pub async fn start(
         if outcome.is_ok() {
             // The new userspace shows in the next probe; a Rescan that
             // cannot leave devices in use alone waits for the administrator.
-            if let Err(in_use) = job_state.hardware.rescan().await {
+            if let Err(in_use) = job_state.hardware.rescan_after_install().await {
                 tracing::info!(message = %in_use.message, "no rescan after the install");
             }
         }

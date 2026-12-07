@@ -324,6 +324,8 @@ pub struct InUse {
 pub enum Rescan {
     /// A scan was running: the report follows it.
     Joined,
+    /// An install is running: its own scan follows when it ends.
+    AfterInstall,
     /// A scan started, leaving out these devices (keys of leased devices:
     /// PCI addresses and V4L2 node names), which keep their earlier results.
     Started { skipped: Vec<String> },
@@ -521,11 +523,13 @@ impl Hardware {
         inventory
     }
 
-    /// Marks a scan as running; `false` when one already runs.
-    fn begin(&self) -> bool {
+    /// Marks a scan as running; `false` when one already runs or an install
+    /// holds the claim (`after_install`: the install's own Rescan, which
+    /// reads what the install left, may start).
+    fn begin(&self, after_install: bool) -> bool {
         {
             let mut shared = self.lock();
-            if shared.scanning {
+            if shared.scanning || (shared.installing.is_some() && !after_install) {
                 return false;
             }
             shared.scanning = true;
@@ -570,7 +574,7 @@ impl Hardware {
     /// Devices with leases are left out of the helper's tests. Returns
     /// whether this call ran the scan.
     pub async fn scan(&self, force: bool) -> bool {
-        if !self.begin() {
+        if !self.begin(false) {
             return false;
         }
         let (skip, _) = self.leased_devices();
@@ -584,13 +588,26 @@ impl Hardware {
     /// out. A helper older than [`HARDWARE_PROBE_SKIP_SINCE`] cannot, so
     /// with such leases the Rescan is refused (nothing starts).
     pub async fn rescan(self: &Arc<Self>) -> Result<Rescan, InUse> {
+        self.rescan_with(false).await
+    }
+
+    /// The Rescan an install job asks for after it ended well: it starts
+    /// while the job still holds its claim.
+    pub(crate) async fn rescan_after_install(self: &Arc<Self>) -> Result<Rescan, InUse> {
+        self.rescan_with(true).await
+    }
+
+    async fn rescan_with(self: &Arc<Self>, after_install: bool) -> Result<Rescan, InUse> {
         let (skip, held) = self.leased_devices();
         if !skip.is_empty() && self.helper_lacks_skip().await {
             return Err(InUse {
                 message: in_use_message(held),
             });
         }
-        if !self.begin() {
+        if !after_install && self.lock().installing.is_some() {
+            return Ok(Rescan::AfterInstall);
+        }
+        if !self.begin(after_install) {
             return Ok(Rescan::Joined);
         }
         let this = self.clone();
@@ -1257,6 +1274,35 @@ pub(crate) mod tests {
         assert!(rig.hardware.scan(true).await);
         assert_eq!(helper.probes(), 2);
         assert_eq!(rig.hardware.report().await["probe"]["fromCache"], false);
+    }
+
+    #[tokio::test]
+    async fn no_scan_starts_while_an_install_holds_its_claim() {
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
+        let rig = rig("no-gpu", Some(helper.client())).await;
+        rig.hardware.lock().installing = Some(install::Running {
+            package: "p".to_string(),
+            job_id: String::new(),
+        });
+        assert!(!rig.hardware.scan(true).await);
+        assert_eq!(rig.hardware.rescan().await, Ok(Rescan::AfterInstall));
+        assert_eq!(helper.probes(), 0);
+        assert_eq!(rig.hardware.report().await["scanning"], false);
+        // The install's own Rescan starts.
+        assert_eq!(
+            rig.hardware.rescan_after_install().await,
+            Ok(Rescan::Started { skipped: vec![] })
+        );
+        for _ in 0..200 {
+            if rig.hardware.report().await["scanning"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(helper.probes(), 1);
+        // Once the claim ends, scans start as before.
+        rig.hardware.lock().installing = None;
+        assert!(rig.hardware.scan(true).await);
     }
 
     #[tokio::test]

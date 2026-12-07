@@ -288,8 +288,8 @@ accounts get 403. Serial numbers and GPU UUIDs are never read.
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/hardware` | the report below; answers at once, also while a scan runs (`scanning: true`) |
-| POST | `/api/hardware/rescan` | CSRF token required; starts a scan that ignores the stored probe and answers the report right away with `scanning: true`; a scan that already runs is joined (audited `hardware.rescan`). Devices that have leases are skipped and keep their earlier results; with a helper older than `hardware` 3 and leases present the answer is 409 `in_use` |
-| POST | `/api/hardware/install` | CSRF token required; `{package}`; installs a package the current probe suggests (a `video[]` row's `install`) as a job and answers `{jobId}`; when the job succeeds a Rescan starts (devices in use are left out as for Rescan). 409 `in_progress` while an install or a scan runs, 404 `not_suggested` for any other name, 400 `bad_request` for a body that is not `{package}`; audited `hardware.install` (package, result) |
+| POST | `/api/hardware/rescan` | CSRF token required; starts a scan that ignores the stored probe and answers the report right away with `scanning: true`; a scan that already runs is joined, and during an install the install's own scan follows when it ends (audited `hardware.rescan`). Devices that have leases are skipped and keep their earlier results; with a helper older than `hardware` 3 and leases present the answer is 409 `in_use` |
+| POST | `/api/hardware/install` | CSRF token required; `{package}`; installs a package of the report's `install[]` as a job and answers `{jobId}` (answers below); when the job succeeds a Rescan starts (devices in use are left out as for Rescan); audited `hardware.install` |
 | GET | `/api/hardware/leases` | the encoders' devices with their slots and use, and every lease (below) |
 | DELETE | `/api/hardware/leases/{leaseId}` | CSRF token required; ends a lease: `{ended: true}`, or 404 `unknown_lease`. The app reads the reason `ended-by-admin` |
 | PUT | `/api/hardware/devices/{key}/slots` | CSRF token required; `{slots: 0-32}` or `{slots: null}` (the default); answers the device as `GET /api/hardware/leases` shows it. Running leases stay; new ones wait for room. 400 `bad_request`, 404 `unknown_device` (audited `hardware.slots`) |
@@ -340,25 +340,80 @@ Response (camelCase; trimmed):
   (`missing-element`, `failed`, `no-output`, `timeout`, `no-device`,
   `driver-mismatch`, `skipped`) with an `error` and, when RAST knows which
   userspace is missing, a `hint`.
-- A row whose hint names a package RAST may install carries `install`:
-  `{"package": "gstreamer1.0-plugins-bad", "version": null}`, else `null`. The
-  fixed list is `gstreamer1.0-plugins-bad`, `-good`, `-ugly`,
-  `gstreamer1.0-libav`, `intel-media-va-driver-non-free`, `i965-va-driver`,
-  `mesa-va-drivers` and `libnvidia-encode-<major>` / `libnvidia-decode-<major>`
-  (these carry `version`, the loaded kernel module's version, such as
-  `595.112.07`). A missing element whose plugin and driver files are present
-  has neither `hint` nor `install`: the GPU offers no such encoder. The
-  top-level `install` array lists each distinct package once:
-  `[{"package", "version", "fixes": [{"device", "pciAddress", "api", "codec",
-  "direction"}], "installing": false, "jobId": null}]`; `installing` and
-  `jobId` follow a running install (the page reads `hardware.changed` and the
-  job). The install runs apt in its own unit `rast-component-hw-<package>`
-  (the root helper, as for server components), never removes anything
-  (`--no-remove`, after a simulation that refuses removals), and
-  NVIDIA libraries install at exactly the loaded module's version: apt
-  simulates the install first and a plan that would upgrade, downgrade or
-  remove a package ends the job with "apt would also change the NVIDIA driver;
-  install it at a time the server can restart".
+- `system` describes the server's distribution, read from `/etc/os-release`
+  and the package manager's own files: `{"name": "Fedora Linux 44",
+  "id": "fedora", "versionId": "44", "family": "dnf", "flavor": "fedora",
+  "manager": "dnf", "immutable": false, "nvidiaDownload": true}`. `family` is
+  the package manager of the distribution's family (`apt`, `dnf`, `zypper` or
+  `pacman`; `null` when RAST has no table for the system) and `flavor` the
+  naming of its packages (`debian`, `ubuntu`, `fedora`, `el`, `opensuse` or
+  `arch`). `manager` is the tool the Install button runs: the family's, when
+  it is present and the system is not image-based, else `null`. `immutable`
+  marks an image-based system, which gets the needs and NVIDIA's download but
+  no package manager install. `nvidiaDownload` is true when the NVIDIA module
+  is loaded on x86_64 or aarch64.
+- A row that is missing something RAST can name carries `need`, the answer to
+  "what does this encoder need": `{"need": "intel-va-driver", "label": "Intel
+  VA-API driver", "upstream": "Intel media-driver", "package":
+  "intel-media-driver", "manager": "dnf", "version": null, "source":
+  "distro", "fallback": null, "repository": {"id": "rpmfusion-nonfree",
+  "name": "RPM Fusion nonfree", "enabled": false, "url":
+  "https://rpmfusion.org/Configuration"}}`. The needs are neutral (the
+  encoder's own words); RAST computes the package from the server's
+  distribution. A need without a package for this distribution has `package`,
+  `manager` and `source` set to `null` and only `label` and `upstream` to
+  show. The row's `install` field in `video[]` is that same object (`null`
+  when nothing is missing). A page loaded from before this field still reads
+  `package` and `version`.
+- The top-level `install` array has one entry per distinct package that has an
+  Install or a repository line. Each entry has:
+
+| Field | Meaning |
+| --- | --- |
+| `need` | the first need the entry covers (`needs` holds all) |
+| `label` | that need's plain name |
+| `upstream` | the project behind it (for a need with no package) |
+| `package` | the package the manager installs, or `NVIDIA-Linux-<arch>-<version>` for NVIDIA's download; the name `POST /api/hardware/install` takes |
+| `manager` | `apt`, `dnf`, `zypper` or `pacman`; `null` for NVIDIA's download |
+| `version` | the loaded NVIDIA module's version for NVIDIA libraries, else `null` |
+| `source` | `distro` (the manager's repositories) or `nvidia` (NVIDIA's download) |
+| `fallback` | `nvidia` when the distribution has no package at the loaded driver's version and the install goes on with NVIDIA's download inside the same job; else `null` |
+| `repository` | `{id, name, enabled, url}` of the third-party repository the package comes from (RPM Fusion, EPEL, Debian non-free, Ubuntu multiverse, openSUSE's OpenH264 repository), else `null`. `url` is the repository's how-to page over `https`. RAST reads these repositories and never turns one on |
+| `licenseUrl` | NVIDIA's license page for the driver version (`https://download.nvidia.com/...`) when the entry can use NVIDIA's download, else `null`; the page shows it before Install |
+| `needs`, `labels` | the ids and plain names of every need the package covers |
+| `fixes` | the `video[]` rows the package fixes: `[{"device", "pciAddress", "api", "codec", "direction"}]` |
+| `installing`, `jobId` | follow a running install (the page reads `hardware.changed` and the job) |
+
+  The install runs the manager in its own unit `rast-component-hw-<package>`
+  (the root helper, as for server components). It simulates first and refuses
+  a plan that would remove, upgrade or downgrade an installed package, so
+  nothing installed changes; NVIDIA libraries install at exactly the loaded
+  module's version. When the plan would change other packages or the
+  distribution has no package at that version, the install goes on with
+  NVIDIA's download if the entry has `fallback: "nvidia"`. NVIDIA's download
+  runs in the job: RAST downloads the installer over HTTPS from
+  `download.nvidia.com`, checks it against NVIDIA's checksum, and the root
+  helper keeps the video libraries only
+  ([TERMINAL.md](TERMINAL.md#nvidia-libraries)).
+
+  `POST /api/hardware/install {package}` answers:
+
+| Status | Code | When |
+| --- | --- | --- |
+| 200 | none: `{jobId}` | the job started |
+| 400 | `bad_request` | a body that is not `{package}` |
+| 404 | `not_suggested` | the name is not the `package` of a current `install[]` entry, or an NVIDIA entry no longer matches the loaded module |
+| 409 | `in_progress` | an install or a scan runs |
+| 409 | `repository_off` | the entry's repository is off; the answer also carries `repository` (`{id, name, enabled, url}`). Turn it on, then Rescan |
+| 409 | `helper_restart` | NVIDIA's download needs the root helper at `hardware` 4 and the running helper is older: `sudo systemctl restart rast-terminal.service`, then Install again |
+
+  Audit action `hardware.install` has one line of detail, without addresses:
+  `Intel VA-API driver: intel-media-driver with dnf: installed`, `NVIDIA video
+  encoding library: NVIDIA-Linux-x86_64-595.112.07 from NVIDIA (sha256
+  8a0aa63b…): kept libnvidia-encode.so.595.112.07, libnvcuvid.so.595.112.07`
+  (a fallback starts with the distribution's reason), or `… failed (<the
+  package manager's last error line>)` with any `user:password@` removed from
+  the address in it.
 - `summary.h264Encoders` lists the confirmed H.264 encoders in this order:
   NVENC, VA-API, V4L2 M2M, software.
 - `probe.state` is one of:

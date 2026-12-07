@@ -113,11 +113,24 @@ impl NeedId {
     }
 }
 
+/// A stored version that fails [`valid_version`] reads as none.
+fn version_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = Option::<String>::deserialize(deserializer)?;
+    Ok(version.filter(|v| valid_version(v)))
+}
+
 /// A need and, for the NVIDIA ones, the loaded module's version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Need {
     pub id: NeedId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "version_or_none"
+    )]
     pub version: Option<String>,
 }
 
@@ -650,6 +663,24 @@ impl Resolver<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stored_need_with_a_bad_version_reads_as_none() {
+        let read = |text: &str| serde_json::from_str::<Need>(text).unwrap();
+        assert_eq!(
+            read(r#"{"id":"nvidia-encode","version":"595.112.07"}"#).version,
+            Some("595.112.07".to_string())
+        );
+        for bad in ["595.1; id", "", "a.b", "1..2", "../x", "1.2.3.4.5.6.7.8.9"] {
+            let json = serde_json::json!({"id": "nvidia-encode", "version": bad}).to_string();
+            assert_eq!(read(&json).version, None, "{bad}");
+        }
+        assert_eq!(read(r#"{"id":"nvidia-encode"}"#).version, None);
+        assert_eq!(
+            read(r#"{"id":"nvidia-encode","version":null}"#).version,
+            None
+        );
+    }
+
     use super::*;
     use crate::hardware::distro::Family;
 

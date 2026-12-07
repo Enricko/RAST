@@ -104,6 +104,40 @@ starts, but hardening is reduced. `Type=simple`, `Restart=on-failure` and
 | Socket | `/var/run/docker.sock`, group `docker` | The worker user is added to `docker` when the group exists |
 | Docker absent | Applications app reports “unavailable” | The rest of RAST is fully functional |
 
+## Hardware → Install
+
+Control Panel → Hardware installs what an encoder needs with the server's own
+package manager (details in [API.md](API.md#hardware-admin)). "Verified in
+containers" means `scripts/test-hardware-install.sh` ran the plan and the
+install of the GStreamer needs in a disposable container of that distribution
+and recorded the package manager's output into `tests/fixtures/install/`,
+which the guard tests replay. No dnf, zypper or pacman server has run it yet.
+
+| Family | Manager | Distributions | Status |
+| --- | --- | --- | --- |
+| Debian and Ubuntu | apt | Ubuntu 26.04 | **Tested on this server** (plan and install checks through `systemd-run`) |
+| Debian and Ubuntu | apt | Debian 12 and 13 | Verified in containers (plan, install, installed already, non-free and multiverse off and on, an upgrade or removal that is refused, NVIDIA's libraries) |
+| Fedora and the RHEL family | dnf | Fedora 44, AlmaLinux 10, Rocky Linux 9 | Verified in containers (plan, install, installed already, a lock wait, an upgrade that is refused, RPM Fusion and OpenH264 repositories off and on) |
+| openSUSE | zypper | Tumbleweed, Leap 16 | Verified in containers (plan, install, installed already, no provider, repository off) |
+| Arch | pacman | Arch Linux | Verified in containers (plan, install, installed already, pending updates, a removal that is refused, a lock, a repository missing) |
+
+Not recorded yet, so covered by hand-written stand-ins in the tests until a
+real run shows the manager's own text:
+
+- dnf plans that replace a package, and RHEL 10 and CentOS Stream 10 (AlmaLinux
+  10 stands in for them);
+- zypper plans that upgrade, remove or downgrade packages, a busy zypper, and
+  an answer without a plan header;
+- NVIDIA libraries through dnf, zypper and pacman on a real server (the
+  package owner lookups and `nvidia-download` fallbacks are recorded for Rocky
+  9 and Leap 16 only; Arch has none);
+- the full install job under systemd on Fedora, Rocky and Arch, SELinux in
+  enforcing mode with RAST's library folder, and image-based systems (Silverblue,
+  MicroOS), which get the needs and NVIDIA's download but no package install;
+- NVIDIA's download and unpack on an aarch64 server, and drivers that NVIDIA
+  publishes only under `/tesla/` (no checksum; the page names the distribution's
+  package instead).
+
 ## Browsers
 
 The web desktop targets current evergreen browsers (latest two stable versions

@@ -1,0 +1,15 @@
+# RAST install guard fixture. Written by hand from the shape of the recorded answers (not recorded
+# with scripts/test-hardware-install.sh): an exit 0 answer that shows no plan header.
+# manager: zypper
+# flavor: opensuse
+# package: gstreamer-plugins-bad
+# mode: plan
+# note: no "The following ... NEW packages ... going to be installed:" line
+# decision: refuse
+# says: E: zypper showed no plan that adds new packages; run zypper install by hand to see why
+$ zypper -n --no-refresh install --dry-run --no-recommends gstreamer-plugins-bad
+Loading repository data...
+Reading installed packages...
+Resolving package dependencies...
+Backend:  classic_rpmtrans --dry-run
+[exit 0]

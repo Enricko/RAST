@@ -169,6 +169,8 @@ pub struct Options {
     pub max_bytes: u64,
     /// Free bytes on the disk of a path (`None`: unknown).
     pub free_space: fn(&Path) -> Option<u64>,
+    /// Bytes the unpacked libraries may take beside the installer.
+    pub kept_bytes: u64,
 }
 
 impl Default for Options {
@@ -177,6 +179,7 @@ impl Default for Options {
             chunk: CHUNK,
             max_bytes: MAX_DOWNLOAD_BYTES,
             free_space,
+            kept_bytes: 0,
         }
     }
 }
@@ -520,7 +523,9 @@ pub fn download(
         }
         if !checked_space {
             checked_space = true;
-            let needed = (answer_total - have).saturating_add(FREE_MARGIN);
+            let needed = (answer_total - have)
+                .saturating_add(options.kept_bytes)
+                .saturating_add(FREE_MARGIN);
             match (options.free_space)(&dir) {
                 Some(free) if free >= needed => {}
                 Some(free) => {
@@ -643,6 +648,13 @@ pub fn want_for(inventory: &Inventory, version: &str) -> Want {
     Want { cuda: !has_cuda }
 }
 
+/// The most the libraries of `want` take once unpacked: the size caps of
+/// each (about 30 MB for encode and decode and 200 MB more for CUDA in
+/// practice; the caps keep the estimate safe).
+pub fn kept_bytes(want: Want) -> u64 {
+    want.libs().iter().map(|lib| lib.cap()).sum()
+}
+
 /// Where one NVIDIA install reports to.
 pub type Report = Arc<dyn Fn(u64, u64, String) + Send + Sync>;
 
@@ -689,7 +701,10 @@ pub async fn install(
         .ok_or_else(|| AppError::internal("RAST's data folder is not known"))?
         .path;
     let source = Source::of(hardware);
-    let options = Options::default();
+    let options = Options {
+        kept_bytes: kept_bytes(want),
+        ..Options::default()
+    };
     let fetched = {
         let (dir, version, report, cancel) = (
             data_dir.clone(),
@@ -1259,6 +1274,20 @@ pub(crate) mod tests {
         assert!(rig.run().is_err());
         rig.options.free_space = |_| Some(100_000 + FREE_MARGIN);
         assert!(rig.run().is_ok());
+    }
+
+    #[test]
+    fn the_libraries_to_unpack_count_in_the_space() {
+        let mut rig = Rig::new();
+        rig.server.put_run("x86_64", V, NAME, &body(100_000));
+        let kept = kept_bytes(Want { cuda: false });
+        assert!(kept < kept_bytes(Want { cuda: true }));
+        rig.options.kept_bytes = kept;
+        rig.options.free_space = |_| Some(100_000 + FREE_MARGIN + 144 * MIB - 1);
+        assert!(rig.run().is_err());
+        rig.options.free_space = |_| Some(100_000 + FREE_MARGIN + 144 * MIB);
+        assert!(rig.run().is_ok());
+        assert_eq!(kept, 144 * MIB);
     }
 
     #[test]

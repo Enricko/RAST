@@ -48,6 +48,8 @@ pub const DOWNLOADS_DIR: &str = "hardware-downloads";
 pub const MAX_DOWNLOAD_BYTES: u64 = 768 * 1024 * 1024;
 const SUMS_FILE: &str = "SHA256SUMS";
 const SOURCE_FILE: &str = "source.json";
+/// Left free beyond the libraries' own bytes.
+const SPACE_MARGIN: u64 = 16 * 1024 * 1024;
 const STAGING_PREFIX: &str = ".new-";
 /// Entries looked at in one folder, and how deep a removal goes.
 const MAX_NAMES: usize = 64;
@@ -112,6 +114,87 @@ fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
     }
     // SAFETY: a new descriptor nobody else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// An empty file the helper alone holds: a memfd that accepts seals, else
+/// (an old kernel) an unnamed root-owned file in the data folder.
+fn sealed_copy(data_root: RawFd) -> io::Result<fs::File> {
+    // SAFETY: a NUL terminated name and plain flags.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"rast-nvidia-installer".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd >= 0 {
+        return Ok(fs::File::from(owned(fd)?));
+    }
+    let why = io::Error::last_os_error();
+    if why.raw_os_error() != Some(libc::ENOSYS) && why.raw_os_error() != Some(libc::EPERM) {
+        return Err(why);
+    }
+    // SAFETY: "." below a directory descriptor, an unnamed file.
+    let fd = owned(unsafe {
+        libc::openat(
+            data_root,
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    })?;
+    Ok(fs::File::from(fd))
+}
+
+/// Locks the file's bytes: a memfd gets write, shrink and grow seals; an
+/// unnamed file is opened again read-only (nobody else holds it).
+fn seal(mut file: fs::File) -> io::Result<fs::File> {
+    file.flush()?;
+    // SAFETY: fcntl on a descriptor this function owns.
+    let sealed = unsafe {
+        libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+        )
+    };
+    if sealed == 0 {
+        file.rewind()?;
+        return Ok(file);
+    }
+    let why = io::Error::last_os_error();
+    if why.raw_os_error() != Some(libc::EINVAL) {
+        return Err(why);
+    }
+    // Not a memfd: the unnamed file, read-only through /proc.
+    let again = fs::OpenOptions::new()
+        .read(true)
+        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    Ok(again)
+}
+
+/// Free bytes for unprivileged writes on the disk of `fd`.
+fn free_bytes(fd: RawFd) -> Option<u64> {
+    // SAFETY: a zeroed statvfs is a valid out-parameter.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatvfs fills the struct from a descriptor.
+    if unsafe { libc::fstatvfs(fd, &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// Room for `needed` bytes (and a margin), or the sentence that says not.
+fn check_space(free: Option<u64>, needed: u64) -> Result<(), String> {
+    let needed = needed.saturating_add(SPACE_MARGIN);
+    match free {
+        Some(free) if free >= needed => Ok(()),
+        Some(free) => Err(format!(
+            "RAST's data folder needs {} MB free for the libraries; {} MB are free",
+            needed.div_ceil(1024 * 1024),
+            free / (1024 * 1024)
+        )),
+        None => Err("the free space in RAST's data folder is unknown".to_string()),
+    }
 }
 
 const DIR_FLAGS: libc::c_int =
@@ -304,6 +387,11 @@ fn open_nvidia(dd: &DataDir) -> Result<Option<OwnedFd>, String> {
 /// Walks `hardware`, `nvidia` and `<version>`, then the files inside. `Err`
 /// says why the folder is unused.
 pub fn walk(dd: &DataDir, version: &str) -> Result<RastFolder, String> {
+    walk_libs(dd, version).map(|(folder, _)| folder)
+}
+
+/// [`walk`], with the set of libraries the folder holds.
+fn walk_libs(dd: &DataDir, version: &str) -> Result<(RastFolder, HashSet<Lib>), String> {
     if !valid_version(version) {
         return Err("not a driver version".to_string());
     }
@@ -343,12 +431,13 @@ pub fn walk(dd: &DataDir, version: &str) -> Result<RastFolder, String> {
     if !libs.contains(&Lib::Encode) && !libs.contains(&Lib::Decode) {
         return Err("the folder holds no video library".to_string());
     }
-    Ok(RastFolder {
+    let folder = RastFolder {
         version: version.to_string(),
         encode: libs.contains(&Lib::Encode),
         decode: libs.contains(&Lib::Decode),
         cuda: libs.contains(&Lib::Cuda),
-    })
+    };
+    Ok((folder, libs))
 }
 
 /// The folder for the loaded module's `version`, when the walk passes.
@@ -393,7 +482,20 @@ fn remove_tree(parent: RawFd, name: &str, owner: u32, depth: usize) -> Result<()
 /// the module's version differs, and `nvidia/<module>` itself when
 /// `system_complete` says the system has every library it holds. With no
 /// module loaded (`None`) everything stays. Returns the names removed.
+///
+/// While an unpack writes into this data folder the call removes nothing:
+/// the staging folder and the folder being replaced are the unpack's. An
+/// unpack that starts meanwhile waits for the call to end.
 pub fn cleanup(dd: &DataDir, module: Option<&str>, system_complete: bool) -> Vec<String> {
+    let running = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
+    if running.contains(&dd.path) {
+        return Vec::new();
+    }
+    cleanup_locked(dd, module, system_complete)
+}
+
+/// [`cleanup`] for the unpack itself, which owns the folder.
+fn cleanup_locked(dd: &DataDir, module: Option<&str>, system_complete: bool) -> Vec<String> {
     let Some(module) = module.filter(|m| valid_version(m)) else {
         return Vec::new();
     };
@@ -521,6 +623,18 @@ impl SystemdUnpacker {
             "PrivateDevices=yes",
             "ProtectSystem=strict",
             "ProtectHome=yes",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectControlGroups=yes",
+            "RestrictNamespaces=yes",
+            "LockPersonality=yes",
+            "ProtectClock=yes",
+            "ProtectHostname=yes",
+            "ProtectProc=invisible",
+            "ProcSubset=pid",
+            "SystemCallArchitectures=native",
+            "PrivateIPC=yes",
         ] {
             argv.push("-p".to_string());
             argv.push(p.to_string());
@@ -626,6 +740,32 @@ pub struct NvidiaLibs {
 /// One request at a time.
 static BUSY: Mutex<()> = Mutex::new(());
 
+/// The data folders an unpack is writing into right now: the probe's
+/// cleanup leaves these alone.
+static UNPACKING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Marks `path` as unpacking until dropped.
+struct Unpacking(PathBuf);
+
+impl Unpacking {
+    fn start(path: &Path) -> Self {
+        UNPACKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+        Self(path.to_path_buf())
+    }
+}
+
+impl Drop for Unpacking {
+    fn drop(&mut self) {
+        let mut list = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = list.iter().position(|p| *p == self.0) {
+            list.swap_remove(i);
+        }
+    }
+}
+
 impl NvidiaLibs {
     /// This machine: RAST's config for the data folder, `/` for sysfs, and
     /// the peer account (RAST's service account) as the downloads' owner.
@@ -659,7 +799,9 @@ impl NvidiaLibs {
     }
 
     /// Opens the downloaded installer the way §17.18.7 says (below the data
-    /// folder, no link followed, owned by RAST's account) and hashes it.
+    /// folder, no link followed, owned by RAST's account), hashes it and copies
+    /// it into a sealed file the unpack reads: the bytes hashed are the bytes
+    /// unpacked, whatever RAST's account does to the download afterwards.
     fn open_download(&self, arch: Arch, version: &str, sha256: &str) -> Result<fs::File, Failure> {
         let root = open_root(&self.data.path)
             .map_err(|e| Failure::new("not_found", format!("the data folder: {e}")))?;
@@ -690,8 +832,12 @@ impl NvidiaLibs {
             ));
         }
         let mut file = fs::File::from(fd);
+        let mut sealed = sealed_copy(root.as_raw_fd()).map_err(|e| {
+            Failure::failed(format!("the downloaded installer could not be held: {e}"))
+        })?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 1024 * 1024];
+        let mut total = 0u64;
         loop {
             let n = file
                 .read(&mut buffer)
@@ -699,17 +845,28 @@ impl NvidiaLibs {
             if n == 0 {
                 break;
             }
+            total += n as u64;
+            if total > MAX_DOWNLOAD_BYTES {
+                return Err(Failure::new(
+                    "unsafe",
+                    "the downloaded installer is not a plain file of RAST's account within its size",
+                ));
+            }
             hasher.update(&buffer[..n]);
+            sealed
+                .write_all(&buffer[..n])
+                .map_err(|e| Failure::failed(format!("the downloaded installer: {e}")))?;
         }
+        drop(file);
         if hex::encode(hasher.finalize()) != sha256 {
             return Err(Failure::new(
                 "checksum",
                 "the downloaded installer does not match its checksum",
             ));
         }
-        file.rewind()
-            .map_err(|e| Failure::failed(format!("the downloaded installer: {e}")))?;
-        Ok(file)
+        seal(sealed).map_err(|e| {
+            Failure::failed(format!("the downloaded installer could not be held: {e}"))
+        })
     }
 
     /// `{"do":"nvidia-libs"}`: checks the loaded module and the download,
@@ -722,6 +879,7 @@ impl NvidiaLibs {
         want: Want,
     ) -> Result<Answer, Failure> {
         let _one_at_a_time = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let _unpacking = Unpacking::start(&self.data.path);
         let module = self.module_version();
         if module.as_deref() != Some(version) {
             return Err(Failure::new(
@@ -736,7 +894,7 @@ impl NvidiaLibs {
             .map_err(Failure::failed)?;
         let frames = makeself::read_frame(output.as_slice(), arch, version, want)
             .map_err(Failure::failed)?;
-        install_frames(&self.data, version, arch, sha256, &frames, &module)
+        install_frames(&self.data, version, arch, sha256, want, &frames, &module)
     }
 }
 
@@ -764,6 +922,7 @@ fn install_frames(
     version: &str,
     arch: Arch,
     sha256: &str,
+    want: Want,
     frames: &[Frame],
     module: &Option<String>,
 ) -> Result<Answer, Failure> {
@@ -771,6 +930,8 @@ fn install_frames(
     let root = open_root(&dd.path).map_err(|e| failed(format!("the data folder: {e}")))?;
     let hardware = ensure_dir(root.as_raw_fd(), HARDWARE_DIR, dd.owner).map_err(failed)?;
     let nvidia = ensure_dir(hardware.as_raw_fd(), NVIDIA_DIR, dd.owner).map_err(failed)?;
+    let needed: u64 = frames.iter().map(|f| f.bytes.len() as u64).sum();
+    check_space(free_bytes(nvidia.as_raw_fd()), needed).map_err(failed)?;
     let staging = format!("{STAGING_PREFIX}{version}");
     match fstatat(nvidia.as_raw_fd(), &staging) {
         Ok(_) => remove_tree(nvidia.as_raw_fd(), &staging, dd.owner, 0).map_err(failed)?,
@@ -832,13 +993,21 @@ fn install_frames(
         let _ = remove_tree(nvidia.as_raw_fd(), &staging, dd.owner, 0);
         return Err(failed(why));
     }
-    if let Err(why) = walk(dd, version) {
+    let walked = walk_libs(dd, version).and_then(|(_, libs)| {
+        let asked: HashSet<Lib> = want.libs().into_iter().collect();
+        if libs == asked {
+            Ok(())
+        } else {
+            Err("the folder does not hold exactly the libraries asked for".to_string())
+        }
+    });
+    if let Err(why) = walked {
         let _ = remove_tree(nvidia.as_raw_fd(), version, dd.owner, 0);
         return Err(failed(format!(
             "the new folder did not pass its walk: {why}"
         )));
     }
-    let removed = cleanup(dd, module.as_deref(), false);
+    let removed = cleanup_locked(dd, module.as_deref(), false);
     Ok(Answer {
         version: version.to_string(),
         files: kept,
@@ -1343,7 +1512,12 @@ pub(crate) mod tests {
             "/usr/bin/systemd-run --quiet --wait --pipe --collect \
              --unit=rast-hw-nvidia-unpack-1a -p DynamicUser=yes -p PrivateNetwork=yes \
              -p IPAddressDeny=any -p RestrictAddressFamilies=AF_UNIX -p PrivateDevices=yes \
-             -p ProtectSystem=strict -p ProtectHome=yes -p InaccessiblePaths=-/var/lib/rast \
+             -p ProtectSystem=strict -p ProtectHome=yes -p ProtectKernelTunables=yes \
+             -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes \
+             -p RestrictNamespaces=yes -p LockPersonality=yes -p ProtectClock=yes \
+             -p ProtectHostname=yes -p ProtectProc=invisible -p ProcSubset=pid \
+             -p SystemCallArchitectures=native -p PrivateIPC=yes \
+             -p InaccessiblePaths=-/var/lib/rast \
              -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p MemoryDenyWriteExecute=yes \
              -p SystemCallFilter=@system-service -p MemoryMax=256M -p TasksMax=4 \
              -p RuntimeMaxSec=300 -p LimitCORE=0 -- /usr/local/bin/rast hardware \
@@ -1368,5 +1542,140 @@ pub(crate) mod tests {
                 )
                 .is_err());
         }
+    }
+
+    #[test]
+    fn the_probes_cleanup_leaves_an_unpack_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dd = data(dir.path());
+        plant(&dd, "595.1.1");
+        let nvidia = dir.path().join("hardware/nvidia");
+        fs::create_dir_all(nvidia.join(".new-595.2.2/inner")).unwrap();
+        {
+            // An unpack writes here: nothing goes, not even old versions.
+            let _unpack = Unpacking::start(&dd.path);
+            assert!(cleanup(&dd, Some("595.2.2"), false).is_empty());
+            assert!(nvidia.join(".new-595.2.2/inner").is_dir());
+            assert!(nvidia.join("595.1.1").is_dir());
+        }
+        // Without one the probe tidies as before.
+        let removed = cleanup(&dd, Some("595.2.2"), false);
+        assert_eq!(removed, [".new-595.2.2", "595.1.1"]);
+    }
+
+    #[test]
+    fn the_new_folder_holds_exactly_the_libraries_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let dd = data(dir.path());
+        let frames = |libs: &[Lib]| -> Vec<Frame> {
+            libs.iter()
+                .map(|lib| Frame {
+                    lib: *lib,
+                    bytes: elf(62, 3, 1000),
+                })
+                .collect()
+        };
+        let module = Some(V.to_string());
+        let put = |libs: &[Lib], want: Want| {
+            install_frames(&dd, V, Arch::X86_64, "ab", want, &frames(libs), &module)
+        };
+        // Fewer than asked for, and more than asked for: both are refused
+        // and the folder goes.
+        let error = put(&[Lib::Encode, Lib::Decode], Want { cuda: true }).unwrap_err();
+        assert!(error.message.contains("exactly"), "{}", error.message);
+        assert!(!dd.version_dir(V).exists());
+        let error = put(
+            &[Lib::Encode, Lib::Decode, Lib::Cuda, Lib::PtxJit],
+            Want::default(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("exactly"), "{}", error.message);
+        assert!(!dd.version_dir(V).exists());
+        // CUDA without its PTX compiler is not what was asked for either.
+        assert!(put(&[Lib::Encode, Lib::Decode, Lib::Cuda], Want { cuda: true }).is_err());
+        assert!(put(&[Lib::Encode, Lib::Decode], Want::default()).is_ok());
+        assert!(walk(&dd, V).is_ok());
+    }
+
+    /// Reads the sealed stdin it is given and says what it found.
+    /// The seals, the bytes and whether they could be written.
+    type Seen = Option<(i32, Vec<u8>, bool)>;
+
+    struct Inspect(std::sync::Arc<Mutex<Seen>>);
+
+    impl Unpacker for Inspect {
+        fn unpack(
+            &self,
+            mut input: fs::File,
+            arch: Arch,
+            version: &str,
+            want: Want,
+        ) -> Result<Vec<u8>, String> {
+            // SAFETY: fcntl on a descriptor this function holds.
+            let seals = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GET_SEALS) };
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).unwrap();
+            // The bytes cannot change through the descriptor or its path.
+            let writable = input.write_all(b"x").is_ok()
+                || fs::OpenOptions::new()
+                    .write(true)
+                    .open(format!("/proc/self/fd/{}", input.as_raw_fd()))
+                    .and_then(|mut again| again.write_all(b"x"))
+                    .is_ok();
+            *self.0.lock().unwrap() = Some((seals, bytes, writable));
+            let mut out = Vec::new();
+            input.rewind().unwrap();
+            makeself::unpack(input, arch, version, want, &mut out)?;
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn the_unpack_reads_the_bytes_that_were_hashed() {
+        let rig = Rig::new();
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        rig.libs(Box::new(Inspect(seen.clone())))
+            .serve(V, Arch::X86_64, &rig.sha256, Want::default())
+            .unwrap();
+        let (seals, bytes, writable) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), rig.sha256);
+        let want = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        assert_eq!(seals & want, want, "seals {seals:#x}");
+        assert!(!writable);
+    }
+
+    #[test]
+    fn the_unnamed_file_fallback_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = open_root(dir.path()).unwrap();
+        // SAFETY: "." below a directory descriptor, an unnamed file.
+        let fd = owned(unsafe {
+            libc::openat(
+                root.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        })
+        .unwrap();
+        let mut file = fs::File::from(fd);
+        file.write_all(b"installer").unwrap();
+        let mut sealed = seal(file).unwrap();
+        let mut text = String::new();
+        sealed.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "installer");
+        assert!(sealed.write_all(b"x").is_err());
+    }
+
+    #[test]
+    fn the_free_space_covers_the_libraries() {
+        assert!(check_space(Some(40 * 1024 * 1024), 20 * 1024 * 1024).is_ok());
+        let error = check_space(Some(30 * 1024 * 1024), 20 * 1024 * 1024).unwrap_err();
+        assert!(error.contains("MB free"), "{error}");
+        assert!(check_space(None, 1).unwrap_err().contains("unknown"));
+        // The real disk of a folder answers.
+        let dir = tempfile::tempdir().unwrap();
+        let root = open_root(dir.path()).unwrap();
+        assert!(free_bytes(root.as_raw_fd()).is_some());
     }
 }

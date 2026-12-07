@@ -36,6 +36,34 @@ function str(value: unknown, fallback = ""): string {
 function strOrNull(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
 }
+/**
+ * An `https:` address on one of `hosts` (no credentials, no port), else null:
+ * the page only links to the pages RAST names.
+ */
+function httpsUrlOn(value: unknown, hosts: readonly string[]): string | null {
+  const text = strOrNull(value);
+  if (!text) return null;
+  try {
+    const url = new URL(text);
+    const ok =
+      url.protocol === "https:" && url.username === "" && url.password === "" && url.port === "" && hosts.includes(url.hostname);
+    return ok ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Where a repository's how-to page may live (src/hardware/needs.rs). */
+export const HOWTO_HOSTS = [
+  "wiki.debian.org",
+  "help.ubuntu.com",
+  "rpmfusion.org",
+  "docs.fedoraproject.org",
+  "en.opensuse.org",
+] as const;
+/** Where NVIDIA's license page lives. */
+export const LICENSE_HOSTS = ["download.nvidia.com"] as const;
+
 function num(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
@@ -142,7 +170,7 @@ function parseRepository(raw: unknown): HardwareRepository | null {
   const e = obj(raw);
   const name = str(e.name);
   if (!name) return null;
-  return { id: str(e.id, name), name, enabled: e.enabled === true, url: strOrNull(e.url) };
+  return { id: str(e.id, name), name, enabled: e.enabled === true, url: httpsUrlOn(e.url, HOWTO_HOSTS) };
 }
 
 /**
@@ -169,7 +197,7 @@ function parseInstallPackage(raw: unknown): HardwareInstallPackage | null {
     source,
     fallback: e.fallback === "nvidia" ? "nvidia" : null,
     repository: parseRepository(e.repository),
-    licenseUrl: strOrNull(e.licenseUrl),
+    licenseUrl: httpsUrlOn(e.licenseUrl, LICENSE_HOSTS),
   };
 }
 

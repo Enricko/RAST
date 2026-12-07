@@ -40,6 +40,8 @@ const REFUSED_ZYPPER: &str =
     "zypper would also change installed packages; update the server (zypper dup or up), then Install";
 const REFUSED_PACMAN: &str =
     "pacman lists updates for this server; update it (pacman -Syu), then Install";
+const NO_PLAN_ZYPPER: &str =
+    "zypper showed no plan that adds new packages; run zypper install by hand to see why";
 const BUSY_ZYPPER: &str = "zypper is busy; try again when the other package tool is done";
 const BUSY_PACMAN: &str = "pacman is busy (/var/lib/pacman/db.lck)";
 const CONFLICT_PACMAN: &str =
@@ -260,6 +262,7 @@ fn zypper(install: &Install, refuse: &Refuse, mode: Mode) -> String {
         ),
     };
     let refusal = refuse.say(REFUSED_ZYPPER, CHANGES_OTHERS);
+    let no_plan = refuse.say(NO_PLAN_ZYPPER, CHANGES_OTHERS);
     inner.push_str(&format!(
         "sim=$(zypper -n --no-refresh install --dry-run --no-recommends{licenses} {target} 2>&1); rc=$?; \
          case $rc in 0) ;; 104) {absent};; \
@@ -269,7 +272,9 @@ fn zypper(install: &Install, refuse: &Refuse, mode: Mode) -> String {
          hdr=$(printf \"%s\\n\" \"$sim\" | grep \"^The following \"); \
          case $? in 0|1) ;; *) {refusal};; esac; \
          printf \"%s\\n\" \"$hdr\" | grep -Evq \"^The following ([0-9]+ )?NEW packages? (is|are) going to be installed:$|^The following .* will not be installed|^$\"; \
-         case $? in 1) ;; *) {refusal};; esac; "
+         case $? in 1) ;; *) {refusal};; esac; \
+         printf \"%s\\n\" \"$hdr\" | grep -Eq \"^The following ([0-9]+ )?NEW packages? (is|are) going to be installed:$\"; \
+         case $? in 0) ;; *) {no_plan};; esac; "
     ));
     inner.push_str(&match mode {
         // The plan just shown is the one that installs: no refresh between.
@@ -845,6 +850,8 @@ mod tests {
             "case $? in 0|1) ;; *) echo \"E: zypper would also change installed packages; update the server (zypper dup or up), then Install\"; exit 1;; esac; ",
             "printf \"%s\\n\" \"$hdr\" | grep -Evq \"^The following ([0-9]+ )?NEW packages? (is|are) going to be installed:$|^The following .* will not be installed|^$\"; ",
             "case $? in 1) ;; *) echo \"E: zypper would also change installed packages; update the server (zypper dup or up), then Install\"; exit 1;; esac; ",
+            "printf \"%s\\n\" \"$hdr\" | grep -Eq \"^The following ([0-9]+ )?NEW packages? (is|are) going to be installed:$\"; ",
+            "case $? in 0) ;; *) echo \"E: zypper showed no plan that adds new packages; run zypper install by hand to see why\"; exit 1;; esac; ",
             "zypper -n --no-refresh install --no-recommends gstreamer-plugins-bad; rc=$?; ",
             "if [ $rc -eq 7 ]; then echo \"E: zypper is busy; try again when the other package tool is done\"; fi; exit $rc"
         );
@@ -1179,6 +1186,18 @@ mod tests {
                 "{change}: {out}"
             );
         }
+        // An answer without a plan header is not a plan: nothing installs.
+        for text in [
+            "Loading repository data...\nReading installed packages...\nResolving package dependencies...\n",
+            "Resolving package dependencies...\n\nThe following package is going to be upgraded:\n  libfoo\n",
+        ] {
+            rig.prints("zypper", text, 0);
+            let (rc, out) = rig.run(&plan_of(&zypper));
+            assert_eq!(rc, 1, "{out}");
+            assert!(out.contains("E: zypper "), "{out}");
+            assert!(!out.contains(PLAN_OK), "{out}");
+        }
+        rig.prints("zypper", new_only, 0);
         // The recorded "No provider" answer, and a busy zypper.
         rig.prints("zypper", "Loading repository data...\nReading installed packages...\nNo provider of 'gstreamer-plugins-ugly-codecs' found.\n", 104);
         let (rc, out) = rig.run(&plan_of(&zypper));

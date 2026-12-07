@@ -67,6 +67,7 @@ async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -
     };
     let detail = match outcome {
         Rescan::Joined => "joined a running scan".to_string(),
+        Rescan::AfterInstall => "an install is running; its own scan follows".to_string(),
         Rescan::Started { skipped } if skipped.is_empty() => "started a scan".to_string(),
         Rescan::Started { skipped } => {
             format!(
