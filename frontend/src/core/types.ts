@@ -791,24 +791,73 @@ export interface HardwareVideoRow {
   install: HardwareInstallPackage | null;
 }
 
-/** A package RAST may install for a missing encoder (`NVIDIA` libraries carry the driver's version). */
+/** A repository a package needs, from `install[].repository`. */
+export interface HardwareRepository {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** The official how-to for turning it on. */
+  url: string | null;
+}
+
+/** Where an install comes from: the system's package tool, or NVIDIA's own download. */
+export type HardwareInstallSource = "distro" | "nvidia";
+
+/**
+ * What a missing encoder needs (`video[].install` and `install[]`). `package`
+ * is null when this system has nothing RAST installs (the page then names the
+ * upstream project). `NVIDIA` libraries carry the loaded driver's version.
+ */
 export interface HardwareInstallPackage {
-  package: string;
+  package: string | null;
   version: string | null;
+  /** The neutral need, such as `intel-va-driver`. */
+  need: string | null;
+  /** "Intel VA-API driver". */
+  label: string | null;
+  /** "Intel media-driver": the project that makes it. */
+  upstream: string | null;
+  /** `apt`, `dnf`, `zypper` or `pacman`; null for NVIDIA's download or no package tool. */
+  manager: string | null;
+  source: HardwareInstallSource | null;
+  /** `nvidia` when NVIDIA's download takes over if the package tool has no match. */
+  fallback: "nvidia" | null;
+  repository: HardwareRepository | null;
+  /** NVIDIA's license for the download. */
+  licenseUrl: string | null;
 }
 
 /** One suggested package of `GET /api/hardware` (`install[]`). */
 export interface HardwareInstall extends HardwareInstallPackage {
+  package: string;
+  /** The needs it serves, with their plain names. */
+  needs: string[];
+  labels: string[];
   /** PCI addresses (or `cpu`) and codecs it fixes. */
   fixes: Array<{ device: string; pciAddress: string | null; api: string; codec: string; direction: string }>;
   installing: boolean;
   jobId: string | null;
 }
 
+/** The `system` block of `GET /api/hardware`. */
+export interface HardwareSystem {
+  /** "Ubuntu 26.04 LTS". */
+  name: string;
+  id: string | null;
+  versionId: string | null;
+  family: string | null;
+  flavor: string | null;
+  /** The package tool RAST uses here; null on an unknown or image-based system. */
+  manager: string | null;
+  immutable: boolean;
+  nvidiaDownload: boolean;
+}
+
 /** The parts of `GET /api/hardware` the Hardware page reads. */
 export interface HardwareReport {
   scannedAt: number | null;
   scanning: boolean;
+  system: HardwareSystem | null;
   gpus: Array<{
     pciAddress: string;
     name: string | null;

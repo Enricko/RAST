@@ -42,17 +42,30 @@ import {
   engineLoadText,
   grantSwitches,
   inUseValue,
+  installErrorText,
   leaseLine,
+  manualNeeds,
+  MANUAL_TEXT,
   MAX_SLOTS,
   memoryText,
   monitorFor,
+  needsLine,
+  nvidiaDownloadText,
+  nvidiaFallbackText,
+  needName,
+  packageLine,
   parseGrants,
   parseLeases,
   parseReport,
   parseSlotsInput,
   readyValue,
+  repositoryLine,
+  repositoryOff,
   RESTART_HELPER_TEXT,
   slotsFieldValue,
+  systemNote,
+  systemText,
+  usesNvidiaDownload,
   type CodecRow,
 } from "./hardware-view";
 import { emptyList, hint, liveLabel, panelSection, tabStrip, toolButton, valueRow } from "./panel";
@@ -63,9 +76,6 @@ const TABS = [
   { id: "inuse", label: "In use" },
   { id: "apps", label: "Apps" },
 ];
-
-const NVIDIA_NOTE =
-  "Installs the NVIDIA video encoding library that matches the driver now running. Nothing else on the server changes; if apt would change the driver, the install stops and says so.";
 
 interface Data {
   report: HardwareReport;
@@ -98,7 +108,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   /** Installs this page started: package → job id. */
   const started = new Map<string, string>();
   const jobLines = new Map<string, string>();
-  let installError: string | null = null;
+  let installError: { title: string; message: string } | null = null;
 
   const [report, leases, grants, gpus] = await Promise.all([
     ctx.api.get<unknown>("/api/hardware").then(parseReport),
@@ -156,22 +166,25 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   const installing = (name: string): boolean => Boolean(suggestion(name)?.installing) || started.has(name);
   const anyBusy = (): boolean => data.report.scanning || data.report.install.some((i) => i.installing) || started.size > 0;
 
-  const startInstall = async (pkg: HardwareInstallPackage): Promise<void> => {
+  const startInstall = async (pkg: HardwareInstallPackage & { package: string }): Promise<void> => {
     installError = null;
     try {
       const { jobId } = await ctx.api.post<{ jobId: string }>("/api/hardware/install", { package: pkg.package });
       started.set(pkg.package, jobId);
     } catch (error) {
-      installError = apiErrorMessage(error);
+      const code = error instanceof ApiError ? error.code : "";
+      installError = { title: "The install did not start", message: installErrorText(code, apiErrorMessage(error), suggestion(pkg.package)?.repository ?? pkg.repository) };
     }
     await reload(["report"]);
     if (!disposed) draw();
   };
 
-  /** An Install button, or the install's live progress while it runs. */
-  const installControl = (pkg: HardwareInstallPackage): HTMLElement => {
-    if (installing(pkg.package)) {
-      const jobId = jobOf(pkg.package);
+  /** An Install button, or the install's live progress while it runs. Nothing when this system has no package for the need. */
+  const installControl = (pkg: HardwareInstallPackage): HTMLElement | null => {
+    const name = pkg.package;
+    if (!name) return null;
+    if (installing(name)) {
+      const jobId = jobOf(name);
       return h(
         "span",
         { class: "syn-install hw-install", role: "status", ariaLive: "polite" },
@@ -179,15 +192,43 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
         h(
           "span",
           { class: "syn-install-text" },
-          h("strong", {}, `Installing ${pkg.package}…`),
-          h("span", { class: "small muted", dataset: jobId ? { jobLine: jobId } : {} }, (jobId && jobLines.get(jobId)) || "Starting apt"),
+          h("strong", {}, `Installing ${needName(pkg)}…`),
+          h("span", { class: "small muted", dataset: jobId ? { jobLine: jobId } : {} }, (jobId && jobLines.get(jobId)) || "Starting…"),
         ),
       );
     }
-    const button = h("button", { class: "btn btn-primary btn-sm", type: "button", ariaLabel: `Install ${pkg.package}`, onClick: () => void startInstall(pkg) }, iconSvg("download", 14), "Install") as HTMLButtonElement;
-    button.disabled = anyBusy();
-    if (button.disabled) button.title = "An install or a scan is running";
+    const button = h("button", { class: "btn btn-primary btn-sm", type: "button", ariaLabel: `Install ${needName(pkg)}`, onClick: () => void startInstall({ ...pkg, package: name }) }, iconSvg("download", 14), "Install") as HTMLButtonElement;
+    button.disabled = anyBusy() || repositoryOff(pkg);
+    if (repositoryOff(pkg)) button.title = `Turn on ${pkg.repository!.name} first`;
+    else if (button.disabled) button.title = "An install or a scan is running";
     return button;
+  };
+
+  const link = (text: string, url: string): HTMLElement =>
+    h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text);
+
+  /** The plain lines under a need: repository to turn on, what NVIDIA's download does, its license. Each line shows once. */
+  const installNotes = (installs: readonly HardwareInstallPackage[], shown: Set<string>): HTMLElement[] => {
+    const notes: HTMLElement[] = [];
+    const add = (key: string, make: () => HTMLElement): void => {
+      if (shown.has(key)) return;
+      shown.add(key);
+      notes.push(make());
+    };
+    for (const i of installs) {
+      if (!i.package) add(`manual:${i.need ?? i.upstream}`, () => hint(MANUAL_TEXT));
+      if (i.repository && repositoryOff(i)) {
+        const repo = i.repository;
+        add(`repo:${repo.id}`, () => hint(`${repositoryLine(repo)}, then use Rescan. `, repo.url ? link("How to", repo.url) : ""));
+      }
+      if (i.source === "nvidia") add(`nvidia:${i.version}`, () => hint(nvidiaDownloadText(i)));
+      if (i.fallback === "nvidia") add(`fallback:${i.manager}:${i.version}`, () => hint(nvidiaFallbackText(i)));
+      if (usesNvidiaDownload(i) && i.licenseUrl) {
+        const url = i.licenseUrl;
+        add(`license:${url}`, () => hint("NVIDIA's license applies. ", link("Read the license", url)));
+      }
+    }
+    return notes;
   };
 
   // ---- Pieces ---------------------------------------------------------------------
@@ -294,16 +335,26 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     liveHooks[liveHooks.length - 1]!();
     // Only what encoders need is offered here; decoding libraries are not part of this page.
     const missing = data.report.install.filter((s) => s.fixes.some((f) => f.direction === "encode"));
+    const manual = manualNeeds(data.report.video);
     const helperOld = missing.length === 0 && data.report.video.some((r) => r.direction === "encode" && !r.confirmed && r.hint && !r.install);
     const notes: Array<HTMLElement | null> = [
       data.report.probe.skipping.length ? hint("Devices in use keep their results while the scan runs.") : null,
       !["done", "waiting"].includes(data.report.probe.state) && data.report.probe.message ? hint(data.report.probe.message) : null,
     ];
+    const shown = new Set<string>();
+    const needRow = (s: HardwareInstallPackage, where: string): HTMLElement =>
+      valueRow(
+        needsLine(s),
+        h("span", { class: "hw-need" }, where ? h("span", {}, where) : null, h("span", { class: "small muted" }, packageLine(s))),
+        installControl(s),
+      );
     return [
       panelSection("General", [
         hint(
           "Apps such as RAST Browser show video by encoding it. An encoder is part of a graphics card (GPU) or the processor (CPU). Here you see the encoders this server has, choose which apps may use each one, and see what is using them now.",
         ),
+        valueRow("Server system", systemText(data.report.system)),
+        hint(systemNote(data.report.system)),
         valueRow("Encoders ready", h("span", {}, String(ready), h("span", { class: "muted" }, ` of ${text}`))),
         valueRow("In use now", inUseValue(data.leases.leases)),
         valueRow("Apps allowed", appsValue(data.grants.apps, data.grants.devices)),
@@ -311,11 +362,12 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
         hint("Rescan tests each encoder again. Use it after installing a driver or changing hardware."),
         ...notes,
       ]),
-      missing.length || helperOld
+      missing.length || manual.length || helperOld
         ? panelSection("Missing software", [
             hint("Some encoders need software that is not installed yet. Install it here and the server checks the encoders again by itself."),
-            ...missing.map((s) => valueRow(`Needs ${s.package}`, suggestionText(s), installControl(s))),
-            missing.some((s) => s.package.startsWith("libnvidia-")) ? hint(NVIDIA_NOTE) : null,
+            // Each need carries its own lines, so a repository to turn on sits under the row that waits for it.
+            ...missing.flatMap((s) => [needRow(s, suggestionText(s)), ...installNotes([s], new Set<string>())]),
+            ...manual.flatMap((m) => [needRow(m, ""), ...installNotes([m], shown)]),
             helperOld ? hint(RESTART_HELPER_TEXT) : null,
           ])
         : null,
@@ -325,13 +377,13 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   // ---- Devices ----------------------------------------------------------------------
   const codecLine = (d: HardwareDevice, r: CodecRow): HTMLElement => {
     const what = d.kind === "gpu" ? "this GPU" : d.kind === "cpu" ? "this processor" : "this device";
-    let status: Array<Node | string>;
+    let status: Array<Node | string | null>;
     switch (r.status) {
       case "works":
         status = r.detail ? ["Works", h("span", { class: "muted" }, ` ${r.detail}`)] : ["Works"];
         break;
       case "needs":
-        status = [h("span", { class: "hw-needs" }, `Needs ${r.install!.package}`), installControl(r.install!)];
+        status = [h("span", { class: "hw-needs" }, needsLine(r.install!)), h("span", { class: "small muted" }, packageLine(r.install!)), installControl(r.install!)];
         break;
       case "restart":
         status = [h("span", { class: "hw-needs" }, "Needs more software")];
@@ -342,7 +394,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
       default:
         status = [h("span", { class: "muted" }, "Could not be confirmed")];
     }
-    return h("div", { class: "hw-codec" }, h("strong", { class: "hw-codec-name" }, r.label), ...status);
+    return h("div", { class: "hw-codec" }, h("strong", { class: "hw-codec-name" }, r.label), ...status.filter((x): x is Node | string => x !== null));
   };
 
   const deviceSection = (d: HardwareDevice): HTMLElement => {
@@ -378,7 +430,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     };
     const notes: Array<HTMLElement | null> = [];
     for (const r of codecs) {
-      if (r.status === "needs" && r.install!.package.startsWith("libnvidia-")) notes.push(once(NVIDIA_NOTE));
+      if (r.status === "needs") notes.push(...installNotes([r.install!], shown));
       if (r.status === "restart") notes.push(once(r.hint), once(RESTART_HELPER_TEXT));
       if (r.status === "other") notes.push(once(r.hint));
     }
@@ -525,8 +577,8 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     const problem = installError
       ? banner({
           kind: "error",
-          title: "The install did not finish",
-          message: installError,
+          title: installError.title,
+          message: installError.message,
           action: h("button", { class: "btn btn-sm", type: "button", onClick: () => ((installError = null), draw()) }, "Dismiss"),
         })
       : null;
@@ -549,7 +601,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   const finish = (event: JobEvent | null | undefined, ok: boolean): void => {
     if (!watching(event?.id)) return;
     for (const [name, id] of started) if (id === event!.id) started.delete(name);
-    if (!ok) installError = event!.error ?? "The install stopped.";
+    if (!ok) installError = { title: "The install did not finish", message: event!.error ?? "The install stopped." };
     readAll.run();
   };
   const stops = [

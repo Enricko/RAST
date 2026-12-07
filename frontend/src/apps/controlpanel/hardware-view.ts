@@ -13,6 +13,8 @@ import type {
   HardwareInstall,
   HardwareInstallPackage,
   HardwareKind,
+  HardwareRepository,
+  HardwareSystem,
   HardwareLease,
   HardwareLeases,
   HardwareReport,
@@ -136,10 +138,54 @@ export function parseGrants(raw: unknown): HardwareGrants {
   return { devices: list(e.devices, parseGrantDevice), apps: list(e.apps, parseGrantApp) };
 }
 
+function parseRepository(raw: unknown): HardwareRepository | null {
+  const e = obj(raw);
+  const name = str(e.name);
+  if (!name) return null;
+  return { id: str(e.id, name), name, enabled: e.enabled === true, url: strOrNull(e.url) };
+}
+
+/**
+ * What a missing encoder needs. An earlier server sent only `{package,
+ * version}`: that reads as apt's own package. A need with no package keeps its
+ * words (label, upstream) so the page can name it.
+ */
 function parseInstallPackage(raw: unknown): HardwareInstallPackage | null {
   const e = obj(raw);
-  const name = str(e.package);
-  return name ? { package: name, version: strOrNull(e.version) } : null;
+  const name = strOrNull(e.package);
+  const label = strOrNull(e.label);
+  const upstream = strOrNull(e.upstream);
+  if (!name && !label && !upstream) return null;
+  const older = !("manager" in e) && !("source" in e);
+  const manager = older ? (name ? "apt" : null) : strOrNull(e.manager);
+  const source = e.source === "nvidia" ? "nvidia" : e.source === "distro" || (older && name) ? "distro" : null;
+  return {
+    package: name,
+    version: strOrNull(e.version),
+    need: strOrNull(e.need),
+    label,
+    upstream,
+    manager,
+    source,
+    fallback: e.fallback === "nvidia" ? "nvidia" : null,
+    repository: parseRepository(e.repository),
+    licenseUrl: strOrNull(e.licenseUrl),
+  };
+}
+
+function parseSystem(raw: unknown): HardwareSystem | null {
+  const e = obj(raw);
+  if (Object.keys(e).length === 0) return null;
+  return {
+    name: str(e.name, "Linux"),
+    id: strOrNull(e.id),
+    versionId: strOrNull(e.versionId),
+    family: strOrNull(e.family),
+    flavor: strOrNull(e.flavor),
+    manager: strOrNull(e.manager),
+    immutable: e.immutable === true,
+    nvidiaDownload: e.nvidiaDownload === true,
+  };
 }
 
 function parseVideoRow(raw: unknown): HardwareVideoRow | null {
@@ -166,12 +212,12 @@ function parseInstalls(raw: unknown): HardwareInstall[] {
   return (Array.isArray(raw) ? raw : []).flatMap((item) => {
     const e = obj(item);
     const base = parseInstallPackage(e);
-    if (!base) return [];
+    if (!base?.package) return [];
     const fixes = (Array.isArray(e.fixes) ? e.fixes : []).map((f) => {
       const x = obj(f);
       return { device: str(x.device), pciAddress: strOrNull(x.pciAddress), api: str(x.api), codec: str(x.codec), direction: str(x.direction, "encode") };
     });
-    return [{ ...base, fixes, installing: e.installing === true, jobId: strOrNull(e.jobId) }];
+    return [{ ...base, package: base.package, needs: strings(e.needs), labels: strings(e.labels), fixes, installing: e.installing === true, jobId: strOrNull(e.jobId) }];
   });
 }
 
@@ -183,6 +229,7 @@ export function parseReport(raw: unknown): HardwareReport {
     // A stored probe that fit has no scan time of its own: its run time stands in.
     scannedAt: numOrNull(e.scannedAt) ?? numOrNull(probe.finishedAt),
     scanning: e.scanning === true,
+    system: parseSystem(e.system),
     gpus: (Array.isArray(e.gpus) ? e.gpus : []).flatMap((g) => {
       const x = obj(g);
       const pciAddress = str(x.pciAddress);
@@ -359,7 +406,7 @@ export function videoRowsFor(device: Pick<HardwareDevice, "key" | "kind">, rows:
 }
 
 /** Why the Install button is missing for a row that names a package. */
-export const RESTART_HELPER_TEXT = "Restart rast-terminal.service, then Rescan, to install from here.";
+export const RESTART_HELPER_TEXT = "Restart rast-terminal.service on the server, then Rescan, to install from here.";
 
 /** Confirmed encodes first, then the codecs that need something installed or that the device lacks. */
 export function codecRows(device: Pick<HardwareDevice, "key" | "kind">, rows: readonly HardwareVideoRow[]): CodecRow[] {
@@ -486,4 +533,105 @@ export function grantSwitches(app: HardwareGrantApp, devices: readonly HardwareG
 /** Apps allowed on a device, for its page. */
 export function appsOnDevice(deviceKey: string, apps: readonly HardwareGrantApp[]): HardwareGrantApp[] {
   return apps.filter((a) => a.devices.includes(deviceKey));
+}
+
+// ---- Installing software ---------------------------------------------------------------------
+
+/** How big NVIDIA's download is, in words: the libraries are taken from one installer file. */
+export const NVIDIA_DOWNLOAD_SIZE = "about 350 MB";
+
+const MANAGER_NAMES: Record<string, string> = { apt: "apt", dnf: "dnf", zypper: "zypper", pacman: "pacman" };
+
+/** "Ubuntu 26.04 LTS · installs with apt". */
+export function systemText(system: HardwareSystem | null): string {
+  if (!system) return "Not read yet";
+  if (system.manager) return `${system.name} · installs with ${MANAGER_NAMES[system.manager] ?? system.manager}`;
+  return system.immutable ? `${system.name} · image-based system` : system.name;
+}
+
+/** The plain line under the "Server system" row. */
+export function systemNote(system: HardwareSystem | null): string {
+  return system?.manager
+    ? "RAST installs encoder software with this system's own package tool."
+    : "RAST shows what each encoder needs; NVIDIA's libraries install straight from NVIDIA.";
+}
+
+/** The words of a need: its label, else the package that serves it. */
+export function needName(install: HardwareInstallPackage): string {
+  return install.label ?? install.upstream ?? install.package ?? "more software";
+}
+
+/** "Intel VA-API driver" or "Intel VA-API driver and VA-API tools" for an entry that serves several needs. */
+export function needsName(install: HardwareInstallPackage & { labels?: readonly string[] }): string {
+  const labels = install.labels?.length ? install.labels : [needName(install)];
+  return labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}` : labels[0]!;
+}
+
+/** "Needs Intel VA-API driver". */
+export function needsLine(install: HardwareInstallPackage & { labels?: readonly string[] }): string {
+  return `Needs ${needsName(install)}`;
+}
+
+/** The muted line under a need: "intel-media-driver · dnf", or the driver NVIDIA's download takes. */
+export function packageLine(install: HardwareInstallPackage): string {
+  if (install.source === "nvidia") return `${install.version ? `Driver ${install.version}` : "Running driver"} · from NVIDIA`;
+  if (!install.package) return install.upstream ?? "";
+  return install.manager ? `${install.package} · ${install.manager}` : install.package;
+}
+
+/** True when the package waits for a repository that is off. */
+export function repositoryOff(install: HardwareInstallPackage): boolean {
+  return install.repository !== null && !install.repository.enabled;
+}
+
+/** "Turn on RPM Fusion nonfree first". */
+export function repositoryLine(repository: HardwareRepository): string {
+  return `Turn on ${repository.name} first`;
+}
+
+/** What an NVIDIA download does, before Install. */
+export function nvidiaDownloadText(install: HardwareInstallPackage): string {
+  const driver = install.version ? `driver ${install.version}` : "the driver now running";
+  return `Downloads NVIDIA's libraries for ${driver} (${NVIDIA_DOWNLOAD_SIZE}) and keeps only the video parts. NVIDIA's installer itself never runs.`;
+}
+
+/** The line for an NVIDIA package that falls back to NVIDIA's download. */
+export function nvidiaFallbackText(install: HardwareInstallPackage): string {
+  return `If ${install.manager ?? "the package tool"} has no matching package, RAST downloads it from NVIDIA.`;
+}
+
+/** True when NVIDIA's download is part of this install (its license line shows before Install). */
+export function usesNvidiaDownload(install: HardwareInstallPackage): boolean {
+  return install.source === "nvidia" || install.fallback === "nvidia";
+}
+
+/** The line for a need that has nothing for RAST to install on this system (the project's name is its muted line). */
+export const MANUAL_TEXT = "Install it with your system's package tool.";
+
+/** The words of an error the install POST answers with, for the page. */
+export function installErrorText(code: string, message: string, repository: HardwareRepository | null): string {
+  switch (code) {
+    case "helper_restart":
+      return "Restart rast-terminal.service on the server, then try again.";
+    case "repository_off":
+      return repository ? `${repositoryLine(repository)}, then use Rescan.` : "Turn on the software source it needs first, then use Rescan.";
+    case "in_progress":
+      return "An install or a scan is running. Try again when it is done.";
+    case "not_suggested":
+      return "The last scan suggests something else now. Use Rescan to look again.";
+    default:
+      return message;
+  }
+}
+
+/** Needs of encoders that this system has no package for: one entry per need, in the rows' order. */
+export function manualNeeds(rows: readonly HardwareVideoRow[]): HardwareInstallPackage[] {
+  const out: HardwareInstallPackage[] = [];
+  for (const r of rows) {
+    const i = r.install;
+    if (r.direction !== "encode" || r.confirmed || !i || i.package) continue;
+    if (out.some((o) => (o.need ?? o.upstream) === (i.need ?? i.upstream))) continue;
+    out.push(i);
+  }
+  return out;
 }
