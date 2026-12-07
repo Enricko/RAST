@@ -31,14 +31,19 @@ use self::{detect::Inventory, inspect::merge_v4l2, probe::Answer};
 pub mod broker;
 pub mod detect;
 pub mod disks;
+pub mod distro;
 pub mod gpu;
 pub mod grants;
 pub mod inspect;
 pub mod install;
 pub mod lease_service;
 pub mod leases;
+pub mod makeself;
 pub mod metrics;
 pub mod metrics_unit;
+pub mod needs;
+pub mod nvidia_dir;
+pub mod nvidia_download;
 pub mod nvml;
 pub mod pmu;
 pub mod probe;
@@ -144,6 +149,35 @@ pub struct NvidiaInfo {
     pub device_minor: Option<u32>,
     /// Filled by the probe's NVML answer; the inventory leaves it empty.
     pub nvml: Option<serde_json::Value>,
+    /// RAST's own copy of the video libraries (`<data_dir>/hardware/nvidia`),
+    /// counted only when its version is the loaded module's and its walk
+    /// passes (`docs/BROWSER-DESIGN.md` §17.18.7). The system's own libraries
+    /// win when both exist; the mismatch check ignores it.
+    #[serde(default)]
+    pub rast_folder: Option<nvidia_dir::RastFolder>,
+}
+
+impl NvidiaInfo {
+    /// `libnvidia-encode.so.1` is there: the system's or RAST's folder's.
+    pub fn has_encode(&self) -> bool {
+        self.libraries.nvidia_encode.is_some()
+            || self.rast_folder.as_ref().is_some_and(|f| f.encode)
+    }
+
+    /// `libnvcuvid.so.1` is there: the system's or RAST's folder's.
+    pub fn has_decode(&self) -> bool {
+        self.libraries.nvcuvid.is_some() || self.rast_folder.as_ref().is_some_and(|f| f.decode)
+    }
+
+    /// Every library RAST's folder could add is in the system already (its
+    /// folder is then not needed).
+    pub fn system_complete(&self) -> bool {
+        let module = self.kernel_module.as_deref();
+        let at_module = |v: &Option<String>| v.is_some() && v.as_deref() == module;
+        at_module(&self.libraries.nvidia_encode)
+            && at_module(&self.libraries.nvcuvid)
+            && at_module(&self.libraries.cuda)
+    }
 }
 
 /// A PCI display controller.
@@ -290,10 +324,19 @@ pub struct InUse {
 pub enum Rescan {
     /// A scan was running: the report follows it.
     Joined,
+    /// An install is running: its own scan follows when it ends.
+    AfterInstall,
     /// A scan started, leaving out these devices (keys of leased devices:
     /// PCI addresses and V4L2 node names), which keep their earlier results.
     Started { skipped: Vec<String> },
 }
+
+/// When the distribution was read, below which root, and what it said.
+type DistroCache = (
+    std::time::Instant,
+    PathBuf,
+    Arc<(distro::System, distro::Repositories)>,
+);
 
 struct Shared {
     inventory: Option<Arc<Inventory>>,
@@ -317,7 +360,13 @@ pub struct Hardware {
     root: PathBuf,
     memory: Option<Memory>,
     /// The helper to ask; the configured socket when `None`.
-    client: Option<TerminalClient>,
+    client: Mutex<Option<TerminalClient>>,
+    /// RAST's data folder, where the NVIDIA libraries RAST downloaded live
+    /// (see [`nvidia_dir`]); `None` in tests that do not need it.
+    folder: Mutex<Option<nvidia_dir::DataDir>>,
+    /// Where NVIDIA's installers come from; NVIDIA's own host when `None`.
+    /// Only tests set it ([`Hardware::set_download_base_for_tests`]).
+    download_base: Mutex<Option<String>>,
     shared: Mutex<Shared>,
     /// The video-encode leases apps hold (see [`lease_service`]).
     leases: leases::SharedLeases,
@@ -328,6 +377,12 @@ pub struct Hardware {
     /// A fixture root that later inventory reads use instead of `root`
     /// (tests that start a whole server; see [`Hardware::read_root_for_tests`]).
     test_root: std::sync::OnceLock<PathBuf>,
+    /// The distribution and its repositories, read at most every 10 s.
+    distro: Mutex<Option<DistroCache>>,
+    /// Finds the package that owns the loaded NVIDIA driver's files.
+    owner: Mutex<Arc<dyn distro::OwnerLookup>>,
+    /// The owners found, per inventory fingerprint and driver version.
+    owners: Mutex<std::collections::BTreeMap<(String, String), Option<needs::DriverOwner>>>,
 }
 
 impl Hardware {
@@ -342,12 +397,15 @@ impl Hardware {
         memory: Option<Memory>,
         client: Option<TerminalClient>,
     ) -> Self {
+        let root_is_system = root == std::path::Path::new("/");
         Self {
             db,
             events,
             root,
             memory,
-            client,
+            client: Mutex::new(client),
+            folder: Mutex::new(None),
+            download_base: Mutex::new(None),
             shared: Mutex::new(Shared {
                 inventory: None,
                 probe: ProbeView::waiting(),
@@ -361,6 +419,14 @@ impl Hardware {
             sampling: std::sync::OnceLock::new(),
             refusals: Mutex::default(),
             test_root: std::sync::OnceLock::new(),
+            distro: Mutex::new(None),
+            // A fixture root has no installed packages to ask about.
+            owner: Mutex::new(if root_is_system {
+                Arc::new(distro::SystemOwner)
+            } else {
+                Arc::new(distro::NoOwner)
+            }),
+            owners: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -376,7 +442,54 @@ impl Hardware {
     }
 
     fn client(&self) -> TerminalClient {
-        self.client.clone().unwrap_or_default()
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Tells the report where RAST's data folder is, so detection finds the
+    /// NVIDIA libraries RAST keeps there (owned by root).
+    pub fn set_data_dir(&self, path: PathBuf) {
+        *self.folder.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(nvidia_dir::DataDir::production(path));
+    }
+
+    fn library_folder(&self) -> Option<nvidia_dir::DataDir> {
+        self.folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Like [`Hardware::set_data_dir`] with the owner the folders must have
+    /// (a test's own account instead of root).
+    #[doc(hidden)]
+    pub fn set_library_folder_for_tests(&self, folder: nvidia_dir::DataDir) {
+        *self.folder.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder);
+    }
+
+    /// Makes later helper requests go to `client` (tests that start a whole
+    /// server and answer as the root helper).
+    #[doc(hidden)]
+    pub fn set_client_for_tests(&self, client: TerminalClient) {
+        *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+    }
+
+    /// Makes NVIDIA's downloads come from `base` (a local test server, plain
+    /// HTTP allowed) instead of `https://download.nvidia.com/XFree86`.
+    /// Production never calls it, and no configuration reaches it.
+    #[doc(hidden)]
+    pub fn set_download_base_for_tests(&self, base: impl Into<String>) {
+        *self.download_base.lock().unwrap_or_else(|e| e.into_inner()) = Some(base.into());
+    }
+
+    fn download_base(&self) -> Option<String> {
+        self.download_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn publish(&self, scanning: bool) {
@@ -392,8 +505,13 @@ impl Hardware {
             .cloned()
             .unwrap_or_else(|| self.root.clone());
         let memory = self.memory;
+        let folder = self.library_folder();
         let read = tokio::task::spawn_blocking(move || {
-            Inventory::read(&root, memory.unwrap_or_else(Memory::system))
+            Inventory::read_with(
+                &root,
+                memory.unwrap_or_else(Memory::system),
+                folder.as_ref(),
+            )
         })
         .await;
         let inventory = Arc::new(read.unwrap_or_else(|_| {
@@ -405,11 +523,13 @@ impl Hardware {
         inventory
     }
 
-    /// Marks a scan as running; `false` when one already runs.
-    fn begin(&self) -> bool {
+    /// Marks a scan as running; `false` when one already runs or an install
+    /// holds the claim (`after_install`: the install's own Rescan, which
+    /// reads what the install left, may start).
+    fn begin(&self, after_install: bool) -> bool {
         {
             let mut shared = self.lock();
-            if shared.scanning {
+            if shared.scanning || (shared.installing.is_some() && !after_install) {
                 return false;
             }
             shared.scanning = true;
@@ -454,7 +574,7 @@ impl Hardware {
     /// Devices with leases are left out of the helper's tests. Returns
     /// whether this call ran the scan.
     pub async fn scan(&self, force: bool) -> bool {
-        if !self.begin() {
+        if !self.begin(false) {
             return false;
         }
         let (skip, _) = self.leased_devices();
@@ -468,13 +588,26 @@ impl Hardware {
     /// out. A helper older than [`HARDWARE_PROBE_SKIP_SINCE`] cannot, so
     /// with such leases the Rescan is refused (nothing starts).
     pub async fn rescan(self: &Arc<Self>) -> Result<Rescan, InUse> {
+        self.rescan_with(false).await
+    }
+
+    /// The Rescan an install job asks for after it ended well: it starts
+    /// while the job still holds its claim.
+    pub(crate) async fn rescan_after_install(self: &Arc<Self>) -> Result<Rescan, InUse> {
+        self.rescan_with(true).await
+    }
+
+    async fn rescan_with(self: &Arc<Self>, after_install: bool) -> Result<Rescan, InUse> {
         let (skip, held) = self.leased_devices();
         if !skip.is_empty() && self.helper_lacks_skip().await {
             return Err(InUse {
                 message: in_use_message(held),
             });
         }
-        if !self.begin() {
+        if !after_install && self.lock().installing.is_some() {
+            return Ok(Rescan::AfterInstall);
+        }
+        if !self.begin(after_install) {
             return Ok(Rescan::Joined);
         }
         let this = self.clone();
@@ -675,6 +808,14 @@ impl Hardware {
             Some(inventory) => inventory,
             None => self.read_inventory().await,
         };
+        let rows = self
+            .lock()
+            .probe
+            .answer
+            .clone()
+            .map(|answer| answer.video.clone())
+            .unwrap_or_default();
+        let ctx = self.install_context(&inventory, &rows).await;
         let shared = self.lock();
         build_report(
             &inventory,
@@ -683,6 +824,7 @@ impl Hardware {
             shared.scanned_at,
             &shared.skipping,
             shared.installing.as_ref(),
+            &ctx,
         )
     }
 }
@@ -693,7 +835,11 @@ impl Hardware {
 pub fn spawn(state: crate::state::AppState) {
     lease_service::spawn(state.clone());
     let hardware = state.hardware.clone();
+    let data_dir = state.config.data_dir.clone();
     tokio::spawn(async move {
+        // Installers and old partial downloads a restart left behind.
+        let _ =
+            tokio::task::spawn_blocking(move || nvidia_download::clean_leftovers(&data_dir)).await;
         hardware.refresh_inventory().await;
         // A stored probe that fits serves leases from the first second.
         hardware.adopt_cached_probe().await;
@@ -744,6 +890,7 @@ fn build_report(
     scanned_at: Option<i64>,
     skipping: &[String],
     installing: Option<&install::Running>,
+    ctx: &install::Context,
 ) -> Value {
     let mut gpus = inventory.gpus.clone();
     let mut v4l2 = inventory.v4l2.clone();
@@ -763,8 +910,8 @@ fn build_report(
         }
         merge_v4l2(&mut v4l2, &answer.v4l2);
         summary = video::summary(&answer.video);
-        video = json!(answer.video);
-        install_rows = install::report(&answer.video, installing);
+        video = install::rows_json(&answer.video, ctx);
+        install_rows = install::report(&answer.video, probe.state == "no-tool", ctx, installing);
         details = json!({
             "tools": answer.tools,
             "tests": answer.video.len(),
@@ -783,6 +930,7 @@ fn build_report(
     json!({
         "scannedAt": scanned_at,
         "scanning": scanning,
+        "system": ctx.system.to_json(),
         "cpu": inventory.cpu,
         "memory": inventory.memory,
         "gpus": gpus,
@@ -1126,6 +1274,35 @@ pub(crate) mod tests {
         assert!(rig.hardware.scan(true).await);
         assert_eq!(helper.probes(), 2);
         assert_eq!(rig.hardware.report().await["probe"]["fromCache"], false);
+    }
+
+    #[tokio::test]
+    async fn no_scan_starts_while_an_install_holds_its_claim() {
+        let helper = FakeHelper::start(Some(crate::terminal::HARDWARE_VERSION), false);
+        let rig = rig("no-gpu", Some(helper.client())).await;
+        rig.hardware.lock().installing = Some(install::Running {
+            package: "p".to_string(),
+            job_id: String::new(),
+        });
+        assert!(!rig.hardware.scan(true).await);
+        assert_eq!(rig.hardware.rescan().await, Ok(Rescan::AfterInstall));
+        assert_eq!(helper.probes(), 0);
+        assert_eq!(rig.hardware.report().await["scanning"], false);
+        // The install's own Rescan starts.
+        assert_eq!(
+            rig.hardware.rescan_after_install().await,
+            Ok(Rescan::Started { skipped: vec![] })
+        );
+        for _ in 0..200 {
+            if rig.hardware.report().await["scanning"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(helper.probes(), 1);
+        // Once the claim ends, scans start as before.
+        rig.hardware.lock().installing = None;
+        assert!(rig.hardware.scan(true).await);
     }
 
     #[tokio::test]

@@ -1,0 +1,15 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: apt
+# flavor: debian
+# package: gstreamer1.0-plugins-bad
+# mode: plan
+# decision: go-on
+# says: RAST: plan ok
+$ apt-get -s install --no-install-recommends gstreamer1.0-plugins-bad
+0 upgraded, 302 newly installed, 0 to remove and 6 not upgraded.
+Inst libssl3 (3.0.22-1~deb12u2 Debian-Security:12/oldstable-security [amd64])
+Inst libargon2-1 (0~20171227-0.3+deb12u1 Debian:12.15/oldstable [amd64])
+Inst dmsetup (2:1.02.185-2 Debian:12.15/oldstable [amd64]) []
+Inst gstreamer1.0-plugins-bad (1.22.0-4+deb12u8 Debian-Security:12/oldstable-security [amd64])
+[exit 0]

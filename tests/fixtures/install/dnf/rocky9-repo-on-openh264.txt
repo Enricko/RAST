@@ -1,0 +1,16 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugin-openh264
+# mode: plan
+# decision: go-on
+# says: RAST: plan ok
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugin-openh264
+Dependencies resolved.
+Installing:
+Installing dependencies:
+Transaction Summary
+Install  60 Packages
+Operation aborted.
+[exit 1]

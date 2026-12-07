@@ -1,0 +1,17 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugins-bad-free
+# mode: plan
+# decision: refuse
+# says: E: dnf would also update installed packages; update the server (dnf upgrade), then Install
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Dependencies resolved.
+Installing:
+Upgrading:
+Transaction Summary
+Install  1 Package
+Upgrade  1 Package
+Operation aborted.
+[exit 1]

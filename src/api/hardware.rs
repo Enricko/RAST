@@ -67,6 +67,7 @@ async fn rescan(State(state): State<AppState>, admin: AdminUser, ip: ClientIp) -
     };
     let detail = match outcome {
         Rescan::Joined => "joined a running scan".to_string(),
+        Rescan::AfterInstall => "an install is running; its own scan follows".to_string(),
         Rescan::Started { skipped } if skipped.is_empty() => "started a scan".to_string(),
         Rescan::Started { skipped } => {
             format!(
@@ -98,7 +99,14 @@ struct InstallBody {
 /// POST /api/hardware/install `{package}`: installs a package the current
 /// probe suggests (a video row's `install`), as a job → `{jobId}`. 409
 /// `in_progress` while an install or a scan runs, 404 `not_suggested` for
-/// any other name. The CSRF token is checked by the protected router.
+/// any other name, 409 `repository_off` (with the `repository`) while the
+/// package's repository is off, 409 `helper_restart` when NVIDIA's download
+/// needs a newer root helper than the one that runs. The package may be an
+/// NVIDIA installer name (`NVIDIA-Linux-x86_64-595.112.07`): the job then
+/// downloads it from NVIDIA; a distribution package that has no match at the
+/// loaded driver's version continues with NVIDIA's download by itself, and
+/// the job and its audit line say which source was used. The CSRF token is
+/// checked by the protected router.
 async fn install(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -119,6 +127,25 @@ async fn install(
             StatusCode::NOT_FOUND,
             "not_suggested",
             "The last scan does not suggest this package.",
+        ),
+        Err(Refusal::RepositoryOff(repository)) => {
+            let name = repository["name"].as_str().unwrap_or("its repository");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": {
+                        "code": "repository_off",
+                        "message": format!("{name} is off; turn it on, then Rescan."),
+                    },
+                    "repository": repository,
+                })),
+            )
+                .into_response()
+        }
+        Err(Refusal::HelperRestart) => fail(
+            StatusCode::CONFLICT,
+            "helper_restart",
+            "NVIDIA's download needs the root helper restarted: sudo systemctl restart rast-terminal.service, then Install again.",
         ),
         Err(Refusal::Failed(error)) => error.into_response(),
     }

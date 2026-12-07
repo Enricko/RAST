@@ -102,6 +102,7 @@ impl AppState {
         let hardware = crate::hardware::Hardware::new(db.clone(), events.clone());
         // The broker reads the GPU sampler's cache; uninstalls revoke grants.
         hardware.attach_sampler(monitor.gpu(), config.monitor_interval_secs);
+        hardware.set_data_dir(config.data_dir.clone());
         packages.attach_hardware(hardware.clone());
         let state = Self {
             config,

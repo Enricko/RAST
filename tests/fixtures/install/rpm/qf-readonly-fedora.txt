@@ -1,0 +1,14 @@
+# rpm -qf as uid 65534 on a read-only root (Fedora 44, rpm 6), recorded 2026-12-06 in a throwaway container
+# with scripts/test-hardware-install.sh. rpm answers without privileges and without a writable root.
+root, read-only root:
+bash-5.3.9-3.fc44.x86_64
+rc=0
+uid 65534, read-only root, owned:
+bash
+rc=0
+uid 65534, read-only root, not owned:
+file /tmp/rast-unowned is not owned by any package
+rc=1
+uid 65534, owned path that is missing:
+error: file /usr/lib64/libnvidia-ml.so.595.112.07: No such file or directory
+rc=1

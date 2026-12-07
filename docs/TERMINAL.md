@@ -118,7 +118,8 @@ not reach is reported as `skipped`. One probe runs at a time.
 
 Status shows `"hardware"` with the version of the `hardware` op the helper
 serves: 1 for the probe, 2 for the probe and `metrics` ([GPU
-metrics](#gpu-metrics)), 3 for both and the probe's skip list. RAST asks for version 1 or higher before it probes, so
+metrics](#gpu-metrics)), 3 for both and the probe's skip list, 4 for those and
+`nvidia-libs` ([NVIDIA libraries](#nvidia-libraries)). RAST asks for version 1 or higher before it probes, so
 a helper at version 1 still confirms video codecs. `rast terminal status` and
 `rast doctor` say "confirms video codecs, reads GPU load, rescans around
 devices in use" at version 3, the same with "after `sudo systemctl restart
@@ -230,6 +231,104 @@ serves `metrics`. A helper from
 before needs `sudo systemctl restart rast-terminal.service` (open root shells
 end); until then the GPU cards show Intel's clock and NVIDIA's sleep state
 only.
+
+## NVIDIA libraries
+
+The `hardware` op's fourth action, `nvidia-libs` (helper `hardware` 4), keeps
+the video libraries of NVIDIA's driver in a folder RAST owns, for servers
+whose distribution has no package at the loaded driver's version
+([API.md](API.md#hardware-admin)). RAST downloads NVIDIA's installer itself
+(HTTPS to `download.nvidia.com`, NVIDIA's checksum, at most 768 MiB) into
+`<data_dir>/hardware-downloads/` and then asks the helper:
+
+```json
+{"op":"hardware","action":{"do":"nvidia-libs","version":"595.112.07",
+ "arch":"x86_64","sha256":"<64 hex>","want":["encode","decode","cuda"]}}
+```
+
+`version` is a driver version (digits and dots), `arch` is `x86_64` or
+`aarch64`, `sha256` is the installer's checksum and `want` is `["encode",
+"decode"]`, with `"cuda"` after them when the system has no `libcuda.so.1` at
+that version. Any other field or value makes the request malformed. Only the
+root helper answers it; sandbox helpers refuse with `unsupported`.
+
+The answer is `{"ok": true, "version", "files": [{"name", "size", "sha256"}],
+"removed": [...]}`: the files kept and the old version folders removed on the
+way. A refusal has a short `code` and one sentence:
+
+| Code | When |
+| --- | --- |
+| `unavailable` | the NVIDIA module loaded now (`/sys/module/nvidia/version`) is not `version` |
+| `not_found` | the data folder, the download folder or the installer is missing |
+| `unsafe` | the download folder or the installer is not RAST's own plain file within the size limit (below) |
+| `checksum` | the installer does not match `sha256` |
+| `failed` | the unpack, the frame it returned or the folder write did not pass (the sentence says which), or the disk has too little free space |
+
+The helper works through these steps, one request at a time:
+
+1. It reads the loaded module's version and refuses any other.
+2. It opens the installer below the data folder with `O_NOFOLLOW`, checks
+   that it is a regular file owned by RAST's service account, within 768 MiB,
+   and in a folder that account owns with mode 0700.
+3. It copies the file into a sealed in-memory file (`memfd`, write, shrink
+   and grow seals; an unnamed root-owned file in the data folder on a kernel
+   without memfd) while hashing it. The hash must equal `sha256`, and that
+   sealed copy, not the file on disk, is what gets unpacked.
+4. It starts the unpack unit (below) with the sealed copy as input.
+5. It checks the unit's answer again: a frame of named files, each an ELF
+   shared object for the architecture, within its size cap, with at most 512
+   MiB in all. Free space for the files is checked before anything is written.
+6. It writes the folder, syncs it, renames it into place and walks it. The
+   folder must hold exactly the libraries asked for.
+7. It removes folders of other driver versions and leftover staging folders.
+
+**The folder.**
+
+```
+<data_dir>/hardware/                  root:root 0755
+<data_dir>/hardware/nvidia/           root:root 0755
+<data_dir>/hardware/nvidia/<version>/ root:root 0755
+    libnvidia-encode.so.<version>   libnvidia-encode.so.1 -> that file
+    libnvcuvid.so.<version>         libnvcuvid.so.1 -> that file
+    libcuda.so.<version>, libnvidia-ptxjitcompiler.so.<version> and their
+      .so.1 links (only when `cuda` was asked for)
+    SHA256SUMS  source.json         root:root 0644
+```
+
+The folder is written first as `.new-<version>` and renamed, so a stopped
+request leaves nothing half done. Before every use the helper and RAST walk
+`hardware`, `nvidia` and `<version>` with `openat` and `O_NOFOLLOW`: every
+folder is owned by root and writable by root only, and inside it only the
+listed root-owned 0644 files and the `.so.1` links that name their sibling
+exist. Anything else leaves the folder unused. The probe removes the folders of
+drivers other than the loaded one at its start (and the loaded one's when the
+system itself has every library), except while an unpack runs.
+
+**The unpack unit.** NVIDIA's installer and its shell header never run. The
+helper starts RAST's own binary (`rast hardware nvidia-unpack --arch <arch>
+--version <version> --want <list>`, read from the sealed copy on standard
+input) in a transient unit `rast-hw-nvidia-unpack-<time>` with `systemd-run
+--wait --pipe`: a dynamic user, no network (`PrivateNetwork`,
+`IPAddressDeny=any`, Unix sockets only), `PrivateDevices`, `ProtectSystem=strict`,
+`ProtectHome`, the data folder inaccessible, no capabilities, `NoNewPrivileges`,
+`MemoryDenyWriteExecute`, a system call filter (`@system-service`, native
+architecture only), `ProtectKernelTunables`, `ProtectKernelModules`,
+`ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`,
+`ProtectProc=invisible` with `ProcSubset=pid`, `RestrictNamespaces`,
+`LockPersonality`, `PrivateIPC`, `MemoryMax=256M`, `TasksMax=4`,
+`RuntimeMaxSec=300` and no core dumps. It reads the installer's tar archive
+(zstd payloads), picks the named libraries and writes them to standard output
+as one frame. Its answer is larger than expected only if something is wrong;
+the helper cuts it off at 512 MiB plus 64 KiB.
+
+**Who uses the folder.** RAST's probe gives `LD_LIBRARY_PATH=<folder>` to
+the NVENC test units only, after a walk that passes and only while the system
+lacks a library the folder holds (the system's own libraries win). Nothing
+under `/etc/ld.so.conf.d` changes, and `ldconfig` is not run.
+
+A helper that started before `hardware` 4 refuses the action; the Hardware page
+then asks for `sudo systemctl restart rast-terminal.service`. Without
+Terminal turned on, NVIDIA's download is unavailable and the job says so.
 
 ## App servers
 

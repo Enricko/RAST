@@ -14,8 +14,20 @@ import {
   engineLoadText,
   grantSwitches,
   inUseValue,
+  installErrorText,
   leaseLine,
+  manualNeeds,
+  MANUAL_TEXT,
   memoryText,
+  needsLine,
+  nvidiaDownloadText,
+  nvidiaFallbackText,
+  packageLine,
+  repositoryLine,
+  repositoryOff,
+  systemNote,
+  systemText,
+  usesNvidiaDownload,
   monitorFor,
   parseGrants,
   parseLeases,
@@ -202,7 +214,130 @@ test("a missing codec offers Install, asks for a helper restart, or is not suppo
     [["H.264", "needs", "libnvidia-encode-595"], ["HEVC", "restart", null], ["AV1", "unsupported", null], ["VP9", "other", null]],
   );
   assert.deepEqual(report.install, [
-    { package: "libnvidia-encode-595", version: "595.112.07", fixes: [{ device: "/dev/dri/renderD129", pciAddress: "0000:01:00.0", api: "nvenc", codec: "h264", direction: "encode" }], installing: true, jobId: "j1" },
+    {
+      package: "libnvidia-encode-595",
+      version: "595.112.07",
+      need: null,
+      label: null,
+      upstream: null,
+      manager: "apt",
+      source: "distro",
+      fallback: null,
+      repository: null,
+      licenseUrl: null,
+      needs: [],
+      labels: [],
+      fixes: [{ device: "/dev/dri/renderD129", pciAddress: "0000:01:00.0", api: "nvenc", codec: "h264", direction: "encode" }],
+      installing: true,
+      jobId: "j1",
+    },
   ]);
   assert.deepEqual(parseReport({}).install, []);
+});
+
+const FEDORA = {
+  need: "intel-va-driver",
+  label: "Intel VA-API driver",
+  upstream: "Intel media-driver",
+  package: "intel-media-driver",
+  manager: "dnf",
+  version: null,
+  source: "distro",
+  fallback: null,
+  repository: { id: "rpmfusion-nonfree", name: "RPM Fusion nonfree", enabled: false, url: "https://rpmfusion.org/Configuration" },
+};
+
+test("the server system reads as a name and the package tool, with a plain note", () => {
+  const ubuntu = parseReport({ system: { name: "Ubuntu 26.04 LTS", id: "ubuntu", versionId: "26.04", family: "apt", flavor: "debian", manager: "apt", immutable: false, nvidiaDownload: true } }).system;
+  assert.equal(systemText(ubuntu), "Ubuntu 26.04 LTS · installs with apt");
+  assert.equal(systemNote(ubuntu), "RAST installs encoder software with this system's own package tool.");
+  const image = parseReport({ system: { name: "Fedora Silverblue 44", manager: null, immutable: true } }).system;
+  assert.equal(systemText(image), "Fedora Silverblue 44 · image-based system");
+  assert.equal(systemNote(image), "RAST shows what each encoder needs; NVIDIA's libraries install straight from NVIDIA.");
+  assert.equal(systemText(parseReport({ system: { name: "Linux", manager: null } }).system), "Linux");
+  assert.equal(parseReport({}).system, null);
+  assert.equal(systemNote(null), systemNote(image));
+});
+
+test("a need is named in plain words with its package muted, and a repository that is off disables Install", () => {
+  const report = parseReport({
+    video: [{ device: "/dev/dri/renderD128", pciAddress: "0000:00:02.0", api: "vaapi", codec: "h264", direction: "encode", confirmed: false, failure: "missing-element", install: FEDORA }],
+    install: [{ ...FEDORA, licenseUrl: null, needs: ["intel-va-driver"], labels: ["Intel VA-API driver"], fixes: [], installing: false, jobId: null }],
+  });
+  const entry = report.install[0];
+  assert.equal(needsLine(entry), "Needs Intel VA-API driver");
+  assert.equal(packageLine(entry), "intel-media-driver · dnf");
+  assert.equal(repositoryOff(entry), true);
+  assert.equal(repositoryLine(entry.repository!), "Turn on RPM Fusion nonfree first");
+  assert.equal(entry.repository!.url, "https://rpmfusion.org/Configuration");
+  assert.equal(repositoryOff({ ...entry, repository: { ...entry.repository!, enabled: true } }), false);
+  assert.equal(needsLine({ ...entry, labels: ["Intel VA-API driver", "VA-API tools"] }), "Needs Intel VA-API driver and VA-API tools");
+  assert.equal(codecRows({ key: "0000:00:02.0", kind: "gpu" }, report.video)[0].install?.label, "Intel VA-API driver");
+});
+
+test("NVIDIA's download, its fallback and its license are described before Install", () => {
+  const download = parseReport({
+    install: [{ need: "nvidia-encode", label: "NVIDIA video encoding library", package: "NVIDIA-Linux-x86_64-595.112.07", manager: null, version: "595.112.07", source: "nvidia", fallback: null, repository: null, licenseUrl: "https://download.nvidia.com/XFree86/Linux-x86_64/595.112.07/license.txt", needs: ["nvidia-encode"], labels: ["NVIDIA video encoding library"], fixes: [], installing: false, jobId: null }],
+  }).install[0];
+  assert.equal(packageLine(download), "Driver 595.112.07 · from NVIDIA");
+  assert.equal(
+    nvidiaDownloadText(download),
+    "Downloads NVIDIA's libraries for driver 595.112.07 (about 350 MB) and keeps only the video parts. NVIDIA's installer itself never runs.",
+  );
+  assert.equal(usesNvidiaDownload(download), true);
+  const distro = { ...download, package: "libnvidia-encode-595", manager: "apt", source: "distro" as const, fallback: "nvidia" as const };
+  assert.equal(packageLine(distro), "libnvidia-encode-595 · apt");
+  assert.equal(nvidiaFallbackText(distro), "If apt has no matching package, RAST downloads it from NVIDIA.");
+  assert.equal(usesNvidiaDownload(distro), true);
+  assert.equal(usesNvidiaDownload({ ...distro, fallback: null }), false);
+});
+
+test("only https links to the pages RAST names are kept", () => {
+  const entry = (repository: unknown, licenseUrl: unknown) =>
+    parseReport({
+      install: [{ need: "intel-va-driver", label: "Intel VA-API driver", package: "p", manager: "dnf", source: "distro", repository, licenseUrl }],
+    }).install[0];
+  const repo = (url: unknown) => ({ id: "r", name: "R", enabled: false, url });
+  assert.equal(entry(repo("https://rpmfusion.org/Configuration"), null).repository!.url, "https://rpmfusion.org/Configuration");
+  assert.equal(entry(repo("https://en.opensuse.org/Openh264"), null).repository!.url, "https://en.opensuse.org/Openh264");
+  for (const bad of [
+    "javascript:alert(1)",
+    "http://rpmfusion.org/Configuration",
+    "https://evil.example/Configuration",
+    "https://rpmfusion.org.evil.example/x",
+    "https://user:pw@rpmfusion.org/x",
+    "https://rpmfusion.org:8443/x",
+    "//rpmfusion.org/x",
+    "not a url",
+  ]) {
+    assert.equal(entry(repo(bad), null).repository!.url, null, bad);
+  }
+  const license = "https://download.nvidia.com/XFree86/Linux-x86_64/595.112.07/license.txt";
+  assert.equal(entry(null, license).licenseUrl, license);
+  for (const bad of ["http://download.nvidia.com/x", "https://rpmfusion.org/x", "data:text/html,x", "https://download.nvidia.com.evil.example/x"]) {
+    assert.equal(entry(null, bad).licenseUrl, null, bad);
+  }
+});
+
+test("a need with no package names its project and points to the system's tool", () => {
+  const rows = parseReport({
+    video: [
+      { device: "cpu", api: "software", codec: "h264", direction: "encode", confirmed: false, install: { need: "x264", label: "H.264 software encoder", upstream: "x264", package: null, manager: null, source: null } },
+      { device: "cpu", api: "software", codec: "hevc", direction: "encode", confirmed: false, install: { need: "x264", label: "H.264 software encoder", upstream: "x264", package: null, manager: null, source: null } },
+      { device: "cpu", api: "software", codec: "av1", direction: "decode", confirmed: false, install: { need: "dav1d", label: "AV1 decoder", upstream: "dav1d", package: null } },
+    ],
+  }).video;
+  const manual = manualNeeds(rows);
+  assert.equal(manual.length, 1);
+  assert.equal(needsLine(manual[0]), "Needs H.264 software encoder");
+  assert.equal(packageLine(manual[0]), "x264");
+  assert.equal(manual[0].package, null);
+  assert.equal(MANUAL_TEXT, "Install it with your system's package tool.");
+});
+
+test("errors from the install request read in plain words", () => {
+  assert.equal(installErrorText("helper_restart", "sudo systemctl restart …", null), "Restart rast-terminal.service on the server, then try again.");
+  assert.equal(installErrorText("repository_off", "x", FEDORA.repository), "Turn on RPM Fusion nonfree first, then use Rescan.");
+  assert.equal(installErrorText("in_progress", "x", null), "An install or a scan is running. Try again when it is done.");
+  assert.equal(installErrorText("other", "Something specific", null), "Something specific");
 });

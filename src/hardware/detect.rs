@@ -12,8 +12,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    disks, gpu, Accelerator, Cpu, CpuFlags, Disk, Gpu, Memory, NvidiaInfo, NvidiaLibraries,
-    UserspaceFile, V4l2Node, PROBE_FORMAT,
+    disks,
+    distro::{self, OsInfo},
+    gpu,
+    nvidia_dir::{self, DataDir},
+    Accelerator, Cpu, CpuFlags, Disk, Gpu, Memory, NvidiaInfo, NvidiaLibraries, UserspaceFile,
+    V4l2Node, PROBE_FORMAT,
 };
 
 /// Cap for every sysfs/procfs attribute read.
@@ -24,7 +28,7 @@ const CPUINFO_CAP: u64 = 4 * 1024 * 1024;
 /// Multiarch directory names under `usr/lib`.
 const MULTIARCH: [&str; 2] = ["x86_64-linux-gnu", "aarch64-linux-gnu"];
 /// Directories searched for the NVIDIA library links.
-const NVIDIA_LIB_DIRS: [&str; 4] = [
+pub(crate) const NVIDIA_LIB_DIRS: [&str; 4] = [
     "usr/lib/x86_64-linux-gnu",
     "usr/lib/aarch64-linux-gnu",
     "usr/lib64",
@@ -53,6 +57,10 @@ pub struct Inventory {
     pub v4l2: Vec<V4l2Node>,
     pub disks: Vec<Disk>,
     pub userspace: Vec<UserspaceFile>,
+    /// The distribution (`/etc/os-release`), as the helper and RAST read it.
+    /// Absent in answers of an older build.
+    #[serde(default)]
+    pub os: OsInfo,
     pub fingerprint: String,
 }
 
@@ -60,11 +68,17 @@ impl Inventory {
     /// Reads the inventory below `root` (`/` in production). Missing files
     /// leave their part empty; nothing here fails.
     pub fn read(root: &Path, memory: Memory) -> Self {
+        Self::read_with(root, memory, None)
+    }
+
+    /// [`Self::read`] that also looks for RAST's own NVIDIA library folder in
+    /// `folder`'s data folder (not below `root`).
+    pub fn read_with(root: &Path, memory: Memory, folder: Option<&DataDir>) -> Self {
         let kernel = read_text(&root.join("proc/sys/kernel/osrelease"), READ_CAP)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut gpus = gpu::read(root);
-        apply_nvidia(root, &mut gpus);
+        apply_nvidia_with(root, &mut gpus, folder);
         let mut inventory = Inventory {
             kernel,
             cpu: read_cpu(root),
@@ -74,6 +88,7 @@ impl Inventory {
             v4l2: read_v4l2(root),
             disks: disks::read(root),
             userspace: read_userspace(root),
+            os: distro::read_os_release(root).info(),
             fingerprint: String::new(),
         };
         inventory.fingerprint = fingerprint(&inventory);
@@ -275,10 +290,18 @@ pub(crate) fn nvidia_libraries(root: &Path) -> NvidiaLibraries {
 /// Fills `nvidia` for GPUs on the `nvidia` driver: versions, the device
 /// minor and the model name; marks a version mismatch.
 pub(crate) fn apply_nvidia(root: &Path, gpus: &mut [Gpu]) {
+    apply_nvidia_with(root, gpus, None);
+}
+
+pub(crate) fn apply_nvidia_with(root: &Path, gpus: &mut [Gpu], folder: Option<&DataDir>) {
     let module = read_text(&root.join("sys/module/nvidia/version"), READ_CAP)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let libraries = nvidia_libraries(root);
+    let rast_folder = module
+        .as_deref()
+        .zip(folder)
+        .and_then(|(version, dd)| nvidia_dir::rast_folder(dd, version));
     for gpu in gpus
         .iter_mut()
         .filter(|g| g.driver.as_deref() == Some("nvidia"))
@@ -320,6 +343,7 @@ pub(crate) fn apply_nvidia(root: &Path, gpus: &mut [Gpu]) {
             mismatch,
             device_minor: minor,
             nvml: None,
+            rast_folder: rast_folder.clone(),
         });
     }
 }
@@ -407,14 +431,31 @@ pub(crate) fn read_userspace(root: &Path) -> Vec<UserspaceFile> {
         .iter()
         .map(|m| format!("usr/lib/{m}/gstreamer-1.0"))
         .collect();
+    // Fedora, the RHEL family and openSUSE use `lib64`; Arch has no multiarch folder.
     plugin_dirs.push("usr/lib64/gstreamer-1.0".to_string());
+    plugin_dirs.push("usr/lib/gstreamer-1.0".to_string());
     for dir in plugin_dirs {
         for plugin in GST_PLUGINS {
             push_file(root, format!("{dir}/libgst{plugin}.so"), &mut out);
         }
     }
-    for multiarch in MULTIARCH {
-        let dir = format!("usr/lib/{multiarch}/dri");
+    // VA drivers: Debian's multiarch folders, Arch's `usr/lib/dri`, `usr/lib64/dri`
+    // (Fedora, the RHEL family, openSUSE) and RPM Fusion's `dri-nonfree` and
+    // `dri-freeworld`.
+    let mut dri_dirs: Vec<String> = MULTIARCH
+        .iter()
+        .map(|m| format!("usr/lib/{m}/dri"))
+        .collect();
+    dri_dirs.extend(
+        [
+            "usr/lib/dri",
+            "usr/lib64/dri",
+            "usr/lib64/dri-nonfree",
+            "usr/lib64/dri-freeworld",
+        ]
+        .map(str::to_string),
+    );
+    for dir in dri_dirs {
         let Ok(read) = fs::read_dir(root.join(&dir)) else {
             continue;
         };
@@ -458,6 +499,13 @@ fn fingerprint(inventory: &Inventory) -> String {
                 n.libraries.nvidia_encode.as_deref().unwrap_or(""),
                 n.libraries.nvcuvid.as_deref().unwrap_or("")
             ));
+            // RAST's own library folder: a new one starts a new probe.
+            if let Some(f) = &n.rast_folder {
+                lines.push(format!(
+                    "rastfolder {} {} {} {}",
+                    f.version, f.encode, f.decode, f.cuda
+                ));
+            }
         }
     }
     for v in &inventory.v4l2 {
@@ -636,6 +684,68 @@ mod tests {
     }
 
     #[test]
+    fn the_rast_folder_counts_only_at_the_module_version() {
+        use crate::hardware::nvidia_dir::{
+            tests::{data, plant},
+            RastFolder,
+        };
+        let (_dir, root) = copy_root("nvidia");
+        let data_dir = tempfile::tempdir().unwrap();
+        let dd = data(data_dir.path());
+        let nvidia = |inv: &Inventory| inv.gpus[1].nvidia.clone().unwrap();
+        let without = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        assert_eq!(nvidia(&without).rast_folder, None);
+        assert!(!nvidia(&without).has_encode());
+
+        // A folder of another version is not counted; the module's is.
+        plant(&dd, "595.99.02");
+        let other = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        assert_eq!(nvidia(&other).rast_folder, None);
+        assert_eq!(other.fingerprint, without.fingerprint);
+        plant(&dd, "595.112.07");
+        let with = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        let n = nvidia(&with);
+        assert_eq!(
+            n.rast_folder,
+            Some(RastFolder {
+                version: "595.112.07".into(),
+                encode: true,
+                decode: true,
+                cuda: false
+            })
+        );
+        // The system's libraries stay as they are: no mismatch, no change.
+        assert!(!n.mismatch && with.gpus[1].available);
+        assert_eq!(n.libraries.nvidia_encode, None);
+        assert!(n.has_encode() && n.has_decode());
+        // A new folder starts a new probe.
+        assert_ne!(with.fingerprint, without.fingerprint);
+        // The folder's JSON says so, and an older stored inventory without
+        // the key still reads.
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["gpus"][1]["nvidia"]["rastFolder"]["encode"], true);
+        let mut stripped = json.clone();
+        stripped["gpus"][1]["nvidia"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rastFolder");
+        let old: Inventory = serde_json::from_value(stripped).unwrap();
+        assert_eq!(nvidia(&old).rast_folder, None);
+
+        // A folder that fails its walk (another owner) is not counted.
+        let mut other_owner = dd.clone();
+        other_owner.owner += 1;
+        let denied = Inventory::read_with(&root, Memory::default(), Some(&other_owner));
+        assert_eq!(nvidia(&denied).rast_folder, None);
+        // After a driver update the module differs: the old folder is unused.
+        std::fs::write(root.join("sys/module/nvidia/version"), "595.200.1\n").unwrap();
+        let updated = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        assert_eq!(nvidia(&updated).rast_folder, None);
+        // `read` looks nowhere else.
+        assert_eq!(nvidia(&inventory(&root)).rast_folder, None);
+    }
+
+    #[test]
     fn accelerators_from_sysfs() {
         let inv = inventory(&fixture_root("intel-igpu"));
         assert_eq!(inv.accelerators.len(), 1);
@@ -721,6 +831,58 @@ mod tests {
         assert_eq!(inventory(&fixture_root("no-gpu")).gpus.len(), 1);
         assert!(inventory(&fixture_root("rpi-v4l2")).gpus.is_empty());
         assert_eq!(inventory(&fixture_root("amd")).gpus.len(), 2);
+    }
+
+    #[test]
+    fn arch_and_fedora_folders_are_read() {
+        let paths = |case: &str| -> Vec<String> {
+            inventory(&fixture_root(case))
+                .userspace
+                .into_iter()
+                .map(|f| f.path)
+                .collect()
+        };
+        // Fedora: `lib64`, the distribution's drivers and RPM Fusion's.
+        let fedora = paths("fedora-amd");
+        for want in [
+            "/usr/lib64/gstreamer-1.0/libgstva.so",
+            "/usr/lib64/gstreamer-1.0/libgstvideoparsersbad.so",
+            "/usr/lib64/dri/radeonsi_drv_video.so",
+            "/usr/lib64/dri-freeworld/radeonsi_drv_video.so",
+        ] {
+            assert!(fedora.iter().any(|p| p == want), "missing {want}");
+        }
+        // Arch: no multiarch folder.
+        let arch = paths("arch-intel");
+        for want in [
+            "/usr/lib/gstreamer-1.0/libgstva.so",
+            "/usr/lib/gstreamer-1.0/libgstx264.so",
+            "/usr/lib/dri/iHD_drv_video.so",
+        ] {
+            assert!(arch.iter().any(|p| p == want), "missing {want}");
+        }
+        // The distribution is part of the inventory.
+        let os = inventory(&fixture_root("fedora-amd")).os;
+        assert_eq!(os.id.as_deref(), Some("fedora"));
+        assert_eq!(os.platform_id.as_deref(), Some("platform:f44"));
+        assert!(os.id_like.is_empty());
+        assert_eq!(
+            inventory(&fixture_root("arch-intel")).os.id.as_deref(),
+            Some("arch")
+        );
+        assert_eq!(inventory(&fixture_root("nvidia")).os, OsInfo::default());
+        let json = serde_json::to_value(inventory(&fixture_root("fedora-amd"))).unwrap();
+        assert_eq!(json["os"]["platformId"], "platform:f44");
+        // An answer of an older build has no `os`, and RPM Fusion's folders
+        // join the fingerprint like the others.
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("os");
+        let old: Inventory = serde_json::from_value(old).unwrap();
+        assert_eq!(old.os, OsInfo::default());
+        let (_dir, root) = copy_root("fedora-amd");
+        let before = inventory(&root).fingerprint;
+        std::fs::remove_dir_all(root.join("usr/lib64/dri-freeworld")).unwrap();
+        assert_ne!(before, inventory(&root).fingerprint);
     }
 
     #[test]

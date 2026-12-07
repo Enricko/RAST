@@ -1048,8 +1048,9 @@ absolute path:
   system. GStreamer builds its registry fresh in that `/tmp` for each
   test, so a registry cached while a library was missing never hides an
   element (the phase 0 lesson), and it sees only the bound node.
-- `LD_LIBRARY_PATH` is never set. Phase 0's extracted-library workaround is
-  not repeated: a missing or mismatched library is reported, with a hint.
+- `LD_LIBRARY_PATH` is set only for NVENC units, only to RAST's checked
+  folder (§17.18.7). Phase 0's extracted-library workaround is not repeated:
+  a missing or mismatched library is reported, with a hint.
 - `MemoryDenyWriteExecute` stays off: GStreamer's ORC and CUDA generate
   code.
 - Checked on this server on 2026-12-05 with these properties: `/dev` in the
@@ -1380,7 +1381,8 @@ Also: no accelerators, no V4L2 nodes; disks `nvme0n1` (nvme, 256 GB) and
   accepts regular files, exists only in test builds.
 - Pipelines and unit properties come from fixed templates; element names
   come from fixed lists. `systemd-run` and `gst-launch-1.0` are called by
-  absolute path, without a shell. `LD_LIBRARY_PATH` is never set; GStreamer
+  absolute path, without a shell. `LD_LIBRARY_PATH` is set only for NVENC
+  units, only to RAST's checked folder (§17.18.7); GStreamer
   loads system plugins only (`GST_PLUGIN_PATH*` empty) with a fresh
   registry per unit.
 - Bounds: one probe at a time, ≤ 48 units, 120 s per probe, 15 s per unit;
@@ -2027,8 +2029,8 @@ Release notes name AMD and Arc only after a check on such hardware.
   tracepoints). After the drop the kernel refuses new perf events
   (`perf_event_paranoid` 4). Without an Intel PMU, or with paranoid ≤ 0,
   the unit gets no capability at all.
-- The binary is RAST's own, checked as in §15.6. `LD_LIBRARY_PATH` is never
-  set; NVML comes from the system's library path, as for the probe.
+- The binary is RAST's own, checked as in §15.6. This unit never gets
+  `LD_LIBRARY_PATH`; NVML comes from the system's library path.
 - Non-administrators get no PCI address, model or helper message (§16.9).
   No GPU UUID, serial or driver version enters the monitor.
 - Bounds: one metrics request at a time in the helper; at most one unit
@@ -2945,3 +2947,762 @@ match" goes on), apt's output is read with `printf`, the unit runs with
 changed while apt waited for the dpkg lock still removes nothing (and,
 without `--allow-downgrades`, downgrades nothing). The install claim is
 released when the job ends, never runs or panics.
+
+### 17.18 Follow-up: Install on every distribution
+
+Status: built and reviewed, pending deploy (plan 2026-12-06, on main at
+0d7590f; branch `feat/hardware-install-distros`; security review: approve with
+low findings, fixed).
+
+The maintainer decided on 2026-12-06: "One install should install according
+to the server they use, Debian or Ubuntu or anything else, without apt."
+The Install button reads the distribution from `/etc/os-release` and uses its
+own package manager (apt, dnf, zypper or pacman), with a package-name table
+per distribution family and §17.17's simulate-then-guard rule on each.
+NVIDIA's encode and decode libraries come straight from NVIDIA, at exactly
+the loaded driver's version, when the distribution has no matching package;
+they stay in RAST's data folder, outside every package manager. RAST runs
+only on Linux with systemd (`docs/COMPATIBILITY.md`), so these four managers
+and NVIDIA's download are the whole picture.
+
+#### 17.18.1 Decisions
+
+- Probe rows name a neutral need (`intel-va-driver`), never a package. RAST
+  turns needs into package names when it builds the report, from the
+  distribution it reads at that moment. Rows stored before this change keep
+  working (§17.18.3).
+- One Install per suggestion. For NVIDIA libraries the job tries the
+  distribution first and continues with NVIDIA's download by itself when the
+  distribution has no package at the loaded version, the driver came from
+  outside the package manager, or the plan would change the driver
+  (§17.18.5).
+- The same rules on every manager: a script built from validated tokens only,
+  a simulation first, a guard that fails closed, a real install that keeps
+  every installed package, and a success check by exit code. On dnf, zypper
+  and pacman the plan may only add packages; apt keeps §17.17's rule (no
+  removals; for NVIDIA also no upgrades or downgrades).
+- Repositories stay the administrator's choice. RAST reads which ones are
+  enabled; for a package from a repository that is off, the page names the
+  repository and links its official how-to (open question 1).
+- NVIDIA's download is checked (TLS to `download.nvidia.com`, NVIDIA's own
+  `.sha256sum`, size, ELF headers), unpacked by RAST's own code in a locked
+  unit without network, and kept root-owned in
+  `<data_dir>/hardware/nvidia/<version>/`. Only RAST's encoder units see it,
+  through `LD_LIBRARY_PATH`; `/etc/ld.so.conf.d` and the system's library
+  folders stay as they are.
+- No new `rast.toml` key, route or table. One new crate (`ruzstd`, a pure
+  Rust zstd decoder). Helper protocol `hardware` 4.
+
+#### 17.18.2 Distribution detection
+
+`src/hardware/distro.rs` (new) reads below the inventory's root (`/` in
+production, a fixture root in tests):
+
+- `etc/os-release`, else `usr/lib/os-release` (the os-release order), at most
+  64 KiB. Lines `KEY=value`; values plain or in `"…"` / `'…'` with the
+  spec's backslash escapes (`\"`, `\\`, `` \` ``, `\$`); comment lines and
+  other keys are skipped. Kept: `ID`, `ID_LIKE`, `VERSION_ID`, `PLATFORM_ID`,
+  `VARIANT_ID`, `PRETTY_NAME`. `ID` and `ID_LIKE` tokens and `VERSION_ID`
+  match `[a-z0-9._-]{1,32}` (a token that fails is dropped); `PRETTY_NAME` is
+  shown, at most 80 characters, control characters removed.
+- The family: `ID` first, then each `ID_LIKE` token in order; the first known
+  one wins.
+
+| Family | Matched by | Flavor | Examples (`ID` / `ID_LIKE`; "rec." = recorded 2026-12-06) |
+| --- | --- | --- | --- |
+| apt | `debian`, `ubuntu` | `ubuntu` when `ID` or `ID_LIKE` holds `ubuntu`, else `debian` | `ubuntu` / `debian` (this server); `debian` (Debian 12, rec.); `linuxmint` / `ubuntu debian`; `pop` / `ubuntu debian`; `raspbian` / `debian` |
+| dnf | `fedora`, `rhel`, `centos`, `rocky`, `almalinux`, `ol` | `el` when `PLATFORM_ID` starts with `platform:el` or `ID` is `rhel`, `centos`, `rocky`, `almalinux` or `ol`; `fedora` when `PLATFORM_ID` starts with `platform:f`; any other dnf system counts as unknown | `fedora`, `platform:f44` (Fedora 44, rec.); `rocky` / `rhel centos fedora`, `platform:el9` (Rocky 9.9, rec.); `rhel` / `fedora`; `ol` / `fedora` |
+| zypper | `opensuse-*`, `suse`, `sles` | `opensuse` | `opensuse-tumbleweed` / `opensuse suse` (Tumbleweed 20261204, rec.); `opensuse-leap` / `suse opensuse`; `sles` / `suse` |
+| pacman | `arch` | `arch` | `arch` (rec.); `manjaro` / `arch`; `endeavouros` / `arch`; `cachyos` / `arch` |
+
+RHEL and Oracle Linux name only `fedora` in `ID_LIKE`, so `ID` and
+`PLATFORM_ID` decide the dnf flavor.
+
+- The manager must be there, by absolute path: `/usr/bin/apt-get` and
+  `/usr/bin/dpkg-query`; `/usr/bin/dnf` and `/usr/bin/rpm` (dnf 5 when
+  `/usr/bin/dnf5` exists, else dnf 4); `/usr/bin/zypper` and `/usr/bin/rpm`;
+  `/usr/bin/pacman`.
+- Image-based systems add packages another way: `/run/ostree-booted` (Fedora
+  Atomic, CoreOS: `rpm-ostree`), or `/usr/sbin/transactional-update` with `/`
+  mounted read-only in `proc/self/mountinfo` (openSUSE MicroOS, Aeon:
+  `transactional-update`). They count as `immutable`, without a manager.
+- Enabled repositories (§17.18.4), from the manager's own files only: apt
+  `etc/apt/sources.list`, `sources.list.d/*.list` and deb822 `*.sources`
+  (`Enabled: no` honoured) for components; dnf `etc/yum.repos.d/*.repo`
+  sections and `enabled=` (on when absent); zypper `etc/zypp/repos.d/*.repo`
+  (`enabled=`, the `baseurl` host); pacman needs none. At most 64 files of
+  64 KiB.
+- All of this is file reads, at each report, cached for 10 s. The one command
+  is the NVIDIA driver's package owner (§17.18.5), cached per inventory
+  fingerprint.
+
+`GET /api/hardware` adds `system`: `{name, id, versionId, family, flavor,
+manager, immutable, nvidiaDownload}`. `nvidiaDownload` is true when an NVIDIA
+module is loaded and RAST runs on `x86_64` or `aarch64`.
+
+On an unknown distribution, without the manager, or on an image-based
+system, each row still names its need (label and upstream project), the
+NVIDIA libraries keep their Install (NVIDIA's download needs no manager), and
+the page says once, under the encoders:
+
+> RAST installs with apt, dnf, zypper and pacman. On <name> each encoder
+> lists the software it needs by its project's name; NVIDIA's libraries
+> install straight from NVIDIA.
+
+Image-based systems get: "<name> adds packages with rpm-ostree (or
+transactional-update) and a restart. Each encoder lists the software it
+needs; NVIDIA's libraries install straight from NVIDIA."
+
+#### 17.18.3 Needs
+
+`src/hardware/needs.rs` (new). `hint()` in `video.rs` returns a `Need`
+instead of a Debian package, and the hint text names the need's label.
+
+| Need | What is missing | Label | Upstream |
+| --- | --- | --- | --- |
+| `gst-parsers` | `h264parse`, `h265parse`, `av1parse` (`libgstvideoparsersbad.so`) | GStreamer video parsers | GStreamer "bad" plugins |
+| `gst-va` | `libgstva.so` | GStreamer VA-API plugin | GStreamer "bad" plugins |
+| `gst-nvcodec` | `libgstnvcodec.so` | GStreamer NVIDIA plugin | GStreamer "bad" plugins |
+| `gst-v4l2` | `libgstvideo4linux2.so` | GStreamer V4L2 plugin | GStreamer "good" plugins |
+| `h264-encoder` | `x264enc` and `openh264enc` | Software H.264 encoder | x264 or OpenH264 |
+| `h264-decoder` | `avdec_h264` and `openh264dec` | Software H.264 decoder | FFmpeg (gst-libav) or OpenH264 |
+| `intel-va-driver` | `iHD_drv_video.so`, or a build without encoders (below) | Intel VA-API driver | Intel media-driver |
+| `amd-va-driver` | `radeonsi_drv_video.so`, or a Mesa build without H.264/HEVC (below) | AMD VA-API driver | Mesa |
+| `nvidia-encode` | `libnvidia-encode.so.1` at the module's version | NVIDIA video encoding library | NVIDIA driver |
+| `nvidia-decode` | `libnvcuvid.so.1` at the module's version | NVIDIA video decoding library | NVIDIA driver |
+| `gst-tools` | `/usr/bin/gst-launch-1.0` (probe state `no-tool`) | GStreamer tools | GStreamer |
+
+The needs are named by function, because families cut packages differently:
+Arch ships the VA plugin alone (`gst-plugin-va`) and the parsers and the
+NVIDIA plugin in `gst-plugins-bad-libs`; Fedora's and openSUSE's software
+H.264 is OpenH264. Several needs can share one package; the report lists
+each package once.
+
+- `VideoResult` gains `need: {id, version}` (`version` only for the NVIDIA
+  needs: the module's version), `#[serde(default)]`, so the stored probe
+  stays format 1. New rows write `need` and leave `install` out; the API
+  row's `install` is computed (§17.18.8).
+- Rows stored before this change, and rows from a helper that has not
+  restarted, carry §17.17's `install`. A fixed table maps them back:
+  `gstreamer1.0-plugins-bad` → `gst-parsers` when `error` names a parser,
+  else `gst-va` (api `vaapi`) or `gst-nvcodec` (api `nvenc`), else
+  `gst-parsers`; `gstreamer1.0-plugins-good` → `gst-v4l2`;
+  `gstreamer1.0-plugins-ugly` → `h264-encoder` (decode rows asked for it as
+  the test's feeder); `gstreamer1.0-libav` → `h264-decoder`;
+  `intel-media-va-driver-non-free` → `intel-va-driver`; `mesa-va-drivers` →
+  `amd-va-driver`; `libnvidia-encode-<major>` / `libnvidia-decode-<major>`
+  with their version → `nvidia-encode` / `nvidia-decode`. Other names map to
+  nothing, as an unlisted package does today.
+- Detection reads more folders, so plugins and drivers outside Debian's
+  multiarch paths count (`detect.rs`): GStreamer plugins also in
+  `usr/lib/gstreamer-1.0` (Arch); VA drivers also in `usr/lib/dri` (Arch),
+  `usr/lib64/dri` (Fedora, RHEL family, openSUSE), `usr/lib64/dri-nonfree`
+  and `usr/lib64/dri-freeworld` (RPM Fusion). The NVIDIA library folders
+  already cover `usr/lib64` and `usr/lib`; RAST's own folder joins them
+  (§17.18.7). Recorded paths: Fedora 44 `/usr/lib64/gstreamer-1.0/`,
+  `/usr/lib64/dri/radeonsi_drv_video.so` (in `mesa-dri-drivers`, which
+  provides `mesa-va-drivers` since Fedora 44); RPM Fusion
+  `/usr/lib64/dri-nonfree/iHD_drv_video.so`,
+  `/usr/lib64/dri-freeworld/radeonsi_drv_video.so`; Arch
+  `/usr/lib/gstreamer-1.0/`, `/usr/lib/dri/`, `/usr/lib/libnvidia-encode.so.1`;
+  Tumbleweed `/usr/lib64/gstreamer-1.0/`, `/usr/lib64/dri/`.
+- Builds without encoders. Fedora's own Mesa leaves out the H.264, HEVC and
+  VC-1 VA-API codecs (RPM Fusion's `mesa-va-drivers-freeworld` carries them),
+  and Fedora's `libva-intel-media-driver` is built without Intel's non-free
+  kernels (RPM Fusion's `intel-media-driver` has them). When an element is
+  missing on a dnf system and the only driver file is the distribution's own
+  build (`usr/lib64/dri/…`, nothing in `dri-freeworld` or `dri-nonfree`), the
+  row needs the full driver instead of showing "Not supported by this GPU".
+  The rule needs the family, so `Inventory` gains `os: {id, idLike,
+  platformId}`, read by RAST and by the helper alike. openSUSE's `Mesa-libva`
+  joins the rule if the container run (§17.18.11) shows it lacks H.264/HEVC.
+
+#### 17.18.4 Package names per family
+
+Researched on 2026-12-06 with the package managers themselves in throwaway
+containers (Fedora 44 with dnf 5.4.6, Rocky Linux 9.9 with dnf 4.14.0,
+openSUSE Tumbleweed 20261204 with zypper 1.14.102, Arch 2026-11-29 with
+pacman 7.1.0, Debian 12), Fedora's mdapi file lists, archlinux.org file lists
+and RPM Fusion's Fedora 44 trees. The container run of 2026-12-06
+(`scripts/test-hardware-install.sh`, §17.18.11) settled these points: `gstreamer-utils`
+exists on Tumbleweed; `libopenh264` needs `repo-openh264` on Leap 16; `rpm -qf`
+answers an unprivileged user on a read-only root (Fedora 44, Rocky 9; fixtures
+`tests/fixtures/install/rpm/`); dnf 4 waits for a lock holder ("Waiting for
+process with pid …"); EL 9's default repositories have no `intel-media-driver`
+(RPM Fusion for EL is needed); Ubuntu's `dpkg-query -S` prints
+`libnvidia-compute-595:amd64: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07`,
+so the marker is the versioned file, never the `.so.1` link (tested in
+`distro::tests::the_ubuntu_owner_line_and_the_versioned_marker`). Not yet
+recorded: Fedora's `h264-decoder`, `intel-media-driver` from RPM Fusion for EL,
+EL 10 AMD VA-API, Mesa-libva codecs, the dnf 5 lock wait, other zypper
+"The following …" headers, dnf 4 `Removing:`/`Downgrading:` lines. AlmaLinux 10
+prints dnf 4's format (`Transaction Summary` without a colon).
+
+| Need | apt: Debian | apt: Ubuntu | dnf: Fedora | dnf: RHEL family | zypper: openSUSE | pacman: Arch |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gst-parsers`, `gst-va`, `gst-nvcodec` | `gstreamer1.0-plugins-bad` | `gstreamer1.0-plugins-bad` | `gstreamer1-plugins-bad-free` (holds `va`, `nvcodec`, `videoparsersbad`) | `gstreamer1-plugins-bad-free` (AppStream 1.22; holds all three) | `gstreamer-plugins-bad` (holds all three and `openh264`) | `gst-plugin-va` for `gst-va`; `gst-plugins-bad-libs` for the parsers and `nvcodec` |
+| `gst-v4l2` | `gstreamer1.0-plugins-good` | same | `gstreamer1-plugins-good` | `gstreamer1-plugins-good` | `gstreamer-plugins-good` | `gst-plugins-good` |
+| `h264-encoder` | `gstreamer1.0-plugins-ugly` (x264) | same (universe) | `gstreamer1-plugin-openh264` (`fedora-cisco-openh264`, on by default) | `gstreamer1-plugin-openh264` (EPEL's `epel-cisco-openh264`) | `gstreamer-plugins-bad` (`openh264enc`; `libopenh264` from `repo-openh264`, on by default (recorded on Leap 16: with it off, `No provider of 'libopenh264' found.`, exit 104); the OSS `gstreamer-plugins-ugly` carries no x264) | `gst-plugins-ugly` (x264) |
+| `h264-decoder` | `gstreamer1.0-libav` | same | `gstreamer1-plugin-openh264` (`openh264dec`; whether ffmpeg-free behind `gstreamer1-plugin-libav` decodes H.264: not yet recorded) | `gstreamer1-plugin-openh264` (EPEL) | `gstreamer-plugins-bad` (`openh264dec`) | `gst-libav` |
+| `intel-va-driver` | `intel-media-va-driver-non-free` (non-free) | `intel-media-va-driver-non-free` (multiverse) | `intel-media-driver` (RPM Fusion nonfree) | `intel-media-driver` (RPM Fusion nonfree for EL: not yet recorded; EL 9's default repositories have none, recorded as `No match for argument: intel-media-driver`) | `intel-media-driver` (OSS) | `intel-media-driver` |
+| `amd-va-driver` | `mesa-va-drivers` | `mesa-va-drivers` | `mesa-va-drivers-freeworld` (RPM Fusion free) | none offered: EL 9's AppStream Mesa has no VA drivers (recorded); EL 10: not yet recorded | `Mesa-libva` (OSS; codecs: not yet recorded) | `mesa` (the VA drivers live in it now) |
+| `nvidia-encode`, `nvidia-decode` | `libnvidia-encode1`, `libnvcuvid1` (non-free) | `libnvidia-encode-<major>[-server]`, `libnvidia-decode-<major>[-server]` (restricted) | `xorg-x11-drv-nvidia[-<branch>xx]-cuda-libs` (RPM Fusion nonfree; both libraries and `libcuda` in one package, epoch 3) or `nvidia-driver-cuda-libs` (NVIDIA's CUDA repository) | as Fedora | `nvidia-video-G06` (driver ≤ 580) or `nvidia-video-G07` (595 and later), NVIDIA's openSUSE repository | NVIDIA's download: `nvidia-utils` always carries both, so a missing one means the driver came from elsewhere |
+| `gst-tools` | `gstreamer1.0-tools` | same | `gstreamer1` | `gstreamer1` | `gstreamer-utils` (recorded: `gstreamer-utils-1.28.9` on Tumbleweed) | `gstreamer` |
+
+The tables live in `needs.rs` as constants: per family and flavor, per need,
+a list of `{package, repository}` in order. The report takes the first entry
+whose repository is enabled; with none enabled it shows the first entry and
+its repository line. NVIDIA entries never wait for a repository: with theirs
+off, the suggestion is NVIDIA's download.
+
+Repositories RAST recognises (read only, never changed):
+
+| Repository | Family | Enabled when | Page line ("…, then Rescan.") |
+| --- | --- | --- | --- |
+| Debian non-free | apt, Debian | a `deb` source of the release lists `non-free` | "Available from Debian's non-free section: add non-free to the Components line in /etc/apt/sources.list.d/debian.sources" (link: wiki.debian.org/SourcesList) |
+| Ubuntu universe, multiverse | apt, Ubuntu | the component is listed | "Available from Ubuntu's multiverse section: sudo add-apt-repository multiverse" |
+| RPM Fusion free, nonfree | dnf | section `rpmfusion-free[-updates]` (resp. `nonfree`) enabled | "Available from RPM Fusion nonfree: rpmfusion.org/Configuration has the command" |
+| Fedora's OpenH264 | dnf, Fedora | section `fedora-cisco-openh264` enabled | "Available from Fedora's OpenH264 repository: sudo dnf config-manager setopt fedora-cisco-openh264.enabled=1" (dnf 4: `--set-enabled fedora-cisco-openh264`) |
+| EPEL, EPEL OpenH264 | dnf, RHEL family | section `epel` (resp. `epel-cisco-openh264`) enabled | "Available from EPEL: docs.fedoraproject.org/en-US/epel has the steps" |
+| openSUSE OpenH264 | zypper | an enabled repository on `codecs.opensuse.org` | "Available from openSUSE's OpenH264 repository: sudo zypper modifyrepo --enable repo-openh264" |
+| NVIDIA's CUDA and openSUSE repositories | dnf, zypper | `baseurl` on `developer.download.nvidia.com` / `download.nvidia.com/opensuse` | none: NVIDIA's download covers these libraries |
+
+#### 17.18.5 NVIDIA libraries from the distribution
+
+A distribution package is right only when the loaded driver came from the
+same package manager. RAST finds the package that owns the driver's
+userspace and picks the matching library package; otherwise the suggestion is
+NVIDIA's download.
+
+- The marker file: the first of `libnvidia-ml.so.<v>`, `libcuda.so.<v>` and
+  `libnvidia-glcore.so.<v>` (`<v>` = `/sys/module/nvidia/version`) found in
+  the NVIDIA library folders (`detect.rs` gains `glcore`, outside the
+  mismatch check). Its path must match
+  `/usr/lib(64)?(/(x86_64|aarch64)-linux-gnu)?/lib(nvidia-ml|cuda|nvidia-glcore)\.so\.<v>`.
+- The owner, by RAST itself (unprivileged, `LC_ALL=C`, 5 s, cached per
+  fingerprint; `components.rs` runs `dpkg-query` the same way):
+  `dpkg-query -S <marker>` (first field, `:amd64` stripped), `rpm -qf --qf
+  "%{NAME}\n" <marker>`; pacman needs none. `rpm -qf` answers as an
+  unprivileged user on a read-only root (recorded); a file nobody owns or a
+  missing one gives no owner, and the suggestion is NVIDIA's download.
+
+| Family | Owner (pattern) | Encode package | Decode package |
+| --- | --- | --- | --- |
+| apt, Ubuntu names | `libnvidia-(compute\|gl\|extra\|common)-<major>(-server)?` | `libnvidia-encode-<major>[-server]` | `libnvidia-decode-<major>[-server]` |
+| apt, Debian names | `libnvidia-ml1`, `libcuda1`, `libnvidia-glcore` | `libnvidia-encode1` | `libnvcuvid1` |
+| dnf, RPM Fusion | `xorg-x11-drv-nvidia(-<branch>xx)?(-cuda)?-libs` | `xorg-x11-drv-nvidia[-<branch>xx]-cuda-libs` | the same package |
+| dnf, NVIDIA's repository | `nvidia-driver(-cuda)?-libs`, `libnvidia-ml` | `nvidia-driver-cuda-libs` | the same package |
+| zypper | `nvidia-(compute\|gl\|video\|common)-G0<d>` | `nvidia-video-G0<d>` | the same package |
+| pacman, any other owner, no owner | — | NVIDIA's download | NVIDIA's download |
+
+The suggestion is then `{package, version: <v>, source: "distro", fallback:
+"nvidia"}`. The script checks the owner again as root (`dpkg -S` / `rpm -qf`
+exit 0), finds the exact version, simulates and guards (§17.18.6). Each of
+"no owner", "no package at <v>" and "the plan changes other packages" prints
+`RAST: nvidia-download <nonce> <reason>` and exits 3; the job reads its nonce
+in the unit's journal and goes on with §17.18.7 ("apt has no
+libnvidia-encode-595 at 595.112.07; downloading from NVIDIA"). This replaces
+§17.17's refusal "install it at a time the server can restart": the download
+leaves the driver as it is. `nonce`: 16 hex characters from the claim.
+
+#### 17.18.6 Install scripts per manager
+
+`src/hardware/install/` (today's `install.rs` becomes `mod.rs`, plus
+`scripts.rs` and `checks.rs`). Each script is one `sh -c` line inside
+`unit_script` (`rast-component-hw-<package>`, as today) and follows these
+rules, enforced by a test over every family, flavor and need:
+
+- Only tokens from the tables, plus validated values: `<major>` (1–4 digits),
+  `-server`, `<branch>xx` (3–4 digits), `G0<d>`, `<v>` (`valid_version`, equal
+  to the loaded module), the nonce, the marker path.
+- No `'` (the body sits in `'…'`), no `${` (systemd-run expands it, §17.17),
+  no `$$` (systemd-run turns it into `$`), no backtick, no newline, under
+  4096 bytes. `%` passes unchanged: on this server (systemd 259)
+  `systemd-run --pipe -- /bin/sh -c 'printf "%s|%u" arg'` reached the shell
+  as written, which pacman's `--print-format "%n %v"` relies on.
+- Every refusal prints one `E: ` line, so `unit_error_line` keeps working for
+  all managers.
+- A `plan_only` variant of each script stops after the guard with `RAST: plan
+  ok` and skips the refresh; tests and container runs use it (§17.18.11).
+
+| Step | apt | dnf (4 and 5) | zypper | pacman |
+| --- | --- | --- | --- | --- |
+| Refresh | `apt-get update -q \|\| true` | `dnf -q makecache \|\| true` | `zypper -n -q refresh \|\| true` (new repository keys are not accepted) | none: never `-Sy` |
+| Exact version (NVIDIA) | `apt-cache madison` loop of §17.17 | `dnf -q repoquery --available <pkg>-<v>` prints a line | the dry run of `"<pkg>=<v>"` exits 104 when absent (recorded: `No provider of 'intel-media-driver=26.2.1' found.`) | — (NVIDIA's download) |
+| Target | `<pkg>` / `"<pkg>=$ver"` | `<pkg>` / `<pkg>-<v>` (recorded: `xorg-x11-drv-nvidia-cuda-libs-620.73.04` resolved to `3:620.73.04-1.fc44`) | `<pkg>` / `"<pkg>=<v>"` (version without release; recorded) | `<pkg>` |
+| Simulate | `apt-get -s install --no-install-recommends <t>` (exit 100 on error) | `dnf install --assumeno --setopt=install_weak_deps=False <t>`; always exits 1 (recorded), so the output decides: a `Transaction Summary` line means a plan, `Nothing to do.` means installed already | `zypper -n --no-refresh install --dry-run --no-recommends <t>` (exit 0; 104 not found); `Nothing to do.` (recorded, exit 0) means installed already: `RAST: <pkg> is installed already`, exit 0, no install, then the success check | `test -e /var/lib/pacman/sync/core.db`; `pacman -Qu` must print nothing; then `pacman -S --needed --noconfirm --print-format "%n %v" <t>` |
+| Guard (refused) | plain: `^(Remv\|Purg) `; NVIDIA: also `^Inst [^ ]+ \[` (unchanged) | any header `^[A-Z][A-Za-z ]*:$` other than `Updating and loading repositories:`, `Installing:`, `Installing dependencies:`, `Installing weak dependencies:`, `Transaction Summary:`; any `^ +replacing ` line | any `^The following ` line other than `NEW package(s) … going to be installed:` and `… will not be installed` | `pacman -Qu` printed a line (updates waiting); a printed target that `pacman -Q` knows (installed already) |
+| Message | §17.17's | plain: "dnf would also update installed packages; update the server (dnf upgrade), then Install" | "zypper would also change installed packages; update the server (zypper dup or up), then Install" | "pacman lists updates for this server; update it (pacman -Syu), then Install" |
+| Install | `apt-get install -y -q --no-install-recommends --no-remove -o DPkg::Lock::Timeout=600 <t>` | `dnf install -y --setopt=install_weak_deps=False <t>` (without `--allowerasing`, dnf stops rather than erase) | `zypper -n --no-refresh install --no-recommends <t>` | `out=$(pacman -S --needed --noconfirm --noprogressbar <t> 2>&1)`, printed afterwards, same exit status. The plan (`--print`) cannot see conflicts; the real run stops at one (`--noconfirm` answers "Remove …? [y/N]" with no; recorded: `unresolvable package conflicts detected`, `failed to prepare transaction (conflicting dependencies)`). On a non-zero exit with one of those phrases the script adds `E: pacman would have to remove a conflicting package; nothing was installed` |
+| Lock | `DPkg::Lock::Timeout=600` | dnf waits for another dnf by itself (dnf 4 says "Waiting for process with pid"); dnf 5 checked in the container run; the job's hour bounds both | `ZYPP_LOCK_TIMEOUT=600` before `zypper`; exit 7 → "zypper is busy; try again when the other package tool is done" | a loop of 2 s steps while `/var/lib/pacman/db.lck` exists, up to 600 s, then "pacman is busy (/var/lib/pacman/db.lck)"; a lock left by a crash needs the administrator |
+| Success (helper `run`, not systemd-run) | `dpkg-query -W -f='${db:Status-Abbrev}' <pkg>` = `ii` | `rpm -q <pkg>` (NVIDIA `<pkg>-<v>`), exit 0 | `rpm -q <pkg>` (NVIDIA `<pkg>-<v>`), exit 0 | `pacman -Q <pkg>`, exit 0 |
+
+apt's plain guard refuses removals only: dependency upgrades go on (live on
+prod, reviewed; the recorded Debian `upgrade` plan goes on for plain packages
+and refuses for NVIDIA libraries). For NVIDIA packages the dnf and zypper
+guards are the same (only additions) and apt keeps its stricter NVIDIA guard; a refusal exits 3 with the
+`RAST: nvidia-download` line instead of `E:`.
+
+Recorded output the guards are tested on (trimmed recordings are in
+`tests/fixtures/install/<manager>/<distro>-<case>.txt`: a `# key: value` header
+with manager, flavor, package, mode, decision and the line it says, then the
+tool calls as logged; `guards_on_recorded_output` stubs each tool to answer
+exactly the recorded command lines):
+
+```
+# apt, Debian 12
+Inst libssl3 (3.0.22-1~deb12u2 Debian-Security:12/oldstable-security [amd64])
+Inst dmsetup (2:1.02.185-2 Debian:12.15/oldstable [amd64]) []
+E: Package 'intel-media-va-driver-non-free' has no installation candidate   (exit 100, non-free off)
+libnvidia-encode1 | 535.309.01-0+deb12u1 | http://deb.debian.org/debian-security bookworm-security/non-free amd64 Packages
+
+# dnf 5.4.6, Fedora 44 (gstreamer1 1.28.1 installed first, so expat needed an update)
+Package                           Arch   Version                      Repository                 Size
+Upgrading:
+ expat                            x86_64 0:2.9.0-1.fc44               updates               349.6 KiB
+   replacing expat                x86_64 0:2.7.3-2.fc44               fedora                316.8 KiB
+Installing:
+ gstreamer1-plugins-bad-free      x86_64 0:1.28.9-1.fc44              updates                10.2 MiB
+Installing dependencies:
+Transaction Summary:
+ Installing:       146 packages
+ Upgrading:          1 package
+ Replacing:          1 package
+Operation aborted by the user.                                              (exit 1)
+Failed to resolve the transaction:
+No match for argument: gstreamer1-plugins-ugly                              (exit 1, RPM Fusion off)
+Nothing to do.                                                              (exit 0)
+
+# dnf 4.14.0, Rocky 9.9
+Installing:
+Installing dependencies:
+Transaction Summary
+Install  78 Packages
+Operation aborted.                                                          (exit 1)
+
+# zypper 1.14.102, Tumbleweed
+The following 295 NEW packages are going to be installed:
+295 new packages to install.
+Backend:  classic_rpmtrans --dry-run                                        (exit 0)
+The following package is going to be upgraded:
+The following package is going to be REMOVED:
+No provider of 'intel-media-driver=26.2.1' found.                           (exit 104)
+
+# pacman 7.1.0, Arch (image of 2026-11-29 after -Sy)
+archlinux-keyring 20260909-1 -> 20261204-1          (pacman -Qu, 11 lines, exit 0)
+libunwind 1.8.3-1                                   (--print-format "%n %v" gst-plugin-va, 40 lines, exit 0)
+error: target not found: no-such-pkg                (exit 1)
+error: package 'gst-plugin-va' was not found        (pacman -Q, exit 1)
+```
+
+The apt line `Inst dmsetup (…) []` passes the NVIDIA guard (`\[` must follow
+the name directly). Before any sync, `pacman -Qu` prints only warnings and
+exits 1; the `core.db` check catches that case first ("pacman has no package
+lists yet; update the server (pacman -Syu), then Install").
+
+#### 17.18.7 NVIDIA libraries from NVIDIA
+
+**Source.** `https://download.nvidia.com/XFree86/Linux-<arch>/<v>/` with
+`<arch>` from RAST's own build (`x86_64`, `aarch64`):
+
+- x86_64: `NVIDIA-Linux-x86_64-<v>-no-compat32.run` (no 32-bit libraries;
+  595.112.07: 316,359,348 bytes), else `NVIDIA-Linux-x86_64-<v>.run`
+  (423,351,953 bytes) when the first answers 404.
+- aarch64: `NVIDIA-Linux-aarch64-<v>.run` (no `-no-compat32` file exists;
+  recorded 404).
+- The checksum: the same name plus `.sha256sum`, one line `<64 hex>  <file>`
+  (recorded for 595.112.07, 580.95.05, 535.274.02 and 470.256.02, both
+  architectures). Driver versions published only under `/tesla/` carry no
+  checksum file (recorded 404); for them the page says "NVIDIA publishes no
+  checksum for this driver version; install the libraries with the server's
+  package manager".
+
+**Download (RAST, in the install job).** With the `ureq` client RAST already
+has (rustls): HTTPS only, host `download.nvidia.com` only, no redirects to
+other hosts, 30 s connect and 60 s idle timeouts. The checksum file first (at
+most 4 KiB, parsed strictly), then a free-space check (`statvfs` on the data
+folder: the file's length plus 256 MiB), then the file streamed into
+`<data_dir>/hardware-downloads/<file>.part` (rast, 0600, folder 0700) with
+SHA-256 on the fly, at most 768 MiB, `Content-Length` matched. Progress every
+MiB: "Downloading from NVIDIA: 120 of 302 MB". A `.part` left by a restart
+resumes with `Range` (Akamai answers `accept-ranges: bytes`) after hashing
+what is there. A matching hash renames it to `.run`; a mismatch deletes it
+and fails the job.
+
+**Unpacking (helper op `hardware` 4: `{"do":"nvidia-libs","version":"<v>",
+"arch":"<arch>","sha256":"<hex>","want":["encode","decode","cuda"?]}`).**
+
+1. The helper opens `hardware-downloads/<file>` from the data folder with
+   `openat` and `O_NOFOLLOW` (as `apps.rs` opens app folders): the folder and
+   the file owned by RAST's uid, a regular file, at most 768 MiB. It hashes
+   the file itself and compares; it checks `/sys/module/nvidia/version` still
+   says `<v>`.
+2. It starts the unpack unit, the file as its stdin:
+   `systemd-run --quiet --wait --pipe --collect
+   --unit=rast-hw-nvidia-unpack-<n> -p DynamicUser=yes -p PrivateNetwork=yes
+   -p IPAddressDeny=any -p RestrictAddressFamilies=AF_UNIX -p
+   PrivateDevices=yes -p ProtectSystem=strict -p ProtectHome=yes -p
+   InaccessiblePaths=-<data_dir> -p NoNewPrivileges=yes -p
+   CapabilityBoundingSet= -p MemoryDenyWriteExecute=yes -p
+   SystemCallFilter=@system-service -p MemoryMax=256M -p TasksMax=4 -p
+   RuntimeMaxSec=300 -p LimitCORE=0 -- <rast> hardware nvidia-unpack
+   --arch <arch> --version <v> --want encode,decode[,cuda]`. The binary is
+   RAST's own, checked as in §15.6. NVIDIA's installer, its shell header and
+   its bundled `zstd` never run.
+3. `nvidia-unpack` (`src/hardware/makeself.rs`) reads the makeself header
+   (at most 2 MiB): `skip=<n>` within the first 16 lines, `label="NVIDIA
+   Accelerated Graphics Driver for Linux-<arch> <v>"` and
+   `targetdir=NVIDIA-Linux-<arch>-<v>[-no-compat32]` exactly. The payload
+   starts after line `skip − 1` and must begin with zstd's magic `28 b5 2f
+   fd`. Recorded for 595.112.07 `-no-compat32`: `skip=1018`, payload at byte
+   160,538, "Uncompressed size : 1065263 KB", "Compression : zstd"; tar names
+   without `./` (`firmware/`, `firmware/gsp_ga10x.bin` first) except one
+   folder entry `./` (the tenth), which the reader passes over; any other
+   name with a `.` or `..` part is refused. `rast hardware nvidia-unpack`
+   runs on the process's one thread, before any async runtime, so the unit's
+   `TasksMax=4` holds (checked offline on 2026-12-07: the real 595.112.07
+   file unpacks, and its encode and decode libraries are byte-identical to
+   Ubuntu's `libnvidia-encode-595` and `libnvidia-decode-595`; an NVENC test
+   encode loaded them from RAST's folder through `LD_LIBRARY_PATH`). 535.274.02,
+   550.163.01, 570.195.03 and 580.95.05 use zstd too; 470.256.02 uses xz
+   (open question 5). It decodes with `ruzstd`, walks the tar with the `tar`
+   crate (at most 2 GiB and 4096 entries), and writes out only regular files
+   whose name is exactly one of `libnvidia-encode.so.<v>`,
+   `libnvcuvid.so.<v>`, and, when asked, `libcuda.so.<v>` and
+   `libnvidia-ptxjitcompiler.so.<v>`. Each must start with an ELF64
+   little-endian `ET_DYN` header for the architecture (`e_machine` 62 or 183)
+   and stay within its cap (encode 16 MiB, nvcuvid 128 MiB, cuda 256 MiB,
+   ptxjitcompiler 128 MiB). Stdout: `RAST-NVIDIA-LIBS 1\n`, then per file
+   `<name> <size>\n<bytes>`, then `END\n`; exit 0 only with every wanted file.
+4. The helper accepts only that frame: the names asked for, sizes within the
+   caps, at most 512 MiB together, the trailer, exit 0. It writes
+   `<data_dir>/hardware/nvidia/.new-<v>/` (root, 0755; files 0644), adds the
+   `.so.1` links (`libnvidia-encode.so.1 → libnvidia-encode.so.<v>` and so
+   on), `SHA256SUMS` and `source.json` (`{version, arch, file, sha256,
+   fetchedAt}`), syncs, and renames the folder to `<v>`. It answers with the
+   files, sizes and hashes; RAST deletes the `.run`.
+
+`cuda` (with `ptxjitcompiler`) is asked for only when the system has no
+`libcuda.so.1` at `<v>`: GStreamer's NVIDIA plugin needs CUDA for both
+encode and decode. One download serves both needs, so encode and decode
+always come together.
+
+**The folder.**
+
+```
+<data_dir>/hardware/                         root:root 0755
+<data_dir>/hardware/nvidia/                  root:root 0755
+<data_dir>/hardware/nvidia/<v>/              root:root 0755
+    libnvidia-encode.so.<v>   libnvidia-encode.so.1 -> libnvidia-encode.so.<v>
+    libnvcuvid.so.<v>         libnvcuvid.so.1 -> libnvcuvid.so.<v>
+    (libcuda.so.<v>, libcuda.so.1, libnvidia-ptxjitcompiler.so.<v>, .so.1: only when asked)
+    SHA256SUMS  source.json                  root:root 0644
+<data_dir>/hardware-downloads/               rast:rast 0700, empty between installs
+```
+
+Before every use and every write, the helper walks `hardware`, `nvidia` and
+`<v>` with `openat` and `O_NOFOLLOW` from the data folder: each owned by root
+and writable by root only; inside, only the listed regular root-owned 0644
+files and the four `.so.1` links naming their sibling. Anything else leaves
+the folder unused (logged once; the row keeps its Install).
+
+**Who sees it.**
+
+- Detection: `NvidiaInfo` gains `rastFolder: {version, encode, decode,
+  cuda}`, counted only when its version equals the loaded module. The system's
+  own libraries win when both exist. The mismatch check ignores the folder.
+  The fingerprint adds a line for it, so a new folder starts a new probe.
+- The probe: NVENC test units get `--setenv=LD_LIBRARY_PATH=<data_dir>/hardware/nvidia/<v>`
+  when the walk passes, and nothing else changes (GStreamer's NVIDIA plugin
+  opens `libnvidia-encode.so.1`, `libnvcuvid.so.1` and `libcuda.so.1` by
+  name; each unit builds a fresh registry). The data folder is 0751 on this
+  server, so `DynamicUser` units reach the 0755 folder. `LD_LIBRARY_PATH`
+  stays honoured under `NoNewPrivileges` and `DynamicUser` (no set-uid).
+- Phase 4: the encoder unit of a session gets `BindReadOnlyPaths=<folder>`
+  inside the `TemporaryFileSystem=<data_dir>:ro` it shares with app units,
+  plus `Environment=LD_LIBRARY_PATH=<folder>`, from the helper's own walk.
+  Chromium's unit gets neither. The metrics unit keeps NVML from the system.
+- Nothing else: `/etc/ld.so.conf.d`, `ldconfig` and the system's library
+  folders stay untouched.
+
+**Cleanup and staleness.** After an unpack and at each probe start, the
+helper removes `nvidia/<other>` when `/sys/module/nvidia/version` names
+another version, and removes `nvidia/<v>` when the system itself now has
+both libraries at `<v>`; with no NVIDIA module loaded it keeps everything.
+Removal walks with `O_NOFOLLOW` and `unlinkat`, root-owned entries only.
+After a driver update the folder still serves the old module until the
+restart; after it, the module's new version leaves the folder uncounted, the
+changed fingerprint starts a probe, the row needs the libraries at the new
+version (another download of about 300 MB, or the distribution's package),
+and that probe removes the old folder. RAST deletes leftover `.run` files and
+`.part` files older than a day when it starts.
+
+#### 17.18.8 API, audit, events
+
+The row's `install` is computed when the report is built:
+
+```json
+{"need": "intel-va-driver", "label": "Intel VA-API driver", "upstream": "Intel media-driver",
+ "package": "intel-media-driver", "manager": "dnf", "version": null,
+ "source": "distro", "fallback": null,
+ "repository": {"id": "rpmfusion-nonfree", "name": "RPM Fusion nonfree", "enabled": false,
+                "url": "https://rpmfusion.org/Configuration"}}
+```
+
+NVIDIA on this server: `{"need": "nvidia-encode", "package":
+"libnvidia-encode-595", "manager": "apt", "version": "595.112.07", "source":
+"distro", "fallback": "nvidia", "repository": null}`; on Arch or an unknown
+distribution: `{"package": "NVIDIA-Linux-x86_64-595.112.07", "manager": null,
+"source": "nvidia", "fallback": null}`. Another need without a manager:
+`package`, `manager` and `source` are `null` (label and upstream only). A
+stored row of §17.17 maps through §17.18.3 first. `package` and `version`
+keep their meaning, so a page loaded before the update still reads them.
+
+`GET /api/hardware`:
+
+- `system` (§17.18.2).
+- `install[]`: one entry per distinct `package` that has an Install or a
+  repository line: `{package, manager, version, source, fallback, repository,
+  needs, labels, fixes, installing, jobId}`; `fixes` as in §17.17. With probe
+  state `no-tool`, a `gst-tools` entry with empty `fixes`.
+
+`POST /api/hardware/install {package}` accepts the `package` of a current
+`install[]` entry, computed from the current probe, distribution and loaded
+module (the NVIDIA module check of §17.17 stays):
+
+| Answer | When |
+| --- | --- |
+| 200 `{jobId}` | the job started |
+| 404 `not_suggested` | any other name |
+| 409 `in_progress` | an install or a scan runs |
+| 409 `repository_off` + `{repository}` | the entry's repository is off |
+| 409 `helper_restart` | NVIDIA's download needs helper `hardware` 4 and the helper answers an older version (as §17.8's skip-list check) |
+| 400 `bad_request` | a body other than `{package}` |
+
+The job (kind `hardware.install`) says what it does: "Installing
+intel-media-driver with dnf", "apt has no libnvidia-encode-595 at 595.112.07;
+downloading from NVIDIA", "Downloading from NVIDIA: 120 of 302 MB",
+"Unpacking NVIDIA's libraries", "Checking the encoders". A failed check in the
+job (no space, checksum, unpack) ends it with one sentence.
+
+Audit `hardware.install`, one line, no URL: "Intel VA-API driver:
+intel-media-driver with dnf: installed"; "NVIDIA video encoding library:
+NVIDIA-Linux-x86_64-595.112.07 from NVIDIA (sha256 8a0aa63b…): kept
+libnvidia-encode.so.595.112.07, libnvcuvid.so.595.112.07"; with a fallback the
+line starts with apt's reason; a failure ends with "failed (<E: line>)".
+
+Events: unchanged. `hardware.changed` when a claim starts and ends, `job.*`
+for progress. `docs/API.md` (Hardware) and `docs/TERMINAL.md` (`hardware` 4)
+follow.
+
+#### 17.18.9 Page
+
+`hardware.ts`, `hardware-view.ts`, `types.ts`:
+
+- General tab, one row per `install[]` entry: "Needs Intel VA-API driver"
+  (the labels of its needs), the muted line `intel-media-driver · dnf`, and
+  **Install**. NVIDIA from the distribution: `libnvidia-encode-595 · apt ·
+  from NVIDIA when apt has no 595.112.07`. NVIDIA's download: `595.112.07 from
+  NVIDIA · about 300 MB`.
+- A repository that is off: the row's action is the line "Available from RPM
+  Fusion nonfree: turn it on, then Rescan." with **How** (the official link)
+  in place of Install.
+- No manager: "Needs Intel VA-API driver (Intel media-driver)", and the note
+  of §17.18.2 once.
+- The NVIDIA note follows `need`, not `libnvidia-`: "Installs NVIDIA's video
+  libraries at 595.112.07, the version of the driver now running: from apt
+  when it has that version, else straight from NVIDIA into RAST's data
+  folder. The driver stays as it is. NVIDIA's license applies." with a link to
+  the `license.txt` of NVIDIA's folder for that version.
+- Device page codec rows: "Needs <label>" with the same Install.
+- The parse accepts §17.17's shape (`{package, version}` → `source:
+  "distro"`, `manager: "apt"`).
+
+#### 17.18.10 Tests
+
+| Area | Tests |
+| --- | --- |
+| os-release and families | `hardware::distro::tests::{os_release_follows_the_spec, families_from_id_and_id_like, el_and_fedora_by_platform_id, a_missing_manager_is_none, image_based_systems_have_no_manager, unknown_systems_name_needs_only, repositories_from_apt_sources, repositories_from_yum_and_zypp_files}` over `tests/fixtures/os-release/<name>` for Ubuntu 26.04, Debian 12 and 13, Mint 22, Pop 24.04, Raspberry Pi OS, Fedora 44, Fedora Silverblue (`run/ostree-booted`), Rocky 9.9, AlmaLinux 10, RHEL 10, Oracle 9, CentOS Stream 10, Tumbleweed, Leap 16.0, SLES 16, MicroOS, Arch, Manjaro, EndeavourOS, NixOS and Alpine (both unknown); repository fixtures beside them |
+| Needs | `hardware::needs::tests::{every_need_has_a_package_or_a_reason_per_family, packages_are_plain_tokens, nvidia_packages_follow_the_owner, a_repository_that_is_off_shows_its_line, nvidia_entries_never_wait_for_a_repository, rows_from_the_install_button_map_to_needs, builds_without_encoders_need_the_full_driver}`; `video::tests::hints_name_needs`; `detect::tests::{arch_and_fedora_folders_are_read, the_rast_folder_counts_only_at_the_module_version}` with new fixture roots `fedora-amd` (`usr/lib64`, `dri`, `dri-freeworld`) and `arch-intel` (`usr/lib/gstreamer-1.0`, `usr/lib/dri`) |
+| Scripts | `hardware::install::scripts::tests::{each_manager_snapshot, every_script_holds_no_quote_brace_or_double_dollar, plan_only_stops_after_the_guard, nvidia_scripts_check_the_owner_then_fall_back, tokens_come_from_the_tables}` |
+| Guards on recorded output | `hardware::install::scripts::tests::guards_on_recorded_output`: runs each manager's guard with `/bin/sh` on `tests/fixtures/install/<manager>/<case>.txt` (`sim` read from the file) and expects go on, refuse or fall back: apt plain, removal, NVIDIA upgrade; dnf 5 install-only, upgrade with `replacing`, failed resolve, nothing to do; dnf 4 install-only plus a removal case; zypper NEW only, upgraded, REMOVED, no provider; pacman `-Qu` empty and not, a printed installed target, target not found |
+| NVIDIA download | `hardware::nvidia_download::tests::{the_checksum_line_is_strict, size_and_hash_must_match, a_part_file_resumes, other_hosts_are_refused, too_little_space_stops_before_downloading}` against a local test server (plain HTTP allowed only in `cfg(test)`) |
+| Unpack | `hardware::makeself::tests::{a_small_archive_gives_its_libraries, the_label_and_folder_must_match, names_outside_the_list_are_skipped, links_and_dots_are_refused, oversized_files_are_refused, a_missing_library_fails, xz_and_other_payloads_are_refused, truncated_streams_fail, non_elf_and_other_machines_are_refused, the_frame_is_strict}` on `tests/fixtures/nvidia/NVIDIA-Linux-x86_64-999.1.2.run` (a few KiB: a makeself-style header and a zstd tar of small ELF stubs), rebuilt by `tests/fixtures/nvidia/make.sh` with the system's `zstd` and `tar` |
+| Helper | `terminal::tests::requests_are_strict` with `nvidia-libs` (good; refused: a path, a version that is not the module's, unknown `want`, another field); `hardware::nvidia_dir::tests::{a_folder_of_another_owner_is_unused, only_so_1_links_to_siblings, other_versions_go_when_the_module_differs, everything_stays_without_a_module, the_frame_is_checked_again}` with the helper's test owner (`euid`, as `apps.rs`) |
+| Probe | `video::tests::{the_library_folder_reaches_nvenc_units_only, unit_argv_is_fixed}` (snapshot updated) |
+| API | `tests/api_e2e.rs::{hardware_install_names_follow_the_distribution, a_repository_that_is_off_answers_409, nvidia_download_is_offered_without_a_manager, rows_stored_before_need_still_install, an_old_helper_asks_for_a_restart}`, with `etc/os-release` in fixture roots and a fake owner lookup |
+| Frontend | `frontend/tests/controlpanel-hardware.test.ts`: labels per need, the muted package line per source, the repository line and How link, NVIDIA's download line, the note without a manager, §17.17's shape |
+
+#### 17.18.11 Verification without prod
+
+- **Containers, plan and install.** `scripts/test-hardware-install.sh` (a
+  maintainer script, not run in CI; usage at its top: `[--out DIR]
+  [--generated DIR] [--host-cgroup] [--list] FAMILY...`, families `debian ubuntu
+  fedora alma10 rocky9 tumbleweed leap16 arch arch-lock rpmqf-fedora
+  rpmqf-rocky9`, and `systemd-debian systemd-rocky` by name only; one container
+  at a time, `--rm`, `nice -n 19 ionice -c 3`, `--cpus 2 --memory 2g`, mounts
+  only the generated scripts read-only and the output folder; case drivers in
+  `scripts/hardware-install-cases/`) takes the `plan_only` and full scripts (`inner` part) that an
+  ignored test writes for each family, flavor and need, and runs them with
+  `sh` in throwaway containers: `debian:12`, `debian:13`, `ubuntu:24.04`,
+  `ubuntu:26.04`, `fedora:44`, `rockylinux/rockylinux:9`, `almalinux:10`,
+  `opensuse/tumbleweed`, `opensuse/leap:16.0`, `archlinux:latest`. Plan-only
+  everywhere; full installs of the GStreamer needs inside the containers,
+  then the success checks. Each run also enables the third-party
+  repositories inside the container (RPM Fusion, EPEL, Debian non-free) to
+  check those rows, records the outputs into `tests/fixtures/install/`
+  (`--record`), and settles every "to confirm" of §17.18.4, `rpm -qf` under a
+  read-only bind, and dnf 5's lock wait (two installs at once).
+- **systemd in the containers.** The same images with systemd as PID 1, as
+  `scripts/test-installer-clean.sh` does for Ubuntu, run the full
+  `start_script` through `systemd-run`: the quote, `${` and `$$` rules on
+  systemd 252 (Debian 12, Rocky 9) and on the newer ones.
+- **This server, apt.** The plan-only apt scripts through `systemd-run --wait
+  --pipe`: they skip `apt-get update` and simulate only, so nothing is
+  installed or changed.
+- **NVIDIA, offline.** Download 595.112.07 `-no-compat32.run` into a scratch
+  folder, run `rast hardware nvidia-unpack` in a `DynamicUser`,
+  `PrivateNetwork` unit with the file as stdin, and compare the SHA-256 of
+  the libraries with this server's `/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.595.112.07`
+  and `libnvcuvid.so.595.112.07` (identical bytes expected; if Ubuntu's
+  differ, compare SONAME and size). With the maintainer's OK (it wakes the
+  NVIDIA GPU): one probe-style `nvh264enc` unit with `LD_LIBRARY_PATH` at the
+  unpacked folder and `LD_DEBUG=libs`, which must load from there.
+- **SELinux.** Containers have none: one Fedora VM with SELinux enforcing
+  runs the probe-style unit against a folder labelled `var_lib_t`.
+
+#### 17.18.12 Tasks
+
+Checks per task as in §17.12 (fmt, clippy, tests as `lufria` with
+`TMPDIR=/home/lufria/.cache/rast-tmp`; `npm run typecheck` and `npm test`).
+The test-runner runs the full suite after each task.
+
+| # | Task | Owner | Files | Done when | After |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Distribution detection, repositories, owner lookup (behind a trait with a fake) | implementer | `src/hardware/distro.rs`, `tests/fixtures/os-release/`, `src/hardware/mod.rs` | the distro tests | — |
+| 2 | Needs, tables, old-row mapping; `hint()` returns needs; `Inventory.os`; new scan folders | implementer | `src/hardware/{needs,video,detect}.rs`, fixture roots `fedora-amd`, `arch-intel`, `probe.json` files | the needs, video and detect tests | 1 |
+| 3 | Scripts per manager, guards, plan-only variants, success checks, fallback marker | implementer | `src/hardware/install/{mod,scripts,checks}.rs`, `src/packages/components.rs` (`unit_script` env for `ZYPP_LOCK_TIMEOUT` stays in the body) | the script tests | 2 |
+| 4 | Record dry-run outputs in containers; settle "to confirm" | test-runner | `scripts/test-hardware-install.sh`, `tests/fixtures/install/` | fixtures committed; §17.18.4 updated by the coordinator | 3 |
+| 5 | Guard tests on the recordings | implementer | `src/hardware/install/scripts.rs` | the guard tests | 4 |
+| 6 | Makeself reader and `rast hardware nvidia-unpack`; `ruzstd`; licenses | implementer | `src/hardware/makeself.rs`, `src/main.rs`, `Cargo.toml`, `tests/fixtures/nvidia/` | the unpack tests; `scripts/generate-third-party-licenses.sh --check` | — |
+| 7 | Helper op `nvidia-libs` (`hardware` 4), folder walk, writes, cleanup; probe `LD_LIBRARY_PATH`; detection of the folder | implementer | `src/terminal/{mod,helper}.rs`, `src/hardware/{nvidia_dir,probe,video,detect}.rs` | the helper, probe and detect tests | 6 |
+| 8 | Download in the job, fallback, report and route changes, audit | implementer | `src/hardware/{nvidia_download,mod}.rs`, `src/hardware/install/mod.rs`, `src/api/hardware.rs`, `tests/api_e2e.rs` | the download and API tests | 5, 7 |
+| 9 | Page | ui-builder | `frontend/src/apps/controlpanel/{hardware.ts,hardware-view.ts}`, `frontend/src/core/types.ts`, `frontend/tests/controlpanel-hardware.test.ts` | the frontend tests; screenshots from `scripts/run-local.sh` with fixture reports for Fedora (repository off), Arch, an unknown system and this server, light and dark | §17.18.8 (can start at once) |
+| 10 | NVIDIA offline check and the systemd-container runs | test-runner | — | §17.18.11 results in the PR | 8 |
+| 11 | Review | security-reviewer | the PR | §17.18.14 items answered | 10 |
+| 12 | Docs | implementer | `docs/API.md`, `docs/TERMINAL.md`, `docs/COMPATIBILITY.md` (a "Hardware → Install" row per family: apt tested on this server, the others verified in containers), `CHANGELOG.md`; here: §15.6 and §15.12 ("`LD_LIBRARY_PATH` is never set" becomes "set only for NVENC units, only to RAST's checked folder"), this section's status | coordinator review | 11 |
+| 13 | Rollout and live check | coordinator | — | §17.18.13 | 12 |
+
+#### 17.18.13 Rollout
+
+1. PR from `feat/hardware-install-distros`; review; merge.
+2. `~/rast-automation/deploy-build.sh`. No migration. This server reads as
+   Ubuntu 26.04 with apt; its suggestions keep their packages in the new
+   shape; rows from the running helper map through §17.18.3.
+3. The helper restart (open root shells end) waits for the maintainer's OK;
+   until then NVIDIA's download answers 409 `helper_restart` and probes run
+   without the folder.
+4. Live check: `GET /api/hardware` shows `system`; the page shows the rows in
+   the new wording; plan-only apt checks as in §17.18.11. The NVIDIA
+   libraries are installed on this server now, so the download path is
+   checked offline (§17.18.11) and, with the maintainer's OK, by one probe
+   unit.
+5. Rollback: `rast.rollback-build`; stored rows carry both `need` and the
+   fields §17.17 reads, and a folder under `hardware/nvidia` is ignored by
+   the old build.
+
+#### 17.18.14 Security notes for the reviewer
+
+- Scripts: tokens from constant tables plus values matched against fixed
+  patterns and the loaded module; no `'`, `${`, `$$`, backtick or newline
+  (tested over every combination); `LC_ALL=C.UTF-8`; guards fail closed (a
+  grep error or an unexpected header stops); the real install keeps installed
+  packages (`--no-remove` on apt; no `--allowerasing` on dnf; `--noconfirm`
+  conflicts answer no on pacman; zypper installs the plan it just showed,
+  without a refresh between).
+- Repositories are read, never written; RAST adds no sources and imports no
+  keys itself. dnf and pacman may import the GPG key that an
+  administrator-configured repository names, on first use.
+- The download: one host, HTTPS, NVIDIA's checksum file, strict sizes, hash
+  again in the helper while it copies the file into a sealed `memfd` that the
+  unpack unit reads (the hashed bytes are the unpacked bytes), ELF headers
+  checked, free space checked on both sides. Trust rests on TLS to
+  `download.nvidia.com` (open question 3).
+- Unpacking runs RAST's own code in a `DynamicUser` unit without network,
+  devices or the data folder, with the kernel, control-group, clock, hostname,
+  namespace and `/proc` protections of §17.18.7's unit, memory, task and time
+  limits; NVIDIA's
+  installer and its shell header never run. The helper accepts a fixed frame
+  of named files only.
+- The folder is root-owned and walked with `O_NOFOLLOW` before every use.
+  RAST's service account already reaches root through the helper for
+  administrators (`docs/TERMINAL.md`), so the walk is defence in depth
+  against RAST's own bugs, not a new boundary; the short window between the
+  walk and the unit's start needs that account.
+- `LD_LIBRARY_PATH` is set only on NVENC probe units and, in phase 4, on
+  encoder units, only to that folder for the loaded version.
+- The owner lookup runs `dpkg-query` / `rpm` unprivileged with a fixed
+  argument pattern and a timeout.
+- Bounds: one install at a time (the claim); checksum file 4 KiB; download
+  768 MiB; header 2 MiB; tar 2 GiB and 4096 entries; kept files 512 MiB;
+  unpack unit 256 MiB memory and 300 s; scripts 4096 bytes.
+- No new route prefix, table, `rast.toml` key or port. One crate (`ruzstd`).
+- Known limits (review of 2026-12-07, accepted as they are):
+  - I3: dnf and pacman may import the GPG key that an administrator-configured
+    repository names, on first use; RAST adds no repository and no key.
+  - I4: `hardware/` sits in the `rast`-owned data folder, so the `rast`
+    account could swap the tree between the helper's walk and an NVENC
+    unit's `dlopen`; what it gains is code in a sandboxed unit with GPU
+    access, below what `rast` already reaches through the helper. Phase 4's
+    encoder units revisit this (bind the folder by file descriptor, or a
+    root-only folder outside the data folder).
+  - I6: the `set_*_for_tests` setters are public and `#[doc(hidden)]` in
+    production builds; only `tests/` calls them and no configuration or API
+    reaches them.
+  - I8: with the data folder at 0750 (`packages_shell_path` off), the
+    DynamicUser NVENC units cannot enter it, so libraries from NVIDIA
+    install but the probe still reports NVENC as missing; the default 0751
+    (and this server) is unaffected.
+
+#### 17.18.15 Risks
+
+- Package names move (Fedora 44 folded `mesa-va-drivers` into
+  `mesa-dri-drivers`; RPM Fusion's legacy branches add `-<branch>xx`;
+  openSUSE went from G06 to G07 at 595). The tables carry ordered lists, the
+  managers' own "no match" becomes an `E:` line, and the container script can
+  run on a schedule to catch drift.
+- Output formats: dnf 4 and 5 differ (both recorded); `LC_ALL=C.UTF-8` keeps
+  them in English; unknown headers refuse.
+- Arch servers that are behind see "update first" until `pacman -Syu`; that
+  keeps partial upgrades away.
+- NVIDIA changes the `.run` layout or compression: the strict reader refuses
+  and the job says so; the distribution path stays.
+- About 300 MB per driver version on the server's link and disk, again after
+  each driver update.
+- SELinux may refuse libraries labelled `var_lib_t` in confined domains;
+  RAST's units run unconfined, and the Fedora VM run confirms it.
+- `rpm -qf` inside `rast.service` may need a writable lock folder; when it
+  answers nothing, NVIDIA's download takes over.
+
+#### 17.18.16 Open questions
+
+Decided by the maintainer on 2026-12-06: questions 1, 2, 6 and 7 as
+recommended (RAST names a repository that is off and links its how-to;
+NVIDIA falls back to NVIDIA's download inside one Install; OpenH264 for
+software H.264 on the Fedora, RHEL and openSUSE families; the page shows
+NVIDIA's license line before Install and zypper agrees to it), and the
+others keep option (a).
+
+| # | Question | Options, recommended first |
+| --- | --- | --- |
+| 1 | Third-party repositories (RPM Fusion, EPEL, Debian non-free, Ubuntu multiverse, Packman) | (a) RAST reads them and, when one is off, the page names it with its official how-to; enabling stays with the administrator, since a repository changes where every later update comes from. (b) An "Enable" button that installs the repository's release package after a confirmation |
+| 2 | NVIDIA's fallback | (a) Automatic inside one Install: the distribution first, NVIDIA's download when the distribution has no package at the loaded version, the driver came from elsewhere, or the plan would change other packages; the job and the audit say which. (b) Two buttons, one per source |
+| 3 | Trust in NVIDIA's download | (a) TLS to `download.nvidia.com`, NVIDIA's `.sha256sum`, sizes and ELF checks. (b) Also a hash list in RAST's signed package catalog, refusing versions it lacks (stronger, needs a catalog step per driver release) |
+| 4 | Where the libraries live | (a) `<data_dir>/hardware/nvidia/<v>/`, root-owned, walked before every use (the maintainer's wording; Backup Center takes named data subfolders, so `hardware/` stays out of backups, and the uninstaller's `--purge` removes it with the data folder). (b) A root-only folder outside the data folder |
+| 5 | Payloads | (a) zstd only (535 and later, checked up to 595); legacy 470 servers use their distribution's packages. (b) Also xz via a second pure-Rust crate (`lzma-rs`) for 470 |
+| 6 | Software H.264 on Fedora, RHEL family and openSUSE | (a) OpenH264 from the distribution's Cisco repository (on by default on Fedora and openSUSE; EPEL's on EL). (b) x264 from RPM Fusion or Packman |
+| 7 | NVIDIA's license | (a) The page shows "NVIDIA's license applies" with the link before Install; zypper's NVIDIA packages get `--auto-agree-with-licenses`, since the click follows that line. (b) No automatic agreement: openSUSE's NVIDIA packages go through NVIDIA's download |
+| 8 | Compatibility claims | (a) `docs/COMPATIBILITY.md` says apt is tested on this server and dnf, zypper and pacman are verified in containers. (b) Wait for real machines before listing them |
+| 9 | Image-based systems | (a) Needs and NVIDIA's download only; the page names the packages to layer. (b) Run `rpm-ostree install` / `transactional-update pkg install` and ask for a restart |
+| 10 | Old NVIDIA folders | (a) Removed at the next probe once the loaded module differs. (b) Keep the last two versions |
+| 11 | Arch | (a) Never `-Sy`; refuse while `pacman -Qu` lists updates. (b) Run `pacman -Syu` as part of Install |

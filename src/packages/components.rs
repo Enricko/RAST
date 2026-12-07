@@ -556,13 +556,38 @@ pub(crate) async fn unit_error_line(user: &AuthUser, unit: &str) -> String {
         .await
         .map(|o| o.stdout)
         .unwrap_or_default();
-    tail.lines()
+    let line = tail
+        .lines()
         .rev()
         .map(str::trim)
         .find(|l| l.starts_with("E:"))
         .or_else(|| tail.lines().rev().map(str::trim).find(|l| !l.is_empty()))
-        .unwrap_or("apt stopped")
-        .to_string()
+        .unwrap_or("apt stopped");
+    strip_url_credentials(line)
+}
+
+/// `text` without the `user:password@` of any `scheme://user:password@host`
+/// in it (package managers echo repository addresses).
+pub(crate) fn strip_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| {
+                c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '"' || c == '\''
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(i) => out.push_str(&authority[i + 1..]),
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn helper_error(error: TerminalError) -> AppError {
@@ -585,6 +610,30 @@ fn last_line(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_credentials_are_not_echoed() {
+        for (said, want) in [
+            (
+                "E: Failed to fetch https://bob:s3cret@repo.example/deb/Packages  404",
+                "E: Failed to fetch https://repo.example/deb/Packages  404",
+            ),
+            (
+                "Errors during downloading metadata for repository 'x': http://u:p%40ss@mirror.test:8080/a/b",
+                "Errors during downloading metadata for repository 'x': http://mirror.test:8080/a/b",
+            ),
+            ("error: https://token@host.test", "error: https://host.test"),
+            (
+                "a https://u:p@one.test/x and ftp://v:q@two.test/y",
+                "a https://one.test/x and ftp://two.test/y",
+            ),
+            ("E: no addresses here", "E: no addresses here"),
+            ("see https://example.org/a@b", "see https://example.org/a@b"),
+            ("E: bad ://", "E: bad ://"),
+        ] {
+            assert_eq!(strip_url_credentials(said), want);
+        }
+    }
 
     #[test]
     fn components_install_fixed_packages_only() {

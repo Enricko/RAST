@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: pacman
+# flavor: arch
+# package: gst-plugin-va
+# mode: plan
+# note: pacman prints nothing for an installed target
+# decision: go-on
+# says: RAST: plan ok
+$ pacman -Qu
+[exit 1]
+$ pacman -S --needed --noconfirm --print-format %n %v gst-plugin-va
+[exit 0]

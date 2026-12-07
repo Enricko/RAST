@@ -1,0 +1,14 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: apt
+# flavor: debian
+# package: intel-media-va-driver-non-free
+# mode: plan
+# decision: go-on
+# says: RAST: plan ok
+$ apt-get -s install --no-install-recommends intel-media-va-driver-non-free
+0 upgraded, 3 newly installed, 0 to remove and 6 not upgraded.
+Inst libva2 (2.17.0-1 Debian:12.15/oldstable [amd64])
+Inst libigdgmm12 (22.3.3+ds1-1 Debian:12.15/oldstable [amd64])
+Inst intel-media-va-driver-non-free (23.1.1+ds1-1 Debian:12.15/oldstable [amd64])
+[exit 0]

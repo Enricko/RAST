@@ -1,0 +1,5 @@
+# fixture subset of pci.ids
+8086  Intel Corporation
+	7d55  Meteor Lake-P [Intel Arc Graphics]
+	7d1d  Meteor Lake NPU
+C 00  Unclassified device

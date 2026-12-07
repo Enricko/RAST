@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugins-bad-free
+# mode: plan
+# decision: installed
+# says: RAST: gstreamer1-plugins-bad-free is installed already
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Package gstreamer1-plugins-bad-free-1.22.12-15.el9_9.x86_64 is already installed.
+Dependencies resolved.
+Nothing to do.
+[exit 0]

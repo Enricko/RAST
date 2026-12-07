@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     detect::{read_text, Inventory, READ_CAP},
     inspect::{merge_v4l2, NvmlReport, V4l2Answer, V4l2Info, INSPECT_FORMAT},
-    video::{self, Failure, Unit, UnitOutput, VideoResult, HEAD_CAP, STDERR_CAP},
+    nvidia_dir::{self, DataDir},
+    video::{self, Api, Failure, Unit, UnitOutput, VideoResult, HEAD_CAP, STDERR_CAP},
     Memory, PROBE_FORMAT,
 };
 
@@ -558,6 +559,10 @@ pub struct Prober {
     budget_ms: u64,
     max_units: usize,
     gate: Gate,
+    /// RAST's data folder, with the account that must own its NVIDIA library
+    /// folders: where the probe looks for and cleans up the libraries RAST
+    /// downloaded (`docs/BROWSER-DESIGN.md` §17.18.7).
+    folder: Option<DataDir>,
 }
 
 /// The counters of one probe.
@@ -567,18 +572,31 @@ struct Session {
     spent_ms: u64,
     /// RAST's own binary, checked at the start of this probe.
     own: Result<PathBuf, String>,
+    /// RAST's NVIDIA library folder for NVENC units, when its walk passed at
+    /// the start of this probe and the system lacks a library it holds.
+    library_dir: Option<String>,
 }
 
 impl Prober {
     /// The production prober: root `/`, `systemd-run`, real device checks
     /// and `/proc/self/exe` as RAST's own binary.
     pub fn system() -> Self {
+        let folder = crate::config::Config::load(None)
+            .ok()
+            .map(|config| DataDir::production(config.data_dir));
         Self::with_own(
             PathBuf::from("/"),
             Box::new(SystemdRunner),
             DevCheck::Real,
             Box::new(own_binary),
         )
+        .with_folder(folder)
+    }
+
+    /// Looks for RAST's NVIDIA library folder in this data folder.
+    pub fn with_folder(mut self, folder: Option<DataDir>) -> Self {
+        self.folder = folder;
+        self
     }
 
     pub fn new(
@@ -606,6 +624,7 @@ impl Prober {
             budget_ms: BUDGET.as_millis() as u64,
             max_units: MAX_UNITS,
             gate: Gate::default(),
+            folder: None,
         }
     }
 
@@ -686,13 +705,15 @@ impl Prober {
     fn probe_once(&self, skip: &[String]) -> Answer {
         let started = now_ms();
         let began = Instant::now();
-        let inv = Inventory::read(&self.root, Memory::default());
+        let mut inv = self.read_inventory();
         let mut session = Session {
             scan: scan_id(started),
             units: 0,
             spent_ms: 0,
             own: (self.own)(),
+            library_dir: None,
         };
+        session.library_dir = self.library_dir(&inv);
         let mut answer = Answer::empty("done", None, started);
 
         let has_tool = inv
@@ -716,7 +737,6 @@ impl Prober {
         }
 
         answer.nvml = self.nvml(&inv, &mut session);
-        let mut inv = inv;
         answer.v4l2 = self.v4l2(&inv, &mut session);
         merge_v4l2(&mut inv.v4l2, &answer.v4l2);
 
@@ -741,6 +761,40 @@ impl Prober {
         answer
     }
 
+    /// The inventory below the root, after the old library folders went:
+    /// each probe removes the folders of drivers that are not the loaded one
+    /// (and the loaded one's when the system has every library now), then
+    /// reads again.
+    fn read_inventory(&self) -> Inventory {
+        let inv = Inventory::read_with(&self.root, Memory::default(), self.folder.as_ref());
+        let Some(dd) = &self.folder else {
+            return inv;
+        };
+        let nvidia = inv.gpus.iter().filter_map(|g| g.nvidia.as_ref());
+        let module = nvidia
+            .clone()
+            .find_map(|n| n.kernel_module.as_deref())
+            .map(str::to_string);
+        let complete = nvidia.clone().any(|n| n.system_complete());
+        if nvidia_dir::cleanup(dd, module.as_deref(), complete).is_empty() {
+            return inv;
+        }
+        Inventory::read_with(&self.root, Memory::default(), self.folder.as_ref())
+    }
+
+    /// The folder NVENC test units get as `LD_LIBRARY_PATH`: the loaded
+    /// module's, after a walk that passes, and only while the system lacks a
+    /// library the folder holds (the system's own libraries win).
+    fn library_dir(&self, inv: &Inventory) -> Option<String> {
+        let dd = self.folder.as_ref()?;
+        let nvidia = inv
+            .gpus
+            .iter()
+            .filter_map(|g| g.nvidia.as_ref())
+            .find(|n| n.rast_folder.is_some() && !n.system_complete())?;
+        nvidia_dir::library_dir(dd, nvidia.kernel_module.as_deref()?)
+    }
+
     /// The units that run RAST's own binary (`nvml`, `v4l2`).
     fn inspect_unit(
         &self,
@@ -760,6 +814,7 @@ impl Prober {
             nodes,
             group,
             command,
+            library_dir: None,
         }
     }
 
@@ -864,7 +919,15 @@ impl Prober {
             let mut attempts: Vec<video::Attempt> = Vec::new();
             let mut cut = false;
             for element in &test.elements {
-                let out = self.exec(session, |name| video::test_unit(name, &test, element));
+                let library_dir = session.library_dir.clone();
+                let out = self.exec(session, |name| {
+                    let mut unit = video::test_unit(name, &test, element);
+                    // Only NVENC units load the NVIDIA libraries by name.
+                    if test.api == Api::Nvenc {
+                        unit.library_dir = library_dir;
+                    }
+                    unit
+                });
                 let Some(out) = out else {
                     cut = true;
                     break;
@@ -914,6 +977,8 @@ mod tests {
         /// Added to every unit's reported time.
         extra_ms: u64,
         seen: Mutex<Vec<String>>,
+        /// Every unit's key with the library folder it was given.
+        dirs: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl Fake {
@@ -924,6 +989,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 extra_ms: 0,
                 seen: Mutex::new(Vec::new()),
+                dirs: Mutex::new(Vec::new()),
             }
         }
     }
@@ -942,6 +1008,10 @@ mod tests {
         fn run(&self, unit: &Unit) -> UnitOutput {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen.lock().unwrap().push(unit.key.clone());
+            self.dirs
+                .lock()
+                .unwrap()
+                .push((unit.key.clone(), unit.library_dir.clone()));
             // Units start with the helper's templates, valid or not.
             assert!(video::unit_argv(unit).is_ok(), "{unit:?}");
             let mut out = match unit.key.as_str() {
@@ -1115,12 +1185,12 @@ mod tests {
             .hint
             .as_deref()
             .unwrap()
-            .contains("libnvidia-encode-595 at 595.112.07"));
+            .contains("NVIDIA video encoding library at 595.112.07"));
         assert!(row(&answer, Api::Nvenc, Codec::H264, Direction::Decode, nv)
             .hint
             .as_deref()
             .unwrap()
-            .contains("libnvidia-decode-595"));
+            .contains("NVIDIA video decoding library"));
         let dec = row(
             &answer,
             Api::Software,
@@ -1222,6 +1292,100 @@ mod tests {
             Ok(PathBuf::from("/usr/local/bin/rast")),
         );
         (prober, fake)
+    }
+
+    /// The units of a probe on the NVIDIA fixture with RAST's folder for
+    /// `folder`'s data folder: each unit's key and library folder.
+    fn units_with_folder(root: &Path, folder: Option<DataDir>) -> Vec<(String, Option<String>)> {
+        let fake = Arc::new(Fake::new("nvidia"));
+        let prober = Prober::new(
+            root.to_path_buf(),
+            Box::new(Lent(fake.clone())),
+            DevCheck::Fixture(root.to_path_buf()),
+            Ok(PathBuf::from("/usr/local/bin/rast")),
+        )
+        .with_folder(folder);
+        let answer = prober.run();
+        assert!(answer.ok && answer.state == "done", "{:?}", answer.message);
+        let dirs = fake.dirs.lock().unwrap().clone();
+        dirs
+    }
+
+    #[test]
+    fn the_probe_gives_the_library_folder_to_nvenc_units_only() {
+        use crate::hardware::nvidia_dir::tests::{data, plant};
+        let (_dir, root) = crate::hardware::tests::copy_root("nvidia");
+        let data_dir = tempfile::tempdir().unwrap();
+        let dd = data(data_dir.path());
+        let wanted = |dirs: &[(String, Option<String>)], expected: Option<&str>| {
+            let nvenc: Vec<_> = dirs
+                .iter()
+                .filter(|(k, _)| k.starts_with("nvenc "))
+                .collect();
+            assert!(!nvenc.is_empty());
+            for (key, dir) in dirs {
+                let want = if key.starts_with("nvenc ") {
+                    expected
+                } else {
+                    None
+                };
+                assert_eq!(dir.as_deref(), want, "{key}");
+            }
+        };
+
+        // No folder: no variable on any unit.
+        wanted(&units_with_folder(&root, Some(dd.clone())), None);
+        wanted(&units_with_folder(&root, None), None);
+
+        // The module's folder: the NVENC units, nobody else.
+        plant(&dd, "595.112.07");
+        let folder = dd.version_dir("595.112.07");
+        let expected = folder.to_str().unwrap();
+        wanted(&units_with_folder(&root, Some(dd.clone())), Some(expected));
+        // Without the data folder nothing is looked for.
+        wanted(&units_with_folder(&root, None), None);
+        // A folder that fails the walk is not handed out.
+        let mut other_owner = dd.clone();
+        other_owner.owner += 1;
+        wanted(&units_with_folder(&root, Some(other_owner)), None);
+        std::fs::write(folder.join("stray"), "x").unwrap();
+        wanted(&units_with_folder(&root, Some(dd.clone())), None);
+        std::fs::remove_file(folder.join("stray")).unwrap();
+        wanted(&units_with_folder(&root, Some(dd.clone())), Some(expected));
+
+        // The system's own libraries win: with every one of them there, the
+        // probe removes the folder and sets nothing.
+        let lib = root.join("usr/lib/x86_64-linux-gnu");
+        for (name, target) in [
+            ("libnvidia-encode.so.1", "libnvidia-encode.so.595.112.07"),
+            ("libnvcuvid.so.1", "libnvcuvid.so.595.112.07"),
+            ("libcuda.so.1", "libcuda.so.595.112.07"),
+        ] {
+            let _ = std::fs::remove_file(lib.join(name));
+            std::os::unix::fs::symlink(target, lib.join(name)).unwrap();
+        }
+        wanted(&units_with_folder(&root, Some(dd.clone())), None);
+        assert!(!folder.exists(), "the folder is not needed any more");
+    }
+
+    #[test]
+    fn a_probe_removes_the_folders_of_other_drivers() {
+        use crate::hardware::nvidia_dir::tests::{data, plant};
+        let (_dir, root) = crate::hardware::tests::copy_root("nvidia");
+        let data_dir = tempfile::tempdir().unwrap();
+        let dd = data(data_dir.path());
+        plant(&dd, "595.1.1");
+        plant(&dd, "595.112.07");
+        units_with_folder(&root, Some(dd.clone()));
+        assert!(!dd.version_dir("595.1.1").exists());
+        assert!(dd.version_dir("595.112.07").is_dir());
+        // With no NVIDIA module loaded everything stays.
+        let (_dir2, bare) = crate::hardware::tests::copy_root("nvidia");
+        std::fs::remove_file(bare.join("sys/module/nvidia/version")).unwrap();
+        plant(&dd, "595.2.2");
+        let _ = units_with_folder(&bare, Some(dd.clone()));
+        assert!(dd.version_dir("595.2.2").is_dir());
+        assert!(dd.version_dir("595.112.07").is_dir());
     }
 
     #[test]
@@ -1638,6 +1802,7 @@ mod tests {
             nodes: Vec::new(),
             group: None,
             command: vec!["/usr/bin/sleep".to_string(), "60".to_string()],
+            library_dir: None,
         };
         let out = SystemdRunner.run(&unit);
         println!("{out:?}");

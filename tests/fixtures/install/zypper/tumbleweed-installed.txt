@@ -1,0 +1,14 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: zypper
+# flavor: opensuse
+# package: gstreamer-utils
+# mode: plan
+# note: gstreamer-utils exists on Tumbleweed
+# decision: installed
+# says: RAST: gstreamer-utils is installed already
+$ zypper -n --no-refresh install --dry-run --no-recommends gstreamer-utils
+'gstreamer-utils' is already installed.
+No update candidate for 'gstreamer-utils-1.28.9-1.1.x86_64'. The highest available version is already installed.
+Nothing to do.
+[exit 0]

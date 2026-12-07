@@ -1,0 +1,15 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: apt
+# flavor: debian
+# package: gstreamer1.0-tools
+# mode: plan
+# note: a dependency upgrade: plain installs go on; the same plan for an NVIDIA library refuses (nvidia-variant)
+# nvidia-variant: libnvidia-encode1 595.112.07-1
+# decision: go-on
+# says: RAST: plan ok
+$ apt-get -s install --no-install-recommends gstreamer1.0-tools
+1 upgraded, 1 newly installed, 0 to remove and 6 not upgraded.
+Inst rast-probe [1.0] (2.0 localhost [all])
+Inst gstreamer1.0-tools (99.0 localhost [all])
+[exit 0]

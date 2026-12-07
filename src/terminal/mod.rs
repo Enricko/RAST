@@ -177,8 +177,9 @@ pub enum Request {
 }
 
 /// The version of [`HardwareAction`] the root helper serves (its status'
-/// `hardware`). 2 added `metrics`; 3 added the probe's skip list.
-pub const HARDWARE_VERSION: u32 = 3;
+/// `hardware`). 2 added `metrics`; 3 added the probe's skip list; 4 added
+/// `nvidia-libs`.
+pub const HARDWARE_VERSION: u32 = 4;
 /// The first version that serves the probe: RAST asks for this one, so a
 /// helper from before GPU metrics still confirms video codecs.
 pub const HARDWARE_PROBE_SINCE: u32 = 1;
@@ -187,6 +188,10 @@ pub const HARDWARE_METRICS_SINCE: u32 = 2;
 /// The first version that takes the probe's skip list
 /// ([`HardwareAction::Probe`]). RAST sends `skip` to no older helper.
 pub const HARDWARE_PROBE_SKIP_SINCE: u32 = 3;
+/// The first version that serves `nvidia-libs` ([`HardwareAction::NvidiaLibs`]).
+/// An older helper refuses the op; RAST checks `status` first and says the
+/// helper needs a restart, as with [`HARDWARE_PROBE_SKIP_SINCE`].
+pub const HARDWARE_NVIDIA_SINCE: u32 = 4;
 /// The most devices one probe request can skip.
 pub const MAX_PROBE_SKIP: usize = 16;
 
@@ -259,7 +264,58 @@ pub enum HardwareAction {
         #[serde(rename = "intervalSecs")]
         interval_secs: MetricsInterval,
     },
+    /// Unpack the NVIDIA driver installer RAST downloaded and keep its video
+    /// libraries in RAST's root-owned folder (helper `hardware` 4,
+    /// `docs/BROWSER-DESIGN.md` §17.18.7). The installer is
+    /// `hardware-downloads/NVIDIA-Linux-<arch>-<version>.run` in the data
+    /// folder; the helper finds it, hashes it against `sha256` and checks that
+    /// `version` is the loaded module's. Every field is a checked value, so
+    /// nothing from a request reaches a path or an argument list unchecked.
+    NvidiaLibs {
+        version: DriverVersion,
+        arch: crate::hardware::makeself::Arch,
+        sha256: Sha256Hex,
+        want: WantedLibs,
+    },
 }
+
+/// The libraries an `nvidia-libs` request asks for: `["encode","decode"]`,
+/// with `"cuda"` last when the system has no CUDA library at the driver's
+/// version. Any other list does not parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct WantedLibs(crate::hardware::makeself::Want);
+
+impl WantedLibs {
+    pub fn new(want: crate::hardware::makeself::Want) -> Self {
+        Self(want)
+    }
+
+    pub fn get(self) -> crate::hardware::makeself::Want {
+        self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for WantedLibs {
+    type Error = String;
+    fn try_from(list: Vec<String>) -> Result<Self, String> {
+        crate::hardware::makeself::Want::parse(&list.join(","))
+            .filter(|_| list.iter().all(|item| !item.contains(',')))
+            .map(Self)
+            .ok_or_else(|| {
+                "want is [\"encode\",\"decode\"] or with \"cuda\" after them".to_string()
+            })
+    }
+}
+
+impl From<WantedLibs> for Vec<String> {
+    fn from(wanted: WantedLibs) -> Vec<String> {
+        wanted.0.list().split(',').map(str::to_string).collect()
+    }
+}
+
+/// What the helper answers to `nvidia-libs`.
+pub type NvidiaLibsAnswer = crate::hardware::nvidia_dir::Answer;
 
 /// The seconds between the metrics unit's samples: 1 to 60. A request with
 /// any other value, or a value that is not an integer, does not parse.
@@ -383,6 +439,21 @@ checked_string!(
     }
 );
 checked_string!(
+    /// An NVIDIA driver version such as `595.112.07`: digits and dots.
+    DriverVersion,
+    |v| crate::hardware::install::valid_version(v)
+        .then_some(())
+        .ok_or("not a driver version")
+);
+checked_string!(
+    /// A SHA-256 as 64 lowercase hex characters.
+    Sha256Hex,
+    |v| {
+        let ok = v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        ok.then_some(()).ok_or("not a SHA-256")
+    }
+);
+checked_string!(
     /// A `RUST_LOG` filter: at most 256 of `A-Za-z0-9_=,:.-`.
     RustLog,
     |v| {
@@ -413,6 +484,16 @@ impl std::fmt::Debug for PackageId {
 impl std::fmt::Debug for VersionText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "VersionText({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for DriverVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DriverVersion({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for Sha256Hex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Sha256Hex({:?})", self.0)
     }
 }
 impl std::fmt::Debug for Executable {
@@ -836,6 +917,10 @@ impl TerminalClient {
             Request::Hardware {
                 action: HardwareAction::Metrics { .. },
             } => (RESPONSE_TIMEOUT, crate::hardware::metrics::ANSWER_CAP),
+            // The download is hashed and the unpack unit runs up to 300 s.
+            Request::Hardware {
+                action: HardwareAction::NvidiaLibs { .. },
+            } => (Duration::from_secs(420), MAX_HARDWARE_LINE),
             // The probe's budget and the units' last wait; one short line.
             Request::Hardware { .. } => (
                 crate::hardware::probe::BUDGET + Duration::from_secs(20),
@@ -924,6 +1009,26 @@ impl TerminalClient {
                 },
             })
             .await?;
+        serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
+    }
+
+    /// Unpack the downloaded NVIDIA installer into RAST's library folder
+    /// (see [`HardwareAction::NvidiaLibs`]). An older helper refuses; check
+    /// `status`' `hardware` against [`HARDWARE_NVIDIA_SINCE`] first.
+    pub async fn nvidia_libs(
+        &self,
+        version: &str,
+        arch: crate::hardware::makeself::Arch,
+        sha256: &str,
+        want: crate::hardware::makeself::Want,
+    ) -> Result<NvidiaLibsAnswer, TerminalError> {
+        let action = HardwareAction::NvidiaLibs {
+            version: DriverVersion::new(version).map_err(TerminalError::Io)?,
+            arch,
+            sha256: Sha256Hex::new(sha256).map_err(TerminalError::Io)?,
+            want: WantedLibs::new(want),
+        };
+        let (value, ..) = self.request(&Request::Hardware { action }).await?;
         serde_json::from_value(value).map_err(|e| TerminalError::Io(e.to_string()))
     }
 
@@ -1513,6 +1618,113 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Request>(&ok).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn nvidia_libs_requests_are_strict() {
+        use crate::hardware::makeself::{Arch, Want};
+        let sha = "ab".repeat(32);
+        let line = |version: &str, arch: &str, sha: &str, want: &str, extra: &str| {
+            format!(
+                r#"{{"op":"hardware","action":{{"do":"nvidia-libs","version":"{version}","arch":"{arch}","sha256":"{sha}","want":{want}{extra}}}}}"#
+            )
+        };
+        let good = line("595.112.07", "x86_64", &sha, r#"["encode","decode"]"#, "");
+        let request: Request = serde_json::from_str(&good).unwrap();
+        assert_eq!(
+            request,
+            Request::Hardware {
+                action: HardwareAction::NvidiaLibs {
+                    version: DriverVersion::new("595.112.07").unwrap(),
+                    arch: Arch::X86_64,
+                    sha256: Sha256Hex::new(sha.clone()).unwrap(),
+                    want: WantedLibs::new(Want { cuda: false }),
+                }
+            }
+        );
+        // It goes out as it came in.
+        assert_eq!(serde_json::to_string(&request).unwrap(), good);
+        let with_cuda = line(
+            "595.112.07",
+            "aarch64",
+            &sha,
+            r#"["encode","decode","cuda"]"#,
+            "",
+        );
+        let request: Request = serde_json::from_str(&with_cuda).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), with_cuda);
+        let Request::Hardware {
+            action: HardwareAction::NvidiaLibs { want, arch, .. },
+        } = request
+        else {
+            panic!("not an nvidia-libs request");
+        };
+        assert!(want.get().cuda);
+        assert_eq!(arch, Arch::Aarch64);
+
+        // A path, a version that is not a version, an unknown want, another
+        // field, a hash of the wrong shape: none parses.
+        let upper = sha.to_uppercase();
+        let short = &sha[..63];
+        let not_hex = "g".repeat(64);
+        let ok_want = r#"["encode","decode"]"#;
+        let mut bad = vec![
+            line("595.112.07", "x86_64", &sha, ok_want, r#","path":"/etc""#),
+            line("595.112.07", "x86_64", &sha, ok_want, r#","file":"x.run""#),
+            line("595.112.07", "x86_64", &sha, ok_want, r#","unit":"ssh""#),
+            line("595.112.07", "x86_64", &sha, ok_want, r#","dir":"/tmp""#),
+            line("../etc", "x86_64", &sha, ok_want, ""),
+            line("595.112.07/../x", "x86_64", &sha, ok_want, ""),
+            line("595.112.07;id", "x86_64", &sha, ok_want, ""),
+            line("595.", "x86_64", &sha, ok_want, ""),
+            line("", "x86_64", &sha, ok_want, ""),
+            line("595.112.07", "arm", &sha, ok_want, ""),
+            line("595.112.07", "x86_64 ", &sha, ok_want, ""),
+            line("595.112.07", "../x86_64", &sha, ok_want, ""),
+            line("595.112.07", "x86_64", &upper, ok_want, ""),
+            line("595.112.07", "x86_64", short, ok_want, ""),
+            line("595.112.07", "x86_64", &not_hex, ok_want, ""),
+            line("595.112.07", "x86_64", "", ok_want, ""),
+            line("595.112.07", "x86_64", &sha, r#"["encode"]"#, ""),
+            line("595.112.07", "x86_64", &sha, r#"["decode","encode"]"#, ""),
+            line(
+                "595.112.07",
+                "x86_64",
+                &sha,
+                r#"["encode","decode","encode"]"#,
+                "",
+            ),
+            line(
+                "595.112.07",
+                "x86_64",
+                &sha,
+                r#"["encode","decode","cuda","extra"]"#,
+                "",
+            ),
+            line("595.112.07", "x86_64", &sha, r#"["encode,decode"]"#, ""),
+            line(
+                "595.112.07",
+                "x86_64",
+                &sha,
+                r#"["encode","decode","ptx"]"#,
+                "",
+            ),
+            line("595.112.07", "x86_64", &sha, r#"[]"#, ""),
+            line("595.112.07", "x86_64", &sha, r#""encode,decode""#, ""),
+            line("595.112.07", "x86_64", &sha, r#"null"#, ""),
+            r#"{"op":"hardware","action":{"do":"nvidia-libs"}}"#.to_string(),
+            format!(
+                r#"{{"op":"hardware","action":{{"do":"nvidia-libs","version":"595.1","sha256":"{sha}","want":["encode","decode"]}}}}"#
+            ),
+            r#"{"op":"hardware","action":{"do":"nvidia_libs","version":"595.1"}}"#.to_string(),
+        ];
+        bad.push(good.replace(r#""do":"nvidia-libs""#, r#""do":"Nvidia-Libs""#));
+        for line in bad {
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{line}");
+        }
+        // The helper's version gap: 4 serves it, the probe's skip list was 3.
+        assert_eq!(HARDWARE_VERSION, HARDWARE_NVIDIA_SINCE);
+        const { assert!(HARDWARE_NVIDIA_SINCE > HARDWARE_PROBE_SKIP_SINCE) };
     }
 
     #[test]

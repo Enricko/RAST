@@ -1,0 +1,24 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: pacman
+# flavor: arch
+# package: gst-plugin-va
+# mode: plan
+# decision: go-on
+# says: RAST: plan ok
+$ pacman -Qu
+[exit 1]
+$ pacman -S --needed --noconfirm --print-format %n %v gst-plugin-va
+libunwind 1.8.3-1
+gstreamer 1.28.9-3
+gst-plugin-va 1.28.9-3
+[exit 0]
+$ pacman -Q libunwind
+error: package 'libunwind' was not found
+[exit 1]
+$ pacman -Q gstreamer
+error: package 'gstreamer' was not found
+[exit 1]
+$ pacman -Q gst-plugin-va
+error: package 'gst-plugin-va' was not found
+[exit 1]

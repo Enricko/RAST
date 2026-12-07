@@ -1,0 +1,13 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: apt
+# flavor: debian
+# package: libnvidia-encode1
+# mode: plan
+# nvidia: 595.112.07 /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07
+# fallback: yes
+# decision: fallback
+# says: RAST: nvidia-download 0123456789abcdef no package owns the loaded driver libraries
+$ dpkg-query --search -- /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07
+dpkg-query: no path found matching pattern /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.07
+[exit 1]

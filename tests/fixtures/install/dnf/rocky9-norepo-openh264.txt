@@ -1,0 +1,12 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugin-openh264
+# mode: plan
+# decision: refuse
+# says: Error: Unable to find a match: gstreamer1-plugin-openh264
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugin-openh264
+No match for argument: gstreamer1-plugin-openh264
+Error: Unable to find a match: gstreamer1-plugin-openh264
+[exit 1]

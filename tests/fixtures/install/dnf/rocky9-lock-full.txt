@@ -1,0 +1,24 @@
+# RAST install guard fixture. Recorded with scripts/test-hardware-install.sh (2026-12-06) in a
+# throwaway container; trimmed to the lines the guard reads, mirror names, times and sizes removed.
+# manager: dnf
+# flavor: el
+# package: gstreamer1-plugins-bad-free
+# mode: full
+# rewrite: /work/repo/noarch/rast-second-1.0-1.noarch.rpm => gstreamer1-plugins-bad-free
+# note: the second dnf waits (Waiting for process with pid ...) and then installs
+# decision: go-on
+$ dnf -q makecache
+[exit 0]
+$ dnf install --assumeno --setopt=install_weak_deps=False gstreamer1-plugins-bad-free
+Waiting for process with pid 382 to finish.
+Dependencies resolved.
+Installing:
+Installing dependencies:
+Transaction Summary
+Install  129 Packages
+Operation aborted.
+[exit 1]
+$ dnf install -y --setopt=install_weak_deps=False /work/repo/noarch/rast-second-1.0-1.noarch.rpm
+Waiting for process with pid 382 to finish.
+Complete!
+[exit 0]
