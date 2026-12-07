@@ -3787,7 +3787,7 @@ TypeScript, in 13 tasks (§18.11).
 | Question | Decision |
 | --- | --- |
 | Host API version | 13: `/v1/sessions`, chunked upload into an account's files, byte ranges from `/v1/files/bytes`. `/v1/info` answers `hostApi: 13`; routes of 1–12 stay as they are. The manifest's `app.server.hostApi` stays 1 (`HOST_API_VERSIONS`) |
-| Version gating | RAST answers 503 `helper_old` while the helper's status lacks `sessions` ≥ 1. The package reads `/v1/info` and shows "This RAST needs an update" below 13; its manifest field `app.server.sessions` also sets `minRastVersion`, since `deny_unknown_fields` refuses it on older RASTs |
+| Version gating | RAST answers 503 `helper_old` while the helper's status lacks `session` ≥ 1 (the key `sessions` already counts open shells). The package reads `/v1/info` and shows "This RAST needs an update" below 13; its manifest field `app.server.sessions` also sets `minRastVersion`, since `deny_unknown_fields` refuses it on older RASTs |
 | Netns uplink | **pasta** (package `passt`), started as root by the helper's net unit, joining the session's netns, every port forward off, host loopback and the guest address unmapped (§18.6). Rejected: a veth pair with host nftables. It needs `ip_forward`, IPv4 and IPv6 NAT and rules in the host's forward chain beside ufw, firewalld or Docker, so a mistake there changes the server's own firewall; pasta keeps every rule inside the session's netns and works the same on every distribution |
 | pasta availability | Debian 12+, Ubuntu (universe), Fedora, RHEL 9+ (AppStream), openSUSE, Arch, each as `passt`. 680 KB, depends on libc only. A missing pasta refuses every start (`no_pasta`) and shows an Install row (§17.18's needs). Installing it on prod waits for the maintainer's OK |
 | How pasta reaches the netns | Through `/proc/<pid>/ns/net` of a holder process the helper keeps inside the netns until pasta's tap has its address. Ubuntu's AppArmor profile for pasta allows `/proc/*/ns/net` and has no rule for `/run/netns/` (read from the package on 2026-12-07); the PID path works under every packaged profile |
@@ -3972,7 +3972,7 @@ received.
 #### The helper's `session` area
 
 `Request::Session { action }`, `SESSION_VERSION` 1; the helper's status
-gains `"sessions": 1`. Only RAST talks to it (the helper socket's peer
+gains `"session": 1` (the key `sessions` already counts open shells). Only RAST talks to it (the helper socket's peer
 check), and RAST sends values it checked or computed, never a package's
 text. `deny_unknown_fields` and `checked_string!` types throughout.
 
@@ -4760,7 +4760,7 @@ with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
    Hardware shows Browser sessions with "Restart the terminal helper"; RAST
    AI and RAST Web work as before.
 3. Helper restart with the maintainer's OK (open root shells end). The
-   status then reports `sessions: 1`.
+   status then reports `session: 1`.
 4. passt with the maintainer's OK: the Install row on Control Panel →
    Hardware (Ubuntu universe). Task 6's script runs now unless it ran
    before.

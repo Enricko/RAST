@@ -65,6 +65,9 @@ pub enum EndReason {
     DeviceGone,
     /// The app's server stopped or restarted.
     ServerStopped,
+    /// The browser session that held the lease ended (`docs/BROWSER-DESIGN.md`
+    /// §18.2).
+    SessionEnded,
 }
 
 impl EndReason {
@@ -76,6 +79,7 @@ impl EndReason {
             EndReason::AccessLost => "access-lost",
             EndReason::DeviceGone => "device-gone",
             EndReason::ServerStopped => "server-stopped",
+            EndReason::SessionEnded => "session-ended",
         }
     }
 }
@@ -413,6 +417,19 @@ impl Leases {
             }
         }
         Release::Unknown
+    }
+
+    /// Why an app's lease ended, when it ended in the last ten minutes (the
+    /// session table reads it to give its own end the same cause).
+    pub fn ended_reason(&self, app_id: &str, lease_id: &str) -> Option<EndReason> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let app = inner.apps.get_mut(app_id)?;
+        app.prune(now);
+        app.ended
+            .iter()
+            .find(|(e, _)| e.lease_id == lease_id)
+            .map(|(e, _)| e.reason)
     }
 
     /// Ends one lease by id (an administrator's `End`).

@@ -153,7 +153,7 @@ fn codec_name(codec: Codec) -> &'static str {
 }
 
 /// "45 s", "12 min", "3 h 5 min".
-fn duration_text(millis: i64) -> String {
+pub(crate) fn duration_text(millis: i64) -> String {
     let secs = (millis / 1000).max(0);
     if secs < 60 {
         format!("{secs} s")
@@ -168,6 +168,27 @@ impl Hardware {
     /// The lease table.
     pub fn leases(&self) -> &super::leases::SharedLeases {
         &self.leases
+    }
+
+    /// Lets uninstalls and grant changes reach the browser sessions (set
+    /// once at start; a second call changes nothing).
+    pub fn attach_sessions(&self, sessions: &Arc<crate::sessions::service::Sessions>) {
+        let _ = self.sessions.set(Arc::downgrade(sessions));
+    }
+
+    fn sessions(&self) -> Option<Arc<crate::sessions::service::Sessions>> {
+        self.sessions.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// True when the probe answered and found no GStreamer: a session's
+    /// stream program needs it. An unanswered probe says nothing.
+    pub fn gstreamer_missing(&self) -> bool {
+        let shared = self.lock();
+        shared
+            .probe
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.tools.gstreamer.is_none())
     }
 
     /// Gives the broker the GPU sampler's cache and its interval (set once
@@ -335,7 +356,7 @@ impl Hardware {
 
     /// An audit entry for an account: its id and name (an account that is
     /// gone keeps the id out).
-    async fn account_log(&self, action: &str, user_id: i64) -> AuditLog {
+    pub(crate) async fn account_log(&self, action: &str, user_id: i64) -> AuditLog {
         let name: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(&self.db)
@@ -502,6 +523,12 @@ impl Hardware {
                 tracing::warn!(%error, package = package_id, "cannot read hardware grants")
             }
         }
+        match grants::sessions_apps_of_package(&self.db, package_id).await {
+            Ok(named) => ids.extend(named),
+            Err(error) => {
+                tracing::warn!(%error, package = package_id, "cannot read sessions grants")
+            }
+        }
         ids.sort();
         ids.dedup();
         for app_id in &ids {
@@ -510,11 +537,14 @@ impl Hardware {
         if let Err(error) = grants::remove_package(&self.db, package_id).await {
             tracing::warn!(%error, package = package_id, "cannot remove hardware grants");
         }
+        if let Err(error) = grants::remove_sessions_of_package(&self.db, package_id).await {
+            tracing::warn!(%error, package = package_id, "cannot remove sessions grants");
+        }
     }
 
-    /// An uninstalled package's app: its grants go, its leases end
-    /// (`revoked`), and `hardware.revoke` goes to the activity log under
-    /// whoever uninstalled it. Does nothing when the app had neither.
+    /// An uninstalled package's app: its grants go, its leases and sessions
+    /// end (`revoked`), and `hardware.revoke` goes to the activity log under
+    /// whoever uninstalled it. Does nothing when the app had none of them.
     pub async fn revoke_app(&self, app_id: &str, actor: &AuthUser) {
         let devices = match grants::remove_app(&self.db, app_id).await {
             Ok(devices) => devices,
@@ -523,24 +553,53 @@ impl Hardware {
                 Vec::new()
             }
         };
+        let sessions_grant = grants::take_back_sessions(&self.db, app_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, app = app_id, "cannot remove the sessions grant");
+                false
+            });
+        // The leases first, so the sessions' own end does not give them
+        // another reason.
         let ended = self.leases.end_app(app_id, EndReason::Revoked);
-        if devices.is_empty() && ended.is_empty() {
+        let ended_sessions = match self.sessions() {
+            Some(sessions) => {
+                sessions
+                    .end_app(app_id, crate::sessions::EndReason::Revoked, Some(actor))
+                    .await
+            }
+            None => 0,
+        };
+        if devices.is_empty() && ended.is_empty() && !sessions_grant && ended_sessions == 0 {
             return;
         }
         let mut names = Vec::new();
+        if sessions_grant {
+            names.push("Browser sessions".to_string());
+        }
         for key in &devices {
             names.push(self.device_label(key).await);
         }
         let mut detail = names.join(", ");
+        let mut counts = Vec::new();
         if !ended.is_empty() {
-            if !detail.is_empty() {
-                detail.push_str("; ");
-            }
-            detail.push_str(&format!(
+            counts.push(format!(
                 "{} lease{} ended",
                 ended.len(),
                 if ended.len() == 1 { "" } else { "s" }
             ));
+        }
+        if ended_sessions > 0 {
+            counts.push(format!(
+                "{ended_sessions} session{} ended",
+                if ended_sessions == 1 { "" } else { "s" }
+            ));
+        }
+        if !counts.is_empty() {
+            if !detail.is_empty() {
+                detail.push_str("; ");
+            }
+            detail.push_str(&counts.join("; "));
         }
         let log = AuditLog::new("hardware.revoke")
             .actor(actor)

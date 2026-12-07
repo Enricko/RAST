@@ -1145,6 +1145,8 @@ async fn serve(
     // Hardware: the inventory at once, test encodes through the root helper
     // shortly after (only when drivers or userspace changed).
     rast::hardware::spawn(state.clone());
+    // Browser sessions: the lease coupling and the helper's unit watch.
+    rast::sessions::service::spawn(state.sessions.clone());
     // Resource Monitor's GPU panel: its own task and cache.
     rast::monitor::gpu::spawn(state.clone());
     let app = rast::api::router(state.clone());
@@ -1172,6 +1174,8 @@ async fn serve(
     })
     .await?;
 
+    tracing::info!("shutting down; ending browser sessions");
+    state.sessions.shutdown().await;
     tracing::info!("shutting down; ending hardware leases");
     state.hardware.shutdown().await;
     tracing::info!("shutting down; stopping apps");
