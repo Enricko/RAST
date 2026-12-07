@@ -125,6 +125,24 @@ request to a package keeps going through the plain proxy, which drops
 `Upgrade`. See [APP-PACKAGES.md](APP-PACKAGES.md) for the contract and
 [API.md](API.md#hardware-admin) for the administrator routes.
 
+Host API 13 adds browser sessions. The package's server asks `rast.service`
+(`src/sessions/`, `src/apphost/host_sessions.rs`) for a session; RAST checks the
+manifest, the administrator's `sessions` grant, the account's access, the
+limits and a `video-encode` lease, and asks the root helper to start it
+(`session` op, [TERMINAL.md](TERMINAL.md#browser-sessions)). The helper starts
+three units from fixed templates: a net unit (pasta), a browser unit that runs
+RAST's own program (`rast session browser`) as a user of the account's own, in
+a network namespace that reaches only the public internet, and the package's
+stream program as a user of its own slot. Nothing from a package reaches a
+unit property, a path or a flag of the browser. The trust boundaries: the
+package controls the browser only through the DevTools socket that its own
+user alone can open; it reads nothing in the profile; the browser unit sees
+neither RAST's data, the server's other folders nor the server's networks; the
+stream unit sees the leased encoder, the X socket and its package's folder.
+Sessions live in memory, end with the app's server, the grant, the account's
+access, the lease or an administrator, and the helper removes what is left at
+its own start.
+
 ## Processes and systemd units
 
 | Unit | Command | User / groups | Purpose |

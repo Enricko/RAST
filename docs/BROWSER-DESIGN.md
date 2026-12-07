@@ -29,13 +29,15 @@ tabs, address bar ── HTTPS / WSS ──────► rast.service: sign-in
 canvas ◄──────── W: H.264 frames ─────── │  /api/<prefix>/ → rast-browser server program
                                          │  (WebSocket pass-through, host API 12)
                                          │      │ sessions, signalling, CDP control
-                                         │      ▼ root helper starts two units per session (host API 13)
+                                         │      ▼ root helper starts three units per session (host API 13)
 <video> ◄─────── R: WebRTC (UDP) ─────── stream unit: host netns, leased encoder
 input ─── data channel or WebSocket ───► │  XDamage-gated capture → H.264 → W or R
                                          │  XTest keys and mouse
                                          ▼  X socket (peer uid checked)
-                                         browser unit: own netns + nftables, render lease
-                                            Xvfb + Chrome/Chromium deb, sandbox on, CDP pipe
+                                         browser unit: own netns + nftables, no devices
+                                            RAST's own program: Xvfb + Chrome/Chromium deb
+                                            sandbox on, CDP pipe relayed to the package only
+                                         net unit: pasta, the browser unit's only way out
 ```
 
 | Question | Decision |
@@ -604,17 +606,19 @@ package proxy (`src/apphost/proxy.rs`) also drops `Upgrade` and
 | --- | --- | --- | --- | --- | --- |
 | `rast.service` (unchanged) | RAST; proxies `/api/<prefix>/` to the package and passes its WebSockets through | `rast` | host | none | shared 1 G |
 | package server program | `rast-browser`: window API, sessions, signalling, CDP control, downloads and uploads through the host API | package user | host, through `rast.service` | none | inside `rast.service` |
-| browser unit, per session | Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | the leased render node | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
-| stream unit, per session | capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `TasksMax=512`, `MemoryMax=2G` in the spike (never hit; §11) |
+| net unit, per session | pasta, the uplink of the browser unit's netns | `rast-ses-net` (pasta drops to it) | joins the session's netns; host-side sockets denied the same ranges | `/dev/net/tun` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
+| browser unit, per session | RAST's own program `rast session browser`: Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | none (`PrivateDevices`; GPU drawing is later) | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
+| stream unit, per session | the package's stream program: capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
 
 Between the units, all in a runtime folder only the session's users reach:
 
 - **X display:** Xvfb's socket file, bound at `/tmp/.X11-unix` in both
   units; no TCP. The stream unit checks the X server's peer uid
   (`SO_PEERCRED`) after connecting.
-- **CDP:** Chrome speaks CDP over `--remote-debugging-pipe` only. A relay in
-  the browser unit offers it on a 0600 Unix socket and accepts only the
-  package server's and the stream unit's uids.
+- **CDP:** Chrome speaks CDP over `--remote-debugging-pipe` only. RAST's
+  browser program relays it to `cdp/cdp.sock`, a Unix socket that only the
+  package server's uid reaches (folder group and `SO_PEERCRED`). The stream
+  unit has no CDP.
 - **Frames for W:** the stream unit hands H.264 access units to the package
   server over a Unix socket; the package server writes them to the
   WebSocket.
@@ -631,9 +635,10 @@ starts only inside them. The launcher:
 - **Session launcher** (host API 13). A permission the administrator grants per package
   (shown with what it allows: units, the host network for the stream unit,
   devices); packages without it start no sessions. RAST's root helper
-  starts a session's two units from templates in RAST, never from
-  properties the package passes. The
-  package names which of its own executables run in each unit; RAST computes
+  starts a session's three units (net, browser, stream) from templates in
+  RAST, never from properties the package passes. The browser unit runs
+  RAST's own program; the package names only its stream program, in the
+  signed manifest (§18.2, §18.16 #6); RAST computes
   the user, netns and deny list, profile folder, limits and devices from the
   account, the group's settings and the session's leases. One session per
   account; leases end with the session; revoking the app's grant stops its
@@ -3711,8 +3716,11 @@ others keep option (a).
 
 ## 18. Phase 4 plan: RAST Browser MVP, host API 13 session launcher
 
-Status: plan, 2026-12-07, on branch `feat/rast-browser-launcher` (from main
-9d1e1cb). Nothing is built yet; §18.16 holds the questions for the
+Status: the RAST part is built (2026-12-07, branch `feat/rast-browser-launcher`
+from main 9d1e1cb) and awaits the checks that need root (task 6) and review
+(gate A, task 13). The package part (`apps/rast-browser` in rast-packages) is
+not started. Where the code differs from the plan below, the code wins and
+this text was changed to match. §18.16 holds the questions for the
 maintainer. Phase 4 builds RAST Browser's first working version: Google
 Chrome or Chromium on the server, one per account, in its own network
 namespace, streamed into a RAST window. RAST adds host API 13 (the session
@@ -3826,10 +3834,14 @@ This is the contract for phase 4. Errors use RAST's shape, `{"error":
 
 #### Package routes (host API 13, over `host.sock`)
 
-Who: an app package's server whose app holds the `sessions` grant, as for
-every host API route (`require_peer` + `require_token`). Without the grant,
-`GET /v1/sessions` answers `granted: false` and the other routes 403
-`not_granted`.
+Who: an app package's server whose manifest declares `app.server.sessions`
+and whose app holds the `sessions` grant, as for every host API route
+(`require_peer` + `require_token`). Without the grant, `GET /v1/sessions`
+answers `granted: false` and `POST` 403 `not_granted`. An app that declares
+sessions still reads and stops its own sessions with `GET` and `DELETE` on
+`/v1/sessions/{sessionId}` after the grant is taken back, so it learns the
+reason (`revoked`) and cleans up. An app that declares none reads
+`granted: false` and gets 403 `not_granted` from the other routes.
 
 **`GET /v1/info`**: as before, with `"hostApi": 13`.
 
@@ -3934,6 +3946,7 @@ sockets are in place, usually within 3 s and at most 30 s. Answer, 200:
 | 503 | `busy` | 2 starts are in progress; `error.retryAfterSecs` is 2 |
 | 503 | `unavailable` | the app's server has no running process |
 | 503 | `start_failed` | the helper refused or a unit failed; `error.detail` is the helper's code (§18.3, helper) and nothing was left behind |
+| 500 | `internal_error` | RAST could not read its settings |
 
 **`GET /v1/sessions/{sessionId}`**: one session as the POST answers it; 404
 `unknown_session` (another app's session reads the same as none).
@@ -3977,13 +3990,13 @@ check), and RAST sends values it checked or computed, never a package's
 text. `deny_unknown_fields` and `checked_string!` types throughout.
 
 ```json
-{ "op": "session", "action": "start",
+{ "op": "session", "action": { "do": "start",
   "app": "browser", "package": "rast-browser", "version": "0.1.0",
   "session": "s3f9a0c41d2b7e655", "user": 7, "kind": "browser",
   "width": 1920, "height": 1080, "scale": 1, "audio": true,
   "locale": "en-US", "timezone": "Europe/Berlin",
   "stream": "bin/rast-browser-stream",
-  "encoder": { "device": "0000:01:00.0", "api": "nvenc", "element": "nvh264enc" } }
+  "encoder": { "device": "0000:01:00.0", "api": "nvenc", "element": "nvh264enc" } } }
 ```
 
 | Field | Check in the helper |
@@ -4036,17 +4049,18 @@ true, "browser": {"name": "Google Chrome", "version": "158.0.8127.36"}}`.
 | `unit_failed` | a unit failed to start, or its socket was missing at the deadline |
 | `bad_device` | the device key names no node the helper found |
 
-`{"op": "session", "action": "stop", "app": "browser", "session": "s…"}`
-stops the units (stream, browser, net), deletes the netns and both session
+`{"op": "session", "action": {"do": "stop", "app": "browser", "session":
+"s…"}}` stops the units (stream, browser, net), deletes the netns and both session
 folders, and keeps the profile and the users: `{"stopped": true}`.
 
-`{"op": "session", "action": "status"}` answers every session's units
+`{"op": "session", "action": {"do": "status"}}` answers every session's units
 (`active`, `inactive`, `failed`), the browser program's end reason when it
 left one, the requirements, and whether the host's addresses changed since
 each start (the helper then adds them to each session's sets, §18.6). RAST
 asks every 10 s while sessions run and at start. At its own start the
-helper stops units and deletes netns and folders that no running RAST
-session can own (a sweep, as the hardware area does).
+helper stops every session unit, deletes every session netns and removes
+every session folder (a sweep): no session of an earlier helper can be
+managed any more, so none is left running. Profiles and users stay.
 
 #### Administrator routes (the RAST page)
 
@@ -4058,7 +4072,7 @@ Administrators only; changes need the CSRF token and pass the Origin check.
 {
   "revision": 12,
   "limits": { "perServer": 4, "running": 1 },
-  "requirements": { "ready": true, "…": "as /v1/sessions, plus Install rows (§17.18.8)" },
+  "requirements": { "ready": true, "…": "as /v1/sessions; the Install rows are `install[]` of GET /api/hardware, `for: sessions` (§17.18.8)" },
   "sessions": [
     { "sessionId": "s3f9a0c41d2b7e655",
       "app": { "id": "browser", "name": "RAST Browser" },
