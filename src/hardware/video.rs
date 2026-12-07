@@ -428,6 +428,10 @@ pub struct Unit {
     pub group: Option<Group>,
     /// The command after `--`; the first token is an absolute path.
     pub command: Vec<String>,
+    /// RAST's own NVIDIA library folder, for NVENC test units only: becomes
+    /// the unit's `LD_LIBRARY_PATH` (nothing else ever sets it). The probe
+    /// walks the folder first (`docs/BROWSER-DESIGN.md` §17.18.7).
+    pub library_dir: Option<String>,
 }
 
 /// The `gst-launch-1.0` arguments for one element of a test.
@@ -485,6 +489,7 @@ pub fn test_unit(name: String, test: &Test, element: &str) -> Unit {
         nodes: test.nodes.clone(),
         group: test.group,
         command,
+        library_dir: None,
     }
 }
 
@@ -497,6 +502,7 @@ pub fn version_unit(name: String) -> Unit {
         nodes: Vec::new(),
         group: None,
         command: vec![GST_LAUNCH.to_string(), "--version".to_string()],
+        library_dir: None,
     }
 }
 
@@ -512,6 +518,12 @@ pub fn unit_argv(unit: &Unit) -> Result<Vec<String>, &'static str> {
     }
     if !unit.command.first().is_some_and(|c| c.starts_with('/')) {
         return Err("command path");
+    }
+    if let Some(dir) = &unit.library_dir {
+        // Only a test encode loads libraries by name; RAST's own units do not.
+        if unit.inspect || !super::nvidia_dir::valid_library_dir(dir) {
+            return Err("library folder");
+        }
     }
     let (runtime, memory, tasks) = if unit.inspect {
         (INSPECT_RUNTIME_SECS, "256M", 32)
@@ -582,6 +594,9 @@ pub fn unit_argv(unit: &Unit) -> Result<Vec<String>, &'static str> {
         "LANG=C.UTF-8",
     ] {
         argv.push(format!("--setenv={env}"));
+    }
+    if let Some(dir) = &unit.library_dir {
+        argv.push(format!("--setenv=LD_LIBRARY_PATH={dir}"));
     }
     argv.push("--".to_string());
     argv.extend(unit.command.iter().cloned());
@@ -908,12 +923,9 @@ fn hint(test: &Test, missing: &str, inv: &Inventory) -> Option<Hint> {
                 .and_then(|g| g.nvidia.as_ref())?;
             let version = nvidia.kernel_module.as_deref()?;
             let (id, missing_library) = if test.direction == Direction::Encode {
-                (
-                    NeedId::NvidiaEncode,
-                    nvidia.libraries.nvidia_encode.is_none(),
-                )
+                (NeedId::NvidiaEncode, !nvidia.has_encode())
             } else {
-                (NeedId::NvidiaDecode, nvidia.libraries.nvcuvid.is_none())
+                (NeedId::NvidiaDecode, !nvidia.has_decode())
             };
             let need = Need::nvidia(id, version).filter(|_| missing_library)?;
             Some((need.hint(), need))
@@ -1173,6 +1185,55 @@ mod tests {
     }
 
     #[test]
+    fn the_library_folder_reaches_nvenc_units_only() {
+        let dir = "/var/lib/rast/hardware/nvidia/595.112.07";
+        let inv = Inventory::read(&fixture_root("nvidia"), Memory::default());
+        let test = plan(&inv)
+            .into_iter()
+            .find(|t| t.api == Api::Nvenc && t.preset.is_none())
+            .expect("an NVENC test");
+        let mut nvenc = test_unit("rast-hwprobe-1-04".into(), &test, test.elements[0]);
+        // Without a folder nothing sets the variable.
+        let plain = unit_argv(&nvenc).unwrap();
+        assert!(!plain.iter().any(|a| a.contains("LD_LIBRARY_PATH")));
+        // With one, the variable comes after the fixed environment.
+        nvenc.library_dir = Some(dir.to_string());
+        let argv = unit_argv(&nvenc).unwrap();
+        let at = argv
+            .iter()
+            .position(|a| a == &format!("--setenv=LD_LIBRARY_PATH={dir}"))
+            .expect("LD_LIBRARY_PATH");
+        assert!(argv[at - 1].starts_with("--setenv=LANG"));
+        assert_eq!(argv[at + 1], "--");
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.contains("LD_LIBRARY_PATH"))
+                .count(),
+            1
+        );
+        // The rest of the argv is the same.
+        let mut without = argv.clone();
+        without.remove(at);
+        assert_eq!(without, plain);
+        // Only the plain shape of RAST's folder is accepted, never on RAST's
+        // own units.
+        for bad in [
+            "/usr/lib/x86_64-linux-gnu",
+            "/var/lib/rast/hardware/nvidia/595.1:/tmp",
+            "/var/lib/rast/hardware/nvidia/../595.1",
+            "var/lib/rast/hardware/nvidia/595.1",
+            "",
+        ] {
+            nvenc.library_dir = Some(bad.to_string());
+            assert!(unit_argv(&nvenc).is_err(), "{bad}");
+        }
+        let mut inspect = version_unit("rast-hwprobe-1-01".into());
+        inspect.inspect = true;
+        inspect.library_dir = Some(dir.to_string());
+        assert!(unit_argv(&inspect).is_err());
+    }
+
+    #[test]
     fn unit_argv_is_fixed() {
         let test = encode_test(Api::Vaapi, Codec::H264, "vah264enc");
         let unit = test_unit("rast-hwprobe-1796471980-02".to_string(), &test, "vah264enc");
@@ -1248,6 +1309,7 @@ mod tests {
                 "hardware".into(),
                 "nvml".into(),
             ],
+            library_dir: None,
         };
         let argv = unit_argv(&inspect).unwrap();
         for p in [

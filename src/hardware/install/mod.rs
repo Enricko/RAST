@@ -17,6 +17,13 @@
 //!   version, the script prints the fallback marker
 //!   ([`scripts::FALLBACK_MARKER`]) and the job reads it
 //!   ([`checks::fallback_reason`]).
+//! * NVIDIA's own download answers what the distribution cannot, inside the
+//!   same Install: the job downloads the installer of the loaded driver's
+//!   version, the root helper unpacks only the video libraries into RAST's
+//!   folder, and the job and its audit line say which source was used
+//!   ([`nvidia_download`], [`super::nvidia_dir`]). The download starts when
+//!   the script prints the fallback marker, or at once for a suggestion whose
+//!   source is NVIDIA.
 //! * Repositories are only read: a package from one that is off is shown
 //!   with its name and how-to link, and `POST` answers `repository_off`.
 
@@ -41,7 +48,9 @@ use crate::{
 use super::{
     detect::Inventory,
     distro::{nvidia_marker, valid_marker, Family, Flavor, Manager, Repositories, System},
+    makeself::Arch,
     needs::{listed_packages, nvidia_listed, DriverOwner, Need, Resolver, Source, Suggestion},
+    nvidia_download::{self, Done},
     video::VideoResult,
     Hardware,
 };
@@ -315,6 +324,7 @@ pub fn report(
                     "source": s.source,
                     "fallback": s.fallback_nvidia.then_some("nvidia"),
                     "repository": s.repository_json(),
+                    "licenseUrl": license_url(s, ctx),
                     "needs": e.needs.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
                     "labels": e.needs.iter().map(|n| n.id.label()).collect::<Vec<_>>(),
                     "fixes": e.fixes,
@@ -324,6 +334,21 @@ pub fn report(
             })
             .collect(),
     )
+}
+
+/// The license NVIDIA's download comes under (its `license.txt` beside the
+/// installer), for a suggestion that can take NVIDIA's download: the page
+/// shows the line before Install. `null` for everything else.
+fn license_url(suggestion: &Suggestion, ctx: &Context) -> Value {
+    let uses_download = suggestion.source == Some(Source::Nvidia) || suggestion.fallback_nvidia;
+    let url = suggestion
+        .need
+        .version
+        .as_deref()
+        .zip(Arch::parse(ctx.resolver().arch))
+        .filter(|_| uses_download)
+        .map(|(version, arch)| nvidia_download::Source::nvidia().license_url(arch, version));
+    url.map_or(Value::Null, Value::String)
 }
 
 /// An install that runs.
@@ -344,14 +369,57 @@ pub enum Refusal {
     /// The package comes from a repository that is off (its entry in
     /// `install[]`: name, how-to link).
     RepositoryOff(Value),
+    /// NVIDIA's download needs a root helper newer than the one that runs
+    /// (`hardware` of [`crate::terminal::HARDWARE_NVIDIA_SINCE`]): it needs a
+    /// restart.
+    HelperRestart,
     Failed(AppError),
+}
+
+/// NVIDIA's download for the loaded driver, as a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaPlan {
+    /// `NVIDIA-Linux-x86_64-595.112.07`, the name the report shows.
+    pub package: String,
+    pub version: String,
+    pub arch: Arch,
+}
+
+/// What an Install does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// The distribution's package manager, with NVIDIA's download behind it
+    /// when `install.fallback_nvidia`.
+    Distro(Install),
+    /// NVIDIA's download from the start.
+    Nvidia(NvidiaPlan),
 }
 
 /// A claimed install: what to run and the nonce of its fallback marker.
 #[derive(Debug, Clone)]
 pub struct Claim {
-    pub install: Install,
+    pub plan: Plan,
     pub nonce: String,
+    /// What the install fixes, as the page names it ("Intel VA-API driver").
+    pub label: String,
+}
+
+impl Claim {
+    /// The package manager's install, when the plan has one.
+    pub fn install(&self) -> Option<&Install> {
+        match &self.plan {
+            Plan::Distro(install) => Some(install),
+            Plan::Nvidia(_) => None,
+        }
+    }
+
+    /// The name the report and the job give the install.
+    pub fn package(&self) -> &str {
+        match &self.plan {
+            Plan::Distro(install) => &install.package,
+            Plan::Nvidia(plan) => &plan.package,
+        }
+    }
 }
 
 impl Hardware {
@@ -509,11 +577,47 @@ impl Hardware {
         if s.repository.is_some() && !s.repository_enabled {
             return Err(Refusal::RepositoryOff(s.repository_json()));
         }
+        let label = entry
+            .needs
+            .iter()
+            .map(|n| n.id.label())
+            .collect::<Vec<_>>()
+            .join(", ");
         if s.source == Some(Source::Nvidia) {
-            // NVIDIA's download arrives with its own job step.
-            return Err(Refusal::Failed(AppError::unavailable(
-                "Installing from NVIDIA's download is not available in this build yet",
-            )));
+            let version = entry.version().ok_or(Refusal::NotSuggested)?;
+            let arch = Arch::parse(self.resolver_arch()).ok_or(Refusal::NotSuggested)?;
+            // The download goes through the root helper's `nvidia-libs`.
+            match self.helper_version().await {
+                Some(v) if v >= u64::from(crate::terminal::HARDWARE_NVIDIA_SINCE) => {}
+                Some(_) => return Err(Refusal::HelperRestart),
+                None => return Err(Refusal::Failed(AppError::unavailable(
+                    "Installing from NVIDIA needs Terminal turned on (sudo rast terminal enable)",
+                ))),
+            }
+            let plan = NvidiaPlan {
+                package: format!("NVIDIA-Linux-{}-{version}", arch.as_str()),
+                version: version.to_string(),
+                arch,
+            };
+            if plan.package != entry.package() {
+                return Err(Refusal::NotSuggested);
+            }
+            {
+                let mut shared = self.lock();
+                if busy(&shared) {
+                    return Err(Refusal::InProgress);
+                }
+                shared.installing = Some(Running {
+                    package: plan.package.clone(),
+                    job_id: String::new(),
+                });
+            }
+            self.changed();
+            return Ok(Claim {
+                plan: Plan::Nvidia(plan),
+                nonce: new_nonce(),
+                label,
+            });
         }
         let install = s
             .manager
@@ -541,9 +645,15 @@ impl Hardware {
         }
         self.changed();
         Ok(Claim {
-            install,
+            plan: Plan::Distro(install),
             nonce: new_nonce(),
+            label,
         })
+    }
+
+    /// `x86_64` or `aarch64` (RAST's own build).
+    fn resolver_arch(&self) -> &'static str {
+        std::env::consts::ARCH
     }
 
     fn set_install_job(&self, package: &str, job_id: &str) {
@@ -583,6 +693,106 @@ impl Drop for InstallClaim {
     }
 }
 
+/// How an install ended, for the job and its audit line.
+#[derive(Debug)]
+enum End {
+    /// The package manager installed it.
+    Installed(Value),
+    /// The script asked for NVIDIA's download, with its reason.
+    NeedsDownload(String),
+}
+
+/// What the job did, in the words of the audit line.
+#[derive(Debug, Clone, Default)]
+struct Trail {
+    /// Why the distribution's package was not used ("apt has no … at …").
+    reason: Option<String>,
+}
+
+/// The audit line of a distribution install that ended.
+fn distro_detail(label: &str, install: &Install, error: Option<&AppError>) -> String {
+    let what = format!("{} with {}", install.package, install.manager.as_str());
+    match error {
+        None => format!("{label}: {what}: installed"),
+        Some(e) => format!("{label}: {what}: failed ({e})"),
+    }
+}
+
+/// The audit line of an install from NVIDIA's download that ended: the
+/// source is named, the hash is shortened, no address appears.
+fn nvidia_detail(
+    label: &str,
+    package: &str,
+    trail: &Trail,
+    result: &Result<Done, AppError>,
+) -> String {
+    let because = trail
+        .reason
+        .as_deref()
+        .map(|r| format!("{r}; "))
+        .unwrap_or_default();
+    match result {
+        Ok(done) => {
+            let names: Vec<&str> = done.files.iter().map(|f| f.name.as_str()).collect();
+            format!(
+                "{label}: {because}{package} from NVIDIA (sha256 {}…): kept {}",
+                done.sha256.get(..8).unwrap_or(&done.sha256),
+                names.join(", ")
+            )
+        }
+        Err(e) => format!("{label}: {because}{package} from NVIDIA: failed ({e})"),
+    }
+}
+
+/// The job's result for an install from NVIDIA's download.
+fn nvidia_result(done: &Done, fallback: bool) -> Value {
+    json!({
+        "package": done.package,
+        "version": done.version,
+        "source": "nvidia",
+        "fallback": fallback,
+        "file": done.file,
+        "sha256": done.sha256,
+        "files": done.files,
+        "removed": done.removed,
+    })
+}
+
+/// Downloads NVIDIA's installer and has the root helper keep its video
+/// libraries, with the job's progress. `reason` says why the distribution
+/// was left (shown first in the job's message).
+async fn run_nvidia(
+    ctx: &JobContext,
+    hardware: &Hardware,
+    plan: &NvidiaPlan,
+    reason: Option<&str>,
+) -> Result<Done, AppError> {
+    let start = match reason {
+        Some(reason) => format!("{reason}; downloading from NVIDIA"),
+        None => "Downloading from NVIDIA".to_string(),
+    };
+    ctx.progress(0, 0, &start).await;
+    let inventory = hardware.inventory().await;
+    let want = nvidia_download::want_for(&inventory, &plan.version);
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, String)>();
+    let report: nvidia_download::Report = Arc::new(move |done, total, message| {
+        let _ = sender.send((done, total, message));
+    });
+    let forwarder = {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            while let Some((done, total, message)) = receiver.recv().await {
+                ctx.progress(done, total, &message).await;
+            }
+        })
+    };
+    let result =
+        nvidia_download::install(hardware, &plan.version, want, ctx.cancel_flag(), report).await;
+    // `install` held the last sender; the forwarder ends with it.
+    let _ = forwarder.await;
+    result
+}
+
 /// Starts the install of `package` → the job's id.
 pub async fn start(
     state: &AppState,
@@ -590,34 +800,90 @@ pub async fn start(
     ip: String,
     package: &str,
 ) -> Result<String, Refusal> {
-    let Claim { install, nonce } = state.hardware.begin_install(package).await?;
+    let Claim { plan, nonce, label } = state.hardware.begin_install(package).await?;
     let claim = InstallClaim(state.hardware.clone());
-    let Some(script) = scripts::start_script(&install, &nonce, scripts::Mode::Full) else {
-        drop(claim);
-        return Err(Refusal::Failed(AppError::internal(
-            "an unusual package name",
-        )));
+    let name = match &plan {
+        Plan::Distro(install) => install.package.clone(),
+        Plan::Nvidia(plan) => plan.package.clone(),
+    };
+    let script = match &plan {
+        Plan::Distro(install) => {
+            let Some(script) = scripts::start_script(install, &nonce, scripts::Mode::Full) else {
+                drop(claim);
+                return Err(Refusal::Failed(AppError::internal(
+                    "an unusual package name",
+                )));
+            };
+            Some(script)
+        }
+        Plan::Nvidia(_) => None,
+    };
+    let message = match &plan {
+        Plan::Distro(install) => {
+            format!(
+                "Installing {} with {}",
+                install.package,
+                install.manager.as_str()
+            )
+        }
+        Plan::Nvidia(_) => "Downloading from NVIDIA".to_string(),
     };
     let actor = admin.clone();
     let job_state = state.clone();
-    let job_install = install.clone();
     let spec = JobSpec::new("hardware.install", move |ctx: JobContext| async move {
         let claim = claim;
-        let result = run_install(&ctx, &actor, &job_install, &script, &nonce).await;
+        let hardware = job_state.hardware.clone();
+        let mut trail = Trail::default();
+        // The package manager first; NVIDIA's download when the script asked
+        // for it, or from the start for an NVIDIA suggestion.
+        let (detail, outcome): (String, Result<Value, AppError>) = match &plan {
+            Plan::Distro(install) => {
+                let script = script.as_deref().unwrap_or_default();
+                match run_install(&ctx, &actor, install, script, &nonce).await {
+                    Ok(End::Installed(value)) => (distro_detail(&label, install, None), Ok(value)),
+                    Ok(End::NeedsDownload(reason)) => {
+                        let nvidia = install.version.as_deref().and_then(|version| {
+                            Arch::parse(std::env::consts::ARCH).map(|arch| NvidiaPlan {
+                                package: format!("NVIDIA-Linux-{}-{version}", arch.as_str()),
+                                version: version.to_string(),
+                                arch,
+                            })
+                        });
+                        match nvidia {
+                            Some(nvidia) => {
+                                trail.reason = Some(reason.clone());
+                                let done =
+                                    run_nvidia(&ctx, &hardware, &nvidia, Some(&reason)).await;
+                                let detail = nvidia_detail(&label, &nvidia.package, &trail, &done);
+                                (detail, done.map(|d| nvidia_result(&d, true)))
+                            }
+                            None => {
+                                let error = AppError::unavailable(reason);
+                                (distro_detail(&label, install, Some(&error)), Err(error))
+                            }
+                        }
+                    }
+                    Err(error) => (distro_detail(&label, install, Some(&error)), Err(error)),
+                }
+            }
+            Plan::Nvidia(nvidia) => {
+                let done = run_nvidia(&ctx, &hardware, nvidia, None).await;
+                let detail = nvidia_detail(&label, &nvidia.package, &trail, &done);
+                (detail, done.map(|d| nvidia_result(&d, false)))
+            }
+        };
         let audit_log = AuditLog::new("hardware.install")
             .actor(&actor)
             .ip(ip)
-            .object("hardware", "server");
-        let audit_log = match &result {
-            Ok(_) => audit_log
-                .detail(format!("{}: installed", job_install.package))
-                .success(),
-            Err(e) => audit_log
-                .detail(format!("{}: failed ({e})", job_install.package))
-                .failure(),
+            .object("hardware", "server")
+            .detail(detail);
+        let audit_log = if outcome.is_ok() {
+            audit_log.success()
+        } else {
+            audit_log.failure()
         };
         audit::record_with_events(&job_state.db, &job_state.events, audit_log).await;
-        if result.is_ok() {
+        if outcome.is_ok() {
             // The new userspace shows in the next probe; a Rescan that
             // cannot leave devices in use alone waits for the administrator.
             if let Err(in_use) = job_state.hardware.rescan().await {
@@ -625,17 +891,13 @@ pub async fn start(
             }
         }
         drop(claim);
-        result
+        outcome
     })
     .actor(admin)
-    .message(format!(
-        "Installing {} with {}",
-        install.package,
-        install.manager.as_str()
-    ));
+    .message(message);
     match state.jobs.submit(spec).await {
         Ok(job_id) => {
-            state.hardware.set_install_job(&install.package, &job_id);
+            state.hardware.set_install_job(&name, &job_id);
             Ok(job_id)
         }
         // The dropped job released the claim.
@@ -665,7 +927,7 @@ async fn run_install(
     install: &Install,
     script: &str,
     nonce: &str,
-) -> Result<Value, AppError> {
+) -> Result<End, AppError> {
     let unit = unit_name(install);
     run_unit(
         ctx,
@@ -690,9 +952,7 @@ async fn run_install(
             // unit's journal, behind this claim's nonce.
             let tail = unit_tail(user, &unit).await;
             if let Some(reason) = checks::fallback_reason(&tail, nonce) {
-                return Err(AppError::unavailable(format!(
-                    "{reason}; NVIDIA's download is not available in this build yet"
-                )));
+                return Ok(End::NeedsDownload(reason));
             }
         }
         let said = unit_error_line(user, &unit).await;
@@ -703,7 +963,9 @@ async fn run_install(
     }
     ctx.progress(1, 1, &format!("{} is installed", install.package))
         .await;
-    Ok(json!({ "package": install.package, "version": install.version }))
+    Ok(End::Installed(
+        json!({ "package": install.package, "version": install.version, "source": "distro" }),
+    ))
 }
 
 #[cfg(test)]
@@ -715,7 +977,7 @@ mod tests {
         distro::FixedOwner,
         needs::{LegacyInstall, NeedId},
         probe::Answer,
-        tests::copy_root,
+        tests::{copy_root, FakeHelper},
         video::{Api, Codec, Direction, Failure},
         Memory, ProbeView,
     };
@@ -1084,11 +1346,14 @@ mod tests {
             .begin_install("libnvidia-encode-595")
             .await
             .unwrap();
-        assert_eq!(claim.install.version.as_deref(), Some("595.112.07"));
-        assert_eq!(claim.install.manager, Manager::Apt);
-        assert_eq!(claim.install.marker.as_deref(), Some(MARKER));
+        let install = claim.install().expect("a package manager install");
+        assert_eq!(install.version.as_deref(), Some("595.112.07"));
+        assert_eq!(install.manager, Manager::Apt);
+        assert_eq!(install.marker.as_deref(), Some(MARKER));
+        assert_eq!(claim.label, "NVIDIA video encoding library");
+        assert_eq!(claim.package(), "libnvidia-encode-595");
         assert!(
-            claim.install.fallback_nvidia,
+            install.fallback_nvidia,
             "the download answers what apt cannot"
         );
         assert!(scripts::valid_nonce(&claim.nonce));
@@ -1205,12 +1470,54 @@ mod tests {
             .unwrap()
             .starts_with("NVIDIA-Linux-"));
         assert!(entry["package"].as_str().unwrap().ends_with("-595.112.07"));
-        // The download step is not part of this task: the route says so.
         let package = entry["package"].as_str().unwrap().to_string();
+        assert!(entry["licenseUrl"]
+            .as_str()
+            .unwrap()
+            .ends_with("/Linux-x86_64/595.112.07/license.txt"));
+        // The root helper's `hardware` must be 4 or later: none answering,
+        // one that is older, one that is current.
         assert!(matches!(
             hardware.begin_install(&package).await,
             Err(Refusal::Failed(_))
         ));
+        let old = FakeHelper::start(Some(3), false);
+        hardware.set_client_for_tests(old.client());
+        assert!(matches!(
+            hardware.begin_install(&package).await,
+            Err(Refusal::HelperRestart)
+        ));
         assert!(hardware.lock().installing.is_none());
+        let current = FakeHelper::start(Some(crate::terminal::HARDWARE_NVIDIA_SINCE), false);
+        hardware.set_client_for_tests(current.client());
+        for other in [
+            "NVIDIA-Linux-aarch64-595.112.07",
+            "NVIDIA-Linux-x86_64-595.1.1",
+            "NVIDIA-Linux-x86_64-",
+        ] {
+            assert!(
+                matches!(
+                    hardware.begin_install(other).await,
+                    Err(Refusal::NotSuggested)
+                ),
+                "{other}"
+            );
+        }
+        let claim = hardware.begin_install(&package).await.unwrap();
+        match &claim.plan {
+            Plan::Nvidia(plan) => {
+                assert_eq!(plan.version, "595.112.07");
+                assert_eq!(plan.arch, Arch::X86_64);
+                assert_eq!(plan.package, package);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(claim.install().is_none());
+        assert_eq!(
+            hardware.lock().installing.as_ref().unwrap().package,
+            package
+        );
+        // The report shows it as installing, like any other install.
+        assert_eq!(hardware.report().await["install"][0]["installing"], true);
     }
 }

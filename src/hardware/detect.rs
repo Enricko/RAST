@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use super::{
     disks,
     distro::{self, OsInfo},
-    gpu, Accelerator, Cpu, CpuFlags, Disk, Gpu, Memory, NvidiaInfo, NvidiaLibraries, UserspaceFile,
+    gpu,
+    nvidia_dir::{self, DataDir},
+    Accelerator, Cpu, CpuFlags, Disk, Gpu, Memory, NvidiaInfo, NvidiaLibraries, UserspaceFile,
     V4l2Node, PROBE_FORMAT,
 };
 
@@ -66,11 +68,17 @@ impl Inventory {
     /// Reads the inventory below `root` (`/` in production). Missing files
     /// leave their part empty; nothing here fails.
     pub fn read(root: &Path, memory: Memory) -> Self {
+        Self::read_with(root, memory, None)
+    }
+
+    /// [`Self::read`] that also looks for RAST's own NVIDIA library folder in
+    /// `folder`'s data folder (not below `root`).
+    pub fn read_with(root: &Path, memory: Memory, folder: Option<&DataDir>) -> Self {
         let kernel = read_text(&root.join("proc/sys/kernel/osrelease"), READ_CAP)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut gpus = gpu::read(root);
-        apply_nvidia(root, &mut gpus);
+        apply_nvidia_with(root, &mut gpus, folder);
         let mut inventory = Inventory {
             kernel,
             cpu: read_cpu(root),
@@ -282,10 +290,18 @@ pub(crate) fn nvidia_libraries(root: &Path) -> NvidiaLibraries {
 /// Fills `nvidia` for GPUs on the `nvidia` driver: versions, the device
 /// minor and the model name; marks a version mismatch.
 pub(crate) fn apply_nvidia(root: &Path, gpus: &mut [Gpu]) {
+    apply_nvidia_with(root, gpus, None);
+}
+
+pub(crate) fn apply_nvidia_with(root: &Path, gpus: &mut [Gpu], folder: Option<&DataDir>) {
     let module = read_text(&root.join("sys/module/nvidia/version"), READ_CAP)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let libraries = nvidia_libraries(root);
+    let rast_folder = module
+        .as_deref()
+        .zip(folder)
+        .and_then(|(version, dd)| nvidia_dir::rast_folder(dd, version));
     for gpu in gpus
         .iter_mut()
         .filter(|g| g.driver.as_deref() == Some("nvidia"))
@@ -327,6 +343,7 @@ pub(crate) fn apply_nvidia(root: &Path, gpus: &mut [Gpu]) {
             mismatch,
             device_minor: minor,
             nvml: None,
+            rast_folder: rast_folder.clone(),
         });
     }
 }
@@ -482,6 +499,13 @@ fn fingerprint(inventory: &Inventory) -> String {
                 n.libraries.nvidia_encode.as_deref().unwrap_or(""),
                 n.libraries.nvcuvid.as_deref().unwrap_or("")
             ));
+            // RAST's own library folder: a new one starts a new probe.
+            if let Some(f) = &n.rast_folder {
+                lines.push(format!(
+                    "rastfolder {} {} {} {}",
+                    f.version, f.encode, f.decode, f.cuda
+                ));
+            }
         }
     }
     for v in &inventory.v4l2 {
@@ -657,6 +681,68 @@ mod tests {
         let n = inv.gpus[1].nvidia.as_ref().unwrap();
         assert_eq!(n.libraries.nvidia_encode.as_deref(), Some("595.112.07"));
         assert!(!n.mismatch);
+    }
+
+    #[test]
+    fn the_rast_folder_counts_only_at_the_module_version() {
+        use crate::hardware::nvidia_dir::{
+            tests::{data, plant},
+            RastFolder,
+        };
+        let (_dir, root) = copy_root("nvidia");
+        let data_dir = tempfile::tempdir().unwrap();
+        let dd = data(data_dir.path());
+        let nvidia = |inv: &Inventory| inv.gpus[1].nvidia.clone().unwrap();
+        let without = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        assert_eq!(nvidia(&without).rast_folder, None);
+        assert!(!nvidia(&without).has_encode());
+
+        // A folder of another version is not counted; the module's is.
+        plant(&dd, "595.99.02");
+        let other = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        assert_eq!(nvidia(&other).rast_folder, None);
+        assert_eq!(other.fingerprint, without.fingerprint);
+        plant(&dd, "595.112.07");
+        let with = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        let n = nvidia(&with);
+        assert_eq!(
+            n.rast_folder,
+            Some(RastFolder {
+                version: "595.112.07".into(),
+                encode: true,
+                decode: true,
+                cuda: false
+            })
+        );
+        // The system's libraries stay as they are: no mismatch, no change.
+        assert!(!n.mismatch && with.gpus[1].available);
+        assert_eq!(n.libraries.nvidia_encode, None);
+        assert!(n.has_encode() && n.has_decode());
+        // A new folder starts a new probe.
+        assert_ne!(with.fingerprint, without.fingerprint);
+        // The folder's JSON says so, and an older stored inventory without
+        // the key still reads.
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["gpus"][1]["nvidia"]["rastFolder"]["encode"], true);
+        let mut stripped = json.clone();
+        stripped["gpus"][1]["nvidia"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rastFolder");
+        let old: Inventory = serde_json::from_value(stripped).unwrap();
+        assert_eq!(nvidia(&old).rast_folder, None);
+
+        // A folder that fails its walk (another owner) is not counted.
+        let mut other_owner = dd.clone();
+        other_owner.owner += 1;
+        let denied = Inventory::read_with(&root, Memory::default(), Some(&other_owner));
+        assert_eq!(nvidia(&denied).rast_folder, None);
+        // After a driver update the module differs: the old folder is unused.
+        std::fs::write(root.join("sys/module/nvidia/version"), "595.200.1\n").unwrap();
+        let updated = Inventory::read_with(&root, Memory::default(), Some(&dd));
+        assert_eq!(nvidia(&updated).rast_folder, None);
+        // `read` looks nowhere else.
+        assert_eq!(nvidia(&inventory(&root)).rast_folder, None);
     }
 
     #[test]

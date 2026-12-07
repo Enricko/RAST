@@ -170,6 +170,21 @@ enum HardwareCommand {
         /// Node names such as video11
         nodes: Vec<String>,
     },
+    /// Internal: takes the video libraries out of NVIDIA's .run installer on
+    /// stdin and writes them to stdout as one checked frame; runs no code of
+    /// the installer (started by the root helper in a unit without network)
+    #[command(hide = true)]
+    NvidiaUnpack {
+        /// x86_64 or aarch64
+        #[arg(long)]
+        arch: String,
+        /// The driver's version, such as 595.112.07
+        #[arg(long)]
+        version: String,
+        /// encode,decode or encode,decode,cuda
+        #[arg(long)]
+        want: String,
+    },
     /// Internal: live GPU readings; runs only inside RAST's GPU metrics unit
     #[command(hide = true)]
     Metrics {
@@ -657,6 +672,29 @@ fn hardware_command(cmd: HardwareCommand) -> Result<ExitCode, Box<dyn std::error
             Ok(ExitCode::FAILURE)
         }
         HardwareCommand::Metrics { .. } => unreachable!("handled in main before any thread"),
+        HardwareCommand::NvidiaUnpack {
+            arch,
+            version,
+            want,
+        } => {
+            use rast::hardware::makeself::{self, Arch, Want};
+            let (Some(arch), Some(want)) = (Arch::parse(&arch), Want::parse(&want)) else {
+                eprintln!("nvidia-unpack: --arch is x86_64 or aarch64, --want is encode,decode or encode,decode,cuda");
+                return Ok(ExitCode::FAILURE);
+            };
+            if !rast::hardware::install::valid_version(&version) {
+                eprintln!("nvidia-unpack: --version is a driver version such as 595.112.07");
+                return Ok(ExitCode::FAILURE);
+            }
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            match makeself::unpack(std::io::stdin().lock(), arch, &version, want, &mut out) {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(message) => {
+                    eprintln!("E: {message}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
         HardwareCommand::Nvml => {
             println!("{}", serde_json::to_string(&inspect::nvml_report())?);
             Ok(ExitCode::SUCCESS)

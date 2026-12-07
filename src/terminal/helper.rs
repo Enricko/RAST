@@ -185,6 +185,22 @@ pub trait Launcher: Send + Sync + 'static {
             "GPU metrics come from the root helper",
         ))
     }
+    /// Unpacks NVIDIA's downloaded installer into RAST's library folder
+    /// ([`Request::Hardware`] with `nvidia-libs`): the root helper only,
+    /// never the sandboxes' worker.
+    async fn nvidia_libs(
+        &self,
+        version: &str,
+        arch: crate::hardware::makeself::Arch,
+        sha256: &str,
+        want: crate::hardware::makeself::Want,
+    ) -> Result<Value, Refusal> {
+        let _ = (version, arch, sha256, want);
+        Err(Refusal::new(
+            "unsupported",
+            "NVIDIA libraries come from the root helper",
+        ))
+    }
     /// An app server's user, folders or unit ([`Request::App`]): the root
     /// helper only, never the sandboxes' worker.
     async fn app(&self, action: AppAction) -> Result<Value, Refusal> {
@@ -233,6 +249,18 @@ impl Launcher for HostLauncher {
 
     async fn gpu_metrics(&self, interval: u32) -> Result<MetricsAnswer, Refusal> {
         metrics_with(host_metrics()?, interval).await
+    }
+
+    async fn nvidia_libs(
+        &self,
+        version: &str,
+        arch: crate::hardware::makeself::Arch,
+        sha256: &str,
+        want: crate::hardware::makeself::Want,
+    ) -> Result<Value, Refusal> {
+        let libs = host_nvidia_libs()?;
+        let (version, sha256) = (version.to_string(), sha256.to_string());
+        nvidia_libs_with(libs, version, arch, sha256, want).await
     }
 
     async fn command(&self, _owner: i64, owner_name: &str) -> Result<Command, Refusal> {
@@ -289,6 +317,47 @@ async fn metrics_with(metrics: Arc<Metrics>, interval: u32) -> Result<MetricsAns
     tokio::task::spawn_blocking(move || metrics.request(interval))
         .await
         .map_err(|_| Refusal::new("failed", "the GPU metrics request stopped unexpectedly"))
+}
+
+/// The root helper's NVIDIA library side: loaded on the first request (RAST's
+/// config for the data folder) and kept until the helper restarts.
+static HOST_NVIDIA: std::sync::Mutex<Option<Arc<crate::hardware::nvidia_dir::NvidiaLibs>>> =
+    std::sync::Mutex::new(None);
+
+fn host_nvidia_libs() -> Result<Arc<crate::hardware::nvidia_dir::NvidiaLibs>, Refusal> {
+    let mut slot = HOST_NVIDIA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(libs) = &*slot {
+        return Ok(libs.clone());
+    }
+    let libs = Arc::new(
+        crate::hardware::nvidia_dir::NvidiaLibs::system()
+            .map_err(|e| Refusal::new("unavailable", format!("NVIDIA libraries: {e}")))?,
+    );
+    *slot = Some(libs.clone());
+    Ok(libs)
+}
+
+/// Runs an unpack off the async threads (it waits for a unit) and answers
+/// `{ok, version, files, removed}`.
+async fn nvidia_libs_with(
+    libs: Arc<crate::hardware::nvidia_dir::NvidiaLibs>,
+    version: String,
+    arch: crate::hardware::makeself::Arch,
+    sha256: String,
+    want: crate::hardware::makeself::Want,
+) -> Result<Value, Refusal> {
+    let done = tokio::task::spawn_blocking(move || libs.serve(&version, arch, &sha256, want))
+        .await
+        .map_err(|_| Refusal::new("failed", "the NVIDIA unpack stopped unexpectedly"))?;
+    match done {
+        Ok(answer) => {
+            let mut value = serde_json::to_value(&answer)
+                .map_err(|_| Refusal::new("failed", "the NVIDIA answer could not be written"))?;
+            value["ok"] = json!(true);
+            Ok(value)
+        }
+        Err(failure) => Err(Refusal::new(failure.code, failure.message)),
+    }
 }
 
 /// No colours, pagers or prompts in output nobody watches live.
@@ -1048,6 +1117,24 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
                     .await
                 }
             },
+            Err(refusal) => refuse(&mut writer, refusal).await,
+        },
+        Request::Hardware {
+            action:
+                HardwareAction::NvidiaLibs {
+                    version,
+                    arch,
+                    sha256,
+                    want,
+                },
+        } => match helper
+            .launcher
+            .nvidia_libs(version.as_str(), arch, sha256.as_str(), want.get())
+            .await
+        {
+            Ok(answer) => {
+                let _ = respond(&mut writer, answer).await;
+            }
             Err(refusal) => refuse(&mut writer, refusal).await,
         },
         Request::App { action } => match helper.launcher.app(action).await {
@@ -2457,6 +2544,112 @@ mod tests {
         serde_json::from_slice(&answer).unwrap()
     }
 
+    /// A launcher that serves `nvidia-libs` with the helper's own code on a
+    /// fixture data folder, unpacking in this process.
+    struct LibsLauncher(Arc<crate::hardware::nvidia_dir::NvidiaLibs>);
+
+    #[async_trait]
+    impl Launcher for LibsLauncher {
+        async fn status(&self) -> Value {
+            json!({"user": "test", "hardware": crate::terminal::HARDWARE_VERSION})
+        }
+        async fn command(&self, _: i64, _: &str) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn run_command(
+            &self,
+            _: i64,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+            _: Duration,
+        ) -> Result<Command, Refusal> {
+            Err(Refusal::new("unsupported", "no shells"))
+        }
+        async fn nvidia_libs(
+            &self,
+            version: &str,
+            arch: crate::hardware::makeself::Arch,
+            sha256: &str,
+            want: crate::hardware::makeself::Want,
+        ) -> Result<Value, Refusal> {
+            nvidia_libs_with(
+                self.0.clone(),
+                version.to_string(),
+                arch,
+                sha256.to_string(),
+                want,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn nvidia_libs_over_the_socket() {
+        use crate::hardware::{
+            makeself::{tests::V, Arch, Want},
+            nvidia_dir::tests::{InProcess, Rig},
+        };
+        let rig = Rig::new();
+        let libs = Arc::new(rig.libs(Box::new(InProcess)));
+        let (socket, stop, server) = serve_launcher("nv", Arc::new(LibsLauncher(libs))).await;
+        let client = TerminalClient::new(&socket);
+        let status = client.status().await.unwrap();
+        assert!(
+            status["hardware"].as_u64().unwrap()
+                >= u64::from(crate::terminal::HARDWARE_NVIDIA_SINCE)
+        );
+
+        // A checksum that differs, an architecture without a download, a
+        // version that is not the module's: refused, nothing written.
+        let wrong = "0".repeat(64);
+        for (version, arch, sha, code) in [
+            (V, Arch::X86_64, wrong.as_str(), "checksum"),
+            (V, Arch::Aarch64, rig.sha256.as_str(), "not_found"),
+            ("999.1.3", Arch::X86_64, rig.sha256.as_str(), "unavailable"),
+        ] {
+            let error = client
+                .nvidia_libs(version, arch, sha, Want { cuda: true })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, TerminalError::Refused { code: c, .. } if c == code),
+                "{code}: {error:?}"
+            );
+        }
+        assert!(!rig.data().path.join("hardware").exists());
+
+        let answer = client
+            .nvidia_libs(V, Arch::X86_64, &rig.sha256, Want { cuda: true })
+            .await
+            .unwrap();
+        assert_eq!(answer.version, V);
+        assert_eq!(answer.files.len(), 4);
+        assert!(answer.removed.is_empty());
+        assert!(rig.folder(V).join("libnvidia-encode.so.1").exists());
+
+        // A request with another field, or any value that is not checked, is
+        // malformed before it reaches the folder.
+        for line in [
+            format!(
+                r#"{{"op":"hardware","action":{{"do":"nvidia-libs","version":"{V}","arch":"x86_64","sha256":"{}","want":["encode","decode"],"path":"/etc"}}}}"#,
+                rig.sha256
+            ),
+            format!(
+                r#"{{"op":"hardware","action":{{"do":"nvidia-libs","version":"../{V}","arch":"x86_64","sha256":"{}","want":["encode","decode"]}}}}"#,
+                rig.sha256
+            ),
+        ] {
+            let value = raw_request(client.socket(), &line).await;
+            assert_eq!(value["ok"], false, "{line}");
+            assert_eq!(value["code"], "invalid");
+        }
+
+        let _ = stop.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
     #[tokio::test]
     async fn sandbox_helpers_refuse_hardware() {
         let (socket, stop, server) = serve_launcher("hw-sandbox", Arc::new(SandboxLike)).await;
@@ -2465,6 +2658,18 @@ mod tests {
         assert!(status.get("hardware").is_none());
         assert!(matches!(
             client.hardware_probe().await,
+            Err(TerminalError::Refused { code, .. }) if code == "unsupported"
+        ));
+        // NVIDIA's libraries come from the root helper only.
+        assert!(matches!(
+            client
+                .nvidia_libs(
+                    "595.112.07",
+                    crate::hardware::makeself::Arch::X86_64,
+                    &"a".repeat(64),
+                    crate::hardware::makeself::Want::default()
+                )
+                .await,
             Err(TerminalError::Refused { code, .. }) if code == "unsupported"
         ));
         let _ = stop.send(());

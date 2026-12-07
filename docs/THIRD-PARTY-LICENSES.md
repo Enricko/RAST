@@ -4,7 +4,7 @@ RAST itself is AGPL-3.0-only licensed (see [LICENSE](../LICENSE)). This file lis
 
 **Generated file — do not edit manually.** Regenerate with `scripts/generate-third-party-licenses.sh` after changing `Cargo.lock`.
 
-The locked dependency graph (`Cargo.lock`) contains 446 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
+The locked dependency graph (`Cargo.lock`) contains 448 third-party Rust crates, including crates used only for specific platforms or for tests; only the subset required by the Linux release build is linked into the binary. Each crate remains under the license declared by its authors; the full license texts are available in the upstream crate packages. Package-level license metadata follows the SPDX expressions reported by each crate.
 
 Frontend build tooling (Vite, TypeScript and their transitive dependencies) is used only to build `frontend/dist` and is not distributed inside the binary; their exact versions and licenses are pinned in `frontend/package-lock.json`.
 
@@ -20,7 +20,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | License expression | Packages |
 | --- | ---: |
 | MIT OR Apache-2.0 | 237 |
-| MIT | 64 |
+| MIT | 66 |
 | Apache-2.0 OR MIT | 56 |
 | MIT/Apache-2.0 | 19 |
 | Unicode-3.0 | 18 |
@@ -335,6 +335,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `rustls-pki-types` | 1.15.1 | MIT OR Apache-2.0 | <https://github.com/rustls/pki-types> |
 | `rustls-webpki` | 0.103.16 | ISC | <https://github.com/rustls/webpki> |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 | <https://github.com/dtolnay/rustversion> |
+| `ruzstd` | 0.9.1 | MIT | <https://github.com/KillingSpark/zstd-rs> |
 | `ryu` | 1.0.23 | Apache-2.0 OR BSL-1.0 | <https://github.com/dtolnay/ryu> |
 | `same-file` | 1.0.6 | Unlicense/MIT | <https://github.com/BurntSushi/same-file> |
 | `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | <https://github.com/bluss/scopeguard> |
@@ -422,6 +423,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `tracing-subscriber` | 0.3.23 | MIT | <https://github.com/tokio-rs/tracing> |
 | `try-lock` | 0.2.5 | MIT | <https://github.com/seanmonstar/try-lock> |
 | `tungstenite` | 0.29.0 | MIT OR Apache-2.0 | <https://github.com/snapview/tungstenite-rs> |
+| `twox-hash` | 2.1.5 | MIT | <https://github.com/shepmaster/twox-hash> |
 | `typed-path` | 0.13.0 | MIT OR Apache-2.0 | <https://github.com/chipsenkbeil/typed-path> |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 | <https://github.com/paholg/typenum> |
 | `unicase` | 2.10.0 | MIT OR Apache-2.0 | <https://github.com/seanmonstar/unicase> |

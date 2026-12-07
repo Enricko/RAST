@@ -38,9 +38,12 @@ pub mod inspect;
 pub mod install;
 pub mod lease_service;
 pub mod leases;
+pub mod makeself;
 pub mod metrics;
 pub mod metrics_unit;
 pub mod needs;
+pub mod nvidia_dir;
+pub mod nvidia_download;
 pub mod nvml;
 pub mod pmu;
 pub mod probe;
@@ -146,6 +149,35 @@ pub struct NvidiaInfo {
     pub device_minor: Option<u32>,
     /// Filled by the probe's NVML answer; the inventory leaves it empty.
     pub nvml: Option<serde_json::Value>,
+    /// RAST's own copy of the video libraries (`<data_dir>/hardware/nvidia`),
+    /// counted only when its version is the loaded module's and its walk
+    /// passes (`docs/BROWSER-DESIGN.md` §17.18.7). The system's own libraries
+    /// win when both exist; the mismatch check ignores it.
+    #[serde(default)]
+    pub rast_folder: Option<nvidia_dir::RastFolder>,
+}
+
+impl NvidiaInfo {
+    /// `libnvidia-encode.so.1` is there: the system's or RAST's folder's.
+    pub fn has_encode(&self) -> bool {
+        self.libraries.nvidia_encode.is_some()
+            || self.rast_folder.as_ref().is_some_and(|f| f.encode)
+    }
+
+    /// `libnvcuvid.so.1` is there: the system's or RAST's folder's.
+    pub fn has_decode(&self) -> bool {
+        self.libraries.nvcuvid.is_some() || self.rast_folder.as_ref().is_some_and(|f| f.decode)
+    }
+
+    /// Every library RAST's folder could add is in the system already (its
+    /// folder is then not needed).
+    pub fn system_complete(&self) -> bool {
+        let module = self.kernel_module.as_deref();
+        let at_module = |v: &Option<String>| v.is_some() && v.as_deref() == module;
+        at_module(&self.libraries.nvidia_encode)
+            && at_module(&self.libraries.nvcuvid)
+            && at_module(&self.libraries.cuda)
+    }
 }
 
 /// A PCI display controller.
@@ -326,7 +358,13 @@ pub struct Hardware {
     root: PathBuf,
     memory: Option<Memory>,
     /// The helper to ask; the configured socket when `None`.
-    client: Option<TerminalClient>,
+    client: Mutex<Option<TerminalClient>>,
+    /// RAST's data folder, where the NVIDIA libraries RAST downloaded live
+    /// (see [`nvidia_dir`]); `None` in tests that do not need it.
+    folder: Mutex<Option<nvidia_dir::DataDir>>,
+    /// Where NVIDIA's installers come from; NVIDIA's own host when `None`.
+    /// Only tests set it ([`Hardware::set_download_base_for_tests`]).
+    download_base: Mutex<Option<String>>,
     shared: Mutex<Shared>,
     /// The video-encode leases apps hold (see [`lease_service`]).
     leases: leases::SharedLeases,
@@ -363,7 +401,9 @@ impl Hardware {
             events,
             root,
             memory,
-            client,
+            client: Mutex::new(client),
+            folder: Mutex::new(None),
+            download_base: Mutex::new(None),
             shared: Mutex::new(Shared {
                 inventory: None,
                 probe: ProbeView::waiting(),
@@ -400,7 +440,54 @@ impl Hardware {
     }
 
     fn client(&self) -> TerminalClient {
-        self.client.clone().unwrap_or_default()
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Tells the report where RAST's data folder is, so detection finds the
+    /// NVIDIA libraries RAST keeps there (owned by root).
+    pub fn set_data_dir(&self, path: PathBuf) {
+        *self.folder.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(nvidia_dir::DataDir::production(path));
+    }
+
+    fn library_folder(&self) -> Option<nvidia_dir::DataDir> {
+        self.folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Like [`Hardware::set_data_dir`] with the owner the folders must have
+    /// (a test's own account instead of root).
+    #[doc(hidden)]
+    pub fn set_library_folder_for_tests(&self, folder: nvidia_dir::DataDir) {
+        *self.folder.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder);
+    }
+
+    /// Makes later helper requests go to `client` (tests that start a whole
+    /// server and answer as the root helper).
+    #[doc(hidden)]
+    pub fn set_client_for_tests(&self, client: TerminalClient) {
+        *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+    }
+
+    /// Makes NVIDIA's downloads come from `base` (a local test server, plain
+    /// HTTP allowed) instead of `https://download.nvidia.com/XFree86`.
+    /// Production never calls it, and no configuration reaches it.
+    #[doc(hidden)]
+    pub fn set_download_base_for_tests(&self, base: impl Into<String>) {
+        *self.download_base.lock().unwrap_or_else(|e| e.into_inner()) = Some(base.into());
+    }
+
+    fn download_base(&self) -> Option<String> {
+        self.download_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn publish(&self, scanning: bool) {
@@ -416,8 +503,13 @@ impl Hardware {
             .cloned()
             .unwrap_or_else(|| self.root.clone());
         let memory = self.memory;
+        let folder = self.library_folder();
         let read = tokio::task::spawn_blocking(move || {
-            Inventory::read(&root, memory.unwrap_or_else(Memory::system))
+            Inventory::read_with(
+                &root,
+                memory.unwrap_or_else(Memory::system),
+                folder.as_ref(),
+            )
         })
         .await;
         let inventory = Arc::new(read.unwrap_or_else(|_| {
@@ -726,7 +818,11 @@ impl Hardware {
 pub fn spawn(state: crate::state::AppState) {
     lease_service::spawn(state.clone());
     let hardware = state.hardware.clone();
+    let data_dir = state.config.data_dir.clone();
     tokio::spawn(async move {
+        // Installers and old partial downloads a restart left behind.
+        let _ =
+            tokio::task::spawn_blocking(move || nvidia_download::clean_leftovers(&data_dir)).await;
         hardware.refresh_inventory().await;
         // A stored probe that fits serves leases from the first second.
         hardware.adopt_cached_probe().await;

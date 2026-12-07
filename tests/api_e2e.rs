@@ -9127,7 +9127,10 @@ async fn hardware_install_takes_only_suggested_packages() {
     }
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].2, "failure", "{rows:?}");
-    assert!(rows[0].3.starts_with("gstreamer1.0-plugins-ugly: failed"));
+    assert!(
+        rows[0].3.contains("gstreamer1.0-plugins-ugly") && rows[0].3.contains("failed"),
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -9547,4 +9550,553 @@ async fn grants_name_known_apps_and_devices() {
         .all(|a| a["appId"] != "notes"));
     let detail = &audit_rows(&server, "hardware.grant").await[0].3;
     assert_eq!(detail, "CPU");
+}
+
+// ---------------------------------------------------------------------------
+// Install from NVIDIA's download (docs/BROWSER-DESIGN.md §17.18.7)
+// ---------------------------------------------------------------------------
+
+/// A plain-HTTP stand-in for `download.nvidia.com` on a local port (tests
+/// only: the server never reads an address from its configuration).
+struct NvidiaSite {
+    port: u16,
+    files: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>>,
+}
+
+impl NvidiaSite {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let files: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>> =
+            Default::default();
+        let served = files.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let files = served.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    let _ = reader.read_line(&mut request);
+                    let path = request.split(' ').nth(1).unwrap_or("/").to_string();
+                    let mut range = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            range = Some(v.trim().to_string());
+                        }
+                    }
+                    let mut out = stream;
+                    let Some(body) = files.read().unwrap().get(&path).cloned() else {
+                        let _ = write!(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    };
+                    let ranged = range.as_deref().and_then(|r| {
+                        let (a, b) = r.split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    match ranged {
+                        Some((from, to)) if from < body.len() => {
+                            let to = to.min(body.len() - 1);
+                            let _ = write!(out, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len(), to - from + 1);
+                            let _ = out.write_all(&body[from..=to]);
+                        }
+                        _ => {
+                            let _ = write!(out, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = out.write_all(&body);
+                        }
+                    }
+                });
+            }
+        });
+        Self { port, files }
+    }
+
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}/XFree86", self.port)
+    }
+
+    fn put(&self, name: &str, version: &str, body: Vec<u8>) {
+        self.files
+            .write()
+            .unwrap()
+            .insert(format!("/XFree86/Linux-x86_64/{version}/{name}"), body);
+    }
+}
+
+/// The root helper of these tests: answers `status` with a `hardware`
+/// version and serves `nvidia-libs` with the helper's own folder code, the
+/// unpack running in this process instead of a unit.
+struct NvidiaHelper {
+    libs: std::sync::Arc<rast::hardware::nvidia_dir::NvidiaLibs>,
+    version: u32,
+}
+
+struct InProcessUnpack;
+
+impl rast::hardware::nvidia_dir::Unpacker for InProcessUnpack {
+    fn unpack(
+        &self,
+        input: std::fs::File,
+        arch: rast::hardware::makeself::Arch,
+        version: &str,
+        want: rast::hardware::makeself::Want,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        rast::hardware::makeself::unpack(input, arch, version, want, &mut out)?;
+        Ok(out)
+    }
+}
+
+#[async_trait::async_trait]
+impl rast::terminal::helper::Launcher for NvidiaHelper {
+    async fn status(&self) -> Value {
+        json!({"user": "test", "hardware": self.version})
+    }
+    async fn command(
+        &self,
+        _: i64,
+        _: &str,
+    ) -> Result<tokio::process::Command, rast::terminal::helper::Refusal> {
+        Err(rast::terminal::helper::Refusal::new(
+            "unsupported",
+            "no shells",
+        ))
+    }
+    async fn run_command(
+        &self,
+        _: i64,
+        _: &str,
+        _: &str,
+        _: &std::collections::BTreeMap<String, String>,
+        _: std::time::Duration,
+    ) -> Result<tokio::process::Command, rast::terminal::helper::Refusal> {
+        Err(rast::terminal::helper::Refusal::new(
+            "unsupported",
+            "no shells",
+        ))
+    }
+    async fn nvidia_libs(
+        &self,
+        version: &str,
+        arch: rast::hardware::makeself::Arch,
+        sha256: &str,
+        want: rast::hardware::makeself::Want,
+    ) -> Result<Value, rast::terminal::helper::Refusal> {
+        let libs = self.libs.clone();
+        let (version, sha256) = (version.to_string(), sha256.to_string());
+        let done = tokio::task::spawn_blocking(move || libs.serve(&version, arch, &sha256, want))
+            .await
+            .map_err(|_| rast::terminal::helper::Refusal::new("failed", "stopped"))?;
+        match done {
+            Ok(answer) => {
+                let mut value = serde_json::to_value(answer).unwrap();
+                value["ok"] = json!(true);
+                Ok(value)
+            }
+            Err(failure) => Err(rast::terminal::helper::Refusal::new(
+                failure.code,
+                failure.message,
+            )),
+        }
+    }
+}
+
+/// Serves the helper on a socket in `dir` until the returned sender drops.
+async fn serve_nvidia_helper(
+    dir: &std::path::Path,
+    helper: NvidiaHelper,
+) -> (
+    rast::terminal::TerminalClient,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let socket = dir.join(format!("helper-{}.sock", helper.version));
+    let _ = std::fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind helper");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let launcher = std::sync::Arc::new(helper);
+    let served = rast::terminal::helper::Helper::new(
+        launcher,
+        rast::terminal::helper::Limits {
+            total: 4,
+            per_owner: 2,
+        },
+    );
+    // SAFETY: getuid has no inputs and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    tokio::spawn(rast::terminal::helper::serve(
+        served,
+        listener,
+        uid,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    (rast::terminal::TerminalClient::new(&socket), stop)
+}
+
+const NV_VERSION: &str = "999.1.2";
+const NV_PACKAGE: &str = "NVIDIA-Linux-x86_64-999.1.2";
+const NV_FILE: &str = "NVIDIA-Linux-x86_64-999.1.2-no-compat32.run";
+
+/// An NVIDIA machine that runs a distribution RAST has no package manager
+/// for, so NVIDIA's download is the suggestion: a copy of the NVIDIA fixture
+/// whose module and libraries read as 999.1.2 (the committed synthetic
+/// installer's version), probe rows that miss the encode library, and a data
+/// folder whose library folders belong to this test's account.
+struct NvidiaMachine {
+    _dir: tempfile::TempDir,
+    data: std::path::PathBuf,
+    root: std::path::PathBuf,
+}
+
+fn nvidia_machine(server: &TestServer) -> NvidiaMachine {
+    use rast::hardware::{detect::Inventory, nvidia_dir::DataDir, Memory};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("root");
+    let status = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/hardware/nvidia/root"),
+        )
+        .arg(&root)
+        .status()
+        .expect("cp");
+    assert!(status.success());
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/os-release/nixos"),
+        root.join("etc/os-release"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sys/module/nvidia/version"),
+        format!("{NV_VERSION}\n"),
+    )
+    .unwrap();
+    let lib = root.join("usr/lib/x86_64-linux-gnu");
+    for (link, target) in [
+        ("libcuda.so.1", format!("libcuda.so.{NV_VERSION}")),
+        ("libnvidia-ml.so.1", format!("libnvidia-ml.so.{NV_VERSION}")),
+    ] {
+        std::fs::remove_file(lib.join(link)).unwrap();
+        std::os::unix::fs::symlink(target, lib.join(link)).unwrap();
+    }
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // SAFETY: geteuid has no inputs and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let folder = DataDir {
+        path: data.clone(),
+        owner: me,
+    };
+    server
+        .state
+        .hardware
+        .set_library_folder_for_tests(folder.clone());
+    let inventory = Inventory::read_with(&root, Memory::default(), Some(&folder));
+    let nvidia_address = inventory.gpus[1].pci_address.clone();
+    let answer = serde_json::from_value(json!({
+        "ok": true, "format": rast::hardware::PROBE_FORMAT, "state": "done", "message": null,
+        "startedAt": 1000, "finishedAt": 2000, "tools": {"gstreamer": "1.28.2"},
+        "nvml": null, "v4l2": [], "units": 2, "skipped": 0,
+        "video": [{
+            "device": nvidia_address, "pciAddress": nvidia_address, "api": "nvenc",
+            "codec": "h264", "direction": "encode", "element": null, "confirmed": false,
+            "failure": "missing-element", "error": null, "hint": null,
+            "need": {"id": "nvidia-encode", "version": NV_VERSION},
+            "ms": 600, "bytes": null
+        }],
+    }))
+    .expect("probe answer");
+    server.state.hardware.seed_for_tests(inventory, answer);
+    server.state.hardware.read_root_for_tests(root.clone());
+    NvidiaMachine {
+        _dir: dir,
+        data,
+        root,
+    }
+}
+
+async fn wait_for_job(server: &TestServer, admin: &Session, job_id: &str) -> Value {
+    let mut job = Value::Null;
+    for _ in 0..200 {
+        let (_, _, value) = server
+            .request("GET", &format!("/api/jobs/{job_id}"), None, admin.headers())
+            .await;
+        job = value;
+        if matches!(
+            job["status"].as_str(),
+            Some("done" | "failed" | "cancelled")
+        ) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    job
+}
+
+/// NVIDIA's download inside the Install button: offered without a package
+/// manager, refused while the helper is older, then downloaded (with
+/// NVIDIA's checksum), unpacked by the helper into RAST's root-owned folder,
+/// audited with its source, and seen by detection. A checksum NVIDIA does not
+/// publish, or one that differs, ends the job with one sentence.
+#[tokio::test]
+async fn nvidia_download_is_offered_without_a_manager_and_installs_the_libraries() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let machine = nvidia_machine(&server);
+    let site = NvidiaSite::start();
+    server
+        .state
+        .hardware
+        .set_download_base_for_tests(site.base());
+
+    // The suggestion: NVIDIA's download, no manager, the license to show.
+    let (status, _, report) = server
+        .request("GET", "/api/hardware", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["system"]["manager"], Value::Null, "{report}");
+    assert_eq!(report["system"]["nvidiaDownload"], true);
+    let entry = &report["install"][0];
+    assert_eq!(entry["package"], NV_PACKAGE, "{report}");
+    assert_eq!(entry["source"], "nvidia");
+    assert_eq!(entry["manager"], Value::Null);
+    assert_eq!(entry["fallback"], Value::Null);
+    assert_eq!(entry["version"], NV_VERSION);
+    assert_eq!(
+        entry["licenseUrl"],
+        format!("https://download.nvidia.com/XFree86/Linux-x86_64/{NV_VERSION}/license.txt")
+    );
+    assert_eq!(
+        report["video"][0]["install"]["package"], NV_PACKAGE,
+        "{report}"
+    );
+    assert_eq!(report["gpus"][1]["nvidia"]["rastFolder"], Value::Null);
+
+    let post = |package: &str| {
+        server.request(
+            "POST",
+            "/api/hardware/install",
+            Some(json!({ "package": package })),
+            admin.headers_with_csrf(),
+        )
+    };
+    // Administrators only, with the CSRF token; only a suggested name.
+    let (status, ..) = server
+        .request(
+            "POST",
+            "/api/hardware/install",
+            Some(json!({"package": NV_PACKAGE})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, ..) = server
+        .request(
+            "POST",
+            "/api/hardware/install",
+            Some(json!({"package": NV_PACKAGE})),
+            admin.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for other in [
+        "NVIDIA-Linux-x86_64-595.112.07",
+        "NVIDIA-Linux-aarch64-999.1.2",
+        "bash",
+    ] {
+        let (status, _, body) = post(other).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}: {body}");
+        assert_eq!(body["error"]["code"], "not_suggested");
+    }
+
+    // A helper from before `nvidia-libs`: restart it first.
+    let (old_client, stop_old) = serve_nvidia_helper(
+        machine._dir.path(),
+        NvidiaHelper {
+            libs: std::sync::Arc::new(libs_for(&machine)),
+            version: rast::terminal::HARDWARE_NVIDIA_SINCE - 1,
+        },
+    )
+    .await;
+    server.state.hardware.set_client_for_tests(old_client);
+    let (status, _, body) = post(NV_PACKAGE).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "helper_restart");
+    drop(stop_old);
+
+    // The current helper; NVIDIA's own files on the local stand-in.
+    let run = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/nvidia/NVIDIA-Linux-x86_64-999.1.2.run"),
+    )
+    .unwrap();
+    use sha2::Digest;
+    let sha256 = hex::encode(sha2::Sha256::digest(&run));
+    let (client, _stop) = serve_nvidia_helper(
+        machine._dir.path(),
+        NvidiaHelper {
+            libs: std::sync::Arc::new(libs_for(&machine)),
+            version: rast::terminal::HARDWARE_VERSION,
+        },
+    )
+    .await;
+    server.state.hardware.set_client_for_tests(client);
+
+    // NVIDIA publishes no checksum for this version: one sentence, and the
+    // claim is released.
+    let (status, _, body) = post(NV_PACKAGE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = wait_for_job(&server, &admin, body["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(
+        job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("NVIDIA publishes no checksum"),
+        "{job}"
+    );
+    let rows = audit_rows(&server, "hardware.install").await;
+    assert_eq!(rows[0].2, "failure", "{rows:?}");
+    assert!(
+        rows[0].3.contains("from NVIDIA: failed (") && !rows[0].3.contains("http"),
+        "{rows:?}"
+    );
+
+    // A body that differs from NVIDIA's checksum is deleted.
+    site.put(NV_FILE, NV_VERSION, {
+        let mut other = run.clone();
+        let last = other.len() - 1;
+        other[last] ^= 1;
+        other
+    });
+    site.put(
+        &format!("{NV_FILE}.sha256sum"),
+        NV_VERSION,
+        format!("{sha256}  {NV_FILE}\n").into_bytes(),
+    );
+    let (status, _, body) = post(NV_PACKAGE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = wait_for_job(&server, &admin, body["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(
+        job["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not match NVIDIA's checksum"),
+        "{job}"
+    );
+    assert_eq!(
+        std::fs::read_dir(machine.data.join("hardware-downloads"))
+            .unwrap()
+            .count(),
+        0,
+        "nothing stays after a bad download"
+    );
+    assert!(!machine.data.join("hardware/nvidia").exists());
+
+    // The real thing.
+    site.put(NV_FILE, NV_VERSION, run.clone());
+    let (status, _, body) = post(NV_PACKAGE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job_id = body["jobId"].as_str().unwrap().to_string();
+    // One at a time: the report shows it installing, and a second Install waits.
+    let job = wait_for_job(&server, &admin, &job_id).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["result"]["source"], "nvidia");
+    assert_eq!(job["result"]["fallback"], false);
+    assert_eq!(job["result"]["package"], NV_PACKAGE);
+    assert_eq!(job["result"]["sha256"], sha256);
+    assert_eq!(job["result"]["file"], NV_FILE);
+    let names: Vec<&str> = job["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    // The system has libcuda at this version: encode and decode only.
+    assert_eq!(
+        names,
+        ["libnvidia-encode.so.999.1.2", "libnvcuvid.so.999.1.2"],
+        "{job}"
+    );
+
+    // The folder: RAST's own files, links, the installer gone.
+    let folder = machine.data.join("hardware/nvidia").join(NV_VERSION);
+    assert!(folder.join("libnvidia-encode.so.1").exists());
+    assert!(folder.join("libnvcuvid.so.999.1.2").is_file());
+    assert!(folder.join("SHA256SUMS").is_file() && folder.join("source.json").is_file());
+    assert!(!folder.join("libcuda.so.999.1.2").exists());
+    assert_eq!(
+        std::fs::read_dir(machine.data.join("hardware-downloads"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // The audit line names the source and the hash, with no address.
+    let rows = audit_rows(&server, "hardware.install").await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].2, "success", "{rows:?}");
+    let detail = &rows[2].3;
+    assert!(
+        detail.starts_with(&format!(
+            "NVIDIA video encoding library: {NV_PACKAGE} from NVIDIA (sha256 {}…): kept ",
+            &sha256[..8]
+        )),
+        "{detail}"
+    );
+    assert!(
+        detail.ends_with("libnvidia-encode.so.999.1.2, libnvcuvid.so.999.1.2"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("http") && !detail.contains("127.0.0.1"),
+        "{detail}"
+    );
+
+    // Detection sees the folder at the loaded version and the claim is free.
+    let (_, _, report) = server
+        .request("GET", "/api/hardware", None, admin.headers())
+        .await;
+    let found = &report["gpus"][1]["nvidia"]["rastFolder"];
+    assert_eq!(found["version"], NV_VERSION, "{report}");
+    assert_eq!(found["encode"], true);
+    assert_eq!(found["decode"], true);
+    assert_eq!(found["cuda"], false);
+    assert_eq!(
+        report["gpus"][1]["nvidia"]["libraries"]["nvidia-encode"],
+        Value::Null,
+        "the system's own libraries are left as they are"
+    );
+    assert!(machine.root.join("sys/module/nvidia/version").exists());
+}
+
+/// The helper side of [`serve_nvidia_helper`] for this machine.
+fn libs_for(machine: &NvidiaMachine) -> rast::hardware::nvidia_dir::NvidiaLibs {
+    // SAFETY: geteuid has no inputs and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    rast::hardware::nvidia_dir::NvidiaLibs {
+        data: rast::hardware::nvidia_dir::DataDir {
+            path: machine.data.clone(),
+            owner: me,
+        },
+        sys_root: machine.root.clone(),
+        downloads_owner: me,
+        unpacker: Box::new(InProcessUnpack),
+    }
 }
