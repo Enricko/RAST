@@ -4560,6 +4560,35 @@ d1 setup (§1); the policy leaves hardware acceleration at its default.
   profile shipped with the system; a Chromium without such a profile fails
   the sandbox check, and the session says so rather than run without it.
 
+**Built (task 5, 2026-12-07).** A manual run in a unit with
+`PrivateNetwork=yes` and the browser unit's hardening showed Chrome 158 with
+`NoNewPrivs 1` and `Seccomp 2` in every process, renderers and the storage
+service in their own user namespace, the CDP relay answering
+`Browser.getVersion` for the package uid, and root and the stream uid
+refused. What the build added to this section:
+
+- Xvfb gets `__EGL_VENDOR_LIBRARY_DIRS=/nonexistent`: on a host with
+  NVIDIA's userspace libraries libglvnd otherwise loads NVIDIA's EGL in a
+  unit without the device node and Xvfb stops at start.
+- The unit's own properties install a seccomp filter, so `Seccomp: 2` alone
+  proves little inside it. The check also requires a renderer's
+  `Seccomp_filters` to exceed the program's own count (Chrome adds its
+  filter on top), where the kernel prints the count. Chrome's GPU process
+  (software drawing) and its network service (`--service-sandbox-type=none`,
+  as Chrome ships it on Linux) carry only the unit's filter; they pass the
+  basic rule, the renderers carry the browser's own sandbox.
+- A process is judged after it shows in two scans 250 ms apart; with no
+  renderer passing within 10 s the session ends with `sandbox`.
+- End reasons written to `private/end-reason`: `sandbox`, `uplink`,
+  `display`, `crashed`, `profile`, `config`, `failed`; a stale file is
+  removed at start.
+- PulseAudio's pipe-sink makes the FIFO 0666; the program sets it to 0640.
+- The uplink watch reads `/proc/net/route` for `tap0` each second after a
+  5 s start window.
+- Open for task 17/18: Xvfb's size is in device pixels and `--window-size`
+  matches it; with a scale above 1 the window sends device pixels (only
+  scale 1 was tried in this run).
+
 ### 18.9 The package
 
 **Server program** (`rast-browser`, in `rast-app-browser.service`):
