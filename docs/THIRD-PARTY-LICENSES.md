@@ -344,7 +344,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
 | `serde_path_to_error` | 0.1.20 | MIT OR Apache-2.0 | <https://github.com/dtolnay/path-to-error> |
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | <https://github.com/toml-rs/toml> |
 | `serde_urlencoded` | 0.7.1 | MIT/Apache-2.0 | <https://github.com/nox/serde_urlencoded> |
