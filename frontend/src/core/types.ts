@@ -899,7 +899,7 @@ export interface HardwareSession {
   startedAt: number;
 }
 
-export type SessionRequirementKey = "browser" | "network" | "display" | "media" | "audio";
+export type SessionRequirementKey = "browser" | "network" | "display" | "media" | "audio" | "users";
 
 /** One part a browser session needs (`requirements.<key>`). */
 export interface SessionRequirement {

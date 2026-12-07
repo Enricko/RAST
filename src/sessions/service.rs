@@ -46,7 +46,7 @@ use crate::{
     terminal::{
         AccountId, AppId, EncoderApi, EncoderDevice, EncoderElement, Executable, Locale, PackageId,
         SessionAction, SessionEncoder, SessionId, SessionKind, SessionScale, TerminalClient,
-        TerminalError, Timezone, VersionText, SESSION_VERSION,
+        TerminalError, Timezone, UserStamp, VersionText, SESSION_VERSION,
     },
 };
 
@@ -80,6 +80,26 @@ const REFUSAL_WINDOW_MS: i64 = 60_000;
 const REFUSALS_MAX: usize = 1024;
 /// The reasons the browser program leaves for an `exited` end.
 const EXIT_DETAILS: [&str; 4] = ["sandbox", "uplink", "display", "crashed"];
+/// The `exited` detail of a session whose rules for the host's addresses
+/// were not applied (the list was unreadable, odd, or the update failed).
+pub const DETAIL_ADDRESSES: &str = "addresses";
+/// The `exited` detail of a session that used too much disk.
+pub const DETAIL_DISK: &str = "disk";
+/// A session's downloads may take this much disk: 4 GiB (§18.3). The
+/// package's own cap of the same size comes with gate B.
+pub const MAX_DOWNLOADS_BYTES: u64 = 4 << 30;
+/// An account's profile may take this much disk: 8 GiB.
+pub const MAX_PROFILE_BYTES: u64 = 8 << 30;
+/// The data file system's free space may not fall below this much: 2 GiB…
+pub const MIN_FREE_BYTES: u64 = 2 << 30;
+/// …or this share of its size (2 %), whichever is larger.
+pub const MIN_FREE_PERCENT: u64 = 2;
+/// With no session, the helper is asked for its status at most this often
+/// (to stop what RAST does not hold).
+#[cfg(not(test))]
+const IDLE_STATUS_EVERY: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const IDLE_STATUS_EVERY: Duration = Duration::from_millis(400);
 
 /// Why a request was refused: the status, the code and the body of §18.3.
 #[derive(Debug, Clone, PartialEq)]
@@ -242,6 +262,7 @@ pub fn build_requirements(
                 "display": unknown(),
                 "media": unknown(),
                 "audio": unknown(),
+                "users": unknown(),
             }),
         };
     };
@@ -297,6 +318,16 @@ pub fn build_requirements(
             "Sessions run without sound until an administrator installs PulseAudio in Control Panel → Hardware",
         )
     };
+    // Not part of `ready`: too few free system user ids only stop a browser
+    // user nobody has had yet (the helper refuses with `no_system_uids`).
+    let users = if status["systemUids"]["state"] == "missing" {
+        missing(
+            None,
+            "Too few system user ids are free for a new browser user: an administrator frees some on the server",
+        )
+    } else {
+        json!({ "state": "ok" })
+    };
     let ready = [&browser, &network, &display, &media]
         .into_iter()
         .all(|r| r["state"] == "ok");
@@ -311,6 +342,7 @@ pub fn build_requirements(
             "display": display,
             "media": media,
             "audio": audio,
+            "users": users,
         }),
     }
 }
@@ -418,6 +450,9 @@ pub struct Sessions {
     requirements: Mutex<Option<Cached>>,
     /// Free memory a test states instead of `proc/meminfo`.
     memory_for_tests: Mutex<Option<u64>>,
+    /// When the helper was last asked for its status with no session
+    /// running.
+    idle_status_at: Mutex<Option<Instant>>,
 }
 
 impl Sessions {
@@ -452,6 +487,7 @@ impl Sessions {
             refusals: Mutex::new(HashMap::new()),
             requirements: Mutex::new(None),
             memory_for_tests: Mutex::new(None),
+            idle_status_at: Mutex::new(None),
         });
         hardware.attach_sessions(&this);
         this
@@ -721,6 +757,16 @@ impl Sessions {
         let Ok(account) = u32::try_from(lease.user_id) else {
             return Err(Refused::bad("userId is out of range"));
         };
+        // The account's creation stamp: it ties the browser user and the
+        // profile to this account and not to an earlier one with the same id.
+        let stamp: Option<i64> = sqlx::query_scalar("SELECT created_at FROM users WHERE id = ?")
+            .bind(lease.user_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| Refused::internal(&AppError::from(e)))?;
+        let Some(stamp) = stamp.and_then(|s| u64::try_from(s).ok()) else {
+            return Err(Refused::bad("userId is not an account of this server"));
+        };
         let device_label = self.hardware.public_device_label(&lease.device_key).await;
         // The place.
         let id = new_id();
@@ -823,6 +869,7 @@ impl Sessions {
             version: VersionText::new(app.version.as_str()).map_err(bad)?,
             session: SessionId::new(id.as_str()).map_err(bad)?,
             user: AccountId::new(account).map_err(bad)?,
+            user_stamp: UserStamp::new(stamp).map_err(bad)?,
             kind: SessionKind::Browser,
             width: request.width,
             height: request.height,
@@ -837,11 +884,19 @@ impl Sessions {
                 element: encoder_element,
             },
         };
-        let answer = self
-            .client()
-            .browser_session(action)
-            .await
-            .map_err(helper_refusal)?;
+        let answer = match self.client().browser_session(action).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                // A refusal is the helper's answer: it made nothing. An
+                // error on the way (no answer in time, a closed connection)
+                // may have left units, a namespace or folders behind: stop
+                // them by name (the reservation goes with this return).
+                if matches!(error, TerminalError::Io(_)) {
+                    self.stop_units(&app.app_id, &id).await;
+                }
+                return Err(helper_refusal(error));
+            }
+        };
         let started = read_started(&answer, request.audio);
         let Some(started) = started else {
             // The helper started something RAST cannot describe: undo it.
@@ -993,11 +1048,47 @@ impl Sessions {
         }
     }
 
+    /// Ends the sessions that hold one of these leases, which an
+    /// administrator just ended by taking a device grant back: the sessions
+    /// end `revoked` and the activity log names the administrator, not the
+    /// account. The number ended.
+    pub async fn end_for_leases(
+        &self,
+        leases: &[Lease],
+        reason: EndReason,
+        actor: Option<&AuthUser>,
+    ) -> usize {
+        let ended = self.table.end_with(|s| {
+            leases
+                .iter()
+                .any(|l| l.id == s.lease_id)
+                .then_some((reason, None))
+        });
+        for (session, reason) in &ended {
+            self.finish(session, *reason, None, actor).await;
+        }
+        ended.len()
+    }
+
     /// Looks at the helper's units: a session whose unit ended by itself
-    /// ends with `exited` and the browser program's reason, and a session the
-    /// helper holds but RAST does not (left by an earlier RAST) is stopped.
+    /// ends with `exited` and the browser program's reason, a session whose
+    /// network rules were not applied or that takes too much disk ends with
+    /// `exited` and `addresses` or `disk`, and a session the helper holds but
+    /// RAST does not (left by an earlier RAST, or by a start that timed out
+    /// here) is stopped. Runs on every tick; with no session of RAST's the
+    /// helper is asked at most every [`IDLE_STATUS_EVERY`].
     pub async fn poll(&self) {
         let running = self.table.running();
+        {
+            let mut asked = self
+                .idle_status_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if running.is_empty() && asked.is_some_and(|at| at.elapsed() < IDLE_STATUS_EVERY) {
+                return;
+            }
+            *asked = Some(Instant::now());
+        }
         let client = self.client();
         let status = match client.browser_session(SessionAction::Status {}).await {
             Ok(status) => status,
@@ -1012,13 +1103,16 @@ impl Sessions {
                     .collect()
             })
             .unwrap_or_default();
+        let disk_low = disk_is_low(&status["disk"]);
         let mut ended_now: Vec<&str> = Vec::new();
         for session in &running {
             let detail = match entries.get(session.id.as_str()) {
                 // The helper lost it: the units are gone.
                 None => Some("crashed".to_string()),
                 Some(entry) if entry["state"] == "starting" => None,
-                Some(entry) => exit_detail(entry),
+                Some(entry) => {
+                    exit_detail(entry).or_else(|| guard_detail(entry, disk_low).map(str::to_string))
+                }
             };
             let Some(detail) = detail else { continue };
             ended_now.push(&session.id);
@@ -1294,9 +1388,39 @@ fn exit_detail(entry: &Value) -> Option<String> {
     Some(if alive("net") { "crashed" } else { "uplink" }.to_string())
 }
 
+/// Whether the data file system has less free space than it may:
+/// [`MIN_FREE_BYTES`] or [`MIN_FREE_PERCENT`] of its size, whichever is
+/// larger. An answer without the numbers says nothing.
+pub fn disk_is_low(disk: &Value) -> bool {
+    let (Some(free), Some(total)) = (disk["freeBytes"].as_u64(), disk["totalBytes"].as_u64())
+    else {
+        return false;
+    };
+    free < MIN_FREE_BYTES.max(total / 100 * MIN_FREE_PERCENT)
+}
+
+/// Why a running session must end though its units run: the rules for the
+/// host's addresses are not applied (anything but `true` counts: fail
+/// closed), or it holds too much disk. `disk_low` is the file system's own.
+fn guard_detail(entry: &Value, disk_low: bool) -> Option<&'static str> {
+    if entry["addressesApplied"] != true {
+        return Some(DETAIL_ADDRESSES);
+    }
+    let over = |key: &str, limit: u64| entry[key].as_u64().is_some_and(|bytes| bytes > limit);
+    if disk_low
+        || over("downloadsBytes", MAX_DOWNLOADS_BYTES)
+        || over("profileBytes", MAX_PROFILE_BYTES)
+        // A tree too big to measure is too big.
+        || entry["usageTruncated"] == true
+    {
+        return Some(DETAIL_DISK);
+    }
+    None
+}
+
 /// The service's task, in `rast serve`: ends sessions whose lease ended,
-/// looks at the helper's units every 10 s while sessions run, and publishes
-/// `hardware.sessions` at most once a second.
+/// looks at the helper's units every 10 s (every minute with no session),
+/// and publishes `hardware.sessions` at most once a second.
 pub fn spawn(sessions: Arc<Sessions>) {
     tokio::spawn(async move {
         let mut leases = sessions.leases.subscribe();
@@ -1305,8 +1429,6 @@ pub fn spawn(sessions: Arc<Sessions>) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last = tokio::time::Instant::now() - PUBLISH_EVERY;
         let mut due: Option<tokio::time::Instant> = None;
-        // The first look also stops what an earlier RAST left behind.
-        let mut first = true;
         loop {
             let wait = async {
                 match due {
@@ -1323,10 +1445,9 @@ pub fn spawn(sessions: Arc<Sessions>) {
                 }
                 _ = tick.tick() => {
                     sessions.sync_leases().await;
-                    if first || !sessions.table.running().is_empty() {
-                        first = false;
-                        sessions.poll().await;
-                    }
+                    // The first look also stops what an earlier RAST left
+                    // behind; later ones are the idle check.
+                    sessions.poll().await;
                 }
                 changed = changes.changed() => {
                     if changed.is_err() {
@@ -1380,6 +1501,13 @@ mod tests {
         refuse: Option<&'static str>,
         asked: Vec<Value>,
         hold: Option<Arc<Notify>>,
+        /// The data file system, as the helper's status reports it.
+        disk: Value,
+        /// A start is answered with a closed connection (the helper is gone
+        /// or too slow): its units may exist.
+        drop_start: bool,
+        /// How many status calls the helper has answered.
+        statuses: usize,
     }
 
     struct FakeHelper {
@@ -1412,6 +1540,9 @@ mod tests {
                 refuse: None,
                 asked: Vec::new(),
                 hold: None,
+                disk: json!({"freeBytes": 500u64 << 30, "totalBytes": 1000u64 << 30}),
+                drop_start: false,
+                statuses: 0,
             }));
             let shared = script.clone();
             tokio::spawn(async move {
@@ -1432,6 +1563,9 @@ mod tests {
                         }
                         let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                         let answer = answer(&script, &request).await;
+                        if answer.is_null() {
+                            return; // closed without an answer
+                        }
                         let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
                     });
                 }
@@ -1485,6 +1619,9 @@ mod tests {
                 let mut s = script.lock().unwrap();
                 match action["do"].as_str() {
                     Some("start") => {
+                        if s.drop_start {
+                            return Value::Null;
+                        }
                         if let Some(code) = s.refuse {
                             return json!({"ok": false, "code": code, "message": "refused"});
                         }
@@ -1492,7 +1629,7 @@ mod tests {
                             "session": action["session"], "app": action["app"],
                             "user": action["user"], "state": "running",
                             "net": "active", "browser": "active", "stream": "active",
-                            "endReason": null,
+                            "endReason": null, "addressesApplied": true,
                         }));
                         json!({"ok": true, "started": true, "browserUid": 976, "streamUid": 972,
                             "audio": action["audio"],
@@ -1502,10 +1639,13 @@ mod tests {
                         s.entries.retain(|e| e["session"] != action["session"]);
                         json!({"ok": true, "stopped": true})
                     }
-                    Some("status") => json!({
-                        "ok": true, "sessions": s.entries,
-                        "ready": s.requirements["ready"], "requirements": s.requirements,
-                    }),
+                    Some("status") => {
+                        s.statuses += 1;
+                        json!({
+                            "ok": true, "sessions": s.entries, "disk": s.disk,
+                            "ready": s.requirements["ready"], "requirements": s.requirements,
+                        })
+                    }
                     _ => json!({"ok": false, "code": "invalid", "message": "malformed"}),
                 }
             }
@@ -2410,6 +2550,202 @@ mod tests {
         let log = audit(&rig).await;
         let end = log.iter().find(|r| r.0 == "hardware.session.end").unwrap();
         assert_eq!(end.2, "exited (sandbox)");
+    }
+
+    #[tokio::test]
+    async fn an_io_error_on_start_stops_the_units_by_name_a_refusal_does_not() {
+        let rig = rig().await;
+        let lease = lease(&rig, 1);
+        rig.helper.script().drop_start = true;
+        let r = refused(&rig, request(1, &lease)).await;
+        assert_eq!(
+            (r.code, r.detail.as_deref()),
+            ("start_failed", Some("io_error"))
+        );
+        let starts = rig.helper.asked("start");
+        let stops = rig.helper.asked("stop");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0]["session"], starts[0]["session"]);
+        assert_eq!(rig.sessions.table().held(), 0);
+        // A definite refusal made nothing: no stop.
+        rig.helper.script().drop_start = false;
+        rig.helper.script().refuse = Some("no_pasta");
+        let _ = refused(&rig, request(1, &lease)).await;
+        assert_eq!(rig.helper.asked("stop").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_idle_poll_asks_the_helper_rarely_and_stops_what_rast_does_not_hold() {
+        let rig = rig().await;
+        rig.helper
+            .script()
+            .entries
+            .push(json!({"session": "s00000000000000cc", "app": "browser",
+            "user": 9, "state": "running", "net": "active", "browser": "active", "stream": "active",
+            "addressesApplied": true}));
+        // The table is empty: the first tick asks and stops the orphan.
+        rig.sessions.poll().await;
+        assert_eq!(rig.helper.script().statuses, 1);
+        assert_eq!(rig.helper.asked("stop").len(), 1);
+        // Ticks within the idle period do not ask again.
+        rig.sessions.poll().await;
+        rig.sessions.poll().await;
+        assert_eq!(rig.helper.script().statuses, 1);
+        // With a session running, every tick asks.
+        let (_session, _) = started_for(&rig, 1).await;
+        let before = rig.helper.script().statuses;
+        rig.sessions.poll().await;
+        rig.sessions.poll().await;
+        assert_eq!(rig.helper.script().statuses, before + 2);
+        // After the idle period an empty table asks again.
+        let idle = self::rig().await;
+        idle.sessions.poll().await;
+        tokio::time::sleep(IDLE_STATUS_EVERY + Duration::from_millis(100)).await;
+        idle.sessions.poll().await;
+        assert_eq!(idle.helper.script().statuses, 2);
+    }
+
+    #[tokio::test]
+    async fn rules_that_are_not_applied_end_the_session_with_addresses() {
+        for value in [json!(false), Value::Null, json!("yes")] {
+            let rig = rig().await;
+            let (session, _) = started_for(&rig, 1).await;
+            rig.helper.script().entries[0]["addressesApplied"] = value;
+            rig.sessions.poll().await;
+            assert!(rig.sessions.table().get(&session.id).is_none());
+            let ended = &rig.sessions.table().snapshot(APP).ended[0];
+            assert_eq!(
+                (ended.reason, ended.detail.as_deref()),
+                (EndReason::Exited, Some("addresses"))
+            );
+        }
+        // An entry without the field (an older helper) ends too: fail closed.
+        let rig = rig().await;
+        let (session, _) = started_for(&rig, 1).await;
+        rig.helper.script().entries[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("addressesApplied");
+        rig.sessions.poll().await;
+        assert!(rig.sessions.table().get(&session.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn too_much_disk_ends_the_session_with_disk() {
+        let gib = 1u64 << 30;
+        type Patch = Box<dyn Fn(&mut Script)>;
+        let cases: Vec<(&str, Patch)> = vec![
+            (
+                "downloads",
+                Box::new(move |s| s.entries[0]["downloadsBytes"] = json!(4 * gib + 1)),
+            ),
+            (
+                "profile",
+                Box::new(move |s| s.entries[0]["profileBytes"] = json!(8 * gib + 1)),
+            ),
+            (
+                "truncated",
+                Box::new(|s| s.entries[0]["usageTruncated"] = json!(true)),
+            ),
+            (
+                "free 2 GiB",
+                Box::new(move |s| {
+                    s.disk = json!({"freeBytes": 2 * gib - 1, "totalBytes": 1000 * gib})
+                }),
+            ),
+            (
+                "free 2 %",
+                Box::new(move |s| {
+                    s.disk = json!({"freeBytes": 19 * gib, "totalBytes": 1000 * gib})
+                }),
+            ),
+        ];
+        for (what, patch) in cases {
+            let rig = rig().await;
+            let (session, _) = started_for(&rig, 1).await;
+            patch(&mut rig.helper.script());
+            rig.sessions.poll().await;
+            assert!(rig.sessions.table().get(&session.id).is_none(), "{what}");
+            let ended = &rig.sessions.table().snapshot(APP).ended[0];
+            assert_eq!(
+                (ended.reason, ended.detail.as_deref()),
+                (EndReason::Exited, Some("disk")),
+                "{what}"
+            );
+        }
+        // Exactly at the limits is fine, and so is a status without numbers.
+        let rig = rig().await;
+        let (session, _) = started_for(&rig, 1).await;
+        {
+            let mut s = rig.helper.script();
+            s.entries[0]["downloadsBytes"] = json!(4 * gib);
+            s.entries[0]["profileBytes"] = json!(8 * gib);
+            s.disk = json!({"freeBytes": 20 * gib, "totalBytes": 1000 * gib});
+        }
+        rig.sessions.poll().await;
+        assert!(rig.sessions.table().get(&session.id).is_some());
+        assert!(!disk_is_low(&json!({})));
+        assert!(!disk_is_low(&json!({"freeBytes": 1})));
+        // Small file systems: the 2 GiB floor decides.
+        assert!(disk_is_low(
+            &json!({"freeBytes": 2 * gib - 1, "totalBytes": 50 * gib})
+        ));
+        assert!(!disk_is_low(
+            &json!({"freeBytes": 2 * gib, "totalBytes": 50 * gib})
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_start_carries_the_accounts_stamp() {
+        let rig = rig().await;
+        sqlx::query("UPDATE users SET created_at = 1780000000123 WHERE id = 2")
+            .execute(&rig.sessions.db)
+            .await
+            .unwrap();
+        let _ = started_for(&rig, 2).await;
+        assert_eq!(rig.helper.asked("start")[0]["userStamp"], 1780000000123u64);
+    }
+
+    #[tokio::test]
+    async fn a_device_revoke_names_the_administrator_as_actor() {
+        let rig = rig().await;
+        let (session, lease) = started_for(&rig, 1).await;
+        let n = rig
+            .sessions
+            .end_for_leases(
+                std::slice::from_ref(&lease),
+                EndReason::Revoked,
+                Some(&admin()),
+            )
+            .await;
+        assert_eq!(n, 1);
+        assert!(rig.sessions.table().get(&session.id).is_none());
+        let log = audit(&rig).await;
+        let end = log.iter().rfind(|r| r.0 == "hardware.session.end").unwrap();
+        assert_eq!(
+            (end.2.starts_with("revoked"), end.3.as_str()),
+            (true, "boss")
+        );
+        // A lease with no session ends none.
+        assert_eq!(
+            rig.sessions
+                .end_for_leases(&[lease], EndReason::Revoked, Some(&admin()))
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn too_few_system_uids_show_as_a_requirement_that_does_not_block_ready() {
+        let mut status = good_requirements();
+        status["systemUids"] = json!({"state": "missing", "code": "no_system_uids"});
+        let req = build_requirements(Helper::Ok, Some(&status), false);
+        assert_eq!(req.json["users"]["state"], "missing");
+        assert!(req.ready);
+        status["systemUids"] = json!({"state": "ok"});
+        let req = build_requirements(Helper::Ok, Some(&status), false);
+        assert_eq!(req.json["users"]["state"], "ok");
     }
 
     #[tokio::test]

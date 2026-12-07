@@ -33,12 +33,25 @@ pub const MAX_ADDRESSES: usize = 1024;
 pub const MAX_ADDR_JSON: usize = 4 << 20;
 /// IPv4 on-link prefixes shorter than this count as the address alone.
 pub const MIN_V4_PREFIX: u8 = 16;
-/// IPv6 on-link prefixes shorter than this count as the address alone.
+/// IPv6 on-link prefixes shorter than this count as the address alone, and
+/// the address then denies its [`HOST_V6_PREFIX`] block.
 pub const MIN_V6_PREFIX: u8 = 48;
+/// An IPv6 host address denies at least this wide a block (a /56): a delegated
+/// prefix is handed out in /64s, so the address alone leaves its neighbours
+/// in the same site reachable. Longer prefixes widen to it; shorter ones
+/// (down to [`MIN_V6_PREFIX`]) stay as they are.
+pub const HOST_V6_PREFIX: u8 = 56;
+/// The most route entries one `ip -j route show table all` answer holds (per
+/// family); more is odd and refuses.
+pub const MAX_ROUTES: usize = 4096;
+/// The largest `ip -j route` answer read.
+pub const MAX_ROUTE_JSON: usize = 4 << 20;
 
 /// §9's fixed IPv4 ranges: loopback, "this network", private, CGNAT,
-/// link-local (cloud metadata included), multicast and the broadcast address.
-pub const FIXED_V4: [([u8; 4], u8); 9] = [
+/// link-local (cloud metadata included), multicast, the IETF protocol
+/// assignments (192.0.0.0/24), the benchmarking range (198.18.0.0/15), the
+/// reserved class E (240.0.0.0/4, the broadcast address included).
+pub const FIXED_V4: [([u8; 4], u8); 11] = [
     ([127, 0, 0, 0], 8),
     ([0, 0, 0, 0], 8),
     ([10, 0, 0, 0], 8),
@@ -46,19 +59,25 @@ pub const FIXED_V4: [([u8; 4], u8); 9] = [
     ([172, 16, 0, 0], 12),
     ([192, 168, 0, 0], 16),
     ([169, 254, 0, 0], 16),
+    ([192, 0, 0, 0], 24),
+    ([198, 18, 0, 0], 15),
     ([224, 0, 0, 0], 4),
-    ([255, 255, 255, 255], 32),
+    ([240, 0, 0, 0], 4),
 ];
 
-/// §9's fixed IPv6 ranges: loopback, unique local, link-local, multicast,
-/// and the IPv4-mapped, NAT64 and 6to4 prefixes, which embed IPv4 addresses.
-pub const FIXED_V6: [([u16; 8], u8); 7] = [
+/// §9's fixed IPv6 ranges: the unspecified address and loopback, unique
+/// local, link-local, the deprecated site-local range, multicast, and the
+/// IPv4-mapped, NAT64 (both) and 6to4 prefixes, which embed IPv4 addresses.
+pub const FIXED_V6: [([u16; 8], u8); 10] = [
+    ([0, 0, 0, 0, 0, 0, 0, 0], 128),
     ([0, 0, 0, 0, 0, 0, 0, 1], 128),
     ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
     ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    ([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10),
     ([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
     ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96),
     ([0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96),
+    ([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48),
     ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),
 ];
 
@@ -407,6 +426,71 @@ pub fn short_prefixes(host: &[HostAddress]) -> Vec<HostAddress> {
     host.iter().copied().filter(HostAddress::is_short).collect()
 }
 
+// ------------------------------------------------------------------ routes
+
+/// One destination of the host's routing tables: a network the host reaches
+/// some other way than its default route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRoute {
+    pub net: IpAddr,
+    pub prefix_len: u8,
+}
+
+/// The destinations of `ip -j -4 route show table all` (`v6` false) or
+/// `ip -j -6 route show table all` (`v6` true): every entry with a
+/// destination other than the default route, the `local` table (this host's
+/// own addresses, broadcast addresses) and `throw`, `blackhole` and
+/// `unreachable` entries included. The text is read as strictly as the
+/// address list: not a list of objects, an entry without a destination, a
+/// destination that does not parse or does not fit its family, a prefix out
+/// of range, or more than [`MAX_ROUTES`] entries refuse.
+pub fn parse_ip_route_json(text: &str, v6: bool) -> Result<Vec<HostRoute>, NetRulesError> {
+    if text.len() > MAX_ROUTE_JSON {
+        return Err(odd("the route answer is too large"));
+    }
+    let entries: Vec<Value> =
+        serde_json::from_str(text).map_err(|_| odd("the route answer is not a list"))?;
+    if entries.len() > MAX_ROUTES {
+        return Err(odd("the host has too many routes"));
+    }
+    let bits: u8 = if v6 { 128 } else { 32 };
+    let mut out = Vec::new();
+    for entry in &entries {
+        let dst = entry
+            .as_object()
+            .and_then(|o| o.get("dst"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| odd("a route has no destination"))?;
+        if dst == "default" {
+            continue;
+        }
+        let (addr, len) = match dst.split_once('/') {
+            Some((addr, len)) => (
+                addr,
+                len.parse::<u8>()
+                    .ok()
+                    .filter(|l| *l <= bits && !len.starts_with('+'))
+                    .ok_or_else(|| odd("a route's prefix length is out of range"))?,
+            ),
+            None => (dst, bits),
+        };
+        let net = if v6 {
+            addr.parse::<Ipv6Addr>().map(IpAddr::V6)
+        } else {
+            addr.parse::<Ipv4Addr>().map(IpAddr::V4)
+        }
+        .map_err(|_| odd("a route's destination does not parse"))?;
+        // A /0 is a default route written out.
+        if len > 0 {
+            out.push(HostRoute {
+                net,
+                prefix_len: len,
+            });
+        }
+    }
+    Ok(out)
+}
+
 // -------------------------------------------------------------- deny sets
 
 /// The addresses a session may never reach: §9's ranges and every address of
@@ -438,26 +522,53 @@ fn fixed_v6() -> Ranges {
     )
 }
 
-/// The deny sets for a host with these addresses (§18.6): the fixed ranges
-/// plus each address with its prefix, IPv4 from /16 to /32 and IPv6 from /48
-/// to /128; a shorter prefix counts as the address alone. An empty list, an
-/// unspecified or multicast address, a prefix longer than the family allows,
-/// or more than [`MAX_ADDRESSES`] addresses refuse.
-pub fn deny_sets(host: &[HostAddress]) -> Result<DenySets, NetRulesError> {
+/// The deny sets for a host with these addresses and routes (§18.6): the
+/// fixed ranges, each address with its prefix (IPv4 from /16 to /32, a
+/// shorter prefix counting as the address alone; IPv6 never narrower than
+/// [`HOST_V6_PREFIX`]) and every destination of the host's routing tables
+/// that is not a default route. An empty address list, an unspecified or
+/// multicast address, a prefix longer than the family allows, or more than
+/// [`MAX_ADDRESSES`] addresses or [`MAX_ROUTES`] routes refuse.
+pub fn deny_sets(host: &[HostAddress], routes: &[HostRoute]) -> Result<DenySets, NetRulesError> {
     if host.is_empty() {
         return Err(NetRulesError::Empty);
     }
     if host.len() > MAX_ADDRESSES {
         return Err(odd("the host has too many addresses"));
     }
+    if routes.len() > 2 * MAX_ROUTES {
+        return Err(odd("the host has too many routes"));
+    }
     let mut v4 = fixed_v4().0;
     let mut v6 = fixed_v6().0;
     for (index, h) in host.iter().enumerate() {
         h.check(index)?;
-        let len = if h.is_short() { h.bits() } else { h.prefix_len } as u32;
         match h.addr {
-            IpAddr::V4(a) => v4.push(net_range(u32::from(a) as u128, len, 32)),
-            IpAddr::V6(a) => v6.push(net_range(u128::from(a), len, 128)),
+            IpAddr::V4(a) => {
+                let len = if h.is_short() { 32 } else { h.prefix_len } as u32;
+                v4.push(net_range(u32::from(a) as u128, len, 32));
+            }
+            IpAddr::V6(a) => {
+                // Never narrower than a /56; a prefix between /48 and /56
+                // is already wider.
+                let len = if h.is_short() {
+                    HOST_V6_PREFIX
+                } else {
+                    h.prefix_len.min(HOST_V6_PREFIX)
+                } as u32;
+                v6.push(net_range(u128::from(a), len, 128));
+            }
+        }
+    }
+    for route in routes {
+        match route.net {
+            IpAddr::V4(a) if route.prefix_len <= 32 => {
+                v4.push(net_range(u32::from(a) as u128, route.prefix_len as u32, 32))
+            }
+            IpAddr::V6(a) if route.prefix_len <= 128 => {
+                v6.push(net_range(u128::from(a), route.prefix_len as u32, 128))
+            }
+            _ => return Err(odd("a route's prefix length is out of range")),
         }
     }
     Ok(DenySets {
@@ -916,7 +1027,7 @@ mod tests {
     }
 
     fn sets_of(list: &[HostAddress]) -> DenySets {
-        deny_sets(list).unwrap()
+        deny_sets(list, &[]).unwrap()
     }
 
     #[test]
@@ -948,7 +1059,16 @@ mod tests {
             "::ffff:8.8.8.8",
             "::ffff:127.0.0.1",
             "64:ff9b::808:808",
+            "64:ff9b:1::1",
             "2002:808:808::1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.9",
+            "240.0.0.1",
+            "250.1.2.3",
+            "::",
+            "fec0::1",
+            "febf:ffff::1",
         ] {
             assert!(sets.contains(ip(denied)), "{denied}");
         }
@@ -964,12 +1084,16 @@ mod tests {
             "169.253.255.255",
             "169.255.0.0",
             "223.255.255.255",
-            "240.0.0.1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "192.0.1.1",
             "2606:4700:4700::1111",
             "2620:fe::fe",
             "2001:4860:4860::8888",
             "fbff::1",
             "fe7f::1",
+            "64:ff9b:2::1",
+            "2001:db8:5::1",
         ] {
             assert!(!sets.contains(ip(open)), "{open}");
         }
@@ -998,15 +1122,19 @@ mod tests {
         assert!(!sets.contains(ip("198.51.100.76")));
         assert!(!sets.contains(ip("198.51.100.78")));
         assert!(sets.contains(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")));
-        assert!(!sets.contains(ip("2001:db8:1:3::1")));
-        assert!(sets.contains(ip("2001:db8:ffff::5")));
-        assert!(!sets.contains(ip("2001:db8:ffff::6")));
+        // An IPv6 address denies its whole /56, never a narrower block.
+        assert!(sets.contains(ip("2001:db8:1:3::1")));
+        assert!(sets.contains(ip("2001:db8:1:ff::1")));
+        assert!(!sets.contains(ip("2001:db8:1:100::1")));
+        assert!(sets.contains(ip("2001:db8:ffff::6")));
+        assert!(sets.contains(ip("2001:db8:ffff:ff::6")));
+        assert!(!sets.contains(ip("2001:db8:ffff:100::6")));
         let v4 = sets.v4_elements();
         assert!(v4.contains(&"192.0.2.0/24".to_string()), "{v4:?}");
         assert!(v4.contains(&"198.51.100.77".to_string()), "{v4:?}");
         let v6 = sets.v6_elements();
-        assert!(v6.contains(&"2001:db8:1:2::/64".to_string()), "{v6:?}");
-        assert!(v6.contains(&"2001:db8:ffff::5".to_string()), "{v6:?}");
+        assert!(v6.contains(&"2001:db8:1::/56".to_string()), "{v6:?}");
+        assert!(v6.contains(&"2001:db8:ffff::/56".to_string()), "{v6:?}");
     }
 
     #[test]
@@ -1021,13 +1149,26 @@ mod tests {
                 "/{len}"
             );
         }
-        // IPv6: /47 is shorter than /48, /48 is not.
-        for (len, covers_neighbour) in [(0, false), (47, false), (48, true), (64, true)] {
+        // IPv6: /47 is shorter than /48 and counts as the address's /56; a
+        // /48 keeps its width and a /64 widens to a /56.
+        for (len, covers_neighbour, covers_next_site) in [
+            (0, true, false),
+            (47, true, false),
+            (48, true, true),
+            (56, true, false),
+            (64, true, false),
+            (128, true, false),
+        ] {
             let sets = sets_of(&[host("2001:db8:1:2::10", len)]);
             assert!(sets.contains(ip("2001:db8:1:2::10")), "/{len}");
             assert_eq!(
                 sets.contains(ip("2001:db8:1:2::11")),
                 covers_neighbour,
+                "/{len}"
+            );
+            assert_eq!(
+                sets.contains(ip("2001:db8:1:100::1")),
+                covers_next_site,
                 "/{len}"
             );
         }
@@ -1049,7 +1190,7 @@ mod tests {
         ]);
         let v6 = sets.v6_elements();
         assert_eq!(
-            v6.iter().filter(|e| e.starts_with("2001:db8:1:2")).count(),
+            v6.iter().filter(|e| e.starts_with("2001:db8:1:")).count(),
             1,
             "{v6:?}"
         );
@@ -1074,7 +1215,7 @@ mod tests {
 
     #[test]
     fn an_empty_or_odd_list_refuses() {
-        assert_eq!(deny_sets(&[]), Err(NetRulesError::Empty));
+        assert_eq!(deny_sets(&[], &[]), Err(NetRulesError::Empty));
         assert_eq!(NetRulesError::Empty.code(), "addresses");
         for odd in [
             host("0.0.0.0", 8),
@@ -1084,7 +1225,7 @@ mod tests {
             host("192.0.2.1", 33),
             host("2001:db8::1", 129),
         ] {
-            let error = deny_sets(&[host("192.0.2.1", 24), odd]).unwrap_err();
+            let error = deny_sets(&[host("192.0.2.1", 24), odd], &[]).unwrap_err();
             assert_eq!(error.code(), "addresses", "{odd:?}");
             // The message names the position, never the address.
             assert!(
@@ -1095,7 +1236,7 @@ mod tests {
         let many: Vec<HostAddress> = (0..=MAX_ADDRESSES as u32)
             .map(|i| HostAddress::new(IpAddr::V4(Ipv4Addr::from(0xc000_0200 + i)), 32))
             .collect();
-        assert_eq!(deny_sets(&many).unwrap_err().code(), "addresses");
+        assert_eq!(deny_sets(&many, &[]).unwrap_err().code(), "addresses");
     }
 
     #[test]
@@ -1114,7 +1255,7 @@ mod tests {
             list.iter().filter(|h| h.addr == ip("198.51.100.1")).count(),
             1
         );
-        let sets = deny_sets(&list).unwrap();
+        let sets = deny_sets(&list, &[]).unwrap();
         for denied in [
             "192.0.2.200",
             "169.254.169.254",
@@ -1178,6 +1319,102 @@ mod tests {
     }
 
     #[test]
+    fn every_route_destination_but_the_default_is_denied() {
+        let host_list = [host("192.0.2.10", 24), host("2001:db8:1:2::10", 64)];
+        let routes = sample_routes();
+        // The default routes are not destinations; everything else is.
+        assert!(!routes.iter().any(|r| r.prefix_len == 0));
+        let sets = deny_sets(&host_list, &routes).unwrap();
+        for denied in [
+            // A static route over the LAN gateway, a VPN table's route, and
+            // an IPv6 /48 reached through another router.
+            "198.51.100.77",
+            "203.0.113.100",
+            "2001:db8:77:5::1",
+            // The local table: this host's own addresses and broadcasts.
+            "192.0.2.255",
+            "127.255.255.255",
+        ] {
+            assert!(sets.contains(ip(denied)), "{denied}");
+        }
+        // Without them the same host leaves those open.
+        let plain = deny_sets(&host_list, &[]).unwrap();
+        for open in ["198.51.100.77", "203.0.113.100", "2001:db8:77:5::1"] {
+            assert!(!plain.contains(ip(open)), "{open}");
+        }
+        // The ruleset text carries them.
+        let text = ruleset(&sets);
+        assert!(text.contains("198.51.100.0/24") && text.contains("2001:db8:77::/48"));
+    }
+
+    #[test]
+    fn ip_route_json_is_read_strictly() {
+        let list = parse_ip_route_json(&fixture("ip-route4.json"), false).unwrap();
+        let net = |text: &str, len: u8| HostRoute {
+            net: ip(text),
+            prefix_len: len,
+        };
+        assert!(list.contains(&net("192.0.2.0", 24)));
+        assert!(list.contains(&net("198.51.100.0", 24)));
+        assert!(list.contains(&net("203.0.113.64", 26)));
+        assert!(list.contains(&net("127.0.0.1", 32)), "a bare address");
+        assert!(list.contains(&net("127.255.255.255", 32)));
+        assert_eq!(list.len(), 9, "the default route is left out");
+        let six = parse_ip_route_json(&fixture("ip-route6.json"), true).unwrap();
+        assert!(six.contains(&net("2001:db8:77::", 48)));
+        assert!(six.contains(&net("::1", 128)));
+        assert!(six.contains(&net("ff00::", 8)));
+        assert_eq!(six.len(), 6);
+        // An address-less IPv6 host: an empty list is fine.
+        assert_eq!(parse_ip_route_json("[]", true), Ok(vec![]));
+        for (name, text, v6) in [
+            ("empty text", "", false),
+            ("not JSON", "default via 192.0.2.1", false),
+            ("an object", "{}", false),
+            ("null", "null", false),
+            ("a number as an entry", "[1]", false),
+            ("an entry without dst", r#"[{"dev":"eth0"}]"#, false),
+            ("a dst that is a number", r#"[{"dst":5}]"#, false),
+            ("a bad address", r#"[{"dst":"192.0.2/24"}]"#, false),
+            ("v6 text in v4", r#"[{"dst":"2001:db8::/32"}]"#, false),
+            ("v4 text in v6", r#"[{"dst":"192.0.2.0/24"}]"#, true),
+            ("a prefix too long", r#"[{"dst":"192.0.2.0/33"}]"#, false),
+            (
+                "a v6 prefix too long",
+                r#"[{"dst":"2001:db8::/129"}]"#,
+                true,
+            ),
+            ("a negative prefix", r#"[{"dst":"192.0.2.0/-1"}]"#, false),
+            ("an empty prefix", r#"[{"dst":"192.0.2.0/"}]"#, false),
+            ("a zone", r#"[{"dst":"fe80::1%eth0"}]"#, true),
+            ("a word", r#"[{"dst":"unreachable"}]"#, false),
+        ] {
+            let error = parse_ip_route_json(text, v6).unwrap_err();
+            assert_eq!(error.code(), "addresses", "{name}");
+            assert!(!error.to_string().contains("192.0.2"), "{name}: {error}");
+        }
+        let too_many = format!(
+            "[{}]",
+            vec![r#"{"dst":"192.0.2.0/24"}"#; MAX_ROUTES + 1].join(",")
+        );
+        assert_eq!(
+            parse_ip_route_json(&too_many, false).unwrap_err().code(),
+            "addresses"
+        );
+        let huge = format!("[{}]", " ".repeat(MAX_ROUTE_JSON + 1));
+        assert_eq!(
+            parse_ip_route_json(&huge, false).unwrap_err().code(),
+            "addresses"
+        );
+        // A route's own /0 written out is a default route too.
+        assert_eq!(
+            parse_ip_route_json(r#"[{"dst":"0.0.0.0/0"}]"#, false),
+            Ok(vec![])
+        );
+        assert_eq!(parse_ip_route_json(r#"[{"dst":"::/0"}]"#, true), Ok(vec![]));
+    }
+
+    #[test]
     fn element_text_is_canonical() {
         assert_eq!(fmt_v6_addr(0), "::");
         assert_eq!(fmt_v6_addr(1), "::1");
@@ -1232,17 +1469,22 @@ mod tests {
             "172.16.0.0/12",
             "192.168.0.0/16",
             "169.254.0.0/16",
-            "224.0.0.0/4",
-            "255.255.255.255",
+            // 224.0.0.0/4 and the reserved 240.0.0.0/4 (broadcast included)
+            // are one block; ::/128 and ::1/128 merge; the link-local and
+            // the site-local /10s are neighbours.
+            "224.0.0.0/3",
+            "198.18.0.0/15",
+            "192.0.0.0/24",
             "192.0.2.0/24",
-            "::1",
+            "::/127",
             "fc00::/7",
-            "fe80::/10",
+            "fe80::/9",
             "ff00::/8",
             "::ffff:0:0/96",
             "64:ff9b::/96",
+            "64:ff9b:1::/48",
             "2002::/16",
-            "2001:db8:1:2::/64",
+            "2001:db8:1::/56",
         ] {
             assert!(tokens.contains(&want), "{want} in {value}");
         }
@@ -1256,8 +1498,18 @@ mod tests {
             .all(|b| b.is_ascii_hexdigit() || b".:/ ".contains(&b)));
     }
 
+    fn sample_routes() -> Vec<HostRoute> {
+        let mut routes = parse_ip_route_json(&fixture("ip-route4.json"), false).unwrap();
+        routes.extend(parse_ip_route_json(&fixture("ip-route6.json"), true).unwrap());
+        routes
+    }
+
     fn sample_sets() -> DenySets {
-        deny_sets(&parse_ip_addr_json(&fixture("ip-addr.json")).unwrap()).unwrap()
+        deny_sets(
+            &parse_ip_addr_json(&fixture("ip-addr.json")).unwrap(),
+            &sample_routes(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1457,7 +1709,7 @@ mod tests {
             );
         }
         // A read-back of other sets differs too.
-        let other = deny_sets(&[host("198.51.100.1", 24)]).unwrap();
+        let other = deny_sets(&[host("198.51.100.1", 24)], &[]).unwrap();
         assert!(verify_readback(&other, &readback_for(&sets)).is_err());
     }
 
@@ -1499,10 +1751,10 @@ mod tests {
         ]);
         let add = additions(&before, &after);
         assert_eq!(add.v4_elements(), vec!["198.51.100.0/24"]);
-        assert_eq!(add.v6_elements(), vec!["2001:db8:9::/64"]);
+        assert_eq!(add.v6_elements(), vec!["2001:db8:9::/56"]);
         assert_eq!(
             add.nft_script().unwrap(),
-            "add element inet rast deny4 { 198.51.100.0/24 }\nadd element inet rast deny6 { 2001:db8:9::/64 }\n"
+            "add element inet rast deny4 { 198.51.100.0/24 }\nadd element inet rast deny6 { 2001:db8:9::/56 }\n"
         );
         // Only IPv4 changed: one line.
         let v4_only = sets_of(&[

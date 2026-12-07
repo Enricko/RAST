@@ -2799,7 +2799,7 @@ mod tests {
 
         let line = |extra: &str| {
             format!(
-                r#"{{"op":"session","action":{{"do":"start","app":"browser","package":"rast-browser","version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"kind":"browser",{extra}"audio":true,"locale":"en-US","timezone":"Europe/Berlin","stream":"bin/rast-browser-stream","encoder":{{"device":"cpu","api":"software","element":"x264enc"}}}}}}"#
+                r#"{{"op":"session","action":{{"do":"start","app":"browser","package":"rast-browser","version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"userStamp":1780000000000,"kind":"browser",{extra}"audio":true,"locale":"en-US","timezone":"Europe/Berlin","stream":"bin/rast-browser-stream","encoder":{{"device":"cpu","api":"software","element":"x264enc"}}}}}}"#
             )
         };
         // A value out of range is the helper's own `bad_request`; one that

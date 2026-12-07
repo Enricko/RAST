@@ -3992,8 +3992,8 @@ text. `deny_unknown_fields` and `checked_string!` types throughout.
 ```json
 { "op": "session", "action": { "do": "start",
   "app": "browser", "package": "rast-browser", "version": "0.1.0",
-  "session": "s3f9a0c41d2b7e655", "user": 7, "kind": "browser",
-  "width": 1920, "height": 1080, "scale": 1, "audio": true,
+  "session": "s3f9a0c41d2b7e655", "user": 7, "userStamp": 1780000000000,
+  "kind": "browser", "width": 1920, "height": 1080, "scale": 1, "audio": true,
   "locale": "en-US", "timezone": "Europe/Berlin",
   "stream": "bin/rast-browser-stream",
   "encoder": { "device": "0000:01:00.0", "api": "nvenc", "element": "nvh264enc" } } }
@@ -4004,6 +4004,7 @@ text. `deny_unknown_fields` and `checked_string!` types throughout.
 | `app`, `package`, `version` | `AppId`, `PackageId`, `VersionText`; the version folder exists under RAST's package root and is the one `rast-app-<app>.service` runs |
 | `session` | `s` + 16 lower-case hex; no unit, netns or folder of that name exists |
 | `user` | 1 … 2³¹ − 1 |
+| `userStamp` | the account's `created_at` in ms, 0 … 99 999 999 999 999 (checked type). The browser user's marker comment holds it (`RAST <app> browser of account <id> created <stamp>`), and a root-owned file `accounts/<id>/profile.owner` beside `profile` holds it too; a different stamp for the same account id (the account was deleted and the id reused) refuses with `user_conflict` |
 | `width`, `height`, `scale` | as host API 13 |
 | `locale` | `^[a-z]{2,3}(-[A-Z]{2})?$` |
 | `timezone` | a regular file below `/usr/share/zoneinfo`, walked with `O_NOFOLLOW`, no `..` |
@@ -4041,9 +4042,11 @@ true, "browser": {"name": "Google Chrome", "version": "158.0.8127.36"}}`.
 | `bad_request` | a field failed its check |
 | `exists` | a unit, netns or folder of that session exists |
 | `no_browser`, `no_pasta`, `no_xvfb`, `no_nft` | a requirement is missing |
-| `user_conflict` | a user of that name exists without RAST's marker |
-| `profile_owner` | the profile is a link, has another owner or mode, or a fresh one was not empty |
-| `addresses` | the host's address list is odd or empty |
+| `user_conflict` | a user of that name exists without RAST's marker, or with another `userStamp`; an existing profile has no matching `profile.owner` |
+| `profile_owner` | the profile is a link, has another owner or mode, or a fresh one was not empty; the folder appeared between the look and the `mkdirat` (never adopted); it is not owned by the helper's own uid; the marker file is odd |
+| `addresses` | the host's address list or route list is odd, unreadable or empty |
+| `no_system_uids` | a new browser user is needed and fewer than 100 system uids are free in `SYS_UID_MIN..SYS_UID_MAX` of `/etc/login.defs` (defaults 100..999); the Control Panel shows it as the requirement "Free user ids" (not part of `ready`) |
+| `timeout` | the start passed its total deadline of 80 s (the client waits 100 s); the helper undid everything it made |
 | `netns_failed`, `nft_failed`, `nft_mismatch` | the netns, the ruleset, or its read-back |
 | `uplink_failed` | pasta gave the tap no address within 5 s |
 | `unit_failed` | a unit failed to start, or its socket was missing at the deadline |
@@ -4061,6 +4064,33 @@ asks every 10 s while sessions run and at start. At its own start the
 helper stops every session unit, deletes every session netns and removes
 every session folder (a sweep): no session of an earlier helper can be
 managed any more, so none is left running. Profiles and users stay.
+
+Gate A additions to `status` and `stop`:
+
+- Per session: `addressesApplied` (true only when the address and route
+  lists were read, parsed and, after a change, applied), `downloadsBytes`
+  and `profileBytes` (blocks used, 512 per `st_blocks`; the walk uses no
+  links, no cross-device step, at most 400 000 entries and depth 64, and is
+  cached 60 s per session), and `usageTruncated` when a walk hit its cap.
+  At the top: `disk` (`freeBytes`, `totalBytes` of the data file system) and
+  `leftovers` (session folders a removal could not finish).
+- RAST ends a session with `exited` and detail `addresses` when the rules
+  are not applied, and with `disk` when downloads exceed 4 GiB, the profile
+  exceeds 8 GiB, a walk was truncated, or the data file system has less free
+  than max(2 GiB, 2 %). The constants are `MAX_DOWNLOADS_BYTES`,
+  `MAX_PROFILE_BYTES`, `MIN_FREE_BYTES` and `MIN_FREE_PERCENT` in
+  `sessions/service.rs`. Gate B adds the package-side 4 GiB download cap.
+- RAST's poll runs on every tick. With no session of its own it asks the
+  helper at most every 60 s and stops any session it does not hold. A start
+  that fails with an I/O error or a timeout on RAST's side also asks the
+  helper to stop that session id.
+- `stop` drops the helper's record once the units are stopped and the netns
+  is deleted. Folders that would not go are reported as `leftovers` (and
+  `"foldersLeft": true` in the stop answer) and retried on later status
+  calls and by the sweep. A netns that stays keeps the record and the stop
+  can be tried again. Removal works on raw bytes with an explicit stack (no
+  depth limit; 200 000 entries per call, the rest waits for the next retry),
+  with `NO_SYMLINKS|NO_XDEV`.
 
 #### Administrator routes (the RAST page)
 
@@ -4243,7 +4273,13 @@ the helper:
   mode 0700. When it is absent, `mkdirat` 0700, open it with `O_NOFOLLOW`,
   check it is empty, `fchown` the descriptor. It never changes an existing
   tree and never follows a link;
-- refuses everything else with `profile_owner`.
+- refuses everything else with `profile_owner`. A folder that `mkdirat`
+  reports as already there, though the earlier look did not see it, is
+  never adopted. After opening, the descriptor's owner must be the helper's
+  own uid before the empty check and the `fchown`;
+- the root-owned file `accounts/<id>/profile.owner` beside `profile` holds
+  the account's `userStamp`; an existing profile needs a matching file
+  (`user_conflict` otherwise), and the file is written with the new profile.
 
 The package owns the parent folders and could move them between the
 helper's walk and systemd's bind, so the browser program checks again
@@ -4269,11 +4305,23 @@ host (`ip -j addr`, parsed in `netrules.rs`):
   `255.255.255.255`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, plus the
   IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4
   (`2002::/16`) prefixes, which embed IPv4 addresses.
+- Gate A widened the ranges: `198.18.0.0/15`, `240.0.0.0/4`,
+  `192.0.0.0/24`, `fec0::/10`, `64:ff9b:1::/48` and `::/128` join the fixed
+  set (`255.255.255.255` lies inside `240.0.0.0/4`).
 - Every host address with its on-link prefix: IPv4 prefixes from /16 to
-  /32, IPv6 from /48 to /128. A shorter prefix counts as the address alone
-  and the start logs a warning.
-- Fail closed: an empty list, an address the parser finds odd, or `ip`
-  failing refuses the start (`addresses`).
+  /32, IPv6 from /56 to /128 (a longer on-link prefix than /56 is widened
+  to /56). A shorter prefix counts as the address alone and the start logs
+  a warning.
+- Every route of the host: `ip -j -4 route show table all` and `ip -j -6
+  route show table all` (without a family flag `ip` lists IPv4 only), parsed
+  strictly (a list of objects with a destination in its family, at most
+  4096 routes, 4 MiB). Every destination except the default route, the
+  local and VPN tables included, is denied; IPv6 host routes widen to /56.
+  An IPv6 read failing is tolerated only on a host with no IPv6 address.
+- Fail closed: an empty list, an address or route the parser finds odd, or
+  `ip` failing refuses the start (`addresses`). While sessions run the
+  status call reports `addressesApplied: false` when the list cannot be
+  read, parsed or applied, and RAST ends the session (`addresses`).
 - Addresses that change while sessions run: the 10 s status call compares
   the list, adds new entries to each session's sets (`nft add element`) and
   to the units' `IPAddressDeny` (`systemctl set-property --runtime`);
@@ -4409,7 +4457,9 @@ and these properties; every value comes from the helper's own checks.
 -p BindPaths=<rs>/x11:/tmp/.X11-unix <rs>/audio:/run/session/audio <rs>/cdp:/run/session/cdp <rs>/private:/run/session/private
 -p BindPaths=<profile>:/run/session/profile <ds>/downloads:/run/session/downloads
 -p BindReadOnlyPaths=<ds>/uploads:/run/session/uploads
--p InaccessiblePaths=-<data_dir> -<storage roots> -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard
+-p NoExecPaths=/run/session/downloads /run/session/uploads
+-p InaccessiblePaths=-<data_dir> -<storage roots> -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec
+-p TemporaryFileSystem=/dev/shm:mode=1777,size=512M
 -p UMask=0027 -p LimitCORE=0
 -p MemoryHigh=1536M -p MemoryMax=2G -p TasksMax=1024 -p CPUWeight=50
 -p Environment=HOME=/run/session/profile/home LANG=C.UTF-8 TZ=<timezone> XDG_RUNTIME_DIR=/run/session/private
@@ -4448,6 +4498,7 @@ and these properties; every value comes from the helper's own checks.
 -p BindReadOnlyPaths=<the package's version folder>:/run/session/package
 -p BindReadOnlyPaths=<RAST's NVIDIA folder, when the lease uses it>
 -p InaccessiblePaths=-<data_dir> -<storage roots> -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard
+-p TemporaryFileSystem=/dev/shm:mode=1777,size=512M
 -p UMask=0007 -p LimitCORE=0
 -p MemoryHigh=1536M -p MemoryMax=2G -p TasksMax=512 -p CPUWeight=100
 -p Environment=GST_PLUGIN_SYSTEM_PATH_1_0=<the system plugin folder> GST_PLUGIN_PATH_1_0= GST_REGISTRY_1_0=/tmp/gst-registry.bin
@@ -4541,10 +4592,26 @@ numbers and checked locales only.
 | `RestoreOnStartup` | 1 | tabs come back after a stop |
 | `PrintingEnabled` | false | — |
 | `WebRtcIPHandling` | `default_public_interface_only` | pasta copies the host's addresses into the netns |
-| `DefaultNotificationsSetting`, `DefaultGeolocationSetting`, `DefaultSensorsSetting`, `DefaultSerialGuardSetting`, `DefaultWebUsbGuardSetting`, `DefaultWebHidGuardSetting`, `DefaultWebBluetoothGuardSetting`, `DefaultFileSystemWriteGuardSetting` | 2 | §8: denied until the window asks per site (after the MVP) |
+| `DefaultNotificationsSetting`, `DefaultGeolocationSetting`, `DefaultSensorsSetting`, `DefaultSerialGuardSetting`, `DefaultWebUsbGuardSetting`, `DefaultWebHidGuardSetting`, `DefaultWebBluetoothGuardSetting`, `DefaultFileSystemReadGuardSetting`, `DefaultFileSystemWriteGuardSetting` | 2 | §8: denied until the window asks per site (after the MVP) |
 | `AudioCaptureAllowed`, `VideoCaptureAllowed` | false | the server has no microphone or camera for the person |
-| `AllowFileSelectionDialogs` | true, with every chooser intercepted over CDP | §14: the spike's `false` may stop `fileChooserOpened`; task 23 confirms |
+| `AllowFileSelectionDialogs` | true, with every chooser intercepted over CDP | §14: the spike's `false` may stop `fileChooserOpened`; task 23 confirms. Until then a dialog that is not intercepted lists the unit's own file system (the sensitive paths are inaccessible to it, see §18.7); task 23 checks the interception and decides whether to turn the policy off |
+| `ExternalProtocolDialogShowAlwaysOpenCheckbox` | false | no "always open" choice for external protocols |
+| `AutoLaunchProtocolsFromOrigins` | `[]` | no origin launches an external program by itself |
 | `MetricsReportingEnabled`, `BackgroundModeEnabled`, `DefaultBrowserSettingEnabled` | false | — |
+
+**Flags.** The fixed list holds no flag of `FORBIDDEN_FLAGS`; gate A grew the
+list to 29 (`--no-sandbox` and friends plus `--renderer-cmd-prefix`,
+`--utility-cmd-prefix`, `--gpu-launcher`, `--browser-subprocess-path`,
+`--disable-features`, `--js-flags`, `--disable-site-isolation-trials`,
+`--in-process-gpu`, `--load-extension`, `--proxy-server`,
+`--host-resolver-rules`, `--remote-allow-origins`,
+`--allow-file-access-from-files`,
+`--unsafely-treat-insecure-origin-as-secure`). A flag matches by prefix, so
+`--x=value` and longer names count. The sandbox watch names a process by
+pid and start time (`/proc/<pid>/stat`, field 22), so a reused pid is a new
+process, and `verified` is set only by a renderer in its own user namespace
+with more `Seccomp_filters` than the program (where the kernel prints the
+count); a GPU process alone never sets it.
 
 Chrome draws in software because the unit has no GPU node, the measured
 d1 setup (§1); the policy leaves hardware acceleration at its default.
@@ -4885,6 +4952,23 @@ Also for the reviewer:
   10 minutes; 4 open uploads per app, 8 MiB per chunk; CDP messages 16 MiB;
   clipboard 1 MiB; cursor images 128 × 128; downloads 4 GiB; uploads 2 GiB
   per chooser.
+- Known limits (gate A, recorded not fixed):
+  - One pasta uid serves every session's net unit; a session's own netns
+    keeps them apart, but a compromised pasta of one session shares its uid
+    with the others (I3).
+  - Upload routes check `acting_user` as the existing `/v1/files` routes
+    do (I6).
+  - `/dev/shm` of the stream unit is private now, but the profile and
+    the rest of the browser unit's own writable paths are not `NoExec`
+    (I8, remaining paths).
+  - The 4 GiB / 8 GiB / free-space limits are RAST's: the helper measures
+    at most every 60 s per session, so a session can pass a limit for up to
+    a minute. A tree too big to measure (400 000 entries or depth 64) counts
+    as over the limit.
+  - The `profile.owner` marker lives in the account folder the package
+    owns; it is root-owned and the helper checks owner and size, but the
+    package user can remove or replace the folder around it, which the
+    helper then refuses.
 - No new crate, port, `rast.toml` key or table in RAST. The package adds
   `gstreamer-rs` and `x11rb` (third-party notices regenerated).
 

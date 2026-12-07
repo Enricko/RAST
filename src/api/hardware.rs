@@ -625,6 +625,12 @@ async fn set_grant(
         .hardware
         .leases()
         .end_app_device(&app.app_id, &key, EndReason::Revoked);
+    // The sessions that held those leases end now, under the administrator's
+    // name (the sessions task would end them `revoked` under the account's).
+    state
+        .sessions
+        .end_for_leases(&ended, SessionEnd::Revoked, Some(&admin.0))
+        .await;
     if removed || !ended.is_empty() {
         let mut detail = state.hardware.device_label(&key).await;
         if !ended.is_empty() {

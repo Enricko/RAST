@@ -377,7 +377,7 @@ test("parsing the sessions answer reads sessions, limits and every requirement",
   assert.equal(parsed.revision, 12);
   assert.deepEqual(parsed.limits, { perServer: 4, running: 1 });
   assert.equal(parsed.sessions[0].user.displayName, "Maya");
-  assert.deepEqual(parsed.requirements.rows.map((r) => r.key), ["browser", "network", "display", "media", "audio"]);
+  assert.deepEqual(parsed.requirements.rows.map((r) => r.key), ["browser", "network", "display", "media", "audio", "users"]);
   assert.equal(parsed.requirements.rows[1].need, "pasta");
   assert.equal(parsed.requirements.helper, "ok");
   const empty = parseSessions(null);
@@ -387,6 +387,11 @@ test("parsing the sessions answer reads sessions, limits and every requirement",
   assert.equal(parseSessions({ sessions: [{}, 3, null] }).sessions.length, 0);
   const ready = parseSessions({ requirements: { helper: "ok", browser: { state: "ok", name: "Google Chrome", version: "158.0.8127.36" } } });
   assert.equal(requirementState(ready.requirements.rows[0]), "Ready · Google Chrome 158");
+  const crowded = parseSessions({ requirements: { helper: "ok", users: { state: "missing", message: "Too few system user ids are free" } } });
+  const users = crowded.requirements.rows.find((r) => r.key === "users")!;
+  assert.equal(requirementState(users), "Too few free");
+  assert.equal(users.message, "Too few system user ids are free");
+  assert.equal(REQUIREMENT_WORDS.users.label, "Free user ids");
 });
 
 test("a session row says account, browser, encoder, size, sound and how long it ran", () => {
@@ -445,6 +450,8 @@ test("a page to get software is kept only for Google Chrome's download page over
   const manual = (url: unknown) =>
     parseReport({ install: [{ for: "sessions", need: "chromium", label: "Chromium", package: null, needs: ["chromium"], manual: { name: "Google Chrome", url } }] }).sessionManual[0].manual;
   assert.equal(manual("https://www.google.com/chrome/")?.url, "https://www.google.com/chrome/");
+  assert.equal(manual("https://www.google.com/chrome")?.url, "https://www.google.com/chrome");
+  assert.equal(manual("https://www.google.com/chrome/thank-you.html")?.url, "https://www.google.com/chrome/thank-you.html");
   for (const bad of [
     "http://www.google.com/chrome/",
     "https://www.google.com/search?q=x",
@@ -454,6 +461,10 @@ test("a page to get software is kept only for Google Chrome's download page over
     "https://www.google.com:8443/chrome/",
     "javascript:alert(1)",
     "https://evil.example/chrome/",
+    // Only /chrome and what is below it: not a longer name or a look-alike.
+    "https://www.google.com/chromeevil",
+    "https://www.google.com/chrome-os/",
+    "https://www.google.com/chrome.html",
     "",
     null,
   ]) {

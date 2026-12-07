@@ -767,6 +767,41 @@ impl From<AccountId> for u32 {
     }
 }
 
+/// An account's creation stamp in milliseconds: at most 14 digits (it ends
+/// up in a user's marker comment and in a profile's owner marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct UserStamp(u64);
+
+impl UserStamp {
+    /// The largest stamp: 14 digits.
+    pub const MAX: u64 = 99_999_999_999_999;
+
+    pub fn new(value: u64) -> Result<Self, String> {
+        if value <= Self::MAX {
+            Ok(Self(value))
+        } else {
+            Err("the account's stamp has at most 14 digits".into())
+        }
+    }
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for UserStamp {
+    type Error = String;
+    fn try_from(value: u64) -> Result<Self, String> {
+        Self::new(value)
+    }
+}
+
+impl From<UserStamp> for u64 {
+    fn from(value: UserStamp) -> u64 {
+        value.0
+    }
+}
+
 /// Chrome's device scale factor: exactly 1, 1.25, 1.5 or 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
@@ -863,6 +898,12 @@ pub enum SessionAction {
         version: VersionText,
         session: SessionId,
         user: AccountId,
+        /// The account's `created_at` (milliseconds): the browser user's
+        /// marker comment and the profile's owner marker carry it, so a
+        /// deleted account's user and profile never serve a new account that
+        /// got the same id.
+        #[serde(rename = "userStamp")]
+        user_stamp: UserStamp,
         kind: SessionKind,
         width: u32,
         height: u32,
@@ -1972,7 +2013,7 @@ mod tests {
 
     fn session_start(patch: impl Fn(&str) -> String) -> String {
         patch(
-            r#"{"op":"session","action":{"do":"start","app":"browser","package":"rast-browser","version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"kind":"browser","width":1920,"height":1080,"scale":1.25,"audio":true,"locale":"en-US","timezone":"Europe/Berlin","stream":"bin/rast-browser-stream","encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}}}"#,
+            r#"{"op":"session","action":{"do":"start","app":"browser","package":"rast-browser","version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"userStamp":1780000000000,"kind":"browser","width":1920,"height":1080,"scale":1.25,"audio":true,"locale":"en-US","timezone":"Europe/Berlin","stream":"bin/rast-browser-stream","encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}}}"#,
         )
     }
 
@@ -1999,6 +2040,12 @@ mod tests {
             ("browser", "s3f9a0c41d2b7e655", 7, "bin/rast-browser-stream")
         );
         assert_eq!(f64::from(*scale), 1.25);
+        assert!(matches!(
+            &good,
+            Request::Session {
+                action: SessionAction::Start { user_stamp, .. }
+            } if user_stamp.get() == 1_780_000_000_000
+        ));
         assert_eq!(
             (encoder.device.as_str(), encoder.api, encoder.element),
             ("0000:01:00.0", EncoderApi::Nvenc, EncoderElement::Nvh264enc)
@@ -2013,7 +2060,7 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Request>(other).is_ok(), "{other}");
         }
-        let swaps: [(&str, &str); 22] = [
+        let swaps: [(&str, &str); 25] = [
             // Ids and names that are no ids.
             (
                 r#""session":"s3f9a0c41d2b7e655""#,
@@ -2031,6 +2078,12 @@ mod tests {
             (r#""user":7"#, r#""user":0"#),
             (r#""user":7"#, r#""user":2147483648"#),
             (r#""user":7"#, r#""user":-1"#),
+            (r#""userStamp":1780000000000"#, r#""userStamp":-1"#),
+            (
+                r#""userStamp":1780000000000"#,
+                r#""userStamp":100000000000000"#,
+            ),
+            (r#""userStamp":1780000000000"#, r#""userStamp":"17800""#),
             (r#""kind":"browser""#, r#""kind":"terminal""#),
             // The scale is one of four.
             (r#""scale":1.25"#, r#""scale":3"#),
@@ -2087,6 +2140,7 @@ mod tests {
                 )
             }),
             session_start(|s| s.replace(r#""audio":true,"#, "")),
+            session_start(|s| s.replace(r#""userStamp":1780000000000,"#, "")),
             session_start(|s| s.replace(r#""encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}"#, r#""encoder":{"api":"nvenc"}"#)),
             r#"{"op":"session","action":{"do":"stop","app":"browser","session":"s3f9a0c41d2b7e655","force":true}}"#.to_string(),
             r#"{"op":"session","action":{"do":"status","app":"browser"}}"#.to_string(),

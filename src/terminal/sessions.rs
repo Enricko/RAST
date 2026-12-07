@@ -22,11 +22,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     net::IpAddr,
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd, RawFd},
         unix::{fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -57,7 +57,7 @@ use crate::{
     },
     sessions::{
         chrome::{self, Browser, BrowserKind, FlagInput},
-        netrules::{self, DenySets, HostAddress, NetRulesError},
+        netrules::{self, DenySets, HostAddress, HostRoute, NetRulesError},
     },
 };
 
@@ -87,8 +87,30 @@ const NO_HOME: &str = "/nonexistent";
 const NET_COMMENT: &str = "RAST session network";
 /// The most output kept of the end-reason file the browser program writes.
 const END_REASON_CAP: usize = 32;
-/// Deepest folder a removal enters.
-const MAX_DEPTH: usize = 16;
+/// The most entries one removal of a folder tree deletes; the rest waits for
+/// the next retry (status calls and the sweep). Bounds the time of one pass.
+const MAX_REMOVE_ENTRIES: usize = 200_000;
+/// The most folders a removal or a measurement holds open at once. A deeper
+/// tree is walked in several passes (the oldest descriptors are let go).
+const MAX_OPEN_DIRS: usize = 64;
+/// The most entries one measurement of a tree counts. A bigger tree reports
+/// what it counted and `truncated`: RAST ends the session (a profile or a
+/// downloads folder of that many files is not a browser's).
+const MAX_MEASURE_ENTRIES: usize = 400_000;
+/// A session's folders are measured at most this often; `status` answers
+/// from the last measurement in between.
+const USAGE_TTL: Duration = Duration::from_secs(60);
+/// A new browser user needs at least this many free system uids in
+/// `SYS_UID_MIN..=SYS_UID_MAX` of `/etc/login.defs`.
+pub const MIN_FREE_SYSTEM_UIDS: u32 = 100;
+/// `SYS_UID_MIN` and `SYS_UID_MAX` when `login.defs` does not say.
+const DEFAULT_SYS_UIDS: (u32, u32) = (100, 999);
+/// The most of `/etc/passwd` and `/etc/login.defs` read.
+const ACCOUNT_FILE_CAP: u64 = 4 << 20;
+/// The most of a profile's owner marker read.
+const MARKER_CAP: u64 = 64;
+/// The owner marker beside a profile: the account's creation stamp.
+pub const PROFILE_MARKER: &str = "profile.owner";
 /// Quick programs (`ip`, `nft`, `systemctl show`) get this long.
 const QUERY_WAIT: Duration = Duration::from_secs(10);
 /// The longest `/proc/meminfo` read.
@@ -109,6 +131,9 @@ pub struct Timing {
     pub run: Duration,
     /// `systemctl stop` of one unit.
     pub stop: Duration,
+    /// The whole of a start. Past it the start is undone and refused with
+    /// `timeout`; it ends before the client's own wait (100 s) does.
+    pub deadline: Duration,
 }
 
 impl Default for Timing {
@@ -120,6 +145,7 @@ impl Default for Timing {
             poll: Duration::from_millis(100),
             run: Duration::from_secs(30),
             stop: Duration::from_secs(20),
+            deadline: Duration::from_secs(80),
         }
     }
 }
@@ -209,9 +235,11 @@ pub fn stream_user_name(app: &str, slot: u32) -> String {
     )
 }
 
-/// The marker comment that carries the whole identity of a browser user.
-pub fn browser_comment(app: &str, account: u32) -> String {
-    format!("RAST {app} browser of account {account}")
+/// The marker comment that carries the whole identity of a browser user: the
+/// app, the account and the account's creation stamp (milliseconds), so a
+/// user left from a deleted account never serves a new one with the same id.
+pub fn browser_comment(app: &str, account: u32, stamp: u64) -> String {
+    format!("RAST {app} browser of account {account} created {stamp}")
 }
 
 /// The marker comment of a stream slot's user.
@@ -228,6 +256,8 @@ fn run_head(session: &str, role: Role) -> Vec<String> {
         "--quiet".into(),
         "--collect".into(),
         format!("--unit={}", unit_stem(session, role)),
+        // No `%` or `$` of a path or a value is expanded by systemd-run.
+        "--expand-environment=no".into(),
     ]
 }
 
@@ -325,16 +355,25 @@ fn shown(path: &Path) -> String {
 
 /// The folders no session unit sees: RAST's data and storage and the known
 /// secret folders of a server.
-fn inaccessible(data_dir: &Path, storage_dir: &Path) -> String {
+fn inaccessible(data_dir: &Path, storage_dir: &Path, more: &str) -> String {
     format!(
-        "InaccessiblePaths=-{} -{} -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard",
+        "InaccessiblePaths=-{} -{} -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard{more}",
         shown(data_dir),
         shown(storage_dir)
     )
 }
 
+/// What only the browser unit loses on top of [`inaccessible`]: the paths a
+/// file dialog or a download handler could lead to something that runs or
+/// reconfigures the host (the dialogs list the unit's file system, §18.8).
+const BROWSER_INACCESSIBLE: &str = " -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec";
+
 const ALLOW_LISTED_RUN: &str =
     "TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755";
+
+/// `/dev/shm` of the browser and stream units: its own, small tmpfs (a
+/// `PrivateDevices=` unit still shares the host's).
+const PRIVATE_SHM: &str = "TemporaryFileSystem=/dev/shm:mode=1777,size=512M";
 
 /// The browser unit of §18.7: RAST's own program as the account's browser
 /// user, in the session's network namespace.
@@ -384,6 +423,7 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK".into(),
         format!("IPAddressDeny={}", unit.deny),
         ALLOW_LISTED_RUN.into(),
+        PRIVATE_SHM.into(),
         format!("TemporaryFileSystem={}:ro", cand.etc_folder),
         fonts,
         format!(
@@ -416,7 +456,10 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
             "BindReadOnlyPaths={}:/run/session/uploads",
             shown(&ds.join("uploads"))
         ),
-        inaccessible(unit.data_dir, unit.storage_dir),
+        // Nothing a download or an upload holds runs (the profile and
+        // /dev/shm stay as they are, §18.14).
+        "NoExecPaths=/run/session/downloads /run/session/uploads".into(),
+        inaccessible(unit.data_dir, unit.storage_dir, BROWSER_INACCESSIBLE),
         "UMask=0027".into(),
         "LimitCORE=0".into(),
         "MemoryHigh=1536M".into(),
@@ -522,6 +565,7 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
     properties.push(format!("IPAddressDeny={}", unit.deny));
     properties.push("SocketBindDeny=ipv4:tcp ipv6:tcp".into());
     properties.push(ALLOW_LISTED_RUN.into());
+    properties.push(PRIVATE_SHM.into());
     properties.push(format!(
         "BindReadOnlyPaths={}:/run/session/session.json {}:/run/session/x11 {}:/run/session/audio",
         shown(&rs.join("config").join("session.json")),
@@ -539,7 +583,7 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
     if let Some(dir) = unit.nvidia_dir {
         properties.push(format!("BindReadOnlyPaths={dir}"));
     }
-    properties.push(inaccessible(unit.data_dir, unit.storage_dir));
+    properties.push(inaccessible(unit.data_dir, unit.storage_dir, ""));
     properties.extend(
         [
             "UMask=0007",
@@ -704,11 +748,65 @@ struct Record {
     sets: Option<DenySets>,
     /// The host's addresses the stream unit denies alone.
     hosts: BTreeSet<IpAddr>,
+    /// The last measurement of the session's folders.
+    usage: Option<Usage>,
+}
+
+/// What a session's downloads and its account's profile take on disk.
+#[derive(Debug, Clone, Copy)]
+struct Usage {
+    at: Instant,
+    downloads: u64,
+    profile: u64,
+    /// A tree was bigger than the walk goes (entries or depth): the numbers
+    /// are what was counted.
+    truncated: bool,
 }
 
 #[derive(Debug, Default)]
 struct State {
     records: BTreeMap<String, Record>,
+    /// Sessions that are gone but whose folders would not be removed: `(app,
+    /// session)`. The status and the sweep try again.
+    leftovers: BTreeSet<(String, String)>,
+}
+
+/// The time a start has left (`Timing::deadline`).
+struct Clock {
+    end: Instant,
+}
+
+impl Clock {
+    fn new(total: Duration) -> Self {
+        Self {
+            end: Instant::now() + total,
+        }
+    }
+
+    fn left(&self) -> Duration {
+        self.end.saturating_duration_since(Instant::now())
+    }
+
+    /// `wait`, or what is left of the start when that is less.
+    fn cap(&self, wait: Duration) -> Duration {
+        wait.min(self.left())
+    }
+
+    fn expired(&self) -> bool {
+        self.left().is_zero()
+    }
+
+    fn check(&self) -> Result<(), Refusal> {
+        if self.expired() {
+            Err(timed_out())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn timed_out() -> Refusal {
+    refusal("timeout", "the start took too long and was undone")
 }
 
 /// A slot in the table while a start runs; it leaves the table again unless
@@ -751,6 +849,8 @@ struct StartArgs<'a> {
     version: &'a super::VersionText,
     session: &'a str,
     user: u32,
+    /// The account's creation stamp (milliseconds).
+    stamp: u64,
     width: u32,
     height: u32,
     scale: chrome::Scale,
@@ -769,6 +869,9 @@ struct Leased {
     plugin_dir: Option<String>,
 }
 
+#[cfg(test)]
+type RaceHook = Box<dyn Fn(&Path) + Send + Sync>;
+
 /// The session side of a helper: users, folders, namespace and units, from
 /// its own settings.
 pub struct Sessions {
@@ -785,6 +888,10 @@ pub struct Sessions {
     /// ten seconds (the package manager's queries are not free). A start
     /// always looks again.
     browser: Mutex<Option<(Instant, Result<Browser, chrome::DiscoverError>)>>,
+    /// Runs between a profile's `fstatat` and its `mkdirat` (tests make the
+    /// folder appear there).
+    #[cfg(test)]
+    profile_race: Mutex<Option<RaceHook>>,
 }
 
 /// How long a status trusts the last browser discovery.
@@ -850,6 +957,8 @@ impl Sessions {
             users: Mutex::new(()),
             state: Mutex::new(State::default()),
             browser: Mutex::new(None),
+            #[cfg(test)]
+            profile_race: Mutex::new(None),
         })
     }
 
@@ -902,6 +1011,7 @@ impl Sessions {
                 version,
                 session,
                 user,
+                user_stamp,
                 kind: _,
                 width,
                 height,
@@ -917,6 +1027,7 @@ impl Sessions {
                 version: &version,
                 session: session.as_str(),
                 user: user.get(),
+                stamp: user_stamp.get(),
                 width,
                 height,
                 scale: scale.get(),
@@ -1086,8 +1197,24 @@ impl Sessions {
         );
         let ok = |v: &Value| v["state"] == "ok";
         let ready = [&browser, &nft, &pasta, &xvfb, &ip].into_iter().all(ok);
+        // Not part of `ready`: it only stops a browser user nobody has had
+        // yet, so the accounts that have one keep their sessions.
+        let system_uids = match self.free_system_uids() {
+            Ok(free) if free >= MIN_FREE_SYSTEM_UIDS => {
+                json!({"state": "ok", "free": free, "needed": MIN_FREE_SYSTEM_UIDS})
+            }
+            Ok(free) => json!({
+                "state": "missing",
+                "code": "no_system_uids",
+                "message": "too few system user ids are free for a new browser user",
+                "free": free,
+                "needed": MIN_FREE_SYSTEM_UIDS,
+            }),
+            Err(why) => json!({"state": "missing", "code": "no_system_uids", "message": why}),
+        };
         json!({
             "ready": ready,
+            "systemUids": system_uids,
             "browser": browser,
             "pasta": pasta,
             "xvfb": xvfb,
@@ -1312,6 +1439,50 @@ impl Sessions {
         Ok(account)
     }
 
+    /// The free system uids: the size of `SYS_UID_MIN..=SYS_UID_MAX` of
+    /// `<root>/etc/login.defs` (100 and 999 when it does not say) less the
+    /// uids `<root>/etc/passwd` uses in that range.
+    fn free_system_uids(&self) -> Result<u32, String> {
+        let read = |rel: &str| {
+            crate::hardware::detect::read_text(&self.settings.root.join(rel), ACCOUNT_FILE_CAP)
+        };
+        let defs = read("etc/login.defs").unwrap_or_default();
+        let value = |key: &str| {
+            defs.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next()? == key).then(|| words.next()?.parse::<u32>().ok())?
+            })
+        };
+        let (min, max) = (
+            value("SYS_UID_MIN").unwrap_or(DEFAULT_SYS_UIDS.0),
+            value("SYS_UID_MAX").unwrap_or(DEFAULT_SYS_UIDS.1),
+        );
+        if min == 0 || min > max {
+            return Err("login.defs gives no usable system uid range".into());
+        }
+        let passwd = read("etc/passwd").ok_or("the account list cannot be read")?;
+        let used: BTreeSet<u32> = passwd
+            .lines()
+            .filter_map(|line| line.split(':').nth(2)?.parse::<u32>().ok())
+            .filter(|uid| (min..=max).contains(uid))
+            .collect();
+        Ok((max - min + 1).saturating_sub(used.len() as u32))
+    }
+
+    /// A new browser user needs [`MIN_FREE_SYSTEM_UIDS`] free system uids.
+    fn check_system_uids(&self) -> Result<(), Refusal> {
+        match self.free_system_uids() {
+            Ok(free) if free >= MIN_FREE_SYSTEM_UIDS => Ok(()),
+            Ok(free) => Err(refusal(
+                "no_system_uids",
+                format!(
+                    "only {free} system user ids are free; a new browser user needs {MIN_FREE_SYSTEM_UIDS}"
+                ),
+            )),
+            Err(why) => Err(refusal("no_system_uids", why)),
+        }
+    }
+
     // ---------------------------------------------------------- the table
 
     fn reserve(&self, app: &str, session: &str, user: u32) -> Result<Reservation<'_>, Refusal> {
@@ -1364,6 +1535,7 @@ impl Sessions {
                 started_at: now_ms(),
                 sets: None,
                 hosts: BTreeSet::new(),
+                usage: None,
             },
         );
         Ok(Reservation {
@@ -1416,7 +1588,8 @@ impl Sessions {
             ));
         }
         let mut made = Made::default();
-        match self.begin(a, &version_dir, &leased, &mut made) {
+        let clock = Clock::new(self.settings.timing.deadline);
+        match self.begin(a, &version_dir, &leased, &mut made, &clock) {
             Ok((answer, sets, hosts)) => {
                 let mut state = self.lock();
                 if let Some(record) = state.records.get_mut(session) {
@@ -1432,6 +1605,13 @@ impl Sessions {
                 Ok(answer)
             }
             Err(error) => {
+                // A start that ran out of time says so, whichever wait it
+                // was in.
+                let error = if clock.expired() && error.code != "timeout" {
+                    timed_out()
+                } else {
+                    error
+                };
                 self.undo(app, session, &made);
                 tracing::info!(
                     app,
@@ -1451,11 +1631,15 @@ impl Sessions {
         version_dir: &Path,
         leased: &Leased,
         made: &mut Made,
+        clock: &Clock,
     ) -> Result<(Value, DenySets, BTreeSet<IpAddr>), Refusal> {
         let (app, session) = (a.app, a.session);
         let timing = self.settings.timing;
+        // Every program waits at most what is left of the start.
+        let run = |argv: &[String]| self.exec(argv, clock.cap(timing.run));
         // 1. Requirements.
         let ready = self.require()?;
+        clock.check()?;
         let rast = (self.settings.own)().map_err(|e| refusal("failed", e))?;
         if !safe_path(&rast) {
             return Err(refusal(
@@ -1466,25 +1650,31 @@ impl Sessions {
         // 2. Users.
         let slot = self.slot_of(session);
         let package = self.package_user(app)?;
-        let browser_user = self.ensure_user(
-            &browser_user_name(app, a.user),
-            &browser_comment(app, a.user),
-        )?;
+        let browser_name = browser_user_name(app, a.user);
+        if self.host.account(&browser_name).is_none() {
+            // A new browser user takes one of the system uids.
+            self.check_system_uids()?;
+        }
+        let browser_user =
+            self.ensure_user(&browser_name, &browser_comment(app, a.user, a.stamp))?;
+        clock.check()?;
         let stream_user =
             self.ensure_user(&stream_user_name(app, slot), &stream_comment(app, slot))?;
         self.ensure_user(netrules::PASTA_USER, NET_COMMENT)?;
+        clock.check()?;
         // 3. Folders.
         let folders =
             self.make_folders(app, session, &package, &browser_user, &stream_user, made)?;
         // 4. The profile.
-        let profile = self.profile(app, a.user, &package, &browser_user)?;
+        let profile = self.profile(app, a.user, a.stamp, &package, &browser_user)?;
         let paths = Paths {
             rs: folders.rs.clone(),
             ds: folders.ds.clone(),
             profile,
         };
-        // 5. The host's addresses and the deny sets.
-        let host = self.host_addresses(&ready.ip)?;
+        // 5. The host's addresses and routes, and the deny sets.
+        clock.check()?;
+        let (host, routes) = self.host_net(&ready.ip)?;
         let short = netrules::short_prefixes(&host).len();
         if short > 0 {
             tracing::warn!(
@@ -1493,14 +1683,12 @@ impl Sessions {
                 "host addresses with a prefix shorter than trusted count alone"
             );
         }
-        let sets = netrules::deny_sets(&host).map_err(net_refusal)?;
+        let sets = netrules::deny_sets(&host, &routes).map_err(net_refusal)?;
         let hosts = host_set(&host);
         // 6. The namespace and its ruleset.
+        clock.check()?;
         let ns = netns_name(session);
-        let added = self.exec(
-            &[ready.ip.clone(), "netns".into(), "add".into(), ns.clone()],
-            timing.run,
-        );
+        let added = run(&[ready.ip.clone(), "netns".into(), "add".into(), ns.clone()]);
         if !added.ok() {
             return Err(refusal(
                 "netns_failed",
@@ -1508,18 +1696,15 @@ impl Sessions {
             ));
         }
         made.netns = true;
-        let lo = self.exec(
-            &[
-                ready.ip.clone(),
-                "-n".into(),
-                ns.clone(),
-                "link".into(),
-                "set".into(),
-                "lo".into(),
-                "up".into(),
-            ],
-            timing.run,
-        );
+        let lo = run(&[
+            ready.ip.clone(),
+            "-n".into(),
+            ns.clone(),
+            "link".into(),
+            "set".into(),
+            "lo".into(),
+            "up".into(),
+        ]);
         if !lo.ok() {
             return Err(refusal(
                 "netns_failed",
@@ -1533,18 +1718,15 @@ impl Sessions {
             0o600,
         )
         .map_err(|e| io_failed("write the ruleset", e))?;
-        let loaded = self.exec(
-            &[
-                ready.ip.clone(),
-                "netns".into(),
-                "exec".into(),
-                ns.clone(),
-                ready.nft.clone(),
-                "-f".into(),
-                shown(&paths.rs.join("nft.rules")),
-            ],
-            timing.run,
-        );
+        let loaded = run(&[
+            ready.ip.clone(),
+            "netns".into(),
+            "exec".into(),
+            ns.clone(),
+            ready.nft.clone(),
+            "-f".into(),
+            shown(&paths.rs.join("nft.rules")),
+        ]);
         if !loaded.ok() {
             return Err(refusal(
                 "nft_failed",
@@ -1559,7 +1741,7 @@ impl Sessions {
             ready.nft.clone(),
         ];
         readback.extend(netrules::READBACK_ARGV[1..].iter().map(|s| s.to_string()));
-        let read = self.exec(&readback, timing.run);
+        let read = run(&readback);
         if !read.ok() {
             return Err(refusal(
                 "nft_failed",
@@ -1568,6 +1750,7 @@ impl Sessions {
         }
         netrules::verify_readback(&sets, &read.text()).map_err(net_refusal)?;
         // 7. The files the units read.
+        clock.check()?;
         let audio = a.audio && ready.pulse;
         self.write_config(
             &folders,
@@ -1586,6 +1769,7 @@ impl Sessions {
             },
         )?;
         // 8. The holder, the net unit, the tap.
+        clock.check()?;
         let deny = netrules::ip_address_deny(&sets);
         let holder = self
             .netns
@@ -1601,8 +1785,9 @@ impl Sessions {
                 pasta: &pasta,
             }),
             Role::Net,
+            clock,
         )?;
-        if !self.wait_tap(&ready.ip, &ns) {
+        if !self.wait_tap(&ready.ip, &ns, clock) {
             return Err(refusal(
                 "uplink_failed",
                 "pasta gave the tap no address in time",
@@ -1610,6 +1795,7 @@ impl Sessions {
         }
         drop(holder);
         // 9. The browser unit and its socket.
+        clock.check()?;
         made.units.push(Role::Browser);
         self.start_unit(
             &browser_unit_argv(&BrowserUnit {
@@ -1625,15 +1811,23 @@ impl Sessions {
                 rast: &rast,
             }),
             Role::Browser,
+            clock,
         )?;
         let cdp = paths.rs.join("cdp").join("cdp.sock");
-        if !self.wait_socket(&cdp, browser_user.uid, session, Role::Browser, timing.cdp) {
+        if !self.wait_socket(
+            &cdp,
+            browser_user.uid,
+            session,
+            Role::Browser,
+            clock.cap(timing.cdp),
+        ) {
             return Err(refusal(
                 "unit_failed",
                 "the browser's control socket did not appear",
             ));
         }
         // 10. The stream unit and its socket.
+        clock.check()?;
         made.units.push(Role::Stream);
         self.start_unit(
             &stream_unit_argv(&StreamUnit {
@@ -1652,9 +1846,16 @@ impl Sessions {
                 storage_dir: &self.settings.storage_dir,
             }),
             Role::Stream,
+            clock,
         )?;
         let sock = paths.rs.join("stream").join("stream.sock");
-        if !self.wait_socket(&sock, stream_user.uid, session, Role::Stream, timing.stream) {
+        if !self.wait_socket(
+            &sock,
+            stream_user.uid,
+            session,
+            Role::Stream,
+            clock.cap(timing.stream),
+        ) {
             return Err(refusal(
                 "unit_failed",
                 "the stream program's socket did not appear",
@@ -1676,8 +1877,8 @@ impl Sessions {
         ))
     }
 
-    fn start_unit(&self, argv: &[String], role: Role) -> Result<(), Refusal> {
-        let started = self.exec(argv, self.settings.timing.run);
+    fn start_unit(&self, argv: &[String], role: Role, clock: &Clock) -> Result<(), Refusal> {
+        let started = self.exec(argv, clock.cap(self.settings.timing.run));
         if started.ok() {
             Ok(())
         } else {
@@ -1695,9 +1896,9 @@ impl Sessions {
     /// The tap has an address that is neither loopback nor link-local (the
     /// kernel adds `fe80::` the moment the link is up; pasta's own come
     /// after).
-    fn wait_tap(&self, ip: &str, ns: &str) -> bool {
+    fn wait_tap(&self, ip: &str, ns: &str, clock: &Clock) -> bool {
         let timing = self.settings.timing;
-        let deadline = Instant::now() + timing.uplink;
+        let deadline = Instant::now() + clock.cap(timing.uplink);
         loop {
             let out = self.exec(
                 &[
@@ -1759,6 +1960,56 @@ impl Sessions {
             ));
         }
         netrules::parse_ip_addr_json(&out.text()).map_err(net_refusal)
+    }
+
+    /// The destinations of every routing table, both families (`ip -j -4`
+    /// and `ip -j -6 route show table all`: without a family `ip` lists
+    /// IPv4 only). A host without IPv6 addresses may have no IPv6 routing
+    /// table to list; any other failure, or an answer that is odd, refuses.
+    fn host_routes(&self, ip: &str, has_v6: bool) -> Result<Vec<HostRoute>, Refusal> {
+        let ask = |family: &str| {
+            self.exec(
+                &[
+                    ip.to_string(),
+                    "-j".into(),
+                    family.into(),
+                    "route".into(),
+                    "show".into(),
+                    "table".into(),
+                    "all".into(),
+                ],
+                QUERY_WAIT,
+            )
+        };
+        let four = ask("-4");
+        if !four.ok() {
+            return Err(refusal(
+                "addresses",
+                format!("the host's routes cannot be read: {}", four.complaint()),
+            ));
+        }
+        let mut routes = netrules::parse_ip_route_json(&four.text(), false).map_err(net_refusal)?;
+        let six = ask("-6");
+        if six.ok() {
+            routes.extend(netrules::parse_ip_route_json(&six.text(), true).map_err(net_refusal)?);
+        } else if has_v6 {
+            return Err(refusal(
+                "addresses",
+                format!("the host's IPv6 routes cannot be read: {}", six.complaint()),
+            ));
+        }
+        if routes.is_empty() {
+            return Err(net_refusal(NetRulesError::Empty));
+        }
+        Ok(routes)
+    }
+
+    /// The host's addresses and routes: what the deny sets are built from.
+    fn host_net(&self, ip: &str) -> Result<(Vec<HostAddress>, Vec<HostRoute>), Refusal> {
+        let host = self.host_addresses(ip)?;
+        let has_v6 = host.iter().any(|h| h.addr.is_ipv6());
+        let routes = self.host_routes(ip, has_v6)?;
+        Ok((host, routes))
     }
 
     // ------------------------------------------------------------ folders
@@ -1862,11 +2113,15 @@ impl Sessions {
     /// The account's profile: `accounts/<id>/profile` below the app's data
     /// folder, walked without following a link, every folder on the way the
     /// package's. An existing profile must be the browser user's, mode
-    /// 0700; a missing one is made empty and handed over by descriptor.
+    /// 0700; a missing one is made empty and handed over by descriptor. The
+    /// root-owned marker `profile.owner` beside it holds the account's
+    /// creation stamp: another stamp (the id of a deleted account) refuses
+    /// with `user_conflict`.
     fn profile(
         &self,
         app: &str,
         account: u32,
+        stamp: u64,
         package: &Account,
         browser: &Account,
     ) -> Result<PathBuf, Refusal> {
@@ -1907,7 +2162,20 @@ impl Sessions {
         if !safe_path(&path) {
             return Err(owner("the profile's path has unusual characters"));
         }
-        match sys::fstatat_nofollow(own.as_raw_fd(), OsStr::new("profile")) {
+        let marker = self.read_marker(&own)?;
+        let stamp_text = stamp.to_string();
+        let conflict = || {
+            refusal(
+                "user_conflict",
+                "the profile belongs to another account that had this id",
+            )
+        };
+        let found = sys::fstatat_nofollow(own.as_raw_fd(), OsStr::new("profile"));
+        #[cfg(test)]
+        if let Some(hook) = &*self.profile_race.lock().unwrap_or_else(|e| e.into_inner()) {
+            hook(&path);
+        }
+        match found {
             Ok(st) => {
                 if !sys::is(&st, libc::S_IFDIR)
                     || st.st_uid != browser.uid
@@ -1917,12 +2185,30 @@ impl Sessions {
                         "the profile is a link, belongs to another user or has another mode",
                     ));
                 }
+                // The profile of an account is proven by its marker only.
+                if marker.as_deref() != Some(stamp_text.as_str()) {
+                    return Err(conflict());
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                sys::mkdirat(own.as_raw_fd(), OsStr::new("profile"))
+                // A marker left by an earlier profile of another account.
+                if marker.as_ref().is_some_and(|m| *m != stamp_text) {
+                    return Err(conflict());
+                }
+                let made = sys::mkdirat(own.as_raw_fd(), OsStr::new("profile"))
                     .map_err(|e| io_failed("make the profile", e))?;
+                if !made {
+                    // Someone made it between the look and the make: it is
+                    // not ours, whatever it holds.
+                    return Err(owner("the profile appeared while it was made"));
+                }
                 let fd =
                     sys::open_below(own.as_raw_fd(), "profile").map_err(|e| walk(e, "profile"))?;
+                let st =
+                    sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed("read the new profile", e))?;
+                if st.st_uid != self.euid {
+                    return Err(owner("the new profile is not ours"));
+                }
                 if !sys::names(fd.as_raw_fd())
                     .map_err(|e| io_failed("read the new profile", e))?
                     .is_empty()
@@ -1933,10 +2219,61 @@ impl Sessions {
                     .map_err(|e| io_failed("hand the profile over", e))?;
                 sys::fchmod(fd.as_raw_fd(), 0o700)
                     .map_err(|e| io_failed("prepare the profile", e))?;
+                if marker.is_none() {
+                    sys::create_file(
+                        own.as_raw_fd(),
+                        OsStr::new(PROFILE_MARKER),
+                        format!("{stamp_text}\n").as_bytes(),
+                        0o644,
+                    )
+                    .map_err(|e| io_failed("write the profile's owner marker", e))?;
+                }
             }
             Err(e) => return Err(io_failed("read the profile", e)),
         }
         Ok(path)
+    }
+
+    /// The stamp in the account's `profile.owner`: a regular file of ours
+    /// (root's), at most [`MARKER_CAP`] bytes. `None` when there is none;
+    /// anything else odd about it refuses.
+    fn read_marker(&self, own: &OwnedFd) -> Result<Option<String>, Refusal> {
+        let odd = || {
+            refusal(
+                "profile_owner",
+                "the profile's owner marker is not a small file of ours",
+            )
+        };
+        let fd = match sys::openat2(
+            own.as_raw_fd(),
+            OsStr::new(PROFILE_MARKER),
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            sys::STRICT,
+        ) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EXDEV)) => {
+                return Err(odd())
+            }
+            Err(e) => return Err(io_failed("open the profile's owner marker", e)),
+        };
+        let st = sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed("read the owner marker", e))?;
+        if !sys::is(&st, libc::S_IFREG) || st.st_uid != self.euid || st.st_size as u64 > MARKER_CAP
+        {
+            return Err(odd());
+        }
+        let mut text = Vec::new();
+        io::Read::read_to_end(
+            &mut io::Read::take(fs::File::from(fd), MARKER_CAP),
+            &mut text,
+        )
+        .map_err(|e| io_failed("read the owner marker", e))?;
+        let text = String::from_utf8(text).map_err(|_| odd())?;
+        let text = text.trim();
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(odd());
+        }
+        Ok(Some(text.to_string()))
     }
 
     /// `session.json` (format 1, no secret), the policy, `resolv.conf` and
@@ -1981,15 +2318,19 @@ impl Sessions {
         Ok(())
     }
 
-    /// The units (last first), the namespace, then both folders. Folders
-    /// stay when a unit would not stop.
+    /// The units (last first), then the namespace, then both folders. A unit
+    /// that would not stop or a namespace that stays is an error: nothing
+    /// else is touched and the record stays. Once both are gone the session
+    /// is over whatever happens to the folders: `Ok(true)` when some would
+    /// not go (the caller keeps them in the leftovers, which the status and
+    /// the sweep try again).
     fn teardown(
         &self,
         app: &str,
         session: &str,
         roles: &[Role],
         netns: bool,
-    ) -> Result<(), Refusal> {
+    ) -> Result<bool, Refusal> {
         let mut stuck = None;
         for role in roles.iter().rev() {
             if let Err(e) = self.stop_unit(&unit_name(session, *role)) {
@@ -2000,27 +2341,67 @@ impl Sessions {
             return Err(e);
         }
         let ns = netns_name(session);
-        if netns || fs::symlink_metadata(self.settings.netns_dir.join(&ns)).is_ok() {
+        let ns_path = self.settings.netns_dir.join(&ns);
+        if netns || fs::symlink_metadata(&ns_path).is_ok() {
             if let Some(ip) = self.tool(&IP_PATHS) {
                 let gone = self.exec(&[ip, "netns".into(), "delete".into(), ns], QUERY_WAIT);
                 if !gone.ok() {
                     tracing::warn!(session, "a session's namespace was not deleted");
                 }
             }
-        }
-        if let Ok(root) = sys::open_dir(&self.settings.data_dir) {
-            if let Ok(disk) = sys::open_below(root.as_raw_fd(), &format!("apps/{app}/{DISK_DIR}")) {
-                remove_tree(&disk, session, 0)
-                    .map_err(|e| io_failed("remove the disk folder", e))?;
+            if fs::symlink_metadata(&ns_path).is_ok() {
+                return Err(refusal(
+                    "netns_failed",
+                    "the session's network namespace would not go",
+                ));
             }
         }
-        if let Ok(run) = sys::open_dir(&self.settings.run_dir) {
-            if let Ok(dir) = sys::open_below(run.as_raw_fd(), app) {
-                remove_tree(&dir, session, 0)
-                    .map_err(|e| io_failed("remove the runtime folder", e))?;
+        let clean = self.remove_folders(app, session);
+        let mut state = self.lock();
+        if clean {
+            state
+                .leftovers
+                .remove(&(app.to_string(), session.to_string()));
+        } else {
+            tracing::warn!(session, "a session's folders were not removed completely");
+            state
+                .leftovers
+                .insert((app.to_string(), session.to_string()));
+        }
+        Ok(!clean)
+    }
+
+    /// Removes the session's disk folder and runtime folder; whether both
+    /// are gone.
+    fn remove_folders(&self, app: &str, session: &str) -> bool {
+        let mut clean = true;
+        let mut gone = |result: io::Result<bool>| match result {
+            Ok(true) => {}
+            Ok(false) => clean = false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => clean = false,
+        };
+        gone((|| {
+            let root = sys::open_dir(&self.settings.data_dir)?;
+            let disk = sys::open_below(root.as_raw_fd(), &format!("apps/{app}/{DISK_DIR}"))?;
+            remove_tree_all(&disk, OsStr::new(session), &mut { MAX_REMOVE_ENTRIES })
+        })());
+        gone((|| {
+            let run = sys::open_dir(&self.settings.run_dir)?;
+            let dir = sys::open_below(run.as_raw_fd(), app)?;
+            remove_tree_all(&dir, OsStr::new(session), &mut { MAX_REMOVE_ENTRIES })
+        })());
+        clean
+    }
+
+    /// Tries the folders of the leftovers again.
+    fn retry_leftovers(&self) {
+        let pending: Vec<(String, String)> = self.lock().leftovers.iter().cloned().collect();
+        for (app, session) in pending {
+            if self.remove_folders(&app, &session) {
+                self.lock().leftovers.remove(&(app, session));
             }
         }
-        Ok(())
     }
 
     /// A failed start's clean-up: what was made, in reverse.
@@ -2038,10 +2419,14 @@ impl Sessions {
     }
 
     fn stop(&self, app: &str, session: &str) -> Result<Value, Refusal> {
-        self.teardown(app, session, &Role::ALL, false)?;
+        let left = self.teardown(app, session, &Role::ALL, false)?;
         self.lock().records.remove(session);
         tracing::info!(app, session, "stopped a browser session");
-        Ok(json!({"stopped": true}))
+        let mut answer = json!({"stopped": true});
+        if left {
+            answer["foldersLeft"] = json!(true);
+        }
+        Ok(answer)
     }
 
     // ------------------------------------------------------------- status
@@ -2149,15 +2534,75 @@ impl Sessions {
         ok
     }
 
+    /// The session's downloads and its account's profile, measured at most
+    /// every [`USAGE_TTL`]; the last measurement in between.
+    fn usage(&self, id: &str, record: &Record) -> Option<Usage> {
+        if let Some(usage) = record.usage.filter(|u| u.at.elapsed() < USAGE_TTL) {
+            return Some(usage);
+        }
+        let root = sys::open_dir(&self.settings.data_dir).ok()?;
+        let app = &record.app;
+        let downloads = sys::open_below(
+            root.as_raw_fd(),
+            &format!("apps/{app}/{DISK_DIR}/{id}/downloads"),
+        )
+        .map(tree_bytes)
+        .unwrap_or((0, false));
+        let profile = sys::open_below(
+            root.as_raw_fd(),
+            &format!("apps/{app}/data/accounts/{}/profile", record.user),
+        )
+        .map(tree_bytes)
+        .unwrap_or((0, false));
+        let usage = Usage {
+            at: Instant::now(),
+            downloads: downloads.0,
+            profile: profile.0,
+            truncated: downloads.1 || profile.1,
+        };
+        if let Some(r) = self.lock().records.get_mut(id) {
+            r.usage = Some(usage);
+        }
+        Some(usage)
+    }
+
+    /// Free and total bytes of the data folder's file system.
+    fn data_disk(&self) -> Value {
+        let Ok(path) =
+            std::ffi::CString::new(self.settings.data_dir.as_os_str().as_encoded_bytes())
+        else {
+            return Value::Null;
+        };
+        // SAFETY: a zeroed statvfs is a valid out-parameter; statvfs fills
+        // it from a NUL terminated path.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+            return Value::Null;
+        }
+        let unit = st.f_frsize as u64;
+        json!({
+            "freeBytes": (st.f_bavail as u64).saturating_mul(unit),
+            "totalBytes": (st.f_blocks as u64).saturating_mul(unit),
+        })
+    }
+
     fn status(&self) -> Result<Value, Refusal> {
+        // Folders that would not go are tried again.
+        self.retry_leftovers();
         let records: Vec<(String, Record)> = self
             .lock()
             .records
             .iter()
             .map(|(id, r)| (id.clone(), r.clone()))
             .collect();
+        let any_running = records.iter().any(|(_, r)| r.phase == Phase::Running);
         let ip = self.tool(&IP_PATHS);
-        let current = ip.as_deref().and_then(|ip| self.host_addresses(ip).ok());
+        // The host's addresses and routes, read once for every session; an
+        // unreadable or odd answer leaves the sessions' rules unapplied.
+        let current = ip
+            .as_deref()
+            .filter(|_| any_running)
+            .map(|ip| self.host_net(ip));
         let mut sessions = Vec::new();
         for (id, record) in records {
             let mut entry = json!({
@@ -2177,9 +2622,13 @@ impl Sessions {
             }
             entry["endReason"] = json!(self.end_reason(&record.app, &id));
             let mut changed = false;
-            let mut applied = true;
-            if let (Some(ip), Some(host), Some(sets)) = (&ip, &current, &record.sets) {
-                if let Ok(now) = netrules::deny_sets(host) {
+            // Fail closed: only a list that was read, understood and (when
+            // it changed) applied counts as applied.
+            let mut applied = false;
+            if let (Some(ip), Some(Ok((host, routes))), Some(sets)) = (&ip, &current, &record.sets)
+            {
+                if let Ok(now) = netrules::deny_sets(host, routes) {
+                    applied = true;
                     let add = netrules::additions(sets, &now);
                     let hosts: BTreeSet<IpAddr> =
                         record.hosts.union(&host_set(host)).copied().collect();
@@ -2198,9 +2647,22 @@ impl Sessions {
             }
             entry["addressesChanged"] = json!(changed);
             entry["addressesApplied"] = json!(applied);
+            if let Some(usage) = self.usage(&id, &record) {
+                entry["downloadsBytes"] = json!(usage.downloads);
+                entry["profileBytes"] = json!(usage.profile);
+                entry["usageTruncated"] = json!(usage.truncated);
+            }
             sessions.push(entry);
         }
         let mut answer = json!({"sessions": sessions});
+        answer["disk"] = self.data_disk();
+        let leftovers: Vec<Value> = self
+            .lock()
+            .leftovers
+            .iter()
+            .map(|(app, session)| json!({"app": app, "session": session}))
+            .collect();
+        answer["leftovers"] = json!(leftovers);
         let requirements = self.requirements();
         answer["ready"] = requirements["ready"].clone();
         answer["requirements"] = requirements;
@@ -2262,6 +2724,7 @@ impl Sessions {
             }
         }
         report.folders += self.sweep_folders();
+        self.retry_leftovers();
         tracing::info!(
             units = report.units,
             netns = report.netns,
@@ -2271,8 +2734,10 @@ impl Sessions {
         report
     }
 
+    /// Removes every session folder; what would not go joins the leftovers.
     fn sweep_folders(&self) -> usize {
         let mut removed = 0;
+        let mut stuck: Vec<(String, String)> = Vec::new();
         let session_names = |fd: &OwnedFd| -> Vec<String> {
             sys::names(fd.as_raw_fd())
                 .unwrap_or_default()
@@ -2294,8 +2759,13 @@ impl Sessions {
                     continue;
                 };
                 for session in session_names(&dir) {
-                    if remove_tree(&dir, &session, 0).is_ok() {
+                    if matches!(
+                        remove_tree_all(&dir, OsStr::new(&session), &mut { MAX_REMOVE_ENTRIES }),
+                        Ok(true)
+                    ) {
                         removed += 1;
+                    } else {
+                        stuck.push((app.to_string(), session));
                     }
                 }
             }
@@ -2316,12 +2786,22 @@ impl Sessions {
                         continue;
                     };
                     for session in session_names(&sessions) {
-                        if remove_tree(&sessions, &session, 0).is_ok() {
+                        if matches!(
+                            remove_tree_all(&sessions, OsStr::new(&session), &mut {
+                                MAX_REMOVE_ENTRIES
+                            }),
+                            Ok(true)
+                        ) {
                             removed += 1;
+                        } else {
+                            stuck.push((app.to_string(), session));
                         }
                     }
                 }
             }
+        }
+        if !stuck.is_empty() {
+            self.lock().leftovers.extend(stuck);
         }
         removed
     }
@@ -2405,30 +2885,151 @@ pub fn nft_version(text: &str) -> Option<String> {
     ok.then(|| version.to_string())
 }
 
+/// One folder of a walk: open, with the names not seen yet.
+struct Frame {
+    dir: OwnedFd,
+    /// Its name in the folder below it in the stack; `None` when that
+    /// folder was let go (a tree deeper than [`MAX_OPEN_DIRS`]).
+    name: Option<OsString>,
+    todo: Vec<OsString>,
+}
+
 /// Removes `name` below `parent` with everything inside by descriptor: a link
-/// is unlinked, never followed, and no mount is crossed.
-fn remove_tree(parent: &OwnedFd, name: &str, depth: usize) -> io::Result<()> {
-    let name_os = OsStr::new(name);
-    let st = match sys::fstatat_nofollow(parent.as_raw_fd(), name_os) {
+/// is unlinked, never followed, and no mount is crossed. Names are bytes
+/// (no UTF-8 is needed) and the walk keeps its own stack, so no depth makes
+/// it fail. `budget` bounds the entries one call removes and the folders it
+/// holds open: `Ok(true)` when everything is gone, `Ok(false)` when some of
+/// it is left for another call (the budget ran out, or the tree is deeper
+/// than [`MAX_OPEN_DIRS`] and its upper part waits).
+fn remove_tree(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result<bool> {
+    let st = match sys::fstatat_nofollow(parent.as_raw_fd(), name) {
         Ok(st) => st,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
     };
     if !sys::is(&st, libc::S_IFDIR) {
-        return sys::unlinkat(parent.as_raw_fd(), name_os, 0);
+        sys::unlinkat(parent.as_raw_fd(), name, 0)?;
+        return Ok(true);
     }
-    if depth >= MAX_DEPTH {
-        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    let open = |dir: RawFd, name: &OsStr, own: Option<OsString>| -> io::Result<Frame> {
+        let fd = sys::openat2(dir, name, sys::DIR_FLAGS, sys::STRICT)?;
+        let todo = sys::names(fd.as_raw_fd())?;
+        Ok(Frame {
+            dir: fd,
+            name: own,
+            todo,
+        })
+    };
+    let mut complete = true;
+    let mut stack = vec![open(parent.as_raw_fd(), name, Some(name.to_os_string()))?];
+    while let Some(top) = stack.last_mut() {
+        let Some(child) = top.todo.pop() else {
+            // Empty: take it away, from the folder below it.
+            let Some(done) = stack.pop() else { break };
+            if let Some(own) = &done.name {
+                let above = stack
+                    .last()
+                    .map_or(parent.as_raw_fd(), |f| f.dir.as_raw_fd());
+                drop(done.dir);
+                sys::unlinkat(above, own, libc::AT_REMOVEDIR)?;
+            }
+            continue;
+        };
+        if *budget == 0 {
+            return Ok(false);
+        }
+        *budget -= 1;
+        let st = match sys::fstatat_nofollow(top.dir.as_raw_fd(), &child) {
+            Ok(st) => st,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !sys::is(&st, libc::S_IFDIR) {
+            sys::unlinkat(top.dir.as_raw_fd(), &child, 0)?;
+            continue;
+        }
+        let frame = open(top.dir.as_raw_fd(), &child, Some(child.clone()))?;
+        if stack.len() >= MAX_OPEN_DIRS {
+            // Too deep to keep every folder open: let the upper half go. The
+            // folders above stay for the next pass, which then starts
+            // below what this one emptied.
+            complete = false;
+            stack.drain(..MAX_OPEN_DIRS / 2);
+            if let Some(bottom) = stack.first_mut() {
+                bottom.name = None;
+            }
+        }
+        stack.push(frame);
     }
-    let dir = sys::openat2(parent.as_raw_fd(), name_os, sys::DIR_FLAGS, sys::STRICT)?;
-    for child in sys::names(dir.as_raw_fd())? {
-        let child = child
-            .into_string()
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        remove_tree(&dir, &child, depth + 1)?;
+    Ok(complete)
+}
+
+/// [`remove_tree`] again and again while the passes make progress and the
+/// budget lasts: a tree deeper than [`MAX_OPEN_DIRS`] takes several passes.
+fn remove_tree_all(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result<bool> {
+    loop {
+        if remove_tree(parent, name, budget)? {
+            return Ok(true);
+        }
+        // Every pass that does not finish removed at least the folder it
+        // ended in, and every entry costs budget: this ends.
+        if *budget == 0 {
+            return Ok(false);
+        }
     }
-    drop(dir);
-    sys::unlinkat(parent.as_raw_fd(), name_os, libc::AT_REMOVEDIR)
+}
+
+/// What the files below a folder take on disk, links never followed and no
+/// mount crossed; `(bytes, truncated)`. More than [`MAX_MEASURE_ENTRIES`]
+/// entries, or a tree deeper than [`MAX_OPEN_DIRS`], stop the walk early:
+/// `truncated`.
+fn tree_bytes(dir: OwnedFd) -> (u64, bool) {
+    tree_bytes_capped(dir, MAX_MEASURE_ENTRIES)
+}
+
+/// [`tree_bytes`] with its own entry cap.
+fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
+    let mut bytes = 0u64;
+    let mut seen = 0usize;
+    let mut truncated = false;
+    let Ok(todo) = sys::names(dir.as_raw_fd()) else {
+        return (0, false);
+    };
+    let mut stack = vec![(dir, todo)];
+    loop {
+        let depth = stack.len();
+        let Some((fd, todo)) = stack.last_mut() else {
+            break;
+        };
+        let Some(child) = todo.pop() else {
+            stack.pop();
+            continue;
+        };
+        seen += 1;
+        if seen > cap {
+            truncated = true;
+            break;
+        }
+        let Ok(st) = sys::fstatat_nofollow(fd.as_raw_fd(), &child) else {
+            continue;
+        };
+        bytes = bytes.saturating_add((st.st_blocks.max(0) as u64).saturating_mul(512));
+        if !sys::is(&st, libc::S_IFDIR) {
+            continue;
+        }
+        if depth >= MAX_OPEN_DIRS {
+            truncated = true;
+            continue;
+        }
+        let Ok(sub) = sys::openat2(fd.as_raw_fd(), &child, sys::DIR_FLAGS, sys::STRICT) else {
+            continue;
+        };
+        let Ok(names) = sys::names(sub.as_raw_fd()) else {
+            continue;
+        };
+        stack.push((sub, names));
+    }
+    (bytes, truncated)
 }
 
 // ---------------------------------------------------- the host's instance
@@ -2488,6 +3089,8 @@ pub(crate) mod tests {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
     pub(crate) const SESSION: &str = "s3f9a0c41d2b7e655";
+    /// The creation stamp of the fixture's account.
+    pub(crate) const STAMP: u64 = 1_780_000_000_000;
     const OTHER: &str = "s0b6e2d94a1c7f310";
     const THIRD: &str = "s1111111111111111";
 
@@ -2529,6 +3132,8 @@ pub(crate) mod tests {
         /// An argument list that starts with one of these fails.
         fail: Vec<String>,
         addr_json: String,
+        route4_json: String,
+        route6_json: String,
         readback: String,
         tap_json: String,
         list_units: String,
@@ -2696,6 +3301,20 @@ pub(crate) mod tests {
                             .unwrap_or_else(|| s.addr_json.clone());
                         done(&text)
                     }
+                    ["-j", "-4", "route", "show", "table", "all"] => {
+                        if s.route4_json.is_empty() {
+                            failed(1)
+                        } else {
+                            done(&s.route4_json.clone())
+                        }
+                    }
+                    ["-j", "-6", "route", "show", "table", "all"] => {
+                        if s.route6_json.is_empty() {
+                            failed(1)
+                        } else {
+                            done(&s.route6_json.clone())
+                        }
+                    }
                     ["netns", "add", ns] => {
                         fs::write(s.netns_dir.join(ns), b"").unwrap();
                         done("")
@@ -2846,6 +3465,16 @@ pub(crate) mod tests {
             0o644,
         );
         put(
+            &sysroot.join("etc/passwd"),
+            b"root:x:0:0:root:/root:/bin/bash\nrast:x:998:998::/var/lib/rast:/usr/sbin/nologin\n",
+            0o644,
+        );
+        put(
+            &sysroot.join("etc/login.defs"),
+            b"# the range of system users\nSYS_UID_MIN\t\t  100\nSYS_UID_MAX\t\t  999\n",
+            0o644,
+        );
+        put(
             &sysroot.join("proc/meminfo"),
             b"MemTotal:       16000000 kB\nMemAvailable:    8000000 kB\n",
             0o644,
@@ -2878,6 +3507,8 @@ pub(crate) mod tests {
         let host = FakeHost::default();
         host.with(|s| {
             s.addr_json = fixture_file("ip-addr.json");
+            s.route4_json = fixture_file("ip-route4.json");
+            s.route6_json = fixture_file("ip-route6.json");
             s.readback = fixture_file("nft-readback.json");
             s.tap_json = TAP.into();
             s.make_cdp = true;
@@ -2920,6 +3551,7 @@ pub(crate) mod tests {
                 poll: Duration::from_millis(5),
                 run: Duration::from_secs(1),
                 stop: Duration::from_secs(1),
+                deadline: Duration::from_secs(30),
             },
             min_available: MIN_AVAILABLE,
         };
@@ -2944,6 +3576,7 @@ pub(crate) mod tests {
         height: u32,
         user: u32,
         timezone: &'static str,
+        stamp: u64,
         stream: &'static str,
         api: EncoderApi,
         element: EncoderElement,
@@ -2957,6 +3590,7 @@ pub(crate) mod tests {
             height: 1080,
             user: 7,
             timezone: "Europe/Berlin",
+            stamp: STAMP,
             stream: "bin/rast-browser-stream",
             api: EncoderApi::Software,
             element: EncoderElement::X264enc,
@@ -2970,6 +3604,7 @@ pub(crate) mod tests {
             version: VersionText::new("0.1.0").unwrap(),
             session: SessionId::new(session).unwrap(),
             user: AccountId::new(p.user).unwrap(),
+            user_stamp: crate::terminal::UserStamp::new(p.stamp).unwrap(),
             kind: SessionKind::Browser,
             width: p.width,
             height: p.height,
@@ -2997,8 +3632,8 @@ pub(crate) mod tests {
         assert_eq!(browser_user_name("browser", 7), "rast-ses-browser-u7");
         assert_eq!(stream_user_name("browser", 3), "rast-ses-browser-s3");
         assert_eq!(
-            browser_comment("browser", 7),
-            "RAST browser browser of account 7"
+            browser_comment("browser", 7, STAMP),
+            "RAST browser browser of account 7 created 1780000000000"
         );
         assert_eq!(stream_comment("browser", 3), "RAST browser stream slot 3");
         // A long app id shortens to rast-ses- and 12 hex characters.
@@ -3095,6 +3730,7 @@ pub(crate) mod tests {
                 "--quiet",
                 "--collect",
                 "--unit=rast-session-s3f9a0c41d2b7e655-net",
+                "--expand-environment=no",
             ],
             &[
                 "Description=RAST session s3f9a0c41d2b7e655 network",
@@ -3192,6 +3828,7 @@ pub(crate) mod tests {
                 "--quiet",
                 "--collect",
                 "--unit=rast-session-s3f9a0c41d2b7e655-browser",
+                "--expand-environment=no",
             ],
             &[
                 "Description=RAST browser session s3f9a0c41d2b7e655",
@@ -3227,6 +3864,7 @@ pub(crate) mod tests {
                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
                 "IPAddressDeny=10.0.0.0/8 192.168.0.0/16 fc00::/7",
                 "TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755",
+                "TemporaryFileSystem=/dev/shm:mode=1777,size=512M",
                 "TemporaryFileSystem=/etc/opt:ro",
                 "BindReadOnlyPaths=/opt/google/chrome -/var/cache/fontconfig",
                 "BindReadOnlyPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/config/policy:/etc/opt/chrome/policies/managed",
@@ -3235,7 +3873,8 @@ pub(crate) mod tests {
                 "BindPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/x11:/tmp/.X11-unix /run/rast-sessions/browser/s3f9a0c41d2b7e655/audio:/run/session/audio /run/rast-sessions/browser/s3f9a0c41d2b7e655/cdp:/run/session/cdp /run/rast-sessions/browser/s3f9a0c41d2b7e655/private:/run/session/private",
                 "BindPaths=/var/lib/rast/apps/browser/data/accounts/7/profile:/run/session/profile /var/lib/rast/apps/browser/sessions/s3f9a0c41d2b7e655/downloads:/run/session/downloads",
                 "BindReadOnlyPaths=/var/lib/rast/apps/browser/sessions/s3f9a0c41d2b7e655/uploads:/run/session/uploads",
-                "InaccessiblePaths=-/var/lib/rast -/srv/rast -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard",
+                "NoExecPaths=/run/session/downloads /run/session/uploads",
+                "InaccessiblePaths=-/var/lib/rast -/srv/rast -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec",
                 "UMask=0027",
                 "LimitCORE=0",
                 "MemoryHigh=1536M",
@@ -3329,6 +3968,7 @@ pub(crate) mod tests {
                 "--quiet",
                 "--collect",
                 "--unit=rast-session-s3f9a0c41d2b7e655-stream",
+                "--expand-environment=no",
             ],
             &[
                 "Description=RAST stream of session s3f9a0c41d2b7e655",
@@ -3371,6 +4011,7 @@ pub(crate) mod tests {
                 "IPAddressDeny=localhost link-local multicast 192.0.2.10/32 2001:db8:1:2::10/128",
                 "SocketBindDeny=ipv4:tcp ipv6:tcp",
                 "TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755",
+                "TemporaryFileSystem=/dev/shm:mode=1777,size=512M",
                 "BindReadOnlyPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/config/session.json:/run/session/session.json /run/rast-sessions/browser/s3f9a0c41d2b7e655/x11:/run/session/x11 /run/rast-sessions/browser/s3f9a0c41d2b7e655/audio:/run/session/audio",
                 "BindPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/stream:/run/session/stream",
                 "BindReadOnlyPaths=/var/lib/rast/packages/runtimes/rast-browser/0.1.0:/run/session/package",
@@ -3430,8 +4071,17 @@ pub(crate) mod tests {
             "{deny}"
         );
         // The browser and net units get the sets with prefixes.
-        let sets = netrules::deny_sets(&host).unwrap();
+        let sets = netrules::deny_sets(&host, &[]).unwrap();
         assert!(netrules::ip_address_deny(&sets).contains("192.0.2.0/24"));
+    }
+
+    /// The routes of `ip-route4.json` and `ip-route6.json`.
+    fn sample_routes() -> Vec<HostRoute> {
+        let mut routes =
+            netrules::parse_ip_route_json(&fixture_file("ip-route4.json"), false).unwrap();
+        routes
+            .extend(netrules::parse_ip_route_json(&fixture_file("ip-route6.json"), true).unwrap());
+        routes
     }
 
     // ------------------------------------------------------------ start/stop
@@ -3449,10 +4099,12 @@ pub(crate) mod tests {
 
         // The order of the steps.
         let order = [
-            "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser browser of account 7 rast-ses-browser-u7",
+            "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser browser of account 7 created 1780000000000 rast-ses-browser-u7",
             "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser stream slot 0 rast-ses-browser-s0",
             "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST session network rast-ses-net",
             "/usr/sbin/ip -j addr",
+            "/usr/sbin/ip -j -4 route show table all",
+            "/usr/sbin/ip -j -6 route show table all",
             "/usr/sbin/ip netns add rast-s3f9a0c41d2b7e655",
             "/usr/sbin/ip -n rast-s3f9a0c41d2b7e655 link set lo up",
             "/usr/sbin/ip netns exec rast-s3f9a0c41d2b7e655 /usr/sbin/nft -f ",
@@ -3538,7 +4190,7 @@ pub(crate) mod tests {
 
         // The ruleset the host's addresses made, loaded from root's file.
         let host = netrules::parse_ip_addr_json(&fixture_file("ip-addr.json")).unwrap();
-        let sets = netrules::deny_sets(&host).unwrap();
+        let sets = netrules::deny_sets(&host, &sample_routes()).unwrap();
         assert_eq!(fx.host.ruleset_files(), [netrules::ruleset(&sets)]);
 
         // The three units are the builders' output for what the helper found.
@@ -3631,7 +4283,9 @@ pub(crate) mod tests {
         }
         assert_eq!(entry["endReason"], Value::Null);
         assert_eq!(entry["addressesChanged"], false);
+        assert_eq!(entry["addressesApplied"], true);
         assert_eq!(status["ready"], true);
+        assert_eq!(status["leftovers"], json!([]));
         assert_eq!(status["requirements"]["nft"]["version"], "1.1.6");
         assert_eq!(status["requirements"]["nft"]["tested"], NFT_TESTED);
         assert_eq!(status["requirements"]["nft"]["matchesTested"], true);
@@ -3766,7 +4420,11 @@ pub(crate) mod tests {
             .into_iter()
             .find(|l| l.contains("--unit=rast-session-s3f9a0c41d2b7e655-stream"))
             .unwrap();
-        assert!(!stream.contains("/dev/") && !stream.contains("SupplementaryGroups"));
+        assert!(
+            !stream.contains("BindPaths=/dev/")
+                && !stream.contains("DeviceAllow")
+                && !stream.contains("SupplementaryGroups")
+        );
     }
 
     fn refused(fx: &Fixture, session: &str, change: impl FnOnce(&mut Params)) -> Refusal {
@@ -3921,7 +4579,7 @@ pub(crate) mod tests {
         }
         // A marked user with a login shell is not adopted either.
         let fx = fixture();
-        let mut login = account("rast-ses-browser-u7", &browser_comment("browser", 7));
+        let mut login = account("rast-ses-browser-u7", &browser_comment("browser", 7, STAMP));
         login.shell = "/bin/bash".into();
         fx.host.add_account(login);
         assert_eq!(fx.start(SESSION).unwrap_err().code, "user_conflict");
@@ -3934,18 +4592,39 @@ pub(crate) mod tests {
         let fx = fixture();
         fx.host.add_account(account(
             "rast-ses-browser-u7",
-            &browser_comment("browser", 7),
+            &browser_comment("browser", 7, STAMP),
         ));
         fx.start(SESSION).unwrap();
         let log = fx.host.log();
         assert!(!log
             .iter()
             .any(|l| l.ends_with("rast-ses-browser-u7") && l.starts_with(apps::USERADD)));
+        // A user of the same id from another account (another stamp), and one
+        // from before the stamp existed, are never taken.
+        for comment in [
+            browser_comment("browser", 7, STAMP + 1),
+            "RAST browser browser of account 7".to_string(),
+        ] {
+            let fx = fixture();
+            fx.host
+                .add_account(account("rast-ses-browser-u7", &comment));
+            let r = fx.start(SESSION).unwrap_err();
+            assert_eq!(r.code, "user_conflict", "{comment}");
+            fx.assert_clean(SESSION);
+        }
     }
 
     #[test]
     fn the_profile_walk_refuses_what_it_cannot_trust() {
         let make = |fx: &Fixture| fx.profile();
+        // The marker a profile of this account has beside it.
+        let mark = |fx: &Fixture| {
+            fs::write(
+                fx.data("apps/browser/data/accounts/7/profile.owner"),
+                format!("{STAMP}\n"),
+            )
+            .unwrap()
+        };
         // Missing `accounts/<id>`: the package has not made it.
         let fx = fixture();
         fs::remove_dir(fx.data("apps/browser/data/accounts/7")).unwrap();
@@ -3981,16 +4660,17 @@ pub(crate) mod tests {
         let fx = fixture();
         fs::create_dir(make(&fx)).unwrap();
         fs::set_permissions(make(&fx), fs::Permissions::from_mode(0o700)).unwrap();
+        mark(&fx);
         let package = account("rast-app-browser", "RAST app browser");
-        let mut browser = account("rast-ses-browser-u7", &browser_comment("browser", 7));
+        let mut browser = account("rast-ses-browser-u7", &browser_comment("browser", 7, STAMP));
         assert!(fx
             .sessions
-            .profile("browser", 7, &package, &browser)
+            .profile("browser", 7, STAMP, &package, &browser)
             .is_ok());
         browser.uid = euid().wrapping_add(5);
         let r = fx
             .sessions
-            .profile("browser", 7, &package, &browser)
+            .profile("browser", 7, STAMP, &package, &browser)
             .unwrap_err();
         assert_eq!(r.code, "profile_owner");
         browser.uid = euid();
@@ -3998,7 +4678,7 @@ pub(crate) mod tests {
         stranger.uid = euid().wrapping_add(5);
         let r = fx
             .sessions
-            .profile("browser", 7, &stranger, &browser)
+            .profile("browser", 7, STAMP, &stranger, &browser)
             .unwrap_err();
         assert_eq!(r.code, "profile_owner");
         // An existing profile of the right owner and mode is used as it is.
@@ -4006,11 +4686,182 @@ pub(crate) mod tests {
         fs::create_dir(make(&fx)).unwrap();
         fs::set_permissions(make(&fx), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(make(&fx).join("kept"), b"x").unwrap();
+        mark(&fx);
         fx.start(SESSION).unwrap();
         assert_eq!(fs::read(make(&fx).join("kept")).unwrap(), b"x");
         // Stopping keeps it.
         fx.sessions.stop("browser", SESSION).unwrap();
         assert_eq!(fs::read(make(&fx).join("kept")).unwrap(), b"x");
+    }
+
+    fn marker_path(fx: &Fixture) -> PathBuf {
+        fx.data("apps/browser/data/accounts/7/profile.owner")
+    }
+
+    #[test]
+    fn a_new_profile_gets_the_owner_marker_and_an_old_one_must_match_it() {
+        let fx = fixture();
+        // The browser user of the id is made again for each account's start.
+        let forget = || {
+            fx.host.with(|s| {
+                s.accounts.remove("rast-ses-browser-u7");
+            })
+        };
+        fx.start(SESSION).unwrap();
+        // A root-owned file beside the profile holds the account's stamp.
+        let marker = marker_path(&fx);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{STAMP}\n"));
+        assert_eq!(mode(&marker), 0o644);
+        assert_eq!(fs::metadata(&marker).unwrap().uid(), euid());
+        fx.sessions.stop("browser", SESSION).unwrap();
+        // The same account again: the profile is used.
+        fx.start(OTHER).unwrap();
+        fx.sessions.stop("browser", OTHER).unwrap();
+        // The id of a deleted account, now another account (another stamp):
+        // its profile and its marker are not the new account's.
+        forget();
+        let r = fx
+            .sessions
+            .serve(action(THIRD, |p| p.stamp = STAMP + 1))
+            .unwrap_err();
+        assert_eq!(r.code, "user_conflict", "{}", r.message);
+        assert!(r.message.contains("another account"), "{}", r.message);
+        fx.assert_clean(THIRD);
+        // A profile that lost its marker proves nothing.
+        forget();
+        fs::remove_file(&marker).unwrap();
+        let r = fx.start(THIRD).unwrap_err();
+        assert_eq!(r.code, "user_conflict", "{}", r.message);
+        fx.assert_clean(THIRD);
+        // A marker with no profile (the profile was removed) of another
+        // stamp refuses before a profile is made; of the same stamp it is
+        // used.
+        fs::remove_dir_all(fx.profile()).unwrap();
+        fs::write(&marker, format!("{}\n", STAMP + 1)).unwrap();
+        forget();
+        let r = fx.start(THIRD).unwrap_err();
+        assert_eq!(r.code, "user_conflict", "{}", r.message);
+        assert!(!fx.profile().exists(), "no profile is made for a stranger");
+        fs::write(&marker, format!("{STAMP}\n")).unwrap();
+        forget();
+        fx.start(THIRD).unwrap();
+        assert!(fx.profile().is_dir());
+        // A marker that is not a small file of ours, or not numbers.
+        fx.sessions.stop("browser", THIRD).unwrap();
+        let long = "9".repeat(65);
+        for bad in ["not a stamp\n", "", "12 34\n", long.as_str()] {
+            fs::write(&marker, bad).unwrap();
+            let r = fx.start(THIRD).unwrap_err();
+            assert_eq!(r.code, "profile_owner", "{bad:?}");
+            fx.assert_clean(THIRD);
+        }
+        fs::remove_file(&marker).unwrap();
+        fs::write(fx.dir.path().join("elsewhere"), format!("{STAMP}\n")).unwrap();
+        std::os::unix::fs::symlink(fx.dir.path().join("elsewhere"), &marker).unwrap();
+        assert_eq!(fx.start(THIRD).unwrap_err().code, "profile_owner");
+    }
+
+    #[test]
+    fn a_profile_that_appears_between_the_look_and_the_make_is_never_adopted() {
+        let fx = fixture();
+        *fx.sessions.profile_race.lock().unwrap() = Some(Box::new(|profile: &Path| {
+            // Someone else made it, with something inside.
+            fs::create_dir(profile).unwrap();
+            fs::write(profile.join("planted"), b"x").unwrap();
+        }));
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "profile_owner", "{}", r.message);
+        assert!(r.message.contains("appeared"), "{}", r.message);
+        fx.assert_clean(SESSION);
+        // Not handed over and no marker for it.
+        assert_eq!(fs::read(fx.profile().join("planted")).unwrap(), b"x");
+        assert!(!marker_path(&fx).exists());
+    }
+
+    #[test]
+    fn a_new_browser_user_needs_free_system_uids() {
+        let fx = fixture();
+        let passwd = |used: u32, min: u32| {
+            (0..used)
+                .map(|n| {
+                    format!(
+                        "u{n}:x:{}:{}::/nonexistent:/usr/sbin/nologin\n",
+                        min + n,
+                        min + n
+                    )
+                })
+                .collect::<String>()
+        };
+        let set = |fx: &Fixture, used: u32| {
+            put(
+                &fx.sysroot.join("etc/passwd"),
+                passwd(used, 100).as_bytes(),
+                0o644,
+            );
+        };
+        // 900 system uids (100 to 999): 800 used leaves exactly 100 free.
+        set(&fx, 800);
+        assert_eq!(fx.sessions.free_system_uids(), Ok(100));
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["requirements"]["systemUids"]["state"], "ok");
+        assert_eq!(status["requirements"]["systemUids"]["free"], 100);
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        // 801 used: 99 free. The user already made keeps working; a new
+        // account's is refused with its own code, nothing made.
+        set(&fx, 801);
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["requirements"]["systemUids"]["state"], "missing");
+        assert_eq!(
+            status["requirements"]["systemUids"]["code"],
+            "no_system_uids"
+        );
+        assert_eq!(status["ready"], true, "it only stops new browser users");
+        fx.start(OTHER).unwrap();
+        fx.sessions.stop("browser", OTHER).unwrap();
+        fs::create_dir_all(fx.data("apps/browser/data/accounts/8")).unwrap();
+        let r = fx
+            .sessions
+            .serve(action(THIRD, |p| p.user = 8))
+            .unwrap_err();
+        assert_eq!(r.code, "no_system_uids", "{}", r.message);
+        assert!(!fx.host.has_account("rast-ses-browser-u8"));
+        fx.assert_clean(THIRD);
+        // The range comes from login.defs; odd text falls back to 100-999.
+        put(
+            &fx.sysroot.join("etc/login.defs"),
+            b"SYS_UID_MIN 200\nSYS_UID_MAX 399\n",
+            0o644,
+        );
+        put(
+            &fx.sysroot.join("etc/passwd"),
+            passwd(150, 200).as_bytes(),
+            0o644,
+        );
+        assert_eq!(fx.sessions.free_system_uids(), Ok(50));
+        fx.sessions.check_system_uids().unwrap_err();
+        put(
+            &fx.sysroot.join("etc/login.defs"),
+            b"SYS_UID_MIN lots\n",
+            0o644,
+        );
+        assert_eq!(fx.sessions.free_system_uids(), Ok(750));
+        fs::remove_file(fx.sysroot.join("etc/login.defs")).unwrap();
+        assert_eq!(fx.sessions.free_system_uids(), Ok(750));
+        // An unreadable account list refuses (fail closed).
+        fs::remove_file(fx.sysroot.join("etc/passwd")).unwrap();
+        let r = fx
+            .sessions
+            .serve(action(THIRD, |p| p.user = 8))
+            .unwrap_err();
+        assert_eq!(r.code, "no_system_uids");
+        // A reversed range gives none.
+        put(
+            &fx.sysroot.join("etc/login.defs"),
+            b"SYS_UID_MIN 500\nSYS_UID_MAX 300\n",
+            0o644,
+        );
+        assert!(fx.sessions.free_system_uids().is_err());
     }
 
     #[test]
@@ -4258,7 +5109,7 @@ pub(crate) mod tests {
         for interface in value.as_array_mut().unwrap() {
             if interface["ifname"] == "eth1" {
                 interface["addr_info"].as_array_mut().unwrap().push(json!({
-                    "family": "inet", "local": "198.51.100.77", "prefixlen": 32
+                    "family": "inet", "local": "203.0.114.77", "prefixlen": 32
                 }));
             }
         }
@@ -4276,7 +5127,7 @@ pub(crate) mod tests {
             "{}",
             rules[1]
         );
-        assert!(rules[1].contains("198.51.100.77"));
+        assert!(rules[1].contains("203.0.114.77"));
         // All three units gain it: the stream unit alone, the others with sets.
         for role in ["net", "browser", "stream"] {
             let line = log
@@ -4287,14 +5138,14 @@ pub(crate) mod tests {
                     ))
                 })
                 .unwrap_or_else(|| panic!("{role} in {log:#?}"));
-            assert!(line.contains("198.51.100.77"), "{line}");
+            assert!(line.contains("203.0.114.77"), "{line}");
         }
         let stream_line = log
             .iter()
             .find(|l| l.contains("-stream.service IPAddressDeny"))
             .unwrap();
         assert!(
-            stream_line.contains("198.51.100.77/32")
+            stream_line.contains("203.0.114.77/32")
                 && stream_line.contains("localhost link-local multicast")
         );
         // Asked again with the same list: nothing more.
@@ -4443,5 +5294,444 @@ pub(crate) mod tests {
         assert_eq!(req["browser"]["state"], "ok");
         assert!(req["pasta"]["message"].as_str().unwrap().contains("passt"));
         assert_eq!(status["sessions"], json!([]));
+    }
+
+    // ------------------------------------------- routes, fail closed, limits
+
+    #[test]
+    fn the_routes_of_every_table_join_the_deny_sets() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let log = fx.host.log();
+        for asked in [
+            "/usr/sbin/ip -j -4 route show table all",
+            "/usr/sbin/ip -j -6 route show table all",
+        ] {
+            assert!(log.iter().any(|l| l == asked), "{asked}");
+        }
+        // A route over the LAN gateway, one in a VPN's table and an IPv6
+        // /48 are denied like the local networks.
+        let rules = &fx.host.ruleset_files()[0];
+        for net in ["198.51.100.0/24", "203.0.113.64/26", "2001:db8:77::/48"] {
+            assert!(rules.contains(net), "{net}");
+        }
+        let browser = log
+            .iter()
+            .find(|l| l.contains("--unit=rast-session-s3f9a0c41d2b7e655-browser"))
+            .unwrap();
+        assert!(browser.contains("IPAddressDeny=") && browser.contains("198.51.100.0/24"));
+    }
+
+    #[test]
+    fn an_unreadable_or_odd_route_list_refuses_the_start() {
+        for (what, route4, route6) in [
+            ("no IPv4 answer", "", ""),
+            ("not JSON", "default via 192.0.2.1", "[]"),
+            (
+                "an entry without a destination",
+                r#"[{"dev":"eth0"}]"#,
+                "[]",
+            ),
+            ("no routes at all", "[]", "[]"),
+            ("an odd destination", r#"[{"dst":"192.0.2/24"}]"#, "[]"),
+        ] {
+            let fx = fixture();
+            fx.host.with(|s| {
+                s.route4_json = route4.into();
+                s.route6_json = route6.into();
+            });
+            let r = fx.start(SESSION).unwrap_err();
+            assert_eq!(r.code, "addresses", "{what}: {}", r.message);
+            fx.assert_clean(SESSION);
+            assert!(
+                fx.host.log().iter().all(|l| !l.contains("netns add")),
+                "{what}"
+            );
+        }
+        // The IPv6 table cannot be read while the host has IPv6 addresses.
+        let fx = fixture();
+        fx.host.with(|s| s.route6_json = String::new());
+        assert_eq!(fx.start(SESSION).unwrap_err().code, "addresses");
+        fx.assert_clean(SESSION);
+        // A host without IPv6 addresses may have no IPv6 table to list.
+        let fx = fixture();
+        fx.host.with(|s| {
+            s.addr_json = r#"[{"ifname":"eth0","addr_info":[
+                {"family":"inet","local":"192.0.2.10","prefixlen":24}]}]"#
+                .into();
+            s.route6_json = String::new();
+        });
+        assert!(fx.sessions.host_net("/usr/sbin/ip").is_ok());
+    }
+
+    #[test]
+    fn a_session_whose_rules_cannot_be_checked_is_reported_unapplied() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let applied = |fx: &Fixture| {
+            fx.sessions.serve(SessionAction::Status {}).unwrap()["sessions"][0]["addressesApplied"]
+                .clone()
+        };
+        assert_eq!(applied(&fx), true);
+        // An address list that does not parse, one `ip` cannot give, odd
+        // routes, a route list that cannot be read, no `ip` at all.
+        let original = fixture_file("ip-addr.json");
+        type Patch = Box<dyn Fn(&mut Script)>;
+        let cases: Vec<(&str, Patch)> = vec![
+            (
+                "odd addresses",
+                Box::new(|s| s.addr_json = "not json".into()),
+            ),
+            ("no addresses", Box::new(|s| s.addr_json = "[]".into())),
+            ("odd routes", Box::new(|s| s.route4_json = "[1]".into())),
+            (
+                "no IPv4 routes",
+                Box::new(|s| s.route4_json = String::new()),
+            ),
+            (
+                "no IPv6 routes",
+                Box::new(|s| s.route6_json = String::new()),
+            ),
+        ];
+        for (what, patch) in cases {
+            fx.host.with(|s| patch(s));
+            assert_eq!(applied(&fx), false, "{what}");
+            fx.host.with(|s| {
+                s.addr_json = original.clone();
+                s.route4_json = fixture_file("ip-route4.json");
+                s.route6_json = fixture_file("ip-route6.json");
+            });
+            assert_eq!(applied(&fx), true, "{what} again");
+        }
+        fs::remove_file(fx.sysroot.join("usr/sbin/ip")).unwrap();
+        assert_eq!(applied(&fx), false, "no ip");
+        // A new address whose update fails is not applied either.
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let mut value: Value = serde_json::from_str(&original).unwrap();
+        value.as_array_mut().unwrap()[2]["addr_info"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"family": "inet", "local": "198.51.100.77", "prefixlen": 32}));
+        fx.host.with(|s| s.later_addr = vec![value.to_string()]);
+        fx.host.fail_on("/usr/bin/systemctl set-property");
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["sessions"][0]["addressesChanged"], true);
+        assert_eq!(status["sessions"][0]["addressesApplied"], false);
+        // A route that appears is added the same way.
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let mut routes: Value = serde_json::from_str(&fixture_file("ip-route4.json")).unwrap();
+        routes.as_array_mut().unwrap().push(
+            json!({"type": "unicast", "dst": "192.0.0.0/22", "dev": "eth0", "protocol": "static"}),
+        );
+        fx.host.with(|s| s.route4_json = routes.to_string());
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["sessions"][0]["addressesChanged"], true);
+        assert_eq!(status["sessions"][0]["addressesApplied"], true);
+        assert!(fx.host.ruleset_files()[1].contains("192.0.1.0/24"));
+    }
+
+    #[test]
+    fn a_start_past_its_deadline_is_undone_and_refused_with_timeout() {
+        // A socket that never comes, with a long wait of its own: the
+        // deadline ends it first.
+        let mut fx = fixture();
+        fx.sessions.settings.timing.cdp = Duration::from_secs(60);
+        fx.sessions.settings.timing.deadline = Duration::from_secs(1);
+        fx.host.with(|s| s.make_cdp = false);
+        let begun = Instant::now();
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "timeout", "{}", r.message);
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        fx.assert_clean(SESSION);
+        assert!(
+            fx.host.at("/usr/bin/systemctl stop").is_some(),
+            "units were stopped"
+        );
+        // A deadline that is over before the first step makes nothing.
+        let mut fx = fixture();
+        fx.sessions.settings.timing.deadline = Duration::ZERO;
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "timeout");
+        fx.assert_clean(SESSION);
+        assert!(fx.host.log().iter().all(|l| !l.starts_with(apps::USERADD)));
+        // The helper's deadline is below the client's wait for a start.
+        let default = Timing::default();
+        assert!(default.deadline < Duration::from_secs(100));
+        assert!(default.deadline >= default.cdp + default.stream + default.uplink);
+        let _ = &mut fx;
+    }
+
+    /// A tree `levels` folders deep below `parent`'s `name`, a file at every
+    /// tenth level, and a file whose name is not UTF-8.
+    fn deep_tree(parent: &OwnedFd, name: &str, levels: usize) {
+        sys::mkdirat(parent.as_raw_fd(), OsStr::new(name)).unwrap();
+        let mut dir = sys::open_below(parent.as_raw_fd(), name).unwrap();
+        for level in 0..levels {
+            if level % 10 == 0 {
+                sys::create_file(dir.as_raw_fd(), OsStr::new("f"), b"x", 0o600).unwrap();
+            }
+            sys::mkdirat(dir.as_raw_fd(), OsStr::new("d")).unwrap();
+            dir = sys::open_below(dir.as_raw_fd(), "d").unwrap();
+        }
+        use std::os::unix::ffi::OsStrExt;
+        sys::create_file(
+            dir.as_raw_fd(),
+            OsStr::from_bytes(b"caf\xe9\xff"),
+            b"x",
+            0o600,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_tree_of_any_depth_and_any_name_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = sys::open_dir(dir.path()).unwrap();
+        fs::write(dir.path().join("keep"), b"keep").unwrap();
+        fs::write(dir.path().join("target"), b"precious").unwrap();
+        // Far past the folders a removal keeps open at once, and past what
+        // a path can name.
+        deep_tree(&parent, "tree", 400);
+        {
+            // Links inside are unlinked, never followed.
+            let tree = sys::open_below(parent.as_raw_fd(), "tree").unwrap();
+            std::os::unix::fs::symlink(dir.path(), dir.path().join("tree/up")).unwrap();
+            drop(tree);
+        }
+        // One pass cannot finish, and says so.
+        let mut budget = MAX_REMOVE_ENTRIES;
+        assert!(!remove_tree(&parent, OsStr::new("tree"), &mut budget).unwrap());
+        assert!(dir.path().join("tree").exists());
+        // The passes together do.
+        let mut budget = MAX_REMOVE_ENTRIES;
+        assert!(remove_tree_all(&parent, OsStr::new("tree"), &mut budget).unwrap());
+        assert!(!dir.path().join("tree").exists());
+        assert_eq!(fs::read(dir.path().join("keep")).unwrap(), b"keep");
+        assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"precious");
+        // A name that is not there, a plain file and a link.
+        assert!(remove_tree(&parent, OsStr::new("nothing"), &mut { 5 }).unwrap());
+        assert!(remove_tree(&parent, OsStr::new("keep"), &mut { 5 }).unwrap());
+        assert!(!dir.path().join("keep").exists());
+        std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("l")).unwrap();
+        assert!(remove_tree(&parent, OsStr::new("l"), &mut { 5 }).unwrap());
+        assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn a_removal_is_bounded_and_leaves_the_rest_for_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = sys::open_dir(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("t")).unwrap();
+        for n in 0..10 {
+            fs::write(dir.path().join(format!("t/{n}")), b"x").unwrap();
+        }
+        let mut budget = 4;
+        assert!(!remove_tree(&parent, OsStr::new("t"), &mut budget).unwrap());
+        assert_eq!(budget, 0);
+        let left = fs::read_dir(dir.path().join("t")).unwrap().count();
+        assert_eq!(left, 6);
+        assert!(!remove_tree_all(&parent, OsStr::new("t"), &mut { 0 }).unwrap());
+        assert!(remove_tree_all(&parent, OsStr::new("t"), &mut { 100 }).unwrap());
+        assert!(!dir.path().join("t").exists());
+        assert_eq!(MAX_REMOVE_ENTRIES, 200_000);
+    }
+
+    #[test]
+    fn a_walk_counts_what_a_tree_takes_and_stops_at_its_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = sys::open_dir(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("t/sub")).unwrap();
+        fs::write(dir.path().join("t/a.bin"), vec![1u8; 1 << 20]).unwrap();
+        fs::write(dir.path().join("t/sub/b.bin"), vec![1u8; 2 << 20]).unwrap();
+        // A link to a big folder outside is no part of the tree.
+        fs::write(dir.path().join("big"), vec![1u8; 8 << 20]).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("big"), dir.path().join("t/link")).unwrap();
+        let (bytes, truncated) = tree_bytes(sys::open_below(parent.as_raw_fd(), "t").unwrap());
+        assert!(!truncated);
+        assert!((3 << 20..4 << 20).contains(&bytes), "{bytes}");
+        // Past the entry cap the walk stops and says so.
+        let (_, truncated) =
+            tree_bytes_capped(sys::open_below(parent.as_raw_fd(), "t").unwrap(), 2);
+        assert!(truncated);
+        let (_, truncated) =
+            tree_bytes_capped(sys::open_below(parent.as_raw_fd(), "t").unwrap(), 4);
+        assert!(!truncated);
+        // So does a tree deeper than the folders a walk keeps open.
+        deep_tree(&parent, "deep", MAX_OPEN_DIRS + 8);
+        let (_, truncated) = tree_bytes(sys::open_below(parent.as_raw_fd(), "deep").unwrap());
+        assert!(truncated);
+    }
+
+    #[test]
+    fn the_status_reports_the_disk_a_session_and_its_profile_take() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        let entry = &status["sessions"][0];
+        assert_eq!(entry["usageTruncated"], false);
+        let free = status["disk"]["freeBytes"].as_u64().unwrap();
+        let total = status["disk"]["totalBytes"].as_u64().unwrap();
+        assert!(free > 0 && total >= free, "{free} of {total}");
+        let before = entry["downloadsBytes"].as_u64().unwrap();
+        assert_eq!(entry["profileBytes"].as_u64().unwrap() % 4096, 0);
+        // Files appear in the downloads and in the profile.
+        fs::write(
+            fx.disk_dir(SESSION).join("downloads/a.bin"),
+            vec![1u8; 1 << 20],
+        )
+        .unwrap();
+        fs::write(fx.profile().join("p.bin"), vec![1u8; 2 << 20]).unwrap();
+        // The last measurement answers for a minute: the helper does not
+        // walk the folders on every status.
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["sessions"][0]["downloadsBytes"], before);
+        // A measurement older than that is made again.
+        {
+            let mut state = fx.sessions.lock();
+            let usage = state
+                .records
+                .get_mut(SESSION)
+                .and_then(|r| r.usage.as_mut())
+                .unwrap();
+            usage.at = Instant::now()
+                .checked_sub(USAGE_TTL + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        let entry = &status["sessions"][0];
+        if Instant::now().checked_sub(USAGE_TTL).is_some() {
+            assert!(entry["downloadsBytes"].as_u64().unwrap() >= before + (1 << 20));
+            assert!(entry["profileBytes"].as_u64().unwrap() >= 2 << 20);
+        }
+        // A session that is still starting has no numbers.
+        let _hold = fx.sessions.reserve("browser", OTHER, 8).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        let starting = status["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["session"] == OTHER)
+            .unwrap();
+        assert!(starting.get("downloadsBytes").is_none());
+    }
+
+    /// Makes `downloads/locked/f` that no removal can unlink.
+    fn lock_a_file(fx: &Fixture, session: &str) -> PathBuf {
+        let locked = fx.disk_dir(session).join("downloads/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("f"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        locked
+    }
+
+    #[test]
+    fn folders_that_would_not_go_leave_no_record_and_are_retried() {
+        if euid() == 0 {
+            return; // root unlinks from a read-only folder
+        }
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let locked = lock_a_file(&fx, SESSION);
+        let answer = fx
+            .sessions
+            .serve(SessionAction::Stop {
+                app: crate::terminal::AppId::new("browser").unwrap(),
+                session: SessionId::new(SESSION).unwrap(),
+            })
+            .unwrap();
+        assert_eq!(answer, json!({"stopped": true, "foldersLeft": true}));
+        // The session is over: no record, no unit, no namespace.
+        assert!(!fx.sessions.lock().records.contains_key(SESSION));
+        assert!(fx.host.with(|s| s.units.is_empty()));
+        assert!(!fx.netns(&netns_name(SESSION)).exists());
+        assert!(
+            fx.disk_dir(SESSION).exists(),
+            "the folder that would not go"
+        );
+        assert!(!fx.session_dir(SESSION).exists(), "the other folder went");
+        // The status names what is left, and tries again on every call.
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["sessions"], json!([]));
+        assert_eq!(
+            status["leftovers"],
+            json!([{"app": "browser", "session": SESSION}])
+        );
+        // The same account may start again meanwhile.
+        fx.start(OTHER).unwrap();
+        fx.sessions.stop("browser", OTHER).unwrap();
+        // Once it can go, the next status removes it and forgets it.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["leftovers"], json!([]));
+        assert!(!fx.disk_dir(SESSION).exists());
+        fx.assert_clean(SESSION);
+    }
+
+    #[test]
+    fn the_sweep_keeps_the_folders_it_could_not_remove_as_leftovers() {
+        if euid() == 0 {
+            return;
+        }
+        let fx = fixture();
+        fs::create_dir_all(fx.disk_dir(SESSION).join("downloads")).unwrap();
+        let locked = lock_a_file(&fx, SESSION);
+        fs::create_dir_all(fx.session_dir(OTHER).join("cdp")).unwrap();
+        let report = fx.sessions.sweep();
+        assert_eq!(report.folders, 1, "only the other session's folder went");
+        assert!(fx.disk_dir(SESSION).exists() && !fx.session_dir(OTHER).exists());
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(
+            status["leftovers"],
+            json!([{"app": "browser", "session": SESSION}])
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["leftovers"], json!([]));
+        assert!(!fx.disk_dir(SESSION).exists());
+    }
+
+    #[test]
+    fn a_namespace_that_stays_keeps_the_record_so_a_stop_can_try_again() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        fx.host.fail_on("/usr/sbin/ip netns delete");
+        let r = fx
+            .sessions
+            .serve(SessionAction::Stop {
+                app: crate::terminal::AppId::new("browser").unwrap(),
+                session: SessionId::new(SESSION).unwrap(),
+            })
+            .unwrap_err();
+        assert_eq!(r.code, "netns_failed");
+        assert!(fx.sessions.lock().records.contains_key(SESSION));
+        assert!(fx.disk_dir(SESSION).exists(), "nothing else was touched");
+        // The next stop (RAST stops what it does not hold) finishes.
+        fx.host.with(|s| s.fail.clear());
+        fx.sessions.stop("browser", SESSION).unwrap();
+        fx.assert_clean(SESSION);
+    }
+
+    #[test]
+    fn the_session_units_do_not_expand_environment_and_take_a_private_shm() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let log = fx.host.log();
+        let runs: Vec<&String> = log.iter().filter(|l| l.starts_with(SYSTEMD_RUN)).collect();
+        assert_eq!(runs.len(), 3);
+        for run in &runs {
+            assert!(run.contains(" --expand-environment=no "), "{run}");
+        }
+        for role in ["browser", "stream"] {
+            let run = runs
+                .iter()
+                .find(|l| l.contains(&format!("-{role} ")))
+                .unwrap();
+            assert!(
+                run.contains("TemporaryFileSystem=/dev/shm:mode=1777,size=512M"),
+                "{role}"
+            );
+        }
     }
 }

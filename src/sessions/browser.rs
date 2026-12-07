@@ -890,9 +890,22 @@ pub fn judge(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub pid: u32,
+    /// The process's start time (`starttime` of `/proc/<pid>/stat`, clock
+    /// ticks since boot): with the pid it names one process, so a pid the
+    /// kernel hands out again is a new process to the watch.
+    pub start: u64,
     pub kind: ProcKind,
     pub status: ProcStatus,
     pub user_ns: UserNs,
+}
+
+/// The 22nd field of `/proc/<pid>/stat`: the process's start time. The
+/// command name (field 2) sits in parentheses and may hold spaces and
+/// parentheses of its own, so the fields are counted after the last `)`.
+pub fn parse_start_time(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // Field 3 (the state) is the first after the name.
+    rest.split_whitespace().nth(19)?.parse().ok()
 }
 
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
@@ -933,6 +946,14 @@ pub fn scan(proc_root: &Path, own_uid: u32, own_ns: Option<&OsStr>) -> Vec<Found
         if status.uid != Some(own_uid) {
             continue;
         }
+        // A process whose start time cannot be read cannot be told from the
+        // next one with its pid: left out like one that ended.
+        let Some(start) = read_capped(&dir.join("stat"))
+            .ok()
+            .and_then(|raw| parse_start_time(&String::from_utf8_lossy(&raw)))
+        else {
+            continue;
+        };
         let user_ns = match (fs::read_link(dir.join("ns/user")), own_ns) {
             (Ok(link), Some(own)) if link.as_os_str() == own => UserNs::Same,
             (Ok(_), Some(_)) => UserNs::Other,
@@ -940,6 +961,7 @@ pub fn scan(proc_root: &Path, own_uid: u32, own_ns: Option<&OsStr>) -> Vec<Found
         };
         found.push(Found {
             pid,
+            start,
             kind,
             status,
             user_ns,
@@ -960,39 +982,50 @@ pub fn own_status(proc_root: &Path) -> ProcStatus {
 #[derive(Debug, Default)]
 pub struct SandboxWatch {
     /// Seen once: judged on the next scan, so a process that has just forked
-    /// has time to install its filter.
-    pending: HashSet<u32>,
-    judged: HashSet<u32>,
+    /// has time to install its filter. Processes are named by pid and start
+    /// time.
+    pending: HashSet<(u32, u64)>,
+    judged: HashSet<(u32, u64)>,
     /// The program's own `Seccomp_filters`, when the kernel says.
     pub own_filters: Option<u32>,
-    /// A renderer or GPU process passed.
+    /// A renderer passed: in a user namespace of its own, and (where the
+    /// kernel prints the count) with more filters than the program has. A
+    /// GPU process alone never sets it.
     pub verified: bool,
 }
 
 impl SandboxWatch {
     /// Takes one scan; the first miss is the answer.
     pub fn observe(&mut self, scanned: &[Found]) -> Result<(), &'static str> {
-        let present: HashSet<u32> = scanned.iter().map(|f| f.pid).collect();
+        let present: HashSet<(u32, u64)> = scanned.iter().map(|f| (f.pid, f.start)).collect();
         self.pending.retain(|p| present.contains(p));
         self.judged.retain(|p| present.contains(p));
         for f in scanned {
-            if self.judged.contains(&f.pid) {
+            let key = (f.pid, f.start);
+            if self.judged.contains(&key) {
                 continue;
             }
-            if !self.pending.remove(&f.pid) {
-                self.pending.insert(f.pid);
+            if !self.pending.remove(&key) {
+                self.pending.insert(key);
                 continue;
             }
             match judge(&f.kind, &f.status, f.user_ns, self.own_filters) {
                 Verdict::Failed(why) => return Err(why),
                 Verdict::Sandboxed => {
-                    if matches!(f.kind, ProcKind::Renderer | ProcKind::Gpu) {
+                    // Only a renderer proves the sandbox: it must sit in a
+                    // user namespace of its own and carry the filter Chrome
+                    // adds (more than the program's own, where the kernel
+                    // counts them).
+                    let more_filters = self
+                        .own_filters
+                        .is_none_or(|own| f.status.seccomp_filters.is_some_and(|n| n > own));
+                    if f.kind == ProcKind::Renderer && f.user_ns == UserNs::Other && more_filters {
                         self.verified = true;
                     }
-                    self.judged.insert(f.pid);
+                    self.judged.insert(key);
                 }
                 Verdict::Skipped => {
-                    self.judged.insert(f.pid);
+                    self.judged.insert(key);
                 }
             }
         }
@@ -1718,7 +1751,7 @@ impl Running {
             .map_err(|why| BrowserError::Sandbox(why.to_string()))?;
         if !self.sandbox.verified && elapsed >= SANDBOX_DEADLINE {
             return Err(BrowserError::Sandbox(format!(
-                "no sandboxed renderer or GPU process was seen within {} s (first look at {} s)",
+                "no sandboxed renderer was seen within {} s (first look at {} s)",
                 SANDBOX_DEADLINE.as_secs(),
                 SANDBOX_FIRST.as_secs()
             )));
@@ -2504,11 +2537,22 @@ mod tests {
         }
     }
 
+    /// A `/proc/<pid>/stat` line: 52 fields, the name with a space and a
+    /// parenthesis in it, `start` the 22nd.
+    fn proc_stat(pid: u32, start: u64) -> String {
+        let mut fields: Vec<String> = vec!["S".into()];
+        fields.extend((4..=21).map(|n| n.to_string()));
+        fields.push(start.to_string());
+        fields.extend((23..=52).map(|n| n.to_string()));
+        format!("{pid} (chrome (sand) box) {}\n", fields.join(" "))
+    }
+
     fn fixture_process(root: &Path, pid: u32, cmdline: &str, status: &str, ns: Option<&str>) {
         let dir = root.join(pid.to_string());
         fs::create_dir_all(dir.join("ns")).unwrap();
         fs::write(dir.join("cmdline"), cmdline.replace(' ', "\0")).unwrap();
         fs::write(dir.join("status"), status).unwrap();
+        fs::write(dir.join("stat"), proc_stat(pid, 1000 + u64::from(pid))).unwrap();
         if let Some(ns) = ns {
             symlink(ns, dir.join("ns/user")).unwrap();
         }
@@ -2548,16 +2592,22 @@ mod tests {
         let found = scan(p, 1234, Some(OsStr::new("user:[1]")));
         let pids: Vec<u32> = found.iter().map(|f| f.pid).collect();
         assert_eq!(pids, [101, 102, 103]);
+        assert_eq!(found[0].start, 1101);
         assert_eq!(found[0].user_ns, UserNs::Same);
         assert_eq!(found[1].user_ns, UserNs::Other);
         assert_eq!(found[1].kind, ProcKind::Renderer);
         assert_eq!(found[2].user_ns, UserNs::Unknown);
         assert_eq!(scan(&p.join("missing"), 1234, None), []);
+        // A process whose start time cannot be read is left out.
+        fs::remove_file(p.join("102/stat")).unwrap();
+        let found = scan(p, 1234, Some(OsStr::new("user:[1]")));
+        assert_eq!(found.iter().map(|f| f.pid).collect::<Vec<_>>(), [101, 103]);
     }
 
     fn found(pid: u32, kind: ProcKind, st: ProcStatus, ns: UserNs) -> Found {
         Found {
             pid,
+            start: 1000,
             kind,
             status: st,
             user_ns: ns,
@@ -2588,10 +2638,14 @@ mod tests {
         w.observe(&[flash]).unwrap();
         w.observe(&[]).unwrap();
         assert!(!w.verified);
-        // a later process with the same pid is judged afresh
-        let again = found(8, ProcKind::Gpu, status(2, 1), UserNs::Same);
-        w.observe(std::slice::from_ref(&again)).unwrap();
-        w.observe(&[again]).unwrap();
+        // a GPU process alone never verifies, in a namespace of its own or not
+        let gpu = found(8, ProcKind::Gpu, status(2, 1), UserNs::Other);
+        w.observe(std::slice::from_ref(&gpu)).unwrap();
+        w.observe(&[gpu]).unwrap();
+        assert!(!w.verified);
+        let renderer = found(9, ProcKind::Renderer, status(2, 1), UserNs::Other);
+        w.observe(std::slice::from_ref(&renderer)).unwrap();
+        w.observe(&[renderer]).unwrap();
         assert!(w.verified);
         // skipped kinds never verify
         let mut w = SandboxWatch::default();
@@ -2599,6 +2653,89 @@ mod tests {
         w.observe(std::slice::from_ref(&zygote)).unwrap();
         w.observe(&[zygote]).unwrap();
         assert!(!w.verified);
+    }
+
+    #[test]
+    fn only_a_renderer_with_its_own_filters_and_namespace_verifies() {
+        let with_filters = |n: u32| ProcStatus {
+            seccomp_filters: Some(n),
+            ..status(2, 1)
+        };
+        let twice = |w: &mut SandboxWatch, f: &Found| {
+            w.observe(std::slice::from_ref(f))?;
+            w.observe(std::slice::from_ref(f))
+        };
+        // The kernel counts: the program has 3 filters.
+        let mut w = SandboxWatch {
+            own_filters: Some(3),
+            ..SandboxWatch::default()
+        };
+        // GPU process with more filters: judged fine, still no proof.
+        let gpu = found(1, ProcKind::Gpu, with_filters(5), UserNs::Other);
+        twice(&mut w, &gpu).unwrap();
+        assert!(!w.verified);
+        // A renderer with the program's own count only: refused.
+        let plain = found(2, ProcKind::Renderer, with_filters(3), UserNs::Other);
+        assert!(twice(&mut w, &plain).is_err());
+        assert!(!w.verified);
+        // One in the program's namespace: refused.
+        let mut w = SandboxWatch {
+            own_filters: Some(3),
+            ..SandboxWatch::default()
+        };
+        let same = found(3, ProcKind::Renderer, with_filters(4), UserNs::Same);
+        assert!(twice(&mut w, &same).is_err());
+        assert!(!w.verified);
+        // One with a namespace of its own and a filter more: the proof.
+        let mut w = SandboxWatch {
+            own_filters: Some(3),
+            ..SandboxWatch::default()
+        };
+        let good = found(4, ProcKind::Renderer, with_filters(4), UserNs::Other);
+        twice(&mut w, &good).unwrap();
+        assert!(w.verified);
+        // No count on this kernel: the namespace and seccomp decide.
+        let mut w = SandboxWatch::default();
+        let good = found(5, ProcKind::Renderer, status(2, 1), UserNs::Other);
+        twice(&mut w, &good).unwrap();
+        assert!(w.verified);
+    }
+
+    #[test]
+    fn processes_are_named_by_pid_and_start_time() {
+        let mut w = SandboxWatch::default();
+        let good = found(7, ProcKind::Renderer, status(2, 1), UserNs::Other);
+        w.observe(std::slice::from_ref(&good)).unwrap();
+        w.observe(std::slice::from_ref(&good)).unwrap();
+        // The pid comes back for another process (a later start time) with
+        // no filter: it is a new process, seen once, then judged and refused.
+        let reused = Found {
+            start: 2000,
+            ..found(7, ProcKind::Renderer, status(0, 0), UserNs::Same)
+        };
+        assert_eq!(w.observe(std::slice::from_ref(&reused)), Ok(()));
+        assert!(w.observe(&[reused]).is_err());
+        // The same pid with the same start time stays judged.
+        let mut w = SandboxWatch::default();
+        w.observe(std::slice::from_ref(&good)).unwrap();
+        w.observe(std::slice::from_ref(&good)).unwrap();
+        w.observe(&[good]).unwrap();
+    }
+
+    #[test]
+    fn the_start_time_is_the_22nd_field_after_the_name() {
+        assert_eq!(parse_start_time(&proc_stat(77, 123_456)), Some(123_456));
+        // A name with spaces and parentheses cannot move the count (the
+        // fixture's is `chrome (sand) box`).
+        assert!(proc_stat(1, 9).contains("(chrome (sand) box)"));
+        for bad in [
+            "",
+            "1 (x",
+            "1 (x) S 1 2",
+            "1 (x) S a b c d e f g h i j k l m n o p q r s",
+        ] {
+            assert_eq!(parse_start_time(bad), None, "{bad:?}");
+        }
     }
 
     // ----------------------------------------------------------- X11 bytes

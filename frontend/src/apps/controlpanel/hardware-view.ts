@@ -216,7 +216,9 @@ function parseManual(raw: unknown): { name: string; url: string } | null {
   const name = strOrNull(e.name);
   const url = httpsUrlOn(e.url, MANUAL_HOSTS);
   if (!name || !url) return null;
-  return new URL(url).pathname.startsWith("/chrome") ? { name, url } : null;
+  // The path is /chrome or below it: not another name that starts with it.
+  const path = new URL(url).pathname;
+  return path === "/chrome" || path.startsWith("/chrome/") ? { name, url } : null;
 }
 
 function parseSystem(raw: unknown): HardwareSystem | null {
@@ -695,7 +697,7 @@ export function manualNeeds(rows: readonly HardwareVideoRow[]): HardwareInstallP
 
 // ---- Browser sessions ----------------------------------------------------------------------------
 
-const REQUIREMENT_KEYS: SessionRequirementKey[] = ["browser", "network", "display", "media", "audio"];
+const REQUIREMENT_KEYS: SessionRequirementKey[] = ["browser", "network", "display", "media", "audio", "users"];
 
 function parseSession(raw: unknown): HardwareSession | null {
   const e = obj(raw);
@@ -788,12 +790,13 @@ export const REQUIREMENT_WORDS: Record<SessionRequirementKey, { label: string; w
   display: { label: "Virtual screen", why: "A screen inside each session where the browser draws its pages." },
   media: { label: "Video streaming", why: "GStreamer parts that turn the screen into video for the app's window." },
   audio: { label: "Sound", why: "Carries the browser's sound to the window. Sessions run without sound until it is installed." },
+  users: { label: "Free user ids", why: "Each account's browser runs as a user of its own. A new one needs room among the server's system user ids." },
 };
 
 /** "Ready", "Not installed" or "Waiting for the helper" for a requirement's value. */
 export function requirementState(row: SessionRequirement): string {
   if (row.state === "ok") return row.detail ? `Ready · ${row.detail}` : "Ready";
-  if (row.state === "missing") return "Not installed";
+  if (row.state === "missing") return row.key === "users" ? "Too few free" : "Not installed";
   return "Waiting for the helper";
 }
 

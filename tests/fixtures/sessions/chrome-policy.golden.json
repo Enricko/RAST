@@ -1,11 +1,13 @@
 {
   "AllowFileSelectionDialogs": true,
   "AudioCaptureAllowed": false,
+  "AutoLaunchProtocolsFromOrigins": [],
   "BackgroundModeEnabled": false,
   "BrowserAddPersonEnabled": false,
   "BrowserGuestModeEnabled": false,
   "BrowserSignin": 0,
   "DefaultBrowserSettingEnabled": false,
+  "DefaultFileSystemReadGuardSetting": 2,
   "DefaultFileSystemWriteGuardSetting": 2,
   "DefaultGeolocationSetting": 2,
   "DefaultNotificationsSetting": 2,
@@ -20,6 +22,7 @@
   "ExtensionInstallBlocklist": [
     "*"
   ],
+  "ExternalProtocolDialogShowAlwaysOpenCheckbox": false,
   "MetricsReportingEnabled": false,
   "PasswordManagerEnabled": false,
   "PrintingEnabled": false,

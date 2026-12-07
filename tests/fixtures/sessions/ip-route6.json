@@ -1,0 +1,9 @@
+[
+  {"type": "unicast", "dst": "2001:db8:1:2::/64", "dev": "eth0", "protocol": "kernel", "metric": 256, "flags": [], "pref": "medium"},
+  {"type": "unicast", "dst": "fe80::/64", "dev": "eth0", "protocol": "kernel", "metric": 256, "flags": [], "pref": "medium"},
+  {"type": "unicast", "dst": "default", "gateway": "fe80::1", "dev": "eth0", "protocol": "ra", "metric": 1024, "flags": ["onlink"], "pref": "medium"},
+  {"type": "unicast", "dst": "2001:db8:77::/48", "gateway": "fe80::2", "dev": "eth0", "protocol": "static", "metric": 1024, "flags": [], "pref": "medium"},
+  {"type": "local", "dst": "::1", "dev": "lo", "table": "local", "protocol": "kernel", "metric": 0, "flags": [], "pref": "medium"},
+  {"type": "local", "dst": "2001:db8:1:2::10", "dev": "eth0", "table": "local", "protocol": "kernel", "metric": 0, "flags": [], "pref": "medium"},
+  {"type": "multicast", "dst": "ff00::/8", "dev": "eth0", "table": "local", "protocol": "kernel", "metric": 256, "flags": [], "pref": "medium"}
+]

@@ -526,7 +526,7 @@ pub enum FlagError {
 
 /// Flags that never reach Chrome: they switch off its sandbox, open it to
 /// remote control, or weaken page security.
-pub const FORBIDDEN_FLAGS: [&str; 15] = [
+pub const FORBIDDEN_FLAGS: [&str; 29] = [
     "--no-sandbox",
     "--disable-setuid-sandbox",
     "--disable-namespace-sandbox",
@@ -542,6 +542,22 @@ pub const FORBIDDEN_FLAGS: [&str; 15] = [
     "--ignore-certificate-errors",
     "--allow-running-insecure-content",
     "--user-agent",
+    // Programs and libraries Chrome would run, extensions, and the ways to
+    // change what its network, its features or its engine do.
+    "--renderer-cmd-prefix",
+    "--utility-cmd-prefix",
+    "--gpu-launcher",
+    "--browser-subprocess-path",
+    "--disable-features",
+    "--js-flags",
+    "--disable-site-isolation-trials",
+    "--in-process-gpu",
+    "--load-extension",
+    "--proxy-server",
+    "--host-resolver-rules",
+    "--remote-allow-origins",
+    "--allow-file-access-from-files",
+    "--unsafely-treat-insecure-origin-as-secure",
 ];
 
 /// Where the session's profile is, inside the browser unit.
@@ -549,10 +565,14 @@ pub const PROFILE_DIR: &str = "/run/session/profile";
 /// Chrome's disk cache limit: 256 MiB.
 pub const DISK_CACHE_BYTES: u64 = 268_435_456;
 
-/// The forbidden flag `flag` is, if any (`--user-agent=x` counts).
+/// The forbidden flag `flag` is, if any. A flag matches by prefix, so every
+/// form counts: `--user-agent=x`, `--js-flags=--expose-gc` and a longer name
+/// that starts with a forbidden one.
 fn forbidden(flag: &str) -> Option<&'static str> {
-    let name = flag.split('=').next().unwrap_or(flag);
-    FORBIDDEN_FLAGS.iter().copied().find(|f| *f == name)
+    FORBIDDEN_FLAGS
+        .iter()
+        .copied()
+        .find(|banned| flag.starts_with(banned))
 }
 
 /// Chrome's arguments (§18.8), fixed: kiosk, the screen's size and scale,
@@ -629,10 +649,16 @@ pub fn policy() -> Value {
         "DefaultWebUsbGuardSetting": 2,
         "DefaultWebHidGuardSetting": 2,
         "DefaultWebBluetoothGuardSetting": 2,
+        "DefaultFileSystemReadGuardSetting": 2,
         "DefaultFileSystemWriteGuardSetting": 2,
         "AudioCaptureAllowed": false,
         "VideoCaptureAllowed": false,
+        // Kept on for now: the file dialogs list the unit's own file system
+        // (the paths that matter are inaccessible to it). Task 23 checks
+        // whether CDP can intercept the dialog and decides then (§18.8).
         "AllowFileSelectionDialogs": true,
+        "ExternalProtocolDialogShowAlwaysOpenCheckbox": false,
+        "AutoLaunchProtocolsFromOrigins": [],
         "MetricsReportingEnabled": false,
         "BackgroundModeEnabled": false,
         "DefaultBrowserSettingEnabled": false
@@ -1150,13 +1176,27 @@ about:blank"
 
     #[test]
     fn the_flags_never_hold_a_forbidden_flag() {
-        assert_eq!(FORBIDDEN_FLAGS.len(), 15);
+        assert_eq!(FORBIDDEN_FLAGS.len(), 29);
         for must in [
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--single-process",
             "--remote-debugging-port",
             "--disable-web-security",
+            "--renderer-cmd-prefix",
+            "--utility-cmd-prefix",
+            "--gpu-launcher",
+            "--browser-subprocess-path",
+            "--disable-features",
+            "--js-flags",
+            "--disable-site-isolation-trials",
+            "--in-process-gpu",
+            "--load-extension",
+            "--proxy-server",
+            "--host-resolver-rules",
+            "--remote-allow-origins",
+            "--allow-file-access-from-files",
+            "--unsafely-treat-insecure-origin-as-secure",
         ] {
             assert!(FORBIDDEN_FLAGS.contains(&must), "{must}");
         }
@@ -1203,6 +1243,26 @@ about:blank"
         }
         assert_eq!(forbidden("--user-data-dir=/x"), None);
         assert_eq!(forbidden("--remote-debugging-pipe"), None);
+        // Matching is by prefix: every `=` form and a longer name count, and
+        // a flag the fixed list builds today is not among them.
+        for flag in [
+            "--js-flags=--expose-gc",
+            "--disable-features=SitePerProcess",
+            "--proxy-server=socks5://x",
+            "--load-extension=/tmp/e",
+            "--renderer-cmd-prefix=strace",
+            "--host-resolver-rules=MAP * x",
+            "--remote-allow-origins=*",
+            "--no-sandbox-and-elevated",
+            "--unsafely-treat-insecure-origin-as-secure=http://x",
+        ] {
+            assert!(forbidden(flag).is_some(), "{flag}");
+        }
+        assert_eq!(forbidden("--disable-background-timer-throttling"), None);
+        assert_eq!(
+            forbidden("--autoplay-policy=no-user-gesture-required"),
+            None
+        );
     }
 
     #[test]
@@ -1281,7 +1341,13 @@ about:blank"
         assert_eq!(p["RestoreOnStartup"], 1);
         assert_eq!(p["AudioCaptureAllowed"], false);
         assert_eq!(p["VideoCaptureAllowed"], false);
+        // The file dialogs stay on until task 23 decides (§18.8); the file
+        // system guards and the external protocol prompts are shut.
         assert_eq!(p["AllowFileSelectionDialogs"], true);
+        assert_eq!(p["DefaultFileSystemReadGuardSetting"], 2);
+        assert_eq!(p["DefaultFileSystemWriteGuardSetting"], 2);
+        assert_eq!(p["ExternalProtocolDialogShowAlwaysOpenCheckbox"], false);
+        assert_eq!(p["AutoLaunchProtocolsFromOrigins"], json!([]));
         let blocked: Vec<&str> = p["URLBlocklist"]
             .as_array()
             .unwrap()
@@ -1319,7 +1385,7 @@ about:blank"
         ] {
             assert_eq!(p[key], false, "{key}");
         }
-        assert_eq!(p.as_object().unwrap().len(), 28);
+        assert_eq!(p.as_object().unwrap().len(), 31);
         // No path or address of this host in it.
         assert!(!policy_json().contains("/home") && !policy_json().contains("/root"));
     }
