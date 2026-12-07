@@ -176,6 +176,57 @@ impl Hardware {
         let _ = self.sessions.set(Arc::downgrade(sessions));
     }
 
+    /// Lets the install report see which apps declare browser sessions (set
+    /// once at start; a second call changes nothing).
+    pub fn attach_apps(&self, apps: &crate::apphost::AppHost) {
+        let _ = self.apps.set(apps.clone());
+    }
+
+    /// Tests: the session needs the report treats as missing, in place of
+    /// the session service's requirements.
+    #[doc(hidden)]
+    pub fn set_session_needs_for_tests(&self, needs: Vec<super::needs::NeedId>) {
+        *self
+            .session_needs_for_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(needs);
+    }
+
+    /// Whether an installed app declares `app.server.sessions`.
+    fn declares_sessions(&self) -> bool {
+        self.apps.get().is_some_and(|apps| {
+            apps.list().iter().any(|app| {
+                app.spec
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| server.sessions.is_some())
+            })
+        })
+    }
+
+    /// The session needs that are missing, while an installed app declares
+    /// `app.server.sessions` (none otherwise): the `need` of each row of the
+    /// session service's requirements that says `missing`.
+    pub(crate) async fn session_needs(&self) -> Vec<super::needs::NeedId> {
+        if !self.declares_sessions() {
+            return Vec::new();
+        }
+        if let Some(needs) = self
+            .session_needs_for_tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return needs;
+        }
+        match self.sessions() {
+            Some(sessions) => {
+                super::needs::missing_session_needs(&sessions.requirements(false).await.json)
+            }
+            None => Vec::new(),
+        }
+    }
+
     fn sessions(&self) -> Option<Arc<crate::sessions::service::Sessions>> {
         self.sessions.get().and_then(std::sync::Weak::upgrade)
     }

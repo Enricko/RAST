@@ -375,6 +375,12 @@ pub struct Hardware {
     /// The browser sessions that hold leases (see [`crate::sessions`]); set
     /// once at start. Weak: the service holds this one.
     sessions: std::sync::OnceLock<std::sync::Weak<crate::sessions::service::Sessions>>,
+    /// The installed apps, to see whether one declares browser sessions
+    /// (set once at start).
+    apps: std::sync::OnceLock<crate::apphost::AppHost>,
+    /// Tests: the session needs the report treats as missing, in place of
+    /// the session service's requirements.
+    session_needs_for_tests: Mutex<Option<Vec<needs::NeedId>>>,
     /// Refusals already in the activity log this minute.
     refusals: Mutex<lease_service::Refusals>,
     /// A fixture root that later inventory reads use instead of `root`
@@ -421,6 +427,8 @@ impl Hardware {
             leases: Arc::new(leases::Leases::new()),
             sampling: std::sync::OnceLock::new(),
             sessions: std::sync::OnceLock::new(),
+            apps: std::sync::OnceLock::new(),
+            session_needs_for_tests: Mutex::new(None),
             refusals: Mutex::default(),
             test_root: std::sync::OnceLock::new(),
             distro: Mutex::new(None),

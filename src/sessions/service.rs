@@ -550,6 +550,12 @@ impl Sessions {
         build_requirements(helper, status.as_ref(), self.hardware.gstreamer_missing())
     }
 
+    /// Drops the cached helper answer: the next [`Self::requirements`] asks
+    /// again (after an install on Control Panel → Hardware).
+    pub fn forget_requirements(&self) {
+        *self.requirements.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     async fn ask_helper(&self) -> (Helper, Option<Value>) {
         let client = self.client();
         let helper = match client.status().await {
@@ -2007,6 +2013,26 @@ mod tests {
             .code,
             "helper_old"
         );
+    }
+
+    #[tokio::test]
+    async fn an_install_drops_the_cached_requirements() {
+        let rig = rig().await;
+        {
+            rig.helper.script().requirements["pasta"] = json!({"state": "missing"});
+        }
+        let first = rig.sessions.requirements(false).await;
+        assert_eq!(first.json["network"]["state"], "missing");
+        // The package arrives; the 10 s answer still says missing.
+        {
+            rig.helper.script().requirements["pasta"] = json!({"state": "ok"});
+        }
+        let cached = rig.sessions.requirements(false).await;
+        assert_eq!(cached.json["network"]["state"], "missing");
+        // After the install the next read asks the helper again.
+        rig.sessions.forget_requirements();
+        let fresh = rig.sessions.requirements(false).await;
+        assert_eq!(fresh.json["network"], json!({"state": "ok"}));
     }
 
     #[tokio::test]

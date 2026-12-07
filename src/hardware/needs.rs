@@ -158,9 +158,48 @@ impl NeedId {
         }
     }
 
+    /// The needs of a browser session (§18.8): the ones its requirements
+    /// name.
+    pub const SESSION: [NeedId; 8] = [
+        Self::Pasta,
+        Self::Xvfb,
+        Self::Pulseaudio,
+        Self::Chromium,
+        Self::Nftables,
+        Self::GstWebrtc,
+        Self::GstNice,
+        Self::GstBase,
+    ];
+
+    /// One of [`Self::SESSION`].
+    pub fn is_session(self) -> bool {
+        Self::SESSION.contains(&self)
+    }
+
     fn is_nvidia(self) -> bool {
         matches!(self, Self::NvidiaEncode | Self::NvidiaDecode)
     }
+}
+
+/// The session needs a `requirements` object (§18.3) calls missing, in the
+/// order of its rows (browser, network, display, media, audio), once each.
+pub fn missing_session_needs(requirements: &Value) -> Vec<NeedId> {
+    let mut out = Vec::new();
+    for key in ["browser", "network", "display", "media", "audio"] {
+        let row = &requirements[key];
+        if row["state"] != "missing" {
+            continue;
+        }
+        let id = row["need"]
+            .as_str()
+            .and_then(|name| NeedId::SESSION.iter().find(|n| n.as_str() == name));
+        if let Some(id) = id {
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+    }
+    out
 }
 
 /// A stored version that fails [`valid_version`] reads as none.

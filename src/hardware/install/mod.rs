@@ -181,6 +181,9 @@ pub struct Context {
     pub repos: Repositories,
     /// The driver's owner per module version.
     pub owners: BTreeMap<String, DriverOwner>,
+    /// The browser-session needs that are missing, while an installed app
+    /// declares `app.server.sessions` (§18.11).
+    pub session: Vec<super::needs::NeedId>,
 }
 
 impl Context {
@@ -190,6 +193,7 @@ impl Context {
             system: System::read(std::path::Path::new("/nonexistent")),
             repos: Repositories::default(),
             owners: BTreeMap::new(),
+            session: Vec::new(),
         }
     }
 
@@ -212,6 +216,9 @@ pub struct Entry {
     pub needs: Vec<Need>,
     /// The rows it fixes: (device, PCI address, API, codec, direction).
     pub fixes: Vec<Value>,
+    /// Some video row or the GStreamer tools name the package (`for`:
+    /// `video`); otherwise only a browser session needs it (`sessions`).
+    pub video: bool,
 }
 
 impl Entry {
@@ -258,6 +265,7 @@ pub fn entries(rows: &[VideoResult], no_tool: bool, ctx: &Context) -> Vec<Entry>
                 suggestion,
                 needs: vec![need],
                 fixes: vec![fix],
+                video: true,
             }),
         }
     }
@@ -273,7 +281,47 @@ pub fn entries(rows: &[VideoResult], no_tool: bool, ctx: &Context) -> Vec<Entry>
                 suggestion,
                 needs: vec![need],
                 fixes: Vec::new(),
+                video: true,
             });
+        }
+    }
+    out
+}
+
+/// [`entries`] and the missing browser-session needs `session` (§18.11): a
+/// need whose package a video row already suggests joins that entry; the
+/// others follow, in the order given. A need with no package on this system
+/// stays when the tables name a manual page for it (Ubuntu's Chromium): an
+/// entry without a package, which no install accepts.
+pub fn entries_with_sessions(rows: &[VideoResult], no_tool: bool, ctx: &Context) -> Vec<Entry> {
+    let mut out = entries(rows, no_tool, ctx);
+    let resolver = ctx.resolver();
+    for id in ctx.session.iter().filter(|id| id.is_session()) {
+        let need = Need::new(*id);
+        let suggestion = resolver.resolve(&need);
+        let Some(package) = suggestion.package.clone() else {
+            if suggestion.manual.is_some() {
+                out.push(Entry {
+                    suggestion,
+                    needs: vec![need],
+                    fixes: Vec::new(),
+                    video: false,
+                });
+            }
+            continue;
+        };
+        match out.iter_mut().find(|e| e.package() == package) {
+            Some(found) => {
+                if !found.needs.contains(&need) {
+                    found.needs.push(need);
+                }
+            }
+            None => out.push(Entry {
+                suggestion,
+                needs: vec![need],
+                fixes: Vec::new(),
+                video: false,
+            }),
         }
     }
     out
@@ -312,12 +360,13 @@ pub fn report(
     running: Option<&Running>,
 ) -> Value {
     Value::Array(
-        entries(rows, no_tool, ctx)
+        entries_with_sessions(rows, no_tool, ctx)
             .into_iter()
             .map(|e| {
-                let mine = running.filter(|r| r.package == e.package());
+                let mine = running.filter(|r| !e.package().is_empty() && r.package == e.package());
                 let s = &e.suggestion;
-                json!({
+                let mut entry = json!({
+                    "for": if e.video { "video" } else { "sessions" },
                     "package": s.package,
                     "manager": s.manager.map(Manager::as_str),
                     "version": s.need.version,
@@ -330,7 +379,22 @@ pub fn report(
                     "fixes": e.fixes,
                     "installing": mine.is_some(),
                     "jobId": mine.and_then(|r| (!r.job_id.is_empty()).then(|| r.job_id.clone())),
-                })
+                });
+                if let Some(object) = entry.as_object_mut() {
+                    // The first need names the row on the page.
+                    let first = e.needs.first().map(|n| n.id);
+                    object.insert("need".into(), json!(first.map(|id| id.as_str())));
+                    object.insert("label".into(), json!(first.map(|id| id.label())));
+                    object.insert("upstream".into(), json!(first.map(|id| id.upstream())));
+                    // Only an entry with a page of its own carries the key.
+                    if let Some(manual) = s.manual {
+                        object.insert(
+                            "manual".into(),
+                            json!({"name": manual.name, "url": manual.url}),
+                        );
+                    }
+                }
+                entry
             })
             .collect(),
     )
@@ -488,6 +552,7 @@ impl Hardware {
             system: system.clone(),
             repos: repos.clone(),
             owners,
+            session: self.session_needs().await,
         })
     }
 
@@ -548,7 +613,11 @@ impl Hardware {
             )
         };
         let ctx = self.install_context(&inventory, &probe_answer.video).await;
-        let list = entries(&probe_answer.video, no_tool, &ctx);
+        // An entry without a package (a manual page only) installs nothing.
+        let list = entries_with_sessions(&probe_answer.video, no_tool, &ctx)
+            .into_iter()
+            .filter(|e| !e.package().is_empty())
+            .collect();
         Some((inventory, ctx, list))
     }
 
@@ -884,6 +953,9 @@ pub async fn start(
         };
         audit::record_with_events(&job_state.db, &job_state.events, audit_log).await;
         if outcome.is_ok() {
+            // A session need may be met now: the next report asks the
+            // helper again instead of reading its 10 s answer.
+            job_state.sessions.forget_requirements();
             // The new userspace shows in the next probe; a Rescan that
             // cannot leave devices in use alone waits for the administrator.
             if let Err(in_use) = job_state.hardware.rescan_after_install().await {
@@ -1051,6 +1123,7 @@ mod tests {
                 system,
                 repos,
                 owners,
+                session: Vec::new(),
             },
         )
     }
@@ -1519,5 +1592,221 @@ mod tests {
         );
         // The report shows it as installing, like any other install.
         assert_eq!(hardware.report().await["install"][0]["installing"], true);
+    }
+
+    // ------------------------------------------------- browser sessions
+
+    /// `ctx` with the missing session needs `ids`.
+    fn with_session<T>(ctx: &Context, ids: &[NeedId], f: impl FnOnce(&Context) -> T) -> T {
+        let mut ctx = ctx.clone();
+        ctx.session = ids.to_vec();
+        f(&ctx)
+    }
+
+    fn flavor_context(os_name: &str, files: &[&str]) -> (tempfile::TempDir, Context) {
+        context(&os(os_name), files, None)
+    }
+
+    #[test]
+    fn a_missing_pasta_is_suggested_with_the_package_of_each_flavor() {
+        let fedora = flavor_context("fedora-44", &["usr/bin/dnf", "usr/bin/rpm"]);
+        let suse = flavor_context("tumbleweed", &["usr/bin/zypper", "usr/bin/rpm"]);
+        let arch = flavor_context("arch", &["usr/bin/pacman"]);
+        let ubuntu = ubuntu();
+        for ((_dir, ctx), manager) in [
+            (ubuntu, "apt"),
+            (fedora, "dnf"),
+            (suse, "zypper"),
+            (arch, "pacman"),
+        ] {
+            let json = with_session(&ctx, &[NeedId::Pasta], |c| report(&[], false, c, None));
+            assert_eq!(json.as_array().unwrap().len(), 1, "{manager}");
+            let row = &json[0];
+            assert_eq!(row["for"], "sessions");
+            assert_eq!(row["package"], "passt");
+            assert_eq!(row["manager"], manager);
+            assert_eq!(row["need"], "pasta");
+            assert_eq!(row["label"], "pasta network helper");
+            assert_eq!(row["upstream"], "passt");
+            assert_eq!(row["needs"], json!(["pasta"]));
+            assert_eq!(row["fixes"], json!([]));
+            assert_eq!(row.get("manual"), None);
+        }
+        // Ubuntu's passt is in universe; with it off the answer names it.
+        let (_dir, ctx) = ubuntu_with_sources("deb http://x/ s main\n");
+        let json = with_session(&ctx, &[NeedId::Pasta], |c| report(&[], false, c, None));
+        assert_eq!(json[0]["repository"]["id"], "ubuntu-universe");
+        assert_eq!(json[0]["repository"]["enabled"], false);
+    }
+
+    fn ubuntu_with_sources(sources: &str) -> (tempfile::TempDir, Context) {
+        let (dir, _) = ubuntu();
+        fs::write(dir.path().join("etc/apt/sources.list"), sources).unwrap();
+        let system = System::read(dir.path());
+        let repos = Repositories::read(dir.path(), system.family);
+        let ctx = Context {
+            system,
+            repos,
+            owners: BTreeMap::new(),
+            session: Vec::new(),
+        };
+        (dir, ctx)
+    }
+
+    #[test]
+    fn session_needs_share_a_package_with_a_video_row() {
+        let (_d, ctx) = ubuntu();
+        let rows = vec![row(
+            "cpu",
+            Api::Software,
+            Codec::H264,
+            need(NeedId::GstParsers),
+        )];
+        // `webrtcbin` comes in the "bad" plugins the video row already names.
+        let json = with_session(&ctx, &[NeedId::GstWebrtc, NeedId::Xvfb], |c| {
+            report(&rows, false, c, None)
+        });
+        assert_eq!(json.as_array().unwrap().len(), 2);
+        assert_eq!(json[0]["package"], "gstreamer1.0-plugins-bad");
+        assert_eq!(json[0]["for"], "video");
+        assert_eq!(json[0]["needs"], json!(["gst-parsers", "gst-webrtc"]));
+        assert_eq!(json[1]["package"], "xvfb");
+        assert_eq!(json[1]["for"], "sessions");
+        // A need that is not a session's is left out.
+        let json = with_session(&ctx, &[NeedId::H264Encoder], |c| {
+            report(&[], false, c, None)
+        });
+        assert_eq!(json, json!([]));
+    }
+
+    #[test]
+    fn ubuntus_chromium_is_a_page_not_a_package() {
+        let (_d, ctx) = ubuntu();
+        let json = with_session(&ctx, &[NeedId::Chromium], |c| report(&[], false, c, None));
+        let row = &json[0];
+        assert_eq!(row["for"], "sessions");
+        assert_eq!(row["package"], Value::Null);
+        assert_eq!(row["manager"], Value::Null);
+        assert_eq!(row["manual"]["name"], "Google Chrome");
+        assert_eq!(row["manual"]["url"], "https://www.google.com/chrome/");
+        // Debian follows the table.
+        let debian = flavor_context("debian-13", &["usr/bin/apt-get", "usr/bin/dpkg-query"]);
+        let json = with_session(&debian.1, &[NeedId::Chromium], |c| {
+            report(&[], false, c, None)
+        });
+        assert_eq!(json[0]["package"], "chromium");
+        assert_eq!(json[0].get("manual"), None);
+    }
+
+    #[test]
+    fn requirements_name_the_needs_that_are_missing() {
+        use crate::hardware::needs::missing_session_needs;
+        use crate::sessions::service::{build_requirements, Helper};
+        let status = json!({
+            "browser": {"state": "missing"}, "pasta": {"state": "missing"},
+            "xvfb": {"state": "missing"}, "nft": {"state": "ok"}, "ip": {"state": "ok"},
+            "pulseaudio": {"state": "missing"},
+        });
+        let r = build_requirements(Helper::Ok, Some(&status), true);
+        assert_eq!(
+            missing_session_needs(&r.json),
+            vec![
+                NeedId::Chromium,
+                NeedId::Pasta,
+                NeedId::Xvfb,
+                NeedId::GstBase,
+                NeedId::Pulseaudio
+            ]
+        );
+        let unknown = build_requirements(Helper::Off, None, false);
+        assert!(missing_session_needs(&unknown.json).is_empty());
+        assert!(missing_session_needs(&Value::Null).is_empty());
+    }
+
+    fn sessions_app(dir: &Path) -> Arc<crate::apphost::App> {
+        let spec = serde_json::from_value(json!({
+            "id": "browser", "window": {"entry": "index.js", "sdk": 1},
+            "server": {"executable": "bin/x", "hostApi": 13, "apiPrefix": "/api/browser",
+                       "eventPrefix": "browser.", "sessions": {"kinds": ["browser"], "stream": "bin/stream"}}
+        }))
+        .unwrap();
+        crate::apphost::App::for_tests("browser", spec, dir.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn session_rows_need_an_app_that_declares_sessions() {
+        let (_root_dir, root) = ubuntu_root("no-gpu");
+        let (hardware, dir) = hardware_at(root).await;
+        hardware.inventory().await;
+        seed(&hardware, vec![]);
+        let apps = crate::apphost::AppHost::new();
+        hardware.attach_apps(&apps);
+        hardware.set_session_needs_for_tests(vec![NeedId::Pasta, NeedId::Chromium]);
+        // No app: no rows, and nothing to install.
+        assert_eq!(hardware.report().await["install"], json!([]));
+        assert!(matches!(
+            hardware.begin_install("passt").await,
+            Err(Refusal::NotSuggested)
+        ));
+        // An app that declares sessions: the rows show.
+        apps.insert_for_tests(sessions_app(dir.path()));
+        let report = hardware.report().await;
+        assert_eq!(report["install"][0]["package"], "passt");
+        assert_eq!(report["install"][0]["for"], "sessions");
+        assert_eq!(report["install"][1]["package"], Value::Null);
+        assert_eq!(report["install"][1]["manual"]["name"], "Google Chrome");
+        // Taking the app away takes the rows away.
+        apps.remove_for_tests("browser");
+        assert_eq!(hardware.report().await["install"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_session_package_is_installed_when_suggested_only() {
+        let (_root_dir, root) = ubuntu_root("no-gpu");
+        let (hardware, dir) = hardware_at(root).await;
+        hardware.inventory().await;
+        seed(&hardware, vec![]);
+        let apps = crate::apphost::AppHost::new();
+        hardware.attach_apps(&apps);
+        apps.insert_for_tests(sessions_app(dir.path()));
+        // Not missing: not suggested.
+        hardware.set_session_needs_for_tests(vec![NeedId::Xvfb]);
+        assert!(matches!(
+            hardware.begin_install("passt").await,
+            Err(Refusal::NotSuggested)
+        ));
+        // Missing: the same claim as any package.
+        hardware.set_session_needs_for_tests(vec![NeedId::Pasta, NeedId::Chromium]);
+        let claim = hardware.begin_install("passt").await.unwrap();
+        let install = claim.install().expect("a package manager install");
+        assert_eq!(install.package, "passt");
+        assert_eq!(install.manager, Manager::Apt);
+        assert_eq!(install.version, None);
+        assert_eq!(claim.label, "pasta network helper");
+        assert!(scripts::start_script(install, &claim.nonce, scripts::Mode::Full).is_some());
+        assert_eq!(hardware.report().await["install"][0]["installing"], true);
+        drop(InstallClaim(hardware.clone()));
+        // Ubuntu's Chromium has no package: nothing to claim, by any name.
+        for name in ["chromium", "chromium-browser", "google-chrome-stable", ""] {
+            assert!(
+                matches!(
+                    hardware.begin_install(name).await,
+                    Err(Refusal::NotSuggested)
+                ),
+                "{name:?}"
+            );
+        }
+        assert!(hardware.lock().installing.is_none());
+        // A repository that is off answers as for a video package.
+        fs::write(
+            hardware.effective_root().join("etc/apt/sources.list"),
+            "deb http://x/ s main\n",
+        )
+        .unwrap();
+        hardware.distro.lock().unwrap().take();
+        match hardware.begin_install("passt").await {
+            Err(Refusal::RepositoryOff(repo)) => assert_eq!(repo["id"], "ubuntu-universe"),
+            other => panic!("{other:?}"),
+        }
     }
 }

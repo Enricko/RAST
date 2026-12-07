@@ -106,6 +106,8 @@ impl AppState {
         hardware.attach_sampler(monitor.gpu(), config.monitor_interval_secs);
         hardware.set_data_dir(config.data_dir.clone());
         packages.attach_hardware(hardware.clone());
+        let apps = crate::apphost::AppHost::new();
+        hardware.attach_apps(&apps);
         let sessions = crate::sessions::service::Sessions::new(
             db.clone(),
             events.clone(),
@@ -122,7 +124,7 @@ impl AppState {
             storage,
             docker,
             packages,
-            apps: crate::apphost::AppHost::new(),
+            apps,
             studio: crate::studio::StudioManager::new(),
             started_at: now_ms(),
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),

@@ -383,6 +383,20 @@ Response (camelCase; trimmed):
 | `needs`, `labels` | the ids and plain names of every need the package covers |
 | `fixes` | the `video[]` rows the package fixes: `[{"device", "pciAddress", "api", "codec", "direction"}]` |
 | `installing`, `jobId` | follow a running install (the page reads `hardware.changed` and the job) |
+| `for` | `video` for an entry some video row or the GStreamer tools name; `sessions` for an entry only Browser sessions need (shown under that part of the page) |
+| `manual` | `{name, url}`, only on an entry whose need has a project page: Ubuntu's Chromium is a snap, so its entry has `package`, `manager` and `source` set to `null` and links Google Chrome |
+
+  While an installed app declares `app.server.sessions`, `install[]` also lists
+  the Browser session needs that the session requirements (`GET /api/hardware/sessions`
+  `requirements`) call missing: `pasta`, `nftables`, `xvfb`, `pulseaudio`,
+  `chromium` and `gst-base`. They resolve through the same per-distribution
+  tables and repository checks as the video needs (a repository that is off
+  shows its `repository` line and answers `repository_off`), and a package a
+  video row already names stays one entry with every need in `needs`. Without
+  such an app none of them show. `POST /api/hardware/install` takes a session
+  package only while it is in the current `install[]` (an entry with a `manual`
+  page and no package answers `not_suggested`); when the job succeeds the
+  session requirements are read again, so the row leaves with the Rescan.
 
   The install runs the manager in its own unit `rast-component-hw-<package>`
   (the root helper, as for server components). It simulates first and refuses
