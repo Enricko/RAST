@@ -83,6 +83,7 @@
     "dialogOpen",
     "errorMessage",
     "modal",
+    "pickFiles",
     "promptDialog",
     "sparkline"
   ]

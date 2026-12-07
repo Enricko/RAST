@@ -4,8 +4,11 @@
 // says in plain words what it is for. Missing encoder software installs from
 // the page (POST /api/hardware/install, followed as a job). Everything
 // updates live: the monitor feeds the load, `hardware.changed`,
-// `hardware.leases`, `hardware.grants` and `package.changed` re-read what
-// changed, and `job.*` events follow an install.
+// `hardware.leases`, `hardware.sessions`, `hardware.grants` and
+// `package.changed` re-read what changed, and `job.*` events follow an
+// install. Browser sessions (§18): a "Browser sessions" switch per app under
+// Apps, running sessions with End under In use, and what a session needs
+// (with Install) under General.
 
 import "./hardware.css";
 import { ApiError, apiErrorMessage } from "../../core/api";
@@ -22,6 +25,8 @@ import type {
   HardwareLease,
   HardwareLeases,
   HardwareReport,
+  HardwareSession,
+  HardwareSessions,
   MonitorGpu,
   MonitorSnapshot,
 } from "../../core/types";
@@ -38,11 +43,13 @@ import {
   deviceTitle,
   deviceType,
   driverText,
+  endsSessionsText,
   endsText,
   engineLoadText,
   grantSwitches,
   inUseValue,
   installErrorText,
+  installFor,
   leaseLine,
   manualNeeds,
   MANUAL_TEXT,
@@ -57,11 +64,19 @@ import {
   parseGrants,
   parseLeases,
   parseReport,
+  parseSessions,
   parseSlotsInput,
+  ranFor,
   readyValue,
+  REQUIREMENT_WORDS,
+  requirementState,
   repositoryLine,
   repositoryOff,
   RESTART_HELPER_TEXT,
+  sessionHelperText,
+  sessionLine,
+  SESSIONS_INTRO_TEXT,
+  SESSIONS_SWITCH_TEXT,
   slotsFieldValue,
   systemNote,
   systemText,
@@ -81,6 +96,7 @@ interface Data {
   report: HardwareReport;
   leases: HardwareLeases;
   grants: HardwareGrants;
+  sessions: HardwareSessions;
   gpus: MonitorGpu[];
 }
 
@@ -110,16 +126,21 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   const jobLines = new Map<string, string>();
   let installError: { title: string; message: string } | null = null;
 
-  const [report, leases, grants, gpus] = await Promise.all([
+  const [report, leases, grants, sessions, gpus] = await Promise.all([
     ctx.api.get<unknown>("/api/hardware").then(parseReport),
     ctx.api.get<unknown>("/api/hardware/leases").then(parseLeases),
     ctx.api.get<unknown>("/api/hardware/grants").then(parseGrants),
+    // A server without browser sessions has no such route: the page then shows none.
+    ctx.api
+      .get<unknown>("/api/hardware/sessions")
+      .then(parseSessions)
+      .catch(() => parseSessions(null)),
     ctx.api
       .get<MonitorSnapshot>("/api/monitor/snapshot")
       .then((s) => parseGpus(s.gpus))
       .catch(() => [] as MonitorGpu[]),
   ]);
-  const data: Data = { report, leases, grants, gpus };
+  const data: Data = { report, leases, grants, sessions, gpus };
 
   const checkedLabel = liveLabel();
   actions.replaceChildren(checkedLabel);
@@ -144,9 +165,13 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   const readGrants = async (): Promise<void> => {
     data.grants = parseGrants(await ctx.api.get<unknown>("/api/hardware/grants"));
   };
-  const reload = async (parts: Array<"report" | "leases" | "grants">): Promise<void> => {
+  const readSessions = async (): Promise<void> => {
+    data.sessions = parseSessions(await ctx.api.get<unknown>("/api/hardware/sessions"));
+  };
+  const reload = async (parts: Array<"report" | "leases" | "grants" | "sessions">): Promise<void> => {
+    const read = { report: readReport, leases: readLeases, grants: readGrants, sessions: readSessions };
     try {
-      await Promise.all(parts.map((part) => (part === "report" ? readReport() : part === "leases" ? readLeases() : readGrants())));
+      await Promise.all(parts.map((part) => read[part]()));
     } catch {
       return; // the next event reads again
     }
@@ -155,6 +180,9 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
 
   const device = (key: string): HardwareDevice | undefined => data.leases.devices.find((d) => d.key === key);
   const leasesOn = (key: string): HardwareLease[] => data.leases.leases.filter((l) => l.device === key);
+  const sessionsOf = (appId: string): HardwareSession[] => data.sessions.sessions.filter((x) => x.app.id === appId);
+  /** Browser sessions matter once an app declares them or one is running. */
+  const sessionsShown = (): boolean => data.grants.apps.some((a) => a.sessions !== null) || data.sessions.sessions.length > 0;
   const labelOf = (key: string): string => {
     const d = device(key);
     return d ? deviceTitle(d) : key === "cpu" ? "Processor (CPU)" : key;
@@ -182,6 +210,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
   /** An Install button, or the install's live progress while it runs. Nothing when this system has no package for the need. */
   const installControl = (pkg: HardwareInstallPackage): HTMLElement | null => {
     const name = pkg.package;
+    if (!name && pkg.manual) return link(`Get ${pkg.manual.name}`, pkg.manual.url);
     if (!name) return null;
     if (installing(name)) {
       const jobId = jobOf(name);
@@ -216,7 +245,10 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
       notes.push(make());
     };
     for (const i of installs) {
-      if (!i.package) add(`manual:${i.need ?? i.upstream}`, () => hint(MANUAL_TEXT));
+      if (!i.package && i.manual) {
+        const m = i.manual;
+        add(`manual:${i.need ?? i.upstream}`, () => hint(`On this system ${m.name} comes from its own download page; install it there and this page picks it up by itself.`));
+      } else if (!i.package) add(`manual:${i.need ?? i.upstream}`, () => hint(MANUAL_TEXT));
       if (i.repository && repositoryOff(i)) {
         const repo = i.repository;
         add(`repo:${repo.id}`, () => hint(`${repositoryLine(repo)}, then use Rescan. `, repo.url ? link("How to", repo.url) : ""));
@@ -250,11 +282,29 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     await reload(["leases", "grants"]);
   };
 
+  const endSession = async (session: HardwareSession): Promise<void> => {
+    const ok = await confirmDialog({
+      title: "End this browser session",
+      message: `${session.app.name} has a ${session.browser || "browser"} open for ${session.user.displayName}. Ending it closes that browser and its pages. The saved profile stays, and the app learns that an administrator ended the session.`,
+      confirmLabel: "End",
+      danger: true,
+      within: ctx.root,
+    });
+    if (!ok) return;
+    try {
+      await ctx.api.del(`/api/hardware/sessions/${encodeURIComponent(session.sessionId)}`);
+    } catch (error) {
+      // Already gone: the page shows it after the read.
+      if (!(error instanceof ApiError && error.code === "unknown_session")) ctx.toast.error(apiErrorMessage(error));
+    }
+    await reload(["sessions", "leases", "grants"]);
+  };
+
   const setGrant = async (appId: string, appName: string, key: string, label: string, allowed: boolean, count: number): Promise<boolean> => {
     if (!allowed && count > 0) {
       const ok = await confirmDialog({
         title: `Turn off ${label} for ${appName}`,
-        message: `${endsText(count)} on this device now.`,
+        message: key === "sessions" ? `${endsSessionsText(count)} of ${appName} now. People see their browser close.` : `${endsText(count)} on this device now.`,
         confirmLabel: "Turn off",
         danger: true,
         within: ctx.root,
@@ -265,10 +315,10 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
       await ctx.api.put(`/api/hardware/grants/${encodeURIComponent(appId)}/${encodeURIComponent(key)}`, { allowed });
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
-      await reload(["grants", "leases"]);
+      await reload(["grants", "leases", "sessions"]);
       return false;
     }
-    await reload(["grants", "leases"]);
+    await reload(["grants", "leases", "sessions"]);
     return true;
   };
 
@@ -288,6 +338,53 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     // The label stays for screen readers; the row names what it is about.
     control.el.classList.add("hw-switch");
     return control.el;
+  };
+
+  // ---- Browser sessions ----------------------------------------------------------------
+  /** One running session: account, app, browser, encoder, size, sound and how long it has run, with End. */
+  const sessionRow = (session: HardwareSession): HTMLElement => {
+    const ran = h("span", {}, ranFor(session.startedAt));
+    liveHooks.push(() => (ran.textContent = ranFor(session.startedAt)));
+    return valueRow(
+      session.app.name,
+      h("span", { class: "hw-need" }, h("span", {}, `${session.user.displayName || session.user.username} · `, sessionLine(session)), h("span", { class: "small muted" }, "Running for ", ran)),
+      toolButton("End", () => void endSession(session)),
+    );
+  };
+
+  /** What a browser session needs: each part Ready or Not installed, with Install (or a link) for what is missing. */
+  const sessionRequirements = (): HTMLElement => {
+    const req = data.sessions.requirements;
+    const helperText = sessionHelperText(req.helper);
+    const shown = new Set<string>();
+    const rows: Array<HTMLElement | null> = [
+      hint(
+        "Each browser session needs these parts on the server. Install what is missing here and the server checks again by itself.",
+      ),
+      valueRow(
+        "Browser sessions",
+        req.ready ? "Ready to start" : req.helper === "ok" ? "Waiting for the parts below" : "Waiting for the helper",
+        null,
+      ),
+      valueRow("Running now", `${data.sessions.limits.running} of ${data.sessions.limits.perServer}`),
+    ];
+    if (helperText) rows.push(hint(helperText));
+    for (const row of req.rows) {
+      const words = REQUIREMENT_WORDS[row.key];
+      const install = row.state === "missing" ? installFor(row, data.report) : null;
+      const value = h(
+        "span",
+        { class: "hw-need" },
+        h("span", { class: row.state === "missing" ? "hw-needs" : "" }, requirementState(row)),
+        row.state === "missing" && install ? h("span", { class: "small muted" }, packageLine(install)) : null,
+      );
+      rows.push(valueRow(words.label, value, install ? installControl(install) : null), hint(words.why));
+      if (row.state === "missing") {
+        if (install) rows.push(...installNotes([install], shown));
+        else if (row.message) rows.push(hint(row.message));
+      }
+    }
+    return panelSection("Browser sessions", rows);
   };
 
   const rescan = async (): Promise<void> => {
@@ -371,6 +468,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
             helperOld ? hint(RESTART_HELPER_TEXT) : null,
           ])
         : null,
+      sessionsShown() ? sessionRequirements() : null,
     ].filter((b): b is HTMLElement => b !== null);
   };
 
@@ -549,22 +647,38 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
           )
         : [emptyList("Nothing is using an encoder right now.")]),
     ]),
-  ];
+    sessionsShown()
+      ? panelSection("Browser sessions", [
+          hint("A browser session is a real browser that RAST runs on this server for one person. End closes that browser; the app learns it ended and can start a new one."),
+          ...(data.sessions.sessions.length ? data.sessions.sessions.map(sessionRow) : [emptyList("Browser sessions appear here while they run.")]),
+        ])
+      : null,
+  ].filter((b): b is HTMLElement => b !== null);
 
   // ---- Apps -------------------------------------------------------------------------
   const appsTab = (): HTMLElement[] => {
     const intro = hint("An app may use only the encoders you allow here. Apps start with none. Turning one off stops what the app is encoding on it.");
+    const sessionNote = data.grants.apps.some((a) => a.sessions !== null) ? hint(SESSIONS_INTRO_TEXT) : null;
     if (!data.grants.apps.length) return [intro, emptyList("Apps with a server program appear here")];
     return [
       intro,
+      sessionNote,
       ...data.grants.apps.map((app) =>
         panelSection(
           app.name,
-          grantSwitches(app, data.grants.devices, data.leases.leases).map((s) => valueRow(s.label, grantSwitch(app.appId, app.name, s.key, s.label, s.allowed, s.leases))),
+          [
+            ...grantSwitches(app, data.grants.devices, data.leases.leases).map((s) => valueRow(s.label, grantSwitch(app.appId, app.name, s.key, s.label, s.allowed, s.leases))),
+            ...(app.sessions === null
+              ? []
+              : [
+                  valueRow("Browser sessions", grantSwitch(app.appId, app.name, "sessions", "browser sessions", app.sessions, sessionsOf(app.appId).length)),
+                  hint(SESSIONS_SWITCH_TEXT),
+                ]),
+          ],
           { aside: badge(app.running ? "Running" : "Stopped", app.running ? "ok" : "neutral") },
         ),
       ),
-    ];
+    ].filter((b): b is HTMLElement => b !== null);
   };
 
   // ---- Drawing ----------------------------------------------------------------------
@@ -591,7 +705,8 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
 
   // ---- Live -------------------------------------------------------------------------
   const realtime = getRealtime(ctx.events);
-  const readAll = debounceTask(() => void reload(["report", "leases", "grants"]), 400);
+  const readAll = debounceTask(() => void reload(["report", "leases", "grants", "sessions"]), 400);
+  const readSessionsSoon = debounceTask(() => void reload(["sessions", "leases"]), 250);
   const readLeasesSoon = debounceTask(() => void reload(["leases", "grants"]), 250);
   const readGrantsSoon = debounceTask(() => void reload(["grants", "leases"]), 250);
   const paintLive = (): void => {
@@ -611,6 +726,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     }),
     realtime.on("hardware.changed", () => readAll.run()),
     realtime.on("hardware.leases", () => readLeasesSoon.run()),
+    realtime.on("hardware.sessions", () => readSessionsSoon.run()),
     realtime.on("hardware.grants", () => readGrantsSoon.run()),
     realtime.on("package.changed", () => readGrantsSoon.run()),
     realtime.on<JobEvent>("job.progress", (event) => {
@@ -629,6 +745,7 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
     window.clearInterval(clock);
     readAll.cancel();
     readLeasesSoon.cancel();
+    readSessionsSoon.cancel();
     readGrantsSoon.cancel();
     for (const stop of stops) stop();
   };

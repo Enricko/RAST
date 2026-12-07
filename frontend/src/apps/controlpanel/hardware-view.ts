@@ -18,8 +18,13 @@ import type {
   HardwareLease,
   HardwareLeases,
   HardwareReport,
+  HardwareSession,
+  HardwareSessions,
   HardwareVideoRow,
   MonitorGpu,
+  SessionRequirement,
+  SessionRequirementKey,
+  SessionRequirements,
 } from "../../core/types";
 
 export const MAX_SLOTS = 32;
@@ -61,6 +66,8 @@ export const HOWTO_HOSTS = [
   "docs.fedoraproject.org",
   "en.opensuse.org",
 ] as const;
+/** Where a page that supplies software RAST cannot install may live: Google Chrome's download page only. */
+export const MANUAL_HOSTS = ["www.google.com"] as const;
 /** Where NVIDIA's license page lives. */
 export const LICENSE_HOSTS = ["download.nvidia.com"] as const;
 
@@ -155,6 +162,7 @@ function parseGrantApp(raw: unknown): HardwareGrantApp | null {
     running: e.running === true,
     devices: strings(e.devices),
     leases: Math.max(0, Math.round(num(e.leases))),
+    sessions: typeof e.sessions === "boolean" ? e.sessions : null,
   };
 }
 
@@ -198,7 +206,17 @@ function parseInstallPackage(raw: unknown): HardwareInstallPackage | null {
     fallback: e.fallback === "nvidia" ? "nvidia" : null,
     repository: parseRepository(e.repository),
     licenseUrl: httpsUrlOn(e.licenseUrl, LICENSE_HOSTS),
+    manual: parseManual(e.manual),
   };
+}
+
+/** `{name, url}` of software with a page of its own: https, Google's host, under /chrome. */
+function parseManual(raw: unknown): { name: string; url: string } | null {
+  const e = obj(raw);
+  const name = strOrNull(e.name);
+  const url = httpsUrlOn(e.url, MANUAL_HOSTS);
+  if (!name || !url) return null;
+  return new URL(url).pathname.startsWith("/chrome") ? { name, url } : null;
 }
 
 function parseSystem(raw: unknown): HardwareSystem | null {
@@ -245,7 +263,17 @@ function parseInstalls(raw: unknown): HardwareInstall[] {
       const x = obj(f);
       return { device: str(x.device), pciAddress: strOrNull(x.pciAddress), api: str(x.api), codec: str(x.codec), direction: str(x.direction, "encode") };
     });
-    return [{ ...base, package: base.package, needs: strings(e.needs), labels: strings(e.labels), fixes, installing: e.installing === true, jobId: strOrNull(e.jobId) }];
+    return [{ ...base, package: base.package, for: e.for === "sessions" ? "sessions" : "video", needs: strings(e.needs), labels: strings(e.labels), fixes, installing: e.installing === true, jobId: strOrNull(e.jobId) }];
+  });
+}
+
+/** Entries of `install[]` for browser sessions that name a page instead of a package. */
+function parseSessionManual(raw: unknown): Array<HardwareInstallPackage & { needs: string[] }> {
+  return (Array.isArray(raw) ? raw : []).flatMap((item) => {
+    const e = obj(item);
+    const base = parseInstallPackage(e);
+    if (!base || base.package || e.for !== "sessions") return [];
+    return [{ ...base, needs: strings(e.needs) }];
   });
 }
 
@@ -278,6 +306,7 @@ export function parseReport(raw: unknown): HardwareReport {
     }),
     video: (Array.isArray(e.video) ? e.video : []).map(parseVideoRow).filter((r): r is HardwareVideoRow => r !== null),
     install: parseInstalls(e.install),
+    sessionManual: parseSessionManual(e.install),
     probe: {
       state: str(probe.state, "waiting"),
       message: strOrNull(probe.message),
@@ -662,4 +691,126 @@ export function manualNeeds(rows: readonly HardwareVideoRow[]): HardwareInstallP
     out.push(i);
   }
   return out;
+}
+
+// ---- Browser sessions ----------------------------------------------------------------------------
+
+const REQUIREMENT_KEYS: SessionRequirementKey[] = ["browser", "network", "display", "media", "audio"];
+
+function parseSession(raw: unknown): HardwareSession | null {
+  const e = obj(raw);
+  const sessionId = str(e.sessionId);
+  if (!sessionId) return null;
+  const app = obj(e.app);
+  const user = obj(e.user);
+  return {
+    sessionId,
+    app: { id: str(app.id), name: str(app.name, str(app.id, "App")) },
+    user: { id: num(user.id), username: str(user.username), displayName: str(user.displayName, str(user.username)) },
+    kind: str(e.kind, "browser"),
+    browser: str(e.browser),
+    encoder: str(e.encoder),
+    width: num(e.width),
+    height: num(e.height),
+    audio: e.audio === true,
+    startedAt: num(e.startedAt),
+  };
+}
+
+function parseRequirements(raw: unknown): SessionRequirements {
+  const e = obj(raw);
+  const helper = e.helper === "ok" || e.helper === "old" || e.helper === "off" ? e.helper : "unknown";
+  const rows = REQUIREMENT_KEYS.map<SessionRequirement>((key) => {
+    const r = obj(e[key]);
+    const state = r.state === "ok" || r.state === "missing" ? r.state : "unknown";
+    const name = strOrNull(r.name);
+    const version = strOrNull(r.version);
+    return {
+      key,
+      state,
+      need: strOrNull(r.need),
+      message: strOrNull(r.message),
+      detail: name ? (version ? `${name} ${version.split(".")[0]}` : name) : null,
+    };
+  });
+  return { ready: e.ready === true, helper, rows };
+}
+
+/** `GET /api/hardware/sessions`. */
+export function parseSessions(raw: unknown): HardwareSessions {
+  const e = obj(raw);
+  const limits = obj(e.limits);
+  return {
+    revision: num(e.revision),
+    limits: { perServer: Math.max(0, Math.round(num(limits.perServer))), running: Math.max(0, Math.round(num(limits.running))) },
+    requirements: parseRequirements(e.requirements),
+    sessions: (Array.isArray(e.sessions) ? e.sessions : []).map(parseSession).filter((x): x is HardwareSession => x !== null),
+  };
+}
+
+/** The switch's explanation under each app that declares sessions. */
+export const SESSIONS_SWITCH_TEXT =
+  "Lets the app start a real Chrome browser on this server for each person. The app controls those browsers, their pages and sign-ins. Each browser runs as its own user inside a sandbox, on a private network that reaches the public internet only.";
+
+/** What the Apps tab and In use explain about browser sessions. */
+export const SESSIONS_INTRO_TEXT =
+  "A browser session is a real browser that RAST runs on this server for one person, so an app can show it in its window. Apps start them only after you turn them on.";
+
+/** "Ends 1 browser session" / "Ends 3 browser sessions". */
+export function endsSessionsText(count: number): string {
+  return `Ends ${count} browser session${count === 1 ? "" : "s"}`;
+}
+
+/** "Google Chrome 158 · GeForce (nvenc) · 1920×1080 · Sound on": the value line of a session row. */
+export function sessionLine(session: Pick<HardwareSession, "browser" | "encoder" | "width" | "height" | "audio">): string {
+  return [
+    session.browser || "Browser",
+    session.encoder || "Software encoder",
+    `${session.width}×${session.height}`,
+    session.audio ? "Sound on" : "Sound off",
+  ].join(" · ");
+}
+
+/** "12 min" / "1 h 5 min" / "Just started": how long a session has run. */
+export function ranFor(startedAt: number, now: number = Date.now()): string {
+  const minutes = Math.floor(Math.max(0, now - startedAt) / 60_000);
+  if (minutes < 1) return "Just started";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ${minutes % 60} min`;
+  return `${Math.floor(hours / 24)} d ${hours % 24} h`;
+}
+
+/** The row label and the plain explanation of each requirement. */
+export const REQUIREMENT_WORDS: Record<SessionRequirementKey, { label: string; why: string }> = {
+  browser: { label: "Browser", why: "The Chrome or Chromium that each session runs." },
+  network: { label: "Private network", why: "Gives each browser its own network that reaches the public internet only, and keeps this server's own services out of its reach." },
+  display: { label: "Virtual screen", why: "A screen inside each session where the browser draws its pages." },
+  media: { label: "Video streaming", why: "GStreamer parts that turn the screen into video for the app's window." },
+  audio: { label: "Sound", why: "Carries the browser's sound to the window. Sessions run without sound until it is installed." },
+};
+
+/** "Ready", "Not installed" or "Waiting for the helper" for a requirement's value. */
+export function requirementState(row: SessionRequirement): string {
+  if (row.state === "ok") return row.detail ? `Ready · ${row.detail}` : "Ready";
+  if (row.state === "missing") return "Not installed";
+  return "Waiting for the helper";
+}
+
+/** The Install entry that serves a missing requirement: by the entry's needs, packaged first, then a page of its own. */
+export function installFor(
+  row: SessionRequirement,
+  report: Pick<HardwareReport, "install" | "sessionManual">,
+): HardwareInstallPackage | null {
+  if (!row.need) return null;
+  const packaged = report.install.find((i) => i.need === row.need || i.needs.includes(row.need!));
+  if (packaged) return packaged;
+  return report.sessionManual.find((i) => i.need === row.need || i.needs.includes(row.need!)) ?? null;
+}
+
+/** The helper line for the requirements section: null when the helper is fine. */
+export function sessionHelperText(helper: SessionRequirements["helper"]): string | null {
+  if (helper === "old") return `RAST's helper is older than browser sessions need. ${RESTART_HELPER_TEXT}`;
+  if (helper === "off") return "RAST's helper (rast-terminal.service) is not running. Start it on the server, then the parts below show their state.";
+  return null;
 }
