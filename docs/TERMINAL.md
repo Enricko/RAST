@@ -406,7 +406,7 @@ line names a page.
 | `bad_request`, `bad_device` | a field failed its check; the device key names no node the helper found |
 | `exists` | a unit, namespace or folder of that session exists |
 | `session_exists`, `too_many_sessions`, `busy`, `low_memory` | the helper's own limits: 1 session per account and app, 4 on the server (or every stream slot of the app taken), 2 starts at once, less than 3 GiB available |
-| `no_browser`, `no_pasta`, `no_xvfb`, `no_nft`, `no_ip`, `no_pulseaudio` | a requirement is missing (`no_pulseaudio` only turns the sound off) |
+| `no_browser`, `no_pasta`, `no_xvfb`, `no_nft`, `no_ip`, `no_env`, `no_pulseaudio` | a requirement is missing (`no_pulseaudio` only turns the sound off) |
 | `user_conflict` | a user of the name exists without RAST's marker comment or with another account's `userStamp`; a profile whose token does not match its marker |
 | `profile_owner` | the profile is a link, has another owner or mode, or a new one was not empty; the marker file is odd |
 | `profile_unmarked` | the profile exists without its `profile.owner` marker; the message says how an administrator clears it |
@@ -522,8 +522,9 @@ its 3 second budget answers with the last numbers and `usageStale: true`),
 `unrecorded` (loaded `rast-session-*` units no record holds, which RAST stops
 by name), `leftovers` (session folders a removal could not finish), the data
 disk's free and total bytes, and the requirements (the browser
-and its version, pasta, Xvfb, nftables, iproute2, PulseAudio and the nftables
-version the read-back was checked against). RAST asks at start and every 10
+and its version, pasta, Xvfb, nftables, iproute2, `env` (it starts the
+stream program), PulseAudio and the nftables version the read-back was
+checked against). RAST asks at start and every 10
 seconds while sessions run.
 
 **Sweep.** No session of an earlier helper can be managed after a restart, so
