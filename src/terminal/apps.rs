@@ -530,7 +530,24 @@ pub(crate) mod sys {
         st.st_mode & libc::S_IFMT == kind
     }
 
-    /// The entries' names of the folder `fd` is open on.
+    /// At most `cap` of the entries' names of the folder `fd` is open on,
+    /// and whether there are more. Nothing is read past the cap, so a folder
+    /// of millions of entries costs no more memory than `cap` names.
+    pub fn names_capped(fd: RawFd, cap: usize) -> io::Result<(Vec<OsString>, bool)> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(format!("/proc/self/fd/{fd}"))? {
+            if names.len() >= cap {
+                return Ok((names, true));
+            }
+            names.push(entry?.file_name());
+        }
+        Ok((names, false))
+    }
+
+    /// The entries' names of the folder `fd` is open on, all of them. The
+    /// package-ownership walk needs every name (a missed one would stay
+    /// another user's), so it keeps this; the browser sessions' walks use
+    /// [`names_capped`].
     pub fn names(fd: RawFd) -> io::Result<Vec<OsString>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(format!("/proc/self/fd/{fd}"))? {

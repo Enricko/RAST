@@ -44,6 +44,12 @@ pub const HOST_V6_PREFIX: u8 = 56;
 /// The most route entries one `ip -j route show table all` answer holds (per
 /// family); more is odd and refuses.
 pub const MAX_ROUTES: usize = 4096;
+/// A route shorter than this is left out of the deny sets (see
+/// [`parse_ip_route_json`]): /8 for IPv4, /16 for IPv6.
+const MIN_ROUTE_V4: u8 = 8;
+const MIN_ROUTE_V6: u8 = 16;
+/// The longest `IPAddressDeny=` value a start takes: 64 KiB.
+pub const MAX_DENY_TEXT: usize = 64 << 10;
 /// The largest `ip -j route` answer read.
 pub const MAX_ROUTE_JSON: usize = 4 << 20;
 
@@ -480,8 +486,12 @@ pub fn parse_ip_route_json(text: &str, v6: bool) -> Result<Vec<HostRoute>, NetRu
             addr.parse::<Ipv4Addr>().map(IpAddr::V4)
         }
         .map_err(|_| odd("a route's destination does not parse"))?;
-        // A /0 is a default route written out.
-        if len > 0 {
+        // A default route written out (/0) and the halves and eighths of the
+        // address space VPNs use to take over the default route (OpenVPN's
+        // `0.0.0.0/1` + `128.0.0.0/1`, IPv6's `2000::/3`) are not denied:
+        // that would deny the internet. The fixed ranges already cover the
+        // private space inside them.
+        if len >= if v6 { MIN_ROUTE_V6 } else { MIN_ROUTE_V4 } {
             out.push(HostRoute {
                 net,
                 prefix_len: len,
@@ -571,13 +581,27 @@ pub fn deny_sets(host: &[HostAddress], routes: &[HostRoute]) -> Result<DenySets,
             _ => return Err(odd("a route's prefix length is out of range")),
         }
     }
-    Ok(DenySets {
+    let sets = DenySets {
         v4: Ranges::from_unsorted(v4),
         v6: Ranges::from_unsorted(v6),
-    })
+    };
+    sets.check_length()?;
+    Ok(sets)
 }
 
 impl DenySets {
+    /// Refuses sets whose `IPAddressDeny=` value would pass
+    /// [`MAX_DENY_TEXT`]: a value that long may not be loaded whole, and a
+    /// partial list would leave addresses open.
+    pub fn check_length(&self) -> Result<(), NetRulesError> {
+        if ip_address_deny(self).len() > MAX_DENY_TEXT {
+            return Err(odd(
+                "the host has so many addresses and routes that its deny list is too long",
+            ));
+        }
+        Ok(())
+    }
+
     /// The IPv4 prefixes, fewest possible, in address order. Single addresses
     /// are written bare.
     pub fn v4_elements(&self) -> Vec<String> {
@@ -1348,6 +1372,57 @@ mod tests {
     }
 
     #[test]
+    fn routes_shorter_than_8_or_16_read_like_a_default_route() {
+        // OpenVPN's def1 pair and IPv6's global unicast block.
+        let v4 = r#"[{"dst":"0.0.0.0/1"},{"dst":"128.0.0.0/1"},{"dst":"0.0.0.0/7"},
+            {"dst":"8.0.0.0/8"},{"dst":"192.0.2.0/24"}]"#;
+        let list = parse_ip_route_json(v4, false).unwrap();
+        let lens: Vec<u8> = list.iter().map(|r| r.prefix_len).collect();
+        assert_eq!(lens, [8, 24]);
+        let v6 = r#"[{"dst":"2000::/3"},{"dst":"::/0"},{"dst":"fe80::/15"},
+            {"dst":"2001:db8::/16"},{"dst":"2001:db8:77::/48"}]"#;
+        let list = parse_ip_route_json(v6, true).unwrap();
+        let lens: Vec<u8> = list.iter().map(|r| r.prefix_len).collect();
+        assert_eq!(lens, [16, 48]);
+        // The internet stays reachable with those routes, the private space
+        // stays denied by the fixed ranges.
+        let host = [HostAddress {
+            addr: ip("192.0.2.10"),
+            prefix_len: 24,
+        }];
+        let routes = parse_ip_route_json(v4, false).unwrap();
+        let sets = deny_sets(&host, &routes).unwrap();
+        assert!(!sets.contains(ip("93.184.216.34")));
+        assert!(!sets.contains(ip("200.1.1.1")));
+        assert!(sets.contains(ip("10.1.2.3")));
+        assert!(sets.contains(ip("192.168.1.1")));
+        assert!(
+            sets.contains(ip("8.1.1.1")),
+            "a /8 is a route, not a default"
+        );
+    }
+
+    #[test]
+    fn a_deny_list_past_64_kib_is_refused() {
+        let host = [HostAddress {
+            addr: ip("192.0.2.10"),
+            prefix_len: 24,
+        }];
+        let route = |n: u32| HostRoute {
+            net: ip(&format!("2001:db8:{n:x}:{n:x}::1")),
+            prefix_len: 128,
+        };
+        let few: Vec<HostRoute> = (0..100).map(route).collect();
+        let sets = deny_sets(&host, &few).unwrap();
+        assert!(ip_address_deny(&sets).len() < MAX_DENY_TEXT);
+        sets.check_length().unwrap();
+        let many: Vec<HostRoute> = (0..4000).map(route).collect();
+        let error = deny_sets(&host, &many).unwrap_err();
+        assert_eq!(error.code(), "addresses");
+        assert!(error.to_string().contains("too long"), "{error}");
+    }
+
+    #[test]
     fn ip_route_json_is_read_strictly() {
         let list = parse_ip_route_json(&fixture("ip-route4.json"), false).unwrap();
         let net = |text: &str, len: u8| HostRoute {
@@ -1363,8 +1438,10 @@ mod tests {
         let six = parse_ip_route_json(&fixture("ip-route6.json"), true).unwrap();
         assert!(six.contains(&net("2001:db8:77::", 48)));
         assert!(six.contains(&net("::1", 128)));
-        assert!(six.contains(&net("ff00::", 8)));
-        assert_eq!(six.len(), 6);
+        // Shorter than /16 reads like a default route: left out (fixed
+        // ranges cover ff00::/8).
+        assert!(!six.contains(&net("ff00::", 8)));
+        assert_eq!(six.len(), 5);
         // An address-less IPv6 host: an empty list is fine.
         assert_eq!(parse_ip_route_json("[]", true), Ok(vec![]));
         for (name, text, v6) in [

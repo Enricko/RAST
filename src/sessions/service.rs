@@ -19,7 +19,10 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -85,15 +88,21 @@ const EXIT_DETAILS: [&str; 4] = ["sandbox", "uplink", "display", "crashed"];
 pub const DETAIL_ADDRESSES: &str = "addresses";
 /// The `exited` detail of a session that used too much disk.
 pub const DETAIL_DISK: &str = "disk";
+/// The `exited` detail of sessions the helper could not be asked about for
+/// [`HELPER_FAILS`] looks in a row: its disk and address checks are blind,
+/// so the sessions end (fail closed).
+pub const DETAIL_HELPER: &str = "helper";
+/// Status calls that fail in a row, with sessions running, before they end.
+const HELPER_FAILS: u32 = 3;
 /// A session's downloads may take this much disk: 4 GiB (§18.3). The
 /// package's own cap of the same size comes with gate B.
 pub const MAX_DOWNLOADS_BYTES: u64 = 4 << 30;
 /// An account's profile may take this much disk: 8 GiB.
-pub const MAX_PROFILE_BYTES: u64 = 8 << 30;
+pub const MAX_PROFILE_BYTES: u64 = crate::terminal::sessions::PROFILE_LIMIT;
 /// The data file system's free space may not fall below this much: 2 GiB…
-pub const MIN_FREE_BYTES: u64 = 2 << 30;
+pub const MIN_FREE_BYTES: u64 = crate::terminal::sessions::FREE_FLOOR_BYTES;
 /// …or this share of its size (2 %), whichever is larger.
-pub const MIN_FREE_PERCENT: u64 = 2;
+pub const MIN_FREE_PERCENT: u64 = crate::terminal::sessions::FREE_FLOOR_PERCENT;
 /// With no session, the helper is asked for its status at most this often
 /// (to stop what RAST does not hold).
 #[cfg(not(test))]
@@ -453,6 +462,8 @@ pub struct Sessions {
     /// When the helper was last asked for its status with no session
     /// running.
     idle_status_at: Mutex<Option<Instant>>,
+    /// Status calls that failed in a row while sessions ran.
+    status_failures: AtomicU32,
 }
 
 impl Sessions {
@@ -488,6 +499,7 @@ impl Sessions {
             requirements: Mutex::new(None),
             memory_for_tests: Mutex::new(None),
             idle_status_at: Mutex::new(None),
+            status_failures: AtomicU32::new(0),
         });
         hardware.attach_sessions(&this);
         this
@@ -1091,8 +1103,34 @@ impl Sessions {
         }
         let client = self.client();
         let status = match client.browser_session(SessionAction::Status {}).await {
-            Ok(status) => status,
-            Err(_) => return,
+            Ok(status) => {
+                self.status_failures.store(0, Ordering::SeqCst);
+                status
+            }
+            Err(error) => {
+                if running.is_empty() {
+                    return;
+                }
+                let failed = self.status_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                tracing::warn!(%error, failed, "the helper did not answer a status call");
+                if failed >= HELPER_FAILS {
+                    // Its checks of disk and addresses cannot be read:
+                    // the sessions end, and the activity log (which reaches
+                    // the administrators) says why.
+                    self.status_failures.store(0, Ordering::SeqCst);
+                    for session in &running {
+                        if let Some(ended) = self.table.end_session(
+                            &session.id,
+                            EndReason::Exited,
+                            Some(DETAIL_HELPER),
+                        ) {
+                            self.finish(&ended, EndReason::Exited, Some(DETAIL_HELPER), None)
+                                .await;
+                        }
+                    }
+                }
+                return;
+            }
         };
         self.remember(Helper::Ok, Some(status["requirements"].clone()));
         let entries: HashMap<&str, &Value> = status["sessions"]
@@ -1396,7 +1434,7 @@ pub fn disk_is_low(disk: &Value) -> bool {
     else {
         return false;
     };
-    free < MIN_FREE_BYTES.max(total / 100 * MIN_FREE_PERCENT)
+    crate::terminal::sessions::free_space_low(free, total)
 }
 
 /// Why a running session must end though its units run: the rules for the
@@ -2694,6 +2732,43 @@ mod tests {
         assert!(!disk_is_low(
             &json!({"freeBytes": 2 * gib, "totalBytes": 50 * gib})
         ));
+    }
+
+    #[tokio::test]
+    async fn sessions_end_when_the_helper_stays_silent_three_looks_in_a_row() {
+        let rig = rig().await;
+        let (session, _) = started_for(&rig, 1).await;
+        let working = rig.helper.client();
+        let dead = || TerminalClient::new("/nonexistent/helper.sock");
+        // Two failed looks, then an answer: the count starts again.
+        rig.sessions.set_client_for_tests(dead());
+        rig.sessions.poll().await;
+        rig.sessions.poll().await;
+        assert!(rig.sessions.table().get(&session.id).is_some());
+        rig.sessions
+            .set_client_for_tests(TerminalClient::new(&rig.helper.socket));
+        rig.sessions.poll().await;
+        rig.sessions.set_client_for_tests(dead());
+        rig.sessions.poll().await;
+        rig.sessions.poll().await;
+        assert!(rig.sessions.table().get(&session.id).is_some());
+        // The third in a row ends it: its disk and address checks are blind.
+        rig.sessions.poll().await;
+        assert!(rig.sessions.table().get(&session.id).is_none());
+        let ended = &rig.sessions.table().snapshot(APP).ended[0];
+        assert_eq!(
+            (ended.reason, ended.detail.as_deref()),
+            (EndReason::Exited, Some("helper"))
+        );
+        // The administrators' activity log says so.
+        let log = audit(&rig).await;
+        let end = log.iter().rfind(|r| r.0 == "hardware.session.end").unwrap();
+        assert_eq!(end.2, "exited (helper)");
+        // With no session running, failed looks end nothing and count nothing.
+        rig.sessions.poll().await;
+        rig.sessions.poll().await;
+        rig.sessions.poll().await;
+        drop(working);
     }
 
     #[tokio::test]

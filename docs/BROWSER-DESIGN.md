@@ -4046,7 +4046,10 @@ true, "browser": {"name": "Google Chrome", "version": "158.0.8127.36"}}`.
 | `profile_owner` | the profile is a link, has another owner or mode, or a fresh one was not empty; the folder appeared between the look and the `mkdirat` (never adopted); it is not owned by the helper's own uid; the marker file is odd |
 | `addresses` | the host's address list or route list is odd, unreadable or empty |
 | `no_system_uids` | a new browser user is needed and fewer than 100 system uids are free in `SYS_UID_MIN..SYS_UID_MAX` of `/etc/login.defs` (defaults 100..999); the Control Panel shows it as the requirement "Free user ids" (not part of `ready`) |
-| `timeout` | the start passed its total deadline of 80 s (the client waits 100 s); the helper undid everything it made |
+| `timeout` | the start passed its total deadline of 80 s (the client waits 100 s); the helper undid everything it made. The clock starts at the top of the start, before `check_package` and `exists` ask systemd |
+| `cancelled` | a `stop` of the session arrived while its start ran: the stop only sets a flag (answer `{"stopped": true, "cancelled": true}`), the start notices at its next step or wait, undoes what it made and refuses, so no running session is left without a record |
+| `profile_unmarked` | the account's profile exists but its `profile.owner` marker is missing; the message tells an administrator to stop the app's sessions and remove the folder `accounts/<id>/profile` as root (browsing data in it is lost), after which the next start makes a fresh profile. The marker is written before the profile is made, so a start cut short leaves a marker with no profile, which the next start completes |
+| `disk` | the data file system has less free space than max(2 GiB, 2 %), or the account's profile is over 8 GiB (or too big to measure): refused at the start instead of started and ended again |
 | `netns_failed`, `nft_failed`, `nft_mismatch` | the netns, the ruleset, or its read-back |
 | `uplink_failed` | pasta gave the tap no address within 5 s |
 | `unit_failed` | a unit failed to start, or its socket was missing at the deadline |
@@ -4084,6 +4087,18 @@ Gate A additions to `status` and `stop`:
   helper at most every 60 s and stops any session it does not hold. A start
   that fails with an I/O error or a timeout on RAST's side also asks the
   helper to stop that session id.
+- The slow work of one `status` call has a wall-clock budget
+  (`Timing.status_work`, 3 s): folder retries stop when it is used, and the
+  measuring of a session's folders runs on a thread of its own that the call
+  waits for until the budget ends. Past it the call answers with the last
+  numbers (none before the first) and `usageStale: true`; the thread
+  finishes behind it and the next call has fresh numbers. RAST checks stale
+  numbers as it does fresh ones, and missing numbers check nothing.
+- RAST counts status calls that fail in a row while its sessions run. The
+  third ends those sessions with `exited` and detail `helper` (fail
+  closed: the disk and address checks are blind). The end goes to the
+  activity log as `hardware.session.end` ("exited (helper)"), which reaches
+  the administrators like every other session end.
 - `stop` drops the helper's record once the units are stopped and the netns
   is deleted. Folders that would not go are reported as `leftovers` (and
   `"foldersLeft": true` in the stop answer) and retried on later status
@@ -4316,7 +4331,14 @@ host (`ip -j addr`, parsed in `netrules.rs`):
   route show table all` (without a family flag `ip` lists IPv4 only), parsed
   strictly (a list of objects with a destination in its family, at most
   4096 routes, 4 MiB). Every destination except the default route, the
-  local and VPN tables included, is denied; IPv6 host routes widen to /56.
+  local and VPN tables included, is denied with its own prefix (only the
+  host's *addresses* widen: IPv6 to /56). Destinations shorter than /8
+  (IPv4) or /16 (IPv6) read like a default route and are left out: OpenVPN's
+  `0.0.0.0/1` + `128.0.0.0/1` and `2000::/3` would otherwise deny the
+  internet; the fixed ranges still cover private space inside them. The
+  `IPAddressDeny=` value may not pass 64 KiB (`MAX_DENY_TEXT`): a longer
+  list refuses the start with `addresses` ("too long"), and a status that
+  finds it too long reports `addressesApplied: false`.
   An IPv6 read failing is tolerated only on a host with no IPv6 address.
 - Fail closed: an empty list, an address or route the parser finds odd, or
   `ip` failing refuses the start (`addresses`). While sessions run the
@@ -4809,7 +4831,7 @@ with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
 | 3 | Manifest field and needs | implementer | `src/packages/manifest.rs`, `docs/rast-package.schema.json`, `src/hardware/needs.rs` | the manifest and needs tests | — | S |
 | 4 | Helper `session` area: users, folders, profile walk, netns and ruleset, holder and net unit, browser and stream units, stop, status, sweep | implementer | `src/terminal/{mod,helper,unit,sessions}.rs`, `src/terminal/apps.rs` (the `sessions` bind) | the fixture tests and golden argv | 1, 2, 3 | L |
 | 5 | Browser program | implementer | `src/sessions/browser.rs`, `src/main.rs` | its unit tests; a manual run under `systemd-run` on this server shows Chrome sandboxed with the relay answering | 2 | L |
-| 6 | Root-only checks, including pasta's flags against the installed `--help` | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
+| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs` | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
 | 7 | Session table and service | implementer | `src/sessions/{mod,service}.rs`, `src/hardware/{lease_service,leases}.rs`, `src/apphost/mod.rs`, `src/main.rs` | the session tests | 4 | M |
 | 8 | Host API 13 routes, chunked upload, byte ranges | implementer | `src/apphost/{host_sessions,host_api}.rs`, `tests/api_e2e.rs` | the host API 13 tests | 7 | M |
 | 9 | Administrator routes, `sessions` grant key, events, audit | implementer | `src/api/hardware.rs`, `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs`, `tests/api_e2e.rs` | the administrator tests | 7 | S |
@@ -4953,6 +4975,17 @@ Also for the reviewer:
   clipboard 1 MiB; cursor images 128 × 128; downloads 4 GiB; uploads 2 GiB
   per chooser.
 - Known limits (gate A, recorded not fixed):
+  - `--expand-environment=no` on `systemd-run` needs systemd 254 or newer;
+    older systemd refuses the unit (the start fails with `unit_failed`).
+  - An IPv6 LAN /64 outside the host's /56 that is reached only through the
+    default route stays reachable (no route and no address names it).
+  - The browser users and the profiles of deleted accounts are kept until
+    phase 5's Forget; the `userStamp` stops a new account from adopting
+    them.
+  - `sys::names` (the package-ownership walk in `apps.rs`) still reads a
+    whole listing: a capped read there would leave a name's owner unchanged.
+    The session walks (removal, measuring, the sweep) use `names_capped`
+    (65 536 names a listing, read again after the first are gone).
   - One pasta uid serves every session's net unit; a session's own netns
     keeps them apart, but a compromised pasta of one session shares its uid
     with the others (I3).

@@ -31,7 +31,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -90,6 +93,14 @@ const END_REASON_CAP: usize = 32;
 /// The most entries one removal of a folder tree deletes; the rest waits for
 /// the next retry (status calls and the sweep). Bounds the time of one pass.
 const MAX_REMOVE_ENTRIES: usize = 200_000;
+/// The most names one folder listing holds in the walks of the session
+/// folders (removal, measuring, the sweep); a longer folder is read again
+/// after the first names are gone, or counts as too big to measure.
+#[cfg(not(test))]
+const MAX_NAMES: usize = 65_536;
+/// Small in tests, so a few files cross it.
+#[cfg(test)]
+const MAX_NAMES: usize = 8;
 /// The most folders a removal or a measurement holds open at once. A deeper
 /// tree is walked in several passes (the oldest descriptors are let go).
 const MAX_OPEN_DIRS: usize = 64;
@@ -100,6 +111,20 @@ const MAX_MEASURE_ENTRIES: usize = 400_000;
 /// A session's folders are measured at most this often; `status` answers
 /// from the last measurement in between.
 const USAGE_TTL: Duration = Duration::from_secs(60);
+/// The limits RAST ends a session at (service.rs uses these), and the helper
+/// refuses a start at: an account whose profile is over [`PROFILE_LIMIT`], or
+/// a data file system with less free than [`free_space_low`] allows, would
+/// only start and be ended again.
+pub const PROFILE_LIMIT: u64 = 8 << 30;
+pub const FREE_FLOOR_BYTES: u64 = 2 << 30;
+pub const FREE_FLOOR_PERCENT: u64 = 2;
+
+/// Whether a file system with `free` of `total` bytes has less free than a
+/// session may be left with: [`FREE_FLOOR_BYTES`] or [`FREE_FLOOR_PERCENT`]
+/// of its size, whichever is more.
+pub fn free_space_low(free: u64, total: u64) -> bool {
+    free < FREE_FLOOR_BYTES.max(total / 100 * FREE_FLOOR_PERCENT)
+}
 /// A new browser user needs at least this many free system uids in
 /// `SYS_UID_MIN..=SYS_UID_MAX` of `/etc/login.defs`.
 pub const MIN_FREE_SYSTEM_UIDS: u32 = 100;
@@ -134,6 +159,10 @@ pub struct Timing {
     /// The whole of a start. Past it the start is undone and refused with
     /// `timeout`; it ends before the client's own wait (100 s) does.
     pub deadline: Duration,
+    /// The slow work of one `status` call (folder retries, measuring): past
+    /// it the call answers with what it has, the measuring goes on in the
+    /// background and its numbers are marked `usageStale` until it is done.
+    pub status_work: Duration,
 }
 
 impl Default for Timing {
@@ -146,6 +175,7 @@ impl Default for Timing {
             run: Duration::from_secs(30),
             stop: Duration::from_secs(20),
             deadline: Duration::from_secs(80),
+            status_work: Duration::from_secs(3),
         }
     }
 }
@@ -748,8 +778,14 @@ struct Record {
     sets: Option<DenySets>,
     /// The host's addresses the stream unit denies alone.
     hosts: BTreeSet<IpAddr>,
-    /// The last measurement of the session's folders.
-    usage: Option<Usage>,
+    /// The last measurement of the session's folders, and whether one runs.
+    measure: Arc<Mutex<Measure>>,
+}
+
+#[derive(Debug, Default)]
+struct Measure {
+    last: Option<Usage>,
+    running: bool,
 }
 
 /// What a session's downloads and its account's profile take on disk.
@@ -769,21 +805,56 @@ struct State {
     /// Sessions that are gone but whose folders would not be removed: `(app,
     /// session)`. The status and the sweep try again.
     leftovers: BTreeSet<(String, String)>,
+    /// The starts that are running, by session: a stop of such a session
+    /// sets its flag instead of tearing down, and the start undoes itself.
+    flights: BTreeMap<String, Arc<AtomicBool>>,
 }
 
-/// The time a start has left (`Timing::deadline`).
+/// A start in the table of running starts; it leaves again when the start
+/// returns.
+struct Flight<'a> {
+    sessions: &'a Sessions,
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut state = self.sessions.lock();
+        if state
+            .flights
+            .get(&self.id)
+            .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+        {
+            state.flights.remove(&self.id);
+        }
+    }
+}
+
+/// The time a start has left (`Timing::deadline`), and whether a stop asked
+/// it to end.
 struct Clock {
     end: Instant,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Clock {
-    fn new(total: Duration) -> Self {
+    fn new(total: Duration, cancel: Arc<AtomicBool>) -> Self {
         Self {
             end: Instant::now() + total,
+            cancel,
         }
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Nothing is left of a start that a stop cancelled.
     fn left(&self) -> Duration {
+        if self.cancelled() {
+            return Duration::ZERO;
+        }
         self.end.saturating_duration_since(Instant::now())
     }
 
@@ -797,12 +868,18 @@ impl Clock {
     }
 
     fn check(&self) -> Result<(), Refusal> {
-        if self.expired() {
+        if self.cancelled() {
+            Err(cancelled())
+        } else if self.expired() {
             Err(timed_out())
         } else {
             Ok(())
         }
     }
+}
+
+fn cancelled() -> Refusal {
+    refusal("cancelled", "a stop ended the start, which was undone")
 }
 
 fn timed_out() -> Refusal {
@@ -871,6 +948,8 @@ struct Leased {
 
 #[cfg(test)]
 type RaceHook = Box<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+type StepHook = Box<dyn Fn(&Sessions, &str) + Send + Sync>;
 
 /// The session side of a helper: users, folders, namespace and units, from
 /// its own settings.
@@ -892,6 +971,13 @@ pub struct Sessions {
     /// folder appear there).
     #[cfg(test)]
     profile_race: Mutex<Option<RaceHook>>,
+    #[cfg(test)]
+    step_hook: Mutex<Option<StepHook>>,
+    /// Test: the data file system's `(free, total)` and the profile limit.
+    #[cfg(test)]
+    disk_override: Mutex<Option<(u64, u64)>>,
+    #[cfg(test)]
+    profile_limit_override: Mutex<Option<u64>>,
 }
 
 /// How long a status trusts the last browser discovery.
@@ -959,6 +1045,12 @@ impl Sessions {
             browser: Mutex::new(None),
             #[cfg(test)]
             profile_race: Mutex::new(None),
+            #[cfg(test)]
+            step_hook: Mutex::new(None),
+            #[cfg(test)]
+            disk_override: Mutex::new(None),
+            #[cfg(test)]
+            profile_limit_override: Mutex::new(None),
         })
     }
 
@@ -1535,7 +1627,7 @@ impl Sessions {
                 started_at: now_ms(),
                 sets: None,
                 hosts: BTreeSet::new(),
-                usage: None,
+                measure: Arc::default(),
             },
         );
         Ok(Reservation {
@@ -1550,6 +1642,14 @@ impl Sessions {
     }
 
     // -------------------------------------------------------------- start
+
+    /// The test's chance to act at a named step of a start.
+    #[cfg(test)]
+    fn step(&self, label: &str) {
+        if let Some(hook) = &*self.step_hook.lock().unwrap_or_else(|e| e.into_inner()) {
+            hook(self, label);
+        }
+    }
 
     fn exists(&self, app: &str, session: &str) -> bool {
         let netns = self.settings.netns_dir.join(netns_name(session));
@@ -1572,7 +1672,26 @@ impl Sessions {
     fn start(&self, a: &StartArgs<'_>) -> Result<Value, Refusal> {
         let (app, session) = (a.app, a.session);
         self.check_fields(a)?;
+        // The clock runs from here: `check_package` and `exists` ask systemd
+        // (10 s a call), and a stop may come while they wait.
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = self.lock();
+            if state.flights.contains_key(session) {
+                return Err(refusal("exists", "a start of that session is running"));
+            }
+            state.flights.insert(session.to_string(), cancel.clone());
+        }
+        let _flight = Flight {
+            sessions: self,
+            id: session.to_string(),
+            cancel: cancel.clone(),
+        };
+        let clock = Clock::new(self.settings.timing.deadline, cancel);
+        #[cfg(test)]
+        self.step("start");
         let version_dir = self.check_package(a)?;
+        clock.check()?;
         let leased = self.leased(a.encoder)?;
         if self.exists(app, session) {
             return Err(refusal(
@@ -1580,6 +1699,7 @@ impl Sessions {
                 "a unit, namespace or folder of that session exists",
             ));
         }
+        clock.check()?;
         let reservation = self.reserve(app, session, a.user)?;
         if self.mem_available().unwrap_or(0) < self.settings.min_available {
             return Err(refusal(
@@ -1588,16 +1708,26 @@ impl Sessions {
             ));
         }
         let mut made = Made::default();
-        let clock = Clock::new(self.settings.timing.deadline);
         match self.begin(a, &version_dir, &leased, &mut made, &clock) {
             Ok((answer, sets, hosts)) => {
                 let mut state = self.lock();
+                // A stop that came while the last steps ran has set the
+                // flag: whatever started is undone, not left running with no
+                // record. The flag and the table change under one lock, so
+                // a stop either cancels or finds a running session.
+                if clock.cancelled() || !state.records.contains_key(session) {
+                    drop(state);
+                    self.undo(app, session, &made);
+                    tracing::info!(app, session, "a stop cancelled a browser session's start");
+                    return Err(cancelled());
+                }
                 if let Some(record) = state.records.get_mut(session) {
                     record.phase = Phase::Running;
                     record.sets = Some(sets);
                     record.hosts = hosts;
                     record.started_at = now_ms();
                 }
+                state.flights.remove(session);
                 drop(state);
                 let mut reservation = reservation;
                 reservation.done = true;
@@ -1607,7 +1737,9 @@ impl Sessions {
             Err(error) => {
                 // A start that ran out of time says so, whichever wait it
                 // was in.
-                let error = if clock.expired() && error.code != "timeout" {
+                let error = if clock.cancelled() {
+                    cancelled()
+                } else if clock.expired() && error.code != "timeout" {
                     timed_out()
                 } else {
                     error
@@ -1647,6 +1779,16 @@ impl Sessions {
                 "RAST's program path has unusual characters",
             ));
         }
+        // A data file system this full ends the session at its next look:
+        // refused here, there is no start to loop on.
+        if let Some((free, total)) = self.disk_numbers() {
+            if free_space_low(free, total) {
+                return Err(refusal(
+                    "disk",
+                    "the server's data disk has too little free space for a browser session",
+                ));
+            }
+        }
         // 2. Users.
         let slot = self.slot_of(session);
         let package = self.package_user(app)?;
@@ -1667,6 +1809,15 @@ impl Sessions {
             self.make_folders(app, session, &package, &browser_user, &stream_user, made)?;
         // 4. The profile.
         let profile = self.profile(app, a.user, a.stamp, &package, &browser_user)?;
+        // A profile over the limit would be ended at the first look.
+        if let Some((bytes, truncated)) = self.profile_bytes(app, a.user) {
+            if truncated || bytes > self.profile_limit() {
+                return Err(refusal(
+                    "disk",
+                    "the account's browser profile is over the size a session may start with",
+                ));
+            }
+        }
         let paths = Paths {
             rs: folders.rs.clone(),
             ds: folders.ds.clone(),
@@ -1675,6 +1826,8 @@ impl Sessions {
         // 5. The host's addresses and routes, and the deny sets.
         clock.check()?;
         let (host, routes) = self.host_net(&ready.ip)?;
+        #[cfg(test)]
+        self.step("net");
         let short = netrules::short_prefixes(&host).len();
         if short > 0 {
             tracing::warn!(
@@ -2186,14 +2339,40 @@ impl Sessions {
                     ));
                 }
                 // The profile of an account is proven by its marker only.
-                if marker.as_deref() != Some(stamp_text.as_str()) {
-                    return Err(conflict());
+                match marker.as_deref() {
+                    Some(m) if m == stamp_text => {}
+                    Some(_) => return Err(conflict()),
+                    None => {
+                        return Err(refusal(
+                            "profile_unmarked",
+                            format!(
+                                "the account's browser profile has no owner marker, so it is \
+                                 not trusted. An administrator can clear it: stop the app's \
+                                 sessions, then remove the folder {} as root; the next start \
+                                 makes a fresh profile (the account's browsing data in it is \
+                                 lost)",
+                                path.display()
+                            ),
+                        ))
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // A marker left by an earlier profile of another account.
                 if marker.as_ref().is_some_and(|m| *m != stamp_text) {
                     return Err(conflict());
+                }
+                // The marker first: a start cut short after it leaves a
+                // marker and no profile, which the next start completes. The
+                // other order would leave a profile nobody can prove.
+                if marker.is_none() {
+                    sys::create_file(
+                        own.as_raw_fd(),
+                        OsStr::new(PROFILE_MARKER),
+                        format!("{stamp_text}\n").as_bytes(),
+                        0o644,
+                    )
+                    .map_err(|e| io_failed("write the profile's owner marker", e))?;
                 }
                 let made = sys::mkdirat(own.as_raw_fd(), OsStr::new("profile"))
                     .map_err(|e| io_failed("make the profile", e))?;
@@ -2209,8 +2388,9 @@ impl Sessions {
                 if st.st_uid != self.euid {
                     return Err(owner("the new profile is not ours"));
                 }
-                if !sys::names(fd.as_raw_fd())
+                if !sys::names_capped(fd.as_raw_fd(), 1)
                     .map_err(|e| io_failed("read the new profile", e))?
+                    .0
                     .is_empty()
                 {
                     return Err(owner("a new profile was not empty"));
@@ -2219,15 +2399,6 @@ impl Sessions {
                     .map_err(|e| io_failed("hand the profile over", e))?;
                 sys::fchmod(fd.as_raw_fd(), 0o700)
                     .map_err(|e| io_failed("prepare the profile", e))?;
-                if marker.is_none() {
-                    sys::create_file(
-                        own.as_raw_fd(),
-                        OsStr::new(PROFILE_MARKER),
-                        format!("{stamp_text}\n").as_bytes(),
-                        0o644,
-                    )
-                    .map_err(|e| io_failed("write the profile's owner marker", e))?;
-                }
             }
             Err(e) => return Err(io_failed("read the profile", e)),
         }
@@ -2356,7 +2527,7 @@ impl Sessions {
                 ));
             }
         }
-        let clean = self.remove_folders(app, session);
+        let clean = self.remove_folders(app, session, None);
         let mut state = self.lock();
         if clean {
             state
@@ -2373,7 +2544,7 @@ impl Sessions {
 
     /// Removes the session's disk folder and runtime folder; whether both
     /// are gone.
-    fn remove_folders(&self, app: &str, session: &str) -> bool {
+    fn remove_folders(&self, app: &str, session: &str, until: Option<Instant>) -> bool {
         let mut clean = true;
         let mut gone = |result: io::Result<bool>| match result {
             Ok(true) => {}
@@ -2384,21 +2555,35 @@ impl Sessions {
         gone((|| {
             let root = sys::open_dir(&self.settings.data_dir)?;
             let disk = sys::open_below(root.as_raw_fd(), &format!("apps/{app}/{DISK_DIR}"))?;
-            remove_tree_all(&disk, OsStr::new(session), &mut { MAX_REMOVE_ENTRIES })
+            remove_tree_all_until(
+                &disk,
+                OsStr::new(session),
+                &mut { MAX_REMOVE_ENTRIES },
+                until,
+            )
         })());
         gone((|| {
             let run = sys::open_dir(&self.settings.run_dir)?;
             let dir = sys::open_below(run.as_raw_fd(), app)?;
-            remove_tree_all(&dir, OsStr::new(session), &mut { MAX_REMOVE_ENTRIES })
+            remove_tree_all_until(
+                &dir,
+                OsStr::new(session),
+                &mut { MAX_REMOVE_ENTRIES },
+                until,
+            )
         })());
         clean
     }
 
-    /// Tries the folders of the leftovers again.
-    fn retry_leftovers(&self) {
+    /// Tries the folders of the leftovers again, for `until` at most; what
+    /// is not reached waits for the next call.
+    fn retry_leftovers(&self, until: Option<Instant>) {
         let pending: Vec<(String, String)> = self.lock().leftovers.iter().cloned().collect();
         for (app, session) in pending {
-            if self.remove_folders(&app, &session) {
+            if until.is_some_and(|u| Instant::now() >= u) {
+                return;
+            }
+            if self.remove_folders(&app, &session, until) {
                 self.lock().leftovers.remove(&(app, session));
             }
         }
@@ -2419,6 +2604,17 @@ impl Sessions {
     }
 
     fn stop(&self, app: &str, session: &str) -> Result<Value, Refusal> {
+        // A start that is still running undoes itself at its next step: the
+        // flag is set under the lock the start takes to become running, so
+        // the stop either cancels it or tears a running session down.
+        {
+            let state = self.lock();
+            if let Some(cancel) = state.flights.get(session) {
+                cancel.store(true, Ordering::SeqCst);
+                tracing::info!(app, session, "a stop cancelled a browser session's start");
+                return Ok(json!({"stopped": true, "cancelled": true}));
+            }
+        }
         let left = self.teardown(app, session, &Role::ALL, false)?;
         self.lock().records.remove(session);
         tracing::info!(app, session, "stopped a browser session");
@@ -2514,6 +2710,9 @@ impl Sessions {
             ok &= done;
         }
         let deny = netrules::ip_address_deny(sets);
+        if sets.check_length().is_err() {
+            return false;
+        }
         for (role, value) in [
             (Role::Net, deny.clone()),
             (Role::Browser, deny),
@@ -2535,60 +2734,113 @@ impl Sessions {
     }
 
     /// The session's downloads and its account's profile, measured at most
-    /// every [`USAGE_TTL`]; the last measurement in between.
-    fn usage(&self, id: &str, record: &Record) -> Option<Usage> {
-        if let Some(usage) = record.usage.filter(|u| u.at.elapsed() < USAGE_TTL) {
-            return Some(usage);
+    /// every [`USAGE_TTL`]; the last measurement in between. A measurement
+    /// runs on a thread of its own: the call waits for it until `until`, and
+    /// then answers with the last numbers (none before the first), marked
+    /// stale; the thread finishes and the next call finds its numbers.
+    fn usage(&self, id: &str, record: &Record, until: Instant) -> (Option<Usage>, bool) {
+        let fresh = |u: &Usage| u.at.elapsed() < USAGE_TTL;
+        {
+            let mut m = record.measure.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(u) = m.last.filter(fresh) {
+                return (Some(u), false);
+            }
+            if !m.running {
+                m.running = true;
+                let slot = record.measure.clone();
+                let data = self.settings.data_dir.clone();
+                let (app, user, id) = (record.app.clone(), record.user, id.to_string());
+                let spawned = std::thread::Builder::new()
+                    .name("session-usage".into())
+                    .spawn(move || {
+                        let usage = measure_usage(&data, &app, user, &id);
+                        let mut m = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        m.running = false;
+                        if let Some(usage) = usage {
+                            m.last = Some(usage);
+                        }
+                    });
+                if spawned.is_err() {
+                    m.running = false;
+                }
+            }
         }
+        loop {
+            {
+                let m = record.measure.lock().unwrap_or_else(|e| e.into_inner());
+                if !m.running {
+                    return match m.last {
+                        Some(u) => (Some(u), !fresh(&u)),
+                        None => (None, true),
+                    };
+                }
+                if Instant::now() >= until {
+                    return (m.last, true);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The profile of an account, measured now (a bounded walk).
+    fn profile_bytes(&self, app: &str, user: u32) -> Option<(u64, bool)> {
         let root = sys::open_dir(&self.settings.data_dir).ok()?;
-        let app = &record.app;
-        let downloads = sys::open_below(
+        sys::open_below(
             root.as_raw_fd(),
-            &format!("apps/{app}/{DISK_DIR}/{id}/downloads"),
+            &format!("apps/{app}/data/accounts/{user}/profile"),
         )
+        .ok()
         .map(tree_bytes)
-        .unwrap_or((0, false));
-        let profile = sys::open_below(
-            root.as_raw_fd(),
-            &format!("apps/{app}/data/accounts/{}/profile", record.user),
-        )
-        .map(tree_bytes)
-        .unwrap_or((0, false));
-        let usage = Usage {
-            at: Instant::now(),
-            downloads: downloads.0,
-            profile: profile.0,
-            truncated: downloads.1 || profile.1,
-        };
-        if let Some(r) = self.lock().records.get_mut(id) {
-            r.usage = Some(usage);
-        }
-        Some(usage)
     }
 
     /// Free and total bytes of the data folder's file system.
     fn data_disk(&self) -> Value {
+        match self.disk_numbers() {
+            Some((free, total)) => json!({"freeBytes": free, "totalBytes": total}),
+            None => Value::Null,
+        }
+    }
+
+    fn profile_limit(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(limit) = *self
+            .profile_limit_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return limit;
+        }
+        PROFILE_LIMIT
+    }
+
+    fn disk_numbers(&self) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        if let Some(numbers) = *self.disk_override.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Some(numbers);
+        }
         let Ok(path) =
             std::ffi::CString::new(self.settings.data_dir.as_os_str().as_encoded_bytes())
         else {
-            return Value::Null;
+            return None;
         };
         // SAFETY: a zeroed statvfs is a valid out-parameter; statvfs fills
         // it from a NUL terminated path.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
-            return Value::Null;
+            return None;
         }
         let unit = st.f_frsize as u64;
-        json!({
-            "freeBytes": (st.f_bavail as u64).saturating_mul(unit),
-            "totalBytes": (st.f_blocks as u64).saturating_mul(unit),
-        })
+        Some((
+            (st.f_bavail as u64).saturating_mul(unit),
+            (st.f_blocks as u64).saturating_mul(unit),
+        ))
     }
 
     fn status(&self) -> Result<Value, Refusal> {
+        // The slow work of this call ends at `until`.
+        let until = Instant::now() + self.settings.timing.status_work;
         // Folders that would not go are tried again.
-        self.retry_leftovers();
+        self.retry_leftovers(Some(until));
         let records: Vec<(String, Record)> = self
             .lock()
             .records
@@ -2647,11 +2899,15 @@ impl Sessions {
             }
             entry["addressesChanged"] = json!(changed);
             entry["addressesApplied"] = json!(applied);
-            if let Some(usage) = self.usage(&id, &record) {
+            let (usage, stale) = self.usage(&id, &record, until);
+            if let Some(usage) = usage {
                 entry["downloadsBytes"] = json!(usage.downloads);
                 entry["profileBytes"] = json!(usage.profile);
                 entry["usageTruncated"] = json!(usage.truncated);
             }
+            // Numbers older than a measuring period, or none yet: RAST may
+            // not rely on them (its disk check waits for fresh ones).
+            entry["usageStale"] = json!(stale);
             sessions.push(entry);
         }
         let mut answer = json!({"sessions": sessions});
@@ -2724,7 +2980,7 @@ impl Sessions {
             }
         }
         report.folders += self.sweep_folders();
-        self.retry_leftovers();
+        self.retry_leftovers(None);
         tracing::info!(
             units = report.units,
             netns = report.netns,
@@ -2739,8 +2995,9 @@ impl Sessions {
         let mut removed = 0;
         let mut stuck: Vec<(String, String)> = Vec::new();
         let session_names = |fd: &OwnedFd| -> Vec<String> {
-            sys::names(fd.as_raw_fd())
+            sys::names_capped(fd.as_raw_fd(), MAX_NAMES)
                 .unwrap_or_default()
+                .0
                 .into_iter()
                 .filter_map(|n| n.into_string().ok())
                 .filter(|n| super::SessionId::new(n.as_str()).is_ok())
@@ -2748,7 +3005,10 @@ impl Sessions {
         };
         // The runtime folders: `<run>/<app>/<session>`.
         if let Ok(run) = sys::open_dir(&self.settings.run_dir) {
-            for app in sys::names(run.as_raw_fd()).unwrap_or_default() {
+            for app in sys::names_capped(run.as_raw_fd(), MAX_NAMES)
+                .unwrap_or_default()
+                .0
+            {
                 let Some(app) = app
                     .to_str()
                     .filter(|a| crate::packages::manifest::is_id(a, 40))
@@ -2773,7 +3033,10 @@ impl Sessions {
         // The disk folders: `<data>/apps/<app>/sessions/<session>`.
         if let Ok(root) = sys::open_dir(&self.settings.data_dir) {
             if let Ok(apps_dir) = sys::open_below(root.as_raw_fd(), "apps") {
-                for app in sys::names(apps_dir.as_raw_fd()).unwrap_or_default() {
+                for app in sys::names_capped(apps_dir.as_raw_fd(), MAX_NAMES)
+                    .unwrap_or_default()
+                    .0
+                {
                     let Some(app) = app
                         .to_str()
                         .filter(|a| crate::packages::manifest::is_id(a, 40))
@@ -2888,6 +3151,8 @@ pub fn nft_version(text: &str) -> Option<String> {
 /// One folder of a walk: open, with the names not seen yet.
 struct Frame {
     dir: OwnedFd,
+    /// More names than the listing held (it is capped at [`MAX_NAMES`]).
+    more: bool,
     /// Its name in the folder below it in the stack; `None` when that
     /// folder was let go (a tree deeper than [`MAX_OPEN_DIRS`]).
     name: Option<OsString>,
@@ -2901,7 +3166,18 @@ struct Frame {
 /// holds open: `Ok(true)` when everything is gone, `Ok(false)` when some of
 /// it is left for another call (the budget ran out, or the tree is deeper
 /// than [`MAX_OPEN_DIRS`] and its upper part waits).
+#[cfg(test)]
 fn remove_tree(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result<bool> {
+    remove_tree_until(parent, name, budget, None)
+}
+
+/// [`remove_tree`] that also stops (`Ok(false)`) when `until` has passed.
+fn remove_tree_until(
+    parent: &OwnedFd,
+    name: &OsStr,
+    budget: &mut usize,
+    until: Option<Instant>,
+) -> io::Result<bool> {
     let st = match sys::fstatat_nofollow(parent.as_raw_fd(), name) {
         Ok(st) => st,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
@@ -2913,9 +3189,10 @@ fn remove_tree(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result
     }
     let open = |dir: RawFd, name: &OsStr, own: Option<OsString>| -> io::Result<Frame> {
         let fd = sys::openat2(dir, name, sys::DIR_FLAGS, sys::STRICT)?;
-        let todo = sys::names(fd.as_raw_fd())?;
+        let (todo, more) = sys::names_capped(fd.as_raw_fd(), MAX_NAMES)?;
         Ok(Frame {
             dir: fd,
+            more,
             name: own,
             todo,
         })
@@ -2924,6 +3201,15 @@ fn remove_tree(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result
     let mut stack = vec![open(parent.as_raw_fd(), name, Some(name.to_os_string()))?];
     while let Some(top) = stack.last_mut() {
         let Some(child) = top.todo.pop() else {
+            if top.more {
+                // The listing was capped: list what is left.
+                let (todo, more) = sys::names_capped(top.dir.as_raw_fd(), MAX_NAMES)?;
+                top.todo = todo;
+                top.more = more;
+                if !top.todo.is_empty() {
+                    continue;
+                }
+            }
             // Empty: take it away, from the folder below it.
             let Some(done) = stack.pop() else { break };
             if let Some(own) = &done.name {
@@ -2935,7 +3221,7 @@ fn remove_tree(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result
             }
             continue;
         };
-        if *budget == 0 {
+        if *budget == 0 || until.is_some_and(|u| Instant::now() >= u) {
             return Ok(false);
         }
         *budget -= 1;
@@ -2967,16 +3253,44 @@ fn remove_tree(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result
 /// [`remove_tree`] again and again while the passes make progress and the
 /// budget lasts: a tree deeper than [`MAX_OPEN_DIRS`] takes several passes.
 fn remove_tree_all(parent: &OwnedFd, name: &OsStr, budget: &mut usize) -> io::Result<bool> {
+    remove_tree_all_until(parent, name, budget, None)
+}
+
+/// [`remove_tree_all`] that also gives up when `until` has passed.
+fn remove_tree_all_until(
+    parent: &OwnedFd,
+    name: &OsStr,
+    budget: &mut usize,
+    until: Option<Instant>,
+) -> io::Result<bool> {
     loop {
-        if remove_tree(parent, name, budget)? {
+        if remove_tree_until(parent, name, budget, until)? {
             return Ok(true);
         }
         // Every pass that does not finish removed at least the folder it
         // ended in, and every entry costs budget: this ends.
-        if *budget == 0 {
+        if *budget == 0 || until.is_some_and(|u| Instant::now() >= u) {
             return Ok(false);
         }
     }
+}
+
+/// The measurement of a session's downloads and its account's profile.
+fn measure_usage(data: &Path, app: &str, user: u32, id: &str) -> Option<Usage> {
+    let root = sys::open_dir(data).ok()?;
+    let walk = |rel: String| {
+        sys::open_below(root.as_raw_fd(), &rel)
+            .map(tree_bytes)
+            .unwrap_or((0, false))
+    };
+    let downloads = walk(format!("apps/{app}/{DISK_DIR}/{id}/downloads"));
+    let profile = walk(format!("apps/{app}/data/accounts/{user}/profile"));
+    Some(Usage {
+        at: Instant::now(),
+        downloads: downloads.0,
+        profile: profile.0,
+        truncated: downloads.1 || profile.1,
+    })
 }
 
 /// What the files below a folder take on disk, links never followed and no
@@ -2992,9 +3306,10 @@ fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
     let mut bytes = 0u64;
     let mut seen = 0usize;
     let mut truncated = false;
-    let Ok(todo) = sys::names(dir.as_raw_fd()) else {
+    let Ok((todo, more)) = sys::names_capped(dir.as_raw_fd(), MAX_NAMES) else {
         return (0, false);
     };
+    truncated |= more;
     let mut stack = vec![(dir, todo)];
     loop {
         let depth = stack.len();
@@ -3024,9 +3339,12 @@ fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
         let Ok(sub) = sys::openat2(fd.as_raw_fd(), &child, sys::DIR_FLAGS, sys::STRICT) else {
             continue;
         };
-        let Ok(names) = sys::names(sub.as_raw_fd()) else {
+        let Ok((names, more)) = sys::names_capped(sub.as_raw_fd(), MAX_NAMES) else {
             continue;
         };
+        // A folder with more names than a listing holds is too big to
+        // measure: counted as truncated.
+        truncated |= more;
         stack.push((sub, names));
     }
     (bytes, truncated)
@@ -3552,6 +3870,7 @@ pub(crate) mod tests {
                 run: Duration::from_secs(1),
                 stop: Duration::from_secs(1),
                 deadline: Duration::from_secs(30),
+                status_work: Duration::from_secs(5),
             },
             min_available: MIN_AVAILABLE,
         };
@@ -4731,7 +5050,13 @@ pub(crate) mod tests {
         forget();
         fs::remove_file(&marker).unwrap();
         let r = fx.start(THIRD).unwrap_err();
-        assert_eq!(r.code, "user_conflict", "{}", r.message);
+        assert_eq!(r.code, "profile_unmarked", "{}", r.message);
+        assert!(
+            r.message.contains("administrator") && r.message.contains("remove the folder"),
+            "{}",
+            r.message
+        );
+        assert!(r.message.contains("accounts/7/profile"), "{}", r.message);
         fx.assert_clean(THIRD);
         // A marker with no profile (the profile was removed) of another
         // stamp refuses before a profile is made; of the same stamp it is
@@ -4773,9 +5098,18 @@ pub(crate) mod tests {
         assert_eq!(r.code, "profile_owner", "{}", r.message);
         assert!(r.message.contains("appeared"), "{}", r.message);
         fx.assert_clean(SESSION);
-        // Not handed over and no marker for it.
+        // Not handed over. The marker (written first, so that a start cut
+        // short never leaves a profile nobody can prove) holds the account's
+        // stamp; the folder is still refused for its owner on every start.
         assert_eq!(fs::read(fx.profile().join("planted")).unwrap(), b"x");
-        assert!(!marker_path(&fx).exists());
+        assert_eq!(
+            fs::read_to_string(marker_path(&fx)).unwrap(),
+            format!("{STAMP}\n")
+        );
+        *fx.sessions.profile_race.lock().unwrap() = None;
+        let r = fx.start(OTHER).unwrap_err();
+        assert_eq!(r.code, "profile_owner", "{}", r.message);
+        fx.assert_clean(OTHER);
     }
 
     #[test]
@@ -5590,11 +5924,9 @@ pub(crate) mod tests {
         // A measurement older than that is made again.
         {
             let mut state = fx.sessions.lock();
-            let usage = state
-                .records
-                .get_mut(SESSION)
-                .and_then(|r| r.usage.as_mut())
-                .unwrap();
+            let record = state.records.get_mut(SESSION).unwrap();
+            let mut m = record.measure.lock().unwrap();
+            let usage = m.last.as_mut().unwrap();
             usage.at = Instant::now()
                 .checked_sub(USAGE_TTL + Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);
@@ -5733,5 +6065,232 @@ pub(crate) mod tests {
                 "{role}"
             );
         }
+    }
+
+    // ---- gate A, second round
+
+    #[test]
+    fn a_stop_during_a_start_cancels_it_and_nothing_is_left_running() {
+        // The stop arrives while the start is at its network step.
+        let fx = fixture();
+        *fx.sessions.step_hook.lock().unwrap() = Some(Box::new(|sessions, label| {
+            if label == "net" {
+                let answer = sessions.stop("browser", SESSION).unwrap();
+                assert_eq!(answer, json!({"stopped": true, "cancelled": true}));
+            }
+        }));
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "cancelled", "{}", r.message);
+        fx.assert_clean(SESSION);
+        assert!(fx.sessions.lock().flights.is_empty());
+        assert!(fx.host.with(|s| s.units.is_empty()));
+        // The same session id starts again afterwards.
+        *fx.sessions.step_hook.lock().unwrap() = None;
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+
+        // A stop before the package is even checked (the slow systemctl
+        // calls of `check_package` and `exists` come after it).
+        let fx = fixture();
+        *fx.sessions.step_hook.lock().unwrap() = Some(Box::new(|sessions, label| {
+            if label == "start" {
+                sessions.stop("browser", SESSION).unwrap();
+            }
+        }));
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "cancelled", "{}", r.message);
+        fx.assert_clean(SESSION);
+        assert!(
+            fx.host.log().iter().all(|l| !l.starts_with(apps::USERADD)),
+            "nothing was made"
+        );
+        assert!(fx.sessions.lock().flights.is_empty());
+    }
+
+    #[test]
+    fn a_stop_after_the_start_finished_tears_it_down_as_before() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        assert!(fx.sessions.lock().flights.is_empty());
+        let answer = fx.sessions.stop("browser", SESSION).unwrap();
+        assert_eq!(answer, json!({"stopped": true}));
+        fx.assert_clean(SESSION);
+        // A start that fails leaves no flight either.
+        fx.host.fail_on("/usr/bin/systemd-run");
+        fx.start(OTHER).unwrap_err();
+        assert!(fx.sessions.lock().flights.is_empty());
+        // A second start of a session that is still starting is refused.
+        let fx = fixture();
+        *fx.sessions.step_hook.lock().unwrap() = Some(Box::new(|sessions, label| {
+            if label == "net" {
+                let again = sessions.serve(action(SESSION, |_| {}));
+                assert_eq!(again.unwrap_err().code, "exists");
+            }
+        }));
+        fx.start(SESSION).unwrap();
+    }
+
+    #[test]
+    fn the_marker_is_written_before_the_profile_and_an_unmarked_profile_has_its_own_code() {
+        let fx = fixture();
+        // A start cut short after the marker leaves the marker and no
+        // profile; the next start completes the profile.
+        fx.host.fail_on("/usr/sbin/ip netns add");
+        fx.start(SESSION).unwrap_err();
+        fx.assert_clean(SESSION);
+        let marker = marker_path(&fx);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{STAMP}\n"));
+        assert!(fx.profile().is_dir(), "the profile was made after it");
+        // Marker and no profile: healed.
+        fs::remove_dir_all(fx.profile()).unwrap();
+        fx.host.with(|s| s.fail.clear());
+        fx.host.with(|s| {
+            s.accounts.remove("rast-ses-browser-u7");
+        });
+        fx.start(OTHER).unwrap();
+        assert!(fx.profile().is_dir());
+        fx.sessions.stop("browser", OTHER).unwrap();
+        // A profile with no marker is `profile_unmarked`, with a text for
+        // the administrator.
+        fs::remove_file(&marker).unwrap();
+        fx.host.with(|s| {
+            s.accounts.remove("rast-ses-browser-u7");
+        });
+        let r = fx.start(THIRD).unwrap_err();
+        assert_eq!(r.code, "profile_unmarked");
+        assert!(r.message.contains("administrator"));
+    }
+
+    #[test]
+    fn a_slow_status_answers_in_time_and_the_measuring_finishes_behind_it() {
+        let mut fx = fixture();
+        fx.sessions.settings.timing.status_work = Duration::ZERO;
+        fx.start(SESSION).unwrap();
+        // Many files: more than one listing holds.
+        for n in 0..30 {
+            fs::write(fx.disk_dir(SESSION).join(format!("downloads/f{n}")), b"x").unwrap();
+        }
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        let entry = &status["sessions"][0];
+        // No time to wait: no numbers yet and the call says so.
+        assert_eq!(entry["usageStale"], true, "{entry}");
+        // The measuring went on in its own thread: its numbers arrive.
+        let begun = Instant::now();
+        loop {
+            let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+            let entry = &status["sessions"][0];
+            if entry["usageStale"] == false {
+                assert!(entry["downloadsBytes"].is_u64());
+                // 30 files in a folder that lists 8 names at a time: too
+                // big to measure, so the walk says truncated.
+                assert_eq!(entry["usageTruncated"], true);
+                break;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "{entry}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // With time to wait, a first look answers with numbers at once.
+        let mut fx = fixture();
+        fx.sessions.settings.timing.status_work = Duration::from_secs(5);
+        fx.start(SESSION).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["sessions"][0]["usageStale"], false);
+        let _ = &mut fx;
+    }
+
+    #[test]
+    fn the_folder_retries_of_a_status_stop_at_its_time_budget() {
+        if euid() == 0 {
+            return;
+        }
+        let mut fx = fixture();
+        fx.sessions.settings.timing.status_work = Duration::ZERO;
+        // A leftover that could go now.
+        let dir = fx.disk_dir(OTHER);
+        fs::create_dir_all(dir.join("downloads")).unwrap();
+        fx.sessions
+            .lock()
+            .leftovers
+            .insert(("browser".into(), OTHER.into()));
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(
+            status["leftovers"],
+            json!([{"app": "browser", "session": OTHER}]),
+            "no time was left for it"
+        );
+        assert!(dir.exists());
+        // With time, the same call removes it.
+        fx.sessions.settings.timing.status_work = Duration::from_secs(5);
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["leftovers"], json!([]));
+        assert!(!dir.exists());
+        let _ = &mut fx;
+    }
+
+    #[test]
+    fn a_start_is_refused_with_disk_when_the_disk_or_the_profile_is_full() {
+        let fx = fixture();
+        let gib = 1u64 << 30;
+        // Free space below the floor.
+        *fx.sessions.disk_override.lock().unwrap() = Some((2 * gib - 1, 1000 * gib));
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "disk", "{}", r.message);
+        fx.assert_clean(SESSION);
+        assert!(fx.host.log().iter().all(|l| !l.starts_with(apps::USERADD)));
+        // 2 % of a big disk is the floor when it is above 2 GiB.
+        *fx.sessions.disk_override.lock().unwrap() = Some((19 * gib, 1000 * gib));
+        assert_eq!(fx.start(SESSION).unwrap_err().code, "disk");
+        *fx.sessions.disk_override.lock().unwrap() = Some((20 * gib, 1000 * gib));
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        // A profile over the limit.
+        *fx.sessions.disk_override.lock().unwrap() = None;
+        *fx.sessions.profile_limit_override.lock().unwrap() = Some(1 << 20);
+        fs::write(fx.profile().join("big.bin"), vec![1u8; 2 << 20]).unwrap();
+        let r = fx.start(OTHER).unwrap_err();
+        assert_eq!(r.code, "disk", "{}", r.message);
+        fx.assert_clean(OTHER);
+        // Under the limit it starts.
+        fs::remove_file(fx.profile().join("big.bin")).unwrap();
+        fx.start(OTHER).unwrap();
+        assert!(free_space_low(2 * gib - 1, 1000 * gib));
+        assert!(!free_space_low(20 * gib, 1000 * gib));
+    }
+
+    #[test]
+    fn a_deny_list_too_long_for_a_unit_refuses_the_start_with_addresses() {
+        let fx = fixture();
+        // 4000 separate IPv6 host routes: far past 64 KiB of text.
+        let routes: Vec<Value> = (0..4000u32)
+            .map(|n| json!({"dst": format!("2001:db8:{n:x}:{n:x}::1"), "dev": "eth0"}))
+            .collect();
+        fx.host
+            .with(|s| s.route6_json = serde_json::to_string(&routes).unwrap());
+        let r = fx.start(SESSION).unwrap_err();
+        assert_eq!(r.code, "addresses", "{}", r.message);
+        assert!(r.message.contains("too long"), "{}", r.message);
+        fx.assert_clean(SESSION);
+    }
+
+    #[test]
+    fn the_names_of_a_folder_are_read_up_to_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..10 {
+            fs::write(dir.path().join(format!("f{n}")), b"x").unwrap();
+        }
+        let fd = sys::open_dir(dir.path()).unwrap();
+        let (names, more) = sys::names_capped(fd.as_raw_fd(), 4).unwrap();
+        assert_eq!((names.len(), more), (4, true));
+        let (names, more) = sys::names_capped(fd.as_raw_fd(), 10).unwrap();
+        assert_eq!((names.len(), more), (10, false));
+        let (names, more) = sys::names_capped(fd.as_raw_fd(), 1).unwrap();
+        assert_eq!((names.len(), more), (1, true));
+        assert_eq!(sys::names(fd.as_raw_fd()).unwrap().len(), 10);
+        // A folder longer than a listing is removed in several reads.
+        let parent = sys::open_dir(dir.path().parent().unwrap()).unwrap();
+        let name = dir.path().file_name().unwrap();
+        assert!(remove_tree_all(&parent, name, &mut { 1000 }).unwrap());
+        assert!(!dir.path().exists());
+        std::mem::forget(dir);
     }
 }
