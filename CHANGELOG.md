@@ -203,6 +203,20 @@ this file by `scripts/changelog-section.sh`.
   contributions require signing the [CLA](CLA.md). Commercial licensing is
   available from the maintainer for those who need non-AGPL terms.
 
+### Fixed
+
+- **Browser sessions start their uplink.** pasta started as root dropped to
+  its user before it joined the session's namespace and then had no
+  permission to, so every start ended with `uplink_failed`. The net unit now
+  runs pasta as the stream slot's own net user, `rast-ses-<app>-n<n>`, from
+  the start, with ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, a bounding set
+  of just those two, `RestrictNamespaces`, a `SystemCallFilter` and
+  `ProtectProc=invisible`; the netns holder runs as the same user and
+  inherits nothing beyond its stdin pipe and `/dev/null`. pasta also loses
+  `--no-dhcp-dns` and `--no-dhcp-search`, passt-mode options it refuses. The helper creates the
+  net users at the first start of each slot; an earlier `rast-ses-net` user
+  is no longer used.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

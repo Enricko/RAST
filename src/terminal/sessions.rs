@@ -86,8 +86,6 @@ pub const STREAM_SLOTS: u32 = 4;
 pub const NFT_TESTED: &str = "1.1.6";
 /// The home folder of the session users: none (they have `nologin` shells).
 const NO_HOME: &str = "/nonexistent";
-/// The marker comment of pasta's user.
-const NET_COMMENT: &str = "RAST session network";
 /// The most output kept of the end-reason file the browser program writes.
 const END_REASON_CAP: usize = 32;
 /// The most entries one removal of a folder tree deletes; the rest waits for
@@ -274,6 +272,18 @@ pub fn stream_user_name(app: &str, slot: u32) -> String {
     )
 }
 
+/// The net user of a slot, that the slot's pasta runs as:
+/// `rast-ses-<app>-n<n>`. One per slot, so the kernel keeps one session's
+/// pasta out of another session's holder, pasta and namespace.
+pub fn net_user_name(app: &str, slot: u32) -> String {
+    fit(
+        format!("rast-ses-{app}-n{slot}"),
+        app,
+        "net",
+        &slot.to_string(),
+    )
+}
+
 /// The marker comment that carries the whole identity of a browser user: the
 /// app, the account and the account's creation stamp (milliseconds), so a
 /// user left from a deleted account never serves a new one with the same id.
@@ -284,6 +294,11 @@ pub fn browser_comment(app: &str, account: u32, stamp: u64) -> String {
 /// The marker comment of a stream slot's user.
 pub fn stream_comment(app: &str, slot: u32) -> String {
     format!("RAST {app} stream slot {slot}")
+}
+
+/// The marker comment of a slot's net user.
+pub fn net_comment(app: &str, slot: u32) -> String {
+    format!("RAST {app} session network slot {slot}")
 }
 
 // ----------------------------------------------------------- unit argvs
@@ -308,18 +323,37 @@ fn with_properties(mut argv: Vec<String>, properties: Vec<String>) -> Vec<String
     argv
 }
 
+/// The system calls the net unit denies pasta. `fanotify_init` and
+/// `fanotify_mark` are in `@privileged`, which pasta needs: with
+/// `CAP_SYS_ADMIN` fanotify would hand it descriptors of the host's files
+/// past their permission checks, so they are named one by one.
+const NET_SYSCALLS_DENIED: &str = "SystemCallFilter=~@clock @cpu-emulation @debug @keyring \
+     @module @obsolete @raw-io @reboot @swap bpf fanotify_init fanotify_mark io_uring_enter \
+     io_uring_register io_uring_setup open_by_handle_at pidfd_open process_vm_readv \
+     process_vm_writev userfaultfd";
+
 /// What a session's net unit runs.
 #[derive(Debug)]
 pub struct NetUnit<'a> {
     pub app: &'a str,
     pub session: &'a str,
+    /// The slot's net user ([`net_user_name`]); its group has the same name.
+    pub user: &'a str,
     /// `IPAddressDeny=` of the browser and net units ([`netrules::ip_address_deny`]).
     pub deny: &'a str,
     /// pasta's arguments ([`netrules::pasta_args`]).
     pub pasta: &'a [String],
 }
 
-/// The net unit of §18.7: root until pasta drops to its own user.
+/// The net unit of §18.7: pasta as the slot's net user from the start, with
+/// ambient `CAP_SYS_ADMIN` (to join the holder's netns, which belongs to the
+/// host's user namespace) and `CAP_NET_ADMIN` (to make the tap). Once set up,
+/// pasta keeps only `CAP_SYS_ADMIN`: it drops `CAP_NET_ADMIN` from its
+/// permitted set and cannot get it back (`NoNewPrivileges`, no file
+/// capabilities, no ambient set left), so the netns' nftables rules stay out
+/// of its reach. `RestrictNamespaces`, `SystemCallFilter` and `ProtectProc`
+/// limit what that `CAP_SYS_ADMIN` reaches, whatever pasta's own seccomp
+/// filter and sandbox are.
 pub fn net_unit_argv(unit: &NetUnit<'_>) -> Vec<String> {
     let (app, session) = (unit.app, unit.session);
     let properties = vec![
@@ -330,8 +364,10 @@ pub fn net_unit_argv(unit: &NetUnit<'_>) -> Vec<String> {
         "KillMode=control-group".into(),
         "TimeoutStopSec=5".into(),
         "Restart=no".into(),
-        "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE"
-            .into(),
+        format!("User={}", unit.user),
+        format!("Group={}", unit.user),
+        "AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN".into(),
+        "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN".into(),
         "NoNewPrivileges=yes".into(),
         "ProtectSystem=strict".into(),
         "ProtectHome=yes".into(),
@@ -341,10 +377,18 @@ pub fn net_unit_argv(unit: &NetUnit<'_>) -> Vec<String> {
         "ProtectKernelModules=yes".into(),
         "ProtectKernelLogs=yes".into(),
         "ProtectControlGroups=yes".into(),
+        "ProtectProc=invisible".into(),
+        "ProtectHostname=yes".into(),
+        // pasta unshares these three for its own sandbox and setns()es net.
+        "RestrictNamespaces=net mnt ipc uts".into(),
         "LockPersonality=yes".into(),
         "RestrictRealtime=yes".into(),
         "RestrictSUIDSGID=yes".into(),
         "SystemCallArchitectures=native".into(),
+        // pasta needs @privileged (capset, setgroups, setuid, pivot_root)
+        // and @mount for its own sandbox; the rest of what CAP_SYS_ADMIN
+        // could reach is denied.
+        NET_SYSCALLS_DENIED.into(),
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK".into(),
         format!("IPAddressDeny={}", unit.deny),
         "MemoryMax=256M".into(),
@@ -676,15 +720,20 @@ fn host_set(host: &[HostAddress]) -> BTreeSet<IpAddr> {
 // -------------------------------------------------------------- the seams
 
 /// A process that keeps a network namespace alive until the uplink is up.
-/// Dropping it ends the process.
+/// It runs as the slot's net user and group, the ones its pasta runs as:
+/// pasta opens the netns through the holder's `/proc/<pid>/ns/net`, which
+/// the kernel's ptrace check grants to a process of the same uid and gid
+/// (and to root). Each slot has its own net user, so no other session's
+/// pasta passes that check. Dropping it ends the process.
 pub trait Holder {
     fn pid(&self) -> u32;
 }
 
 /// Starts the namespace's holder. Tests answer with a stand-in.
 pub trait Netns: Send + Sync {
-    /// A holder inside the namespace `/run/netns/<name>`.
-    fn hold(&self, name: &str) -> io::Result<Box<dyn Holder>>;
+    /// A holder inside the namespace `/run/netns/<name>`, running as
+    /// `uid`:`gid` with no supplementary groups.
+    fn hold(&self, name: &str, uid: u32, gid: u32) -> io::Result<Box<dyn Holder>>;
 }
 
 /// This machine: `cat` started inside the namespace, waiting on a pipe.
@@ -710,7 +759,13 @@ impl Drop for CatHolder {
 }
 
 impl Netns for SystemNetns {
-    fn hold(&self, name: &str) -> io::Result<Box<dyn Holder>> {
+    fn hold(&self, name: &str, uid: u32, gid: u32) -> io::Result<Box<dyn Holder>> {
+        if uid == 0 || gid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the holder runs as the slot's net user, never as root",
+            ));
+        }
         let path = Path::new(NETNS_DIR).join(name);
         let file = fs::File::open(&path)?;
         let fd = file.as_raw_fd();
@@ -720,11 +775,24 @@ impl Netns for SystemNetns {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: between fork and exec the child only calls `setns`, which
-        // is async-signal-safe; `file` outlives the spawn.
+        // SAFETY: between fork and exec the child only makes plain system
+        // calls (`setns`, `close_range` or `fcntl`, `getrlimit`, `setgroups`,
+        // `setgid`, `setuid`), the sequence std itself runs for
+        // `Command::uid`/`gid`, in a child with one thread; `file` outlives
+        // the spawn.
         unsafe {
             command.pre_exec(move || {
                 if libc::setns(fd, libc::CLONE_NEWNET) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Another thread may have opened a descriptor without
+                // CLOEXEC yet (a terminal's pty, say): none reaches the
+                // holder, which another uid can read through /proc.
+                cloexec_from(3)?;
+                if libc::setgroups(0, std::ptr::null()) < 0
+                    || libc::setgid(gid) < 0
+                    || libc::setuid(uid) < 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -734,6 +802,43 @@ impl Netns for SystemNetns {
         drop(file);
         Ok(Box::new(CatHolder { child }))
     }
+}
+
+/// Marks every descriptor from `first` on close-on-exec, in a forked child:
+/// one `close_range` call, or `fcntl` over every possible descriptor on a
+/// kernel older than 5.11.
+fn cloexec_from(first: libc::c_int) -> io::Result<()> {
+    // SAFETY: plain system calls on descriptor numbers; a number that is not
+    // open answers EBADF and is skipped.
+    unsafe {
+        if libc::syscall(
+            libc::SYS_close_range,
+            first as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) == 0
+        {
+            return Ok(());
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let last = libc::c_int::try_from(limit.rlim_cur.min(1 << 20)).unwrap_or(1 << 20);
+        for fd in first..last {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0
+                && flags & libc::FD_CLOEXEC == 0
+                && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs a package-manager query and answers its output.
@@ -1857,7 +1962,8 @@ impl Sessions {
         clock.check()?;
         let stream_user =
             self.ensure_user(&stream_user_name(app, slot), &stream_comment(app, slot))?;
-        self.ensure_user(netrules::PASTA_USER, NET_COMMENT)?;
+        let net_name = net_user_name(app, slot);
+        let net_user = self.ensure_user(&net_name, &net_comment(app, slot))?;
         clock.check()?;
         // 3. Folders.
         let folders =
@@ -1992,7 +2098,7 @@ impl Sessions {
         let deny = netrules::ip_address_deny(&sets);
         let holder = self
             .netns
-            .hold(&ns)
+            .hold(&ns, net_user.uid, net_user.gid)
             .map_err(|e| refusal("netns_failed", format!("cannot hold the namespace: {e}")))?;
         let pasta = netrules::pasta_args(holder.pid()).map_err(net_refusal)?;
         made.units.push(Role::Net);
@@ -2000,6 +2106,7 @@ impl Sessions {
             &net_unit_argv(&NetUnit {
                 app,
                 session,
+                user: &net_user.name,
                 deny: &deny,
                 pasta: &pasta,
             }),
@@ -3797,6 +3904,8 @@ pub(crate) mod tests {
         run_dir: PathBuf,
         /// `ip -j addr` answers these in turn, the last one for good.
         later_addr: Vec<String>,
+        /// The uid and gid the last netns holder was asked to run as.
+        holder_ids: Option<(u32, u32)>,
     }
 
     #[derive(Clone, Default)]
@@ -4017,9 +4126,10 @@ pub(crate) mod tests {
     struct FakeNetns(FakeHost);
 
     impl Netns for FakeNetns {
-        fn hold(&self, name: &str) -> io::Result<Box<dyn Holder>> {
+        fn hold(&self, name: &str, uid: u32, gid: u32) -> io::Result<Box<dyn Holder>> {
             let mut s = (self.0).0.lock().unwrap();
             s.log.push(format!("holder start {name}"));
+            s.holder_ids = Some((uid, gid));
             drop(s);
             Ok(Box::new(FakeHolder {
                 log: (self.0).0.clone(),
@@ -4283,6 +4393,11 @@ pub(crate) mod tests {
     fn user_names_fit_31_characters_and_stay_unique() {
         assert_eq!(browser_user_name("browser", 7), "rast-ses-browser-u7");
         assert_eq!(stream_user_name("browser", 3), "rast-ses-browser-s3");
+        assert_eq!(net_user_name("browser", 3), "rast-ses-browser-n3");
+        assert_eq!(
+            net_comment("browser", 3),
+            "RAST browser session network slot 3"
+        );
         assert_eq!(
             browser_comment("browser", 7, STAMP),
             "RAST browser browser of account 7 created 1780000000000"
@@ -4293,6 +4408,7 @@ pub(crate) mod tests {
         for name in [
             browser_user_name(long, 2_147_483_647),
             stream_user_name(long, 0),
+            net_user_name(long, 0),
         ] {
             assert!(name.len() <= 31, "{name}");
             assert!(name.starts_with("rast-ses-"), "{name}");
@@ -4315,10 +4431,13 @@ pub(crate) mod tests {
                     seen.insert(name.clone(), (app, "stream", slot)).is_none(),
                     "{name}"
                 );
+                let name = net_user_name(app, slot);
+                assert!(
+                    seen.insert(name.clone(), (app, "net", slot)).is_none(),
+                    "{name}"
+                );
             }
         }
-        // None is pasta's.
-        assert!(!seen.contains_key(netrules::PASTA_USER));
         // The units and the namespace carry the session id.
         assert_eq!(
             unit_name(SESSION, Role::Browser),
@@ -4373,6 +4492,7 @@ pub(crate) mod tests {
         let argv = net_unit_argv(&NetUnit {
             app: "browser",
             session: SESSION,
+            user: "rast-ses-browser-n0",
             deny: "10.0.0.0/8 192.168.0.0/16 fc00::/7",
             pasta: &pasta,
         });
@@ -4392,7 +4512,10 @@ pub(crate) mod tests {
                 "KillMode=control-group",
                 "TimeoutStopSec=5",
                 "Restart=no",
-                "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE",
+                "User=rast-ses-browser-n0",
+                "Group=rast-ses-browser-n0",
+                "AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN",
+                "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN",
                 "NoNewPrivileges=yes",
                 "ProtectSystem=strict",
                 "ProtectHome=yes",
@@ -4402,10 +4525,14 @@ pub(crate) mod tests {
                 "ProtectKernelModules=yes",
                 "ProtectKernelLogs=yes",
                 "ProtectControlGroups=yes",
+                "ProtectProc=invisible",
+                "ProtectHostname=yes",
+                "RestrictNamespaces=net mnt ipc uts",
                 "LockPersonality=yes",
                 "RestrictRealtime=yes",
                 "RestrictSUIDSGID=yes",
                 "SystemCallArchitectures=native",
+                "SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @obsolete @raw-io @reboot @swap bpf fanotify_init fanotify_mark io_uring_enter io_uring_register io_uring_setup open_by_handle_at pidfd_open process_vm_readv process_vm_writev userfaultfd",
                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
                 "IPAddressDeny=10.0.0.0/8 192.168.0.0/16 fc00::/7",
                 "MemoryMax=256M",
@@ -4422,8 +4549,6 @@ pub(crate) mod tests {
                 "--netns",
                 "/proc/4242/ns/net",
                 "--no-netns-quit",
-                "--runas",
-                "rast-ses-net",
                 "--foreground",
                 "--quiet",
                 "--ns-ifname",
@@ -4443,8 +4568,6 @@ pub(crate) mod tests {
                 "--no-dhcp",
                 "--no-dhcpv6",
                 "--no-ra",
-                "--no-dhcp-dns",
-                "--no-dhcp-search",
             ],
         );
         assert_eq!(argv, expected);
@@ -4753,7 +4876,7 @@ pub(crate) mod tests {
         let order = [
             "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser browser of account 7 created 1780000000000 rast-ses-browser-u7",
             "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser stream slot 0 rast-ses-browser-s0",
-            "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST session network rast-ses-net",
+            "/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser session network slot 0 rast-ses-browser-n0",
             "/usr/sbin/ip -j addr",
             "/usr/sbin/ip -j -4 route show table all",
             "/usr/sbin/ip -j -6 route show table all",
@@ -4777,6 +4900,11 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{step} is missing or out of order in {log:#?}"));
             from += at + 1;
         }
+        // The holder runs as the slot's net user, so its pasta may open the
+        // netns.
+        let net = fx.host.account("rast-ses-browser-n0").unwrap();
+        assert_ne!(net.uid, 0);
+        assert_eq!(fx.host.with(|s| s.holder_ids), Some((net.uid, net.gid)));
 
         // The folders, owners and modes (the ids are the test user's).
         let rs = fx.session_dir(SESSION);
@@ -4864,6 +4992,7 @@ pub(crate) mod tests {
         let net = net_unit_argv(&NetUnit {
             app: "browser",
             session: SESSION,
+            user: "rast-ses-browser-n0",
             deny: &deny,
             pasta: &pasta,
         });
@@ -4981,7 +5110,7 @@ pub(crate) mod tests {
         assert!(fx.profile().is_dir(), "the profile stays");
         assert!(fx.host.has_account("rast-ses-browser-u7"));
         assert!(fx.host.has_account("rast-ses-browser-s0"));
-        assert!(fx.host.has_account("rast-ses-net"));
+        assert!(fx.host.has_account("rast-ses-browser-n0"));
         // The run folder of the app stays; a second stop is harmless.
         fx.sessions
             .serve(SessionAction::Stop {
@@ -5218,7 +5347,7 @@ pub(crate) mod tests {
         for name in [
             browser_user_name("browser", 7),
             stream_user_name("browser", 0),
-            netrules::PASTA_USER.to_string(),
+            net_user_name("browser", 0),
         ] {
             let fx = fixture();
             let mut stranger = account(&name, "someone else's user");
@@ -5566,7 +5695,7 @@ pub(crate) mod tests {
             ("/usr/bin/systemd-run --quiet --collect --unit=rast-session-s3f9a0c41d2b7e655-browser", "unit_failed"),
             ("/usr/bin/systemd-run --quiet --collect --unit=rast-session-s3f9a0c41d2b7e655-stream", "unit_failed"),
             ("/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser stream", "failed"),
-            ("/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST session network", "failed"),
+            ("/usr/sbin/useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment RAST browser session network", "failed"),
         ];
         for (prefix, code) in cases {
             let fx = fixture();
@@ -5734,10 +5863,14 @@ pub(crate) mod tests {
             start("s3333333333333333", 11).unwrap_err().code,
             "too_many_sessions"
         );
-        // Each runs on its own stream slot.
+        // Each runs on its own stream slot, with the slot's net user.
         for slot in 0..4 {
             assert!(
                 fx.host.has_account(&stream_user_name("browser", slot)),
+                "{slot}"
+            );
+            assert!(
+                fx.host.has_account(&net_user_name("browser", slot)),
                 "{slot}"
             );
         }
@@ -5950,7 +6083,17 @@ pub(crate) mod tests {
     #[test]
     fn the_real_netns_holder_needs_a_namespace() {
         // Not root, and no namespace of that name: an error, no process.
-        assert!(SystemNetns.hold("rast-s0000000000000000").is_err());
+        assert!(SystemNetns
+            .hold("rast-s0000000000000000", 65534, 65534)
+            .is_err());
+        // Never as root.
+        for (uid, gid) in [(0, 65534), (65534, 0)] {
+            let error = SystemNetns
+                .hold("rast-s0000000000000000", uid, gid)
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

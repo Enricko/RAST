@@ -606,7 +606,7 @@ package proxy (`src/apphost/proxy.rs`) also drops `Upgrade` and
 | --- | --- | --- | --- | --- | --- |
 | `rast.service` (unchanged) | RAST; proxies `/api/<prefix>/` to the package and passes its WebSockets through | `rast` | host | none | shared 1 G |
 | package server program | `rast-browser`: window API, sessions, signalling, CDP control, downloads and uploads through the host API | package user | host, through `rast.service` | none | inside `rast.service` |
-| net unit, per session | pasta, the uplink of the browser unit's netns | `rast-ses-net` (pasta drops to it) | joins the session's netns; host-side sockets denied the same ranges | `/dev/net/tun` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
+| net unit, per session | pasta, the uplink of the browser unit's netns | the slot's net user `rast-ses-<app>-n<n>`, ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`; pasta keeps `CAP_SYS_ADMIN` while it runs | joins the session's netns; host-side sockets denied the same ranges | `/dev/net/tun` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
 | browser unit, per session | RAST's own program `rast session browser`: Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | none (`PrivateDevices`; GPU drawing is later) | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
 | stream unit, per session | the package's stream program: capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
 
@@ -3796,10 +3796,10 @@ TypeScript, in 13 tasks (§18.11).
 | --- | --- |
 | Host API version | 13: `/v1/sessions`, chunked upload into an account's files, byte ranges from `/v1/files/bytes`. `/v1/info` answers `hostApi: 13`; routes of 1–12 stay as they are. The manifest's `app.server.hostApi` stays 1 (`HOST_API_VERSIONS`) |
 | Version gating | RAST answers 503 `helper_old` while the helper's status lacks `session` ≥ 1 (the key `sessions` already counts open shells). The package reads `/v1/info` and shows "This RAST needs an update" below 13; its manifest field `app.server.sessions` also sets `minRastVersion`, since `deny_unknown_fields` refuses it on older RASTs |
-| Netns uplink | **pasta** (package `passt`), started as root by the helper's net unit, joining the session's netns, every port forward off, host loopback and the guest address unmapped (§18.6). Rejected: a veth pair with host nftables. It needs `ip_forward`, IPv4 and IPv6 NAT and rules in the host's forward chain beside ufw, firewalld or Docker, so a mistake there changes the server's own firewall; pasta keeps every rule inside the session's netns and works the same on every distribution |
+| Netns uplink | **pasta** (package `passt`), started by the helper's net unit as the slot's net user with ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, joining the session's netns, every port forward off, host loopback and the guest address unmapped (§18.6). Rejected: a veth pair with host nftables. It needs `ip_forward`, IPv4 and IPv6 NAT and rules in the host's forward chain beside ufw, firewalld or Docker, so a mistake there changes the server's own firewall; pasta keeps every rule inside the session's netns and works the same on every distribution |
 | pasta availability | Debian 12+, Ubuntu (universe), Fedora, RHEL 9+ (AppStream), openSUSE, Arch, each as `passt`. 680 KB, depends on libc only. A missing pasta refuses every start (`no_pasta`) and shows an Install row (§17.18's needs). Installing it on prod waits for the maintainer's OK |
 | How pasta reaches the netns | Through `/proc/<pid>/ns/net` of a holder process the helper keeps inside the netns until pasta's tap has its address. Ubuntu's AppArmor profile for pasta allows `/proc/*/ns/net` and has no rule for `/run/netns/` (read from the package on 2026-12-07); the PID path works under every packaged profile |
-| Users | Browser user static per app and account, `rast-ses-<app>-u<account id>`; stream user static per app and slot, `rast-ses-<app>-s<n>` (n < 4); pasta user `rast-ses-net`. Created or adopted by the helper with `useradd_system_argv` and a marker comment, as `apps.rs` does; kept after a session, since the browser user owns the profile (§18.5) |
+| Users | Browser user static per app and account, `rast-ses-<app>-u<account id>`; stream user static per app and slot, `rast-ses-<app>-s<n>` (n < 4); net user (pasta's) static per app and slot, `rast-ses-<app>-n<n>`. Created or adopted by the helper with `useradd_system_argv` and a marker comment, as `apps.rs` does; kept after a session, since the browser user owns the profile (§18.5) |
 | Profile | The hard rule's `<RAST_APP_DATA>/accounts/<id>/profile`, owned by the account's browser user, mode 0700. The helper walks there with `O_NOFOLLOW`, creates it empty with `mkdirat` + `fchown` on the opened descriptor, and refuses one with another owner or mode; the browser program checks it again after systemd's bind. The package user owns the parents and reads nothing inside |
 | Who runs what | The browser unit runs RAST's own program (`/usr/local/bin/rast session browser`), so Chrome's flags, the policy, Xvfb, PulseAudio and the CDP relay are RAST code that packages choose nothing about. The stream unit runs the package's stream program named in the signed manifest. This refines §4, which let the package name an executable for each unit (§18.16 #6) |
 | X display | Xvfb runs in the browser unit; its socket file lives in the session's `x11/` folder, its abstract socket inside the session's netns, out of the host's reach. The stream unit connects by path and checks `SO_PEERCRED` = the browser user. XShm by descriptor (MIT-SHM 1.2), so both units keep `PrivateIPC=yes` |
@@ -4249,7 +4249,7 @@ RAST:
 | Package | `rast-app-<app>` (phase 3) | the app's data, its server | the app |
 | Browser, per account | `rast-ses-<app>-u<id>` | the profile, Chrome, Xvfb, PulseAudio | kept; Forget in phase 5 |
 | Stream, per slot | `rast-ses-<app>-s<n>`, n < 4 | capture, encode, the stream socket | kept |
-| pasta | `rast-ses-net` | each session's pasta after it drops root | kept |
+| Net, per slot | `rast-ses-<app>-n<n>`, n < 4 | the slot's pasta and its netns holder | kept |
 
 Names longer than 31 characters become `rast-ses-` and 12 hex characters of
 SHA-256 over app, role and id; the marker comment ("RAST <app> browser of
@@ -4418,11 +4418,23 @@ deny rules.
 
 ```
 /usr/bin/pasta --config-net --netns /proc/<holder pid>/ns/net --no-netns-quit
-  --runas rast-ses-net --foreground --quiet --ns-ifname tap0
+  --foreground --quiet --ns-ifname tap0
   --map-host-loopback none --map-guest-addr none
   -t none -u none -T none -U none
-  --no-dhcp --no-dhcpv6 --no-ra --no-dhcp-dns --no-dhcp-search
+  --no-dhcp --no-dhcpv6 --no-ra
 ```
+
+- No `--runas`: the unit runs pasta as the slot's net user from the start
+  (§18.7).
+  pasta started as root drops to its user *before* it opens the netns, and
+  then the open of the root holder's `/proc/<pid>/ns/net` fails (the
+  kernel's ptrace check) and `setns` lacks `CAP_SYS_ADMIN`. Paths under
+  `/run/netns/` are denied by Ubuntu's AppArmor profile for pasta, so the
+  `/proc` path stays. (Found on Ubuntu 26.04 with passt
+  0.0~git20260120, task 6.)
+- No `--no-dhcp-dns` or `--no-dhcp-search`: they are passt-mode options and
+  pasta refuses to start with them; with `--no-dhcp`, `--no-dhcpv6` and
+  `--no-ra` pasta answers no request that could carry a resolver.
 
 - `--map-host-loopback none` and `--map-guest-addr none`: pasta's default
   maps the gateway's address to the host's loopback (§14), and the guest's
@@ -4434,12 +4446,17 @@ deny rules.
   it, and Chrome's `WebRtcIPHandling` policy keeps it out of WebRTC (§18.8).
 - `--no-netns-quit`: the holder ends once the uplink is up; pasta then
   lives as long as its unit.
-- The flags are checked against the installed pasta's `--help` in task 6;
-  a pasta that lacks one refuses starts (`no_pasta`, "pasta is too old").
+- Task 6's script (`scripts/test-session-netns.sh`) checks the flags
+  against the installed pasta's `--help`; a missing pasta refuses starts
+  (`no_pasta`).
 
 **Holder.** The helper forks a child that enters the netns
-(`setns(/run/netns/rast-<session>)`) and waits on a pipe; pasta joins it
-through `/proc/<child>/ns/net`. The child lives until the helper sees `tap0`
+(`setns(/run/netns/rast-<session>)`), marks every descriptor above 2
+close-on-exec (`close_range`), drops to the slot's net user's uid and gid
+with no supplementary groups, and waits on a pipe; pasta joins it through
+`/proc/<child>/ns/net`. The kernel opens that for a process with the same
+uid and gid (or root); each slot has its own net user, so no other
+session's pasta passes the check. The child lives until the helper sees `tap0`
 with its addresses inside the netns, so the pid stays the holder's while
 pasta joins, and the tap's presence inside the right netns confirms the join.
 
@@ -4461,7 +4478,8 @@ them reachable without a special rule; an administrator's resolver is phase
 
 | Failure | Result |
 | --- | --- |
-| pasta missing or too old | starts refused, `no_pasta`; Install row |
+| pasta missing | starts refused, `no_pasta`; Install row |
+| pasta refuses a flag (an older build) | pasta exits, the start ends with `uplink_failed` and is undone |
 | `nft` or `ip` fails, read-back differs | start refused, everything undone |
 | pasta ends during a session | the browser unit stops (`BindsTo`), reason `exited` / `uplink` |
 | an unknown or empty address list | start refused, `addresses` |
@@ -4473,18 +4491,39 @@ The helper starts each unit with `systemd-run --unit=… --collect --quiet`
 and these properties; every value comes from the helper's own checks.
 `<s>` is the session id, `<rs>` its runtime folder, `<ds>` its disk folder.
 
-**Net unit** `rast-session-<s>-net.service`, root until pasta drops to
-`rast-ses-net`:
+**Net unit** `rast-session-<s>-net.service`, as the slot's net user
+`rast-ses-<app>-n<n>` with the ambient capabilities pasta needs to join the
+netns (`CAP_SYS_ADMIN`, since the netns belongs to the host's user
+namespace) and make its tap (`CAP_NET_ADMIN`). Once set up, pasta keeps only
+`CAP_SYS_ADMIN`: it drops `CAP_NET_ADMIN` from its permitted set and cannot
+get it back (`NoNewPrivileges`, no file capabilities, no ambient set left),
+so the netns' nftables rules stay out of its reach. Ubuntu's AppArmor
+profile for pasta allows `sys_admin` and `net_admin`, and other
+distributions ship none, so RAST's own layer limits what the remaining
+`CAP_SYS_ADMIN` reaches: `RestrictNamespaces` (pasta unshares mnt, ipc and
+uts for its sandbox and joins net), a `SystemCallFilter` that denies `bpf`,
+`@debug`, `@keyring`, `@module`, `@raw-io`, io_uring and the rest below
+(pasta needs `@privileged` and `@mount` for its own sandbox, so
+`fanotify_init` and `fanotify_mark`, which would hand a holder of
+`CAP_SYS_ADMIN` descriptors of the host's files past their permission
+checks, are named one by one), `ProtectProc=invisible` and
+`ProtectHostname=yes`. Measured on Ubuntu 26.04 with passt
+0.0~git20260120: TCP, UDP (DNS), eight parallel fetches and a 1 MB download
+run under this filter.
 
 ```
 -p Description=RAST session <s> network
 -p BindsTo=rast-app-<app>.service -p After=rast-app-<app>.service
 -p Type=exec -p KillMode=control-group -p TimeoutStopSec=5 -p Restart=no
--p CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE
+-p User=rast-ses-<app>-n<n> -p Group=rast-ses-<app>-n<n>
+-p AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN
+-p CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
 -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes
 -p DevicePolicy=closed -p DeviceAllow=/dev/net/tun rw
 -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
+-p ProtectProc=invisible -p ProtectHostname=yes -p RestrictNamespaces=net mnt ipc uts
 -p LockPersonality=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
+-p SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @obsolete @raw-io @reboot @swap bpf fanotify_init fanotify_mark io_uring_enter io_uring_register io_uring_setup open_by_handle_at pidfd_open process_vm_readv process_vm_writev userfaultfd
 -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 -p IPAddressDeny=<deny4> <deny6>
 -p MemoryMax=256M -p TasksMax=16 -p CPUWeight=50 -p LimitCORE=0
@@ -4940,7 +4979,7 @@ any test data, publishing a catalog entry, and tagging a release.
 | Check | Expected |
 | --- | --- |
 | Control Panel → Hardware after steps 3–4 | Browser sessions: every requirement met (Google Chrome 158, pasta, Xvfb, PulseAudio, GStreamer parts); the RAST Browser switch off until the maintainer turns it on |
-| An administrator and another account open RAST Browser | each gets its own session; `ps` shows Chrome under `rast-ses-browser-u<id>`, the stream under `rast-ses-browser-s<n>`, pasta under `rast-ses-net`; each profile 0700 and its owner's |
+| An administrator and another account open RAST Browser | each gets its own session; `ps` shows Chrome under `rast-ses-browser-u<id>`, the stream under `rast-ses-browser-s<n>`, pasta under `rast-ses-browser-n<n>`; each profile 0700 and its owner's |
 | YouTube | a video plays with sound in the window on the maintainer's Mac, through the Tunnel (W) and over Tailscale (R) |
 | Gmail and Google sign-in | the maintainer signs in; the inbox loads; after a window reload and after a RAST restart the account is still signed in (cookies in the profile) |
 | Latency, as §2.4 | S2 typing and S3 scroll with the spike's probe page from this server (loopback) and from the Mac (P1): W·NVENC typing p95 ≤ 50 ms on loopback, software ≤ 80 ms; scroll fps and bitrate recorded beside §2.4's rows |
@@ -4957,7 +4996,7 @@ Hard rules and where they hold:
 | Rule | Enforced by |
 | --- | --- |
 | Chrome keeps its sandbox; `--no-sandbox` never appears | RAST's own browser program builds the flags from a fixed list (`chrome.rs`), tested against the forbidden list; packages pass no flag. `NoNewPrivileges` removes the setuid fallback, so Chrome either sandboxes with user namespaces or refuses to start. The program checks `Seccomp: 2`, `NoNewPrivs: 1` and own user namespaces on every renderer and ends the session on a miss |
-| A dedicated unprivileged user | Browser user per app and account, stream user per slot, pasta user; empty capability sets in both session units; markers checked on adoption |
+| A dedicated unprivileged user | Browser user per app and account, stream user per slot, net user per slot; empty capability sets in the browser and stream units; markers checked on adoption. pasta's net user holds `CAP_SYS_ADMIN` in the host's user namespace while pasta runs, because joining a netns that belongs to it needs that capability; `RestrictNamespaces`, a `SystemCallFilter` and `ProtectProc=invisible` on the net unit limit what it reaches, and `CAP_NET_ADMIN` is gone once pasta is set up (§18.7) |
 | Per-session netns refusing loopback, private ranges, link-local with cloud metadata, RAST's ports | Three walls (§18.6): nftables in the netns, `IPAddressDeny` on the browser unit, `IPAddressDeny` on pasta's unit. The host's addresses with their prefixes are in every set, so RAST's ports on any address are covered. pasta forwards no port and maps no host address. Fail closed on odd addresses, a failed ruleset or a differing read-back. Per-group private ranges are phase 5 and default off |
 | Profiles at `<RAST_APP_DATA>/accounts/<id>/profile`, 0700, never shared | §18.5: one browser user per account; the helper's `O_NOFOLLOW` walk with empty-check and descriptor `fchown`; the program's check after the bind; the package user reads nothing inside |
 | No URLs in logs | Chrome's, Xvfb's and PulseAudio's stderr to `/dev/null`; the browser program, the helper and RAST log session ids, uids and codes only; the CDP relay logs no message; pasta runs `--quiet`; navigation travels in WebSocket bodies; the package logs no URL, title or search (reviewed in gate B) |
@@ -5035,9 +5074,15 @@ Also for the reviewer:
     whole listing: a capped read there would leave a name's owner unchanged.
     The session walks (removal, measuring, the sweep) use `names_capped`
     (65 536 names a listing, read again after the first are gone).
-  - One pasta uid serves every session's net unit; a session's own netns
-    keeps them apart, but a compromised pasta of one session shares its uid
-    with the others (I3).
+  - pasta holds `CAP_SYS_ADMIN` in the host's user namespace while it runs
+    (joining a netns that belongs to it needs that). What it reaches is
+    limited by pasta's own seccomp filter and sandbox and by the net unit's
+    `RestrictNamespaces`, `SystemCallFilter` and `ProtectProc=invisible`;
+    `IPAddressDeny` (wall 3) still binds its host-side sockets. Each slot's
+    pasta and holder run as the slot's own net user, so the kernel's uid
+    check keeps one session's pasta out of another session's holder, pasta
+    and netns (I3). A netns inside a user namespace of the net user would
+    leave pasta no capability on the host; that design is for phase 5.
   - Upload routes check `acting_user` as the existing `/v1/files` routes
     do (I6).
   - `/dev/shm` of the stream unit is private now, but the profile and
@@ -5069,8 +5114,9 @@ Also for the reviewer:
   letterboxing and a restart.
 - **Memory.** Four sessions at their limits take 16 GB; the 3 GiB floor and
   the cap keep RAST and the server responsive.
-- **System uids.** One per account that uses the browser, plus 5 per app;
-  the system uid range holds several hundred.
+- **System uids.** One per account that uses the browser, plus 9 per app
+  (the package user, 4 stream users and 4 net users); the system uid range
+  holds several hundred.
 - **Deploys end sessions** (`BindsTo` on the app's server); tabs return at
   the next start.
 - **Chrome updates under a running session** (§14): new sessions take the

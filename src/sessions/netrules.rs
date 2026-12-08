@@ -22,8 +22,6 @@ use serde_json::{json, Value};
 pub const NFT_TABLE: &str = "rast";
 /// The pasta program the net unit runs.
 pub const PASTA_PATH: &str = "/usr/bin/pasta";
-/// The user pasta drops to after it joined the netns.
-pub const PASTA_USER: &str = "rast-ses-net";
 /// The tap's name inside the netns.
 pub const TAP_NAME: &str = "tap0";
 
@@ -985,9 +983,13 @@ const PID_MAX: u32 = 4_194_304;
 /// the netns of `holder_pid`, copies the host's addresses and routes into it,
 /// forwards no port in either direction (`-t`, `-u`, `-T` and `-U` are
 /// `none`), maps neither the gateway to the host's loopback nor the guest's
-/// address to the host's, answers no DHCP, router advertisement or DNS
-/// request, and drops to [`PASTA_USER`]. Pid 0, pid 1 and pids above Linux's
-/// limit refuse.
+/// address to the host's, and answers no DHCP or router advertisement. The
+/// net unit already runs it as the stream slot's net user, so it has no
+/// `--runas`: pasta
+/// started as root drops to another uid before it joins the netns and then
+/// lacks the capability to do so. `--no-dhcp-dns` and `--no-dhcp-search` are
+/// passt-mode options that pasta refuses. Pid 0, pid 1 and pids above
+/// Linux's limit refuse.
 pub fn pasta_args(holder_pid: u32) -> Result<Vec<String>, NetRulesError> {
     if !(2..=PID_MAX).contains(&holder_pid) {
         return Err(NetRulesError::BadRequest(
@@ -1000,8 +1002,6 @@ pub fn pasta_args(holder_pid: u32) -> Result<Vec<String>, NetRulesError> {
         "--netns",
         &netns,
         "--no-netns-quit",
-        "--runas",
-        PASTA_USER,
         "--foreground",
         "--quiet",
         "--ns-ifname",
@@ -1021,8 +1021,6 @@ pub fn pasta_args(holder_pid: u32) -> Result<Vec<String>, NetRulesError> {
         "--no-dhcp",
         "--no-dhcpv6",
         "--no-ra",
-        "--no-dhcp-dns",
-        "--no-dhcp-search",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1886,10 +1884,10 @@ mod tests {
         let args = pasta_args(4242).unwrap();
         assert_eq!(
             args.join(" "),
-            "--config-net --netns /proc/4242/ns/net --no-netns-quit --runas rast-ses-net \
+            "--config-net --netns /proc/4242/ns/net --no-netns-quit \
              --foreground --quiet --ns-ifname tap0 --map-host-loopback none \
              --map-guest-addr none -t none -u none -T none -U none --no-dhcp --no-dhcpv6 \
-             --no-ra --no-dhcp-dns --no-dhcp-search"
+             --no-ra"
         );
         let value_of = |flag: &str| {
             let at = args
@@ -1928,6 +1926,10 @@ mod tests {
             "--dns-host",
             "--ipv4-only",
             "--ipv6-only",
+            // The unit runs pasta as its user; passt-mode options refuse.
+            "--runas",
+            "--no-dhcp-dns",
+            "--no-dhcp-search",
         ] {
             assert!(!args.iter().any(|a| a == banned), "{banned}");
         }
@@ -1937,7 +1939,6 @@ mod tests {
                 .any(|a| a.chars().next().is_some_and(|c| c.is_ascii_digit())),
             "{args:?}"
         );
-        assert_eq!(value_of("--runas"), PASTA_USER);
         assert_eq!(value_of("--ns-ifname"), TAP_NAME);
         assert_eq!(PASTA_PATH, "/usr/bin/pasta");
         // Pids outside Linux's range refuse.

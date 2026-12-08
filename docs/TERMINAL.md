@@ -423,7 +423,7 @@ line names a page.
 (own group, `nologin`, no home, a marker comment) and keeps them after a
 session, since the browser user owns the profile: `rast-ses-<app>-u<account
 id>` for each account's browser, `rast-ses-<app>-s<n>` for each of 4 stream
-slots of an app, and `rast-ses-net` for pasta (long app ids get `rast-ses-`
+slots of an app, and `rast-ses-<app>-n<n>` for each slot's pasta (long app ids get `rast-ses-`
 and 12 hex characters). A name taken by a user without the marker is
 `user_conflict`.
 
@@ -433,7 +433,7 @@ they stop when it does. None restarts.
 
 | Unit | Runs | As | Limits |
 | --- | --- | --- | --- |
-| `rast-session-<id>-net` | pasta, the uplink | root until pasta drops to `rast-ses-net` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
+| `rast-session-<id>-net` | pasta, the uplink | the slot's net user, with ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`; pasta keeps `CAP_SYS_ADMIN` while it runs | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
 | `rast-session-<id>-browser` | RAST's own `rast session browser`: Xvfb, PulseAudio, Chrome, the DevTools relay | the account's browser user | `MemoryHigh=1536M`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
 | `rast-session-<id>-stream` | the package's stream program | a stream slot user | `MemoryHigh=1536M`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
 
@@ -500,13 +500,18 @@ rast` and compares it with what it loaded; any difference refuses the start
 unit and the net unit. The browser's `resolv.conf` names public resolvers
 (Cloudflare's and Quad9's, IPv4 and IPv6; no search domain, no stub, no LAN
 name) and its `hosts` holds `localhost`. The uplink is pasta (package `passt`)
-in the net unit: it joins the namespace through a holder process the helper
-keeps in it until the tap has an address (waiting up to 5 seconds), copies the
-server's addresses and routes in, forwards no port in either direction, maps
-neither the host's loopback nor the guest address, answers no DHCP, router
-advertisement or DNS request, and drops to `rast-ses-net`. `status` also tells
-whether the server's addresses changed since a start; the helper then adds the
-new addresses to that session's sets and never takes any out.
+in the net unit, which runs it as the slot's net user with the two
+capabilities it needs to join and set up the namespace; once set up, pasta
+keeps `CAP_SYS_ADMIN` while it runs, and the unit's `RestrictNamespaces`,
+`SystemCallFilter` (which also names fanotify and io_uring) and
+`ProtectProc=invisible` limit what that reaches. It joins through a holder
+process the helper keeps in the namespace, as the same user, until the tap
+has an address (waiting up to 5 seconds), copies the server's addresses and
+routes in, forwards no port in either direction, maps neither the host's
+loopback nor the guest address, and answers no DHCP or router advertisement
+request. `status` also tells whether the server's addresses changed since a
+start; the helper then adds the new addresses to that session's sets and never
+takes any out.
 
 `status` answers each session's three units (`active`, `inactive` or
 `failed`), the end reason the browser program left (`sandbox`, `uplink`,
