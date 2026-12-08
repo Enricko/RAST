@@ -634,10 +634,24 @@ pub fn policy() -> Value {
     json!({
         "URLBlocklist": ["file://*", "chrome://*", "devtools://*", "chrome-untrusted://*", "view-source:*"],
         "ExtensionInstallBlocklist": ["*"],
+        // No extension may drive tabs through chrome.debugger.
+        // `installation_mode` repeats the blocklist: ExtensionSettings takes
+        // precedence over it. Phase 5, which lets groups allow extensions,
+        // repeats `blocked_permissions` in each extension's own entry (an
+        // entry may not inherit it from "*") and pins that in a test.
+        "ExtensionSettings": {"*": {"installation_mode": "blocked", "blocked_permissions": ["debugger"]}},
         "DownloadDirectory": "/run/session/downloads",
         "PromptForDownloadLocation": false,
         "DownloadRestrictions": 1,
-        "DeveloperToolsAvailability": 2,
+        // Chrome's default (0): with 2, Chrome refuses the package's DevTools
+        // session on a tab ("Not allowed"), and so every page command
+        // (navigate, history, typed text). The DevTools window stays shut
+        // by two walls, each enough on its own on Chrome 158: `--kiosk`
+        // (Chrome refuses DevTools there) and `devtools://*` in the
+        // URLBlocklist. The window's key filter only spares the person
+        // Chrome's refusal dialog.
+        "DeveloperToolsAvailability": 0,
+        "IncognitoModeAvailability": 1,
         "BrowserSignin": 0,
         "SyncDisabled": true,
         "PasswordManagerEnabled": false,
@@ -1335,7 +1349,12 @@ about:blank"
     fn the_policy_holds_the_plans_walls() {
         let p = policy();
         assert_eq!(p["ExtensionInstallBlocklist"], json!(["*"]));
-        assert_eq!(p["DeveloperToolsAvailability"], 2);
+        assert_eq!(p["DeveloperToolsAvailability"], 0);
+        assert_eq!(p["IncognitoModeAvailability"], 1);
+        assert_eq!(
+            p["ExtensionSettings"],
+            json!({"*": {"installation_mode": "blocked", "blocked_permissions": ["debugger"]}})
+        );
         assert_eq!(p["BrowserSignin"], 0);
         assert_eq!(p["SyncDisabled"], true);
         assert_eq!(p["PasswordManagerEnabled"], false);
@@ -1389,7 +1408,7 @@ about:blank"
         ] {
             assert_eq!(p[key], false, "{key}");
         }
-        assert_eq!(p.as_object().unwrap().len(), 31);
+        assert_eq!(p.as_object().unwrap().len(), 33);
         // No path or address of this host in it.
         assert!(!policy_json().contains("/home") && !policy_json().contains("/root"));
     }

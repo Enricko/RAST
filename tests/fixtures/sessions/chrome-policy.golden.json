@@ -16,13 +16,22 @@
   "DefaultWebBluetoothGuardSetting": 2,
   "DefaultWebHidGuardSetting": 2,
   "DefaultWebUsbGuardSetting": 2,
-  "DeveloperToolsAvailability": 2,
+  "DeveloperToolsAvailability": 0,
   "DownloadDirectory": "/run/session/downloads",
   "DownloadRestrictions": 1,
   "ExtensionInstallBlocklist": [
     "*"
   ],
+  "ExtensionSettings": {
+    "*": {
+      "blocked_permissions": [
+        "debugger"
+      ],
+      "installation_mode": "blocked"
+    }
+  },
   "ExternalProtocolDialogShowAlwaysOpenCheckbox": false,
+  "IncognitoModeAvailability": 1,
   "MetricsReportingEnabled": false,
   "PasswordManagerEnabled": false,
   "PrintingEnabled": false,

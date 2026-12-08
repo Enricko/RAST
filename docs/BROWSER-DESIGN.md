@@ -4696,8 +4696,10 @@ numbers and checked locales only.
 | --- | --- | --- |
 | `URLBlocklist` | `file://*`, `chrome://*`, `devtools://*`, `chrome-untrusted://*`, `view-source:*` | §9 |
 | `ExtensionInstallBlocklist` | `["*"]` | §1 (allow-list per group in phase 5) |
+| `ExtensionSettings` | `{"*": {"installation_mode": "blocked", "blocked_permissions": ["debugger"]}}` | no extension drives tabs through `chrome.debugger`; `installation_mode` repeats the blocklist, as this policy takes precedence over it. Phase 5, which lets groups allow extensions, repeats `blocked_permissions` in each extension's own entry (an entry may not inherit it from `"*"`) and pins that in a test |
 | `DownloadDirectory`, `PromptForDownloadLocation`, `DownloadRestrictions` | `/run/session/downloads`, false, 1 (dangerous files blocked) | downloads land in the session folder; the spike's 3 blocked all |
-| `DeveloperToolsAvailability` | 2 | — |
+| `DeveloperToolsAvailability` | 0 (Chrome's default) | 2 makes Chrome refuse the package's DevTools session on a tab ("Not allowed", seen on Chrome 158 at first light), and with it every page command. The DevTools window stays shut by two walls, each verified enough on its own on Chrome 158: `--kiosk` (Chrome refuses DevTools in it) and `devtools://*` in `URLBlocklist`. The window's filter of F12, Ctrl+Shift+I/J/C and Cmd+Option+I/J/C only spares the person Chrome's refusal dialog; it is no wall, as the window is the person's own. 0 rather than 1 keeps DevTools off policy-installed extensions |
+| `IncognitoModeAvailability` | 1 | no private window outside the window's tabs |
 | `BrowserSignin`, `SyncDisabled`, `PasswordManagerEnabled` | 0, true, false | Chrome's own account features stay off; site sign-ins keep their cookies in the profile |
 | `BrowserGuestModeEnabled`, `BrowserAddPersonEnabled` | false | one profile per account |
 | `RestoreOnStartup` | 1 | tabs come back after a stop |
