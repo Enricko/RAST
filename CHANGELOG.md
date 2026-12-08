@@ -212,7 +212,7 @@ this file by `scripts/changelog-section.sh`.
   the start, with ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, a bounding set
   of just those two, `RestrictNamespaces`, a `SystemCallFilter` and
   `ProtectProc=invisible`; the netns holder runs as the same user and
-  inherits no open descriptor. pasta also loses `--no-dhcp-dns` and
+  inherits nothing beyond its stdin pipe and `/dev/null`. pasta also loses `--no-dhcp-dns` and
   `--no-dhcp-search`, passt-mode options it refuses. The helper creates the
   net users at the first start of each slot; an earlier `rast-ses-net` user
   is no longer used.

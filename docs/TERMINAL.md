@@ -503,7 +503,8 @@ name) and its `hosts` holds `localhost`. The uplink is pasta (package `passt`)
 in the net unit, which runs it as the slot's net user with the two
 capabilities it needs to join and set up the namespace; once set up, pasta
 keeps `CAP_SYS_ADMIN` while it runs, and the unit's `RestrictNamespaces`,
-`SystemCallFilter` and `ProtectProc=invisible` limit what that reaches. It
+`SystemCallFilter` (which also names fanotify and io_uring) and
+`ProtectProc=invisible` limit what that reaches. It
 joins through a holder process the helper keeps in the namespace, as the same
 user, until the tap has an address (waiting up to 5 seconds), copies the server's addresses and routes in, forwards no port
 in either direction, maps neither the host's loopback nor the guest address,

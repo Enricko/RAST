@@ -323,9 +323,13 @@ fn with_properties(mut argv: Vec<String>, properties: Vec<String>) -> Vec<String
     argv
 }
 
-/// The system calls the net unit denies pasta.
-const NET_SYSCALLS_DENIED: &str = "SystemCallFilter=~@clock @cpu-emulation @debug @module \
-     @obsolete @raw-io @reboot @swap bpf open_by_handle_at pidfd_open process_vm_readv \
+/// The system calls the net unit denies pasta. `fanotify_init` and
+/// `fanotify_mark` are in `@privileged`, which pasta needs: with
+/// `CAP_SYS_ADMIN` fanotify would hand it descriptors of the host's files
+/// past their permission checks, so they are named one by one.
+const NET_SYSCALLS_DENIED: &str = "SystemCallFilter=~@clock @cpu-emulation @debug @keyring \
+     @module @obsolete @raw-io @reboot @swap bpf fanotify_init fanotify_mark io_uring_enter \
+     io_uring_register io_uring_setup open_by_handle_at pidfd_open process_vm_readv \
      process_vm_writev userfaultfd";
 
 /// What a session's net unit runs.
@@ -374,6 +378,7 @@ pub fn net_unit_argv(unit: &NetUnit<'_>) -> Vec<String> {
         "ProtectKernelLogs=yes".into(),
         "ProtectControlGroups=yes".into(),
         "ProtectProc=invisible".into(),
+        "ProtectHostname=yes".into(),
         // pasta unshares these three for its own sandbox and setns()es net.
         "RestrictNamespaces=net mnt ipc uts".into(),
         "LockPersonality=yes".into(),
@@ -4521,12 +4526,13 @@ pub(crate) mod tests {
                 "ProtectKernelLogs=yes",
                 "ProtectControlGroups=yes",
                 "ProtectProc=invisible",
+                "ProtectHostname=yes",
                 "RestrictNamespaces=net mnt ipc uts",
                 "LockPersonality=yes",
                 "RestrictRealtime=yes",
                 "RestrictSUIDSGID=yes",
                 "SystemCallArchitectures=native",
-                "SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap bpf open_by_handle_at pidfd_open process_vm_readv process_vm_writev userfaultfd",
+                "SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @obsolete @raw-io @reboot @swap bpf fanotify_init fanotify_mark io_uring_enter io_uring_register io_uring_setup open_by_handle_at pidfd_open process_vm_readv process_vm_writev userfaultfd",
                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
                 "IPAddressDeny=10.0.0.0/8 192.168.0.0/16 fc00::/7",
                 "MemoryMax=256M",

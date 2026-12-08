@@ -4478,7 +4478,8 @@ them reachable without a special rule; an administrator's resolver is phase
 
 | Failure | Result |
 | --- | --- |
-| pasta missing or too old | starts refused, `no_pasta`; Install row |
+| pasta missing | starts refused, `no_pasta`; Install row |
+| pasta refuses a flag (an older build) | pasta exits, the start ends with `uplink_failed` and is undone |
 | `nft` or `ip` fails, read-back differs | start refused, everything undone |
 | pasta ends during a session | the browser unit stops (`BindsTo`), reason `exited` / `uplink` |
 | an unknown or empty address list | start refused, `addresses` |
@@ -4501,12 +4502,14 @@ profile for pasta allows `sys_admin` and `net_admin`, and other
 distributions ship none, so RAST's own layer limits what the remaining
 `CAP_SYS_ADMIN` reaches: `RestrictNamespaces` (pasta unshares mnt, ipc and
 uts for its sandbox and joins net), a `SystemCallFilter` that denies `bpf`,
-`@debug`, `@module`, `@raw-io` and the rest below (pasta needs
-`@privileged` and `@mount` for its own sandbox), and `ProtectProc=invisible`.
-Measured on Ubuntu 26.04 with passt 0.0~git20260120: TCP, UDP (DNS) and
-parallel fetches run under this filter.
-
-
+`@debug`, `@keyring`, `@module`, `@raw-io`, io_uring and the rest below
+(pasta needs `@privileged` and `@mount` for its own sandbox, so
+`fanotify_init` and `fanotify_mark`, which would hand a holder of
+`CAP_SYS_ADMIN` descriptors of the host's files past their permission
+checks, are named one by one), `ProtectProc=invisible` and
+`ProtectHostname=yes`. Measured on Ubuntu 26.04 with passt
+0.0~git20260120: TCP, UDP (DNS), eight parallel fetches and a 1 MB download
+run under this filter.
 
 ```
 -p Description=RAST session <s> network
@@ -4518,9 +4521,9 @@ parallel fetches run under this filter.
 -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes
 -p DevicePolicy=closed -p DeviceAllow=/dev/net/tun rw
 -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
--p ProtectProc=invisible -p RestrictNamespaces=net mnt ipc uts
+-p ProtectProc=invisible -p ProtectHostname=yes -p RestrictNamespaces=net mnt ipc uts
 -p LockPersonality=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
--p SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap bpf open_by_handle_at pidfd_open process_vm_readv process_vm_writev userfaultfd
+-p SystemCallFilter=~@clock @cpu-emulation @debug @keyring @module @obsolete @raw-io @reboot @swap bpf fanotify_init fanotify_mark io_uring_enter io_uring_register io_uring_setup open_by_handle_at pidfd_open process_vm_readv process_vm_writev userfaultfd
 -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 -p IPAddressDeny=<deny4> <deny6>
 -p MemoryMax=256M -p TasksMax=16 -p CPUWeight=50 -p LimitCORE=0
@@ -5111,7 +5114,8 @@ Also for the reviewer:
   letterboxing and a restart.
 - **Memory.** Four sessions at their limits take 16 GB; the 3 GiB floor and
   the cap keep RAST and the server responsive.
-- **System uids.** One per account that uses the browser, plus 5 per app;
+- **System uids.** One per account that uses the browser, plus 9 per app (the package
+  user, 4 stream users and 4 net users);
   the system uid range holds several hundred.
 - **Deploys end sessions** (`BindsTo` on the app's server); tabs return at
   the next start.
