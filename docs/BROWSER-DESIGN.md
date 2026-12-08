@@ -4299,12 +4299,26 @@ the helper:
   never adopted. After opening, the descriptor's owner must be the helper's
   own uid before the empty check and the `fchown`;
 - the root-owned file `accounts/<id>/profile.owner` beside `profile` holds
-  the account's `userStamp` and, once the profile folder exists, its
-  `st_dev` and `st_ino` (`<stamp> <dev> <ino>`). An existing profile needs a
-  matching file (`user_conflict` otherwise, also when the folder is another
-  one than the marker names). A marker with the stamp only, from before the
-  ids were kept, is accepted once and written again with them. The file is
-  written before the profile is made (stamp only) and again after;
+  the account's `userStamp` and a proof of the profile folder:
+  `<stamp> <token>`. When the profile is created the helper makes 128 random
+  bits (32 hex characters) and sets them as the `trusted.rast.owner`
+  attribute of the folder with `fsetxattr` on the descriptor. Only
+  CAP_SYS_ADMIN reads or sets `trusted.*`, so neither the browser user nor
+  the package can touch it, and `cp -a` or `rsync -aX` as root keep it: the
+  token moves with the folder, across a reboot (device numbers change on
+  LVM, btrfs and md) and a restore from backup (inode numbers change).
+  Before a profile is reused the helper reads the attribute by descriptor
+  and requires it to equal the marker's token (`user_conflict` otherwise).
+  Where the file system refuses trusted attributes (`ENOTSUP`) the marker
+  holds `ino:<n>` instead and the folder's inode is compared (a restore
+  then needs the marker removed by an administrator: `profile_unmarked`
+  or `user_conflict` says so). No device number is kept.
+  A marker with the stamp only is what an interrupted start leaves (the
+  marker is written first, then the profile, then the proof): it is accepted
+  next to an existing profile only when that profile is empty, and is then
+  completed; any other profile refuses with `user_conflict`. The marker is
+  replaced atomically (a temporary file made with `O_EXCL|O_NOFOLLOW`
+  beside it, flushed, `renameat` over `profile.owner`);
 - when the profile is over 8 GiB or too big to measure at a start, the
   helper first removes `profile/cache` (an older layout's disk cache, rebuilt
   by Chrome) by descriptor and measures again before it refuses with `disk`.
@@ -4847,7 +4861,7 @@ with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
 | 3 | Manifest field and needs | implementer | `src/packages/manifest.rs`, `docs/rast-package.schema.json`, `src/hardware/needs.rs` | the manifest and needs tests | — | S |
 | 4 | Helper `session` area: users, folders, profile walk, netns and ruleset, holder and net unit, browser and stream units, stop, status, sweep | implementer | `src/terminal/{mod,helper,unit,sessions}.rs`, `src/terminal/apps.rs` (the `sessions` bind) | the fixture tests and golden argv | 1, 2, 3 | L |
 | 5 | Browser program | implementer | `src/sessions/browser.rs`, `src/main.rs` | its unit tests; a manual run under `systemd-run` on this server shows Chrome sandboxed with the relay answering | 2 | L |
-| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs`; (9) a profile with more than 65 536 files in one folder (a page fetching about 70 000 small unique URLs) still starts and measures, and Chrome's cache lives in `/run/session/cache` on the data disk and is gone after the stop; (10) `status` lists `unrecorded` for a unit with no record and RAST stops it | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
+| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs`; (9) a profile with more than 65 536 files in one folder (a page fetching about 70 000 small unique URLs) still starts and measures, and Chrome's cache lives in `/run/session/cache` on the data disk and is gone after the stop; (10) `status` lists `unrecorded` for a unit with no record and RAST stops it; (11) after a reboot an existing profile is still accepted; (12) the `trusted.rast.owner` attribute is present on the profile (`getfattr -n trusted.rast.owner`) and a non-root user cannot read it | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
 | 7 | Session table and service | implementer | `src/sessions/{mod,service}.rs`, `src/hardware/{lease_service,leases}.rs`, `src/apphost/mod.rs`, `src/main.rs` | the session tests | 4 | M |
 | 8 | Host API 13 routes, chunked upload, byte ranges | implementer | `src/apphost/{host_sessions,host_api}.rs`, `tests/api_e2e.rs` | the host API 13 tests | 7 | M |
 | 9 | Administrator routes, `sessions` grant key, events, audit | implementer | `src/api/hardware.rs`, `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs`, `tests/api_e2e.rs` | the administrator tests | 7 | S |
@@ -4990,6 +5004,10 @@ Also for the reviewer:
   10 minutes; 4 open uploads per app, 8 MiB per chunk; CDP messages 16 MiB;
   clipboard 1 MiB; cursor images 128 × 128; downloads 4 GiB; uploads 2 GiB
   per chooser.
+- Follow-up (phase 5, with Forget): an account-level "clear site data /
+  reset browser profile" action, for a profile a site has pushed over 8 GiB
+  or 400 000 entries (the start then refuses with `disk` until it is
+  cleared; today an administrator removes the folder).
 - Known limits (gate A, recorded not fixed):
   - `--expand-environment=no` on `systemd-run` needs systemd 254 or newer;
     older systemd refuses the unit (the start fails with `unit_failed`).

@@ -38,6 +38,9 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          # that is what it is for. Stopping it ends every open shell.\n\
          KillMode=control-group\n\
          TimeoutStopSec=10\n\
+         # Browser sessions walk big profiles by descriptor; the walks keep a\n\
+         # few descriptors per level open.\n\
+         LimitNOFILE=65536\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
@@ -208,6 +211,8 @@ mod tests {
         assert!(text.contains("Environment=RAST_TERMINAL_PEER_USER=rast\n"));
         assert!(text.contains("RuntimeDirectory=rast-terminal\n"));
         assert!(!text.contains("User="), "the helper runs as root");
+        // Browser sessions walk big profiles with a few descriptors per level.
+        assert!(text.contains("\nLimitNOFILE=65536\n"));
     }
 
     #[test]

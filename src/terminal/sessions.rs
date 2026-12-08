@@ -101,6 +101,9 @@ const MAX_NAMES: usize = 65_536;
 /// Small in tests, so a few files cross it.
 #[cfg(test)]
 const MAX_NAMES: usize = 8;
+/// The time the first leftover of a status call may take on top of its entry
+/// budget.
+const FIRST_LEFTOVER_TIME: Duration = Duration::from_secs(10);
 /// The most folders a removal or a measurement holds open at once. A deeper
 /// tree is walked in several passes (the oldest descriptors are let go).
 const MAX_OPEN_DIRS: usize = 64;
@@ -136,6 +139,12 @@ const ACCOUNT_FILE_CAP: u64 = 4 << 20;
 const MARKER_CAP: u64 = 64;
 /// The owner marker beside a profile: the account's creation stamp.
 pub const PROFILE_MARKER: &str = "profile.owner";
+/// The temporary file `profile.owner` is written to before it is renamed.
+const PROFILE_MARKER_TMP: &str = "profile.owner.tmp";
+/// The attribute that holds a profile's token. Only CAP_SYS_ADMIN reads or
+/// sets `trusted.*`, so neither the browser user nor the package can touch
+/// it; `cp -a` and `rsync -aX` as root keep it.
+pub const OWNER_XATTR: &str = "trusted.rast.owner";
 /// Quick programs (`ip`, `nft`, `systemctl show`) get this long.
 const QUERY_WAIT: Duration = Duration::from_secs(10);
 /// The longest `/proc/meminfo` read.
@@ -758,6 +767,9 @@ pub struct SessionSettings {
     pub timing: Timing,
     /// `MemAvailable` a start needs.
     pub min_available: u64,
+    /// The extended attribute that proves a profile folder
+    /// ([`OWNER_XATTR`]); another one in tests.
+    pub owner_xattr: &'static str,
 }
 
 // ----------------------------------------------------------------- state
@@ -783,13 +795,43 @@ struct Record {
     measure: Arc<Mutex<Measure>>,
 }
 
-/// What `profile.owner` holds.
+/// What `profile.owner` holds: `STAMP`, `STAMP TOKEN` or `STAMP ino:N`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Marker {
     stamp: String,
-    /// `st_dev` and `st_ino` of the profile folder it was written for;
-    /// `None` for a marker from before they were kept.
-    id: Option<(u64, u64)>,
+    /// What proves the profile folder; `None` for a marker an interrupted
+    /// start left (the stamp only).
+    proof: Option<Proof>,
+}
+
+/// What ties a marker to one profile folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Proof {
+    /// 128 random bits as 32 lower-case hex characters, also in the folder's
+    /// `trusted.rast.owner` attribute: they move with the folder (a restore
+    /// or a copy with attributes keeps them; a device number would not).
+    Token(String),
+    /// Where the file system keeps no such attribute: the folder's inode.
+    Inode(u64),
+}
+
+impl Proof {
+    fn text(&self) -> String {
+        match self {
+            Self::Token(token) => token.clone(),
+            Self::Inode(ino) => format!("ino:{ino}"),
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        if let Some(n) = word.strip_prefix("ino:") {
+            return (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| n.parse().ok().map(Self::Inode))
+                .flatten();
+        }
+        (word.len() == 32 && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self::Token(word.to_string()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1098,6 +1140,7 @@ impl Sessions {
                 version_runner: Box::new(chrome::system_runner),
                 timing: Timing::default(),
                 min_available: MIN_AVAILABLE,
+                owner_xattr: OWNER_XATTR,
             },
         )
     }
@@ -2364,16 +2407,43 @@ impl Sessions {
                     ));
                 }
                 // The profile of an account is proven by its marker only:
-                // the stamp, and the device and inode of the folder the
-                // marker was written for.
-                let here = (st.st_dev, st.st_ino);
+                // the stamp, and what proves this very folder (a token in
+                // an attribute only root reaches, or its inode where the
+                // file system keeps no such attribute).
+                let fd =
+                    sys::open_below(own.as_raw_fd(), "profile").map_err(|e| walk(e, "profile"))?;
+                let held =
+                    sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed("read the profile", e))?;
+                if held.st_ino != st.st_ino || held.st_uid != browser.uid {
+                    return Err(owner("the profile changed while it was opened"));
+                }
                 match &marker {
-                    Some(m) if m.stamp == stamp_text => match m.id {
-                        Some(id) if id != here => return Err(conflict()),
-                        Some(_) => {}
-                        // A marker from before the ids were kept: accepted
-                        // once, and written again with them.
-                        None => self.write_marker(&own, &stamp_text, Some(here), true)?,
+                    Some(m) if m.stamp == stamp_text => match &m.proof {
+                        Some(Proof::Token(token)) => {
+                            let seen =
+                                sys::fgetxattr(fd.as_raw_fd(), self.settings.owner_xattr, 64);
+                            match seen {
+                                Ok(Some(seen)) if seen == token.as_bytes() => {}
+                                _ => return Err(conflict()),
+                            }
+                        }
+                        Some(Proof::Inode(ino)) if *ino == held.st_ino => {}
+                        Some(Proof::Inode(_)) => return Err(conflict()),
+                        // A marker with the stamp only is what an interrupted
+                        // `profile()` leaves, next to an empty profile. A
+                        // profile with content is not proven by it: whoever
+                        // swapped it in would be accepted.
+                        None => {
+                            let empty = sys::names_capped(fd.as_raw_fd(), 1)
+                                .map_err(|e| io_failed("read the profile", e))?
+                                .0
+                                .is_empty();
+                            if !empty {
+                                return Err(conflict());
+                            }
+                            let proof = self.prove(&fd, &held)?;
+                            self.write_marker(&own, &stamp_text, Some(&proof), true)?;
+                        }
                     },
                     Some(_) => return Err(conflict()),
                     None => {
@@ -2429,41 +2499,74 @@ impl Sessions {
                     .map_err(|e| io_failed("prepare the profile", e))?;
                 // The marker now names this very folder. A start cut short
                 // before this leaves the stamp-only marker, which the next
-                // start accepts once and completes.
-                self.write_marker(&own, &stamp_text, Some((st.st_dev, st.st_ino)), true)?;
+                // start completes next to this still empty profile.
+                let proof = self.prove(&fd, &st)?;
+                self.write_marker(&own, &stamp_text, Some(&proof), true)?;
             }
             Err(e) => return Err(io_failed("read the profile", e)),
         }
         Ok(path)
     }
 
-    /// Writes `profile.owner`: the stamp, and the device and inode of the
-    /// profile folder when known. `replace` takes an older file away first.
+    /// Makes the proof of a profile folder: a fresh 128-bit token in the
+    /// owner attribute (set by descriptor), or the folder's inode where the
+    /// file system keeps no such attribute.
+    fn prove(&self, fd: &OwnedFd, st: &libc::stat) -> Result<Proof, Refusal> {
+        let token = hex::encode(rand::random::<[u8; 16]>());
+        match sys::fsetxattr(fd.as_raw_fd(), self.settings.owner_xattr, token.as_bytes()) {
+            Ok(()) => Ok(Proof::Token(token)),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP)) => {
+                tracing::warn!(
+                    "the data file system keeps no owner attribute; profiles are told by inode"
+                );
+                Ok(Proof::Inode(st.st_ino))
+            }
+            Err(e) => Err(io_failed("mark the profile", e)),
+        }
+    }
+
+    /// Writes `profile.owner`: the stamp, and the proof of the profile folder
+    /// when there is one. `replace` writes a temporary file beside it
+    /// (`O_EXCL`, no link followed), flushes it and renames it over the old
+    /// one: the marker is never missing or half written.
     fn write_marker(
         &self,
         own: &OwnedFd,
         stamp: &str,
-        id: Option<(u64, u64)>,
+        proof: Option<&Proof>,
         replace: bool,
     ) -> Result<(), Refusal> {
-        let text = match id {
-            Some((dev, ino)) => format!("{stamp} {dev} {ino}\n"),
+        let text = match proof {
+            Some(proof) => format!("{stamp} {}\n", proof.text()),
             None => format!("{stamp}\n"),
         };
-        if replace {
-            match sys::unlinkat(own.as_raw_fd(), OsStr::new(PROFILE_MARKER), 0) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_failed("replace the profile's owner marker", e)),
-            }
+        let fail = |e| io_failed("write the profile's owner marker", e);
+        if !replace {
+            return sys::create_file(
+                own.as_raw_fd(),
+                OsStr::new(PROFILE_MARKER),
+                text.as_bytes(),
+                0o644,
+            )
+            .map_err(fail);
         }
-        sys::create_file(
+        let tmp = OsStr::new(PROFILE_MARKER_TMP);
+        // A leftover of an earlier try (or a planted name) is taken away
+        // once; the file itself is made by us, `O_EXCL`.
+        let _ = sys::unlinkat(own.as_raw_fd(), tmp, 0);
+        sys::create_file_synced(own.as_raw_fd(), tmp, text.as_bytes(), 0o644).map_err(fail)?;
+        sys::renameat(
+            own.as_raw_fd(),
+            tmp,
             own.as_raw_fd(),
             OsStr::new(PROFILE_MARKER),
-            text.as_bytes(),
-            0o644,
         )
-        .map_err(|e| io_failed("write the profile's owner marker", e))
+        .map_err(|e| {
+            let _ = sys::unlinkat(own.as_raw_fd(), tmp, 0);
+            fail(e)
+        })?;
+        let _ = sys::fsync(own.as_raw_fd());
+        Ok(())
     }
 
     /// The account's `profile.owner`: a regular file of ours (root's), at
@@ -2503,23 +2606,15 @@ impl Sessions {
         let text = String::from_utf8(text).map_err(|_| odd())?;
         let words: Vec<&str> = text.split_whitespace().collect();
         let number = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
-        if !words.iter().all(|w| number(w)) {
-            return Err(odd());
-        }
-        match words.as_slice() {
-            [stamp] => Ok(Some(Marker {
-                stamp: stamp.to_string(),
-                id: None,
-            })),
-            [stamp, dev, ino] => Ok(Some(Marker {
-                stamp: stamp.to_string(),
-                id: Some((
-                    dev.parse().map_err(|_| odd())?,
-                    ino.parse().map_err(|_| odd())?,
-                )),
-            })),
-            _ => Err(odd()),
-        }
+        let proof = match words.as_slice() {
+            [stamp] if number(stamp) => None,
+            [stamp, proof] if number(stamp) => Some(Proof::parse(proof).ok_or_else(odd)?),
+            _ => return Err(odd()),
+        };
+        Ok(Some(Marker {
+            stamp: words[0].to_string(),
+            proof,
+        }))
     }
 
     /// `session.json` (format 1, no secret), the policy, `resolv.conf` and
@@ -2671,7 +2766,13 @@ impl Sessions {
             if index > 0 && until.is_some_and(|u| Instant::now() >= u) {
                 return;
             }
-            let limit = if index == 0 { None } else { until };
+            // The first of a call always gets its turn: its entry budget and
+            // at most [`FIRST_LEFTOVER_TIME`]. The rest wait for `until`.
+            let limit = if index == 0 {
+                Some(Instant::now() + FIRST_LEFTOVER_TIME)
+            } else {
+                until
+            };
             let key = (app.clone(), session.clone());
             let clean = self.remove_folders(&app, &session, limit);
             let mut state = self.lock();
@@ -2919,15 +3020,32 @@ impl Sessions {
 
     /// The app whose runtime or disk folder holds `session`, if one does.
     fn app_of(&self, session: &str) -> Option<String> {
-        let run = sys::open_dir(&self.settings.run_dir).ok()?;
-        let (apps, _) = sys::names_capped(run.as_raw_fd(), MAX_NAMES).ok()?;
-        apps.into_iter()
-            .filter_map(|a| a.into_string().ok())
-            .filter(|a| crate::packages::manifest::is_id(a, 40))
-            .find(|app| {
-                sys::fstatat_nofollow(run.as_raw_fd(), OsStr::new(&format!("{app}/{session}")))
-                    .is_ok()
-            })
+        let has = |dir: &OwnedFd, rel: String| {
+            sys::fstatat_nofollow(dir.as_raw_fd(), OsStr::new(&rel)).is_ok()
+        };
+        let ids = |dir: &OwnedFd| -> Vec<String> {
+            sys::names_capped(dir.as_raw_fd(), MAX_NAMES)
+                .map(|(names, _)| names)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|a| a.into_string().ok())
+                .filter(|a| crate::packages::manifest::is_id(a, 40))
+                .collect()
+        };
+        if let Ok(run) = sys::open_dir(&self.settings.run_dir) {
+            if let Some(app) = ids(&run)
+                .into_iter()
+                .find(|app| has(&run, format!("{app}/{session}")))
+            {
+                return Some(app);
+            }
+        }
+        // The runtime folder is gone but the disk folder is not.
+        let root = sys::open_dir(&self.settings.data_dir).ok()?;
+        let apps = sys::open_below(root.as_raw_fd(), "apps").ok()?;
+        ids(&apps)
+            .into_iter()
+            .find(|app| has(&apps, format!("{app}/{DISK_DIR}/{session}")))
     }
 
     /// The profile of an account, measured now (a bounded walk).
@@ -3483,8 +3601,10 @@ fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
     let mut seen = 0usize;
     let mut truncated = false;
     let listing = |fd: &OwnedFd| fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok();
+    // Whatever cannot be read is not counted, so it is not "small": the
+    // walk says truncated and RAST treats it as over the limit.
     let Some(first) = listing(&dir) else {
-        return (0, false);
+        return (0, true);
     };
     let mut stack = vec![(dir, first)];
     loop {
@@ -3496,15 +3616,24 @@ fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
             stack.pop();
             continue;
         };
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else {
+            truncated = true;
+            continue;
+        };
         let child = entry.file_name();
         seen += 1;
         if seen > cap {
             truncated = true;
             break;
         }
-        let Ok(st) = sys::fstatat_nofollow(fd.as_raw_fd(), &child) else {
-            continue;
+        let st = match sys::fstatat_nofollow(fd.as_raw_fd(), &child) {
+            Ok(st) => st,
+            // Gone since it was listed: nothing to count.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                truncated = true;
+                continue;
+            }
         };
         bytes = bytes.saturating_add((st.st_blocks.max(0) as u64).saturating_mul(512));
         if !sys::is(&st, libc::S_IFDIR) {
@@ -3514,10 +3643,16 @@ fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
             truncated = true;
             continue;
         }
-        let Ok(sub) = sys::openat2(fd.as_raw_fd(), &child, sys::DIR_FLAGS, sys::STRICT) else {
-            continue;
+        let sub = match sys::openat2(fd.as_raw_fd(), &child, sys::DIR_FLAGS, sys::STRICT) {
+            Ok(sub) => sub,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                truncated = true;
+                continue;
+            }
         };
         let Some(entries) = listing(&sub) else {
+            truncated = true;
             continue;
         };
         stack.push((sub, entries));
@@ -4048,6 +4183,7 @@ pub(crate) mod tests {
                 status_work: Duration::from_secs(5),
             },
             min_available: MIN_AVAILABLE,
+            owner_xattr: "user.rast.owner",
         };
         let sessions = Sessions::new(
             Box::new(host.clone()),
@@ -5113,9 +5249,11 @@ pub(crate) mod tests {
         let make = |fx: &Fixture| fx.profile();
         // The marker a profile of this account has beside it.
         let mark = |fx: &Fixture| {
+            let token = "ab".repeat(16);
+            set_token(&fx.profile(), &token);
             fs::write(
                 fx.data("apps/browser/data/accounts/7/profile.owner"),
-                format!("{STAMP}\n"),
+                format!("{STAMP} {token}\n"),
             )
             .unwrap()
         };
@@ -5188,10 +5326,20 @@ pub(crate) mod tests {
         assert_eq!(fs::read(make(&fx).join("kept")).unwrap(), b"x");
     }
 
-    /// `"<st_dev> <st_ino>"` of a folder, as the marker writes it.
-    fn dev_ino(path: &Path) -> String {
-        let meta = fs::metadata(path).unwrap();
-        format!("{} {}", meta.dev(), meta.ino())
+    /// The owner attribute of a folder (what the fixture's helper sets).
+    const TEST_XATTR: &str = "user.rast.owner";
+
+    fn token_of(path: &Path) -> String {
+        let fd = sys::open_dir(path).unwrap();
+        let got = sys::fgetxattr(fd.as_raw_fd(), TEST_XATTR, 64)
+            .unwrap()
+            .expect("the folder carries the token");
+        String::from_utf8(got).unwrap()
+    }
+
+    fn set_token(path: &Path, token: &str) {
+        let fd = sys::open_dir(path).unwrap();
+        sys::fsetxattr(fd.as_raw_fd(), TEST_XATTR, token.as_bytes()).unwrap();
     }
 
     fn marker_path(fx: &Fixture) -> PathBuf {
@@ -5213,7 +5361,7 @@ pub(crate) mod tests {
         // The stamp, and the device and inode of the profile folder.
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            format!("{STAMP} {}\n", dev_ino(&fx.profile()))
+            format!("{STAMP} {}\n", token_of(&fx.profile()))
         );
         assert_eq!(mode(&marker), 0o644);
         assert_eq!(fs::metadata(&marker).unwrap().uid(), euid());
@@ -6326,7 +6474,7 @@ pub(crate) mod tests {
         let marker = marker_path(&fx);
         assert_eq!(
             fs::read_to_string(&marker).unwrap(),
-            format!("{STAMP} {}\n", dev_ino(&fx.profile()))
+            format!("{STAMP} {}\n", token_of(&fx.profile()))
         );
         assert!(fx.profile().is_dir(), "the profile was made after it");
         // Marker and no profile: healed.
@@ -6590,7 +6738,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_marker_names_the_profile_folder_and_an_old_marker_is_accepted_once() {
+    fn the_marker_holds_a_token_that_moves_with_the_profile_folder() {
         let fx = fixture();
         let forget = || {
             fx.host.with(|s| {
@@ -6600,31 +6748,56 @@ pub(crate) mod tests {
         fx.start(SESSION).unwrap();
         fx.sessions.stop("browser", SESSION).unwrap();
         let marker = marker_path(&fx);
-        let current = format!("{STAMP} {}\n", dev_ino(&fx.profile()));
+        let token = token_of(&fx.profile());
+        assert_eq!(token.len(), 32);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        let current = format!("{STAMP} {token}\n");
         assert_eq!(fs::read_to_string(&marker).unwrap(), current);
-        // A marker with the stamp only (from before the ids): accepted, and
-        // written again with them.
-        fs::write(&marker, format!("{STAMP}\n")).unwrap();
+        assert!(!marker.with_file_name("profile.owner.tmp").exists());
+        // The folder moved or restored (another inode and device, same
+        // token): accepted. This is a reboot on LVM or a restore from backup.
+        let profile = fx.profile();
+        let away = profile.with_file_name("profile-away");
+        fs::rename(&profile, &away).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(profile.join("restored"), b"x").unwrap();
+        set_token(&profile, &token);
         forget();
         fx.start(OTHER).unwrap();
         fx.sessions.stop("browser", OTHER).unwrap();
-        assert_eq!(fs::read_to_string(&marker).unwrap(), current);
-        assert_eq!(fs::metadata(&marker).unwrap().uid(), euid());
-        // Another folder in the profile's place (same owner, same mode):
-        // not the folder the marker was written for.
-        let profile = fx.profile();
-        fs::rename(&profile, profile.with_file_name("profile-away")).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), current, "unchanged");
+        // Another folder in its place (same owner and mode, no token, or
+        // another one): not the folder the marker was written for.
+        fs::remove_dir_all(&profile).unwrap();
         fs::create_dir(&profile).unwrap();
         fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
         forget();
         let r = fx.start(THIRD).unwrap_err();
         assert_eq!(r.code, "user_conflict", "{}", r.message);
+        set_token(&profile, &"cd".repeat(16));
+        forget();
+        assert_eq!(fx.start(THIRD).unwrap_err().code, "user_conflict");
         fx.assert_clean(THIRD);
-        // A marker of the wrong shape.
-        fs::remove_dir(&profile).unwrap();
-        fs::rename(profile.with_file_name("profile-away"), &profile).unwrap();
-        for bad in ["12 34\n", "12 34 56 78\n", "12 x 56\n"] {
-            fs::write(&marker, bad).unwrap();
+        // Put the real one back.
+        fs::remove_dir_all(&profile).unwrap();
+        fs::rename(&away, &profile).unwrap();
+        forget();
+        fx.start(THIRD).unwrap();
+        fx.sessions.stop("browser", THIRD).unwrap();
+        // Marker of the wrong shape.
+        let long = "a".repeat(33);
+        let bad_words = [
+            "12 34 56\n".to_string(),
+            format!("{STAMP} xyz\n"),
+            format!("{STAMP} ino:\n"),
+            format!("{STAMP} ino:1x\n"),
+            format!("{STAMP} {long}\n"),
+            format!("{STAMP} {}\n", "AB".repeat(16)),
+            "x y\n".to_string(),
+        ];
+        for bad in bad_words {
+            fs::write(&marker, &bad).unwrap();
             forget();
             assert_eq!(
                 fx.start(THIRD).unwrap_err().code,
@@ -6632,10 +6805,90 @@ pub(crate) mod tests {
                 "{bad:?}"
             );
         }
-        // The right marker again: the same folder is accepted.
+        // A marker whose token the folder no longer has.
+        fs::write(&marker, format!("{STAMP} {}\n", "ef".repeat(16))).unwrap();
+        forget();
+        assert_eq!(fx.start(THIRD).unwrap_err().code, "user_conflict");
+        // The right marker again: accepted.
         fs::write(&marker, &current).unwrap();
         forget();
         fx.start(THIRD).unwrap();
+    }
+
+    #[test]
+    fn a_stamp_only_marker_is_accepted_next_to_an_empty_profile_only() {
+        let fx = fixture();
+        let forget = || {
+            fx.host.with(|s| {
+                s.accounts.remove("rast-ses-browser-u7");
+            })
+        };
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        let marker = marker_path(&fx);
+        // What an interrupted `profile()` leaves: the stamp, an empty profile.
+        fs::write(&marker, format!("{STAMP}\n")).unwrap();
+        forget();
+        fx.start(OTHER).unwrap();
+        fx.sessions.stop("browser", OTHER).unwrap();
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!("{STAMP} {}\n", token_of(&fx.profile()))
+        );
+        // A planted temporary name is taken away, and nothing is left of it.
+        let tmp = marker.with_file_name("profile.owner.tmp");
+        std::os::unix::fs::symlink("/etc/passwd", &tmp).unwrap();
+        fs::write(&marker, format!("{STAMP}\n")).unwrap();
+        forget();
+        fx.start(THIRD).unwrap();
+        fx.sessions.stop("browser", THIRD).unwrap();
+        assert!(!tmp.exists() && fs::symlink_metadata(&tmp).is_err());
+        assert!(fs::read_to_string(&marker).unwrap().contains(' '));
+        // A profile with something in it is not proven by the stamp alone: a
+        // swapped-in folder would be accepted.
+        fs::write(fx.profile().join("planted"), b"x").unwrap();
+        fs::write(&marker, format!("{STAMP}\n")).unwrap();
+        forget();
+        let r = fx.start(OTHER).unwrap_err();
+        assert_eq!(r.code, "user_conflict", "{}", r.message);
+        fx.assert_clean(OTHER);
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!("{STAMP}\n"),
+            "left as it was"
+        );
+    }
+
+    #[test]
+    fn where_the_file_system_keeps_no_attribute_the_inode_is_compared() {
+        let mut fx = fixture();
+        // A namespace the kernel does not know: ENOTSUP, as on a file
+        // system without trusted attributes.
+        fx.sessions.settings.owner_xattr = "nosuchns.rast.owner";
+        let forget = || {
+            fx.host.with(|s| {
+                s.accounts.remove("rast-ses-browser-u7");
+            })
+        };
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        let marker = marker_path(&fx);
+        let ino = fs::metadata(fx.profile()).unwrap().ino();
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!("{STAMP} ino:{ino}\n")
+        );
+        forget();
+        fx.start(OTHER).unwrap();
+        fx.sessions.stop("browser", OTHER).unwrap();
+        // Another folder with the same owner and mode: another inode.
+        let profile = fx.profile();
+        fs::rename(&profile, profile.with_file_name("profile-away")).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        forget();
+        assert_eq!(fx.start(THIRD).unwrap_err().code, "user_conflict");
+        let _ = &mut fx;
     }
 
     #[test]
@@ -6679,5 +6932,47 @@ pub(crate) mod tests {
         let _hold = fx.sessions.reserve("browser", OTHER, 8).unwrap();
         let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
         assert_eq!(status["unrecorded"], json!([]));
+    }
+
+    #[test]
+    fn what_a_walk_cannot_read_counts_as_truncated_not_as_small() {
+        if euid() == 0 {
+            return; // root reads every folder
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a"), vec![1u8; 4096]).unwrap();
+        let shut = dir.path().join("shut");
+        fs::create_dir(&shut).unwrap();
+        fs::write(shut.join("big"), vec![1u8; 1 << 20]).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let (_, truncated) = tree_bytes(sys::open_dir(dir.path()).unwrap());
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            truncated,
+            "a folder that cannot be opened is not zero bytes"
+        );
+        // A folder that is fine, or that vanished, is not.
+        let (bytes, truncated) = tree_bytes(sys::open_dir(dir.path()).unwrap());
+        assert!(!truncated && bytes >= (1 << 20));
+    }
+
+    #[test]
+    fn an_unrecorded_session_whose_runtime_folder_is_gone_is_found_by_its_disk_folder() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let loaded: String = Role::ALL
+            .iter()
+            .map(|r| format!("{} loaded active running x\n", unit_name(SESSION, *r)))
+            .collect();
+        fx.host.with(|s| s.list_units = loaded);
+        fx.sessions.lock().records.remove(SESSION);
+        fs::remove_dir_all(fx.session_dir(SESSION)).unwrap();
+        assert!(fx.disk_dir(SESSION).exists());
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["unrecorded"][0]["app"], "browser", "{status}");
+        // Neither folder: the app is not known.
+        fs::remove_dir_all(fx.disk_dir(SESSION)).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["unrecorded"][0]["app"], "unknown");
     }
 }

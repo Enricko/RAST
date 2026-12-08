@@ -506,6 +506,27 @@ pub(crate) mod sys {
     /// A new file `name` in `dir` with exactly `mode`, never following a
     /// link and never replacing a file.
     pub fn create_file(dir: RawFd, name: &OsStr, content: &[u8], mode: u32) -> io::Result<()> {
+        create_file_with(dir, name, content, mode, false)
+    }
+
+    /// [`create_file`] that also flushes the file to disk (`fsync`) before it
+    /// returns: for a file that is renamed over another one.
+    pub fn create_file_synced(
+        dir: RawFd,
+        name: &OsStr,
+        content: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        create_file_with(dir, name, content, mode, true)
+    }
+
+    fn create_file_with(
+        dir: RawFd,
+        name: &OsStr,
+        content: &[u8],
+        mode: u32,
+        sync: bool,
+    ) -> io::Result<()> {
         let c = cstring(name)?;
         // SAFETY: a NUL terminated name below a descriptor.
         let fd = unsafe {
@@ -523,7 +544,61 @@ pub(crate) mod sys {
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         fchmod(fd.as_raw_fd(), mode)?;
         let mut file = fs::File::from(fd);
-        io::Write::write_all(&mut file, content)
+        io::Write::write_all(&mut file, content)?;
+        if sync {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// `renameat`: `from` below `from_dir` takes the place of `to` below
+    /// `to_dir`, atomically.
+    pub fn renameat(from_dir: RawFd, from: &OsStr, to_dir: RawFd, to: &OsStr) -> io::Result<()> {
+        let (from, to) = (cstring(from)?, cstring(to)?);
+        // SAFETY: NUL terminated names below descriptors.
+        if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn fsync(fd: RawFd) -> io::Result<()> {
+        // SAFETY: plain fsync on a descriptor we own.
+        if unsafe { libc::fsync(fd) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Sets the extended attribute `name` of the file `fd` is open on.
+    pub fn fsetxattr(fd: RawFd, name: &str, value: &[u8]) -> io::Result<()> {
+        let name = std::ffi::CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: a NUL terminated name and a value of the length given.
+        let done =
+            unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        if done < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The extended attribute `name` of the file `fd` is open on, at most
+    /// `cap` bytes; `None` when it is not set.
+    pub fn fgetxattr(fd: RawFd, name: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
+        let name = std::ffi::CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut buf = vec![0u8; cap];
+        // SAFETY: a NUL terminated name and a buffer of the length given.
+        let got = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), cap) };
+        if got < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENODATA) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        buf.truncate(got as usize);
+        Ok(Some(buf))
     }
 
     pub fn is(st: &libc::stat, kind: libc::mode_t) -> bool {
