@@ -518,6 +518,10 @@ struct GateState {
     skip: Vec<String>,
     epoch: u64,
     last: Option<Arc<Answer>>,
+    /// Callers waiting for the running probe; tests wait on it instead of
+    /// sleeping.
+    #[cfg(test)]
+    waiting: usize,
 }
 
 /// Lets one probe run at a time; a caller that arrives during a probe
@@ -645,12 +649,20 @@ impl Prober {
         while state.running {
             let epoch = state.epoch;
             let same = state.skip == skip;
+            #[cfg(test)]
+            {
+                state.waiting += 1;
+            }
             while state.running && state.epoch == epoch {
                 state = self
                     .gate
                     .done
                     .wait(state)
                     .unwrap_or_else(|e| e.into_inner());
+            }
+            #[cfg(test)]
+            {
+                state.waiting -= 1;
             }
             if same {
                 return state
@@ -1504,7 +1516,7 @@ mod tests {
             let p = prober.clone();
             std::thread::spawn(move || p.run_skipping(&["video11".to_string()]))
         };
-        std::thread::sleep(Duration::from_millis(200));
+        wait_for_waiters(&prober, 2);
         release_tx.send(()).unwrap();
         let a = first.join().unwrap();
         let b = same.join().unwrap();
@@ -1697,6 +1709,15 @@ mod tests {
     }
 
     /// Blocks its first unit until released.
+    /// Waits until `n` callers wait for the running probe.
+    fn wait_for_waiters(prober: &Prober, n: usize) {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while prober.gate.state.lock().unwrap().waiting < n {
+            assert!(std::time::Instant::now() < until, "{n} callers waiting");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     struct Gated {
         inner: Fake,
         started: Mutex<Option<mpsc::Sender<()>>>,
@@ -1753,7 +1774,7 @@ mod tests {
             std::thread::spawn(move || p.run())
         };
         // The second caller waits instead of starting units of its own.
-        std::thread::sleep(Duration::from_millis(200));
+        wait_for_waiters(&prober, 1);
         assert!(!second.is_finished());
         release_tx.send(()).unwrap();
         let a = first.join().unwrap();
