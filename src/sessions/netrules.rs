@@ -22,9 +22,6 @@ use serde_json::{json, Value};
 pub const NFT_TABLE: &str = "rast";
 /// The pasta program the net unit runs.
 pub const PASTA_PATH: &str = "/usr/bin/pasta";
-/// The user the net unit runs pasta as (`User=`), with the ambient
-/// capabilities it needs to join the holder's netns (§18.7).
-pub const PASTA_USER: &str = "rast-ses-net";
 /// The tap's name inside the netns.
 pub const TAP_NAME: &str = "tap0";
 
@@ -987,7 +984,8 @@ const PID_MAX: u32 = 4_194_304;
 /// forwards no port in either direction (`-t`, `-u`, `-T` and `-U` are
 /// `none`), maps neither the gateway to the host's loopback nor the guest's
 /// address to the host's, and answers no DHCP or router advertisement. The
-/// net unit already runs it as [`PASTA_USER`], so it has no `--runas`: pasta
+/// net unit already runs it as the stream slot's net user, so it has no
+/// `--runas`: pasta
 /// started as root drops to another uid before it joins the netns and then
 /// lacks the capability to do so. `--no-dhcp-dns` and `--no-dhcp-search` are
 /// passt-mode options that pasta refuses. Pid 0, pid 1 and pids above
