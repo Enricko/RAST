@@ -273,7 +273,7 @@ port_for() { # addr
 
 check_dev_shm() {
     section "1. /dev/shm"
-    local role pid line fstype opts
+    local role pid line fstype opts mode
     for role in browser stream; do
         if [[ $role == browser ]]; then pid=$B_PID; else pid=$S_PID; fi
         line=$(in_mnt "$pid" findmnt -n -o FSTYPE,OPTIONS -M /dev/shm 2>/dev/null || true)
@@ -283,10 +283,12 @@ check_dev_shm() {
         fi
         fstype=${line%% *}
         opts=${line#* }
-        if [[ $fstype == tmpfs && $opts == *size=524288k* && $opts == *mode=1777* ]]; then
-            pass "$role unit: /dev/shm is a private tmpfs of 512M ($opts)"
+        # The kernel leaves tmpfs's default mode (1777) out of the options.
+        mode=$(in_mnt "$pid" stat -c %a /dev/shm 2>/dev/null || true)
+        if [[ $fstype == tmpfs && $opts == *size=524288k* && $mode == 1777 ]]; then
+            pass "$role unit: /dev/shm is a private tmpfs of 512M, mode $mode ($opts)"
         else
-            fail "$role unit: /dev/shm is $fstype with options $opts (expected tmpfs, size=524288k, mode=1777)"
+            fail "$role unit: /dev/shm is $fstype, mode ${mode:-?}, options $opts (expected tmpfs, size=524288k, mode 1777)"
         fi
     done
     # The host's own /dev/shm is a different, larger one.
@@ -342,21 +344,45 @@ check_mounts() {
     else
         fail "/run in the browser unit is not a tmpfs of its own ($run_line)"
     fi
-    while read -r target fstype; do
+    # Besides /run/session: /etc/resolv.conf's link target, when it is one
+    # (the unit's resolv.conf bind lands there, read-only), and /run/user, an
+    # empty read-only tmpfs from ProtectHome=tmpfs.
+    local resolv_target source opts
+    resolv_target=$(in_mnt "$B_PID" readlink -f /etc/resolv.conf 2>/dev/null || true)
+    while read -r target fstype source opts; do
         [[ -z $target || $target == /run ]] && continue
-        [[ $target == /run/session || $target == /run/session/* ]] || extra+=("$target($fstype)")
-    done < <(in_mnt "$B_PID" findmnt -n -R -o TARGET,FSTYPE /run 2>/dev/null || true)
+        [[ $target == /run/session || $target == /run/session/* ]] && continue
+        if [[ $target == "$resolv_target" && $source == *"[/rast-sessions/$APP/$SESSION/config/resolv.conf]" && $opts == ro,* ]]; then
+            info "/run: $target is the session's resolv.conf, read-only (/etc/resolv.conf links there)"
+            continue
+        fi
+        if [[ $target == /run/user && $fstype == tmpfs && $opts == ro,* && -z $(in_mnt "$B_PID" ls -A /run/user 2>/dev/null) ]]; then
+            info "/run: /run/user is an empty read-only tmpfs (ProtectHome=tmpfs)"
+            continue
+        fi
+        extra+=("$target($fstype $source $opts)")
+    done < <(in_mnt "$B_PID" findmnt -n -l -R -o TARGET,FSTYPE,SOURCE,OPTIONS /run 2>/dev/null || true)
     if ((${#extra[@]} == 0)); then
-        pass "only /run/session binds sit below /run"
+        pass "below /run: the session's binds, its resolv.conf and an empty /run/user only"
     else
         fail "other mounts below /run: ${extra[*]}"
     fi
-    local entries
+    local entries entry odd=()
     entries=$(in_mnt "$B_PID" ls -A /run 2>/dev/null | tr '\n' ' ' || true)
-    if [[ $entries == "session " ]]; then
-        pass "/run holds only 'session'"
+    for entry in $entries; do
+        case $entry in
+            session | user) ;;
+            systemd)
+                # Only the folders up to resolv.conf's link target.
+                [[ $(in_mnt "$B_PID" find /run/systemd -mindepth 1 2>/dev/null | tr '\n' ' ') == "/run/systemd/resolve /run/systemd/resolve/stub-resolv.conf " && $resolv_target == /run/systemd/resolve/stub-resolv.conf ]] || odd+=("systemd")
+                ;;
+            *) odd+=("$entry") ;;
+        esac
+    done
+    if [[ " $entries" == *" session "* && ${#odd[@]} == 0 ]]; then
+        pass "/run holds 'session' and only what the two mounts above need (${entries% })"
     else
-        fail "/run in the browser unit holds: ${entries:-nothing}(expected only 'session')"
+        fail "/run in the browser unit holds: ${entries:-nothing}(unexpected: ${odd[*]:-none}; 'session' must be there)"
     fi
 
     # noexec: from the mount options, then by running a copy of /bin/true.
@@ -421,14 +447,16 @@ check_pasta() {
     else
         fail "the net unit's main process runs as '$owner' (expected $PASTA_USER)"
     fi
-    # Every uid and gid is the user's, with no supplementary group.
+    # Every uid and gid is the user's, with no supplementary group besides its
+    # own primary one (systemd's initgroups lists that).
     want_ids="$(id -u "$PASTA_USER") $(id -g "$PASTA_USER")"
     ids="$(proc_field "$N_PID" Uid | awk '{print $1, $2, $3, $4}') / $(proc_field "$N_PID" Gid | awk '{print $1, $2, $3, $4}') / [$(proc_field "$N_PID" Groups | xargs)]"
     read -r -a want <<<"$want_ids"
-    if [[ $ids == "${want[0]} ${want[0]} ${want[0]} ${want[0]} / ${want[1]} ${want[1]} ${want[1]} ${want[1]} / []" ]]; then
-        pass "pasta's uids and gids are all $PASTA_USER's, no supplementary groups"
+    local same="${want[0]} ${want[0]} ${want[0]} ${want[0]} / ${want[1]} ${want[1]} ${want[1]} ${want[1]}"
+    if [[ $ids == "$same / []" || $ids == "$same / [${want[1]}]" ]]; then
+        pass "pasta's uids and gids are all $PASTA_USER's, no other group ($ids)"
     else
-        fail "pasta's ids are '$ids' (expected ${want[0]} x4 / ${want[1]} x4 / [])"
+        fail "pasta's ids are '$ids' (expected ${want[0]} x4 / ${want[1]} x4 / [] or [${want[1]}])"
     fi
     # The unit gives pasta CAP_SYS_ADMIN (to join the netns) and CAP_NET_ADMIN
     # (to make the tap) and nothing else; pasta drops CAP_NET_ADMIN once set
@@ -1042,7 +1070,8 @@ check_profile() {
 check_devices() {
     section "11. devices"
     local role unit pid allow base extra node
-    base='/dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/pts/ptmx'
+    # PrivateDevices=yes's own set, /dev/ptmx included.
+    base='/dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx /dev/pts/ptmx'
     for role in browser stream; do
         if [[ $role == browser ]]; then unit=$BROWSER_UNIT pid=$B_PID; else unit=$STREAM_UNIT pid=$S_PID; fi
         allow=$(sprop "$unit" DeviceAllow | tr '\n' ';')
@@ -1061,6 +1090,23 @@ check_devices() {
             pass "$role unit: /dev holds only the basic nodes and the leased ones"
         else
             fail "$role unit: unexpected device nodes: ${extra[*]}"
+        fi
+        # /dev/pts is the host's devpts: another user's pty stays closed to
+        # the unit's user (no read or write for others, the user not its owner).
+        local u pts_open=() n owner mode
+        u=$(sprop "$unit" User)
+        while read -r n owner mode; do
+            [[ -n $n && $n != ptmx ]] || continue
+            if [[ $owner == "$u" ]]; then
+                info "$role unit: /dev/pts/$n is its own pty"
+            elif (( 8#$mode & 8#006 )); then
+                pts_open+=("/dev/pts/$n($owner $mode)")
+            fi
+        done < <(in_mnt "$pid" stat -c '%n %U %a' /dev/pts/* 2>/dev/null | sed 's#^/dev/pts/##' || true)
+        if ((${#pts_open[@]} == 0)); then
+            pass "$role unit: no other user's pty in /dev/pts is open to $u"
+        else
+            fail "$role unit: ptys open to others: ${pts_open[*]}"
         fi
     done
     if [[ $(sprop "$BROWSER_UNIT" PrivateDevices) == yes ]]; then
