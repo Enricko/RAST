@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -517,7 +517,10 @@ struct GateState {
     /// The skip list of the probe that runs (sorted, without repeats).
     skip: Vec<String>,
     epoch: u64,
-    last: Option<Arc<Answer>>,
+    /// Where the running probe puts its answer: a caller that waits for it
+    /// keeps its own handle, so a later probe with another list that ends
+    /// before the caller wakes cannot hand it the wrong answer.
+    answer: Option<Arc<OnceLock<Arc<Answer>>>>,
     /// Callers waiting for the running probe; tests wait on it instead of
     /// sleeping.
     #[cfg(test)]
@@ -538,6 +541,7 @@ struct Gate {
 /// Ends a probe even when it panics.
 struct Running<'a> {
     gate: &'a Gate,
+    slot: Arc<OnceLock<Arc<Answer>>>,
     answer: Option<Arc<Answer>>,
 }
 
@@ -546,7 +550,8 @@ impl Drop for Running<'_> {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         state.running = false;
         state.epoch += 1;
-        state.last = Some(
+        state.answer = None;
+        let _ = self.slot.set(
             self.answer
                 .take()
                 .unwrap_or_else(|| Arc::new(Answer::failed("the probe stopped unexpectedly"))),
@@ -649,6 +654,7 @@ impl Prober {
         while state.running {
             let epoch = state.epoch;
             let same = state.skip == skip;
+            let slot = state.answer.clone();
             #[cfg(test)]
             {
                 state.waiting += 1;
@@ -665,18 +671,20 @@ impl Prober {
                 state.waiting -= 1;
             }
             if same {
-                return state
-                    .last
-                    .clone()
+                return slot
+                    .and_then(|slot| slot.get().cloned())
                     .unwrap_or_else(|| Arc::new(Answer::failed("the probe stopped unexpectedly")));
             }
         }
+        let slot = Arc::new(OnceLock::new());
         state.running = true;
         state.skip = skip.clone();
+        state.answer = Some(slot.clone());
         drop(state);
 
         let mut guard = Running {
             gate: &self.gate,
+            slot,
             answer: None,
         };
         let answer = Arc::new(self.probe_once(&skip));
@@ -1523,6 +1531,54 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b), "the same list joins");
         let c = other.join().unwrap();
         assert!(!Arc::ptr_eq(&a, &c), "another list runs its own probe");
+    }
+
+    #[test]
+    fn a_waiter_gets_the_answer_of_the_probe_it_waited_for() {
+        // A caller waits for a probe. Before it wakes, that probe ends and a
+        // probe with another list runs and ends too: the caller still gets
+        // the answer of the probe it waited for.
+        let root = fixture_root("no-gpu");
+        let prober = Arc::new(Prober::new(
+            root.clone(),
+            Box::new(Fake::new("no-gpu")),
+            DevCheck::Fixture(root),
+            Ok(PathBuf::from("/usr/local/bin/rast")),
+        ));
+        let waited = Arc::new(Answer::failed("the probe waited for"));
+        let other = Arc::new(Answer::failed("another list's probe"));
+        let first = Arc::new(OnceLock::new());
+        {
+            let mut state = prober.gate.state.lock().unwrap();
+            state.running = true;
+            state.skip = Vec::new();
+            state.answer = Some(first.clone());
+        }
+        let caller = {
+            let p = prober.clone();
+            std::thread::spawn(move || p.run_skipping(&[]))
+        };
+        wait_for_waiters(&prober, 1);
+        {
+            // Both probes end under one hold of the lock, so the caller
+            // cannot wake in between.
+            let mut state = prober.gate.state.lock().unwrap();
+            state.running = false;
+            state.epoch += 1;
+            state.answer = None;
+            first.set(waited.clone()).unwrap();
+            let second = Arc::new(OnceLock::new());
+            state.running = true;
+            state.skip = vec!["video11".to_string()];
+            state.answer = Some(second.clone());
+            state.running = false;
+            state.epoch += 1;
+            state.answer = None;
+            second.set(other.clone()).unwrap();
+        }
+        prober.gate.done.notify_all();
+        let got = caller.join().unwrap();
+        assert!(Arc::ptr_eq(&got, &waited), "got {:?}", got.state);
     }
 
     #[test]
