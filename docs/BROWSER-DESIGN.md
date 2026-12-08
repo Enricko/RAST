@@ -4589,8 +4589,8 @@ run under this filter.
 -p ProtectControlGroups=yes -p ProtectHostname=yes -p ProtectClock=yes -p RestrictNamespaces=yes
 -p LockPersonality=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
 -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
--p IPAddressDeny=localhost link-local multicast <each of the host's own addresses alone: /32, /128>
--p SocketBindDeny=ipv4:tcp ipv6:tcp
+-p IPAddressDeny=127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/64 224.0.0.0/4 ff00::/8 <each of the host's own addresses alone: /32, /128>
+-p SocketBindDeny=ipv4:tcp -p SocketBindDeny=ipv6:tcp
 -p TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755
 -p BindReadOnlyPaths=<rs>/config/session.json:/run/session/session.json <rs>/x11:/run/session/x11 <rs>/audio:/run/session/audio
 -p BindPaths=<rs>/stream:/run/session/stream
@@ -4612,6 +4612,11 @@ run under this filter.
 - Host netns, so LAN and Tailscale clients reach R; private ranges stay
   allowed here, as §4 and §9 say. No TCP listener (`SocketBindDeny`); the
   package reaches the program over `stream.sock` only.
+- The deny list writes out the prefixes systemd's `localhost`, `link-local`
+  and `multicast` stand for: `systemd-run -p` and `systemctl set-property`
+  take those words only as the whole value, and one rule per
+  `SocketBindDeny=` (systemd 259 refuses the unit otherwise, measured
+  2026-12-08). The helper's tests hold every unit's argv to both rules.
 - `MemoryDenyWriteExecute` stays off: GStreamer's ORC and NVIDIA's
   libraries generate code.
 

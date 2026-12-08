@@ -647,7 +647,9 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
         .map(String::from),
     );
     properties.push(format!("IPAddressDeny={}", unit.deny));
-    properties.push("SocketBindDeny=ipv4:tcp ipv6:tcp".into());
+    // One rule per assignment: systemd-run refuses two in one value.
+    properties.push("SocketBindDeny=ipv4:tcp".into());
+    properties.push("SocketBindDeny=ipv6:tcp".into());
     properties.push(ALLOW_LISTED_RUN.into());
     properties.push(PRIVATE_SHM.into());
     properties.push(format!(
@@ -696,16 +698,25 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
     argv
 }
 
+/// What systemd's `localhost`, `link-local` and `multicast` stand for in
+/// `IPAddressDeny=`, as prefixes: `systemd-run -p` and `systemctl
+/// set-property` take one of those names only as the whole value, never in
+/// a list with prefixes ("Failed to parse IP address prefix").
+pub const STREAM_DENY_FIXED: [&str; 6] = [
+    "127.0.0.0/8",
+    "::1/128",
+    "169.254.0.0/16",
+    "fe80::/64",
+    "224.0.0.0/4",
+    "ff00::/8",
+];
+
 /// `IPAddressDeny=` of the stream unit: loopback, link-local and multicast
-/// by name, and each of the host's own addresses alone (`/32` or `/128`), so
-/// clients on the server's own network stay reachable (§18.7, decided
-/// 2026-12-07).
+/// ([`STREAM_DENY_FIXED`]), and each of the host's own addresses alone
+/// (`/32` or `/128`), so clients on the server's own network stay reachable
+/// (§18.7, decided 2026-12-07).
 pub fn stream_deny(hosts: &BTreeSet<IpAddr>) -> String {
-    let mut parts = vec![
-        "localhost".to_string(),
-        "link-local".to_string(),
-        "multicast".to_string(),
-    ];
+    let mut parts: Vec<String> = STREAM_DENY_FIXED.iter().map(|p| p.to_string()).collect();
     parts.extend(hosts.iter().map(|ip| match ip {
         IpAddr::V4(_) => format!("{ip}/32"),
         IpAddr::V6(_) => format!("{ip}/128"),
@@ -4486,6 +4497,44 @@ pub(crate) mod tests {
         out
     }
 
+    /// `IPAddressDeny=` as systemd 259's `systemd-run -p` and `systemctl
+    /// set-property` parse it (measured 2026-12-08): one of its names alone,
+    /// or prefixes only. A name in a list refuses the whole unit.
+    fn assert_systemd_takes_ip_list(value: &str) {
+        if ["any", "localhost", "link-local", "multicast"].contains(&value) {
+            return;
+        }
+        for item in value.split(' ') {
+            let (addr, len) = item.split_once('/').unwrap_or((item, ""));
+            let ip: IpAddr = addr
+                .parse()
+                .unwrap_or_else(|_| panic!("{item:?} in {value:?}"));
+            if !len.is_empty() {
+                let max = if ip.is_ipv4() { 32 } else { 128 };
+                assert!(
+                    len.parse::<u8>().is_ok_and(|n| n <= max),
+                    "{item:?} in {value:?}"
+                );
+            }
+        }
+    }
+
+    /// The properties `systemd-run` (systemd 259) refuses before it makes a
+    /// unit, none of them in `argv`: a name in an `IPAddressDeny=` list, two
+    /// rules in one `SocketBindDeny=`.
+    fn assert_systemd_run_takes(argv: &[String]) {
+        for pair in argv.windows(2).filter(|w| w[0] == "-p") {
+            let (key, value) = pair[1].split_once('=').unwrap();
+            match key {
+                "IPAddressDeny" | "IPAddressAllow" => assert_systemd_takes_ip_list(value),
+                "SocketBindDeny" | "SocketBindAllow" => {
+                    assert!(!value.contains(' '), "{}", pair[1])
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn the_net_unit_argv_is_fixed() {
         let pasta = netrules::pasta_args(4242).unwrap();
@@ -4571,6 +4620,7 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(argv, expected);
+        assert_systemd_run_takes(&argv);
     }
 
     fn chrome_browser() -> Browser {
@@ -4663,6 +4713,7 @@ pub(crate) mod tests {
             &["--", "/usr/local/bin/rast", "session", "browser"],
         );
         assert_eq!(argv, expected);
+        assert_systemd_run_takes(&argv);
 
         // Chromium: its own folders, and no `/opt` bind.
         let chromium = Browser {
@@ -4727,7 +4778,7 @@ pub(crate) mod tests {
         let deny = stream_deny(&hosts);
         assert_eq!(
             deny,
-            "localhost link-local multicast 192.0.2.10/32 2001:db8:1:2::10/128"
+            "127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/64 224.0.0.0/4 ff00::/8 192.0.2.10/32 2001:db8:1:2::10/128"
         );
         let nvidia = "/var/lib/rast/hardware/nvidia/595.112.07";
         let argv = stream_unit_argv(&stream_unit(
@@ -4783,8 +4834,9 @@ pub(crate) mod tests {
                 "RestrictSUIDSGID=yes",
                 "SystemCallArchitectures=native",
                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
-                "IPAddressDeny=localhost link-local multicast 192.0.2.10/32 2001:db8:1:2::10/128",
-                "SocketBindDeny=ipv4:tcp ipv6:tcp",
+                "IPAddressDeny=127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/64 224.0.0.0/4 ff00::/8 192.0.2.10/32 2001:db8:1:2::10/128",
+                "SocketBindDeny=ipv4:tcp",
+                "SocketBindDeny=ipv6:tcp",
                 "TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755",
                 "TemporaryFileSystem=/dev/shm:mode=1777,size=512M",
                 "BindReadOnlyPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/config/session.json:/run/session/session.json /run/rast-sessions/browser/s3f9a0c41d2b7e655/x11:/run/session/x11 /run/rast-sessions/browser/s3f9a0c41d2b7e655/audio:/run/session/audio",
@@ -4806,6 +4858,7 @@ pub(crate) mod tests {
             &["--", "/run/session/package/bin/rast-browser-stream"],
         );
         assert_eq!(argv, expected);
+        assert_systemd_run_takes(&argv);
 
         // Software: no node, no group, no NVIDIA folder.
         let argv = stream_unit_argv(&stream_unit(&paths, &[], None, None, &deny));
@@ -4825,26 +4878,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_systemd_run_rules_refuse_what_systemd_259_refused() {
+        // Both refused on the server ("Failed to parse ..."), 2026-12-08.
+        let refused = |argv: Vec<String>| {
+            std::panic::catch_unwind(|| assert_systemd_run_takes(&argv)).is_err()
+        };
+        assert!(refused(props(
+            &[],
+            &["IPAddressDeny=localhost link-local multicast 192.0.2.10/32"],
+            &[]
+        )));
+        assert!(refused(props(
+            &[],
+            &["SocketBindDeny=ipv4:tcp ipv6:tcp"],
+            &[]
+        )));
+        // Both taken.
+        assert!(!refused(props(
+            &[],
+            &[
+                "IPAddressDeny=localhost",
+                "IPAddressDeny=127.0.0.0/8 ::1/128 192.0.2.10/32"
+            ],
+            &[]
+        )));
+        assert!(!refused(props(
+            &[],
+            &["SocketBindDeny=ipv4:tcp", "SocketBindDeny=ipv6:tcp"],
+            &[]
+        )));
+    }
+
+    #[test]
     fn the_stream_unit_denies_each_host_address_alone() {
         // The fixture's host: its LAN, a global IPv6 /64, Docker, Tailscale.
         let host = netrules::parse_ip_addr_json(&fixture_file("ip-addr.json")).unwrap();
         let hosts = host_set(&host);
         let deny = stream_deny(&hosts);
         let parts: Vec<&str> = deny.split(' ').collect();
-        assert_eq!(&parts[..3], ["localhost", "link-local", "multicast"]);
+        let fixed = STREAM_DENY_FIXED.len();
+        assert_eq!(&parts[..fixed], STREAM_DENY_FIXED);
         // Each address of the host with a single-address prefix, never its
         // network (so clients on the LAN stay reachable).
         for h in &host {
             let single = format!("{}/{}", h.addr, if h.addr.is_ipv4() { 32 } else { 128 });
             assert!(parts.contains(&single.as_str()), "{single}");
         }
-        assert!(parts[3..]
+        assert!(parts[fixed..]
             .iter()
             .all(|p| p.ends_with("/32") || p.ends_with("/128")));
+        // The only /64 is link-local's, never the host's global network.
         assert!(
-            !deny.contains("192.0.2.0/24") && !deny.contains("/64"),
+            !deny.contains("192.0.2.0/24") && deny.matches("/64").count() == 1,
             "{deny}"
         );
+        assert_systemd_takes_ip_list(&deny);
         // The browser and net units get the sets with prefixes.
         let sets = netrules::deny_sets(&host, &[]).unwrap();
         assert!(netrules::ip_address_deny(&sets).contains("192.0.2.0/24"));
@@ -5049,6 +5137,9 @@ pub(crate) mod tests {
             log.iter().any(|l| *l == stream_argv.join(" ")),
             "{stream_argv:?}\n{log:#?}"
         );
+        for argv in [&net, &browser_argv, &stream_argv] {
+            assert_systemd_run_takes(argv);
+        }
 
         // The holder ended before the browser started; the table has it.
         assert!(fx.host.at("holder end").unwrap() < fx.host.at("/usr/bin/systemd-run --quiet --collect --unit=rast-session-s3f9a0c41d2b7e655-browser").unwrap());
@@ -5968,8 +6059,13 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             stream_line.contains("203.0.114.77/32")
-                && stream_line.contains("localhost link-local multicast")
+                && stream_line.contains(&STREAM_DENY_FIXED.join(" "))
         );
+        // Each value is one `systemctl set-property` takes.
+        for line in log.iter().filter(|l| l.contains("set-property")) {
+            let value = line.split_once("IPAddressDeny=").unwrap().1;
+            assert_systemd_takes_ip_list(value);
+        }
         // Asked again with the same list: nothing more.
         fx.host.clear_log();
         let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
