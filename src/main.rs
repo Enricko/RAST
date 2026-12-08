@@ -108,6 +108,12 @@ enum Command {
         #[command(subcommand)]
         cmd: HardwareCommand,
     },
+    /// Internal: the programs of browser sessions
+    #[command(hide = true)]
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCommand,
+    },
     /// The Terminal app: administrators' shells on this server
     Terminal {
         #[command(subcommand)]
@@ -152,6 +158,18 @@ enum TerminalCommand {
     /// Internal: the root helper run by rast-terminal.service
     #[command(hide = true)]
     Helper,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionCommand {
+    /// Internal: the browser of a session (Xvfb, PulseAudio, Chrome, the
+    /// DevTools relay); runs as the session's browser user inside its unit
+    Browser {
+        /// Skip the check for the session network's uplink (manual runs in
+        /// a namespace with no network only)
+        #[arg(long, hide = true)]
+        without_uplink: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -468,6 +486,18 @@ fn main() -> ExitCode {
     {
         return nvidia_unpack(arch, version, want);
     }
+    // The browser unit's TasksMax bounds threads, and the program is one
+    // thread of its own: no runtime, no logging setup, no configuration.
+    if let Command::Session {
+        cmd: SessionCommand::Browser { without_uplink },
+    } = &command
+    {
+        use rast::sessions::browser;
+        let options = browser::Options {
+            without_uplink: *without_uplink,
+        };
+        return ExitCode::from(browser::run(&browser::Layout::default(), &options) as u8);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(worker_threads())
@@ -643,6 +673,7 @@ async fn run(
                 | Command::Version
                 | Command::Package { .. }
                 | Command::Hardware { .. }
+                | Command::Session { .. }
                 | Command::Catalog { .. } => unreachable!(),
             }
         }
@@ -1114,6 +1145,8 @@ async fn serve(
     // Hardware: the inventory at once, test encodes through the root helper
     // shortly after (only when drivers or userspace changed).
     rast::hardware::spawn(state.clone());
+    // Browser sessions: the lease coupling and the helper's unit watch.
+    rast::sessions::service::spawn(state.sessions.clone());
     // Resource Monitor's GPU panel: its own task and cache.
     rast::monitor::gpu::spawn(state.clone());
     let app = rast::api::router(state.clone());
@@ -1141,6 +1174,8 @@ async fn serve(
     })
     .await?;
 
+    tracing::info!("shutting down; ending browser sessions");
+    state.sessions.shutdown().await;
     tracing::info!("shutting down; ending hardware leases");
     state.hardware.shutdown().await;
     tracing::info!("shutting down; stopping apps");

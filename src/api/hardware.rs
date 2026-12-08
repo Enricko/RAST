@@ -22,6 +22,7 @@ use crate::{
         leases::{EndReason, Lease},
         Rescan,
     },
+    sessions::{service::browser_text, EndReason as SessionEnd, Session, MAX_PER_SERVER},
     state::AppState,
 };
 
@@ -38,6 +39,8 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/hardware/leases", get(list_leases))
         .route("/api/hardware/leases/{lease_id}", delete(end_lease))
+        .route("/api/hardware/sessions", get(list_sessions))
+        .route("/api/hardware/sessions/{session_id}", delete(end_session))
         .route(
             "/api/hardware/devices/{key}/slots",
             put(set_slots).layer(DefaultBodyLimit::max(MAX_BODY)),
@@ -256,6 +259,23 @@ async fn end_lease(
     admin: AdminUser,
     Path(lease_id): Path<String>,
 ) -> Response {
+    // A session holds this lease: the session ends (its units stop, its
+    // lease ends with it) and the activity log names the administrator.
+    if let Some(session) = state
+        .sessions
+        .table()
+        .running()
+        .into_iter()
+        .find(|s| s.lease_id == lease_id)
+    {
+        let ended = state
+            .sessions
+            .end_session(&session.id, SessionEnd::EndedByAdmin, Some(&admin.0))
+            .await;
+        if ended.is_some() {
+            return Json(json!({ "ended": true })).into_response();
+        }
+    }
     let Some(lease) = state
         .hardware
         .leases()
@@ -277,6 +297,80 @@ async fn end_lease(
         .await;
     state.hardware.publish_leases();
     Json(json!({ "ended": true })).into_response()
+}
+
+/// One session as the administrator's list shows it.
+async fn session_row(state: &AppState, session: &Session) -> Value {
+    let app_name = state
+        .apps
+        .get(&session.app_id)
+        .map(|app| app.name.clone())
+        .unwrap_or_else(|| session.app_id.clone());
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT username, display_name FROM users WHERE id = ?")
+            .bind(session.user_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let (username, display) = row.unwrap_or_default();
+    let display = if display.is_empty() {
+        username.clone()
+    } else {
+        display
+    };
+    json!({
+        "sessionId": session.id,
+        "app": { "id": session.app_id, "name": app_name },
+        "user": { "id": session.user_id, "username": username, "displayName": display },
+        "kind": "browser",
+        "browser": browser_text(&session.browser_name, session.browser_version.as_deref()),
+        "encoder": format!("{} ({})", session.device_label, session.encoder_api),
+        "width": session.width,
+        "height": session.height,
+        "audio": session.audio,
+        "startedAt": session.started_at,
+    })
+}
+
+/// GET /api/hardware/sessions: the running browser sessions, the limits and
+/// what a start still needs.
+async fn list_sessions(State(state): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    // Read the revision first: a change after it shows in the next read.
+    let revision = state.sessions.table().revision();
+    let requirements = state.sessions.requirements(false).await;
+    let running = state.sessions.table().running();
+    let mut sessions = Vec::new();
+    for session in &running {
+        sessions.push(session_row(&state, session).await);
+    }
+    Json(json!({
+        "revision": revision,
+        "limits": { "perServer": MAX_PER_SERVER, "running": running.len() },
+        "requirements": requirements.json,
+        "sessions": sessions,
+    }))
+}
+
+/// DELETE /api/hardware/sessions/{sessionId}: the app reads
+/// `ended-by-admin`, and the activity log names the administrator.
+async fn end_session(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state
+        .sessions
+        .end_session(&session_id, SessionEnd::EndedByAdmin, Some(&admin.0))
+        .await
+    {
+        Some(_) => Json(json!({ "ended": true })).into_response(),
+        None => fail(
+            StatusCode::NOT_FOUND,
+            "unknown_session",
+            "No session has this id.",
+        ),
+    }
 }
 
 /// A JSON object of `T` (serde would also read a struct from a list).
@@ -411,10 +505,20 @@ async fn list_grants(State(state): State<AppState>, _admin: AdminUser) -> Respon
                 }));
             }
         }
+        // `null`: the manifest declares no sessions; otherwise the switch.
+        let sessions = if declares_sessions(&app) {
+            match grants::sessions_allowed(&state.db, &app.app_id, &app.package_id).await {
+                Ok(allowed) => json!(allowed),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            Value::Null
+        };
         apps.push(json!({
             "appId": app.app_id,
             "packageId": app.package_id,
             "name": app.name,
+            "sessions": sessions,
             "running": app.status().state == "running",
             "devices": mine.iter().map(|g| g.device.clone()).collect::<Vec<_>>(),
             "leases": state.hardware.leases().count_for_app(&app.app_id),
@@ -447,6 +551,9 @@ async fn set_grant(
             "No installed app package with a server has this id.",
         );
     };
+    if key == grants::SESSIONS_PERMISSION {
+        return set_sessions_grant(&state, &admin, &ip, &app, body.allowed).await;
+    }
     let audit_log = |action: &str, detail: String| {
         AuditLog::new(action)
             .actor(&admin.0)
@@ -518,6 +625,12 @@ async fn set_grant(
         .hardware
         .leases()
         .end_app_device(&app.app_id, &key, EndReason::Revoked);
+    // The sessions that held those leases end now, under the administrator's
+    // name (the sessions task would end them `revoked` under the account's).
+    state
+        .sessions
+        .end_for_leases(&ended, SessionEnd::Revoked, Some(&admin.0))
+        .await;
     if removed || !ended.is_empty() {
         let mut detail = state.hardware.device_label(&key).await;
         if !ended.is_empty() {
@@ -541,6 +654,94 @@ async fn set_grant(
     }
     Json(json!({
         "appId": app.app_id, "key": key, "allowed": false, "endedLeases": ended.len(),
+    }))
+    .into_response()
+}
+
+/// Whether the app's manifest declares `app.server.sessions`.
+fn declares_sessions(app: &crate::apphost::App) -> bool {
+    app.spec
+        .server
+        .as_ref()
+        .is_some_and(|server| server.sessions.is_some())
+}
+
+/// PUT /api/hardware/grants/{appId}/sessions: the Browser sessions switch.
+/// Allowing needs the manifest's `app.server.sessions` (409 `not_declared`);
+/// taking it back ends the app's sessions in the same request (reason
+/// `revoked`, the administrator in the activity log).
+async fn set_sessions_grant(
+    state: &AppState,
+    admin: &AdminUser,
+    ip: &ClientIp,
+    app: &crate::apphost::App,
+    allowed: bool,
+) -> Response {
+    let audit_log = |action: &str, detail: String| {
+        AuditLog::new(action)
+            .actor(&admin.0)
+            .ip(ip.as_string())
+            .object("app", app.app_id.clone())
+            .detail(detail)
+            .success()
+    };
+    let key = grants::SESSIONS_PERMISSION;
+    if allowed {
+        if !declares_sessions(app) {
+            return fail(
+                StatusCode::CONFLICT,
+                "not_declared",
+                "This app does not declare browser sessions.",
+            );
+        }
+        let had = grants::sessions_allowed(&state.db, &app.app_id, &app.package_id)
+            .await
+            .unwrap_or(false);
+        if let Err(e) =
+            grants::allow_sessions(&state.db, &app.app_id, &app.package_id, Some(admin.0.id)).await
+        {
+            return e.into_response();
+        }
+        if !had {
+            audit::record_with_events(
+                &state.db,
+                &state.events,
+                audit_log("hardware.grant", "Browser sessions".to_string()),
+            )
+            .await;
+        }
+        state.hardware.publish_grants(&app.app_id);
+        return Json(json!({
+            "appId": app.app_id, "key": key, "allowed": true, "endedSessions": 0,
+        }))
+        .into_response();
+    }
+    let removed = match grants::take_back_sessions(&state.db, &app.app_id).await {
+        Ok(removed) => removed,
+        Err(e) => return e.into_response(),
+    };
+    let ended = state
+        .sessions
+        .end_app(&app.app_id, SessionEnd::Revoked, Some(&admin.0))
+        .await;
+    if removed || ended > 0 {
+        let mut detail = "Browser sessions".to_string();
+        if ended > 0 {
+            detail.push_str(&format!(
+                "; {ended} session{} ended",
+                if ended == 1 { "" } else { "s" }
+            ));
+        }
+        audit::record_with_events(
+            &state.db,
+            &state.events,
+            audit_log("hardware.revoke", detail),
+        )
+        .await;
+        state.hardware.publish_grants(&app.app_id);
+    }
+    Json(json!({
+        "appId": app.app_id, "key": key, "allowed": false, "endedSessions": ended,
     }))
     .into_response()
 }

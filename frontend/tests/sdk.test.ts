@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SDK_MODULES } from "../src/core/sdk";
+import { SDK_MODULES, SDK_VERSION } from "../src/core/sdk";
+import { pickedFiles } from "../src/core/ui";
 import pinned from "../src/core/sdk-v1.json";
 import { allApps, findApp, permissionsSignature, setPackageApps } from "../src/apps/registry";
 
@@ -10,6 +11,18 @@ test("SDK v1 keeps every export package apps were built against", () => {
     assert.ok(module, `SDK module ${name}`);
     for (const key of exports) assert.ok(key in module, `${name}.${key} is part of SDK v1`);
   }
+});
+
+test("SDK v1 offers ui.pickFiles, additively, with the answer {path, name, size}", () => {
+  const list = (pinned as Record<string, string[]>).ui ?? [];
+  assert.ok(list.includes("pickFiles"), "sdk-v1.json lists ui.pickFiles");
+  assert.equal(typeof (SDK_MODULES.ui as Record<string, unknown>).pickFiles, "function");
+  assert.equal(SDK_VERSION, 1);
+  assert.deepEqual(
+    pickedFiles([{ path: "/Docs/a.pdf", name: "a.pdf", size: 12, mime: "application/pdf", readable: true } as never]),
+    [{ path: "/Docs/a.pdf", name: "a.pdf", size: 12 }],
+  );
+  assert.deepEqual(pickedFiles(null), [], "closing the picker gives no files");
 });
 
 test("a Package Center app takes the place of a built-in app with its id", () => {

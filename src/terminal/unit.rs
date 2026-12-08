@@ -38,6 +38,9 @@ pub fn unit_text(binary: &Path, peer_user: &str) -> String {
          # that is what it is for. Stopping it ends every open shell.\n\
          KillMode=control-group\n\
          TimeoutStopSec=10\n\
+         # Browser sessions walk big profiles by descriptor; the walks keep a\n\
+         # few descriptors per level open.\n\
+         LimitNOFILE=65536\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
@@ -163,7 +166,7 @@ fn describe_status(status: &serde_json::Value) -> String {
             .is_some_and(|v| v >= u64::from(version))
     };
     format!(
-        "on ({UNIT}, shells run as {}, {} of {} open, {}, {}, {})",
+        "on ({UNIT}, shells run as {}, {} of {} open, {}, {}, {}, {})",
         status["user"].as_str().unwrap_or("?"),
         status["sessions"],
         status["max"],
@@ -187,6 +190,11 @@ fn describe_status(status: &serde_json::Value) -> String {
             "runs app servers as their own users".to_string()
         } else {
             format!("app servers after `sudo systemctl restart {UNIT}`")
+        },
+        if serves("session", super::SESSION_VERSION) {
+            "starts browser sessions".to_string()
+        } else {
+            format!("browser sessions after `sudo systemctl restart {UNIT}`")
         }
     )
 }
@@ -203,6 +211,8 @@ mod tests {
         assert!(text.contains("Environment=RAST_TERMINAL_PEER_USER=rast\n"));
         assert!(text.contains("RuntimeDirectory=rast-terminal\n"));
         assert!(!text.contains("User="), "the helper runs as root");
+        // Browser sessions walk big profiles with a few descriptors per level.
+        assert!(text.contains("\nLimitNOFILE=65536\n"));
     }
 
     #[test]
@@ -282,7 +292,7 @@ mod tests {
         });
         let line = describe_status(&current);
         assert!(
-            line.ends_with("runs app servers as their own users)"),
+            line.contains("runs app servers as their own users,"),
             "{line}"
         );
 
@@ -295,10 +305,31 @@ mod tests {
         });
         let line = describe_status(&old);
         assert!(
-            line.ends_with("app servers after `sudo systemctl restart rast-terminal.service`)"),
+            line.contains("app servers after `sudo systemctl restart rast-terminal.service`,"),
             "{line}"
         );
         let newer = serde_json::json!({"user": "root", "apps": super::super::APPS_VERSION + 1});
         assert!(describe_status(&newer).contains("runs app servers as their own users"));
+    }
+
+    #[test]
+    fn the_status_line_says_whether_the_helper_starts_browser_sessions() {
+        // `sessions` counts open shells; the area's version is `session`.
+        let current = serde_json::json!({
+            "user": "root", "sessions": 1, "max": 8,
+            "session": super::super::SESSION_VERSION,
+        });
+        let line = describe_status(&current);
+        assert!(line.ends_with("starts browser sessions)"), "{line}");
+        let old = serde_json::json!({"user": "root", "sessions": 1, "max": 8});
+        let line = describe_status(&old);
+        assert!(
+            line.ends_with(
+                "browser sessions after `sudo systemctl restart rast-terminal.service`)"
+            ),
+            "{line}"
+        );
+        let newer = serde_json::json!({"session": super::super::SESSION_VERSION + 1});
+        assert!(describe_status(&newer).contains("starts browser sessions"));
     }
 }

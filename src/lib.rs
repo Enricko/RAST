@@ -30,6 +30,7 @@ pub mod sandbox;
 pub mod secrets;
 pub mod security;
 pub mod server;
+pub mod sessions;
 pub mod state;
 pub mod storage;
 pub mod studio;

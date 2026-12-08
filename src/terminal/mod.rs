@@ -34,6 +34,8 @@
 pub mod apps;
 pub mod files;
 pub mod helper;
+#[cfg(target_os = "linux")]
+pub mod sessions;
 pub mod unit;
 
 use std::{
@@ -174,6 +176,11 @@ pub enum Request {
     /// transient unit (`docs/PACKAGE-USERS.md`). Only the root helper serves
     /// it; its status says `apps` then.
     App { action: AppAction },
+    /// Start, stop and list browser sessions: a network namespace, three
+    /// units and the folders and users around them
+    /// (`docs/BROWSER-DESIGN.md` §18.3). Only the root helper serves it;
+    /// its status says `session` then.
+    Session { action: SessionAction },
 }
 
 /// The version of [`HardwareAction`] the root helper serves (its status'
@@ -643,6 +650,12 @@ pub enum AppAction {
         rust_log: Option<RustLog>,
         #[serde(default, skip_serializing_if = "AppEnv::is_empty")]
         env: AppEnv,
+        /// The app's manifest declares `app.server.sessions`: the unit binds
+        /// the app's `sessions/` folder (root-owned, made here) so the
+        /// package reaches each session's download and upload folders
+        /// (`docs/BROWSER-DESIGN.md` §18.5). Absent means no.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sessions: bool,
     },
     /// Stop the app's unit and remove its secret files: `{was}`.
     Stop { app: AppId },
@@ -651,6 +664,264 @@ pub enum AppAction {
     Status {},
     /// Make the app's own socket reachable by the `rast` group: `{changed}`.
     OpenSocket { app: AppId },
+}
+
+/// The version of [`SessionAction`] the root helper serves (its status'
+/// `session`; the key `sessions` already counts open shells).
+pub const SESSION_VERSION: u32 = 1;
+
+checked_string!(
+    /// A session id: `s` and 16 lowercase hex characters.
+    SessionId,
+    |v| {
+        let ok = v.len() == 17
+            && v.starts_with('s')
+            && v[1..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        ok.then_some(()).ok_or("not a session id")
+    }
+);
+checked_string!(
+    /// A browser locale: `ll`, `lll` or `ll-CC`.
+    Locale,
+    |v| crate::sessions::chrome::valid_locale(v)
+        .then_some(())
+        .ok_or("not a locale")
+);
+checked_string!(
+    /// An IANA time zone name as a path below the zoneinfo folder: parts of
+    /// `A-Za-z0-9_+-` (the first of a part a letter or digit), at most 64
+    /// characters, no `.`, no empty part.
+    Timezone,
+    |v| {
+        let part = |p: &str| {
+            !p.is_empty()
+                && p.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        };
+        let ok = v.len() <= 64 && v.split('/').all(part);
+        ok.then_some(()).ok_or("not a time zone name")
+    }
+);
+checked_string!(
+    /// An encoder's device: the PCI address of a GPU or `cpu`.
+    EncoderDevice,
+    |v| {
+        let ok = v == "cpu"
+            || (!v.starts_with("video") && crate::hardware::grants::valid_device_key(v));
+        ok.then_some(()).ok_or("not a PCI address or cpu")
+    }
+);
+
+impl std::fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SessionId({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for Locale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Locale({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for Timezone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Timezone({:?})", self.0)
+    }
+}
+impl std::fmt::Debug for EncoderDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EncoderDevice({:?})", self.0)
+    }
+}
+
+/// An account id: 1 to 2^31 - 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct AccountId(u32);
+
+impl AccountId {
+    pub fn new(value: u32) -> Result<Self, String> {
+        if (1..=i32::MAX as u32).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err("account ids are 1 to 2147483647".into())
+        }
+    }
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for AccountId {
+    type Error = String;
+    fn try_from(value: u32) -> Result<Self, String> {
+        Self::new(value)
+    }
+}
+
+impl From<AccountId> for u32 {
+    fn from(value: AccountId) -> u32 {
+        value.0
+    }
+}
+
+/// An account's creation stamp in milliseconds: at most 14 digits (it ends
+/// up in a user's marker comment and in a profile's owner marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct UserStamp(u64);
+
+impl UserStamp {
+    /// The largest stamp: 14 digits.
+    pub const MAX: u64 = 99_999_999_999_999;
+
+    pub fn new(value: u64) -> Result<Self, String> {
+        if value <= Self::MAX {
+            Ok(Self(value))
+        } else {
+            Err("the account's stamp has at most 14 digits".into())
+        }
+    }
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for UserStamp {
+    type Error = String;
+    fn try_from(value: u64) -> Result<Self, String> {
+        Self::new(value)
+    }
+}
+
+impl From<UserStamp> for u64 {
+    fn from(value: UserStamp) -> u64 {
+        value.0
+    }
+}
+
+/// Chrome's device scale factor: exactly 1, 1.25, 1.5 or 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct SessionScale(crate::sessions::chrome::Scale);
+
+impl SessionScale {
+    pub fn get(self) -> crate::sessions::chrome::Scale {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for SessionScale {
+    type Error = String;
+    fn try_from(value: f64) -> Result<Self, String> {
+        crate::sessions::chrome::Scale::from_f64(value)
+            .map(Self)
+            .ok_or_else(|| "the scale is 1, 1.25, 1.5 or 2".to_string())
+    }
+}
+
+impl From<SessionScale> for f64 {
+    fn from(value: SessionScale) -> f64 {
+        value.0.as_f64()
+    }
+}
+
+/// What a session runs (`browser` is the only kind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    Browser,
+}
+
+/// How the stream program encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderApi {
+    Nvenc,
+    Vaapi,
+    Software,
+}
+
+/// The H.264 encoder element: one of a fixed list, never free text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderElement {
+    #[serde(rename = "nvh264enc")]
+    Nvh264enc,
+    #[serde(rename = "vah264enc")]
+    Vah264enc,
+    #[serde(rename = "x264enc")]
+    X264enc,
+    #[serde(rename = "openh264enc")]
+    Openh264enc,
+}
+
+impl EncoderApi {
+    /// Whether `element` belongs to this API.
+    pub fn allows(self, element: EncoderElement) -> bool {
+        matches!(
+            (self, element),
+            (Self::Nvenc, EncoderElement::Nvh264enc)
+                | (Self::Vaapi, EncoderElement::Vah264enc)
+                | (
+                    Self::Software,
+                    EncoderElement::X264enc | EncoderElement::Openh264enc
+                )
+        )
+    }
+}
+
+/// The leased encoder a session's stream unit gets, named by the lease's
+/// device key; the helper finds the device nodes in its own read of the
+/// machine and never takes a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEncoder {
+    pub device: EncoderDevice,
+    pub api: EncoderApi,
+    pub element: EncoderElement,
+}
+
+/// What [`Request::Session`] does. Every field is checked when the request
+/// is read (the checked types above); ranges, the version folder and the
+/// pairing of encoder fields are checked again by the helper before
+/// anything is made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SessionAction {
+    /// Start a session's three units: `{started, browserUid, streamUid,
+    /// audio, browser: {name, version}}`. A refusal leaves nothing behind.
+    Start {
+        app: AppId,
+        package: PackageId,
+        version: VersionText,
+        session: SessionId,
+        user: AccountId,
+        /// The account's `created_at` (milliseconds): the browser user's
+        /// marker comment and the profile's owner marker carry it, so a
+        /// deleted account's user and profile never serve a new account that
+        /// got the same id.
+        #[serde(rename = "userStamp")]
+        user_stamp: UserStamp,
+        kind: SessionKind,
+        width: u32,
+        height: u32,
+        scale: SessionScale,
+        audio: bool,
+        locale: Locale,
+        timezone: Timezone,
+        /// The stream program, relative to the package's version folder.
+        stream: Executable,
+        encoder: SessionEncoder,
+    },
+    /// Stop a session's units, delete its network namespace and its two
+    /// folders; the profile and the users stay: `{stopped}`.
+    Stop { app: AppId, session: SessionId },
+    /// Every session's units, the browser program's end reason, whether the
+    /// host's addresses changed, the requirements and the nftables version.
+    /// An empty struct variant: see [`HardwareAction::Probe`].
+    Status {},
 }
 
 /// The version of [`FileAction`] the root helper serves (its status' `files`).
@@ -926,6 +1197,13 @@ impl TerminalClient {
                 crate::hardware::probe::BUDGET + Duration::from_secs(20),
                 MAX_HARDWARE_LINE,
             ),
+            // Three units, the tap and two sockets (up to 70 s of waits);
+            // the status asks a few tools.
+            Request::Session { action } => match action {
+                SessionAction::Start { .. } => (Duration::from_secs(100), MAX_LINE),
+                SessionAction::Stop { .. } => (Duration::from_secs(90), MAX_LINE),
+                SessionAction::Status {} => (Duration::from_secs(30), MAX_LINE),
+            },
             // Chowning a whole data folder takes its time; starting a unit
             // waits for `systemd-run`; the rest is quick.
             Request::App { action } => match action {
@@ -1036,6 +1314,12 @@ impl TerminalClient {
     /// older helper refuses; check `status`' `apps` first.
     pub async fn app(&self, action: AppAction) -> Result<Value, TerminalError> {
         Ok(self.request(&Request::App { action }).await?.0)
+    }
+
+    /// Do `action` for browser sessions (see [`Request::Session`]). An older
+    /// helper refuses; check `status`' `session` first.
+    pub async fn browser_session(&self, action: SessionAction) -> Result<Value, TerminalError> {
+        Ok(self.request(&Request::Session { action }).await?.0)
     }
 
     /// Read `length` bytes of a server file from `offset`: its `{size,
@@ -1725,6 +2009,150 @@ mod tests {
         // The helper's version gap: 4 serves it, the probe's skip list was 3.
         assert_eq!(HARDWARE_VERSION, HARDWARE_NVIDIA_SINCE);
         const { assert!(HARDWARE_NVIDIA_SINCE > HARDWARE_PROBE_SKIP_SINCE) };
+    }
+
+    fn session_start(patch: impl Fn(&str) -> String) -> String {
+        patch(
+            r#"{"op":"session","action":{"do":"start","app":"browser","package":"rast-browser","version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"userStamp":1780000000000,"kind":"browser","width":1920,"height":1080,"scale":1.25,"audio":true,"locale":"en-US","timezone":"Europe/Berlin","stream":"bin/rast-browser-stream","encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}}}"#,
+        )
+    }
+
+    #[test]
+    fn session_requests_are_strict() {
+        let good: Request = serde_json::from_str(&session_start(str::to_string)).unwrap();
+        let Request::Session {
+            action:
+                SessionAction::Start {
+                    app,
+                    session,
+                    user,
+                    scale,
+                    encoder,
+                    stream,
+                    ..
+                },
+        } = &good
+        else {
+            panic!("{good:?}");
+        };
+        assert_eq!(
+            (app.as_str(), session.as_str(), user.get(), stream.as_str()),
+            ("browser", "s3f9a0c41d2b7e655", 7, "bin/rast-browser-stream")
+        );
+        assert_eq!(f64::from(*scale), 1.25);
+        assert!(matches!(
+            &good,
+            Request::Session {
+                action: SessionAction::Start { user_stamp, .. }
+            } if user_stamp.get() == 1_780_000_000_000
+        ));
+        assert_eq!(
+            (encoder.device.as_str(), encoder.api, encoder.element),
+            ("0000:01:00.0", EncoderApi::Nvenc, EncoderElement::Nvh264enc)
+        );
+        // It round-trips, and the scale stays a plain number.
+        let text = serde_json::to_string(&good).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), good);
+        assert!(text.contains(r#""scale":1.25"#), "{text}");
+        for other in [
+            r#"{"op":"session","action":{"do":"stop","app":"browser","session":"s3f9a0c41d2b7e655"}}"#,
+            r#"{"op":"session","action":{"do":"status"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(other).is_ok(), "{other}");
+        }
+        let swaps: [(&str, &str); 25] = [
+            // Ids and names that are no ids.
+            (
+                r#""session":"s3f9a0c41d2b7e655""#,
+                r#""session":"s3f9a0c41d2b7e65""#,
+            ),
+            (
+                r#""session":"s3f9a0c41d2b7e655""#,
+                r#""session":"S3F9A0C41D2B7E655""#,
+            ),
+            (
+                r#""session":"s3f9a0c41d2b7e655""#,
+                r#""session":"../etc/passwd""#,
+            ),
+            (r#""app":"browser""#, r#""app":"../browser""#),
+            (r#""user":7"#, r#""user":0"#),
+            (r#""user":7"#, r#""user":2147483648"#),
+            (r#""user":7"#, r#""user":-1"#),
+            (r#""userStamp":1780000000000"#, r#""userStamp":-1"#),
+            (
+                r#""userStamp":1780000000000"#,
+                r#""userStamp":100000000000000"#,
+            ),
+            (r#""userStamp":1780000000000"#, r#""userStamp":"17800""#),
+            (r#""kind":"browser""#, r#""kind":"terminal""#),
+            // The scale is one of four.
+            (r#""scale":1.25"#, r#""scale":3"#),
+            (r#""scale":1.25"#, r#""scale":"1.25""#),
+            (r#""locale":"en-US""#, r#""locale":"en_US""#),
+            (r#""locale":"en-US""#, r#""locale":"--kiosk""#),
+            // A zone is a name, not a path.
+            (
+                r#""timezone":"Europe/Berlin""#,
+                r#""timezone":"../Europe/Berlin""#,
+            ),
+            (
+                r#""timezone":"Europe/Berlin""#,
+                r#""timezone":"/etc/passwd""#,
+            ),
+            (
+                r#""timezone":"Europe/Berlin""#,
+                r#""timezone":"Europe Berlin""#,
+            ),
+            (
+                r#""timezone":"Europe/Berlin""#,
+                r#""timezone":"Europe/Berlin;rm""#,
+            ),
+            // The stream program is a safe relative path.
+            (
+                r#""stream":"bin/rast-browser-stream""#,
+                r#""stream":"/bin/sh""#,
+            ),
+            (
+                r#""stream":"bin/rast-browser-stream""#,
+                r#""stream":"bin/../../sh""#,
+            ),
+            // The encoder: a PCI address or cpu, an API and an element of the list.
+            (r#""device":"0000:01:00.0""#, r#""device":"/dev/nvidia0""#),
+            (r#""device":"0000:01:00.0""#, r#""device":"video11""#),
+            (r#""api":"nvenc""#, r#""api":"cuda""#),
+            (
+                r#""element":"nvh264enc""#,
+                r#""element":"x264enc ! fdsink""#,
+            ),
+        ];
+        for (from, to) in swaps {
+            let line = session_start(|s| s.replace(from, to));
+            assert_ne!(line, session_start(str::to_string), "{from}");
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{to}");
+        }
+        // Unknown fields anywhere and missing ones.
+        for line in [
+            session_start(|s| s.replace(r#""audio":true"#, r#""audio":true,"flags":"--no-sandbox""#)),
+            session_start(|s| {
+                s.replace(
+                    r#""element":"nvh264enc""#,
+                    r#""element":"nvh264enc","node":"/dev/nvidia0""#,
+                )
+            }),
+            session_start(|s| s.replace(r#""audio":true,"#, "")),
+            session_start(|s| s.replace(r#""userStamp":1780000000000,"#, "")),
+            session_start(|s| s.replace(r#""encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}"#, r#""encoder":{"api":"nvenc"}"#)),
+            r#"{"op":"session","action":{"do":"stop","app":"browser","session":"s3f9a0c41d2b7e655","force":true}}"#.to_string(),
+            r#"{"op":"session","action":{"do":"status","app":"browser"}}"#.to_string(),
+            r#"{"op":"session","action":{"do":"restart"}}"#.to_string(),
+            r#"{"op":"session","action":"start"}"#.to_string(),
+            r#"{"op":"session"}"#.to_string(),
+        ] {
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{line}");
+        }
+        // An encoder device may be the CPU.
+        assert!(EncoderDevice::new("cpu").is_ok());
+        assert_eq!(SESSION_VERSION, 1);
     }
 
     #[test]

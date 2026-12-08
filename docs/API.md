@@ -295,6 +295,9 @@ accounts get 403. Serial numbers and GPU UUIDs are never read.
 | PUT | `/api/hardware/devices/{key}/slots` | CSRF token required; `{slots: 0-32}` or `{slots: null}` (the default); answers the device as `GET /api/hardware/leases` shows it. Running leases stay; new ones wait for room. 400 `bad_request`, 404 `unknown_device` (audited `hardware.slots`) |
 | GET | `/api/hardware/grants` | the devices and the app packages with a server program, and which device each app may use (below) |
 | PUT | `/api/hardware/grants/{appId}/{key}` | CSRF token required; `{allowed: true\|false}`; answers `{appId, key, allowed, endedLeases}`. Taking a grant back ends the app's leases on that device in the same request. 400 `bad_request`, 404 `unknown_app`, 404 `unknown_device` (only with `allowed: true`); audited `hardware.grant` and `hardware.revoke` |
+| GET | `/api/hardware/sessions` | the running browser sessions, the limits and what a start still needs (below) |
+| DELETE | `/api/hardware/sessions/{sessionId}` | CSRF token required; ends a session and its lease: `{ended: true}`, or 404 `unknown_session`. The app reads the reason `ended-by-admin`; audited `hardware.session.end` under the administrator's name |
+| PUT | `/api/hardware/grants/{appId}/sessions` | CSRF token required; `{allowed: true\|false}`; the Browser sessions switch. Answers `{appId, key: "sessions", allowed, endedSessions}`. Taking it back ends the app's sessions in the same request. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.sessions`); audited `hardware.grant` and `hardware.revoke` |
 
 Response (camelCase; trimmed):
 
@@ -383,6 +386,20 @@ Response (camelCase; trimmed):
 | `needs`, `labels` | the ids and plain names of every need the package covers |
 | `fixes` | the `video[]` rows the package fixes: `[{"device", "pciAddress", "api", "codec", "direction"}]` |
 | `installing`, `jobId` | follow a running install (the page reads `hardware.changed` and the job) |
+| `for` | `video` for an entry some video row or the GStreamer tools name; `sessions` for an entry only Browser sessions need (shown under that part of the page) |
+| `manual` | `{name, url}`, only on an entry whose need has a project page: Ubuntu's Chromium is a snap, so its entry has `package`, `manager` and `source` set to `null` and links Google Chrome |
+
+  While an installed app declares `app.server.sessions`, `install[]` also lists
+  the Browser session needs that the session requirements (`GET /api/hardware/sessions`
+  `requirements`) call missing: `pasta`, `nftables`, `xvfb`, `pulseaudio`,
+  `chromium` and `gst-base`. They resolve through the same per-distribution
+  tables and repository checks as the video needs (a repository that is off
+  shows its `repository` line and answers `repository_off`), and a package a
+  video row already names stays one entry with every need in `needs`. Without
+  such an app none of them show. `POST /api/hardware/install` takes a session
+  package only while it is in the current `install[]` (an entry with a `manual`
+  page and no package answers `not_suggested`); when the job succeeds the
+  session requirements are read again, so the row leaves with the Rescan.
 
   The install runs the manager in its own unit `rast-component-hw-<package>`
   (the root helper, as for server components). It simulates first and refuses
@@ -477,14 +494,58 @@ runs.
                "label": "UHD Graphics 630", "present": true},
               {"key": "cpu", "id": "cpu", "kind": "cpu", "label": "CPU · 6 cores", "present": true}],
   "apps": [{"appId": "browser", "packageId": "rast-browser", "name": "RAST Browser",
-            "running": true, "devices": ["0000:00:02.0", "cpu"], "leases": 1}]
+            "running": true, "devices": ["0000:00:02.0", "cpu"], "leases": 1,
+            "sessions": false}]
 }
 ```
 
 Grants are per app package and device, none by default (the CPU needs one
 too). They are removed with the package: when it is uninstalled, or when its
 last version is removed. A grant for a device that left stays listed with
-`present: false`.
+`present: false`. `sessions` is the Browser sessions switch: `null` when the
+app's manifest declares no `app.server.sessions`, otherwise `false` (the
+default) or `true`. `PUT /api/hardware/grants/{appId}/sessions` sets it; it
+goes with the package like the device grants.
+
+`GET /api/hardware/sessions` (camelCase; trimmed):
+
+```json
+{
+  "revision": 12,
+  "limits": {"perServer": 4, "running": 1},
+  "requirements": {"ready": true, "helper": "ok",
+                   "browser": {"state": "ok", "name": "Google Chrome", "version": "158.0.8127.36"},
+                   "network": {"state": "ok"}, "display": {"state": "ok"},
+                   "media": {"state": "ok"}, "audio": {"state": "ok"}},
+  "sessions": [{"sessionId": "s3f9a0c41d2b7e655",
+                "app": {"id": "browser", "name": "RAST Browser"},
+                "user": {"id": 7, "username": "maya", "displayName": "Maya"},
+                "kind": "browser", "browser": "Google Chrome 158",
+                "encoder": "NVIDIA GPU (nvenc)", "width": 1920, "height": 1080,
+                "audio": true, "startedAt": 1796529600000}]
+}
+```
+
+- A session is a browser that RAST runs for one account of one app package
+  that an administrator allowed (`sessions` above). Sessions live in memory;
+  a RAST restart ends them with the apps' servers. The list holds no URL, page
+  title or address.
+- `requirements` is what a start needs: `helper` is `ok`, `old` or `off`;
+  `browser`, `network`, `display`, `media` and `audio` are `{state: "ok"}` or
+  `{state: "missing", need?, message}`. `ready` is true when everything but
+  `audio` is `ok`; without PulseAudio sessions start without sound. The
+  missing parts also appear as Install rows (`for: sessions`) in `install[]` of
+  `GET /api/hardware` while an installed app declares sessions.
+- `limits.perServer` is 4 (a constant); one account has one session per app.
+- A session ends with reason `exited` and a detail: `sandbox`, `uplink`,
+  `display`, `crashed`, `profile-changed` (the mounted profile was not the
+  folder the helper checked), `addresses` (the rules for the server's
+  addresses were not applied), `disk` (downloads over 4 GiB, the profile over
+  8 GiB, or the data disk nearly full) or `helper` (the root helper did not
+  answer three status calls in a row, so its checks could not run).
+- `requirements.users` is `{state: "missing", message}` while fewer than 100
+  system user ids are free for a new browser user (a start then refuses with
+  `no_system_uids`); it is not part of `ready`.
 
 Activity log actions: `hardware.rescan` (with the devices skipped),
 `hardware.grant` and `hardware.revoke` (the app; a revoke also records
@@ -493,7 +554,16 @@ device key, "UHD Graphics 630: 4 → 1"), `hardware.lease.start` and
 `hardware.lease.end` (filed under the account the work is for; a refusal is
 `hardware.lease.start` with result `failure` and its code, at most once per
 app, account and code per minute; an end records its reason, and `rast-stopped`
-for leases open when RAST stops). Entries carry no URL, message or page title.
+for leases open when RAST stops), `hardware.session.start` and
+`hardware.session.end` (filed under the account the session is for; start
+reads "Google Chrome 158 · 1920×1080 · NVIDIA GPU (nvenc) · sound on", end
+reads "stopped after 42 min", "exited (sandbox)" or the like; an administrator
+who ends a session, or takes the grant back, is the actor of the end; a refused
+start is `hardware.session.start` with result `failure` and its code, at most
+once per app, account and code per minute). The grant of `sessions` is
+`hardware.grant` with the detail "Browser sessions", and its revoke
+`hardware.revoke` with "Browser sessions" and, when it ended sessions, "; 1
+session ended". Entries carry no URL, message or page title.
 
 Live updates: the `hardware.changed` event (administrators only) with
 `{scanning}` fires when a scan starts and when it ends. Read
@@ -501,6 +571,10 @@ Live updates: the `hardware.changed` event (administrators only) with
 used}`, at most one per second) fires when a lease starts or ends or slots
 change; `hardware.grants` (`{appId}`) when a grant changes or a package with
 grants is removed. Read `GET /api/hardware/leases` or `/grants` again.
+`hardware.sessions` (`{revision, running}`, administrators only, at most one
+per second) fires when a browser session starts or ends; read `GET
+/api/hardware/sessions` again. A `sessions` grant change fires
+`hardware.grants`.
 
 ## RAST AI (app id `agent`)
 
@@ -943,7 +1017,7 @@ Event kinds include `monitor`, `file.changed`, `file.quota`, `files.resync`,
 `job.*`, `app.changed`, `app.logs`, `docker.changed`, `backup.changed`,
 `audit.created`, `user.changed`, `settings.changed`, `appearance.changed`,
 `package.changed`, `package.catalog`, `hardware.changed`, `hardware.leases`,
-`hardware.grants`, `terminal.changed`, `ai.delta`, `ai.message`,
+`hardware.grants`, `hardware.sessions`, `terminal.changed`, `ai.delta`, `ai.message`,
 `ai.conversation`, `ai.config`.
 
 ## Conventions for implementers

@@ -45,6 +45,8 @@ pub struct AppState {
     pub desk: Arc<crate::api::desktop_requests::Desk>,
     /// The server's hardware and the codecs its devices confirmed.
     pub hardware: Arc<crate::hardware::Hardware>,
+    /// The browser sessions apps start through the root helper.
+    pub sessions: Arc<crate::sessions::service::Sessions>,
 }
 
 impl AppState {
@@ -104,6 +106,14 @@ impl AppState {
         hardware.attach_sampler(monitor.gpu(), config.monitor_interval_secs);
         hardware.set_data_dir(config.data_dir.clone());
         packages.attach_hardware(hardware.clone());
+        let apps = crate::apphost::AppHost::new();
+        hardware.attach_apps(&apps);
+        let sessions = crate::sessions::service::Sessions::new(
+            db.clone(),
+            events.clone(),
+            hardware.clone(),
+            config.data_dir.clone(),
+        );
         let state = Self {
             config,
             db,
@@ -114,7 +124,7 @@ impl AppState {
             storage,
             docker,
             packages,
-            apps: crate::apphost::AppHost::new(),
+            apps,
             studio: crate::studio::StudioManager::new(),
             started_at: now_ms(),
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
@@ -122,6 +132,7 @@ impl AppState {
             mail: crate::mail::Runtime::default(),
             desk: Arc::default(),
             hardware,
+            sessions,
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);

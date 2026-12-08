@@ -363,6 +363,176 @@ rast-terminal.service`". Until the helper serves `apps`, app servers stay
 stopped. Only the root helper serves the op; the Docker worker's sandbox
 helper refuses it. A restart of the helper leaves the app units running.
 
+## Browser sessions
+
+The root helper starts and stops browser sessions for app packages that
+declare `app.server.sessions` ([APP-PACKAGES.md](APP-PACKAGES.md), host API
+13). RAST sends a `session` request, one JSON line each way, with one of three
+actions. Only the root helper serves it; the Docker worker's sandbox helper
+refuses it. Status shows `"session": 1` (`"sessions"` still counts open
+shells).
+
+```
+{"op":"session","action":{"do":"start","app":"browser","package":"rast-browser",
+ "version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,
+ "userStamp":1780000000000,"kind":"browser",
+ "width":1920,"height":1080,"scale":1,"audio":true,"locale":"en-US",
+ "timezone":"Europe/Berlin","stream":"bin/rast-browser-stream",
+ "encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}}}
+{"op":"session","action":{"do":"stop","app":"browser","session":"s3f9a0c41d2b7e655"}}
+{"op":"session","action":{"do":"status"}}
+```
+
+RAST sends values it checked or computed, never a package's text. Every field
+is checked when the request is read, with no unknown field, and the helper
+checks ranges, the package's version folder (the one the app's server unit
+runs), the stream program (a regular file in that folder, owned by `rast` or
+root, closed to writes by group and others), the locale, the time zone (a
+regular file below `/usr/share/zoneinfo`, no link) and the encoder, and finds
+the browser, the tools and the device nodes itself from its own reads. The
+encoder `device` is a key from the helper's own read of `/sys` (a GPU's PCI
+address) or `cpu`; `api` and `element` are `nvenc`/`nvh264enc`,
+`vaapi`/`vah264enc` or `software`/`x264enc` or `openh264enc`.
+
+`start` answers `{started: true, browserUid, streamUid, audio, browser:
+{name, version}}`. Each step is undone in reverse when a later one fails, so
+a refusal leaves no unit, namespace, folder or file behind. The helper never
+runs a shell, and nothing from a request is a path, a flag or a URL; no log
+line names a page.
+
+| Refusal `code` | When |
+| --- | --- |
+| `unsupported` | a helper older than `session` 1 |
+| `bad_request`, `bad_device` | a field failed its check; the device key names no node the helper found |
+| `exists` | a unit, namespace or folder of that session exists |
+| `session_exists`, `too_many_sessions`, `busy`, `low_memory` | the helper's own limits: 1 session per account and app, 4 on the server (or every stream slot of the app taken), 2 starts at once, less than 3 GiB available |
+| `no_browser`, `no_pasta`, `no_xvfb`, `no_nft`, `no_ip`, `no_pulseaudio` | a requirement is missing (`no_pulseaudio` only turns the sound off) |
+| `user_conflict` | a user of the name exists without RAST's marker comment or with another account's `userStamp`; a profile whose token does not match its marker |
+| `profile_owner` | the profile is a link, has another owner or mode, or a new one was not empty; the marker file is odd |
+| `profile_unmarked` | the profile exists without its `profile.owner` marker; the message says how an administrator clears it |
+| `addresses` | the server's address list or route list is empty, odd or too long (`IPAddressDeny=` over 64 KiB) |
+| `no_system_uids` | a new browser user is needed and fewer than 100 system uids are free |
+| `disk` | at a start: the data disk has less free than max(2 GiB, 2 %), or the account's profile is over 8 GiB or too big to measure |
+| `timeout` | the start passed its 80 second deadline and was undone |
+| `cancelled` | a `stop` of the session arrived while its start ran; the start undid itself |
+| `netns_failed`, `nft_failed`, `nft_mismatch` | the namespace, the ruleset, or its read-back |
+| `uplink_failed` | pasta gave the namespace no address within 5 seconds |
+| `unit_failed` | a unit failed to start, or its socket was missing at its deadline (20 seconds for the browser's, 10 for the stream's) |
+
+**Users.** The helper creates or adopts them like the `rast-app-<id>` users
+(own group, `nologin`, no home, a marker comment) and keeps them after a
+session, since the browser user owns the profile: `rast-ses-<app>-u<account
+id>` for each account's browser, `rast-ses-<app>-s<n>` for each of 4 stream
+slots of an app, and `rast-ses-net` for pasta (long app ids get `rast-ses-`
+and 12 hex characters). A name taken by a user without the marker is
+`user_conflict`.
+
+**Three units.** Transient units, started with `systemd-run` from fixed
+templates, each bound to the app's server unit (`rast-app-<app>.service`), so
+they stop when it does. None restarts.
+
+| Unit | Runs | As | Limits |
+| --- | --- | --- | --- |
+| `rast-session-<id>-net` | pasta, the uplink | root until pasta drops to `rast-ses-net` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
+| `rast-session-<id>-browser` | RAST's own `rast session browser`: Xvfb, PulseAudio, Chrome, the DevTools relay | the account's browser user | `MemoryHigh=1536M`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
+| `rast-session-<id>-stream` | the package's stream program | a stream slot user | `MemoryHigh=1536M`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
+
+The browser unit joins the session's network namespace, without capabilities,
+with `NoNewPrivileges`, a read-only system, private `/tmp`, `/dev` and IPC,
+`ProtectProc=invisible`, an allow-listed `/run` (a fresh tmpfs with only the
+session's folders), `IPAddressDeny` set to the deny list, and RAST's data,
+storage, `/etc/rast`, `/etc/cloudflared`, `/etc/ssh`, `/etc/netplan`,
+`/etc/NetworkManager` and `/etc/wireguard` out of sight. It runs RAST's own
+binary (checked as for the probe), so Chrome's flags, its managed policy, Xvfb,
+PulseAudio and the relay are RAST code that no package chooses. The stream unit
+stays in the server's own network namespace, so clients on the server's
+networks reach it: loopback, link-local, multicast and each of the server's own
+addresses (alone, `/32` or `/128`) are denied, and it listens on no TCP port. It
+sees only the leased encoder's device nodes (`SupplementaryGroups` for a
+GPU's group), the session's settings, the X socket and the sound FIFO read
+only, its own `stream/` folder, and the package's version folder read only.
+
+**Folders.** Under `/run/rast-sessions/<app>/<session>` (a tmpfs, 0711,
+the app folder 0750 for the package's group) the helper makes `config/`
+(0755, root: `session.json`, the browser policy, `resolv.conf` and `hosts`),
+`x11/` and `audio/` (browser user, stream group, 2750), `cdp/` (browser user,
+the package's group, 2750: only the DevTools relay's socket `cdp.sock`, which
+only the package's user can open), `stream/` (stream user, the package's group,
+2750: the stream program's `stream.sock`) and `private/` (browser user, 0700:
+the sound server's socket and the browser program's end reason). On disk,
+`<data_dir>/apps/<app>/sessions/<session>/` (0711) holds `downloads/` (browser
+user, the package's group, 2770), `uploads/` (the package's user, the
+browser's group, 2750; the browser reads it only) and `cache/` (browser user,
+0700: Chrome's disk cache, 256 MiB, on disk and not in the profile, gone with
+the session). The profile is
+`<data_dir>/apps/<app>/data/accounts/<account id>/profile` (0700, the browser
+user's). The helper walks to it with `O_NOFOLLOW`, creates it empty with
+`mkdirat` and `fchown` on the opened descriptor, and refuses one with another
+owner or mode. Beside it the root-owned `profile.owner` holds
+`<creation stamp of the account> <token>`: a random 128-bit token, also set as
+the `trusted.rast.owner` extended attribute of the profile folder (only root
+reads it; `cp -a` and `rsync -aX` keep it, so it survives a reboot and a
+restore). A start reads the attribute by descriptor and refuses a profile
+whose token differs (`user_conflict`). On a file system without trusted
+attributes the marker holds `ino:<inode>` and the inode is compared instead.
+The folders the unit mounts are the ones the helper checked: their device and
+inode numbers go into `session.json`, and the browser program ends the session
+with the end reason `profile-changed` when the mounted profile or cache is
+another folder. `stop` stops the stream, browser and net units in that order,
+deletes the namespace and both session folders, and keeps the profile and the
+users: `{stopped: true}`.
+
+**Network rules.** The browser unit's namespace is `rast-<session>` (`ip netns
+add`). The helper reads the server's addresses (`ip -j addr`) and builds the
+deny list: loopback, "this network", private ranges (10/8, 172.16/12,
+192.168/16), carrier-grade NAT (100.64/10), link-local (169.254/16, which holds
+the cloud metadata address), multicast and broadcast, and for IPv6 loopback,
+unique-local, link-local, multicast and the IPv4-mapped, NAT64 and 6to4
+prefixes, plus every address the server has with its on-link prefix (IPv4
+from /16 to /32, IPv6 from /48 to /128; a shorter prefix counts as the address
+alone). An empty, odd or oversized (over 1,024) address list refuses the start
+(`addresses`). Inside the namespace the helper loads an nftables table
+`inet rast` (`ip daddr` and `ip6 daddr` in the deny sets are rejected,
+`output` accepts the rest; `input` drops everything except replies and IPv6
+neighbour and router messages), reads it back with `nft -j list table inet
+rast` and compares it with what it loaded; any difference refuses the start
+(`nft_mismatch`, fail closed). The same list is `IPAddressDeny=` on the browser
+unit and the net unit. The browser's `resolv.conf` names public resolvers
+(Cloudflare's and Quad9's, IPv4 and IPv6; no search domain, no stub, no LAN
+name) and its `hosts` holds `localhost`. The uplink is pasta (package `passt`)
+in the net unit: it joins the namespace through a holder process the helper
+keeps in it until the tap has an address (waiting up to 5 seconds), copies the
+server's addresses and routes in, forwards no port in either direction, maps
+neither the host's loopback nor the guest address, answers no DHCP, router
+advertisement or DNS request, and drops to `rast-ses-net`. `status` also tells
+whether the server's addresses changed since a start; the helper then adds the
+new addresses to that session's sets and never takes any out.
+
+`status` answers each session's three units (`active`, `inactive` or
+`failed`), the end reason the browser program left (`sandbox`, `uplink`,
+`display`, `crashed` or `profile-changed`), `addressesApplied`,
+`downloadsBytes`, `profileBytes`, `usageTruncated` and `usageStale` (the
+folders are measured on a thread of their own; a call that takes longer than
+its 3 second budget answers with the last numbers and `usageStale: true`),
+`unrecorded` (loaded `rast-session-*` units no record holds, which RAST stops
+by name), `leftovers` (session folders a removal could not finish), the data
+disk's free and total bytes, and the requirements (the browser
+and its version, pasta, Xvfb, nftables, iproute2, PulseAudio and the nftables
+version the read-back was checked against). RAST asks at start and every 10
+seconds while sessions run.
+
+**Sweep.** No session of an earlier helper can be managed after a restart, so
+when the helper starts it stops every `rast-session-*` unit, deletes every
+`rast-<session>` namespace and removes every session folder, in `/run` and on
+disk. Profiles and users stay.
+
+**Restart.** Updating RAST does not restart the helper. A helper started
+before `session` 1 refuses the action with `unsupported`, `GET /v1/sessions`
+shows `helper: "old"`, and `rast terminal status` and `rast doctor` say
+"starts browser sessions" once the helper serves `session`, and "browser
+sessions after `sudo systemctl restart rast-terminal.service`" before. The
+restart ends every open root shell, and sweeps sessions that run.
+
 ## Server folders in File Station
 
 The root helper also serves File Station's **Server** location: the server's

@@ -5,7 +5,7 @@
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
-//! 11 those marked *11*, 12 those marked *12*):
+//! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -36,6 +36,10 @@
 //! | POST | `/v1/files/bytes` | *2* `{userId, path}` → the file's bytes (`application/octet-stream`, at most 64 MiB; 413 past that) |
 //! | PUT | `/v1/files/bytes?userId=&path=` | *2* the file's new bytes (at most 64 MiB) → `{entry, existed}`, as `/v1/files/write` |
 //! | GET, POST, DELETE | `/v1/users/{id}/webstorage/{appId}/…` | *2* the account's storage of a web page app it may open, as the account's own `/api/webstorage/{appId}/…` (see `api::webstorage`) |
+//! | POST | `/v1/files/bytes` | *13* gains optional `offset` and `length` (at most 64 MiB per call; `offset` past the end of the file is 416 `range_not_satisfiable`; `length` past the end is cut there; `offset` alone reads to the end, at most 64 MiB): `X-Rast-File-Size` carries the file's size on every answer |
+//! | POST, PUT, DELETE | `/v1/files/upload/…` | *13* a chunked upload into an account's files: `POST …/init` `{userId, dir, name, size}` → `{uploadId, name}`, `PUT …/chunk?uploadId&offset` (up to 8 MiB) → `{received}`, `POST …/complete?uploadId` → `{entry}`, `DELETE /v1/files/upload?uploadId` → `{cancelled}`; at most 4 open uploads per app, idle ones dropped after an hour (see [`super::host_sessions`]) |
+//! | GET, POST | `/v1/sessions` | *13* GET `?since&waitSecs` → `{granted, kinds, limits, requirements, revision, sessions, ended}`, waiting up to 60 seconds for a change; POST `{kind: "browser", userId, leaseId, width, height, scale, audio, locale?, timezone?}` → the session, with its CDP and stream sockets and folders; only for an app whose manifest declares `app.server.sessions` and that an administrator allowed (see [`super::host_sessions`]) |
+//! | GET, DELETE | `/v1/sessions/{sessionId}` | *13* the session as POST answers it; `{ended}` for DELETE (404 `unknown_session` for another app's) |
 //! | GET | `/v1/hardware` | *12* `{granted, kinds, limits, probe, devices}`: the video-encode devices an administrator allowed this app to use, at vendor level (see [`super::host_hardware`]) |
 //! | POST, GET | `/v1/hardware/leases` | *12* POST `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, api, element, device, …}`: a lease on an encoder for the account's work (409 `full` when every fitting device is in use); GET `?since&waitSecs` → `{revision, leases, ended}`, waiting up to 60 seconds for a change (see [`super::host_hardware`]) |
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
@@ -189,6 +193,7 @@ pub fn routes() -> Router<AppState> {
         .merge(privileged_routes())
         .merge(crate::api::webstorage::host_routes())
         .merge(super::host_hardware::routes())
+        .merge(super::host_sessions::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
@@ -267,7 +272,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
     Json(json!({
-        "hostApi": 12,
+        "hostApi": 13,
         "rastVersion": crate::VERSION,
         "appId": app.app_id,
         "version": app.version,
@@ -1127,6 +1132,12 @@ struct FileBody {
     content: String,
     #[serde(default)]
     max_bytes: Option<u64>,
+    /// `/v1/files/bytes`: where to start reading.
+    #[serde(default)]
+    offset: Option<u64>,
+    /// `/v1/files/bytes`: how many bytes to read.
+    #[serde(default)]
+    length: Option<u64>,
 }
 
 async fn files_list(
@@ -1251,13 +1262,15 @@ async fn write_file(
     Ok((entry, existed))
 }
 
-/// POST /v1/files/bytes — a file of the account, as it is.
+/// POST /v1/files/bytes — a file of the account, as it is, or (host API 13,
+/// with `offset` or `length`) a range of it. Every answer carries the file's
+/// size in `X-Rast-File-Size`.
 async fn files_bytes(
     State(state): State<AppState>,
     Json(body): Json<FileBody>,
 ) -> AppResult<Response> {
     use crate::storage::{ops, safe_path, safe_path::Access};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let too_large =
         || AppError::PayloadTooLarge("files apps read through the host are at most 64 MiB");
     let user = acting_user(&state, body.user_id).await?;
@@ -1267,16 +1280,41 @@ async fn files_bytes(
     // that follows no link, on the same inode (the account may swap the
     // name for a link in the meantime).
     let checked = tokio::fs::symlink_metadata(&resolved.physical).await?;
-    if checked.len() > MAX_BYTES as u64 {
-        return Err(too_large());
-    }
-    let file = safe_path::open_read_no_follow_async(&resolved.physical).await?;
+    let size = checked.len();
+    let ranged = body.offset.is_some() || body.length.is_some();
+    // How many bytes from where; the whole file keeps its old limit.
+    let (offset, count) = if ranged {
+        let offset = body.offset.unwrap_or(0);
+        let wanted = match body.length {
+            Some(length) if length > MAX_BYTES as u64 => return Err(too_large()),
+            Some(length) => length,
+            None => MAX_BYTES as u64,
+        };
+        if offset > size {
+            let mut response = fail_range();
+            response
+                .headers_mut()
+                .insert(FILE_SIZE_HEADER, HeaderValue::from(size));
+            return Ok(response);
+        }
+        (offset, wanted.min(size - offset))
+    } else {
+        if size > MAX_BYTES as u64 {
+            return Err(too_large());
+        }
+        (0, size)
+    };
+    let mut file = safe_path::open_read_no_follow_async(&resolved.physical).await?;
     safe_path::verify_same_inode(&file.metadata().await?, &checked)?;
-    let mut bytes = Vec::with_capacity(checked.len() as usize);
-    file.take(MAX_BYTES as u64 + 1)
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+    }
+    let mut bytes = Vec::with_capacity(count as usize);
+    // One byte more than asked shows a file that grew past the limit.
+    file.take(count + u64::from(!ranged))
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() > MAX_BYTES {
+    if !ranged && bytes.len() > MAX_BYTES {
         return Err(too_large());
     }
     let mut response = bytes.into_response();
@@ -1284,7 +1322,25 @@ async fn files_bytes(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    response
+        .headers_mut()
+        .insert(FILE_SIZE_HEADER, HeaderValue::from(size));
     Ok(response)
+}
+
+/// The header that tells a reader of `/v1/files/bytes` how big the file is.
+const FILE_SIZE_HEADER: &str = "x-rast-file-size";
+
+/// 416 in RAST's error shape: `offset` is past the end of the file.
+fn fail_range() -> Response {
+    (
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        Json(json!({ "error": {
+            "code": "range_not_satisfiable",
+            "message": "offset is past the end of the file",
+        }})),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

@@ -1,0 +1,12 @@
+[
+  {"type": "unicast", "dst": "default", "gateway": "192.0.2.1", "dev": "eth0", "protocol": "dhcp", "prefsrc": "192.0.2.10", "metric": 100, "flags": []},
+  {"type": "unicast", "dst": "192.0.2.0/24", "dev": "eth0", "protocol": "kernel", "scope": "link", "prefsrc": "192.0.2.10", "metric": 100, "flags": []},
+  {"type": "unicast", "dst": "198.51.100.0/24", "gateway": "192.0.2.254", "dev": "eth0", "protocol": "static", "metric": 100, "flags": []},
+  {"type": "unicast", "dst": "172.17.0.0/16", "dev": "docker0", "protocol": "kernel", "scope": "link", "prefsrc": "172.17.0.1", "flags": ["linkdown"]},
+  {"type": "unicast", "dst": "203.0.113.64/26", "gateway": "100.64.0.1", "dev": "tailscale0", "table": "52", "protocol": "static", "flags": []},
+  {"type": "local", "dst": "127.0.0.0/8", "dev": "lo", "table": "local", "protocol": "kernel", "scope": "host", "prefsrc": "127.0.0.1", "flags": []},
+  {"type": "local", "dst": "127.0.0.1", "dev": "lo", "table": "local", "protocol": "kernel", "scope": "host", "prefsrc": "127.0.0.1", "flags": []},
+  {"type": "broadcast", "dst": "127.255.255.255", "dev": "lo", "table": "local", "protocol": "kernel", "scope": "link", "prefsrc": "127.0.0.1", "flags": []},
+  {"type": "local", "dst": "192.0.2.10", "dev": "eth0", "table": "local", "protocol": "kernel", "scope": "host", "prefsrc": "192.0.2.10", "flags": []},
+  {"type": "broadcast", "dst": "192.0.2.255", "dev": "eth0", "table": "local", "protocol": "kernel", "scope": "link", "prefsrc": "192.0.2.10", "flags": []}
+]

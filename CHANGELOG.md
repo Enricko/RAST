@@ -11,6 +11,43 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Browser sessions: host API 13, the session launcher and network
+  isolation.** An app package whose manifest declares `app.server.sessions`
+  (`{kinds, stream}`) and that an administrator switched on starts a browser
+  per account with `POST /v1/sessions`; `GET /v1/sessions` (a long poll) lists
+  requirements, running sessions and why others ended, and `DELETE
+  /v1/sessions/{id}` stops one. The root helper's new `session` area (level 1)
+  starts three units per session: a net unit (pasta), a browser unit that runs
+  RAST's own program `rast session browser` (Xvfb, PulseAudio, Chrome or
+  Chromium with fixed flags, a managed policy, its sandbox kept on and checked,
+  and a DevTools relay only the package's user can open) and the package's
+  stream program. Each browser has a user, a profile and a network namespace
+  of its own; an nftables deny list (loopback, private and link-local ranges,
+  cloud metadata, every address of the server) read back after loading, its
+  own resolver and a pasta uplink with no port forwards keep it to the public
+  internet. The helper unit gains `LimitNOFILE=65536` (the
+  session walks keep a few descriptors per level), so an existing install runs
+  `sudo rast terminal enable` once: it rewrites the unit, reloads systemd and
+  restarts the helper (a plain restart keeps the old unit).
+  Profiles are proven by a random token in the `trusted.rast.owner` attribute
+  (`ino:<n>` on a file system without it) and a root-owned `profile.owner`
+  marker; Chrome's disk cache is a folder of the session on disk, not in the
+  profile; `status` reports disk use (`usageStale`, `unrecorded`), and
+  sessions end with the details `addresses`, `disk`, `profile-changed` or
+  `helper`; starts can refuse with `cancelled`, `profile_unmarked`, `disk`,
+  `timeout` and `no_system_uids`. Host API 13 also adds a chunked upload into an
+  account's files (`/v1/files/upload/…`) and `offset`/`length` byte ranges on
+  `POST /v1/files/bytes` (with `X-Rast-File-Size`). Control Panel → Hardware
+  gets a Browser sessions switch per app, running sessions with End, and the
+  parts a session needs with Install rows (pasta, nftables, Xvfb, PulseAudio,
+  Chromium or Chrome, GStreamer). Package windows get `ui.pickFiles`, File
+  Station's file picker. New routes `GET /api/hardware/sessions`, `DELETE
+  /api/hardware/sessions/{sessionId}` and `PUT
+  /api/hardware/grants/{appId}/sessions`, the live event `hardware.sessions`
+  and the activity log actions `hardware.session.start` and
+  `hardware.session.end`. See [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md),
+  [docs/API.md](docs/API.md#hardware-admin) and
+  [docs/TERMINAL.md](docs/TERMINAL.md#browser-sessions).
 - **Hardware broker, host API 12 and Control Panel → Hardware.** App packages
   lease video encoders from RAST. `GET /v1/hardware` lists the devices an
   administrator allowed the app to use, and `POST /v1/hardware/leases`

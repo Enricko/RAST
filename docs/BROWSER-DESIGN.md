@@ -17,6 +17,8 @@ Panel → Hardware) in §17. Phases 1 and 2 are built and deployed. Phase 3 is
 built on branch `feat/hardware-broker` and reviewed: host API 12 carries
 hardware leases and the WebSocket pass-through. Host API 13 carries the
 session launcher, with §9's network rules in its first commit (phase 4).
+Phase 4 (the RAST Browser MVP: host API 13, the helper's `session` area and
+the `rast-browser` package) is planned in §18.
 
 ## 1. Decision summary
 
@@ -27,13 +29,15 @@ tabs, address bar ── HTTPS / WSS ──────► rast.service: sign-in
 canvas ◄──────── W: H.264 frames ─────── │  /api/<prefix>/ → rast-browser server program
                                          │  (WebSocket pass-through, host API 12)
                                          │      │ sessions, signalling, CDP control
-                                         │      ▼ root helper starts two units per session (host API 13)
+                                         │      ▼ root helper starts three units per session (host API 13)
 <video> ◄─────── R: WebRTC (UDP) ─────── stream unit: host netns, leased encoder
 input ─── data channel or WebSocket ───► │  XDamage-gated capture → H.264 → W or R
                                          │  XTest keys and mouse
                                          ▼  X socket (peer uid checked)
-                                         browser unit: own netns + nftables, render lease
-                                            Xvfb + Chrome/Chromium deb, sandbox on, CDP pipe
+                                         browser unit: own netns + nftables, no devices
+                                            RAST's own program: Xvfb + Chrome/Chromium deb
+                                            sandbox on, CDP pipe relayed to the package only
+                                         net unit: pasta, the browser unit's only way out
 ```
 
 | Question | Decision |
@@ -602,17 +606,19 @@ package proxy (`src/apphost/proxy.rs`) also drops `Upgrade` and
 | --- | --- | --- | --- | --- | --- |
 | `rast.service` (unchanged) | RAST; proxies `/api/<prefix>/` to the package and passes its WebSockets through | `rast` | host | none | shared 1 G |
 | package server program | `rast-browser`: window API, sessions, signalling, CDP control, downloads and uploads through the host API | package user | host, through `rast.service` | none | inside `rast.service` |
-| browser unit, per session | Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | the leased render node | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
-| stream unit, per session | capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `TasksMax=512`, `MemoryMax=2G` in the spike (never hit; §11) |
+| net unit, per session | pasta, the uplink of the browser unit's netns | `rast-ses-net` (pasta drops to it) | joins the session's netns; host-side sockets denied the same ranges | `/dev/net/tun` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
+| browser unit, per session | RAST's own program `rast session browser`: Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | none (`PrivateDevices`; GPU drawing is later) | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
+| stream unit, per session | the package's stream program: capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
 
 Between the units, all in a runtime folder only the session's users reach:
 
 - **X display:** Xvfb's socket file, bound at `/tmp/.X11-unix` in both
   units; no TCP. The stream unit checks the X server's peer uid
   (`SO_PEERCRED`) after connecting.
-- **CDP:** Chrome speaks CDP over `--remote-debugging-pipe` only. A relay in
-  the browser unit offers it on a 0600 Unix socket and accepts only the
-  package server's and the stream unit's uids.
+- **CDP:** Chrome speaks CDP over `--remote-debugging-pipe` only. RAST's
+  browser program relays it to `cdp/cdp.sock`, a Unix socket that only the
+  package server's uid reaches (folder group and `SO_PEERCRED`). The stream
+  unit has no CDP.
 - **Frames for W:** the stream unit hands H.264 access units to the package
   server over a Unix socket; the package server writes them to the
   WebSocket.
@@ -629,9 +635,10 @@ starts only inside them. The launcher:
 - **Session launcher** (host API 13). A permission the administrator grants per package
   (shown with what it allows: units, the host network for the stream unit,
   devices); packages without it start no sessions. RAST's root helper
-  starts a session's two units from templates in RAST, never from
-  properties the package passes. The
-  package names which of its own executables run in each unit; RAST computes
+  starts a session's three units (net, browser, stream) from templates in
+  RAST, never from properties the package passes. The browser unit runs
+  RAST's own program; the package names only its stream program, in the
+  signed manifest (§18.2, §18.16 #6); RAST computes
   the user, netns and deny list, profile folder, limits and devices from the
   account, the group's settings and the session's leases. One session per
   account; leases end with the session; revoking the app's grant stops its
@@ -3706,3 +3713,1395 @@ others keep option (a).
 | 9 | Image-based systems | (a) Needs and NVIDIA's download only; the page names the packages to layer. (b) Run `rpm-ostree install` / `transactional-update pkg install` and ask for a restart |
 | 10 | Old NVIDIA folders | (a) Removed at the next probe once the loaded module differs. (b) Keep the last two versions |
 | 11 | Arch | (a) Never `-Sy`; refuse while `pacman -Qu` lists updates. (b) Run `pacman -Syu` as part of Install |
+
+## 18. Phase 4 plan: RAST Browser MVP, host API 13 session launcher
+
+Status: the RAST part is built (2026-12-07, branch `feat/rast-browser-launcher`
+from main 9d1e1cb) and awaits the checks that need root (task 6) and review
+(gate A, task 13). The package part (`apps/rast-browser` in rast-packages) is
+not started. Where the code differs from the plan below, the code wins and
+this text was changed to match. §18.16 holds the questions for the
+maintainer. Phase 4 builds RAST Browser's first working version: Google
+Chrome or Chromium on the server, one per account, in its own network
+namespace, streamed into a RAST window. RAST adds host API 13 (the session
+launcher, chunked file upload and byte ranges), the helper area `session` 1,
+the manifest field `app.server.sessions` and the grant `sessions`. It needs
+no schema change (34 stays), no `rast.toml` key and no crate. The
+rast-packages repository adds `apps/rast-browser`: a server program, a
+stream program, the window, a workflow and a catalog entry. Done when
+YouTube plays with sound, Gmail and a Google sign-in work, and the latency
+targets of §1 hold on this server, measured as in §2.4 (§18.13).
+
+### 18.1 Scope and split
+
+| Part | Repository | Contract | Order |
+| --- | --- | --- | --- |
+| Network rules: deny list, nftables inside the session's netns, own resolver, pasta uplink (§18.6) | RAST | helper `session` 1 | the launcher's first commit |
+| Session launcher: three units per session from RAST's templates, users, folders, profile checks (§18.5, §18.7) | RAST | helper `session` 1 | with the network rules |
+| Browser program `rast session browser`: Xvfb, PulseAudio, Chrome with fixed flags and managed policy, CDP relay, sandbox check (§18.8) | RAST | the helper's own binary | with the launcher |
+| `/v1/sessions`, chunked upload into an account's files, byte ranges from `/v1/files/bytes` | RAST | host API 13 | after the helper area |
+| Grant `sessions`, manifest field `app.server.sessions`, administrator routes, events, activity log | RAST | admin API, manifest | with host API 13 |
+| Control Panel → Hardware: Browser sessions switch, sessions under In use with End, requirements with Install rows | RAST | — | after the administrator routes |
+| File Station's picker in the window SDK (`ui.pickFiles`) | RAST | SDK v1, additive | any time before uploads |
+| `apps/rast-browser` server program: sessions, CDP control, signalling, input routing, clipboard, downloads, uploads, W relay | rast-packages | host API 12 + 13 | after the RAST PR is deployed |
+| Stream program: capture, encode, W, R, XTest input, clipboard, audio | rast-packages | — | with the server program |
+| Window: tabs, address bar, Back/Forward/Reload, video, input with IME and Mac shortcuts | rast-packages | — | with the server program |
+| Workflow `rast-browser.yml`, catalog entry (unpublished, or a preview) | rast-packages | — | with the scaffold |
+
+Order of delivery, control path and video first, as the plan asks:
+
+1. RAST PR: the launcher with the network rules, the browser program, host
+   API 13, administrator routes, the page and docs. Reviewed (gate A, task
+   13) and deployed before Chrome starts through the launcher on prod.
+2. Package stage 1: control path and W video. First light on this server,
+   latency, and the Google sign-in smoke check (task 19).
+3. Stage 2: R (WebRTC) as an upgrade of W.
+4. Stage 3: audio. Stage 4: clipboard. Stage 5: downloads and uploads.
+5. Stage 6: fallbacks (switching, reconnect and resume, bitrate thresholds)
+   and the screen following the window.
+6. Package review (gate B), the preview on prod, the live check.
+
+**Items the plan files under phase 5 that §9 and §17.16 #1 need before
+Chromium runs.** They move into phase 4:
+
+| Item | Plan | Lands in | Why now |
+| --- | --- | --- | --- |
+| Per-session netns, nftables deny list (loopback, private ranges, link-local including cloud metadata, every host address), own resolver | phase 5, network isolation | the launcher's first commit | §17.16 #1 (decided 2026-12-06), §9 |
+| Limits per unit (`MemoryHigh`, `MemoryMax`, `TasksMax`, `CPUWeight`), the session cap, a memory check before a start | phase 5, resource limits | §18.7, host API 13 limits | §9, §11: one Chrome stays within its share |
+| Separate users (browser per account, stream slot, package, pasta); allow-listed `/run`; `ProtectProc=invisible`; secrets out of argv | phase 5 | §18.5, §18.7 | §9 |
+| Managed policy; the sandbox kept on and checked while Chrome runs | phase 5 | the browser program (§18.8) | hard rule, §9 |
+| Session start and stop in the activity log; no URL in any log | phase 5 | host API 13 audit, §18.14 | hard rule |
+| Hidden window: capture and encode stop at once | §1 | stream program | §2.4 idle CPU |
+
+**Stays in phase 5:** the idle stop as an administrator setting (5 min–24 h;
+phase 4 has a fixed 30 minutes if §18.16 #8 goes that way); administrator
+settings (session cap, private ranges per group, resolver, TURN, extension
+allow-list); TURN relays; the stable catalog release with README and
+release notes; parity (§13), including the start page and the move of RAST
+Web's `sites.json`; RAST AI's browser tool; the deprecation of RAST Web and
+the fix of its description; the "behind stable" warning and "Restart to
+update"; Forget (an account's profile and browser user); PipeWire audio;
+the NVIDIA folder limit of §17.18 (I4); stable V4L2 keys (sessions refuse
+V4L2 leases until then); `SystemCallFilter=` tuning for the session units;
+RAST AI's own Chrome (it runs as `nobody` with `IPAddressAllow=127.0.0.1/32`,
+the pattern §9 replaces), recorded as a follow-up.
+
+Rough size: RAST about 3,500 lines of Rust with tests and 700 lines of
+TypeScript, in 14 tasks; the package about 6,000 lines of Rust and 2,500 of
+TypeScript, in 13 tasks (§18.11).
+
+### 18.2 Decisions
+
+| Question | Decision |
+| --- | --- |
+| Host API version | 13: `/v1/sessions`, chunked upload into an account's files, byte ranges from `/v1/files/bytes`. `/v1/info` answers `hostApi: 13`; routes of 1–12 stay as they are. The manifest's `app.server.hostApi` stays 1 (`HOST_API_VERSIONS`) |
+| Version gating | RAST answers 503 `helper_old` while the helper's status lacks `session` ≥ 1 (the key `sessions` already counts open shells). The package reads `/v1/info` and shows "This RAST needs an update" below 13; its manifest field `app.server.sessions` also sets `minRastVersion`, since `deny_unknown_fields` refuses it on older RASTs |
+| Netns uplink | **pasta** (package `passt`), started as root by the helper's net unit, joining the session's netns, every port forward off, host loopback and the guest address unmapped (§18.6). Rejected: a veth pair with host nftables. It needs `ip_forward`, IPv4 and IPv6 NAT and rules in the host's forward chain beside ufw, firewalld or Docker, so a mistake there changes the server's own firewall; pasta keeps every rule inside the session's netns and works the same on every distribution |
+| pasta availability | Debian 12+, Ubuntu (universe), Fedora, RHEL 9+ (AppStream), openSUSE, Arch, each as `passt`. 680 KB, depends on libc only. A missing pasta refuses every start (`no_pasta`) and shows an Install row (§17.18's needs). Installing it on prod waits for the maintainer's OK |
+| How pasta reaches the netns | Through `/proc/<pid>/ns/net` of a holder process the helper keeps inside the netns until pasta's tap has its address. Ubuntu's AppArmor profile for pasta allows `/proc/*/ns/net` and has no rule for `/run/netns/` (read from the package on 2026-12-07); the PID path works under every packaged profile |
+| Users | Browser user static per app and account, `rast-ses-<app>-u<account id>`; stream user static per app and slot, `rast-ses-<app>-s<n>` (n < 4); pasta user `rast-ses-net`. Created or adopted by the helper with `useradd_system_argv` and a marker comment, as `apps.rs` does; kept after a session, since the browser user owns the profile (§18.5) |
+| Profile | The hard rule's `<RAST_APP_DATA>/accounts/<id>/profile`, owned by the account's browser user, mode 0700. The helper walks there with `O_NOFOLLOW`, creates it empty with `mkdirat` + `fchown` on the opened descriptor, and refuses one with another owner or mode; the browser program checks it again after systemd's bind. The package user owns the parents and reads nothing inside |
+| Who runs what | The browser unit runs RAST's own program (`/usr/local/bin/rast session browser`), so Chrome's flags, the policy, Xvfb, PulseAudio and the CDP relay are RAST code that packages choose nothing about. The stream unit runs the package's stream program named in the signed manifest. This refines §4, which let the package name an executable for each unit (§18.16 #6) |
+| X display | Xvfb runs in the browser unit; its socket file lives in the session's `x11/` folder, its abstract socket inside the session's netns, out of the host's reach. The stream unit connects by path and checks `SO_PEERCRED` = the browser user. XShm by descriptor (MIT-SHM 1.2), so both units keep `PrivateIPC=yes` |
+| CDP | `--remote-debugging-pipe`. The browser program relays it to `cdp/cdp.sock`, which only the package user reaches (folder group, mode 0660, `SO_PEERCRED` = the package user). The stream unit uses no CDP. This narrows §4, which also listed the stream unit |
+| Audio | PulseAudio per session inside the browser unit: private native socket, `module-pipe-sink` writing raw 48 kHz stereo into a FIFO that the stream program reads; the stream side speaks no Pulse protocol with the browser's side. PipeWire-only systems run sessions without sound until phase 5 (§18.16 #10) |
+| Lease → devices | The session names a `video-encode` lease of the same app and account. RAST reads the lease from its own table and sends the helper the device key, API and element; the helper finds the nodes in its own sysfs read and binds only those into the stream unit (`BindPaths` + `DeviceAllow`, the probe's pattern). V4L2 leases answer 409 `lease_unsupported` until V4L2 keys are stable |
+| Lease lifetime | A session holds its lease. Ending the session ends the lease (new lease end reason `session-ended`); ending the lease (grant taken back, administrator, device gone) ends the session |
+| Chrome or Chromium | Found on disk from a fixed list, the snap stub refused, the version read from the package manager without running the binary (§18.8). Missing: an Install row for the distribution's Chromium where one exists (Debian, Fedora, RHEL family via EPEL, openSUSE, Arch); on Ubuntu a line with Google Chrome's download page, since Ubuntu's Chromium is the snap and RAST adds no repositories |
+| Transport | **W first, R as an upgrade inside phase 4** (§1, §12): W is the path through Cloudflare Tunnel, where prod sits, and gives the first frame at once. The plan's ladder (WebRTC UDP → TURN → W) is §18.16 #1 |
+| Limits | 1 session per account and app; 4 per server (constant until the phase 5 setting); 2 starts at once; a start needs 3 GiB `MemAvailable`; width and height up to the lease's size and 3840 × 2160; 10 tabs (the package) |
+| Lifetime | All three units bind to the app's server unit, so a package or RAST restart ends its sessions; Chrome restores the tabs at the next start (`RestoreOnStartup`). Sessions live in RAST's memory only, like leases |
+| Downloads | Into the session's disk folder; the package moves each finished file into Home → Downloads through host API 13's chunked upload (quota, File Station events). 4 GiB per file and the account's quota; larger downloads are cancelled with a note in the window |
+| Uploads | From the device (bytes over the WebSocket) or from RAST files (File Station's picker in the SDK); the package writes them into the session's uploads folder, which the browser unit reads only; then `DOM.setFileInputFiles` |
+| Grant | `sessions` in `app_grants`, no schema change. A switch per app on Control Panel → Hardware → Apps, offered for packages whose manifest declares `sessions`, with the line "The app starts Chrome for each person and controls those browsers, their pages and sign-ins" |
+
+### 18.3 API shape
+
+This is the contract for phase 4. Errors use RAST's shape, `{"error":
+{"code": "…", "message": "…"}}`; times are Unix milliseconds.
+
+**Terms**
+
+- *Session*: one running browser for one account of one app: three units
+  (net, browser, stream) that RAST's root helper starts from RAST's
+  templates. Its id is `s` and 16 lower-case hex characters; it is a handle,
+  never a credential.
+- *Browser user*, *stream user*: the Unix users the browser unit and the
+  stream unit run as (§18.5).
+- *Requirements*: what the server needs before a session starts: the helper
+  at `session` 1, a browser, pasta, Xvfb, nftables and iproute2, the
+  GStreamer parts the stream program needs, and PulseAudio for sound.
+
+#### Package routes (host API 13, over `host.sock`)
+
+Who: an app package's server whose manifest declares `app.server.sessions`
+and whose app holds the `sessions` grant, as for every host API route
+(`require_peer` + `require_token`). Without the grant, `GET /v1/sessions`
+answers `granted: false` and `POST` 403 `not_granted`. An app that declares
+sessions still reads and stops its own sessions with `GET` and `DELETE` on
+`/v1/sessions/{sessionId}` after the grant is taken back, so it learns the
+reason (`revoked`) and cleans up. An app that declares none reads
+`granted: false` and gets 403 `not_granted` from the other routes.
+
+**`GET /v1/info`**: as before, with `"hostApi": 13`.
+
+**`GET /v1/sessions?since=<revision>&waitSecs=<0-60>`**: what the app may
+start, its running sessions, and those that ended. When `since` equals the
+current revision the answer waits up to `waitSecs` for a change.
+
+```json
+{
+  "granted": true,
+  "kinds": ["browser"],
+  "limits": { "perAccount": 1, "perServer": 4, "running": 1, "maxWidth": 3840, "maxHeight": 2160, "scales": [1, 1.25, 1.5, 2] },
+  "requirements": {
+    "ready": true,
+    "helper": "ok",
+    "browser": { "state": "ok", "name": "Google Chrome", "version": "158.0.8127.36" },
+    "network": { "state": "ok" },
+    "display": { "state": "ok" },
+    "media": { "state": "ok" },
+    "audio": { "state": "ok" }
+  },
+  "revision": 3,
+  "sessions": [ { "sessionId": "s3f9a0c41d2b7e655", "…": "as the POST answers" } ],
+  "ended": [ { "sessionId": "s0b6e2d94a1c7f310", "userId": 7, "reason": "stopped", "endedAt": 1796529660000 } ]
+}
+```
+
+- `helper`: `ok`, `old` (restart `rast-terminal.service`) or `off`.
+- Each other requirement: `ok`, or `missing` with `need` (§17.18.3's id) and
+  a `message` for people ("An administrator installs pasta in Control Panel
+  → Hardware"). `browser.version` is null when the package manager knows
+  nothing about the binary. `ready` is true when everything but `audio` is `ok`.
+- `ended`: the app's sessions that ended in the last 10 minutes, newest
+  first, at most 64.
+
+**`POST /v1/sessions`**: start a session.
+
+```json
+{ "kind": "browser", "userId": 7, "leaseId": "hl_q8KX2m4TfJ1vZ7bNc0rW5a",
+  "width": 1920, "height": 1080, "scale": 1, "audio": true,
+  "locale": "en-US", "timezone": "Europe/Berlin" }
+```
+
+| Field | Rule |
+| --- | --- |
+| `kind` | `browser` |
+| `userId` | the account the session is for: active and allowed to open this app now (`proxy::may_open`) |
+| `leaseId` | a running `video-encode` lease of this app, this account and the app's current server pid, held by no other session; NVENC, VA-API or software |
+| `width`, `height` | even integers, 320–3840 and 240–2160, at most the lease's size |
+| `scale` | 1, 1.25, 1.5 or 2 (Chrome's device scale factor) |
+| `audio` | boolean; with PulseAudio missing the session starts without sound and answers `audio: false` |
+| `locale` | optional, `ll` or `ll-CC` (default `en-US`) |
+| `timezone` | optional, an IANA name the server's zoneinfo holds (default the server's) |
+
+Any other field: 400. The answer comes once all three units run and their
+sockets are in place, usually within 3 s and at most 30 s. Answer, 200:
+
+```json
+{
+  "sessionId": "s3f9a0c41d2b7e655",
+  "kind": "browser", "userId": 7, "leaseId": "hl_q8KX2m4TfJ1vZ7bNc0rW5a",
+  "state": "running",
+  "width": 1920, "height": 1080, "scale": 1, "audio": true,
+  "encoder": { "api": "nvenc", "element": "nvh264enc" },
+  "browser": { "name": "Google Chrome", "version": "158.0.8127.36" },
+  "peers": { "browserUid": 976, "streamUid": 972 },
+  "sockets": {
+    "cdp": "/run/rast-sessions/browser/s3f9a0c41d2b7e655/cdp/cdp.sock",
+    "stream": "/run/rast-sessions/browser/s3f9a0c41d2b7e655/stream/stream.sock"
+  },
+  "folders": {
+    "downloads": "<data_dir>/apps/browser/sessions/s3f9a0c41d2b7e655/downloads",
+    "uploads": "<data_dir>/apps/browser/sessions/s3f9a0c41d2b7e655/uploads",
+    "downloadsInBrowser": "/run/session/downloads",
+    "uploadsInBrowser": "/run/session/uploads"
+  },
+  "startedAt": 1796529600000
+}
+```
+
+- `peers`: the uids the package expects at the other end of each socket
+  (`SO_PEERCRED`), so it checks whom it talks to as the units check it.
+- `folders.*InBrowser`: the same folders as Chrome sees them, for
+  `DOM.setFileInputFiles` and the download events.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `bad_request` | a field is missing, unknown or out of range |
+| 400 | `unsupported_kind` | any `kind` other than `browser` |
+| 403 | `not_granted` | the app lacks the `sessions` grant ("an administrator allows browser sessions in Control Panel → Hardware") |
+| 403 | `no_access` | the account is inactive or may not open this app |
+| 404 | `unknown_user` | no such account |
+| 404 | `unknown_lease` | no running lease of this app has that id |
+| 409 | `session_exists` | the account has a session of this app; `error.sessionId` names it |
+| 409 | `too_many_sessions` | 4 sessions run on the server |
+| 409 | `lease_in_use` | another session holds the lease |
+| 409 | `lease_mismatch` | the lease belongs to another account or server pid, or is smaller than `width` × `height` |
+| 409 | `lease_unsupported` | a V4L2 lease (§18.1) |
+| 503 | `not_ready` | a requirement is missing; `error.requirements` lists them as `GET` does |
+| 503 | `helper_off`, `helper_old` | the helper is off, or older than `session` 1 |
+| 503 | `low_memory` | `MemAvailable` below 3 GiB |
+| 503 | `busy` | 2 starts are in progress; `error.retryAfterSecs` is 2 |
+| 503 | `unavailable` | the app's server has no running process |
+| 503 | `start_failed` | the helper refused or a unit failed; `error.detail` is the helper's code (§18.3, helper) and nothing was left behind |
+| 500 | `internal_error` | RAST could not read its settings |
+
+**`GET /v1/sessions/{sessionId}`**: one session as the POST answers it; 404
+`unknown_session` (another app's session reads the same as none).
+
+**`DELETE /v1/sessions/{sessionId}`**: stop it. 200 `{"ended": true}`; when
+RAST ended it in the last 10 minutes, 200 `{"ended": false, "reason":
+"revoked"}`; otherwise 404 `unknown_session`. The lease ends with it.
+
+| End `reason` | When |
+| --- | --- |
+| `stopped` | the app's `DELETE` |
+| `revoked` | the `sessions` grant, or the grant of the lease's device, was taken back |
+| `ended-by-admin` | an administrator ended the session or its lease |
+| `access-lost` | the account was deactivated or lost the app (checked every 60 s and at once on `access.changed` and `user.changed`) |
+| `device-gone` | the lease's device left or became unavailable |
+| `server-stopped` | the app's server stopped or restarted |
+| `exited` | the browser or stream unit ended by itself; `detail`: `sandbox` (§18.8 check failed), `uplink` (pasta ended), `display`, `crashed` |
+| `rast-stopped` | RAST stopped |
+
+**Chunked upload into an account's files** (host API 13), for downloads
+larger than `PUT /v1/files/bytes` takes (64 MiB). Every app may use these,
+as it may use `/v1/files/*` today.
+
+| Method | Path | Body → answer |
+| --- | --- | --- |
+| POST | `/v1/files/upload/init` | `{userId, dir, name, size}` → `{uploadId, name}`; File Station's name rules and quota; `name` comes back changed (`file (1).pdf`) when taken |
+| PUT | `/v1/files/upload/chunk?uploadId=&offset=` | up to 8 MiB of bytes → `{received}` |
+| POST | `/v1/files/upload/complete?uploadId=` | → `{entry}`, with File Station's live events |
+| DELETE | `/v1/files/upload?uploadId=` | → `{cancelled}` |
+| POST | `/v1/files/bytes` | gains optional `offset` and `length` (at most 64 MiB per call); the answer carries `X-Rast-File-Size` |
+
+At most 4 open uploads per app; an upload idle for 1 hour is dropped. 413
+past the quota; 409 `conflict` when `offset` differs from the bytes
+received.
+
+#### The helper's `session` area
+
+`Request::Session { action }`, `SESSION_VERSION` 1; the helper's status
+gains `"session": 1` (the key `sessions` already counts open shells). Only RAST talks to it (the helper socket's peer
+check), and RAST sends values it checked or computed, never a package's
+text. `deny_unknown_fields` and `checked_string!` types throughout.
+
+```json
+{ "op": "session", "action": { "do": "start",
+  "app": "browser", "package": "rast-browser", "version": "0.1.0",
+  "session": "s3f9a0c41d2b7e655", "user": 7, "userStamp": 1780000000000,
+  "kind": "browser", "width": 1920, "height": 1080, "scale": 1, "audio": true,
+  "locale": "en-US", "timezone": "Europe/Berlin",
+  "stream": "bin/rast-browser-stream",
+  "encoder": { "device": "0000:01:00.0", "api": "nvenc", "element": "nvh264enc" } } }
+```
+
+| Field | Check in the helper |
+| --- | --- |
+| `app`, `package`, `version` | `AppId`, `PackageId`, `VersionText`; the version folder exists under RAST's package root and is the one `rast-app-<app>.service` runs |
+| `session` | `s` + 16 lower-case hex; no unit, netns or folder of that name exists |
+| `user` | 1 … 2³¹ − 1 |
+| `userStamp` | the account's `created_at` in ms, 0 … 99 999 999 999 999 (checked type). The browser user's marker comment holds it (`RAST <app> browser of account <id> created <stamp>`), and a root-owned file `accounts/<id>/profile.owner` beside `profile` holds it too; a different stamp for the same account id (the account was deleted and the id reused) refuses with `user_conflict` |
+| `width`, `height`, `scale` | as host API 13 |
+| `locale` | `^[a-z]{2,3}(-[A-Z]{2})?$` |
+| `timezone` | a regular file below `/usr/share/zoneinfo`, walked with `O_NOFOLLOW`, no `..` |
+| `stream` | `Executable` rules: relative, inside the version folder, a regular file owned by `rast` or root, writable by nobody else |
+| `encoder.device` | a key from the helper's own sysfs read (a DRM device's PCI address) or `cpu` |
+| `encoder.api`, `encoder.element` | `nvenc`/`nvh264enc`, `vaapi`/`vah264enc`, `software`/`x264enc` or `openh264enc` |
+
+Steps, each undone in reverse when a later one fails, so a refusal leaves
+nothing behind:
+
+1. Check the requirements (§18.8 discovery, `pasta`, `Xvfb`, `nft`, `ip`).
+2. Create or adopt the browser user, a free stream slot user and the pasta
+   user (marker comments, `adoptable_marked`).
+3. Create the session folders (§18.5).
+4. Walk to the profile, create it or check it.
+5. Read the host's addresses and build the deny lists (§18.6); an odd or
+   empty list refuses.
+6. `ip netns add rast-<session>`, loopback up, load the ruleset with `ip
+   netns exec … nft -f -`, read it back with `nft -j list table inet rast`
+   and compare.
+7. Write `session.json`, the policy, `resolv.conf` and `hosts` (§18.8).
+8. Start the holder in the netns, then the net unit; wait up to 5 s for the
+   tap's addresses inside the netns; end the holder.
+9. Start the browser unit; wait up to 20 s for `cdp/cdp.sock` owned by the
+   browser user.
+10. Start the stream unit; wait up to 10 s for `stream/stream.sock` owned by
+    the stream user.
+
+Answer: `{"started": true, "browserUid": 976, "streamUid": 972, "audio":
+true, "browser": {"name": "Google Chrome", "version": "158.0.8127.36"}}`.
+
+| Refusal | When |
+| --- | --- |
+| `unsupported` | a helper older than `session` 1 (the `Launcher` trait's default) |
+| `bad_request` | a field failed its check |
+| `exists` | a unit, netns or folder of that session exists |
+| `no_browser`, `no_pasta`, `no_xvfb`, `no_nft` | a requirement is missing |
+| `user_conflict` | a user of that name exists without RAST's marker, or with another `userStamp`; an existing profile has no matching `profile.owner` |
+| `profile_owner` | the profile is a link, has another owner or mode, or a fresh one was not empty; the folder appeared between the look and the `mkdirat` (never adopted); it is not owned by the helper's own uid; the marker file is odd |
+| `addresses` | the host's address list or route list is odd, unreadable or empty |
+| `no_system_uids` | a new browser user is needed and fewer than 100 system uids are free in `SYS_UID_MIN..SYS_UID_MAX` of `/etc/login.defs` (defaults 100..999); the Control Panel shows it as the requirement "Free user ids" (not part of `ready`) |
+| `timeout` | the start passed its total deadline of 80 s (the client waits 100 s); the helper undid everything it made. The clock starts at the top of the start, before `check_package` and `exists` ask systemd |
+| `cancelled` | a `stop` of the session arrived while its start ran: the stop only sets a flag (answer `{"stopped": true, "cancelled": true}`), the start notices at its next step or wait, undoes what it made and refuses, so no running session is left without a record |
+| `profile_unmarked` | the account's profile exists but its `profile.owner` marker is missing; the message tells an administrator to stop the app's sessions and remove the folder `accounts/<id>/profile` as root (browsing data in it is lost), after which the next start makes a fresh profile. The marker is written before the profile is made, so a start cut short leaves a marker with no profile, which the next start completes |
+| `disk` | the data file system has less free space than max(2 GiB, 2 %), or the account's profile is over 8 GiB (or too big to measure): refused at the start instead of started and ended again |
+| `netns_failed`, `nft_failed`, `nft_mismatch` | the netns, the ruleset, or its read-back |
+| `uplink_failed` | pasta gave the tap no address within 5 s |
+| `unit_failed` | a unit failed to start, or its socket was missing at the deadline |
+| `bad_device` | the device key names no node the helper found |
+
+`{"op": "session", "action": {"do": "stop", "app": "browser", "session":
+"s…"}}` stops the units (stream, browser, net), deletes the netns and both session
+folders, and keeps the profile and the users: `{"stopped": true}`.
+
+`{"op": "session", "action": {"do": "status"}}` answers every session's units
+(`active`, `inactive`, `failed`), the browser program's end reason when it
+left one, the requirements, and whether the host's addresses changed since
+each start (the helper then adds them to each session's sets, §18.6). RAST
+asks every 10 s while sessions run and at start. At its own start the
+helper stops every session unit, deletes every session netns and removes
+every session folder (a sweep): no session of an earlier helper can be
+managed any more, so none is left running. Profiles and users stay.
+
+Gate A additions to `status` and `stop`:
+
+- Per session: `addressesApplied` (true only when the address and route
+  lists were read, parsed and, after a change, applied), `downloadsBytes`
+  and `profileBytes` (blocks used, 512 per `st_blocks`; the walk uses no
+  links, no cross-device step, at most 400 000 entries and depth 64, and is
+  cached 60 s per session), and `usageTruncated` when a walk hit its cap.
+  At the top: `disk` (`freeBytes`, `totalBytes` of the data file system) and
+  `leftovers` (session folders a removal could not finish).
+- RAST ends a session with `exited` and detail `addresses` when the rules
+  are not applied, and with `disk` when downloads exceed 4 GiB, the profile
+  exceeds 8 GiB, a walk was truncated, or the data file system has less free
+  than max(2 GiB, 2 %). The constants are `MAX_DOWNLOADS_BYTES`,
+  `MAX_PROFILE_BYTES`, `MIN_FREE_BYTES` and `MIN_FREE_PERCENT` in
+  `sessions/service.rs`. Gate B adds the package-side 4 GiB download cap.
+- RAST's poll runs on every tick. With no session of its own it asks the
+  helper at most every 60 s and stops any session it does not hold. A start
+  that fails with an I/O error or a timeout on RAST's side also asks the
+  helper to stop that session id.
+- The slow work of one `status` call has a wall-clock budget
+  (`Timing.status_work`, 3 s): folder retries stop when it is used, and the
+  measuring of a session's folders runs on a thread of its own that the call
+  waits for until the budget ends. Past it the call answers with the last
+  numbers (none before the first) and `usageStale: true`; the thread
+  finishes behind it and the next call has fresh numbers. RAST checks stale
+  numbers as it does fresh ones, and missing numbers check nothing.
+- `status` lists `unrecorded`: loaded `rast-session-*` units that no record
+  holds (`session`, `app` from the runtime folder or `unknown`, `units`).
+  RAST's poll stops them by name, as it stops orphan sessions. The leftover
+  retries of a status call start after the one the last call ended on, so a
+  package that keeps refilling one folder cannot starve the rest.
+- RAST counts status calls that fail in a row while its sessions run. The
+  third ends those sessions with `exited` and detail `helper` (fail
+  closed: the disk and address checks are blind). The end goes to the
+  activity log as `hardware.session.end` ("exited (helper)"), which reaches
+  the administrators like every other session end.
+- `stop` drops the helper's record once the units are stopped and the netns
+  is deleted. Folders that would not go are reported as `leftovers` (and
+  `"foldersLeft": true` in the stop answer) and retried on later status
+  calls and by the sweep. A netns that stays keeps the record and the stop
+  can be tried again. Removal works on raw bytes with an explicit stack (no
+  depth limit; 200 000 entries per call, the rest waits for the next retry),
+  with `NO_SYMLINKS|NO_XDEV`.
+
+#### Administrator routes (the RAST page)
+
+Administrators only; changes need the CSRF token and pass the Origin check.
+
+**`GET /api/hardware/sessions`**:
+
+```json
+{
+  "revision": 12,
+  "limits": { "perServer": 4, "running": 1 },
+  "requirements": { "ready": true, "…": "as /v1/sessions; the Install rows are `install[]` of GET /api/hardware, `for: sessions` (§17.18.8)" },
+  "sessions": [
+    { "sessionId": "s3f9a0c41d2b7e655",
+      "app": { "id": "browser", "name": "RAST Browser" },
+      "user": { "id": 7, "username": "…", "displayName": "…" },
+      "kind": "browser", "browser": "Google Chrome 158",
+      "encoder": "GeForce GTX 1660 Ti (nvenc)", "width": 1920, "height": 1080,
+      "audio": true, "startedAt": 1796529600000 }
+  ]
+}
+```
+
+**`DELETE /api/hardware/sessions/{sessionId}`**: 200 `{"ended": true}`, or
+404 `unknown_session`; the app reads `ended-by-admin`.
+
+**`PUT /api/hardware/grants/{appId}/sessions`** with `{"allowed": true}` or
+`{"allowed": false}`: phase 3's grant route with the reserved key
+`sessions` (device keys are PCI addresses, node names or `cpu`). 200
+`{"appId": "browser", "key": "sessions", "allowed": false, "endedSessions":
+1}`; taking it back ends the app's sessions in the same request. 409
+`not_declared` when the app's manifest has no `app.server.sessions`.
+
+**`GET /api/hardware/grants`**: each app gains `sessions`: `null` (the
+manifest declares none), `false` or `true`.
+
+#### Manifest
+
+```json
+"server": {
+  "executable": "bin/rast-browser", "hostApi": 1,
+  "apiPrefix": "/api/browser", "eventPrefix": "browser.",
+  "webSockets": ["/api/browser/ws"],
+  "sessions": { "kinds": ["browser"], "stream": "bin/rast-browser-stream" }
+}
+```
+
+`sessions.kinds`: `["browser"]`. `sessions.stream`: the stream program,
+checked like `executable` at install and again by the helper. RASTs without
+host API 13 refuse the field.
+
+#### Events (administrators' open pages)
+
+| Kind | Data | When |
+| --- | --- | --- |
+| `hardware.sessions` | `{revision, running}` | a session starts or ends; at most one per second |
+| `hardware.grants` | `{appId}` | as phase 3, now also for `sessions` |
+
+Packages learn about ended sessions from `GET /v1/sessions` (it waits up to
+60 s) and from their sockets closing.
+
+#### Activity log
+
+| Action | Actor | Object | Detail, for example |
+| --- | --- | --- | --- |
+| `hardware.grant`, `hardware.revoke` | the administrator, or whoever uninstalled the package | the app | "Browser sessions"; "Browser sessions; 1 session ended" |
+| `hardware.session.start` | the account | the app | "Google Chrome 158 · 1920×1080 · NVIDIA GPU (nvenc) · sound on". A refusal is the same action with result `failure` and its code, at most one per app, account and code per minute |
+| `hardware.session.end` | the account; the administrator for `revoked` and `ended-by-admin` | the app | "stopped after 42 min"; "exited (sandbox)" |
+| `browser.download` (the package, through `/v1/audit`) | the account | the file's path in Home | "report.pdf, 2.1 MB" |
+
+No entry holds a URL, a page title, a search or a WebSocket message.
+
+#### The `hostApi` 13 note for `docs/APP-PACKAGES.md`
+
+> `hostApi` 13 adds sessions: programs RAST starts for one account, each in
+> units of its own. An app whose manifest declares `app.server.sessions`
+> (kind `browser` and its stream program) and that an administrator allowed
+> in Control Panel → Hardware starts one with `POST /v1/sessions` `{kind,
+> userId, leaseId, width, height, scale, audio}`; RAST runs Chrome or
+> Chromium for that account under a user of its own, in a network namespace
+> that reaches the internet only, and the app's stream program with the
+> leased encoder. The answer names the CDP socket and the stream socket
+> (only the app's user may connect) and the session's download and upload
+> folders. `GET /v1/sessions` lists requirements, running sessions and why
+> others ended; `DELETE /v1/sessions/{id}` stops one. Host API 13 also adds a
+> chunked upload into an account's files (`/v1/files/upload/…`) and byte
+> ranges from `/v1/files/bytes`.
+
+### 18.4 Module layout
+
+RAST:
+
+| File | Does | Runs in |
+| --- | --- | --- |
+| `src/sessions/netrules.rs` (new) | Pure: host addresses → deny sets; the nftables ruleset; the read-back comparison; `resolv.conf` and `hosts` text | the helper |
+| `src/sessions/chrome.rs` (new) | Pure: browser discovery from a root path, Chrome's flags, the managed policy, the forbidden-flag list | the helper, the browser program |
+| `src/sessions/browser.rs` (new) | The browser program: profile check, Xvfb, PulseAudio, Chrome, CDP relay, X focus, uplink watch, sandbox check | the browser unit |
+| `src/sessions/mod.rs` (new) | The session table: limits, revisions and waiters, ended list, end reasons | `rast.service` |
+| `src/sessions/service.rs` (new) | Start and stop through the helper, the 10 s status sweep, lease, grant and access hooks, audit, events | `rast.service` |
+| `src/terminal/sessions.rs` (new) | The helper area: users, folders, profile walk, netns, holder, unit argv, stop, status, sweep | the helper |
+| `src/terminal/{mod,helper,unit}.rs` | `Request::Session`, `SESSION_VERSION` 1, the status line ("browser sessions after `sudo systemctl restart rast-terminal.service`") | the helper, CLI |
+| `src/main.rs` | `rast session browser` dispatched before the configuration loads, like `rast hardware metrics`; the session service on start and stop | — |
+| `src/apphost/host_sessions.rs` (new) | The `/v1/sessions` routes | `rast.service` |
+| `src/apphost/host_api.rs` | `hostApi: 13`, rows marked *13*, chunked upload and byte ranges, routes merged | `rast.service` |
+| `src/apphost/mod.rs` | A stopped server or a new pid ends the app's sessions | `rast.service` |
+| `src/hardware/{lease_service,leases}.rs` | End reason `session-ended`; a lease's end ends its session | `rast.service` |
+| `src/hardware/needs.rs` | Needs `pasta`, `xvfb`, `pulseaudio`, `chromium`, `nftables`, `gst-webrtc`, `gst-nice`, `gst-base` | `rast.service`, the helper |
+| `src/api/hardware.rs` | Sessions and the `sessions` grant key | `rast.service` |
+| `src/packages/manifest.rs`, `docs/rast-package.schema.json` | `app.server.sessions` | — |
+| `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs` | `hardware.sessions` | — |
+| `frontend/src/apps/controlpanel/hardware*.ts` | The switch, sessions under In use, the requirements rows | browser |
+| `frontend/src/core/sdk.ts`, `sdk-v1.json`, `frontend/src/apps/files/picker.ts` | `ui.pickFiles` for package windows | browser |
+| `scripts/test-session-netns.sh` (new) | The root-only checks of §18.10 | this server, by hand |
+
+`apps/rast-browser` in rast-packages:
+
+| Path | Does |
+| --- | --- |
+| `server/src/main.rs` | axum on `app.sock`; token and `X-Rast-User` checks; routes |
+| `server/src/host.rs` | Host API client: `/v1/info`, leases, sessions, chunked upload, audit |
+| `server/src/sessions.rs` | One session per account: lease + start, attach by owner, reconnect, stop |
+| `server/src/cdp.rs` | CDP over `cdp.sock` (peer check): tabs, navigation, history, titles, popups, dialogs, permissions, downloads, file chooser |
+| `server/src/stream.rs` | `stream.sock` client (peer check): frames in; input, clipboard and signalling out |
+| `server/src/window.rs` | The window protocol on `/api/browser/ws` |
+| `server/src/downloads.rs`, `uploads.rs` | §18.9 |
+| `stream/src/{capture,encode,w,rtc,input,clipboard,audio,control}.rs` | The stream program (§18.9) |
+| `ui/*.ts` | The window |
+| `PROTOCOL.md` | Window ↔ server ↔ stream messages |
+| `scripts/build.sh`, `rust-toolchain.toml`, `rast-commit.txt`, `CHANGELOG.md` | As RAST Web's |
+| `.github/workflows/rast-browser.yml`, `catalog.config.json` | §18.9 |
+
+### 18.5 Users, folders and the profile
+
+| User | Name | Owns | Lifetime |
+| --- | --- | --- | --- |
+| Package | `rast-app-<app>` (phase 3) | the app's data, its server | the app |
+| Browser, per account | `rast-ses-<app>-u<id>` | the profile, Chrome, Xvfb, PulseAudio | kept; Forget in phase 5 |
+| Stream, per slot | `rast-ses-<app>-s<n>`, n < 4 | capture, encode, the stream socket | kept |
+| pasta | `rast-ses-net` | each session's pasta after it drops root | kept |
+
+Names longer than 31 characters become `rast-ses-` and 12 hex characters of
+SHA-256 over app, role and id; the marker comment ("RAST <app> browser of
+account 7") carries the whole identity, so adoption never takes a stranger's
+user. Account ids are never reused (RAST deactivates accounts), so a browser
+user always means the same person. Each user has its own group; the stream
+user joins the encoder node's group only inside its unit
+(`SupplementaryGroups`).
+
+Runtime folder, `/run/rast-sessions/<app>/<session>/` (tmpfs; the chain is
+root-owned, so no unit can move a folder another one trusts):
+
+| Folder | Owner:group, mode | Browser unit | Stream unit | Package |
+| --- | --- | --- | --- | --- |
+| `/run/rast-sessions/<app>/` | root:`rast-app-<app>` 0750 | — | — | traverses |
+| `<session>/` | root:root 0711 | — | — | traverses |
+| `config/` | root:root 0755 | ro: `session.json`, policy, `resolv.conf`, `hosts` | ro: `session.json` | — |
+| `x11/` | browser:stream 2750 | rw at `/tmp/.X11-unix` (Xvfb's `X0`, `Xauthority` 0640) | ro at `/run/session/x11` | — |
+| `audio/` | browser:stream 2750 | rw (`pcm` FIFO, 0640) | ro | — |
+| `cdp/` | browser:`rast-app-<app>` 2750 | rw (`cdp.sock` 0660) | — | connects |
+| `stream/` | stream:`rast-app-<app>` 2750 | — | rw (`stream.sock` 0660) | connects |
+| `private/` | browser:browser 0700 | rw at `/run/session/private` (PulseAudio's socket, `XDG_RUNTIME_DIR`, the end-reason file) | — | — |
+
+Disk folder, `<data_dir>/apps/<app>/sessions/<session>/` (downloads can be
+large, so they stay out of RAM). `sessions/` is root:root 0711, made at
+prepare for apps that declare sessions and bound read-write into the app's
+own unit (`BindPaths=-…`, a fifth bind in `apps.rs`):
+
+| Folder | Owner:group, mode | Browser unit | Package |
+| --- | --- | --- | --- |
+| `downloads/` | browser:`rast-app-<app>` 2770 | rw at `/run/session/downloads` (`UMask=0027`, so files arrive 0640) | reads, deletes after the move |
+| `uploads/` | `rast-app-<app>`:browser 2750 | ro at `/run/session/uploads` | writes |
+| `cache/` | browser:browser 0700 | rw at `/run/session/cache` (`NoExecPaths`) | nothing: Chrome's disk cache (256 MiB), on disk (not on /run, which is memory), outside the profile whose size RAST limits, removed with the session |
+
+**The profile.** `<RAST_APP_DATA>/accounts/<id>/profile`, owned by the
+browser user, 0700. The package creates `accounts/<id>/` (it owns them);
+the helper:
+
+- opens `<data_dir>/apps/<app>/data` and walks `accounts`, `<id>` with
+  `openat(O_DIRECTORY | O_NOFOLLOW)`, each owned by the package user;
+- opens `profile` the same way: it must be owned by the browser user with
+  mode 0700. When it is absent, `mkdirat` 0700, open it with `O_NOFOLLOW`,
+  check it is empty, `fchown` the descriptor. It never changes an existing
+  tree and never follows a link;
+- refuses everything else with `profile_owner`. A folder that `mkdirat`
+  reports as already there, though the earlier look did not see it, is
+  never adopted. After opening, the descriptor's owner must be the helper's
+  own uid before the empty check and the `fchown`;
+- the root-owned file `accounts/<id>/profile.owner` beside `profile` holds
+  the account's `userStamp` and a proof of the profile folder:
+  `<stamp> <token>`. When the profile is created the helper makes 128 random
+  bits (32 hex characters) and sets them as the `trusted.rast.owner`
+  attribute of the folder with `fsetxattr` on the descriptor. Only
+  CAP_SYS_ADMIN reads or sets `trusted.*`, so neither the browser user nor
+  the package can touch it, and `cp -a` or `rsync -aX` as root keep it: the
+  token moves with the folder, across a reboot (device numbers change on
+  LVM, btrfs and md) and a restore from backup (inode numbers change).
+  Before a profile is reused the helper reads the attribute by descriptor
+  and requires it to equal the marker's token (`user_conflict` otherwise).
+  Where the file system refuses trusted attributes (`ENOTSUP`) the marker
+  holds `ino:<n>` instead and the folder's inode is compared (a restore
+  then needs the marker removed by an administrator: `profile_unmarked`
+  or `user_conflict` says so). No device number is kept.
+  A marker with the stamp only is what an interrupted start leaves (the
+  marker is written first, then the profile, then the proof): it is accepted
+  next to an existing profile only when that profile is empty, and is then
+  completed; any other profile refuses with `user_conflict`. The marker is
+  replaced atomically (a temporary file made with `O_EXCL|O_NOFOLLOW`
+  beside it, flushed, `renameat` over `profile.owner`);
+- when the profile is over 8 GiB or too big to measure at a start, the
+  helper first removes `profile/cache` (an older layout's disk cache, rebuilt
+  by Chrome) by descriptor and measures again before it refuses with `disk`.
+  The measuring reads each folder as a stream: one folder of any number of
+  files is no reason to refuse, only the 400 000 entries in all (or a depth
+  of 64) are.
+
+The package owns the parent folders and could move them between the
+helper's walk and systemd's bind. The helper therefore writes the
+`st_dev` and `st_ino` of the profile folder it checked by descriptor (and of
+the session's cache folder) into the root-owned `session.json`
+(`profileDev`, `profileIno`, `cacheDev`, `cacheIno`), and the browser program
+requires the mounted folders to have the same numbers (a bind mount shows its
+source's own numbers; the device number is stable within one boot, which is all
+this check needs): another folder in its place ends the session with the end
+reason `profile-changed` before Chrome starts. The browser program also checks
+again
+inside the unit: `/run/session/profile` is a directory owned by its own uid
+with mode 0700, and `chrome/` and `home/` inside it are its own too, and
+`/run/session/cache` is a folder owned by its own uid with mode 0700. Everything the browser user owns belongs to that one account, so a
+swapped folder either fails the check or is the account's own. Chrome uses
+`profile/chrome` (`--user-data-dir`), `profile/home` (`HOME`) and
+`/run/session/cache` (disk cache, 256 MiB).
+
+**Clean-up.** Stop removes both session folders; the profile and the users
+stay. Uninstalling the package ends its sessions and keeps the data folder,
+profiles included, as for every package; removing profiles and users is
+phase 5's Forget, after an administrator confirms.
+
+### 18.6 Network
+
+**Deny sets**, built by the helper at each start from its own read of the
+host (`ip -j addr`, parsed in `netrules.rs`):
+
+- §9's ranges: `127.0.0.0/8`, `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `224.0.0.0/4`,
+  `255.255.255.255`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, plus the
+  IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4
+  (`2002::/16`) prefixes, which embed IPv4 addresses.
+- Gate A widened the ranges: `198.18.0.0/15`, `240.0.0.0/4`,
+  `192.0.0.0/24`, `fec0::/10`, `64:ff9b:1::/48` and `::/128` join the fixed
+  set (`255.255.255.255` lies inside `240.0.0.0/4`).
+- Every host address with its on-link prefix: IPv4 prefixes from /16 to
+  /32, IPv6 from /56 to /128 (a longer on-link prefix than /56 is widened
+  to /56). A shorter prefix counts as the address alone and the start logs
+  a warning.
+- Every route of the host: `ip -j -4 route show table all` and `ip -j -6
+  route show table all` (without a family flag `ip` lists IPv4 only), parsed
+  strictly (a list of objects with a destination in its family, at most
+  4096 routes, 4 MiB). Every destination except the default route, the
+  local and VPN tables included, is denied with its own prefix (only the
+  host's *addresses* widen: IPv6 to /56). Destinations shorter than /8
+  (IPv4) or /16 (IPv6) read like a default route and are left out: OpenVPN's
+  `0.0.0.0/1` + `128.0.0.0/1` and `2000::/3` would otherwise deny the
+  internet; the fixed ranges still cover private space inside them. The
+  `IPAddressDeny=` value may not pass 64 KiB (`MAX_DENY_TEXT`): a longer
+  list refuses the start with `addresses` ("too long"), and a status that
+  finds it too long reports `addressesApplied: false`.
+  An IPv6 read failing is tolerated only on a host with no IPv6 address.
+- Fail closed: an empty list, an address or route the parser finds odd, or
+  `ip` failing refuses the start (`addresses`). While sessions run the
+  status call reports `addressesApplied: false` when the list cannot be
+  read, parsed or applied, and RAST ends the session (`addresses`).
+- Addresses that change while sessions run: the 10 s status call compares
+  the list, adds new entries to each session's sets (`nft add element`) and
+  to the units' `IPAddressDeny` (`systemctl set-property --runtime`);
+  removed addresses stay denied until the session ends.
+
+**Ruleset**, loaded inside the netns and read back:
+
+```
+table inet rast {
+  set deny4 { type ipv4_addr; flags interval; elements = { … } }
+  set deny6 { type ipv6_addr; flags interval; elements = { … } }
+  chain output {
+    type filter hook output priority 0; policy accept;
+    icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+    ip daddr @deny4 reject with icmpx type admin-prohibited
+    ip6 daddr @deny6 reject with icmpx type admin-prohibited
+  }
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
+  }
+}
+```
+
+Neighbour discovery with hop limit 255 is the one traffic toward link-local
+and multicast addresses, so IPv6 reaches pasta's gateway. Loopback inside
+the netns is denied too, as §9 says; the browser unit's `IPAddressDeny`
+does the same, and the spike's Chrome ran that way. Phase 5's resolver and
+private-range settings add `accept` rules for an address and port before the
+deny rules.
+
+**Uplink.** The net unit (§18.7) runs:
+
+```
+/usr/bin/pasta --config-net --netns /proc/<holder pid>/ns/net --no-netns-quit
+  --runas rast-ses-net --foreground --quiet --ns-ifname tap0
+  --map-host-loopback none --map-guest-addr none
+  -t none -u none -T none -U none
+  --no-dhcp --no-dhcpv6 --no-ra --no-dhcp-dns --no-dhcp-search
+```
+
+- `--map-host-loopback none` and `--map-guest-addr none`: pasta's default
+  maps the gateway's address to the host's loopback (§14), and the guest's
+  own address to the host's.
+- `-t none -u none -T none -U none`: pasta forwards ports by default in
+  both directions; `-T`/`-U` `auto` would expose the host's loopback ports.
+- `--config-net` copies the host's addresses and default routes into the
+  netns, so the guest's own address equals the host's: the deny sets cover
+  it, and Chrome's `WebRtcIPHandling` policy keeps it out of WebRTC (§18.8).
+- `--no-netns-quit`: the holder ends once the uplink is up; pasta then
+  lives as long as its unit.
+- The flags are checked against the installed pasta's `--help` in task 6;
+  a pasta that lacks one refuses starts (`no_pasta`, "pasta is too old").
+
+**Holder.** The helper forks a child that enters the netns
+(`setns(/run/netns/rast-<session>)`) and waits on a pipe; pasta joins it
+through `/proc/<child>/ns/net`. The child lives until the helper sees `tap0`
+with its addresses inside the netns, so the pid stays the holder's while
+pasta joins, and the tap's presence inside the right netns confirms the join.
+
+**Resolver.** `resolv.conf` names Cloudflare's and Quad9's public resolvers
+(IPv4 and IPv6, constants in `netrules.rs`), `options timeout:2
+attempts:2`; `hosts` holds only `localhost` lines. Both are bound over
+`/etc/` in the browser unit, so the host's stub, search domains and LAN
+names stay out. The resolvers are public addresses, so the deny sets leave
+them reachable without a special rule; an administrator's resolver is phase
+5.
+
+**Walls**, each enough alone for the hard rule:
+
+1. nftables inside the netns (above).
+2. `IPAddressDeny` with the same sets on the browser unit (cgroup BPF on
+   Chrome's sockets).
+3. `IPAddressDeny` with the same sets on the net unit (pasta's host-side
+   sockets).
+
+| Failure | Result |
+| --- | --- |
+| pasta missing or too old | starts refused, `no_pasta`; Install row |
+| `nft` or `ip` fails, read-back differs | start refused, everything undone |
+| pasta ends during a session | the browser unit stops (`BindsTo`), reason `exited` / `uplink` |
+| an unknown or empty address list | start refused, `addresses` |
+| host addresses change | added to every session's sets within 10 s |
+
+### 18.7 Units
+
+The helper starts each unit with `systemd-run --unit=… --collect --quiet`
+and these properties; every value comes from the helper's own checks.
+`<s>` is the session id, `<rs>` its runtime folder, `<ds>` its disk folder.
+
+**Net unit** `rast-session-<s>-net.service`, root until pasta drops to
+`rast-ses-net`:
+
+```
+-p Description=RAST session <s> network
+-p BindsTo=rast-app-<app>.service -p After=rast-app-<app>.service
+-p Type=exec -p KillMode=control-group -p TimeoutStopSec=5 -p Restart=no
+-p CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE
+-p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes
+-p DevicePolicy=closed -p DeviceAllow=/dev/net/tun rw
+-p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
+-p LockPersonality=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
+-p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+-p IPAddressDeny=<deny4> <deny6>
+-p MemoryMax=256M -p TasksMax=16 -p CPUWeight=50 -p LimitCORE=0
+-p StandardOutput=null -p StandardError=journal
+/usr/bin/pasta …  (§18.6)
+```
+
+**Browser unit** `rast-session-<s>-browser.service`:
+
+```
+-p Description=RAST browser session <s>
+-p BindsTo=rast-session-<s>-net.service -p After=rast-session-<s>-net.service
+-p BindsTo=rast-app-<app>.service -p After=rast-app-<app>.service
+-p Type=exec -p KillMode=control-group -p TimeoutStopSec=10 -p Restart=no
+-p User=rast-ses-<app>-u<id> -p Group=rast-ses-<app>-u<id>
+-p NetworkNamespacePath=/run/netns/rast-<s>
+-p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities=
+-p ProtectSystem=strict -p ProtectHome=tmpfs -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes
+-p ProtectProc=invisible -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+-p ProtectControlGroups=yes -p ProtectHostname=yes -p LockPersonality=yes -p RestrictRealtime=yes
+-p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
+-p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+-p IPAddressDeny=<deny4> <deny6>
+-p TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755
+-p TemporaryFileSystem=/etc/opt:ro            (Chromium: /etc/chromium:ro)
+-p BindReadOnlyPaths=<the browser's folder, when below /opt>  -/var/cache/fontconfig
+-p BindReadOnlyPaths=<rs>/config/policy:/etc/opt/chrome/policies/managed   (Chromium: /etc/chromium/policies/managed)
+-p BindReadOnlyPaths=<rs>/config/resolv.conf:/etc/resolv.conf <rs>/config/hosts:/etc/hosts
+-p BindReadOnlyPaths=<rs>/config/session.json:/run/session/session.json
+-p BindPaths=<rs>/x11:/tmp/.X11-unix <rs>/audio:/run/session/audio <rs>/cdp:/run/session/cdp <rs>/private:/run/session/private
+-p BindPaths=<profile>:/run/session/profile <ds>/downloads:/run/session/downloads <ds>/cache:/run/session/cache
+-p BindReadOnlyPaths=<ds>/uploads:/run/session/uploads
+-p NoExecPaths=/run/session/downloads /run/session/uploads /run/session/cache
+-p InaccessiblePaths=-<data_dir> -<storage roots> -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec
+-p TemporaryFileSystem=/dev/shm:mode=1777,size=512M
+-p UMask=0027 -p LimitCORE=0
+-p MemoryHigh=1536M -p MemoryMax=2G -p TasksMax=1024 -p CPUWeight=50
+-p Environment=HOME=/run/session/profile/home LANG=C.UTF-8 TZ=<timezone> XDG_RUNTIME_DIR=/run/session/private
+-p StandardOutput=null -p StandardError=journal
+/usr/local/bin/rast session browser
+```
+
+- Kept off, as §9 says: `MemoryDenyWriteExecute` (V8's JIT),
+  `RestrictNamespaces` and `PrivateUsers` (Chrome's sandbox makes user, pid
+  and net namespaces), `ProtectClock`, `SystemCallFilter` (phase 5 tunes
+  one).
+- `PrivateDevices=yes` with no node: Chrome draws in software (§1); the
+  `render` lease stays reserved.
+- The browser program writes its own lines only; Chrome's, Xvfb's and
+  PulseAudio's stderr go to `/dev/null` (§9: no URLs in logs).
+
+**Stream unit** `rast-session-<s>-stream.service`:
+
+```
+-p Description=RAST stream of session <s>
+-p BindsTo=rast-session-<s>-browser.service -p After=rast-session-<s>-browser.service
+-p Type=exec -p KillMode=control-group -p TimeoutStopSec=5 -p Restart=no
+-p User=rast-ses-<app>-s<n> -p Group=rast-ses-<app>-s<n> -p SupplementaryGroups=<the node's group, with a GPU>
+-p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities=
+-p ProtectSystem=strict -p ProtectHome=tmpfs -p PrivateTmp=yes -p PrivateIPC=yes
+-p PrivateDevices=yes -p BindPaths=<each leased node> -p DeviceAllow=<each leased node> rw
+-p ProtectProc=invisible -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+-p ProtectControlGroups=yes -p ProtectHostname=yes -p ProtectClock=yes -p RestrictNamespaces=yes
+-p LockPersonality=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes -p SystemCallArchitectures=native
+-p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+-p IPAddressDeny=localhost link-local multicast <each of the host's own addresses alone: /32, /128>
+-p SocketBindDeny=ipv4:tcp ipv6:tcp
+-p TemporaryFileSystem=/run:mode=0755 /var:mode=0755 /srv /mnt /media /opt:mode=0755
+-p BindReadOnlyPaths=<rs>/config/session.json:/run/session/session.json <rs>/x11:/run/session/x11 <rs>/audio:/run/session/audio
+-p BindPaths=<rs>/stream:/run/session/stream
+-p BindReadOnlyPaths=<the package's version folder>:/run/session/package
+-p BindReadOnlyPaths=<RAST's NVIDIA folder, when the lease uses it>
+-p InaccessiblePaths=-<data_dir> -<storage roots> -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard
+-p TemporaryFileSystem=/dev/shm:mode=1777,size=512M
+-p UMask=0007 -p LimitCORE=0
+-p MemoryHigh=1536M -p MemoryMax=2G -p TasksMax=512 -p CPUWeight=100
+-p Environment=GST_PLUGIN_SYSTEM_PATH_1_0=<the system plugin folder> GST_PLUGIN_PATH_1_0= GST_REGISTRY_1_0=/tmp/gst-registry.bin
+-p Environment=LD_LIBRARY_PATH=<RAST's NVIDIA folder>   (only when the lease uses it)
+-p StandardOutput=null -p StandardError=journal
+/run/session/package/<sessions.stream>
+```
+
+- Leased nodes: VA-API → the render node; NVENC → `nvidiactl`,
+  `nvidia<minor>`, `nvidia-uvm`; software → none. Each is a character
+  device the helper found itself (§18.2, lease → devices).
+- Host netns, so LAN and Tailscale clients reach R; private ranges stay
+  allowed here, as §4 and §9 say. No TCP listener (`SocketBindDeny`); the
+  package reaches the program over `stream.sock` only.
+- `MemoryDenyWriteExecute` stays off: GStreamer's ORC and NVIDIA's
+  libraries generate code.
+
+### 18.8 The browser program and Chrome
+
+`rast session browser` runs as the browser user inside the browser unit. It
+reads `/run/session/session.json` (format 1, root-written, no secret: size,
+scale, locale, the browser's path and kind, the package's uid, the audio
+switch) and then:
+
+1. Checks the profile (§18.5) and the cache folder, and creates `chrome/`
+   and `home/` inside the profile when absent.
+2. Waits up to 5 s for `tap0` with a default route in its netns, then
+   watches it over netlink; the uplink's end ends the program (`uplink`).
+3. Makes a 128-bit X cookie, writes `/tmp/.X11-unix/Xauthority` (0640, the
+   stream user's group reads it) and starts `Xvfb :0 -screen 0
+   <w>x<h>x24 -nolisten tcp -auth … -displayfd <fd>`.
+4. With audio: writes `private/pulse.pa` and starts `pulseaudio -n -F
+   private/pulse.pa --daemonize=no --system=no --exit-idle-time=-1
+   --disallow-exit --disallow-module-loading --use-pid-file=no`:
+
+   ```
+   load-module module-native-protocol-unix socket=/run/session/private/pulse/native auth-anonymous=1
+   load-module module-pipe-sink file=/run/session/audio/pcm sink_name=rast format=s16le rate=48000 channels=2 use_system_clock_for_timing=yes
+   set-default-sink rast
+   ```
+
+   The socket's folder is the unit's own (0700), so anonymous access means
+   the session's own processes only. `use_system_clock_for_timing` keeps
+   Chrome's playback clock steady while the stream side reads slowly; task
+   21 confirms PulseAudio 17's behaviour with a full FIFO.
+5. Starts Chrome with the fixed flags below, the CDP pipe on descriptors 3
+   and 4, `DISPLAY=:0`, `XAUTHORITY`, `PULSE_SERVER` and `TZ`.
+6. Relays CDP to `/run/session/cdp/cdp.sock` (0660): one client at a time,
+   accepted only when `SO_PEERCRED` is the package's uid; NUL-framed JSON
+   both ways, 16 MiB per message.
+7. Keeps X input focus on Chrome's window (no window manager runs).
+8. Checks the sandbox 3 s after start and whenever a renderer appears:
+   every renderer, GPU and utility process shows `Seccomp: 2` and
+   `NoNewPrivs: 1` in `/proc/<pid>/status`, and renderers sit in a user
+   namespace other than the program's. One miss stops Chrome; the program
+   writes `sandbox` to `private/end-reason` and exits 78, and the session
+   ends `exited` / `sandbox`.
+
+**Chrome's flags**, fixed in `chrome.rs`:
+
+```
+--kiosk --window-position=0,0 --window-size=<w>,<h> --force-device-scale-factor=<scale>
+--user-data-dir=/run/session/profile/chrome
+--disk-cache-dir=/run/session/cache --disk-cache-size=268435456
+--remote-debugging-pipe --no-first-run --no-default-browser-check --password-store=basic
+--hide-crash-restore-bubble --lang=<locale> --ozone-platform=x11
+--disable-background-timer-throttling --disable-renderer-backgrounding
+--autoplay-policy=no-user-gesture-required
+about:blank
+```
+
+A test walks every input and asserts that none of these appears:
+`--no-sandbox`, `--disable-setuid-sandbox`, `--disable-namespace-sandbox`,
+`--disable-seccomp-filter-sandbox`, `--disable-gpu-sandbox`, `--no-zygote`,
+`--single-process`, `--enable-automation`, `--headless`,
+`--remote-debugging-port`, `--remote-debugging-address`,
+`--disable-web-security`, `--ignore-certificate-errors`,
+`--allow-running-insecure-content`, `--user-agent`. Values in the flags are
+numbers and checked locales only.
+
+**Managed policy**, `config/policy/rast.json` (the spike's set, extended):
+
+| Policy | Value | Why |
+| --- | --- | --- |
+| `URLBlocklist` | `file://*`, `chrome://*`, `devtools://*`, `chrome-untrusted://*`, `view-source:*` | §9 |
+| `ExtensionInstallBlocklist` | `["*"]` | §1 (allow-list per group in phase 5) |
+| `DownloadDirectory`, `PromptForDownloadLocation`, `DownloadRestrictions` | `/run/session/downloads`, false, 1 (dangerous files blocked) | downloads land in the session folder; the spike's 3 blocked all |
+| `DeveloperToolsAvailability` | 2 | — |
+| `BrowserSignin`, `SyncDisabled`, `PasswordManagerEnabled` | 0, true, false | Chrome's own account features stay off; site sign-ins keep their cookies in the profile |
+| `BrowserGuestModeEnabled`, `BrowserAddPersonEnabled` | false | one profile per account |
+| `RestoreOnStartup` | 1 | tabs come back after a stop |
+| `PrintingEnabled` | false | — |
+| `WebRtcIPHandling` | `default_public_interface_only` | pasta copies the host's addresses into the netns |
+| `DefaultNotificationsSetting`, `DefaultGeolocationSetting`, `DefaultSensorsSetting`, `DefaultSerialGuardSetting`, `DefaultWebUsbGuardSetting`, `DefaultWebHidGuardSetting`, `DefaultWebBluetoothGuardSetting`, `DefaultFileSystemReadGuardSetting`, `DefaultFileSystemWriteGuardSetting` | 2 | §8: denied until the window asks per site (after the MVP) |
+| `AudioCaptureAllowed`, `VideoCaptureAllowed` | false | the server has no microphone or camera for the person |
+| `AllowFileSelectionDialogs` | true, with every chooser intercepted over CDP | §14: the spike's `false` may stop `fileChooserOpened`; task 23 confirms. Until then a dialog that is not intercepted lists the unit's own file system (the sensitive paths are inaccessible to it, see §18.7); task 23 checks the interception and decides whether to turn the policy off |
+| `ExternalProtocolDialogShowAlwaysOpenCheckbox` | false | no "always open" choice for external protocols |
+| `AutoLaunchProtocolsFromOrigins` | `[]` | no origin launches an external program by itself |
+| `MetricsReportingEnabled`, `BackgroundModeEnabled`, `DefaultBrowserSettingEnabled` | false | — |
+
+**Flags.** The fixed list holds no flag of `FORBIDDEN_FLAGS`; gate A grew the
+list to 29 (`--no-sandbox` and friends plus `--renderer-cmd-prefix`,
+`--utility-cmd-prefix`, `--gpu-launcher`, `--browser-subprocess-path`,
+`--disable-features`, `--js-flags`, `--disable-site-isolation-trials`,
+`--in-process-gpu`, `--load-extension`, `--proxy-server`,
+`--host-resolver-rules`, `--remote-allow-origins`,
+`--allow-file-access-from-files`,
+`--unsafely-treat-insecure-origin-as-secure`). A flag matches by prefix, so
+`--x=value` and longer names count. The sandbox watch names a process by
+pid and start time (`/proc/<pid>/stat`, field 22), so a reused pid is a new
+process, and `verified` is set only by a renderer in its own user namespace
+with more `Seccomp_filters` than the program (where the kernel prints the
+count); a GPU process alone never sets it.
+
+Chrome draws in software because the unit has no GPU node, the measured
+d1 setup (§1); the policy leaves hardware acceleration at its default.
+
+**Discovery**, in the helper and in the status answer, from a fixed list
+(`chrome.rs`, tested against fixture trees):
+
+| Order | Path | Name | Policy folder |
+| --- | --- | --- | --- |
+| 1 | `/opt/google/chrome/chrome` | Google Chrome | `/etc/opt/chrome/policies/managed` |
+| 2 | `/usr/lib/chromium/chromium` (Debian, Arch) | Chromium | `/etc/chromium/policies/managed` |
+| 3 | `/usr/lib64/chromium-browser/chromium-browser` (Fedora, RHEL family) | Chromium | `/etc/chromium/policies/managed` |
+| 4 | `/usr/lib64/chromium/chromium` (openSUSE) | Chromium | `/etc/chromium/policies/managed` |
+
+- The file must be an ELF executable owned by root and writable by nobody
+  else. Scripts, links leaving these folders, and anything resolving into
+  `/snap` are refused (Ubuntu's `chromium-browser` is the snap stub).
+- The version comes from the package manager's owner query
+  (`dpkg-query -S`/`-W`, `rpm -qf`, `pacman -Qo`, as §17.18.5 reads
+  owners), never from running the binary; unknown is allowed.
+- Needs: `chromium` (Debian `chromium`, Fedora `chromium`, RHEL family
+  `chromium` from EPEL, openSUSE `chromium`, Arch `chromium`); on Ubuntu
+  the requirement row links Google Chrome's download page instead of an
+  Install button.
+- On a system that limits unprivileged user namespaces through AppArmor
+  (Ubuntu 23.10 and later), Chrome's sandbox works through the `chrome`
+  profile shipped with the system; a Chromium without such a profile fails
+  the sandbox check, and the session says so rather than run without it.
+
+**Built (task 5, 2026-12-07).** A manual run in a unit with
+`PrivateNetwork=yes` and the browser unit's hardening showed Chrome 158 with
+`NoNewPrivs 1` and `Seccomp 2` in every process, renderers and the storage
+service in their own user namespace, the CDP relay answering
+`Browser.getVersion` for the package uid, and root and the stream uid
+refused. What the build added to this section:
+
+- Xvfb gets `__EGL_VENDOR_LIBRARY_DIRS=/nonexistent`: on a host with
+  NVIDIA's userspace libraries libglvnd otherwise loads NVIDIA's EGL in a
+  unit without the device node and Xvfb stops at start.
+- The unit's own properties install a seccomp filter, so `Seccomp: 2` alone
+  proves little inside it. The check also requires a renderer's
+  `Seccomp_filters` to exceed the program's own count (Chrome adds its
+  filter on top), where the kernel prints the count. Chrome's GPU process
+  (software drawing) and its network service (`--service-sandbox-type=none`,
+  as Chrome ships it on Linux) carry only the unit's filter; they pass the
+  basic rule, the renderers carry the browser's own sandbox.
+- A process is judged after it shows in two scans 250 ms apart; with no
+  renderer passing within 10 s the session ends with `sandbox`.
+- End reasons written to `private/end-reason`: `sandbox`, `uplink`,
+  `display`, `crashed`, `profile`, `config`, `failed`; a stale file is
+  removed at start.
+- PulseAudio's pipe-sink makes the FIFO 0666; the program sets it to 0640.
+- The uplink watch reads `/proc/net/route` for `tap0` each second after a
+  5 s start window.
+- Open for task 17/18: Xvfb's size is in device pixels and `--window-size`
+  matches it; with a scale above 1 the window sends device pixels (only
+  scale 1 was tried in this run).
+
+### 18.9 The package
+
+**Server program** (`rast-browser`, in `rast-app-browser.service`):
+
+- *Start.* On the window's `start` message (account from `X-Rast-User`): a
+  `video-encode` lease at the window's size (`software: true`), then `POST
+  /v1/sessions`. Refusals become the window's messages ("An administrator
+  allows browser sessions in Control Panel → Hardware").
+- *Attach.* A WebSocket attaches to the account's running session only when
+  `X-Rast-User` owns it; administrators included, any other account gets the
+  socket closed. The session id in the window's message is a hint (§6).
+- *CDP* over `cdp.sock` after checking `SO_PEERCRED` = `peers.browserUid`:
+  §8's table (tabs as targets, popups as tabs, ≤ 10 tabs, navigation,
+  history, titles, page dialogs, permissions denied, downloads, file
+  chooser). The package enables no `Runtime` domain on pages and sends no
+  script into them, so sites see an ordinary Chrome (§18.15).
+- *Stream* over `stream.sock` after checking `SO_PEERCRED` =
+  `peers.streamUid`: W frames in; input, clipboard, signalling and pause or
+  resume out.
+- *Input routing.* Keys, mouse and wheel go to the stream program (XTest);
+  text the key table lacks and IME composition go to CDP
+  (`Input.insertText`, `Input.imeSetComposition`). One ordered queue lives in
+  the stream program for both transports: it sends a CDP-bound event to the
+  server and waits for its acknowledgement before the next XTest event, so a
+  committed word arrives before the Enter typed after it.
+- *Downloads.* `Browser.setDownloadBehavior` (`allowAndName`) into
+  `downloadsInBrowser`. On `downloadWillBegin` with a size over 4 GiB or the
+  account's free quota: `Browser.cancelDownload`. On completion: open the
+  file in `downloads/` with `O_NOFOLLOW`, require a regular file with one
+  link owned by `peers.browserUid`, move it into Home → Downloads with the
+  chunked upload, record `browser.download`, delete it. The window shows
+  progress and "Show in File Station".
+- *Uploads.* `Page.setInterceptFileChooserDialog`; on `fileChooserOpened`
+  the window asks "This device" or "RAST files" (`ui.pickFiles`). Bytes from
+  the device travel over the WebSocket in 512 KiB pieces; RAST files come
+  through `/v1/files/bytes` with ranges. The server writes them into
+  `uploads/` (0640, group of the browser user), then calls
+  `DOM.setFileInputFiles` with `uploadsInBrowser` paths. 2 GiB per chooser.
+- *Stop.* The window's Close or the package's own end; `DELETE
+  /v1/sessions/{id}`. With §18.16 #8 (a): 30 minutes after the last window
+  left.
+
+**Stream program** (`rast-browser-stream`, in the stream unit):
+
+| Part | Does |
+| --- | --- |
+| `capture` | x11rb (pure Rust) to `/run/session/x11/X0`, `SO_PEERCRED` = the browser user, Xauthority from the bound folder; XShm by descriptor (memfd), XDamage-gated grabs of the damaged rectangles into a kept frame, nothing grabbed while nothing changes (§5); XFixes cursor shapes (≤ 128 × 128, cached by serial) |
+| `encode` | `appsrc` → `nvh264enc` fed BGRx (§2.4 tuning), `vapostproc ! vah264enc`, or `x264enc tune=zerolatency speed-preset=ultrafast intra-refresh=false bframes=0`, per the lease's element; CBR with ~100 ms VBV; IDR on request; `max_num_reorder_frames=0` added to NVENC's SPS (§2.5) |
+| `w` | §6's binary frames to the server; acks on decode; ~50 ms send budget before the encoder; ack timeout only with an empty queue; AIMD bitrate (`abr=1`, a7e65be) with thresholds that follow the measured jitter (§14) |
+| `rtc` | `webrtcbin`: H.264 (`rtph264pay aggregate-mode=zero-latency`), data channel `input` (ordered), NACK/RTX, PLI/FIR → IDR, TWCC feeding the encoder's bitrate; ICE over UDP with host and srflx candidates; remote candidates on loopback, link-local, multicast or the host's own addresses dropped |
+| `input` | DOM `code` → X keycode (US layout), XTest keys, buttons, wheel and moves (coalesced per frame); the ordered queue above |
+| `clipboard` | Owns `CLIPBOARD` with the device's text, then Ctrl+V; watches owner changes (XFixes) and sends the page's text to the window; text only, 1 MiB |
+| `audio` | Reads the FIFO all the time (no viewer: read and drop); with a viewer `opusenc` 48 kHz 20 ms frames → W binary type 3, or R's audio track |
+| `control` | `stream.sock` (0660, `SO_PEERCRED` = the package's uid): one client; pause when the window is hidden, resume with an IDR |
+
+The program sets `PR_SET_DUMPABLE 0`, loads GStreamer plugins from the
+system folder only, and treats everything from X (pixels, cursor images,
+selection text) as untrusted input of bounded size.
+
+**Window** (`ui/`, built with RAST's `build-app.mjs` at the commit in
+`rast-commit.txt`):
+
+- Tab strip (titles and icons from CDP, ≤ 10), address bar (an address or a
+  search), Back, Forward, Reload/Stop, a menu with Downloads and Close.
+- Video: a `<canvas>` fed by WebCodecs `VideoDecoder` with
+  `optimizeForLatency` (W), or a `<video>` with `jitterBufferTarget = 0`
+  (R); the newest frame drawn per animation frame; cursor drawn by CSS from
+  the shapes; letterboxed when the window's size differs from the session's.
+- Input: pointer and wheel scaled to the screen; keys by `code`; a hidden
+  `<textarea>` takes composition events for IME (`compositionupdate` →
+  `imeSetComposition`, `compositionend` → `insertText`); Mac: Cmd+C, V, X,
+  A, Z, Shift+Z, F → Ctrl; Cmd+L focuses the address bar; Cmd+T, W, R and
+  Cmd+[, ] act on the window's tabs and history; Cmd+←/→ → Home/End;
+  Option+←/→ → Ctrl+←/→; Cmd+Backspace deletes to the line start.
+- Hidden window (`visibilitychange`, minimised): pause; shown: resume.
+- Reconnect at once after a drop with the session id, then a keyframe; input
+  typed during the gap is dropped (§6).
+- Audio: W's Opus frames through `AudioDecoder` into an `AudioWorklet`; R's
+  track as is. The first click in the window starts audio where the
+  device's browser asks for a gesture.
+- Dialogs open over the window only.
+
+**Window protocol** (`PROTOCOL.md`, text messages as JSON, binary as §6):
+
+| Direction | Messages |
+| --- | --- |
+| window → server | `start {width, height, scale, audio, locale, timezone}`, `attach {sessionId}`, `tab.*` (new, close, activate), `navigate {url}`, `back`, `forward`, `reload`, `stop`, `input` (W), `ack {seq}`, `pause`, `resume`, `clipboard {text}`, `rtc.offer/answer/candidate`, `upload.*`, `dialog.answer`, `close` |
+| server → window | `ready {sessionId, browser, encoder}`, `tabs {…}`, `nav {…}`, `cursor {…}`, `clipboard {text}`, `download.*`, `chooser {…}`, `dialog {…}`, `rtc.*`, `ended {reason}`, `error {code}`; binary: 1 H.264, 3 Opus |
+
+**Build and release**, modelled on RAST Web:
+
+- Cargo workspace `server` + `stream`, edition 2024, the toolchain of
+  `rust-toolchain.toml`, AGPL-3.0-only. The stream program links GStreamer
+  dynamically through `gstreamer-rs` with features capped at `v1_20`, so a
+  build on the Ubuntu 22.04 runner (glibc 2.35, GStreamer 1.20) runs on
+  newer systems; x11rb needs no C library.
+- `scripts/build.sh <RAST checkout> [out]` builds the window with RAST's
+  frontend; no WebAssembly.
+- `.github/workflows/rast-browser.yml`: tests on every change (fmt, clippy,
+  tests, third-party notices, the window's typecheck and tests); on a tag
+  `rast-browser-v<version>` builds x86_64 (ubuntu-22.04) and aarch64
+  (ubuntu-24.04-arm), attests and publishes the release.
+- `catalog.config.json`: `packages.rast-browser` (app id `browser`, API
+  prefix `/api/browser`, event prefix `browser.`, `releaseRepos`, GitHub
+  attestations, icon), left out of the published catalog until phase 5 or
+  listed as a preview (§18.16 #4); `minRastVersion` is the first release
+  with host API 13.
+
+### 18.10 Tests
+
+| Layer | Tests |
+| --- | --- |
+| Network rules (`netrules.rs`) | Deny sets from `ip -j addr` fixtures: private and public IPv4 with their prefixes, global IPv6 → its /64, prefixes shorter than /16 or /48 → the address alone, temporary IPv6 addresses, an empty list, an unknown family or a parse error → refusal; additions when the list changes; the ruleset against a golden file; the read-back comparison on `nft -j` fixtures (equal; an element missing; a rule added or reordered → mismatch) |
+| Chrome (`chrome.rs`) | Discovery on fixture trees for each row of §18.8 and for the snap stub, a script, a link out of the folder, a group-writable binary; every flag set for every input checked against the forbidden list; the policy against a golden file; locales and scales out of range refused |
+| Names and manifest | User names, shortening, uniqueness over a generated set of app ids and account ids; `app.server.sessions` parsed, refused on unknown fields, `stream` checked like `executable`; the needs tables |
+| Helper area (fixture) | A fake `Host` (the seam `apps.rs`'s tests use) records every argv and answers `ip`, `nft`, `useradd`, `getent`, `systemctl` and `systemd-run` from scripts: the ten steps in order; a fault at each step → its refusal code and the undo list in reverse; golden argv for the three units; `stop` and the start-up sweep; the profile walk in a temporary tree (links, wrong mode, a non-empty fresh folder; owners injected) |
+| Browser program | `session.json` parsing; NUL framing and the 16 MiB cap; peer checks over socket pairs; the sandbox check on fixture `/proc/<pid>/status` files; the Xauthority bytes |
+| Session table and service | Limits (per account, per server, starts at once, memory); revisions, waiters, ended list; each end reason, including a lease's end ending the session and the session's end ending the lease (`session-ended`); grant taken back; access lost; a new server pid |
+| Host API 13 (`tests/api_e2e.rs`, scripted helper as for host API 12) | `granted: false` and 403 without the grant; 503 `helper_old`, `not_ready` with requirements, `low_memory`, `busy`; a start; `session_exists` with the id; `too_many_sessions`; `lease_mismatch`; `lease_unsupported`; `DELETE` and the lease's end; revoke, administrator End, deactivation and restart reasons; the long poll; chunked upload (quota, name taken, wrong offset, complete with File Station's events, idle drop); byte ranges; administrator routes 403 for other accounts; `hardware.sessions` in `KNOWN_EVENTS`; activity-log entries hold no URL |
+| Frontend | Session rows, the switch's text and states, requirement rows with Install; the SDK export list (`sdk-v1.json`) |
+| Root-only, this server (`scripts/test-session-netns.sh`) | Runs the branch's helper on its own socket (`RAST_TERMINAL_SOCKET`, `RAST_TERMINAL_PEER_USER`), prepares a throwaway app with a stub stream program, starts a real session and checks from a probe unit joining the session's netns as its browser user with the browser unit's properties: every socket listening on the host (`ss -Hltnu`) refused on every host address and on loopback; the gateway, cloud metadata, the Docker bridge and Tailscale addresses refused; DNS to the host's stub refused, to the public resolvers answered; public HTTPS over IPv4 and IPv6 reachable. Inside the browser unit: `/run` holds only the session's folders; the host's abstract sockets are absent (`ss -xl`); `/proc` shows only the unit's processes; renderers show `Seccomp: 2`, `NoNewPrivs: 1` and their own user namespace; Chrome's flags match the list. Killing pasta ends the session; `stop` leaves no unit, netns or session folder and keeps the profile. The script lists what it creates and removes only that, and runs with the maintainer's OK |
+| Package | Server: protocol, attach rules (owner only, administrators included), download checks on temporary folders (links, hard links, other owners injected), upload names, CDP routing with a fake CDP peer. Stream: SPS rewrite, W framing, ack and bitrate state machine, key table, ICE candidate filter, clipboard bounds. Window: key and Mac mapping, IME sequences, transport switch decisions, reconnect, decoder queue |
+
+### 18.11 Tasks
+
+Each Rust task ends with `cargo fmt --all -- --check`, `cargo clippy
+--locked --all-targets -- -D warnings` and its tests; each frontend task
+with `npm run typecheck` and `npm test` in `frontend/`; all as the
+repository's owner with the disk `TMPDIR` (§17.12). The test-runner runs the
+full suite after each task. Package containers and builds run one at a time
+with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
+
+| # | Task | Owner | Files | Done when | After | Size |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Network rules | implementer | `src/sessions/netrules.rs` | the network-rule tests | — | S |
+| 2 | Chrome discovery, flags, policy | implementer | `src/sessions/chrome.rs` | the Chrome tests | — | S |
+| 3 | Manifest field and needs | implementer | `src/packages/manifest.rs`, `docs/rast-package.schema.json`, `src/hardware/needs.rs` | the manifest and needs tests | — | S |
+| 4 | Helper `session` area: users, folders, profile walk, netns and ruleset, holder and net unit, browser and stream units, stop, status, sweep | implementer | `src/terminal/{mod,helper,unit,sessions}.rs`, `src/terminal/apps.rs` (the `sessions` bind) | the fixture tests and golden argv | 1, 2, 3 | L |
+| 5 | Browser program | implementer | `src/sessions/browser.rs`, `src/main.rs` | its unit tests; a manual run under `systemd-run` on this server shows Chrome sandboxed with the relay answering | 2 | L |
+| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs`; (9) a profile with more than 65 536 files in one folder (a page fetching about 70 000 small unique URLs) still starts and measures, and Chrome's cache lives in `/run/session/cache` on the data disk and is gone after the stop; (10) `status` lists `unrecorded` for a unit with no record and RAST stops it; (11) after a reboot an existing profile is still accepted; (12) the `trusted.rast.owner` attribute is present on the profile (`getfattr -n trusted.rast.owner`) and a non-root user cannot read it; (13) rename the profile between the helper's check and the unit start (a second folder, same owner and mode 0700, in its place) and confirm the browser program refuses with the end reason `profile-changed` | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
+| 7 | Session table and service | implementer | `src/sessions/{mod,service}.rs`, `src/hardware/{lease_service,leases}.rs`, `src/apphost/mod.rs`, `src/main.rs` | the session tests | 4 | M |
+| 8 | Host API 13 routes, chunked upload, byte ranges | implementer | `src/apphost/{host_sessions,host_api}.rs`, `tests/api_e2e.rs` | the host API 13 tests | 7 | M |
+| 9 | Administrator routes, `sessions` grant key, events, audit | implementer | `src/api/hardware.rs`, `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs`, `tests/api_e2e.rs` | the administrator tests | 7 | S |
+| 10 | Control Panel → Hardware: Browser sessions switch, sessions under In use with End, requirement rows | ui-builder | `frontend/src/apps/controlpanel/hardware*.ts`, `frontend/src/core/types.ts`, tests | with `scripts/run-local.sh` and a scripted helper: the switch, a session row and End follow live; screenshots light, dark and phone width | 9 | M |
+| 11 | File Station picker in the SDK | ui-builder | `frontend/src/core/sdk.ts`, `sdk-v1.json`, `frontend/src/apps/files/picker.ts` | the SDK test lists `ui.pickFiles`; a test window picks a file | — | S |
+| 12 | RAST docs | docs-writer | `docs/APP-PACKAGES.md` (`hostApi` 13, `sessions`, upload routes), `docs/API.md`, `docs/TERMINAL.md` (`session` 1), `docs/ARCHITECTURE.md`, `docs/GROUPS.md` (event kind), `CHANGELOG.md`, §1/§4 here and this section's status | coordinator review | 8–11 | S |
+| 13 | Security review, gate A | security-reviewer | the RAST PR, with §18.14 and task 6's output | findings fixed or answered | 6, 12 | — |
+| 14 | RAST rollout | coordinator | — | §18.12 steps 1–4 | 13 | — |
+| 15 | Package scaffold: workspace, manifest, `PROTOCOL.md`, build script, workflow, catalog entry (unpublished) | implementer | `apps/rast-browser/**`, `.github/workflows/rast-browser.yml`, `catalog.config.json` | the workflow's test job passes on the PR | 3 | M |
+| 16 | Server program: host client, start and attach, CDP control, window protocol, W relay, input routing | implementer | `server/src/*` | its tests; against RAST from task 8 on `run-local.sh`, a session starts, tabs and navigation work through `curl`-driven messages | 15, 8 | L |
+| 17 | Stream program, W: capture, encoders per lease, SPS fix, acks and bitrate, XTest input with the ordered queue, cursor shapes, pause and resume | implementer | `stream/src/*` | its tests; a frame dump decodes; typing via the queue keeps its order | 15 | L |
+| 18 | Window: tabs, address bar, buttons, W canvas, input with IME and Mac shortcuts, hidden → pause, reconnect | ui-builder | `ui/*` | its tests; against a mock server the window draws frames and sends input | 15 | L |
+| 19 | First light on this server: control path and W video; latency S2 and S3 as §2.4; Google sign-in smoke check | coordinator + test-runner | — | a page browses in the window; numbers recorded in §2-style tables; the sign-in result recorded | 14, 16, 17, 18 | — |
+| 20 | R: `webrtcbin` video, data channel input, NACK/RTX/PLI, TWCC → bitrate, ICE filter; the window's peer connection and the W ↔ R switch | implementer + ui-builder | `stream/src/rtc.rs`, `server/src/window.rs`, `ui/` | LAN and Tailscale clients move to R; W stays through the Tunnel; P1 numbers recorded | 19 | L |
+| 21 | Audio: FIFO → Opus, W audio messages with `AudioDecoder` and `AudioWorklet`, R's audio track; PulseAudio's pipe-sink with a full FIFO checked | implementer + ui-builder | `stream/src/audio.rs`, `ui/` | YouTube plays with sound on both transports; lip sync within 100 ms | 19 (R part: 20) | M |
+| 22 | Clipboard both ways | implementer + ui-builder | `stream/src/clipboard.rs`, `ui/` | copy and paste both ways with plain text | 19 | S |
+| 23 | Downloads and uploads; `AllowFileSelectionDialogs` with interception checked | implementer + ui-builder | `server/src/{downloads,uploads}.rs`, `ui/` | a PDF and a 200 MB file arrive in Home → Downloads live; a Gmail attachment from the device and from RAST files | 8, 11, 19 | M |
+| 24 | Fallbacks: switching on stalls, reconnect and resume, W thresholds that follow jitter; the screen following the window (RandR in Xvfb if it resizes in place, else letterbox and "Fit to window" restarting Chrome with tabs restored) | implementer + ui-builder | stream, server, `ui/` | a cut WebSocket resumes within 2 s with a keyframe; resize behaves as chosen | 20 | M |
+| 25 | Security review, gate B | security-reviewer | the package PR, with §18.14 | findings fixed or answered | 20–24 | — |
+| 26 | Package docs | docs-writer | `apps/rast-browser/{README.md,CHANGELOG.md,PROTOCOL.md}` | coordinator review | 25 | S |
+| 27 | Preview on prod and the live check | coordinator | — | §18.12 steps 5–8, §18.13 | 26 | — |
+
+### 18.12 Rollout
+
+1. RAST PR from `feat/rast-browser-launcher`; gate A (task 13); merge.
+2. `~/rast-automation/deploy-build.sh` (local build, no release). It backs
+   up the database as always; schema stays 34. RAST restarts, package
+   servers restart with it. Expected: `/v1/info` says 13; Control Panel →
+   Hardware shows Browser sessions with "Restart the terminal helper"; RAST
+   AI and RAST Web work as before.
+3. Helper restart with the maintainer's OK (open root shells end). The
+   status then reports `session: 1`. The helper unit gains
+   `LimitNOFILE=65536`, and only `sudo rast terminal enable` rewrites the
+   unit file (it compares the text, writes it, runs `daemon-reload` and
+   restarts the helper). `deploy-build.sh` restarts `rast` and `rast-worker`
+   only, `rast update` does not touch the unit, and Control Panel's
+   "Restart the terminal helper" runs `systemctl restart
+   rast-terminal.service`, which keeps the old unit file: an existing install
+   runs `sudo rast terminal enable` for this step.
+4. passt with the maintainer's OK: the Install row on Control Panel →
+   Hardware (Ubuntu universe). Task 6's script runs now unless it ran
+   before.
+5. Package preview with the maintainer's OK: a build of the package branch
+   (workflow artifacts, or built here as RAST Web's previews were),
+   version `0.1.0-preview.<n>`, `minRastVersion` set to the version prod
+   reports. Installed by hand as RAST Web's previews: database backup
+   first, the archive unpacked into RAST's package root with its
+   `.rast-install.json` and `current` link, the package rows added, RAST
+   restarted. §18.16 #4 offers a prerelease catalog entry instead.
+6. The maintainer grants RAST Browser "Browser sessions", the NVIDIA GPU
+   and the CPU on Control Panel → Hardware.
+7. Live check (§18.13).
+8. Rollback: the package through App Center's Uninstall (sessions end,
+   grants go, the data folder with profiles stays; deleting it waits for
+   the maintainer's OK); RAST through `rast.rollback-build` (no schema
+   change) and a helper restart with the maintainer's OK; passt stays
+   installed unless the maintainer asks.
+
+RAST version: the next release carries host API 12 and 13 together; the
+catalog entry's `minRastVersion` is that release. Needs the maintainer's
+OK: the helper restart, installing passt, the preview install and its RAST
+restart, the grants, signing in to a Google account during the live check
+(the maintainer signs in), a Tunnel restart for the reconnect test, removing
+any test data, publishing a catalog entry, and tagging a release.
+
+### 18.13 Live check on this server
+
+| Check | Expected |
+| --- | --- |
+| Control Panel → Hardware after steps 3–4 | Browser sessions: every requirement met (Google Chrome 158, pasta, Xvfb, PulseAudio, GStreamer parts); the RAST Browser switch off until the maintainer turns it on |
+| An administrator and another account open RAST Browser | each gets its own session; `ps` shows Chrome under `rast-ses-browser-u<id>`, the stream under `rast-ses-browser-s<n>`, pasta under `rast-ses-net`; each profile 0700 and its owner's |
+| YouTube | a video plays with sound in the window on the maintainer's Mac, through the Tunnel (W) and over Tailscale (R) |
+| Gmail and Google sign-in | the maintainer signs in; the inbox loads; after a window reload and after a RAST restart the account is still signed in (cookies in the profile) |
+| Latency, as §2.4 | S2 typing and S3 scroll with the spike's probe page from this server (loopback) and from the Mac (P1): W·NVENC typing p95 ≤ 50 ms on loopback, software ≤ 80 ms; scroll fps and bitrate recorded beside §2.4's rows |
+| Idle and hidden | hidden window: stream unit about 1 % of a core, 0 fps; the NVIDIA GPU sleeps again after the session ends |
+| Downloads, uploads, clipboard, IME, Mac shortcuts | as tasks 21–23 say; a Japanese or Chinese IME composes into a text field |
+| Network rules | task 6's script passes against the live session |
+| Grant taken back; administrator End | the session ends at once with `revoked` / `ended-by-admin`; the window says so |
+| Logs | `journalctl -u 'rast-session-*' -u rast-app-browser` and the activity log hold none of the visited domains |
+
+### 18.14 Security notes for the reviewer
+
+Hard rules and where they hold:
+
+| Rule | Enforced by |
+| --- | --- |
+| Chrome keeps its sandbox; `--no-sandbox` never appears | RAST's own browser program builds the flags from a fixed list (`chrome.rs`), tested against the forbidden list; packages pass no flag. `NoNewPrivileges` removes the setuid fallback, so Chrome either sandboxes with user namespaces or refuses to start. The program checks `Seccomp: 2`, `NoNewPrivs: 1` and own user namespaces on every renderer and ends the session on a miss |
+| A dedicated unprivileged user | Browser user per app and account, stream user per slot, pasta user; empty capability sets in both session units; markers checked on adoption |
+| Per-session netns refusing loopback, private ranges, link-local with cloud metadata, RAST's ports | Three walls (§18.6): nftables in the netns, `IPAddressDeny` on the browser unit, `IPAddressDeny` on pasta's unit. The host's addresses with their prefixes are in every set, so RAST's ports on any address are covered. pasta forwards no port and maps no host address. Fail closed on odd addresses, a failed ruleset or a differing read-back. Per-group private ranges are phase 5 and default off |
+| Profiles at `<RAST_APP_DATA>/accounts/<id>/profile`, 0700, never shared | §18.5: one browser user per account; the helper's `O_NOFOLLOW` walk with empty-check and descriptor `fchown`; the program's check after the bind; the package user reads nothing inside |
+| No URLs in logs | Chrome's, Xvfb's and PulseAudio's stderr to `/dev/null`; the browser program, the helper and RAST log session ids, uids and codes only; the CDP relay logs no message; pasta runs `--quiet`; navigation travels in WebSocket bodies; the package logs no URL, title or search (reviewed in gate B) |
+| Session start and stop, downloads, grant changes in the activity log | `hardware.session.start` / `.end`, `browser.download`, `hardware.grant` / `.revoke` (§18.3) |
+| RAST Web stays until phase 5; the app is RAST Browser | the catalog keeps `rast-web`; the new entry is `rast-browser` |
+| A new host API version, nothing weakened | host API 13 only adds; `rast.service` keeps `PrivateDevices`, `NoNewPrivileges`, `RestrictNamespaces`, its address families and `MemoryMax=1G`; package units keep their properties and gain one bind, only for apps declaring sessions |
+
+§9 rows:
+
+- Own resolver: public resolvers in a bound `resolv.conf`; the host's stub
+  is loopback and refused; `hosts` bound with localhost only.
+- Allow-listed `/run`: `TemporaryFileSystem=/run` plus the session's binds;
+  also `/var`, `/srv`, `/mnt`, `/media`, `/opt` and `ProtectHome=tmpfs`;
+  RAST's data, storage and known secret folders inaccessible.
+- Abstract sockets: the browser unit's netns hides the host's; the stream
+  unit reaches X by path and checks `SO_PEERCRED`.
+- Three users: browser, stream, package (plus pasta's); sockets between them
+  check `SO_PEERCRED` on both ends (the package checks `peers`).
+- Secrets out of argv: the X cookie is made inside the unit and written to a
+  0640 file; the session units get no RAST token; TURN credentials arrive in
+  phase 5; `ProtectProc=invisible` on both session units.
+- Managed policy bound read-only with `TemporaryFileSystem=/etc/opt` (or
+  `/etc/chromium`).
+- Devices: `PrivateDevices=yes`; the stream unit gets only the nodes the
+  helper found for the lease's device key, never a path from RAST or the
+  package; V4L2 refused until its keys are stable.
+- Limits per unit (§18.7); 4 sessions per server, 2 starts at once, a
+  3 GiB memory floor.
+- ICE: remote candidates on loopback, link-local, multicast or the host's
+  addresses dropped, and `IPAddressDeny` on the stream unit; no TCP
+  listener (`SocketBindDeny`). The stream unit denies each host address
+  alone, without its prefix, so R reaches clients on the server's own LAN
+  (decided 2026-12-07); the package's server unit already shares the host
+  network, so this adds no reach a package lacks today.
+- Routes and the WebSocket pass RAST's sign-in, CSRF and access checks
+  (phase 3's pass-through); attach only by the owning account.
+
+Also for the reviewer:
+
+- The package is trusted with the sessions it starts: through CDP it can
+  read and act on every page of a running session. The grant is off by
+  default, administrators only, audited, bound to app and package id, and
+  says this in plain words. RAST checks the account's access at the start
+  and every 60 s, and starts sessions only for accounts that may open the
+  app.
+- The helper takes RAST's computed values only: checked types, the stream
+  path from the signed manifest checked again, device keys matched against
+  its own sysfs read, elements from a fixed list.
+- `downloads/` is writable by the package's group (it deletes moved files);
+  the package already controls the browser through CDP, so this adds
+  nothing. The helper removes session folders without following links.
+- XShm by descriptor lets the X server write into the stream's capture
+  buffer: pixels only, parsed by nothing.
+- A host address that appears during a session is denied within 10 s; the
+  ranges already cover private, CGNAT, Docker and Tailscale addresses. The
+  server's public address behind a router is reached as any internet
+  visitor reaches it: RAST's sign-in.
+- Bounds: 4 sessions; 2 starts; 4 waiters and 64 ended entries per app for
+  10 minutes; 4 open uploads per app, 8 MiB per chunk; CDP messages 16 MiB;
+  clipboard 1 MiB; cursor images 128 × 128; downloads 4 GiB; uploads 2 GiB
+  per chooser.
+- Follow-up (phase 5, with Forget): an account-level "clear site data /
+  reset browser profile" action, for a profile a site has pushed over 8 GiB
+  or 400 000 entries (the start then refuses with `disk` until it is
+  cleared; today an administrator removes the folder).
+- Known limits (gate A, recorded not fixed):
+  - `--expand-environment=no` on `systemd-run` needs systemd 254 or newer;
+    older systemd refuses the unit (the start fails with `unit_failed`).
+  - An IPv6 LAN /64 outside the host's /56 that is reached only through the
+    default route stays reachable (no route and no address names it).
+  - The browser users and the profiles of deleted accounts are kept until
+    phase 5's Forget; the `userStamp` stops a new account from adopting
+    them.
+  - `sys::names` (the package-ownership walk in `apps.rs`) still reads a
+    whole listing: a capped read there would leave a name's owner unchanged.
+    The session walks (removal, measuring, the sweep) use `names_capped`
+    (65 536 names a listing, read again after the first are gone).
+  - One pasta uid serves every session's net unit; a session's own netns
+    keeps them apart, but a compromised pasta of one session shares its uid
+    with the others (I3).
+  - Upload routes check `acting_user` as the existing `/v1/files` routes
+    do (I6).
+  - `/dev/shm` of the stream unit is private now, but the profile and
+    the rest of the browser unit's own writable paths are not `NoExec`
+    (I8, remaining paths).
+  - The 4 GiB / 8 GiB / free-space limits are RAST's: the helper measures
+    at most every 60 s per session, so a session can pass a limit for up to
+    a minute. A tree too big to measure (400 000 entries or depth 64) counts
+    as over the limit.
+  - The `profile.owner` marker lives in the account folder the package
+    owns; it is root-owned and the helper checks owner and size, but the
+    package user can remove or replace the folder around it, which the
+    helper then refuses.
+- No new crate, port, `rast.toml` key or table in RAST. The package adds
+  `gstreamer-rs` and `x11rb` (third-party notices regenerated).
+
+### 18.15 Risks
+
+- **Google sign-in.** Google refuses sign-ins from browsers it thinks are
+  automated. RAST sends no `--enable-automation`, the package enables no
+  `Runtime` domain on pages and injects nothing, and Chrome keeps its own
+  user agent; Xvfb and the server's address remain signals. Task 19 checks
+  early; §18.16 #3 holds the fallbacks.
+- **pasta across versions and profiles.** Flags and the AppArmor path are
+  checked in task 6; older pastas without a flag refuse starts.
+- **PulseAudio's pipe sink** with a full FIFO may block Chrome's playback;
+  the stream program drains it always, and task 21 checks.
+- **Xvfb resizing** in place may be missing; task 24 falls back to
+  letterboxing and a restart.
+- **Memory.** Four sessions at their limits take 16 GB; the 3 GiB floor and
+  the cap keep RAST and the server responsive.
+- **System uids.** One per account that uses the browser, plus 5 per app;
+  the system uid range holds several hundred.
+- **Deploys end sessions** (`BindsTo` on the app's server); tabs return at
+  the next start.
+- **Chrome updates under a running session** (§14): new sessions take the
+  new version; "Restart to update" is phase 5.
+- **Backups.** Profiles owned by browser users are unreadable to `rast`;
+  phase 5 decides whether Backup Center takes them.
+- **Desktop icons** left by the removed Chrome-based Browser (app id
+  `browser`) open RAST Browser once it is installed.
+
+### 18.16 Open questions
+
+| # | Question | Options, recommended first |
+| --- | --- | --- |
+| 1 | Transport order | (a) W first and R as an upgrade inside phase 4, as §1 and §12 decided on 2026-12-05: W is the path through Cloudflare Tunnel and shows the first frame at once; R takes over on LAN and Tailscale when it measures better. (b) The plan's ladder: WebRTC UDP first, then TURN, then W |
+| 2 | Installing pasta on prod | (a) The Install row in Control Panel → Hardware after the helper restart, clicked by the maintainer (`passt` from Ubuntu universe, libc only). (b) `apt install passt` by the maintainer. (c) veth + host nftables instead: no new package, but forwarding, NAT and rules in the host's own firewall |
+| 3 | Google sign-in under CDP | (a) Smoke check at first light (task 19) with the maintainer's account; if Google refuses, the package detaches CDP from tabs on Google's sign-in pages and follows them from `Target.targetInfoChanged` only. (b) The same check; if it refuses, a sign-in mode that restarts Chrome without the CDP pipe for the sign-in, then normally. (c) Document the refusal and sign in elsewhere |
+| 4 | The preview on prod | (a) Installed by hand as RAST Web's previews were, with a database backup and the maintainer's OK. (b) A prerelease entry in the signed catalog (every administrator sees it as a preview). (c) Wait for phase 5's release |
+| 5 | Where the stream program is named | (a) The signed manifest (`app.server.sessions.stream`), checked at install and by the helper. (b) Each `POST /v1/sessions` |
+| 6 | The browser unit's program | (a) RAST's own (`rast session browser`): flags, policy, Xvfb, PulseAudio and the CDP relay are reviewed once in core and the sandbox rule holds for every package. (b) The package's executable with RAST checking its flags, as §4 first said |
+| 7 | Stream users | (a) Static slot users per app (uids known before start, folders made for them). (b) `DynamicUser` (uids known only after start, so folder owners need a second step) |
+| 8 | Idle stop | (a) A fixed 30 minutes after the last window left, in phase 4 (package constant); the setting in phase 5. (b) All in phase 5; until then sessions run until closed, ended by an administrator or a restart |
+| 9 | Profile location | (a) The hard rule's `<RAST_APP_DATA>/accounts/<id>/profile`, guarded by the helper's walk and the program's check (§18.5). (b) A root-owned `<data_dir>/apps/<app>/profiles/<id>` outside the package's folder: simpler checks, a different path from the hard rule |
+| 10 | Sound on systems with PipeWire only | (a) PulseAudio in phase 4; PipeWire's own server in phase 5; until then those sessions run without sound and say so. (b) Both now |
+| 11 | TURN | (a) Phase 5 with administrator settings (no TURN service is set up yet). (b) Phase 4 with a package-side settings file |
+
+**Answers (2026-12-07).** The maintainer chose (a) for 1, 2, 4 and 8; the
+others follow the recommendation (a). So: W first and R as an upgrade
+inside phase 4; `passt` through the Install row on Control Panel →
+Hardware; the preview installed by hand with a database backup; a fixed
+30-minute idle stop now and its setting in phase 5; the stream program
+named in the signed manifest; RAST's own browser program; static stream
+slot users; the hard rule's profile path; PulseAudio now; TURN in phase 5;
+the Google sign-in smoke check at first light with the CDP detach as the
+fallback.

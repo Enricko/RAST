@@ -767,6 +767,8 @@ export interface HardwareGrantApp {
   /** Keys of the devices the app may use. */
   devices: string[];
   leases: number;
+  /** Browser sessions: null when the app declares none (no switch), else whether an administrator allowed them. */
+  sessions: boolean | null;
 }
 
 export interface HardwareGrants {
@@ -825,11 +827,15 @@ export interface HardwareInstallPackage {
   repository: HardwareRepository | null;
   /** NVIDIA's license for the download. */
   licenseUrl: string | null;
+  /** Software with a page of its own instead of a package (Google Chrome on Ubuntu); https on a known host. */
+  manual: { name: string; url: string } | null;
 }
 
 /** One suggested package of `GET /api/hardware` (`install[]`). */
 export interface HardwareInstall extends HardwareInstallPackage {
   package: string;
+  /** What the entry serves: video encoding or browser sessions. */
+  for: "video" | "sessions";
   /** The needs it serves, with their plain names. */
   needs: string[];
   labels: string[];
@@ -870,5 +876,52 @@ export interface HardwareReport {
   }>;
   video: HardwareVideoRow[];
   install: HardwareInstall[];
+  /** Needs of browser sessions that have a page instead of a package (`install[]` with no package). */
+  sessionManual: Array<HardwareInstallPackage & { needs: string[] }>;
   probe: { state: string; message: string | null; skipping: string[]; kept: number };
+}
+
+// ---- Browser sessions (docs/BROWSER-DESIGN.md §18.3) ----
+
+/** One running session of `GET /api/hardware/sessions`. */
+export interface HardwareSession {
+  sessionId: string;
+  app: { id: string; name: string };
+  user: { id: number; username: string; displayName: string };
+  kind: string;
+  /** "Google Chrome 158". */
+  browser: string;
+  /** "GeForce GTX 1660 Ti (nvenc)". */
+  encoder: string;
+  width: number;
+  height: number;
+  audio: boolean;
+  startedAt: number;
+}
+
+export type SessionRequirementKey = "browser" | "network" | "display" | "media" | "audio" | "users";
+
+/** One part a browser session needs (`requirements.<key>`). */
+export interface SessionRequirement {
+  key: SessionRequirementKey;
+  state: "ok" | "missing" | "unknown";
+  /** The neutral need id of a missing part (`pasta`, `xvfb`), when RAST can install it. */
+  need: string | null;
+  message: string | null;
+  /** "Google Chrome 158" for a browser that is ready. */
+  detail: string | null;
+}
+
+export interface SessionRequirements {
+  ready: boolean;
+  /** `ok`, `old` (rast-terminal.service needs a restart) or `off`. */
+  helper: "ok" | "old" | "off" | "unknown";
+  rows: SessionRequirement[];
+}
+
+export interface HardwareSessions {
+  revision: number;
+  limits: { perServer: number; running: number };
+  requirements: SessionRequirements;
+  sessions: HardwareSession[];
 }

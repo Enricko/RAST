@@ -423,6 +423,24 @@ pub struct WindowSize {
     pub h: u32,
 }
 
+/// The kinds of session an app may start (`app.server.sessions.kinds`).
+pub const SESSION_KINDS: [&str; 1] = ["browser"];
+
+/// Programs RAST starts for one account at a time, in units of their own
+/// (`docs/BROWSER-DESIGN.md` §18): the app's server asks for a session, RAST
+/// runs the browser, and the app's stream program runs beside it. A RAST
+/// without host API 13 refuses the field, so a package that declares it sets
+/// `minRastVersion` to the first RAST that has it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppSessions {
+    /// The session kinds the app starts: `["browser"]`.
+    pub kinds: Vec<String>,
+    /// Relative path of the stream program inside the package, checked like
+    /// `executable`.
+    pub stream: String,
+}
+
 /// The program RAST runs for an app (as its own service account's child,
 /// restarted when it stops) and forwards `apiPrefix` to.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -440,6 +458,9 @@ pub struct AppServer {
     /// the RAST page (1 to 4; see [`validate_web_sockets`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_sockets: Option<Vec<String>>,
+    /// Sessions the app starts through RAST (see [`AppSessions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<AppSessions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1027,6 +1048,39 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
         if let Some(paths) = &server.web_sockets {
             validate_web_sockets(&server.api_prefix, paths)?;
         }
+        if let Some(sessions) = &server.sessions {
+            validate_sessions(sessions)?;
+        }
+    }
+    Ok(())
+}
+
+/// `app.server.sessions`: one or more known kinds without duplicates, and a
+/// stream program path that is relative and inside the package.
+fn validate_sessions(sessions: &AppSessions) -> Result<(), String> {
+    if sessions.kinds.is_empty() || sessions.kinds.len() > SESSION_KINDS.len() {
+        return Err(format!(
+            "app.server.sessions.kinds lists 1 to {} kinds",
+            SESSION_KINDS.len()
+        ));
+    }
+    for (i, kind) in sessions.kinds.iter().enumerate() {
+        if !SESSION_KINDS.contains(&kind.as_str()) {
+            return Err(format!(
+                "app.server.sessions.kinds entry {kind:?} must be one of {SESSION_KINDS:?}"
+            ));
+        }
+        if sessions.kinds[..i].contains(kind) {
+            return Err(format!(
+                "app.server.sessions.kinds lists {kind:?} more than once"
+            ));
+        }
+    }
+    if !is_safe_relative_path(&sessions.stream) {
+        return Err(format!(
+            "app.server.sessions.stream {:?} must be a relative path",
+            sessions.stream
+        ));
     }
     Ok(())
 }
@@ -1575,6 +1629,107 @@ pub(crate) mod tests {
             ("a number entry", serde_json::json!([5])),
         ] {
             assert!(with(paths).is_err(), "{what} was accepted");
+        }
+        // The host API version stays as it is.
+        assert_eq!(HOST_API_VERSIONS, [1]);
+    }
+
+    #[test]
+    fn sessions_name_a_kind_and_a_stream_program() {
+        let with = |sessions: serde_json::Value| {
+            let mut v = sample_app();
+            v["app"]["server"]["sessions"] = sessions;
+            parse_value(&v)
+        };
+        // Absent is fine and stays absent.
+        let m = parse_value(&sample_app()).unwrap();
+        assert_eq!(
+            m.app.as_ref().unwrap().server.as_ref().unwrap().sessions,
+            None
+        );
+        assert!(serde_json::to_value(&m).unwrap()["app"]["server"]
+            .get("sessions")
+            .is_none());
+        // Accepted, and it survives a round trip.
+        let ok =
+            with(serde_json::json!({"kinds": ["browser"], "stream": "bin/rast-browser-stream"}))
+                .unwrap();
+        let server = ok.app.as_ref().unwrap().server.clone().unwrap();
+        assert_eq!(
+            server.sessions,
+            Some(AppSessions {
+                kinds: vec!["browser".into()],
+                stream: "bin/rast-browser-stream".into()
+            })
+        );
+        assert_eq!(
+            parse_value(&serde_json::to_value(&ok).unwrap()).unwrap(),
+            ok
+        );
+        // The other server fields are still checked beside it.
+        let mut bad = sample_app();
+        bad["app"]["server"]["sessions"] =
+            serde_json::json!({"kinds": ["browser"], "stream": "bin/s"});
+        bad["app"]["server"]["executable"] = "/bin/sh".into();
+        assert!(parse_value(&bad).is_err());
+        // Refused.
+        let kinds = |k: serde_json::Value| serde_json::json!({"kinds": k, "stream": "bin/s"});
+        let stream = |s: serde_json::Value| serde_json::json!({"kinds": ["browser"], "stream": s});
+        for (what, sessions) in [
+            ("no kinds", kinds(serde_json::json!([]))),
+            ("an unknown kind", kinds(serde_json::json!(["terminal"]))),
+            ("an upper-case kind", kinds(serde_json::json!(["Browser"]))),
+            (
+                "a duplicate kind",
+                kinds(serde_json::json!(["browser", "browser"])),
+            ),
+            (
+                "an extra kind",
+                kinds(serde_json::json!(["browser", "other"])),
+            ),
+            (
+                "a kind that is no list",
+                kinds(serde_json::json!("browser")),
+            ),
+            ("a number kind", kinds(serde_json::json!([1]))),
+            ("an absolute stream", stream(serde_json::json!("/bin/sh"))),
+            (
+                "a stream out of the package",
+                stream(serde_json::json!("bin/../../x")),
+            ),
+            ("a dot stream", stream(serde_json::json!("./bin/s"))),
+            ("an empty stream", stream(serde_json::json!(""))),
+            ("a backslash stream", stream(serde_json::json!("bin\\s"))),
+            (
+                "a stream with a newline",
+                stream(serde_json::json!("bin/s\nx")),
+            ),
+            (
+                "a long stream",
+                stream(serde_json::json!(format!("bin/{}", "a".repeat(260)))),
+            ),
+            ("a number stream", stream(serde_json::json!(5))),
+            ("no stream", serde_json::json!({"kinds": ["browser"]})),
+            ("no kinds field", serde_json::json!({"stream": "bin/s"})),
+            (
+                "an unknown field",
+                serde_json::json!({"kinds": ["browser"], "stream": "bin/s", "extra": 1}),
+            ),
+            ("an empty object", serde_json::json!({})),
+            ("a text", serde_json::json!("browser")),
+        ] {
+            assert!(with(sessions).is_err(), "{what} was accepted");
+        }
+        // An explicit null reads as absent, like the other optional fields.
+        let null = with(serde_json::Value::Null).unwrap();
+        assert_eq!(null.app.unwrap().server.unwrap().sessions, None);
+        // The stream path follows `executable`'s rules: what one accepts, so does the other.
+        for path in ["bin/a", "bin/a/b", "x", "bin/with space"] {
+            assert_eq!(
+                is_safe_relative_path(path),
+                with(stream(serde_json::json!(path))).is_ok(),
+                "{path}"
+            );
         }
         // The host API version stays as it is.
         assert_eq!(HOST_API_VERSIONS, [1]);

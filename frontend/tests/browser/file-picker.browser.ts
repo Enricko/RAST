@@ -3,6 +3,7 @@
 // opens (every file on request), chooses one or several, and resolves with
 // them, or with null when closed.
 import { pickFiles } from "../../src/apps/files/picker";
+import { pickFiles as sdkPickFiles } from "../../src/core/ui";
 import { AppLifecycle } from "../../src/components/lifecycle";
 import type { AppContext } from "../../src/core/app";
 import type { FileEntry } from "../../src/core/types";
@@ -101,6 +102,25 @@ async function run(): Promise<void> {
   button("Cancel")?.click();
   const third = await Promise.race([none, settle(2000).then(() => "late")]);
   check("Cancel gives nothing", third === null, String(third));
+
+  // The SDK's ui.pickFiles: the same picker over the app's window, answering {path, name, size}.
+  await settle(300);
+  const sdk = sdkPickFiles(ctx, { multiple: true, accept: [".md"] });
+  await settle(100);
+  check("ui.pickFiles opens File Station's picker", document.querySelectorAll(".modal .picker-row").length > 0 && asked.at(-1) === "/", asked.at(-1));
+  row("Docs")?.click();
+  await settle(300);
+  check("the chosen folder lists its files", labels().includes("Hello.md"), labels().join());
+  row("Hello.md")?.click();
+  button("Choose")?.click();
+  const picked = await Promise.race([sdk, settle(2000).then(() => "late")]);
+  check("ui.pickFiles answers path, name and size", Array.isArray(picked) && JSON.stringify(picked) === JSON.stringify([{ path: "/Docs/Hello.md", name: "Hello.md", size: 1234 }]), JSON.stringify(picked));
+  await settle(300);
+  const closed = sdkPickFiles(ctx);
+  await settle(100);
+  button("Cancel")?.click();
+  const nothing = await Promise.race([closed, settle(2000).then(() => "late")]);
+  check("closing ui.pickFiles answers an empty list", Array.isArray(nothing) && nothing.length === 0, JSON.stringify(nothing));
   finish();
 }
 

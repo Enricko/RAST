@@ -44,10 +44,28 @@ pub enum NeedId {
     NvidiaDecode,
     /// `/usr/bin/gst-launch-1.0`.
     GstTools,
+    /// `/usr/bin/pasta`, from the `passt` package: a session's uplink
+    /// (§18.2).
+    Pasta,
+    /// `/usr/bin/Xvfb`: a session's display.
+    Xvfb,
+    /// `/usr/bin/pulseaudio`: a session's sound.
+    Pulseaudio,
+    /// Chromium, or Google Chrome from Google's page (§18.8).
+    Chromium,
+    /// `/usr/sbin/nft`: a session's rules inside its network namespace.
+    Nftables,
+    /// `libgstwebrtc.so` (`webrtcbin`).
+    GstWebrtc,
+    /// `libgstnice.so` (ICE for `webrtcbin`).
+    GstNice,
+    /// `appsrc`, `audioconvert`, `opusenc` and the rest of GStreamer's base
+    /// plugins.
+    GstBase,
 }
 
 impl NeedId {
-    pub const ALL: [NeedId; 11] = [
+    pub const ALL: [NeedId; 19] = [
         Self::GstParsers,
         Self::GstVa,
         Self::GstNvcodec,
@@ -59,6 +77,14 @@ impl NeedId {
         Self::NvidiaEncode,
         Self::NvidiaDecode,
         Self::GstTools,
+        Self::Pasta,
+        Self::Xvfb,
+        Self::Pulseaudio,
+        Self::Chromium,
+        Self::Nftables,
+        Self::GstWebrtc,
+        Self::GstNice,
+        Self::GstBase,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -74,6 +100,14 @@ impl NeedId {
             Self::NvidiaEncode => "nvidia-encode",
             Self::NvidiaDecode => "nvidia-decode",
             Self::GstTools => "gst-tools",
+            Self::Pasta => "pasta",
+            Self::Xvfb => "xvfb",
+            Self::Pulseaudio => "pulseaudio",
+            Self::Chromium => "chromium",
+            Self::Nftables => "nftables",
+            Self::GstWebrtc => "gst-webrtc",
+            Self::GstNice => "gst-nice",
+            Self::GstBase => "gst-base",
         }
     }
 
@@ -91,6 +125,14 @@ impl NeedId {
             Self::NvidiaEncode => "NVIDIA video encoding library",
             Self::NvidiaDecode => "NVIDIA video decoding library",
             Self::GstTools => "GStreamer tools",
+            Self::Pasta => "pasta network helper",
+            Self::Xvfb => "Xvfb virtual display",
+            Self::Pulseaudio => "PulseAudio sound server",
+            Self::Chromium => "Chromium or Google Chrome",
+            Self::Nftables => "nftables firewall tool",
+            Self::GstWebrtc => "GStreamer WebRTC plugin",
+            Self::GstNice => "GStreamer ICE plugin",
+            Self::GstBase => "GStreamer base plugins",
         }
     }
 
@@ -105,12 +147,59 @@ impl NeedId {
             Self::AmdVaDriver => "Mesa",
             Self::NvidiaEncode | Self::NvidiaDecode => "NVIDIA driver",
             Self::GstTools => "GStreamer",
+            Self::Pasta => "passt",
+            Self::Xvfb => "X.Org",
+            Self::Pulseaudio => "PulseAudio",
+            Self::Chromium => "Chromium or Google Chrome",
+            Self::Nftables => "netfilter.org",
+            Self::GstWebrtc => "GStreamer \"bad\" plugins",
+            Self::GstNice => "libnice",
+            Self::GstBase => "GStreamer \"base\" plugins",
         }
+    }
+
+    /// The needs of a browser session (§18.8): the ones its requirements
+    /// name.
+    pub const SESSION: [NeedId; 8] = [
+        Self::Pasta,
+        Self::Xvfb,
+        Self::Pulseaudio,
+        Self::Chromium,
+        Self::Nftables,
+        Self::GstWebrtc,
+        Self::GstNice,
+        Self::GstBase,
+    ];
+
+    /// One of [`Self::SESSION`].
+    pub fn is_session(self) -> bool {
+        Self::SESSION.contains(&self)
     }
 
     fn is_nvidia(self) -> bool {
         matches!(self, Self::NvidiaEncode | Self::NvidiaDecode)
     }
+}
+
+/// The session needs a `requirements` object (§18.3) calls missing, in the
+/// order of its rows (browser, network, display, media, audio), once each.
+pub fn missing_session_needs(requirements: &Value) -> Vec<NeedId> {
+    let mut out = Vec::new();
+    for key in ["browser", "network", "display", "media", "audio"] {
+        let row = &requirements[key];
+        if row["state"] != "missing" {
+            continue;
+        }
+        let id = row["need"]
+            .as_str()
+            .and_then(|name| NeedId::SESSION.iter().find(|n| n.as_str() == name));
+        if let Some(id) = id {
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+    }
+    out
 }
 
 /// A stored version that fails [`valid_version`] reads as none.
@@ -398,6 +487,66 @@ pub fn entries(flavor: Flavor, need: NeedId) -> &'static [Entry] {
         (Arch, GstTools) => &[e!("gstreamer")],
 
         (_, NvidiaEncode | NvidiaDecode) => NONE,
+
+        // Browser sessions (§18.8, §18.9). Entries marked "to confirm" are
+        // the usual names; the container run settles them.
+        (Ubuntu, Pasta) => &[from!("passt", Repo::UbuntuUniverse)],
+        (Debian | Fedora | El | Opensuse | Arch, Pasta) => &[e!("passt")],
+
+        (Debian | Ubuntu, Xvfb) => &[e!("xvfb")],
+        (Fedora | El | Opensuse, Xvfb) => &[e!("xorg-x11-server-Xvfb")],
+        (Arch, Xvfb) => &[e!("xorg-server-xvfb")],
+
+        // EL's AppStream may carry only pipewire-pulseaudio (to confirm).
+        (_, Pulseaudio) => &[e!("pulseaudio")],
+
+        // Ubuntu's `chromium` package is a snap, and RAST adds no
+        // repository: the row links Google Chrome's page (see `manual`).
+        (Ubuntu, Chromium) => NONE,
+        (El, Chromium) => &[from!("chromium", Repo::Epel)],
+        (Debian | Fedora | Opensuse | Arch, Chromium) => &[e!("chromium")],
+
+        (_, Nftables) => &[e!("nftables")],
+
+        // `webrtcbin` lives in the "bad" plugins; Fedora, the RHEL family
+        // and Arch's package for it are to confirm.
+        (Debian | Ubuntu, GstWebrtc) => &[e!("gstreamer1.0-plugins-bad")],
+        (Fedora | El, GstWebrtc) => &[e!("gstreamer1-plugins-bad-free")],
+        (Opensuse, GstWebrtc) => &[e!("gstreamer-plugins-bad")],
+        (Arch, GstWebrtc) => &[e!("gst-plugins-bad-libs")],
+
+        (Debian | Ubuntu, GstNice) => &[e!("gstreamer1.0-nice")],
+        (Fedora | El, GstNice) => &[e!("libnice-gstreamer1")],
+        (Opensuse, GstNice) => &[e!("gstreamer-plugins-libnice")],
+        (Arch, GstNice) => &[e!("libnice")],
+
+        (Debian | Ubuntu, GstBase) => &[e!("gstreamer1.0-plugins-base")],
+        (Fedora | El, GstBase) => &[e!("gstreamer1-plugins-base")],
+        (Opensuse, GstBase) => &[e!("gstreamer-plugins-base")],
+        (Arch, GstBase) => &[e!("gst-plugins-base")],
+    }
+}
+
+/// Software the distribution cannot supply and the administrator gets from
+/// the project's own page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Manual {
+    /// What to get.
+    pub name: &'static str,
+    /// Where (an https page).
+    pub url: &'static str,
+}
+
+/// The page that supplies `need` on `flavor` when the tables list no
+/// package for it: Ubuntu's Chromium is a snap, so its row links Google
+/// Chrome's download page instead of an Install button.
+pub fn manual(flavor: Flavor, need: NeedId) -> Option<Manual> {
+    match (flavor, need) {
+        (Flavor::Ubuntu, NeedId::Chromium) => Some(Manual {
+            name: "Google Chrome",
+            url: "https://www.google.com/chrome/",
+        }),
+        _ => None,
     }
 }
 
@@ -555,12 +704,14 @@ pub struct Suggestion {
     pub repository_enabled: bool,
     /// The file whose owner the install script checks again (NVIDIA).
     pub marker: Option<String>,
+    /// Where to get it when there is nothing to install (§18.8).
+    pub manual: Option<Manual>,
 }
 
 impl Suggestion {
     /// The `install` object of an API row (§17.18.8).
     pub fn row_json(&self) -> Value {
-        json!({
+        let mut row = json!({
             "need": self.need.id.as_str(),
             "label": self.need.id.label(),
             "upstream": self.need.id.upstream(),
@@ -570,7 +721,15 @@ impl Suggestion {
             "source": self.source,
             "fallback": self.fallback_nvidia.then_some("nvidia"),
             "repository": self.repository_json(),
-        })
+        });
+        // Only the rows that need it carry the key.
+        if let (Some(manual), Some(object)) = (self.manual, row.as_object_mut()) {
+            object.insert(
+                "manual".into(),
+                json!({"name": manual.name, "url": manual.url}),
+            );
+        }
+        row
     }
 
     pub fn repository_json(&self) -> Value {
@@ -609,6 +768,7 @@ impl Resolver<'_> {
             repository: None,
             repository_enabled: true,
             marker: None,
+            manual: None,
         };
         if need.id.is_nvidia() {
             return self.resolve_nvidia(out);
@@ -616,6 +776,7 @@ impl Resolver<'_> {
         let (Some(manager), Some(flavor)) = (self.system.manager, self.system.flavor) else {
             return out;
         };
+        out.manual = manual(flavor, need.id);
         let list = entries(flavor, need.id);
         // The first entry whose repository is on; with none on, the first
         // entry and its repository line.
@@ -764,8 +925,15 @@ mod tests {
                 }
                 let list = entries(flavor, id);
                 if list.is_empty() {
-                    // EL has no AMD VA-API package: the one known gap.
-                    assert_eq!((flavor, id), (Flavor::El, NeedId::AmdVaDriver));
+                    // EL has no AMD VA-API package, and Ubuntu's Chromium is
+                    // a snap (Google Chrome's page instead): the known gaps.
+                    assert!(
+                        matches!(
+                            (flavor, id),
+                            (Flavor::El, NeedId::AmdVaDriver) | (Flavor::Ubuntu, NeedId::Chromium)
+                        ),
+                        "{flavor:?} {id:?}"
+                    );
                     let s = resolve(flavor, &all, &none, Need::new(id));
                     assert_eq!((s.package, s.source), (None, None));
                 } else {
@@ -814,6 +982,180 @@ mod tests {
             package(Flavor::Opensuse, NeedId::GstTools),
             "gstreamer-utils"
         );
+    }
+
+    #[test]
+    fn session_needs_have_a_package_per_family() {
+        let none = BTreeMap::new();
+        let all = repos_with(&Repo::ALL);
+        let session = [
+            NeedId::Pasta,
+            NeedId::Xvfb,
+            NeedId::Pulseaudio,
+            NeedId::Chromium,
+            NeedId::Nftables,
+            NeedId::GstWebrtc,
+            NeedId::GstNice,
+            NeedId::GstBase,
+        ];
+        for id in session {
+            for flavor in FLAVORS {
+                let list = entries(flavor, id);
+                if (flavor, id) == (Flavor::Ubuntu, NeedId::Chromium) {
+                    assert!(list.is_empty());
+                    continue;
+                }
+                assert_eq!(list.len(), 1, "{flavor:?} {id:?}");
+                let s = resolve(flavor, &all, &none, Need::new(id));
+                assert_eq!(s.package.as_deref(), Some(list[0].package));
+                assert_eq!(s.source, Some(Source::Distro));
+                assert_eq!(s.row_json().get("manual"), None, "{flavor:?} {id:?}");
+            }
+        }
+        let package = |flavor, id| entries(flavor, id)[0].package;
+        // pasta is `passt` everywhere; Ubuntu has it in universe.
+        for flavor in FLAVORS {
+            assert_eq!(package(flavor, NeedId::Pasta), "passt", "{flavor:?}");
+            assert_eq!(package(flavor, NeedId::Nftables), "nftables", "{flavor:?}");
+            assert_eq!(
+                package(flavor, NeedId::Pulseaudio),
+                "pulseaudio",
+                "{flavor:?}"
+            );
+        }
+        assert_eq!(
+            entries(Flavor::Ubuntu, NeedId::Pasta)[0].repo,
+            Some(Repo::UbuntuUniverse)
+        );
+        assert_eq!(entries(Flavor::Debian, NeedId::Pasta)[0].repo, None);
+        let off = resolve(
+            Flavor::Ubuntu,
+            &Repositories::default(),
+            &none,
+            Need::new(NeedId::Pasta),
+        );
+        assert_eq!(off.package.as_deref(), Some("passt"));
+        assert_eq!(off.repository, Some(Repo::UbuntuUniverse));
+        assert!(!off.repository_enabled);
+        // Xvfb, per family.
+        assert_eq!(package(Flavor::Debian, NeedId::Xvfb), "xvfb");
+        assert_eq!(package(Flavor::Ubuntu, NeedId::Xvfb), "xvfb");
+        assert_eq!(
+            package(Flavor::Fedora, NeedId::Xvfb),
+            "xorg-x11-server-Xvfb"
+        );
+        assert_eq!(package(Flavor::El, NeedId::Xvfb), "xorg-x11-server-Xvfb");
+        assert_eq!(
+            package(Flavor::Opensuse, NeedId::Xvfb),
+            "xorg-x11-server-Xvfb"
+        );
+        assert_eq!(package(Flavor::Arch, NeedId::Xvfb), "xorg-server-xvfb");
+        // Chromium: a package where the distribution ships a real one.
+        for flavor in [
+            Flavor::Debian,
+            Flavor::Fedora,
+            Flavor::Opensuse,
+            Flavor::Arch,
+        ] {
+            assert_eq!(package(flavor, NeedId::Chromium), "chromium", "{flavor:?}");
+            assert_eq!(entries(flavor, NeedId::Chromium)[0].repo, None);
+            assert_eq!(manual(flavor, NeedId::Chromium), None);
+        }
+        // The RHEL family gets it from EPEL.
+        assert_eq!(package(Flavor::El, NeedId::Chromium), "chromium");
+        assert_eq!(
+            entries(Flavor::El, NeedId::Chromium)[0].repo,
+            Some(Repo::Epel)
+        );
+        let epel_off = resolve(
+            Flavor::El,
+            &Repositories::default(),
+            &none,
+            Need::new(NeedId::Chromium),
+        );
+        assert_eq!(epel_off.repository, Some(Repo::Epel));
+        assert!(!epel_off.repository_enabled);
+        // Ubuntu's Chromium is a snap: no package, Google Chrome's page.
+        let ubuntu = resolve(Flavor::Ubuntu, &all, &none, Need::new(NeedId::Chromium));
+        assert_eq!(
+            (ubuntu.package.clone(), ubuntu.manager, ubuntu.source),
+            (None, None, None)
+        );
+        let row = ubuntu.row_json();
+        assert_eq!(row["need"], "chromium");
+        assert_eq!(row["package"], Value::Null);
+        assert_eq!(row["manual"]["name"], "Google Chrome");
+        let url = row["manual"]["url"].as_str().unwrap();
+        assert!(url.starts_with("https://www.google.com/"), "{url}");
+        for flavor in FLAVORS {
+            for id in NeedId::ALL {
+                if let Some(m) = manual(flavor, id) {
+                    assert_eq!((flavor, id), (Flavor::Ubuntu, NeedId::Chromium));
+                    assert!(m.url.starts_with("https://") && !m.name.is_empty());
+                    assert!(entries(flavor, id).is_empty(), "a link replaces the button");
+                }
+            }
+        }
+        // WebRTC parts.
+        assert_eq!(
+            package(Flavor::Debian, NeedId::GstWebrtc),
+            "gstreamer1.0-plugins-bad"
+        );
+        assert_eq!(
+            package(Flavor::Ubuntu, NeedId::GstNice),
+            "gstreamer1.0-nice"
+        );
+        assert_eq!(
+            package(Flavor::Fedora, NeedId::GstNice),
+            "libnice-gstreamer1"
+        );
+        assert_eq!(package(Flavor::El, NeedId::GstNice), "libnice-gstreamer1");
+        assert_eq!(
+            package(Flavor::Opensuse, NeedId::GstNice),
+            "gstreamer-plugins-libnice"
+        );
+        assert_eq!(package(Flavor::Arch, NeedId::GstNice), "libnice");
+        assert_eq!(
+            package(Flavor::Debian, NeedId::GstBase),
+            "gstreamer1.0-plugins-base"
+        );
+        assert_eq!(
+            package(Flavor::Fedora, NeedId::GstBase),
+            "gstreamer1-plugins-base"
+        );
+        assert_eq!(
+            package(Flavor::Opensuse, NeedId::GstBase),
+            "gstreamer-plugins-base"
+        );
+        assert_eq!(package(Flavor::Arch, NeedId::GstBase), "gst-plugins-base");
+        // Ids, labels and the page's lines.
+        let ids: Vec<&str> = session.iter().map(|id| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "pasta",
+                "xvfb",
+                "pulseaudio",
+                "chromium",
+                "nftables",
+                "gst-webrtc",
+                "gst-nice",
+                "gst-base"
+            ]
+        );
+        assert_eq!(
+            Need::new(NeedId::Pasta).hint(),
+            "Needs pasta network helper (passt)."
+        );
+        // Every id stays unique and listed once.
+        let mut all_ids: Vec<&str> = NeedId::ALL.iter().map(|id| id.as_str()).collect();
+        all_ids.sort_unstable();
+        all_ids.dedup();
+        assert_eq!(all_ids.len(), NeedId::ALL.len());
+        // The new needs are no NVIDIA ones and carry no version.
+        for id in session {
+            assert!(Need::nvidia(id, "595.1").is_none());
+        }
     }
 
     #[test]

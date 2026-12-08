@@ -24,6 +24,9 @@ pub const MAX_SLOTS: u32 = 32;
 const PREFIX: &str = "hardware:";
 /// The device key of the CPU.
 pub const CPU_KEY: &str = "cpu";
+/// The permission of the session launcher (`docs/BROWSER-DESIGN.md` §18.2):
+/// one row per app, kept apart from the device grants above.
+pub const SESSIONS_PERMISSION: &str = "sessions";
 
 /// One grant row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +163,85 @@ pub async fn remove_package(pool: &SqlitePool, package_id: &str) -> AppResult<u6
             .bind(package_id)
             .execute(pool)
             .await?;
+    Ok(done.rows_affected())
+}
+
+/// Allows the app (installed from `package_id`) to start sessions.
+pub async fn allow_sessions(
+    pool: &SqlitePool,
+    app_id: &str,
+    package_id: &str,
+    granted_by: Option<i64>,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO app_grants (app_id, package_id, permission, granted_by, granted_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(app_id, permission) DO UPDATE SET
+             package_id = excluded.package_id,
+             granted_by = excluded.granted_by,
+             granted_at = excluded.granted_at",
+    )
+    .bind(app_id)
+    .bind(package_id)
+    .bind(SESSIONS_PERMISSION)
+    .bind(granted_by)
+    .bind(now_ms())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Takes the sessions grant back; `true` when a row existed.
+pub async fn take_back_sessions(pool: &SqlitePool, app_id: &str) -> AppResult<bool> {
+    let done = sqlx::query("DELETE FROM app_grants WHERE app_id = ? AND permission = ?")
+        .bind(app_id)
+        .bind(SESSIONS_PERMISSION)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Whether the running app (its app id, made for its package id) may start
+/// sessions.
+pub async fn sessions_allowed(
+    pool: &SqlitePool,
+    app_id: &str,
+    package_id: &str,
+) -> AppResult<bool> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM app_grants WHERE app_id = ? AND package_id = ? AND permission = ?",
+    )
+    .bind(app_id)
+    .bind(package_id)
+    .bind(SESSIONS_PERMISSION)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// The app ids that hold a sessions grant made for `package_id`.
+pub async fn sessions_apps_of_package(
+    pool: &SqlitePool,
+    package_id: &str,
+) -> AppResult<Vec<String>> {
+    let ids = sqlx::query_scalar(
+        "SELECT DISTINCT app_id FROM app_grants WHERE package_id = ? AND permission = ?",
+    )
+    .bind(package_id)
+    .bind(SESSIONS_PERMISSION)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids)
+}
+
+/// Removes every sessions grant made for a package, whatever app id it
+/// names. The number removed.
+pub async fn remove_sessions_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
+    let done = sqlx::query("DELETE FROM app_grants WHERE package_id = ? AND permission = ?")
+        .bind(package_id)
+        .bind(SESSIONS_PERMISSION)
+        .execute(pool)
+        .await?;
     Ok(done.rows_affected())
 }
 
@@ -369,6 +451,48 @@ mod tests {
                 .unwrap();
         assert_eq!(kept, 1);
         assert!(remove_app(&pool, "browser").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sessions_grant_is_its_own_row() {
+        let (_dir, pool) = pool().await;
+        assert!(!sessions_allowed(&pool, "browser", "rast-browser")
+            .await
+            .unwrap());
+        allow_sessions(&pool, "browser", "rast-browser", None)
+            .await
+            .unwrap();
+        assert!(sessions_allowed(&pool, "browser", "rast-browser")
+            .await
+            .unwrap());
+        // Another package under the same app id does not hold it, and the
+        // device list does not show it.
+        assert!(!sessions_allowed(&pool, "browser", "other").await.unwrap());
+        assert!(list(&pool).await.unwrap().is_empty());
+        assert!(devices_for(&pool, "browser", "rast-browser")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(take_back_sessions(&pool, "browser").await.unwrap());
+        assert!(!take_back_sessions(&pool, "browser").await.unwrap());
+        allow_sessions(&pool, "browser", "rast-browser", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions_apps_of_package(&pool, "rast-browser")
+                .await
+                .unwrap(),
+            vec!["browser".to_string()]
+        );
+        assert_eq!(
+            remove_sessions_of_package(&pool, "rast-browser")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!sessions_allowed(&pool, "browser", "rast-browser")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

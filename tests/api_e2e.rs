@@ -8352,7 +8352,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 12);
+    assert_eq!(info["hostApi"], 13);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -10099,4 +10099,1043 @@ fn libs_for(machine: &NvidiaMachine) -> rast::hardware::nvidia_dir::NvidiaLibs {
         downloads_owner: me,
         unpacker: Box::new(InProcessUnpack),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Host API 13: sessions, chunked upload, byte ranges (docs/BROWSER-DESIGN.md §18.3)
+// ---------------------------------------------------------------------------
+
+/// One host API call with a raw body: the status, the headers and the bytes.
+async fn host_raw(
+    server: &TestServer,
+    app: &HostApp,
+    method: &str,
+    uri: &str,
+    body: Vec<u8>,
+    content_length: Option<usize>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(app.clone());
+    if let Some(length) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, length);
+    }
+    let response = host
+        .oneshot(builder.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+/// The root helper as far as sessions go, on a socket in the server's
+/// folder: answers `status` and the `session` area from a script.
+fn scripted_session_helper(server: &TestServer) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let socket = server._dir.path().join("sessions-helper.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                if tokio::io::BufReader::new(read)
+                    .read_line(&mut line)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                let answer = match request["op"].as_str() {
+                    Some("status") => {
+                        json!({"ok": true, "user": "root", "sessions": 0, "max": 8, "session": 1})
+                    }
+                    Some("session") => match request["action"]["do"].as_str() {
+                        Some("start") => json!({
+                            "ok": true, "started": true, "browserUid": 976, "streamUid": 972,
+                            "audio": request["action"]["audio"],
+                            "browser": {"name": "Google Chrome", "version": "158.0.8127.36"},
+                        }),
+                        Some("stop") => json!({"ok": true, "stopped": true}),
+                        _ => json!({
+                            "ok": true, "sessions": [], "ready": true,
+                            "requirements": {
+                                "ready": true,
+                                "browser": {"state": "ok", "name": "Google Chrome", "version": "158.0.8127.36"},
+                                "pasta": {"state": "ok"}, "xvfb": {"state": "ok"},
+                                "nft": {"state": "ok", "version": "1.1.6"}, "ip": {"state": "ok"},
+                                "pulseaudio": {"state": "ok"},
+                            },
+                        }),
+                    },
+                    _ => json!({"ok": false, "code": "invalid", "message": "malformed request"}),
+                };
+                let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+            });
+        }
+    });
+    server
+        .state
+        .sessions
+        .set_client_for_tests(rast::terminal::TerminalClient::new(&socket));
+}
+
+/// RAST Browser as a running app that declares `app.server.sessions`, the
+/// scripted helper behind the service, and the CPU as a leasable encoder.
+async fn sessions_app(server: &TestServer, grant: bool) -> HostApp {
+    let spec: rast::packages::manifest::AppSpec = serde_json::from_value(json!({
+        "id": "browser",
+        "window": {"entry": "index.js", "sdk": 1},
+        "server": {
+            "executable": "bin/run", "hostApi": 1,
+            "apiPrefix": "/api/browser", "eventPrefix": "browser.",
+            "sessions": {"kinds": ["browser"], "stream": "bin/stream"},
+        },
+    }))
+    .unwrap();
+    let app = rast::apphost::App::for_tests_in_package(
+        "browser",
+        "pkg-browser",
+        spec,
+        server.state.config.data_dir.join("apps/browser"),
+    );
+    app.set_running_for_tests(4242);
+    server.state.apps.insert_for_tests(app.clone());
+    seed_hardware(server);
+    grant_device(server, &app, "cpu").await;
+    scripted_session_helper(server);
+    // Starts here never depend on the test machine's free memory.
+    server
+        .state
+        .sessions
+        .set_memory_for_tests(Some(8 * 1024 * 1024 * 1024));
+    if grant {
+        rast::hardware::grants::allow_sessions(&server.state.db, "browser", "pkg-browser", None)
+            .await
+            .expect("grant");
+    }
+    app
+}
+
+fn session_request(user: i64, lease: &str) -> Value {
+    json!({"kind": "browser", "userId": user, "leaseId": lease,
+           "width": 1280, "height": 720, "scale": 1, "audio": true})
+}
+
+/// A started session of `user` through the host API.
+async fn start_for(server: &TestServer, app: &HostApp, user: i64) -> (String, String) {
+    let (status, lease) = lease_for(server, app, user).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    let lease_id = lease["leaseId"].as_str().unwrap().to_string();
+    let (status, session) = host_call(
+        server,
+        app,
+        "POST",
+        "/v1/sessions",
+        Some(session_request(user, &lease_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    (session["sessionId"].as_str().unwrap().to_string(), lease_id)
+}
+
+#[tokio::test]
+async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.user_id("admin").await;
+    let (agent, _mail) = two_server_apps(&server).await;
+    let browser = sessions_app(&server, false).await;
+
+    let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["hostApi"], 13);
+
+    // An app that declares no sessions: granted false, 403 on the rest.
+    let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
+    assert_eq!(
+        (status, &list),
+        (StatusCode::OK, &json!({"granted": false}))
+    );
+    for (method, uri) in [
+        ("POST", "/v1/sessions"),
+        ("GET", "/v1/sessions/s0123456789abcdef"),
+        ("DELETE", "/v1/sessions/s0123456789abcdef"),
+    ] {
+        let body = (method == "POST").then(|| session_request(admin, "hl_x"));
+        let (status, answer) = host_call(&server, &agent, method, uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {answer}");
+        assert_eq!(answer["error"]["code"], "not_granted");
+    }
+    // Even with a stale grant row: the manifest decides first.
+    rast::hardware::grants::allow_sessions(&server.state.db, "agent", "ai-agent", None)
+        .await
+        .unwrap();
+    let (_, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
+    assert_eq!(list, json!({"granted": false}));
+
+    // An app that declares sessions, grant off, then on.
+    let (_, list) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(list, json!({"granted": false}));
+    let (status, lease) = lease_for(&server, &browser, admin).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    let (status, answer) = host_call(
+        &server,
+        &browser,
+        "POST",
+        "/v1/sessions",
+        Some(session_request(admin, lease["leaseId"].as_str().unwrap())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_granted");
+    assert!(answer["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Control Panel"));
+
+    rast::hardware::grants::allow_sessions(&server.state.db, "browser", "pkg-browser", None)
+        .await
+        .unwrap();
+    let (status, list) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["granted"], true, "{list}");
+    assert_eq!(list["kinds"], json!(["browser"]));
+    assert_eq!(list["limits"]["perAccount"], 1);
+    assert_eq!(list["limits"]["perServer"], 4);
+    assert_eq!(list["limits"]["running"], 0);
+    assert_eq!(list["limits"]["maxWidth"], 3840);
+    assert_eq!(list["requirements"]["ready"], true, "{list}");
+    assert_eq!(list["requirements"]["browser"]["name"], "Google Chrome");
+    assert_eq!(list["sessions"], json!([]));
+    assert_eq!(list["ended"], json!([]));
+
+    // Bad query parameters.
+    for query in ["since=abc", "waitSecs=61", "waitSecs=x"] {
+        let (status, answer) = host_call(
+            &server,
+            &browser,
+            "GET",
+            &format!("/v1/sessions?{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_starts_is_read_and_stops_through_host_api_13() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.user_id("admin").await;
+    let browser = sessions_app(&server, true).await;
+    let (other, _) = two_server_apps(&server).await;
+
+    let (id, lease_id) = start_for(&server, &browser, admin).await;
+    assert_eq!(id.len(), 17);
+    let (_, one) = host_call(
+        &server,
+        &browser,
+        "GET",
+        &format!("/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(one["sessionId"], id.as_str());
+    assert_eq!(one["kind"], "browser");
+    assert_eq!(one["userId"], admin);
+    assert_eq!(one["leaseId"], lease_id.as_str());
+    assert_eq!(one["state"], "running");
+    assert_eq!(
+        (one["width"].clone(), one["height"].clone()),
+        (json!(1280), json!(720))
+    );
+    assert_eq!(one["scale"], 1);
+    assert_eq!(one["audio"], true);
+    assert_eq!(one["encoder"]["api"], "software");
+    assert_eq!(one["browser"]["name"], "Google Chrome");
+    assert_eq!(one["peers"], json!({"browserUid": 976, "streamUid": 972}));
+    assert_eq!(
+        one["sockets"]["cdp"],
+        format!("/run/rast-sessions/browser/{id}/cdp/cdp.sock")
+    );
+    assert_eq!(
+        one["sockets"]["stream"],
+        format!("/run/rast-sessions/browser/{id}/stream/stream.sock")
+    );
+    assert_eq!(
+        one["folders"]["downloadsInBrowser"],
+        "/run/session/downloads"
+    );
+    assert!(one["folders"]["uploads"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("apps/browser/sessions/{id}/uploads")));
+    assert!(one["startedAt"].as_i64().unwrap() > 0);
+
+    // The list carries it, and the start is in the activity log.
+    let (_, list) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(list["sessions"][0], one);
+    assert_eq!(list["limits"]["running"], 1);
+    let starts = audit_rows(&server, "hardware.session.start").await;
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert_eq!(
+        (starts[0].0.as_str(), starts[0].1.as_str()),
+        ("admin", "browser")
+    );
+    assert!(!starts[0].3.contains("http"), "{starts:?}");
+
+    // One session per account, naming it; another app reads none.
+    let (status, lease) = lease_for(&server, &browser, admin).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, again) = host_call(
+        &server,
+        &browser,
+        "POST",
+        "/v1/sessions",
+        Some(session_request(admin, lease["leaseId"].as_str().unwrap())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["error"]["code"], "session_exists");
+    assert_eq!(again["error"]["sessionId"], id.as_str());
+    let (status, none) =
+        host_call(&server, &other, "GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{none}");
+    let (status, none) = host_call(
+        &server,
+        &browser,
+        "GET",
+        "/v1/sessions/s0000000000000000",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(none["error"]["code"], "unknown_session");
+
+    // DELETE stops it, the lease ends with it, and the answers say why.
+    let (status, ended) = host_call(
+        &server,
+        &browser,
+        "DELETE",
+        &format!("/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!((status, ended), (StatusCode::OK, json!({"ended": true})));
+    let (_, ended) = host_call(
+        &server,
+        &browser,
+        "DELETE",
+        &format!("/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(ended, json!({"ended": false, "reason": "stopped"}));
+    let (status, _) = host_call(
+        &server,
+        &browser,
+        "GET",
+        &format!("/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, none) = host_call(
+        &server,
+        &browser,
+        "DELETE",
+        "/v1/sessions/s0000000000000000",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{none}");
+    let (_, list) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(list["sessions"], json!([]));
+    assert_eq!(list["ended"][0]["sessionId"], id.as_str());
+    assert_eq!(list["ended"][0]["reason"], "stopped");
+    let (_, leases) = host_call(&server, &browser, "GET", "/v1/hardware/leases", None).await;
+    assert!(
+        leases["ended"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["leaseId"] == lease_id.as_str() && e["reason"] == "session-ended"),
+        "{leases}"
+    );
+    let ends = audit_rows(&server, "hardware.session.end").await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].0, "admin");
+    assert!(ends[0].3.starts_with("stopped after"), "{ends:?}");
+}
+
+#[tokio::test]
+async fn a_start_is_refused_with_the_documented_codes() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("second", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.user_id("admin").await;
+    let second = server.user_id("second").await;
+    let alice = server.user_id("alice").await;
+    let browser = sessions_app(&server, true).await;
+    let (status, lease) = lease_for(&server, &browser, admin).await;
+    assert_eq!(status, StatusCode::OK);
+    let lease_id = lease["leaseId"].as_str().unwrap().to_string();
+    let post = |body: Value| host_call(&server, &browser, "POST", "/v1/sessions", Some(body));
+
+    // unknown_user, no_access (a window for administrators only), inactive.
+    let (status, answer) = post(session_request(9999, &lease_id)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["error"]["code"], "unknown_user");
+    let (status, answer) = post(session_request(alice, &lease_id)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"]["code"], "no_access");
+    sqlx::query("UPDATE users SET active = 0 WHERE id = ?")
+        .bind(second)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, answer) = post(session_request(second, &lease_id)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"]["code"], "no_access");
+    let failures = audit_rows(&server, "hardware.session.start").await;
+    assert!(
+        failures
+            .iter()
+            .all(|r| r.2 == "failure" && r.3 == "no_access"),
+        "{failures:?}"
+    );
+    assert_eq!(failures.len(), 2, "one per account and code: {failures:?}");
+
+    // unsupported_kind comes before the other fields.
+    let (status, answer) = post(json!({"kind": "render", "oops": 1})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"]["code"], "unsupported_kind");
+
+    // bad_request: an unknown or a missing field, a value out of range.
+    let mut extra = session_request(admin, &lease_id);
+    extra["more"] = json!(true);
+    let mut no_audio = session_request(admin, &lease_id);
+    no_audio.as_object_mut().unwrap().remove("audio");
+    let mut odd = session_request(admin, &lease_id);
+    odd["width"] = json!(1281);
+    let mut scale = session_request(admin, &lease_id);
+    scale["scale"] = json!(3);
+    for body in [extra, no_audio, odd, scale, json!([])] {
+        let (status, answer) = post(body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(answer["error"]["code"], "bad_request", "{body}");
+    }
+    let (status, _) = host_call(&server, &browser, "POST", "/v1/sessions", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Leases: none, and one of another account.
+    let (status, answer) = post(session_request(admin, "hl_nothing")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["error"]["code"], "unknown_lease");
+    let other_user = server.user_id("second").await;
+    sqlx::query("UPDATE users SET active = 1 WHERE id = ?")
+        .bind(other_user)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, answer) = post(session_request(second, &lease_id)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "lease_mismatch");
+
+    // A stopped server has no pid to bind sessions to.
+    browser.set_running_for_tests(0);
+    let (status, answer) = post(session_request(admin, &lease_id)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"]["code"], "unavailable");
+}
+
+#[tokio::test]
+async fn sessions_wait_for_changes() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.user_id("admin").await;
+    let browser = sessions_app(&server, true).await;
+    let (id, _) = start_for(&server, &browser, admin).await;
+    let (_, now) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    let revision = now["revision"].as_u64().unwrap();
+
+    // The same revision waits; a stop wakes it.
+    let uri = format!("/v1/sessions?since={revision}&waitSecs=30");
+    let started = std::time::Instant::now();
+    let (waited, stopped) = tokio::join!(host_call(&server, &browser, "GET", &uri, None), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        host_call(
+            &server,
+            &browser,
+            "DELETE",
+            &format!("/v1/sessions/{id}"),
+            None,
+        )
+        .await
+    });
+    assert_eq!(stopped.0, StatusCode::OK);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        waited.1["revision"].as_u64().unwrap() > revision,
+        "{}",
+        waited.1
+    );
+    assert_eq!(waited.1["sessions"], json!([]));
+    assert_eq!(waited.1["ended"][0]["reason"], "stopped");
+
+    // No change: the wait runs out with the same revision.
+    let revision = waited.1["revision"].as_u64().unwrap();
+    let uri = format!("/v1/sessions?since={revision}&waitSecs=1");
+    let began = std::time::Instant::now();
+    let (_, same) = host_call(&server, &browser, "GET", &uri, None).await;
+    assert!(began.elapsed() >= std::time::Duration::from_millis(900));
+    assert_eq!(same["revision"], revision);
+}
+
+#[tokio::test]
+async fn administrators_list_end_and_switch_browser_sessions() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("boss", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.user_id("admin").await;
+    let boss = server.login("boss", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let (agent, _mail) = two_server_apps(&server).await;
+    let browser = sessions_app(&server, false).await;
+
+    // Other accounts and no sign-in: refused; changes need the CSRF token.
+    for (method, uri) in [
+        ("GET", "/api/hardware/sessions"),
+        ("DELETE", "/api/hardware/sessions/s0123456789abcdef"),
+        ("PUT", "/api/hardware/grants/browser/sessions"),
+    ] {
+        let body = (method == "PUT").then(|| json!({"allowed": true}));
+        let (status, _, _) = server
+            .request(method, uri, body.clone(), HeaderMap::new())
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        let (status, _, _) = server
+            .request(method, uri, body.clone(), alice.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        if method != "GET" {
+            let (status, _, _) = server.request(method, uri, body, boss.headers()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: no CSRF");
+        }
+    }
+
+    // The switch: not declared (409), a bad body (400), unknown app (404).
+    let put = |app: &str, body: Value| {
+        let (server, boss, uri) = (
+            &server,
+            &boss,
+            format!("/api/hardware/grants/{app}/sessions"),
+        );
+        async move { admin_call(server, boss, "PUT", &uri, Some(body)).await }
+    };
+    let (status, answer) = put("agent", json!({"allowed": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_declared");
+    let (status, _) = put("browser", json!({"allowed": "yes"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, answer) = put("nothing", json!({"allowed": true})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["error"]["code"], "unknown_app");
+
+    // The grants list: null, then false, then true.
+    let (_, grants) = admin_call(&server, &boss, "GET", "/api/hardware/grants", None).await;
+    let sessions_of = |grants: &Value, app: &str| {
+        grants["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["appId"] == app)
+            .map(|a| a["sessions"].clone())
+    };
+    assert_eq!(sessions_of(&grants, "agent"), Some(Value::Null), "{grants}");
+    assert_eq!(sessions_of(&grants, "browser"), Some(json!(false)));
+    let (status, answer) = put("browser", json!({"allowed": true})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({"appId": "browser", "key": "sessions", "allowed": true, "endedSessions": 0})
+    );
+    let _ = put("browser", json!({"allowed": true})).await;
+    let (_, grants) = admin_call(&server, &boss, "GET", "/api/hardware/grants", None).await;
+    assert_eq!(sessions_of(&grants, "browser"), Some(json!(true)));
+    let _ = &agent;
+    let granted = audit_rows(&server, "hardware.grant").await;
+    assert_eq!(granted.len(), 1, "audited once: {granted:?}");
+    assert_eq!(
+        (
+            granted[0].0.as_str(),
+            granted[0].1.as_str(),
+            granted[0].3.as_str()
+        ),
+        ("boss", "browser", "Browser sessions")
+    );
+
+    // A running session is listed, and an administrator's End names them.
+    let (id, lease_id) = start_for(&server, &browser, admin).await;
+    let (status, list) = admin_call(&server, &boss, "GET", "/api/hardware/sessions", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["limits"], json!({"perServer": 4, "running": 1}));
+    assert_eq!(list["requirements"]["ready"], true, "{list}");
+    assert!(list["revision"].as_u64().unwrap() >= 1);
+    let row = &list["sessions"][0];
+    assert_eq!(row["sessionId"], id.as_str());
+    assert_eq!(row["app"]["id"], "browser");
+    assert_eq!(row["user"]["id"], admin);
+    assert_eq!(row["user"]["username"], "admin");
+    assert_eq!(row["kind"], "browser");
+    assert_eq!(row["browser"], "Google Chrome 158");
+    assert_eq!(row["encoder"], "CPU (software)");
+    assert_eq!(
+        (row["width"].clone(), row["audio"].clone()),
+        (json!(1280), json!(true))
+    );
+    let (status, answer) = admin_call(
+        &server,
+        &boss,
+        "DELETE",
+        &format!("/api/hardware/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"ended": true})));
+    let (status, answer) = admin_call(
+        &server,
+        &boss,
+        "DELETE",
+        &format!("/api/hardware/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(answer["error"]["code"], "unknown_session");
+    let (_, theirs) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(theirs["ended"][0]["reason"], "ended-by-admin", "{theirs}");
+    let ends = audit_rows(&server, "hardware.session.end").await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].0, "boss", "the administrator is the actor");
+    assert!(ends[0].3.starts_with("ended-by-admin"), "{ends:?}");
+
+    // The administrator's End of the session's lease ends the session.
+    let (id, lease_id_2) = start_for(&server, &browser, admin).await;
+    assert_ne!(lease_id, lease_id_2);
+    let (status, answer) = admin_call(
+        &server,
+        &boss,
+        "DELETE",
+        &format!("/api/hardware/leases/{lease_id_2}"),
+        None,
+    )
+    .await;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"ended": true})));
+    let (_, theirs) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(theirs["sessions"], json!([]), "{theirs}");
+    assert_eq!(theirs["ended"][0]["sessionId"], id.as_str());
+    assert_eq!(theirs["ended"][0]["reason"], "ended-by-admin");
+    let ends = audit_rows(&server, "hardware.session.end").await;
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert_eq!(ends[1].0, "boss");
+
+    // Taking the switch back ends the app's sessions in the same request.
+    let (id, _) = start_for(&server, &browser, admin).await;
+    let (status, answer) = put("browser", json!({"allowed": false})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({"appId": "browser", "key": "sessions", "allowed": false, "endedSessions": 1})
+    );
+    let (_, one) = host_call(
+        &server,
+        &browser,
+        "DELETE",
+        &format!("/v1/sessions/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(one, json!({"ended": false, "reason": "revoked"}));
+    let (_, list) = host_call(&server, &browser, "GET", "/v1/sessions", None).await;
+    assert_eq!(list, json!({"granted": false}));
+    let revoked = audit_rows(&server, "hardware.revoke").await;
+    assert_eq!(revoked.len(), 1, "{revoked:?}");
+    assert_eq!(
+        (revoked[0].0.as_str(), revoked[0].3.as_str()),
+        ("boss", "Browser sessions; 1 session ended")
+    );
+    let ends = audit_rows(&server, "hardware.session.end").await;
+    assert_eq!(ends[2].0, "boss", "{ends:?}");
+    assert!(ends[2].3.starts_with("revoked"), "{ends:?}");
+    // Taking back what is not granted records nothing.
+    let (status, answer) = put("browser", json!({"allowed": false})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["endedSessions"], 0);
+    assert_eq!(audit_rows(&server, "hardware.revoke").await.len(), 1);
+}
+
+/// Host API 13's chunked upload into an account's files.
+async fn put_chunk(
+    server: &TestServer,
+    app: HostApp,
+    id: String,
+    offset: u64,
+    bytes: Vec<u8>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let length = bytes.len();
+    host_raw(
+        server,
+        &app,
+        "PUT",
+        &format!("/v1/files/upload/chunk?uploadId={id}&offset={offset}"),
+        bytes,
+        Some(length),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn host_api_13_chunked_upload_follows_files_rules() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.user_id("alice").await;
+    let (agent, mail) = two_server_apps(&server).await;
+    let init = |app: &HostApp, body: Value| {
+        let (server, app) = (&server, app.clone());
+        async move { host_call(server, &app, "POST", "/v1/files/upload/init", Some(body)).await }
+    };
+    let chunk = |app: &HostApp, id: &str, offset: u64, bytes: &[u8]| {
+        put_chunk(&server, app.clone(), id.to_string(), offset, bytes.to_vec())
+    };
+    let body_of = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+
+    // A name that is taken comes back changed.
+    let (status, _) = host_call(
+        &server,
+        &agent,
+        "PUT",
+        &format!("/v1/files/bytes?userId={alice}&path=%2Freport.pdf"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, opened) = init(
+        &agent,
+        json!({"userId": alice, "dir": "/", "name": "report.pdf", "size": 10}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert_eq!(opened["name"], "report (1).pdf");
+    let id = opened["uploadId"].as_str().unwrap().to_string();
+
+    // The wrong offset, a chunk past the declared size, another app.
+    let (status, _, answer) = chunk(&agent, &id, 3, b"abc").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", body_of(&answer));
+    assert_eq!(body_of(&answer)["error"]["code"], "conflict");
+    let (status, _, answer) = chunk(&agent, &id, 0, &[0u8; 11]).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        body_of(&answer)
+    );
+    let (status, _, _) = chunk(&mail, &id, 0, b"abcd").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another app's upload reads as none"
+    );
+    let (status, _, _) = host_raw(
+        &server,
+        &agent,
+        "PUT",
+        &format!("/v1/files/upload/chunk?uploadId={id}&offset=0"),
+        Vec::new(),
+        Some(9 * 1024 * 1024),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "chunks are at most 8 MiB"
+    );
+
+    // Chunks in order; complete too early is a conflict.
+    let (status, _, answer) = chunk(&agent, &id, 0, b"abcd").await;
+    assert_eq!(status, StatusCode::OK, "{}", body_of(&answer));
+    assert_eq!(body_of(&answer), json!({"received": 4}));
+    let (status, _, _) = host_raw(
+        &server,
+        &agent,
+        "POST",
+        &format!("/v1/files/upload/complete?uploadId={id}"),
+        Vec::new(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, _, answer) = chunk(&agent, &id, 4, b"efghij").await;
+    assert_eq!(body_of(&answer), json!({"received": 10}));
+    let (status, _, answer) = host_raw(
+        &server,
+        &agent,
+        "POST",
+        &format!("/v1/files/upload/complete?uploadId={id}"),
+        Vec::new(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", body_of(&answer));
+    assert_eq!(body_of(&answer)["entry"]["path"], "/report (1).pdf");
+    assert_eq!(body_of(&answer)["entry"]["size"], 10);
+    let (status, _, bytes) = host_raw(
+        &server,
+        &agent,
+        "POST",
+        "/v1/files/bytes",
+        json!({"userId": alice, "path": "/report (1).pdf"})
+            .to_string()
+            .into_bytes(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"abcdefghij");
+    // Finishing twice, or writing after: the upload is gone.
+    let (status, _, _) = host_raw(
+        &server,
+        &agent,
+        "POST",
+        &format!("/v1/files/upload/complete?uploadId={id}"),
+        Vec::new(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = chunk(&agent, &id, 10, b"x").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Path rules: the destination and the name.
+    for body in [
+        json!({"userId": alice, "dir": "/../etc", "name": "a", "size": 1}),
+        json!({"userId": alice, "dir": "/nothing/here", "name": "a", "size": 1}),
+        json!({"userId": alice, "dir": "/", "name": "../a", "size": 1}),
+        json!({"userId": alice, "dir": "/", "name": "a/b", "size": 1}),
+        json!({"userId": alice, "dir": "/", "name": "", "size": 1}),
+        json!({"userId": alice, "name": "a"}),
+        json!({"userId": alice, "name": "a", "size": 1, "overwrite": true}),
+    ] {
+        let (status, answer) = init(&agent, body.clone()).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
+            "{body}: {status} {answer}"
+        );
+    }
+    let (status, answer) = init(&agent, json!({"userId": 9999, "name": "a", "size": 1})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+
+    // The quota.
+    sqlx::query("UPDATE users SET quota_bytes = 100 WHERE id = ?")
+        .bind(alice)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, answer) = init(
+        &agent,
+        json!({"userId": alice, "name": "big.bin", "size": 1000}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+
+    // Abort releases the quota and the id; the query needs an id and an offset.
+    let (status, opened) = init(
+        &agent,
+        json!({"userId": alice, "name": "gone.bin", "size": 90}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let gone = opened["uploadId"].as_str().unwrap().to_string();
+    let (status, answer) = init(
+        &agent,
+        json!({"userId": alice, "name": "wait.bin", "size": 90}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "the first holds the room: {answer}"
+    );
+    let (status, _, _) = host_raw(
+        &server,
+        &mail,
+        "DELETE",
+        &format!("/v1/files/upload?uploadId={gone}"),
+        Vec::new(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, answer) = host_raw(
+        &server,
+        &agent,
+        "DELETE",
+        &format!("/v1/files/upload?uploadId={gone}"),
+        Vec::new(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_of(&answer), json!({"cancelled": true}));
+    let (status, _, _) = chunk(&agent, &gone, 0, b"x").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, opened) = init(
+        &agent,
+        json!({"userId": alice, "name": "again.bin", "size": 90}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the room is back: {opened}");
+    let (status, _, _) = host_raw(
+        &server,
+        &agent,
+        "PUT",
+        "/v1/files/upload/chunk?offset=0",
+        Vec::new(),
+        Some(0),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = host_raw(
+        &server,
+        &agent,
+        "PUT",
+        &format!("/v1/files/upload/chunk?uploadId={id}"),
+        Vec::new(),
+        Some(0),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Four open uploads per app; another app has its own.
+    sqlx::query("UPDATE users SET quota_bytes = 0 WHERE id = ?")
+        .bind(alice)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let mut opened = 1;
+    let refused = loop {
+        let (status, answer) = init(
+            &agent,
+            json!({"userId": alice, "name": format!("n{opened}"), "size": 1}),
+        )
+        .await;
+        if status != StatusCode::OK {
+            break (status, answer);
+        }
+        opened += 1;
+        assert!(opened <= 4, "the fifth is refused");
+    };
+    assert_eq!(opened, 4);
+    assert_eq!(refused.0, StatusCode::TOO_MANY_REQUESTS, "{}", refused.1);
+    let (status, answer) = init(&mail, json!({"userId": alice, "name": "m", "size": 1})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+#[tokio::test]
+async fn host_api_13_reads_byte_ranges_and_keeps_whole_files() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let alice = server.user_id("alice").await;
+    let (agent, _mail) = two_server_apps(&server).await;
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    let (status, _, _) = host_raw(
+        &server,
+        &agent,
+        "PUT",
+        &format!("/v1/files/bytes?userId={alice}&path=%2Fa.bin"),
+        bytes.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (server_ref, agent_ref) = (&server, &agent);
+    let read = move |body: Value| async move {
+        host_raw(
+            server_ref,
+            agent_ref,
+            "POST",
+            "/v1/files/bytes",
+            body.to_string().into_bytes(),
+            None,
+        )
+        .await
+    };
+    let size_of = |headers: &HeaderMap| headers["x-rast-file-size"].to_str().unwrap().to_string();
+
+    // Absent: the whole file, as before, with its size.
+    let (status, headers, body) = read(json!({"userId": alice, "path": "/a.bin"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, bytes);
+    assert_eq!(size_of(&headers), "1000");
+
+    // In range.
+    let (status, headers, body) =
+        read(json!({"userId": alice, "path": "/a.bin", "offset": 10, "length": 20})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, bytes[10..30]);
+    assert_eq!(size_of(&headers), "1000");
+    // Offset alone reads to the end; length alone from the start.
+    let (_, _, body) = read(json!({"userId": alice, "path": "/a.bin", "offset": 990})).await;
+    assert_eq!(body, bytes[990..]);
+    let (_, _, body) = read(json!({"userId": alice, "path": "/a.bin", "length": 5})).await;
+    assert_eq!(body, bytes[..5]);
+    // Length past the end is cut there; the end itself is empty.
+    let (status, _, body) =
+        read(json!({"userId": alice, "path": "/a.bin", "offset": 990, "length": 100})).await;
+    assert_eq!((status, body), (StatusCode::OK, bytes[990..].to_vec()));
+    let (status, headers, body) =
+        read(json!({"userId": alice, "path": "/a.bin", "offset": 1000, "length": 10})).await;
+    assert_eq!((status, body.len()), (StatusCode::OK, 0));
+    assert_eq!(size_of(&headers), "1000");
+    // Past the end: 416 in RAST's shape, with the size.
+    let (status, headers, body) =
+        read(json!({"userId": alice, "path": "/a.bin", "offset": 1001})).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["error"]["code"], "range_not_satisfiable");
+    assert_eq!(size_of(&headers), "1000");
+    // More than 64 MiB in one call.
+    let (status, _, _) =
+        read(json!({"userId": alice, "path": "/a.bin", "length": 64 * 1024 * 1024 + 1})).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // A folder or a missing file: as before.
+    let (status, _, _) = read(json!({"userId": alice, "path": "/missing", "offset": 0})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

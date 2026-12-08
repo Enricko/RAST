@@ -160,14 +160,14 @@ pub struct ExecOutput {
 }
 
 impl ExecOutput {
-    fn ok(&self) -> bool {
+    pub(crate) fn ok(&self) -> bool {
         self.status == Some(0)
     }
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
     /// The first line of what it complained about, for a refusal.
-    fn complaint(&self) -> String {
+    pub(crate) fn complaint(&self) -> String {
         let text = clean_output(&self.stderr);
         let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         let line: String = line.chars().take(LINE_CAP).collect();
@@ -346,7 +346,7 @@ fn group_name(gid: u32) -> Option<String> {
 
 /// File system calls by descriptor, so a folder the package could write to
 /// (it ran as RAST's own user until now) cannot redirect them with a link.
-mod sys {
+pub(crate) mod sys {
     use super::*;
 
     pub const BENEATH: u64 = 0x08;
@@ -500,6 +500,33 @@ mod sys {
 
     /// A new file `name` in `dir`, mode 0400, never following a link.
     pub fn create_secret(dir: RawFd, name: &OsStr, content: &[u8]) -> io::Result<()> {
+        create_file(dir, name, content, 0o400)
+    }
+
+    /// A new file `name` in `dir` with exactly `mode`, never following a
+    /// link and never replacing a file.
+    pub fn create_file(dir: RawFd, name: &OsStr, content: &[u8], mode: u32) -> io::Result<()> {
+        create_file_with(dir, name, content, mode, false)
+    }
+
+    /// [`create_file`] that also flushes the file to disk (`fsync`) before it
+    /// returns: for a file that is renamed over another one.
+    pub fn create_file_synced(
+        dir: RawFd,
+        name: &OsStr,
+        content: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        create_file_with(dir, name, content, mode, true)
+    }
+
+    fn create_file_with(
+        dir: RawFd,
+        name: &OsStr,
+        content: &[u8],
+        mode: u32,
+        sync: bool,
+    ) -> io::Result<()> {
         let c = cstring(name)?;
         // SAFETY: a NUL terminated name below a descriptor.
         let fd = unsafe {
@@ -507,7 +534,7 @@ mod sys {
                 dir,
                 c.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o400 as libc::c_uint,
+                mode as libc::c_uint,
             )
         };
         if fd < 0 {
@@ -515,16 +542,87 @@ mod sys {
         }
         // SAFETY: a new descriptor nobody else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        fchmod(fd.as_raw_fd(), 0o400)?;
+        fchmod(fd.as_raw_fd(), mode)?;
         let mut file = fs::File::from(fd);
-        io::Write::write_all(&mut file, content)
+        io::Write::write_all(&mut file, content)?;
+        if sync {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// `renameat`: `from` below `from_dir` takes the place of `to` below
+    /// `to_dir`, atomically.
+    pub fn renameat(from_dir: RawFd, from: &OsStr, to_dir: RawFd, to: &OsStr) -> io::Result<()> {
+        let (from, to) = (cstring(from)?, cstring(to)?);
+        // SAFETY: NUL terminated names below descriptors.
+        if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn fsync(fd: RawFd) -> io::Result<()> {
+        // SAFETY: plain fsync on a descriptor we own.
+        if unsafe { libc::fsync(fd) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Sets the extended attribute `name` of the file `fd` is open on.
+    pub fn fsetxattr(fd: RawFd, name: &str, value: &[u8]) -> io::Result<()> {
+        let name = std::ffi::CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: a NUL terminated name and a value of the length given.
+        let done =
+            unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        if done < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The extended attribute `name` of the file `fd` is open on, at most
+    /// `cap` bytes; `None` when it is not set.
+    pub fn fgetxattr(fd: RawFd, name: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
+        let name = std::ffi::CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut buf = vec![0u8; cap];
+        // SAFETY: a NUL terminated name and a buffer of the length given.
+        let got = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), cap) };
+        if got < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENODATA) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        buf.truncate(got as usize);
+        Ok(Some(buf))
     }
 
     pub fn is(st: &libc::stat, kind: libc::mode_t) -> bool {
         st.st_mode & libc::S_IFMT == kind
     }
 
-    /// The entries' names of the folder `fd` is open on.
+    /// At most `cap` of the entries' names of the folder `fd` is open on,
+    /// and whether there are more. Nothing is read past the cap, so a folder
+    /// of millions of entries costs no more memory than `cap` names.
+    pub fn names_capped(fd: RawFd, cap: usize) -> io::Result<(Vec<OsString>, bool)> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(format!("/proc/self/fd/{fd}"))? {
+            if names.len() >= cap {
+                return Ok((names, true));
+            }
+            names.push(entry?.file_name());
+        }
+        Ok((names, false))
+    }
+
+    /// The entries' names of the folder `fd` is open on, all of them. The
+    /// package-ownership walk needs every name (a missed one would stay
+    /// another user's), so it keeps this; the browser sessions' walks use
+    /// [`names_capped`].
     pub fn names(fd: RawFd) -> io::Result<Vec<OsString>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(format!("/proc/self/fd/{fd}"))? {
@@ -534,7 +632,7 @@ mod sys {
     }
 }
 
-fn io_failed(what: &str, error: io::Error) -> Refusal {
+pub(crate) fn io_failed(what: &str, error: io::Error) -> Refusal {
     // `EXDEV`, `ELOOP` and `ENOTDIR` below the data folder mean something
     // swapped a folder for a link or another mount.
     let unsafe_tree = matches!(
@@ -549,6 +647,94 @@ fn io_failed(what: &str, error: io::Error) -> Refusal {
         "failed"
     };
     Refusal::new(code, format!("cannot {what}: {error}"))
+}
+
+/// The program inside its version folder, by what the helper finds on
+/// disk: the real path stays in the version folder and every folder up to
+/// the data folder and the program itself belong to RAST (or root) and
+/// are closed to everyone else's writes. Returns the version folder and
+/// the program, both with links resolved.
+pub(crate) fn resolve_program(
+    data_dir: &Path,
+    rast_uid: u32,
+    package: &PackageId,
+    version: &VersionText,
+    executable: &Executable,
+) -> Result<(PathBuf, PathBuf), Refusal> {
+    let unsafe_exe =
+        |why: &str| Refusal::new("unsafe", format!("the program is not safe to run: {why}"));
+    let version_dir = data_dir
+        .join("packages")
+        .join("runtimes")
+        .join(package.as_str())
+        .join(version.as_str());
+    let missing =
+        |what: &str, error: io::Error| Refusal::new("not_installed", format!("{what}: {error}"));
+    let data = fs::canonicalize(data_dir).map_err(|e| missing("the data folder", e))?;
+    let folder = fs::canonicalize(&version_dir)
+        .map_err(|e| missing("this package version is not installed", e))?;
+    if !folder.starts_with(&data) {
+        return Err(unsafe_exe("the version folder leaves the data folder"));
+    }
+    let exe = fs::canonicalize(folder.join(executable.as_str()))
+        .map_err(|e| missing("the program", e))?;
+    if !exe.starts_with(&folder) || exe == folder {
+        return Err(unsafe_exe("it resolves outside its version folder"));
+    }
+    if !safe_path(&exe) || !safe_path(&folder) {
+        return Err(unsafe_exe("its path has unusual characters"));
+    }
+    let meta = fs::metadata(&exe).map_err(|e| missing("the program", e))?;
+    if !meta.is_file() {
+        return Err(unsafe_exe("it is not a regular file"));
+    }
+    if meta.mode() & 0o001 == 0 {
+        return Err(unsafe_exe("others cannot run it"));
+    }
+    let owned_by_rast = |uid: u32| uid == rast_uid || uid == 0;
+    if !owned_by_rast(meta.uid()) || meta.mode() & 0o022 != 0 {
+        return Err(unsafe_exe(
+            "it must belong to RAST or root, closed to others' writes",
+        ));
+    }
+    for dir in exe.ancestors().skip(1) {
+        let meta = fs::metadata(dir).map_err(|e| missing("a folder", e))?;
+        if !owned_by_rast(meta.uid()) || meta.mode() & 0o022 != 0 {
+            return Err(unsafe_exe(
+                "a folder on its way belongs to someone else or is open to writes",
+            ));
+        }
+        if dir == data {
+            break;
+        }
+    }
+    Ok((folder, exe))
+}
+
+/// A folder below `parent` with this owner and mode, made when missing;
+/// whether it was made. Never follows a link: the folder is opened with
+/// `openat2` and its owner and mode are set by descriptor.
+pub(crate) fn ensure_folder(
+    parent: &OwnedFd,
+    name: &str,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<(OwnedFd, bool), Refusal> {
+    let what = format!("prepare {name}");
+    let made =
+        sys::mkdirat(parent.as_raw_fd(), OsStr::new(name)).map_err(|e| io_failed(&what, e))?;
+    let fd = sys::open_below(parent.as_raw_fd(), name).map_err(|e| io_failed(&what, e))?;
+    let st = sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed(&what, e))?;
+    if st.st_uid != uid || st.st_gid != gid {
+        sys::fchown(fd.as_raw_fd(), uid, gid).map_err(|e| io_failed(&what, e))?;
+    }
+    // After the owner: a new owner can drop the setgid bit.
+    let st = sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed(&what, e))?;
+    if st.st_mode & 0o7777 != mode {
+        sys::fchmod(fd.as_raw_fd(), mode).map_err(|e| io_failed(&what, e))?;
+    }
+    Ok((fd, made))
 }
 
 // ------------------------------------------------------------ owner walk
@@ -885,6 +1071,7 @@ impl Apps {
                 token,
                 rust_log,
                 env,
+                sessions,
             } => self.start(&Start {
                 app: &app,
                 package: &package,
@@ -895,6 +1082,7 @@ impl Apps {
                 token: &token,
                 rust_log: rust_log.as_ref(),
                 env: &env,
+                sessions,
             }),
             AppAction::Stop { app } => self.stop(app.as_str()),
             AppAction::Status {} => self.status(),
@@ -964,20 +1152,7 @@ impl Apps {
         gid: u32,
         mode: u32,
     ) -> Result<(OwnedFd, bool), Refusal> {
-        let what = format!("prepare {name}");
-        let made =
-            sys::mkdirat(parent.as_raw_fd(), OsStr::new(name)).map_err(|e| io_failed(&what, e))?;
-        let fd = sys::open_below(parent.as_raw_fd(), name).map_err(|e| io_failed(&what, e))?;
-        let st = sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed(&what, e))?;
-        if st.st_uid != uid || st.st_gid != gid {
-            sys::fchown(fd.as_raw_fd(), uid, gid).map_err(|e| io_failed(&what, e))?;
-        }
-        // After the owner: a new owner can drop the setgid bit.
-        let st = sys::fstat(fd.as_raw_fd()).map_err(|e| io_failed(&what, e))?;
-        if st.st_mode & 0o7777 != mode {
-            sys::fchmod(fd.as_raw_fd(), mode).map_err(|e| io_failed(&what, e))?;
-        }
-        Ok((fd, made))
+        ensure_folder(parent, name, uid, gid, mode)
     }
 
     fn prepare(&self, app: &str) -> Result<Value, Refusal> {
@@ -1058,69 +1233,20 @@ impl Apps {
 
     // -------------------------------------------------------------- start
 
-    /// The program inside its version folder, by what the helper finds on
-    /// disk: the real path stays in the version folder and every folder up to
-    /// the data folder and the program itself belong to RAST (or root) and
-    /// are closed to everyone else's writes. Returns the version folder and
-    /// the program, both with links resolved.
+    /// The program inside its version folder (see [`resolve_program`]).
     fn executable(
         &self,
         package: &PackageId,
         version: &VersionText,
         executable: &Executable,
     ) -> Result<(PathBuf, PathBuf), Refusal> {
-        let unsafe_exe =
-            |why: &str| Refusal::new("unsafe", format!("the program is not safe to run: {why}"));
-        let version_dir = self
-            .settings
-            .data_dir
-            .join("packages")
-            .join("runtimes")
-            .join(package.as_str())
-            .join(version.as_str());
-        let missing = |what: &str, error: io::Error| {
-            Refusal::new("not_installed", format!("{what}: {error}"))
-        };
-        let data =
-            fs::canonicalize(&self.settings.data_dir).map_err(|e| missing("the data folder", e))?;
-        let folder = fs::canonicalize(&version_dir)
-            .map_err(|e| missing("this package version is not installed", e))?;
-        if !folder.starts_with(&data) {
-            return Err(unsafe_exe("the version folder leaves the data folder"));
-        }
-        let exe = fs::canonicalize(folder.join(executable.as_str()))
-            .map_err(|e| missing("the program", e))?;
-        if !exe.starts_with(&folder) || exe == folder {
-            return Err(unsafe_exe("it resolves outside its version folder"));
-        }
-        if !safe_path(&exe) || !safe_path(&folder) {
-            return Err(unsafe_exe("its path has unusual characters"));
-        }
-        let meta = fs::metadata(&exe).map_err(|e| missing("the program", e))?;
-        if !meta.is_file() {
-            return Err(unsafe_exe("it is not a regular file"));
-        }
-        if meta.mode() & 0o001 == 0 {
-            return Err(unsafe_exe("others cannot run it"));
-        }
-        let owned_by_rast = |uid: u32| uid == self.settings.rast_uid || uid == 0;
-        if !owned_by_rast(meta.uid()) || meta.mode() & 0o022 != 0 {
-            return Err(unsafe_exe(
-                "it must belong to RAST or root, closed to others' writes",
-            ));
-        }
-        for dir in exe.ancestors().skip(1) {
-            let meta = fs::metadata(dir).map_err(|e| missing("a folder", e))?;
-            if !owned_by_rast(meta.uid()) || meta.mode() & 0o022 != 0 {
-                return Err(unsafe_exe(
-                    "a folder on its way belongs to someone else or is open to writes",
-                ));
-            }
-            if dir == data {
-                break;
-            }
-        }
-        Ok((folder, exe))
+        resolve_program(
+            &self.settings.data_dir,
+            self.settings.rast_uid,
+            package,
+            version,
+            executable,
+        )
     }
 
     fn start(&self, start: &Start<'_>) -> Result<Value, Refusal> {
@@ -1144,6 +1270,9 @@ impl Apps {
             ));
         }
         let (version_dir, exe) = self.executable(start.package, start.version, start.executable)?;
+        if start.sessions {
+            self.sessions_folder(app)?;
+        }
         let unit = unit_name(app);
         self.stop_unit(&unit)?;
         self.remove_stale_socket(app);
@@ -1176,6 +1305,21 @@ impl Apps {
         Ok(json!({"unit": unit, "pid": pid}))
     }
 
+    /// `<data_dir>/apps/<app>/sessions`, owned by whoever owns the files this
+    /// helper makes (root) with mode 0711: the folder the app's unit binds
+    /// for browser sessions. Each session's own folders are made inside it
+    /// by the `session` area.
+    fn sessions_folder(&self, app: &str) -> Result<(), Refusal> {
+        let root = sys::open_dir(&self.settings.data_dir)
+            .map_err(|e| io_failed("open the data folder", e))?;
+        let dir = sys::open_below(root.as_raw_fd(), &format!("apps/{app}"))
+            .map_err(|e| io_failed("open the app's folder", e))?;
+        // SAFETY: getegid never fails.
+        let gid = unsafe { libc::getegid() };
+        ensure_folder(&dir, "sessions", self.euid, gid, 0o711)?;
+        Ok(())
+    }
+
     /// The `systemd-run` argument list: the fixed template of
     /// `docs/PACKAGE-USERS.md` §4.5. Every value is a checked id, version or
     /// path of the helper's own settings; the token and OAuth secrets are
@@ -1200,7 +1344,7 @@ impl Apps {
             "--service-type=exec".into(),
             "--expand-environment=no".into(),
         ];
-        let properties = [
+        let mut properties = vec![
             format!("User={user}"),
             format!("Group={user}"),
             format!("BindsTo={}", self.settings.peer_unit),
@@ -1269,6 +1413,10 @@ impl Apps {
                 shown(&secrets.join("token"))
             ),
         ];
+        if start.sessions {
+            // `-`: a missing folder is skipped; `start` makes it first.
+            properties.push(format!("BindPaths=-{}", shown(&app_dir.join("sessions"))));
+        }
         for property in properties {
             argv.push("-p".into());
             argv.push(property);
@@ -1548,6 +1696,8 @@ pub struct Start<'a> {
     pub token: &'a Token,
     pub rust_log: Option<&'a RustLog>,
     pub env: &'a AppEnv,
+    /// The app declares sessions: bind its `sessions/` folder.
+    pub sessions: bool,
 }
 
 /// What [`Apps::unit_argv`] needs besides the request.
@@ -2315,6 +2465,7 @@ pub(crate) mod tests {
                 ]))
                 .unwrap(),
             ),
+            sessions: false,
         }
     }
 
@@ -2440,6 +2591,42 @@ pub(crate) mod tests {
         ] {
             assert!(!joined.contains(secret), "{secret}");
         }
+    }
+
+    #[test]
+    fn an_app_that_declares_sessions_gains_one_bind() {
+        let root = Root::new("sessions-bind");
+        let (apps, host) = apps_in(&root);
+        let argv_of = |start: &Start<'_>| {
+            apps.unit_argv(&UnitSpec {
+                start,
+                user: "rast-app-agent",
+                version_dir: Path::new("/var/lib/rast/packages/runtimes/ai-agent/1.20.0"),
+                exe: Path::new("/var/lib/rast/packages/runtimes/ai-agent/1.20.0/bin/x"),
+            })
+        };
+        let mut start = start_action("agent");
+        let without = argv_of(&start);
+        assert!(!without.iter().any(|a| a.contains("/sessions")));
+        start.sessions = true;
+        let with = argv_of(&start);
+        let extra: Vec<&String> = with.iter().filter(|a| !without.contains(a)).collect();
+        assert_eq!(extra.len(), 1, "{extra:?}");
+        assert!(
+            extra[0].starts_with("BindPaths=-") && extra[0].ends_with("/apps/agent/sessions"),
+            "{extra:?}"
+        );
+        // The same property without a `-` would stop the unit when the
+        // folder is missing; `start` makes the folder first, root-owned,
+        // closed to everyone's writes.
+        let _ = host;
+        prepare(&apps, "agent");
+        apps.sessions_folder("agent").unwrap();
+        let folder = root.path("data/apps/agent/sessions");
+        assert_eq!(mode(&folder), 0o711);
+        assert_eq!(fs::metadata(&folder).unwrap().uid(), euid());
+        // Again: nothing changes.
+        apps.sessions_folder("agent").unwrap();
     }
 
     #[test]
@@ -2609,6 +2796,7 @@ pub(crate) mod tests {
             token: s.token.clone(),
             rust_log: s.rust_log.cloned(),
             env: s.env.clone(),
+            sessions: s.sessions,
         };
         // Not prepared: refused before anything runs.
         let error = apps.serve(to_action(&start)).unwrap_err();
@@ -3176,6 +3364,7 @@ while True:
                 "client-secret-value".to_string(),
             )]))
             .unwrap(),
+            sessions: false,
         };
         let started = apps.serve(action(&token)).unwrap();
         assert_eq!(started["unit"], "rast-app-hwtest.service");

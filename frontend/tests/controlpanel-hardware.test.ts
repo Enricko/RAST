@@ -35,6 +35,15 @@ import {
   parseSlotsInput,
   slotsFieldValue,
   defaultSlotsLabel,
+  endsSessionsText,
+  installFor,
+  parseSessions,
+  ranFor,
+  requirementState,
+  sessionHelperText,
+  sessionLine,
+  REQUIREMENT_WORDS,
+  SESSIONS_SWITCH_TEXT,
 } from "../src/apps/controlpanel/hardware-view";
 import { parseGpus } from "../src/apps/monitor/gpu";
 
@@ -225,6 +234,8 @@ test("a missing codec offers Install, asks for a helper restart, or is not suppo
       fallback: null,
       repository: null,
       licenseUrl: null,
+      manual: null,
+      for: "video",
       needs: [],
       labels: [],
       fixes: [{ device: "/dev/dri/renderD129", pciAddress: "0000:01:00.0", api: "nvenc", codec: "h264", direction: "encode" }],
@@ -340,4 +351,130 @@ test("errors from the install request read in plain words", () => {
   assert.equal(installErrorText("repository_off", "x", FEDORA.repository), "Turn on RPM Fusion nonfree first, then use Rescan.");
   assert.equal(installErrorText("in_progress", "x", null), "An install or a scan is running. Try again when it is done.");
   assert.equal(installErrorText("other", "Something specific", null), "Something specific");
+});
+
+// ---- Browser sessions ----------------------------------------------------------------
+
+const sessionsAnswer = {
+  revision: 12,
+  limits: { perServer: 4, running: 1 },
+  requirements: {
+    ready: false,
+    helper: "ok",
+    browser: { state: "missing", need: "chromium", message: "An administrator installs Chromium or Google Chrome in Control Panel → Hardware" },
+    network: { state: "missing", need: "pasta", message: "An administrator installs pasta in Control Panel → Hardware" },
+    display: { state: "ok" },
+    media: { state: "ok" },
+    audio: { state: "missing", need: "pulseaudio", message: "Sessions run without sound" },
+  },
+  sessions: [
+    { sessionId: "s1", app: { id: "browser", name: "RAST Browser" }, user: { id: 7, username: "maya", displayName: "Maya" }, kind: "browser", browser: "Google Chrome 158", encoder: "GeForce GTX 1660 Ti (nvenc)", width: 1920, height: 1080, audio: true, startedAt: 1796529600000 },
+  ],
+};
+
+test("parsing the sessions answer reads sessions, limits and every requirement", () => {
+  const parsed = parseSessions(sessionsAnswer);
+  assert.equal(parsed.revision, 12);
+  assert.deepEqual(parsed.limits, { perServer: 4, running: 1 });
+  assert.equal(parsed.sessions[0].user.displayName, "Maya");
+  assert.deepEqual(parsed.requirements.rows.map((r) => r.key), ["browser", "network", "display", "media", "audio", "users"]);
+  assert.equal(parsed.requirements.rows[1].need, "pasta");
+  assert.equal(parsed.requirements.helper, "ok");
+  const empty = parseSessions(null);
+  assert.deepEqual(empty.sessions, []);
+  assert.equal(empty.requirements.helper, "unknown");
+  assert.ok(empty.requirements.rows.every((r) => r.state === "unknown"));
+  assert.equal(parseSessions({ sessions: [{}, 3, null] }).sessions.length, 0);
+  const ready = parseSessions({ requirements: { helper: "ok", browser: { state: "ok", name: "Google Chrome", version: "158.0.8127.36" } } });
+  assert.equal(requirementState(ready.requirements.rows[0]), "Ready · Google Chrome 158");
+  const crowded = parseSessions({ requirements: { helper: "ok", users: { state: "missing", message: "Too few system user ids are free" } } });
+  const users = crowded.requirements.rows.find((r) => r.key === "users")!;
+  assert.equal(requirementState(users), "Too few free");
+  assert.equal(users.message, "Too few system user ids are free");
+  assert.equal(REQUIREMENT_WORDS.users.label, "Free user ids");
+});
+
+test("a session row says account, browser, encoder, size, sound and how long it ran", () => {
+  const [session] = parseSessions(sessionsAnswer).sessions;
+  assert.equal(sessionLine(session), "Google Chrome 158 · GeForce GTX 1660 Ti (nvenc) · 1920×1080 · Sound on");
+  assert.equal(sessionLine({ ...session, audio: false }), "Google Chrome 158 · GeForce GTX 1660 Ti (nvenc) · 1920×1080 · Sound off");
+  const t = 1_000_000_000_000;
+  assert.equal(ranFor(t, t + 10_000), "Just started");
+  assert.equal(ranFor(t, t + 12 * 60_000), "12 min");
+  assert.equal(ranFor(t, t + 65 * 60_000), "1 h 5 min");
+  assert.equal(endsSessionsText(1), "Ends 1 browser session");
+  assert.equal(endsSessionsText(3), "Ends 3 browser sessions");
+});
+
+test("an app's switch shows only for an app that declares sessions", () => {
+  const grants = parseGrants({
+    devices: [],
+    apps: [
+      { appId: "browser", name: "RAST Browser", devices: [], sessions: true },
+      { appId: "off", name: "Off", devices: [], sessions: false },
+      { appId: "plain", name: "Plain", devices: [], sessions: null },
+      { appId: "old", name: "Old", devices: [] },
+    ],
+  });
+  assert.deepEqual(grants.apps.map((a) => a.sessions), [true, false, null, null]);
+  assert.match(SESSIONS_SWITCH_TEXT, /real Chrome browser/);
+  assert.match(SESSIONS_SWITCH_TEXT, /own user inside a sandbox/);
+});
+
+test("session installs read like video ones, with the page of a need that has no package", () => {
+  const report = parseReport({
+    install: [
+      { for: "sessions", need: "pasta", label: "pasta network helper", upstream: "passt", package: "passt", manager: "apt", source: "distro", needs: ["pasta"], labels: ["pasta network helper"], fixes: [], repository: { id: "ubuntu-universe", name: "Ubuntu universe", enabled: false, url: "https://help.ubuntu.com/community/Repositories/Ubuntu" } },
+      { for: "video", need: "gst-parsers", label: "GStreamer video parsers", package: "gstreamer1.0-plugins-bad", manager: "apt", source: "distro", needs: ["gst-parsers", "gst-webrtc"], fixes: [{ device: "cpu", api: "software", codec: "h264", direction: "encode" }] },
+      { for: "sessions", need: "chromium", label: "Chromium or Google Chrome", upstream: "Chromium or Google Chrome", package: null, manager: null, source: null, needs: ["chromium"], manual: { name: "Google Chrome", url: "https://www.google.com/chrome/" } },
+    ],
+  });
+  assert.deepEqual(report.install.map((i) => i.for), ["sessions", "video"]);
+  assert.equal(report.sessionManual.length, 1);
+  assert.deepEqual(report.sessionManual[0].manual, { name: "Google Chrome", url: "https://www.google.com/chrome/" });
+  assert.equal(repositoryOff(report.install[0]), true);
+  const rows = parseSessions(sessionsAnswer).requirements.rows;
+  const [browser, network, , , audio] = rows;
+  assert.equal(installFor(network, report)?.package, "passt");
+  assert.equal(installFor(browser, report)?.manual?.name, "Google Chrome");
+  assert.equal(installFor(browser, report)?.package, null);
+  assert.equal(installFor(audio, report), null, "nothing offered for it: the row keeps its message");
+  const webrtc = parseSessions({ requirements: { media: { state: "missing", need: "gst-webrtc" } } }).requirements.rows[3];
+  assert.equal(installFor(webrtc, report)?.package, "gstreamer1.0-plugins-bad", "a package that serves a video need too");
+  assert.equal(needsLine(report.install[0]), "Needs pasta network helper");
+  assert.equal(requirementState(network), "Not installed");
+  assert.equal(REQUIREMENT_WORDS.audio.label, "Sound");
+});
+
+test("a page to get software is kept only for Google Chrome's download page over https", () => {
+  const manual = (url: unknown) =>
+    parseReport({ install: [{ for: "sessions", need: "chromium", label: "Chromium", package: null, needs: ["chromium"], manual: { name: "Google Chrome", url } }] }).sessionManual[0].manual;
+  assert.equal(manual("https://www.google.com/chrome/")?.url, "https://www.google.com/chrome/");
+  assert.equal(manual("https://www.google.com/chrome")?.url, "https://www.google.com/chrome");
+  assert.equal(manual("https://www.google.com/chrome/thank-you.html")?.url, "https://www.google.com/chrome/thank-you.html");
+  for (const bad of [
+    "http://www.google.com/chrome/",
+    "https://www.google.com/search?q=x",
+    "https://google.com/chrome/",
+    "https://www.google.com.evil.example/chrome/",
+    "https://user:pw@www.google.com/chrome/",
+    "https://www.google.com:8443/chrome/",
+    "javascript:alert(1)",
+    "https://evil.example/chrome/",
+    // Only /chrome and what is below it: not a longer name or a look-alike.
+    "https://www.google.com/chromeevil",
+    "https://www.google.com/chrome-os/",
+    "https://www.google.com/chrome.html",
+    "",
+    null,
+  ]) {
+    assert.equal(manual(bad), null, String(bad));
+  }
+  assert.equal(parseReport({ install: [{ for: "sessions", need: "chromium", label: "C", package: null, manual: { name: "", url: "https://www.google.com/chrome/" } }] }).sessionManual[0].manual, null);
+});
+
+test("the helper's state is explained in plain words", () => {
+  assert.equal(sessionHelperText("ok"), null);
+  assert.match(sessionHelperText("old")!, /Restart rast-terminal\.service/);
+  assert.match(sessionHelperText("off")!, /not running/);
 });

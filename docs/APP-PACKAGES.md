@@ -153,6 +153,15 @@ an `app` section; the `runtime` section is optional:
   it sets `minRastVersion` to the first RAST with 12. A WebSocket request to
   any other path goes through the plain proxy, which drops `Upgrade`. See the
   `hostApi` 12 note below.
+- `server.sessions` (RAST with host API 13): `{kinds, stream}`. `kinds` lists
+  1 kind without duplicates; the only kind is `browser`. `stream` is the
+  package's stream program, a relative path inside the package, checked at
+  install by the rules of `executable` (no absolute path, no `..`, no `.`
+  segment, no backslash or control character, at most 255 characters). The
+  root helper checks it again at every start: a regular file in the version
+  folder, owned by `rast` or root and closed to writes by group and others.
+  A RAST without host API 13 refuses the field, so a package that uses it sets
+  `minRastVersion` to the first RAST with 13. See the `hostApi` 13 note below.
 
 ## The server program
 
@@ -491,6 +500,173 @@ RAST. The app answers 101 within 10 seconds. Close frames pass through with
 their code and reason. RAST's logs hold the app, the account, the close code
 and the duration, and no message.
 
+`hostApi` 13 adds sessions, a chunked upload and byte ranges. A session is a
+browser that RAST starts for one account of one app, in units of its own. Only
+an app whose manifest declares `server.sessions` uses `/v1/sessions`, and only
+while an administrator keeps the `sessions` grant switched on in Control Panel
+→ Hardware → Apps (off by default; it is separate from the device grants and
+goes with the package). The switch's text in Control Panel says what it
+allows: the app starts a real Chrome browser on the server for each person and
+controls those browsers, their pages and sign-ins. Taking the grant back ends
+the app's sessions in the same request.
+
+| Route | Does |
+| --- | --- |
+| `GET /v1/sessions?since=<revision>&waitSecs=<0-60>` | `{granted, kinds, limits, requirements, revision, sessions, ended}`. With `since` equal to the current `revision` the answer waits up to `waitSecs` for a change. `granted: false` (nothing else) when the grant is off or the manifest declares no sessions. `ended` lists the app's sessions that ended in the last 10 minutes (64 at most, newest first) with `sessionId`, `userId`, `reason`, `endedAt` and, for `exited`, a `detail` |
+| `POST /v1/sessions` | starts a session and answers it |
+| `GET /v1/sessions/{sessionId}` | the session as `POST` answers it; 404 `unknown_session` (another app's session reads the same as none) |
+| `DELETE /v1/sessions/{sessionId}` | `{ended: true}`; `{ended: false, reason}` for a session RAST ended in the last 10 minutes; 404 `unknown_session`. The session's lease ends with it |
+
+An app that declares `server.sessions` reads and stops its own sessions
+without the grant too, so after an administrator takes the grant back it
+learns the reason (`revoked`) and cleans up. Every other app gets 403
+`not_granted` from the routes.
+
+`limits` is `{perAccount, perServer, running, maxWidth, maxHeight, scales}`:
+1 session for an account and app, 4 on the server, 3840 × 2160, scales 1,
+1.25, 1.5 and 2. `requirements` is `{ready, helper, browser, network,
+display, media, audio}`: `helper` is `ok`, `old` (restart
+`rast-terminal.service`) or `off`; each other member is `{state: "ok"}` or
+`{state: "missing", need?, message}` (`browser` also carries `name` and
+`version`, null when the package manager does not know the binary).
+`ready` is true when everything but `audio` is `ok`; a session starts without
+sound while only `audio` is missing.
+
+`POST /v1/sessions` takes `{kind: "browser", userId, leaseId, width, height,
+scale, audio, locale?, timezone?}`; any other field answers 400.
+
+| Field | Rule |
+| --- | --- |
+| `kind` | `browser` (anything else: 400 `unsupported_kind`) |
+| `userId` | an active account that may open the app now |
+| `leaseId` | a running `video-encode` lease of this app and account, made while the app's current server process ran, held by no other session. NVENC, VA-API and software leases work; a V4L2 lease answers 409 `lease_unsupported` |
+| `width`, `height` | even numbers, 320 to 3840 and 240 to 2160, at most the lease's size |
+| `scale` | 1, 1.25, 1.5 or 2 |
+| `audio` | true or false; with PulseAudio missing the session starts without sound and answers `audio: false` |
+| `locale` | optional, like `en` or `en-US` (default `en-US`) |
+| `timezone` | optional, an IANA name the server knows (default the server's) |
+
+The answer comes when all three units run and their sockets exist:
+
+- `sessionId` (`s` and 16 lower-case hex characters, a handle and no
+  credential), `kind`, `userId`, `leaseId`, `state` (`running`), `width`,
+  `height`, `scale`, `audio`, `startedAt` (Unix milliseconds);
+- `encoder` `{api, element}` and `browser` `{name, version}`;
+- `peers` `{browserUid, streamUid}`: the users the program expects at the
+  other end of each socket, to check with `SO_PEERCRED`;
+- `sockets` `{cdp, stream}`: `/run/rast-sessions/<app id>/<sessionId>/cdp/cdp.sock`
+  and `…/stream/stream.sock`;
+- `folders` `{downloads, uploads, downloadsInBrowser, uploadsInBrowser}`: the
+  two folders on disk (`<data dir>/apps/<app id>/sessions/<sessionId>/downloads`
+  and `…/uploads`) and the same folders as Chrome sees them
+  (`/run/session/downloads`, `/run/session/uploads`), for the file chooser and
+  the download events.
+
+What runs, and what each program sees:
+
+- Three units per session, started by the root helper from RAST's own
+  templates; a package passes the helper no property. `rast-session-<id>-net`
+  runs pasta, `rast-session-<id>-browser` runs RAST's own program
+  (`rast session browser`) as the account's browser user, and
+  `rast-session-<id>-stream` runs the package's stream program as a stream
+  user. All three bind to the app's server unit: when the server stops or
+  restarts, its sessions end (`server-stopped`).
+- The browser: Chrome or Chromium that RAST found on the server, with its
+  sandbox kept on and checked while it runs, in a network namespace of its own
+  that reaches the internet and nothing else on the server or its networks
+  (see [TERMINAL.md](TERMINAL.md#browser-sessions)). The package chooses no
+  flag, policy or path of the browser. The profile is
+  `<RAST_APP_DATA>/accounts/<account id>/profile`, owned by the browser user
+  and kept between sessions; the package's user reads nothing in it.
+- The CDP socket `cdp/cdp.sock`: Chrome's DevTools protocol, relayed by the
+  browser program. Only the package's user can open it (the program checks
+  the peer's user after each connection), and one client is served at a
+  time; the next one that passes the check replaces it. No other unit has it.
+- The stream unit: the package's stream program, run as the stream user of its
+  slot (4 slots per app), in the server's own network namespace with
+  loopback, link-local, multicast and the server's own addresses denied (other
+  machines on the server's networks stay reachable, so clients connect) and
+  no TCP listening. It sees `/run/session/session.json` (the session's
+  settings: size, scale, locale, time zone, sound, the browser, the three
+  users; no secret), `/run/session/x11` (Xvfb's socket; connect by path and
+  check that the peer is the browser user) and `/run/session/audio` (a FIFO,
+  `pcm`, of raw 48 kHz stereo sound) read only, `/run/session/stream` (where it
+  creates `stream.sock`, which the package's user reaches) and the package's
+  own version folder at `/run/session/package`, read only. Only the leased
+  encoder's device nodes are in its `/dev`. Its environment holds only the
+  GStreamer variables (`GST_PLUGIN_SYSTEM_PATH_1_0`, `GST_PLUGIN_PATH_1_0`,
+  `GST_REGISTRY_1_0`) and, for an NVIDIA lease, `LD_LIBRARY_PATH`; RAST's data,
+  `/etc/rast`, `/etc/ssh`, `/etc/cloudflared` and the like are out of sight.
+- The folders: `downloads` belongs to the browser user and is writable by the
+  package's group; `uploads` belongs to the package's user and the browser
+  reads it only. RAST removes both folders, the sockets and the network
+  namespace when the session ends; the profile and the users stay.
+- Limits per session: the browser unit and the stream unit each have
+  `MemoryHigh=1536M`, `MemoryMax=2G` and `TasksMax` 1024 and 512; the net unit
+  has `MemoryMax=256M`. A start needs 3 GiB of available memory, and 2 starts
+  run at once.
+
+A session's lease ends with it (reason `session-ended`), and a lease that ends
+ends its session. The session ends with the grant (`revoked`), an
+administrator (`ended-by-admin`), the account losing the app or being turned
+off (`access-lost`, checked every 60 seconds and at once on changes), the
+device leaving (`device-gone`), the app's `DELETE` (`stopped`), the server
+(`server-stopped`), RAST stopping (`rast-stopped`) or a unit ending by
+itself (`exited`, with `detail` `sandbox`, `uplink`, `display` or `crashed`).
+RAST asks the helper about the units every 10 seconds while sessions run.
+
+Refusals of `POST /v1/sessions`, in RAST's error shape:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `bad_request` | a field is missing, unknown or out of range |
+| 400 | `unsupported_kind` | `kind` is not `browser` |
+| 403 | `not_granted` | the app declares no sessions or has no grant |
+| 403 | `no_access` | the account is inactive or may not open the app |
+| 404 | `unknown_user` | no such account |
+| 404 | `unknown_lease` | the app holds no running lease with that id |
+| 409 | `session_exists` | the account has a session of this app; `error.sessionId` names it |
+| 409 | `too_many_sessions` | 4 sessions run on the server |
+| 409 | `lease_in_use` | another session holds the lease |
+| 409 | `lease_mismatch` | the lease belongs to another account or server process, or is smaller than the session |
+| 409 | `lease_unsupported` | the lease is V4L2 |
+| 500 | `internal_error` | RAST could not read its settings |
+| 503 | `not_ready` | a requirement is missing; `error.requirements` lists them as `GET` does |
+| 503 | `helper_off`, `helper_old` | the root helper is off, or does not serve sessions yet (`sudo systemctl restart rast-terminal.service`) |
+| 503 | `low_memory` | less than 3 GiB available |
+| 503 | `busy` | 2 starts are in progress; `Retry-After` and `error.retryAfterSecs` are 2 |
+| 503 | `unavailable` | the app's server has no running process, or the lease or the grant ended while the session started |
+| 503 | `start_failed` | the helper refused or a unit failed; `error.detail` is the helper's code (`disk`, `no_system_uids`, `timeout`, `cancelled`, `profile_unmarked`, `user_conflict`, …). Nothing is left behind |
+
+`no_access` and the other refusals are written to the activity log once a
+minute per app, account and code.
+
+The chunked upload puts a file of any size into an account's files, for what
+`PUT /v1/files/bytes` (64 MiB) cannot take. Every app may use it, as it may use
+`/v1/files/*`; an upload belongs to the app that opened it.
+
+| Route | Does |
+| --- | --- |
+| `POST /v1/files/upload/init` | `{userId, dir, name, size}` → `{uploadId, name}`. File Station's name rules and the account's quota apply; `name` comes back changed (`file (1).pdf`) when the name is taken. `dir` defaults to `/` |
+| `PUT /v1/files/upload/chunk?uploadId=&offset=` | up to 8 MiB of bytes (with `Content-Length`) → `{received}`. 409 `conflict` when `offset` is not the number of bytes received; 413 for a larger chunk or past the quota |
+| `POST /v1/files/upload/complete?uploadId=` | → `{entry}`; File Station's open windows update live |
+| `DELETE /v1/files/upload?uploadId=` | → `{cancelled: true}`; works after the account was turned off, to clean up |
+
+An app has at most 4 open uploads, and an upload that sits idle for an hour is
+dropped.
+
+`POST /v1/files/bytes` takes optional `offset` and `length` (at most 64 MiB per
+call). `offset` alone reads to the end of the file (still at most 64 MiB), a
+`length` past the end is cut there, and an `offset` past the end answers 416
+`range_not_satisfiable`. Every answer carries the file's size in
+`X-Rast-File-Size`.
+
+Administrators see sessions in Control Panel → Hardware and end them there;
+the app then reads `ended-by-admin`. The activity log records `hardware.session.start`
+and `hardware.session.end` (filed under the account), and no entry holds a URL,
+a page title or a search. See [API.md](API.md#hardware-admin) and
+[TERMINAL.md](TERMINAL.md#browser-sessions).
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
@@ -498,6 +674,17 @@ Before importing the window module, the desktop sets
 `format`, `icons`, `realtime` and `ui` modules (`frontend/src/core/sdk.ts`).
 `frontend/src/core/sdk-v1.json` pins what each exports; a test fails when
 one disappears.
+
+`ui.pickFiles(ctx, {multiple?, accept?, title?})` opens File Station's file
+picker over the app's window. The person browses their RAST files and chooses
+one file, or several with `multiple`. `accept` filters like a file input's
+(`.pdf`, `image/*`; a string or a list of strings), and `title` replaces the
+picker's heading ("Choose a file", "Choose files"). It resolves with `{path,
+name, size}` for each file chosen (size in bytes), or `[]` when the person
+closes the picker. It hands over no bytes: the app's server reads a chosen file
+with the host API (`POST /v1/files/bytes`, with `offset` and `length` from
+`hostApi` 13 for large files). The picker module loads when `pickFiles` is
+first used.
 
 `frontend/scripts/build-app.mjs <entry.ts> <out dir>` bundles a window
 (`app.js` + `app.css`), pointing imports of those core modules at the SDK.

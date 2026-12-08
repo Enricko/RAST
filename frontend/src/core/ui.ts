@@ -1,5 +1,6 @@
 // Modal dialogs, confirmations and small UI utilities.
 
+import type { AppContext } from "./app";
 import { clientToStage, displayFactor, stageSize } from "./display";
 import { h } from "./dom";
 import { iconSvg } from "./icons";
@@ -397,6 +398,49 @@ export function promptDialog(options: {
       }
     });
   });
+}
+
+/** A file the person chose with `pickFiles`: where it is in their RAST files, its name and its size in bytes. */
+export interface PickedFile {
+  path: string;
+  name: string;
+  size: number;
+}
+
+/** How an app asks for files (`accept` as a file input's: `.pdf`, `image/*`). */
+export interface PickFilesOptions {
+  multiple?: boolean;
+  accept?: string | string[];
+  title?: string;
+}
+
+/** The answer's shape for the entries File Station's picker hands over. */
+export function pickedFiles(entries: ReadonlyArray<{ path: string; name: string; size: number }> | null): PickedFile[] {
+  return (entries ?? []).map((e) => ({ path: e.path, name: e.name, size: Math.max(0, Number(e.size) || 0) }));
+}
+
+/**
+ * File Station's own file picker, opened over the app's window: the person
+ * browses their RAST files and chooses one (or several with `multiple`).
+ * Resolves with `{ path, name, size }` per file, or `[]` when they close it.
+ * The app reads the bytes with its own host routes.
+ */
+export async function pickFiles(ctx: AppContext, options: PickFilesOptions = {}): Promise<PickedFile[]> {
+  // Loaded when first used: the picker itself builds on this module.
+  const [{ pickFiles: open }, { AppLifecycle }] = await Promise.all([import("../apps/files/picker"), import("../components/lifecycle")]);
+  const lifecycle = new AppLifecycle(ctx);
+  try {
+    const entries = await open(ctx, lifecycle, {
+      title: options.title ?? (options.multiple ? "Choose files" : "Choose a file"),
+      confirmLabel: "Choose",
+      startPath: "/",
+      accept: Array.isArray(options.accept) ? options.accept.join(",") : (options.accept ?? ""),
+      multiple: options.multiple === true,
+    });
+    return pickedFiles(entries);
+  } finally {
+    lifecycle.dispose();
+  }
 }
 
 export function errorMessage(error: unknown): string {

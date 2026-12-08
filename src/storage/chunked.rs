@@ -46,6 +46,25 @@ pub const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Maximum number of concurrent upload sessions (global / per user).
 pub const MAX_UPLOADS_GLOBAL: usize = 64;
 pub const MAX_UPLOADS_PER_USER: usize = 8;
+/// Open uploads one app package holds through the host API (host API 13).
+pub const MAX_UPLOADS_PER_APP: usize = 4;
+/// An app's upload with no chunk for this long is dropped (host API 13).
+pub const APP_UPLOAD_IDLE_MS: i64 = 60 * 60 * 1000;
+
+/// The numbers an app's upload tries after the name as given.
+const MAX_NAME_TRIES: u32 = 999;
+
+/// `report.pdf`, then `report (1).pdf`, `report (2).pdf`, … ; a name with
+/// no extension (or only a leading dot) gets the number at its end.
+fn numbered_name(name: &str, number: u32) -> String {
+    if number == 0 {
+        return name.to_string();
+    }
+    match name.rfind('.') {
+        Some(at) if at > 0 => format!("{} ({number}){}", &name[..at], &name[at..]),
+        _ => format!("{name} ({number})"),
+    }
+}
 
 /// Cross-device rename errno (fallback to copy + rename).
 const EXDEV: i32 = 18;
@@ -59,6 +78,8 @@ struct Target {
     in_home: bool,
     reserved: i64,
     old_size: i64,
+    /// The app package that opened it through the host API.
+    app: Option<String>,
 }
 
 /// A chunked upload session.
@@ -78,6 +99,10 @@ pub struct ChunkedUpload {
     pub temp_path: PathBuf,
     pub created_at: i64,
     pub expires_at: i64,
+    /// The app that opened it through the host API (`/v1/files/upload/…`);
+    /// only that app reads or changes it, and it expires after
+    /// [`APP_UPLOAD_IDLE_MS`] without a chunk.
+    pub app: Option<String>,
     /// Serialises writers (and complete/cancel) for one upload id.
     pub write_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -154,6 +179,25 @@ impl Storage {
         Ok(session)
     }
 
+    /// The upload of `upload_id` that `app_id` opened through the host API:
+    /// the account it is for comes with it. Another app's upload, a web
+    /// upload and an expired one read as none.
+    pub fn app_upload(&self, upload_id: &str, app_id: &str) -> AppResult<ChunkedUpload> {
+        let map = self
+            .uploads
+            .lock()
+            .map_err(|_| AppError::internal("upload state is unavailable"))?;
+        let session = map
+            .get(upload_id)
+            .filter(|session| session.app.as_deref() == Some(app_id))
+            .cloned()
+            .ok_or(AppError::NotFound("upload not found"))?;
+        if session.expires_at <= db::now_ms() {
+            return Err(AppError::NotFound("upload not found"));
+        }
+        Ok(session)
+    }
+
     /// Remove a session from the map (idempotent).
     fn take_session(&self, upload_id: &str, user_id: i64) -> Option<ChunkedUpload> {
         let mut map = self.uploads.lock().ok()?;
@@ -177,6 +221,11 @@ impl Storage {
             .filter(|session| session.user_id == user_id)
             .ok_or(AppError::NotFound("upload not found"))?;
         session.written = written;
+        if session.app.is_some() {
+            // An app's upload lives while chunks arrive.
+            let idle = self.upload_ttl_ms.clamp(1, APP_UPLOAD_IDLE_MS);
+            session.expires_at = db::now_ms().saturating_add(idle);
+        }
         Ok(())
     }
 
@@ -222,6 +271,21 @@ impl Storage {
         name: &str,
         size: u64,
         overwrite: bool,
+    ) -> AppResult<InitUploadResponse> {
+        self.init_chunked_upload_as(pool, user, dir, name, size, overwrite, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn init_chunked_upload_as(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        dir: &str,
+        name: &str,
+        size: u64,
+        overwrite: bool,
+        app: Option<&str>,
     ) -> AppResult<InitUploadResponse> {
         safe_path::validate_new_name(name)?;
         if size > self.max_upload_bytes {
@@ -273,9 +337,54 @@ impl Storage {
                 in_home: parent.in_home,
                 reserved,
                 old_size,
+                app: app.map(str::to_string),
             },
         )
         .await
+    }
+
+    /// A chunked upload an app opens through the host API for `user`: as
+    /// [`Self::init_chunked_upload`] (never replacing a file), tagged with
+    /// the app, at most [`MAX_UPLOADS_PER_APP`] open per app, and dropped
+    /// after [`APP_UPLOAD_IDLE_MS`] without a chunk. `name` comes back with
+    /// ` (1)`, ` (2)`, … before its extension when the file is there.
+    pub async fn init_app_upload(
+        &self,
+        pool: &SqlitePool,
+        user: &AuthUser,
+        app_id: &str,
+        dir: &str,
+        name: &str,
+        size: u64,
+    ) -> AppResult<(InitUploadResponse, String)> {
+        safe_path::validate_new_name(name)?;
+        self.cleanup_expired_uploads(pool).await;
+        let open = self
+            .uploads
+            .lock()
+            .map_err(|_| AppError::internal("upload state is unavailable"))?
+            .values()
+            .filter(|s| s.app.as_deref() == Some(app_id))
+            .count();
+        if open >= MAX_UPLOADS_PER_APP {
+            return Err(AppError::TooManyRequests {
+                retry_after_secs: 60,
+                message: "this app has too many open uploads, finish or cancel one first",
+            });
+        }
+        let mut last = AppError::conflict("a file with that name already exists");
+        for number in 0..=MAX_NAME_TRIES {
+            let candidate = numbered_name(name, number);
+            match self
+                .init_chunked_upload_as(pool, user, dir, &candidate, size, false, Some(app_id))
+                .await
+            {
+                Ok(init) => return Ok((init, candidate)),
+                Err(AppError::Conflict(message)) => last = AppError::Conflict(message),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last)
     }
 
     /// A chunked upload into Server folders (`crate::storage::server`): the
@@ -308,6 +417,7 @@ impl Storage {
                 in_home: false,
                 reserved: 0,
                 old_size: 0,
+                app: None,
             },
         )
         .await
@@ -360,6 +470,7 @@ impl Storage {
             in_home,
             reserved,
             old_size,
+            app,
         } = target;
         let upload_id = Uuid::new_v4().to_string();
         let temp_path = self.uploads_root.join(format!("{upload_id}.part"));
@@ -393,7 +504,12 @@ impl Storage {
             old_size,
             temp_path,
             created_at: now,
-            expires_at: now.saturating_add(self.upload_ttl_ms.max(1)),
+            expires_at: now.saturating_add(if app.is_some() {
+                self.upload_ttl_ms.clamp(1, APP_UPLOAD_IDLE_MS)
+            } else {
+                self.upload_ttl_ms.max(1)
+            }),
+            app,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let inserted = {
@@ -405,7 +521,17 @@ impl Storage {
                 .values()
                 .filter(|existing| existing.user_id == user.id)
                 .count();
-            if user_sessions >= MAX_UPLOADS_PER_USER || map.len() >= MAX_UPLOADS_GLOBAL {
+            let app_sessions = match &session.app {
+                Some(app) => map
+                    .values()
+                    .filter(|existing| existing.app.as_ref() == Some(app))
+                    .count(),
+                None => 0,
+            };
+            if user_sessions >= MAX_UPLOADS_PER_USER
+                || map.len() >= MAX_UPLOADS_GLOBAL
+                || (session.app.is_some() && app_sessions >= MAX_UPLOADS_PER_APP)
+            {
                 None
             } else {
                 map.insert(upload_id.clone(), session.clone());
@@ -943,5 +1069,98 @@ mod tests {
         std::fs::write(root.join("orphan.part"), b"junk").unwrap();
         prepare_uploads_dir(&root).unwrap();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn numbered_names_keep_the_extension() {
+        assert_eq!(numbered_name("a.pdf", 0), "a.pdf");
+        assert_eq!(numbered_name("a.pdf", 1), "a (1).pdf");
+        assert_eq!(numbered_name("a.tar.gz", 2), "a.tar (2).gz");
+        assert_eq!(numbered_name("notes", 3), "notes (3)");
+        assert_eq!(numbered_name(".hidden", 1), ".hidden (1)");
+    }
+
+    #[tokio::test]
+    async fn an_apps_upload_takes_a_free_name_and_belongs_to_the_app() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        std::fs::write(home.join("r.pdf"), b"old").unwrap();
+        std::fs::write(home.join("r (1).pdf"), b"old").unwrap();
+        let (init, name) = ctx
+            .storage
+            .init_app_upload(&ctx.pool, &ctx.alice, "browser", "/", "r.pdf", 3)
+            .await
+            .unwrap();
+        assert_eq!(name, "r (2).pdf");
+        // Another app, and the web, read it as none.
+        assert!(ctx.storage.app_upload(&init.upload_id, "other").is_err());
+        let own = ctx.storage.app_upload(&init.upload_id, "browser").unwrap();
+        assert_eq!(own.user_id, 1);
+        chunk(&ctx, &init.upload_id, 0, b"new").await.unwrap();
+        let entry = ctx
+            .storage
+            .complete_chunked_upload(&ctx.pool, &ctx.alice, &init.upload_id)
+            .await
+            .unwrap();
+        assert_eq!(entry.name, "r (2).pdf");
+        assert_eq!(std::fs::read(home.join("r.pdf")).unwrap(), b"old");
+        assert!(ctx.storage.app_upload(&init.upload_id, "browser").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_app_holds_four_uploads_and_an_idle_one_is_dropped() {
+        let mut ctx = setup().await;
+        let mut ids = Vec::new();
+        for index in 0..MAX_UPLOADS_PER_APP {
+            let (init, _) = ctx
+                .storage
+                .init_app_upload(
+                    &ctx.pool,
+                    &ctx.alice,
+                    "browser",
+                    "/",
+                    &format!("f{index}"),
+                    1,
+                )
+                .await
+                .unwrap();
+            ids.push(init.upload_id);
+        }
+        let err = ctx
+            .storage
+            .init_app_upload(&ctx.pool, &ctx.alice, "browser", "/", "more", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        // Another app has its own four.
+        ctx.storage
+            .init_app_upload(&ctx.pool, &ctx.alice, "mail", "/", "m", 1)
+            .await
+            .unwrap();
+        for id in &ids {
+            ctx.storage
+                .cancel_chunked_upload(&ctx.pool, &ctx.alice, id)
+                .await
+                .unwrap();
+        }
+        ctx.storage.upload_ttl_ms = 1;
+        let (init, _) = ctx
+            .storage
+            .init_app_upload(&ctx.pool, &ctx.alice, "browser", "/", "idle", 5)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(ctx.storage.app_upload(&init.upload_id, "browser").is_err());
+        assert!(ctx.storage.cleanup_expired_uploads(&ctx.pool).await >= 1);
+        assert_eq!(
+            quota::info(&ctx.pool, 1).await.unwrap().reserved_bytes,
+            ctx.storage
+                .uploads
+                .lock()
+                .unwrap()
+                .values()
+                .map(|s| s.reserved)
+                .sum::<i64>()
+        );
     }
 }
