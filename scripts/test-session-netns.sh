@@ -46,7 +46,9 @@ set -euo pipefail
 HELPER_SOCK=${RAST_HELPER_SOCK:-/run/rast-terminal/helper.sock}
 RUN_DIR=/run/rast-sessions
 NETNS_DIR=/run/netns
-PASTA_USER=rast-ses-net
+# The slot's net user pasta runs as (rast-ses-<app>-n<n>), read from the
+# net unit in load_session.
+PASTA_USER=
 PASTA_BIN=/usr/bin/pasta
 # Fixed public test targets (the only addresses and names probed besides
 # the host's own addresses and the reserved ranges).
@@ -160,6 +162,8 @@ load_session() {
     S_PID=$(sprop "$STREAM_UNIT" MainPID)
     BROWSER_USER=$(sprop "$BROWSER_UNIT" User)
     STREAM_USER=$(sprop "$STREAM_UNIT" User)
+    PASTA_USER=$(sprop "$NET_UNIT" User)
+    [[ -n $PASTA_USER && $PASTA_USER != root ]] || die "the net unit has no User= (an older helper runs pasta as root first)"
     B_UID=$(id -u "$BROWSER_USER" 2>/dev/null || true)
     B_GID=$(id -g "$BROWSER_USER" 2>/dev/null || true)
     S_UID=$(id -u "$STREAM_USER" 2>/dev/null || true)
@@ -410,18 +414,47 @@ has_word() { # array name, word
 
 check_pasta() {
     section "3. pasta"
-    local owner capeff args=() flag missing=()
+    local owner ids want_ids capeff capprm capbnd capamb nnp args=() flag missing=()
     owner=$(stat -c %U "/proc/$N_PID" 2>/dev/null || true)
     if [[ $owner == "$PASTA_USER" ]]; then
         pass "pasta (pid $N_PID) runs as $PASTA_USER"
     else
         fail "the net unit's main process runs as '$owner' (expected $PASTA_USER)"
     fi
-    capeff=$(proc_field "$N_PID" CapEff)
-    if [[ $capeff =~ ^0+$ ]]; then
-        pass "pasta has no capabilities left (CapEff $capeff, CapPrm $(proc_field "$N_PID" CapPrm))"
+    # Every uid and gid is the user's, with no supplementary group.
+    want_ids="$(id -u "$PASTA_USER") $(id -g "$PASTA_USER")"
+    ids="$(proc_field "$N_PID" Uid | awk '{print $1, $2, $3, $4}') / $(proc_field "$N_PID" Gid | awk '{print $1, $2, $3, $4}') / [$(proc_field "$N_PID" Groups | xargs)]"
+    read -r -a want <<<"$want_ids"
+    if [[ $ids == "${want[0]} ${want[0]} ${want[0]} ${want[0]} / ${want[1]} ${want[1]} ${want[1]} ${want[1]} / []" ]]; then
+        pass "pasta's uids and gids are all $PASTA_USER's, no supplementary groups"
     else
-        fail "pasta's CapEff is '$capeff' (expected 0)"
+        fail "pasta's ids are '$ids' (expected ${want[0]} x4 / ${want[1]} x4 / [])"
+    fi
+    # The unit gives pasta CAP_SYS_ADMIN (to join the netns) and CAP_NET_ADMIN
+    # (to make the tap) and nothing else; pasta drops CAP_NET_ADMIN once set
+    # up and may keep CAP_SYS_ADMIN, under its seccomp filter and AppArmor.
+    capeff=$(proc_field "$N_PID" CapEff)
+    capprm=$(proc_field "$N_PID" CapPrm)
+    capbnd=$(proc_field "$N_PID" CapBnd)
+    capamb=$(proc_field "$N_PID" CapAmb)
+    nnp=$(proc_field "$N_PID" NoNewPrivs)
+    if [[ $capeff =~ ^[0-9a-f]+$ && $capprm =~ ^[0-9a-f]+$ ]] &&
+        (( ((16#$capeff | 16#$capprm) & ~0x200000) == 0 )); then
+        pass "pasta holds at most CAP_SYS_ADMIN (CapEff $capeff, CapPrm $capprm), CAP_NET_ADMIN dropped"
+    else
+        fail "pasta's capabilities are CapEff '$capeff' CapPrm '$capprm' (expected at most CAP_SYS_ADMIN, 0000000000200000)"
+    fi
+    if [[ $capbnd =~ ^[0-9a-f]+$ ]] && (( (16#$capbnd & ~0x201000) == 0 )) && [[ $capamb =~ ^0+$ && $nnp == 1 ]]; then
+        pass "pasta's bounding set is within CAP_SYS_ADMIN CAP_NET_ADMIN (CapBnd $capbnd), no ambient capability left, NoNewPrivs 1"
+    else
+        fail "pasta's CapBnd '$capbnd', CapAmb '$capamb', NoNewPrivs '$nnp' (expected within 0000000000201000, 0, 1)"
+    fi
+    # Its user namespace is the host's (the netns is root's, so pasta cannot
+    # change the session's nftables rules without CAP_NET_ADMIN).
+    if [[ $(readlink "/proc/$N_PID/ns/user") == "$(readlink /proc/1/ns/user)" ]]; then
+        pass "pasta runs in the host's user namespace, so its capabilities are only the ones above"
+    else
+        fail "pasta runs in user namespace $(readlink "/proc/$N_PID/ns/user") (expected the host's)"
     fi
     mapfile -d '' args <"/proc/$N_PID/cmdline" || true
     if [[ ${args[0]:-} != "$PASTA_BIN" ]]; then
@@ -431,10 +464,13 @@ check_pasta() {
     for flag in -t -u -T -U --map-host-loopback --map-guest-addr; do
         has_pair args "$flag" none || { flagbad=1; missing+=("$flag none"); }
     done
-    for flag in --config-net --no-netns-quit --foreground --quiet --no-dhcp --no-dhcpv6 --no-ra --no-dhcp-dns --no-dhcp-search; do
+    for flag in --config-net --no-netns-quit --foreground --quiet --no-dhcp --no-dhcpv6 --no-ra; do
         has_word args "$flag" || { flagbad=1; missing+=("$flag"); }
     done
-    has_pair args --runas "$PASTA_USER" || { flagbad=1; missing+=("--runas $PASTA_USER"); }
+    # The unit already runs pasta as its user; passt-mode options refuse.
+    for flag in --runas --no-dhcp-dns --no-dhcp-search; do
+        has_word args "$flag" && { flagbad=1; missing+=("no $flag"); }
+    done
     if ((flagbad == 0)); then
         pass "pasta's command line has the flags of section 18.6 (-t none -u none -T none -U none --map-host-loopback none --map-guest-addr none ...)"
     else
@@ -443,8 +479,8 @@ check_pasta() {
     # The installed pasta knows each flag.
     local help unknown=()
     help=$("$PASTA_BIN" --help 2>&1 || true)
-    for flag in --config-net --netns --no-netns-quit --runas --foreground --quiet --ns-ifname \
-        --map-host-loopback --map-guest-addr --no-dhcp --no-dhcpv6 --no-ra --no-dhcp-dns --no-dhcp-search; do
+    for flag in --config-net --netns --no-netns-quit --foreground --quiet --ns-ifname \
+        --map-host-loopback --map-guest-addr --no-dhcp --no-dhcpv6 --no-ra; do
         [[ $help == *"$flag"* ]] || unknown+=("$flag")
     done
     if ((${#unknown[@]} == 0)); then
@@ -870,17 +906,31 @@ check_users() {
         BROWSER_STAMP=
         fail "$BROWSER_USER has the comment '$comment'"
     fi
+    local slot=
     comment=$(getent passwd "$STREAM_USER" | cut -d: -f5)
-    if [[ $comment =~ ^RAST\ $APP\ stream\ slot\ [0-9]+$ ]]; then
+    if [[ $comment =~ ^RAST\ $APP\ stream\ slot\ ([0-9]+)$ ]]; then
+        slot=${BASH_REMATCH[1]}
         pass "$STREAM_USER exists with the marker comment ($comment)"
     else
         fail "$STREAM_USER has the comment '$comment'"
     fi
     comment=$(getent passwd "$PASTA_USER" | cut -d: -f5)
-    if [[ $comment == "RAST session network" ]]; then
-        pass "$PASTA_USER exists with the marker comment"
+    if [[ -n $slot && $comment == "RAST $APP session network slot $slot" ]]; then
+        pass "$PASTA_USER exists with the marker comment of the same slot ($comment)"
     else
-        fail "$PASTA_USER has the comment '$comment'"
+        fail "$PASTA_USER has the comment '$comment' (expected 'RAST $APP session network slot ${slot:-?}')"
+    fi
+    # No other running session's pasta shares this session's net user.
+    local unit other shared=()
+    while read -r unit _; do
+        [[ $unit == rast-session-*-net.service && $unit != "$NET_UNIT" ]] || continue
+        other=$(sprop "$unit" User)
+        [[ $other == "$PASTA_USER" ]] && shared+=("$unit")
+    done < <(systemctl list-units --plain --no-legend --state=active 'rast-session-*-net.service' 2>/dev/null)
+    if ((${#shared[@]} == 0)); then
+        pass "no other running session's pasta runs as $PASTA_USER"
+    else
+        fail "${shared[*]} also run pasta as $PASTA_USER"
     fi
     for name in "$BROWSER_USER" "$STREAM_USER" "$PASTA_USER"; do
         shell=$(getent passwd "$name" | cut -d: -f7)
