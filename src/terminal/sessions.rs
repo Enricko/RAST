@@ -94,8 +94,8 @@ const END_REASON_CAP: usize = 32;
 /// the next retry (status calls and the sweep). Bounds the time of one pass.
 const MAX_REMOVE_ENTRIES: usize = 200_000;
 /// The most names one folder listing holds in the walks of the session
-/// folders (removal, measuring, the sweep); a longer folder is read again
-/// after the first names are gone, or counts as too big to measure.
+/// folders (removal, the sweep); a longer folder is read again after the
+/// first names are gone. The measuring walk reads folders as streams.
 #[cfg(not(test))]
 const MAX_NAMES: usize = 65_536;
 /// Small in tests, so a few files cross it.
@@ -478,9 +478,10 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
             shown(&rs.join("private"))
         ),
         format!(
-            "BindPaths={}:/run/session/profile {}:/run/session/downloads",
+            "BindPaths={}:/run/session/profile {}:/run/session/downloads {}:/run/session/cache",
             shown(&unit.paths.profile),
-            shown(&ds.join("downloads"))
+            shown(&ds.join("downloads")),
+            shown(&ds.join("cache"))
         ),
         format!(
             "BindReadOnlyPaths={}:/run/session/uploads",
@@ -488,7 +489,7 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
         ),
         // Nothing a download or an upload holds runs (the profile and
         // /dev/shm stay as they are, §18.14).
-        "NoExecPaths=/run/session/downloads /run/session/uploads".into(),
+        "NoExecPaths=/run/session/downloads /run/session/uploads /run/session/cache".into(),
         inaccessible(unit.data_dir, unit.storage_dir, BROWSER_INACCESSIBLE),
         "UMask=0027".into(),
         "LimitCORE=0".into(),
@@ -782,6 +783,15 @@ struct Record {
     measure: Arc<Mutex<Measure>>,
 }
 
+/// What `profile.owner` holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Marker {
+    stamp: String,
+    /// `st_dev` and `st_ino` of the profile folder it was written for;
+    /// `None` for a marker from before they were kept.
+    id: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Default)]
 struct Measure {
     last: Option<Usage>,
@@ -808,6 +818,8 @@ struct State {
     /// The starts that are running, by session: a stop of such a session
     /// sets its flag instead of tearing down, and the start undoes itself.
     flights: BTreeMap<String, Arc<AtomicBool>>,
+    /// The leftover the last retry ended on: the next one starts after it.
+    retry_after: Option<(String, String)>,
 }
 
 /// A start in the table of running starts; it leaves again when the start
@@ -1812,10 +1824,19 @@ impl Sessions {
         // A profile over the limit would be ended at the first look.
         if let Some((bytes, truncated)) = self.profile_bytes(app, a.user) {
             if truncated || bytes > self.profile_limit() {
-                return Err(refusal(
-                    "disk",
-                    "the account's browser profile is over the size a session may start with",
-                ));
+                // `profile/cache` is what older layouts kept Chrome's disk
+                // cache in: it can be rebuilt, so it goes first, and the
+                // profile is measured again before it is refused.
+                self.clear_profile_cache(app, a.user);
+                let again = self
+                    .profile_bytes(app, a.user)
+                    .unwrap_or((bytes, truncated));
+                if again.1 || again.0 > self.profile_limit() {
+                    return Err(refusal(
+                        "disk",
+                        "the account's browser profile is over the size a session may start with",
+                    ));
+                }
             }
         }
         let paths = Paths {
@@ -2249,6 +2270,10 @@ impl Sessions {
         made.disk = true;
         ensure_folder(&ds_fd, "downloads", browser.uid, package.gid, 0o2770)?;
         ensure_folder(&ds_fd, "uploads", package.uid, browser.gid, 0o2750)?;
+        // Chrome's disk cache: the browser user's own, on disk, gone with the
+        // session (the profile's size is RAST's to limit, so no cache lives
+        // in it).
+        ensure_folder(&ds_fd, "cache", browser.uid, browser.gid, 0o700)?;
         Ok(Folders {
             rs: self.settings.run_dir.join(app).join(session),
             ds: self
@@ -2338,9 +2363,18 @@ impl Sessions {
                         "the profile is a link, belongs to another user or has another mode",
                     ));
                 }
-                // The profile of an account is proven by its marker only.
-                match marker.as_deref() {
-                    Some(m) if m == stamp_text => {}
+                // The profile of an account is proven by its marker only:
+                // the stamp, and the device and inode of the folder the
+                // marker was written for.
+                let here = (st.st_dev, st.st_ino);
+                match &marker {
+                    Some(m) if m.stamp == stamp_text => match m.id {
+                        Some(id) if id != here => return Err(conflict()),
+                        Some(_) => {}
+                        // A marker from before the ids were kept: accepted
+                        // once, and written again with them.
+                        None => self.write_marker(&own, &stamp_text, Some(here), true)?,
+                    },
                     Some(_) => return Err(conflict()),
                     None => {
                         return Err(refusal(
@@ -2359,20 +2393,14 @@ impl Sessions {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // A marker left by an earlier profile of another account.
-                if marker.as_ref().is_some_and(|m| *m != stamp_text) {
+                if marker.as_ref().is_some_and(|m| m.stamp != stamp_text) {
                     return Err(conflict());
                 }
                 // The marker first: a start cut short after it leaves a
                 // marker and no profile, which the next start completes. The
                 // other order would leave a profile nobody can prove.
                 if marker.is_none() {
-                    sys::create_file(
-                        own.as_raw_fd(),
-                        OsStr::new(PROFILE_MARKER),
-                        format!("{stamp_text}\n").as_bytes(),
-                        0o644,
-                    )
-                    .map_err(|e| io_failed("write the profile's owner marker", e))?;
+                    self.write_marker(&own, &stamp_text, None, false)?;
                 }
                 let made = sys::mkdirat(own.as_raw_fd(), OsStr::new("profile"))
                     .map_err(|e| io_failed("make the profile", e))?;
@@ -2399,16 +2427,49 @@ impl Sessions {
                     .map_err(|e| io_failed("hand the profile over", e))?;
                 sys::fchmod(fd.as_raw_fd(), 0o700)
                     .map_err(|e| io_failed("prepare the profile", e))?;
+                // The marker now names this very folder. A start cut short
+                // before this leaves the stamp-only marker, which the next
+                // start accepts once and completes.
+                self.write_marker(&own, &stamp_text, Some((st.st_dev, st.st_ino)), true)?;
             }
             Err(e) => return Err(io_failed("read the profile", e)),
         }
         Ok(path)
     }
 
-    /// The stamp in the account's `profile.owner`: a regular file of ours
-    /// (root's), at most [`MARKER_CAP`] bytes. `None` when there is none;
-    /// anything else odd about it refuses.
-    fn read_marker(&self, own: &OwnedFd) -> Result<Option<String>, Refusal> {
+    /// Writes `profile.owner`: the stamp, and the device and inode of the
+    /// profile folder when known. `replace` takes an older file away first.
+    fn write_marker(
+        &self,
+        own: &OwnedFd,
+        stamp: &str,
+        id: Option<(u64, u64)>,
+        replace: bool,
+    ) -> Result<(), Refusal> {
+        let text = match id {
+            Some((dev, ino)) => format!("{stamp} {dev} {ino}\n"),
+            None => format!("{stamp}\n"),
+        };
+        if replace {
+            match sys::unlinkat(own.as_raw_fd(), OsStr::new(PROFILE_MARKER), 0) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_failed("replace the profile's owner marker", e)),
+            }
+        }
+        sys::create_file(
+            own.as_raw_fd(),
+            OsStr::new(PROFILE_MARKER),
+            text.as_bytes(),
+            0o644,
+        )
+        .map_err(|e| io_failed("write the profile's owner marker", e))
+    }
+
+    /// The account's `profile.owner`: a regular file of ours (root's), at
+    /// most [`MARKER_CAP`] bytes, `STAMP` or `STAMP DEV INO`. `None` when
+    /// there is none; anything else odd about it refuses.
+    fn read_marker(&self, own: &OwnedFd) -> Result<Option<Marker>, Refusal> {
         let odd = || {
             refusal(
                 "profile_owner",
@@ -2440,11 +2501,25 @@ impl Sessions {
         )
         .map_err(|e| io_failed("read the owner marker", e))?;
         let text = String::from_utf8(text).map_err(|_| odd())?;
-        let text = text.trim();
-        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let number = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+        if !words.iter().all(|w| number(w)) {
             return Err(odd());
         }
-        Ok(Some(text.to_string()))
+        match words.as_slice() {
+            [stamp] => Ok(Some(Marker {
+                stamp: stamp.to_string(),
+                id: None,
+            })),
+            [stamp, dev, ino] => Ok(Some(Marker {
+                stamp: stamp.to_string(),
+                id: Some((
+                    dev.parse().map_err(|_| odd())?,
+                    ino.parse().map_err(|_| odd())?,
+                )),
+            })),
+            _ => Err(odd()),
+        }
     }
 
     /// `session.json` (format 1, no secret), the policy, `resolv.conf` and
@@ -2575,17 +2650,35 @@ impl Sessions {
         clean
     }
 
-    /// Tries the folders of the leftovers again, for `until` at most; what
-    /// is not reached waits for the next call.
+    /// Tries the folders of the leftovers again. Each call starts after the
+    /// leftover the last call tried last, so a package that keeps refilling
+    /// one folder cannot starve the others. The first one of a call gets its
+    /// whole entry budget (the call always makes progress on one); the rest
+    /// wait for `until` at most and then for the next call.
     fn retry_leftovers(&self, until: Option<Instant>) {
-        let pending: Vec<(String, String)> = self.lock().leftovers.iter().cloned().collect();
-        for (app, session) in pending {
-            if until.is_some_and(|u| Instant::now() >= u) {
+        let mut pending: Vec<(String, String)> = self.lock().leftovers.iter().cloned().collect();
+        if pending.is_empty() {
+            return;
+        }
+        // Rotate: what comes after the last one tried goes first.
+        let after = self.lock().retry_after.clone();
+        if let Some(last) = after {
+            let at = pending.partition_point(|p| *p <= last);
+            let by = at % pending.len();
+            pending.rotate_left(by);
+        }
+        for (index, (app, session)) in pending.into_iter().enumerate() {
+            if index > 0 && until.is_some_and(|u| Instant::now() >= u) {
                 return;
             }
-            if self.remove_folders(&app, &session, until) {
-                self.lock().leftovers.remove(&(app, session));
+            let limit = if index == 0 { None } else { until };
+            let key = (app.clone(), session.clone());
+            let clean = self.remove_folders(&app, &session, limit);
+            let mut state = self.lock();
+            if clean {
+                state.leftovers.remove(&key);
             }
+            state.retry_after = Some(key);
         }
     }
 
@@ -2782,6 +2875,61 @@ impl Sessions {
         }
     }
 
+    /// Removes `profile/cache` of an account by descriptor (nothing is
+    /// followed, no mount crossed), what an older layout kept the disk cache
+    /// in. Bounded like every removal; what is left goes at the next try.
+    fn clear_profile_cache(&self, app: &str, user: u32) {
+        let removed = (|| -> io::Result<bool> {
+            let root = sys::open_dir(&self.settings.data_dir)?;
+            let profile = sys::open_below(
+                root.as_raw_fd(),
+                &format!("apps/{app}/data/accounts/{user}/profile"),
+            )?;
+            remove_tree_all(&profile, OsStr::new("cache"), &mut { MAX_REMOVE_ENTRIES })
+        })();
+        match removed {
+            Ok(true) => tracing::info!(app, user, "removed an old profile cache"),
+            Ok(false) => tracing::warn!(app, user, "an old profile cache is not all removed"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(app, user, %e, "cannot remove an old profile cache"),
+        }
+    }
+
+    /// Every loaded `rast-session-*` unit: `(session, role)`.
+    fn loaded_units(&self) -> Vec<(String, Role)> {
+        let listed = self.query(&[
+            SYSTEMCTL,
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "--type=service",
+            "rast-session-*.service",
+        ]);
+        if !listed.ok() {
+            return Vec::new();
+        }
+        listed
+            .text()
+            .lines()
+            .filter_map(|line| line.split_whitespace().next().and_then(parse_unit))
+            .collect()
+    }
+
+    /// The app whose runtime or disk folder holds `session`, if one does.
+    fn app_of(&self, session: &str) -> Option<String> {
+        let run = sys::open_dir(&self.settings.run_dir).ok()?;
+        let (apps, _) = sys::names_capped(run.as_raw_fd(), MAX_NAMES).ok()?;
+        apps.into_iter()
+            .filter_map(|a| a.into_string().ok())
+            .filter(|a| crate::packages::manifest::is_id(a, 40))
+            .find(|app| {
+                sys::fstatat_nofollow(run.as_raw_fd(), OsStr::new(&format!("{app}/{session}")))
+                    .is_ok()
+            })
+    }
+
     /// The profile of an account, measured now (a bounded walk).
     fn profile_bytes(&self, app: &str, user: u32) -> Option<(u64, bool)> {
         let root = sys::open_dir(&self.settings.data_dir).ok()?;
@@ -2841,6 +2989,9 @@ impl Sessions {
         let until = Instant::now() + self.settings.timing.status_work;
         // Folders that would not go are tried again.
         self.retry_leftovers(Some(until));
+        // The loaded session units first, the records after: a start or a
+        // stop in between can only make a unit look unrecorded that is gone.
+        let loaded = self.loaded_units();
         let records: Vec<(String, Record)> = self
             .lock()
             .records
@@ -2911,6 +3062,26 @@ impl Sessions {
             sessions.push(entry);
         }
         let mut answer = json!({"sessions": sessions});
+        // Loaded `rast-session-*` units no record holds (a start that RAST
+        // gave up on, a helper that lost its table): RAST stops them by name.
+        let held = self.lock().records.clone();
+        let mut unrecorded: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+        for (session, role) in &loaded {
+            if !held.contains_key(session) {
+                unrecorded
+                    .entry(session.clone())
+                    .or_default()
+                    .push(role.as_str());
+            }
+        }
+        answer["unrecorded"] = json!(unrecorded
+            .into_iter()
+            .map(|(session, units)| json!({
+                "session": session,
+                "app": self.app_of(&session).unwrap_or_else(|| "unknown".to_string()),
+                "units": units,
+            }))
+            .collect::<Vec<_>>());
         answer["disk"] = self.data_disk();
         let leftovers: Vec<Value> = self
             .lock()
@@ -3295,31 +3466,38 @@ fn measure_usage(data: &Path, app: &str, user: u32, id: &str) -> Option<Usage> {
 
 /// What the files below a folder take on disk, links never followed and no
 /// mount crossed; `(bytes, truncated)`. More than [`MAX_MEASURE_ENTRIES`]
-/// entries, or a tree deeper than [`MAX_OPEN_DIRS`], stop the walk early:
-/// `truncated`.
+/// entries in all, or a tree deeper than [`MAX_OPEN_DIRS`], stop the walk
+/// early: `truncated`. One folder of any number of names is no reason.
 fn tree_bytes(dir: OwnedFd) -> (u64, bool) {
     tree_bytes_capped(dir, MAX_MEASURE_ENTRIES)
 }
 
 /// [`tree_bytes`] with its own entry cap.
+///
+/// Every folder is read as a stream (its `ReadDir` stays in the walk's stack),
+/// so a folder of any number of names costs no more memory than its depth:
+/// memory is proportional to the depth, and only the entry cap (and the depth
+/// cap) counts as truncated.
 fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
     let mut bytes = 0u64;
     let mut seen = 0usize;
     let mut truncated = false;
-    let Ok((todo, more)) = sys::names_capped(dir.as_raw_fd(), MAX_NAMES) else {
+    let listing = |fd: &OwnedFd| fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok();
+    let Some(first) = listing(&dir) else {
         return (0, false);
     };
-    truncated |= more;
-    let mut stack = vec![(dir, todo)];
+    let mut stack = vec![(dir, first)];
     loop {
         let depth = stack.len();
-        let Some((fd, todo)) = stack.last_mut() else {
+        let Some((fd, entries)) = stack.last_mut() else {
             break;
         };
-        let Some(child) = todo.pop() else {
+        let Some(entry) = entries.next() else {
             stack.pop();
             continue;
         };
+        let Ok(entry) = entry else { continue };
+        let child = entry.file_name();
         seen += 1;
         if seen > cap {
             truncated = true;
@@ -3339,13 +3517,10 @@ fn tree_bytes_capped(dir: OwnedFd, cap: usize) -> (u64, bool) {
         let Ok(sub) = sys::openat2(fd.as_raw_fd(), &child, sys::DIR_FLAGS, sys::STRICT) else {
             continue;
         };
-        let Ok((names, more)) = sys::names_capped(sub.as_raw_fd(), MAX_NAMES) else {
+        let Some(entries) = listing(&sub) else {
             continue;
         };
-        // A folder with more names than a listing holds is too big to
-        // measure: counted as truncated.
-        truncated |= more;
-        stack.push((sub, names));
+        stack.push((sub, entries));
     }
     (bytes, truncated)
 }
@@ -4190,9 +4365,9 @@ pub(crate) mod tests {
                 "BindReadOnlyPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/config/resolv.conf:/etc/resolv.conf /run/rast-sessions/browser/s3f9a0c41d2b7e655/config/hosts:/etc/hosts",
                 "BindReadOnlyPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/config/session.json:/run/session/session.json",
                 "BindPaths=/run/rast-sessions/browser/s3f9a0c41d2b7e655/x11:/tmp/.X11-unix /run/rast-sessions/browser/s3f9a0c41d2b7e655/audio:/run/session/audio /run/rast-sessions/browser/s3f9a0c41d2b7e655/cdp:/run/session/cdp /run/rast-sessions/browser/s3f9a0c41d2b7e655/private:/run/session/private",
-                "BindPaths=/var/lib/rast/apps/browser/data/accounts/7/profile:/run/session/profile /var/lib/rast/apps/browser/sessions/s3f9a0c41d2b7e655/downloads:/run/session/downloads",
+                "BindPaths=/var/lib/rast/apps/browser/data/accounts/7/profile:/run/session/profile /var/lib/rast/apps/browser/sessions/s3f9a0c41d2b7e655/downloads:/run/session/downloads /var/lib/rast/apps/browser/sessions/s3f9a0c41d2b7e655/cache:/run/session/cache",
                 "BindReadOnlyPaths=/var/lib/rast/apps/browser/sessions/s3f9a0c41d2b7e655/uploads:/run/session/uploads",
-                "NoExecPaths=/run/session/downloads /run/session/uploads",
+                "NoExecPaths=/run/session/downloads /run/session/uploads /run/session/cache",
                 "InaccessiblePaths=-/var/lib/rast -/srv/rast -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec",
                 "UMask=0027",
                 "LimitCORE=0",
@@ -5013,6 +5188,12 @@ pub(crate) mod tests {
         assert_eq!(fs::read(make(&fx).join("kept")).unwrap(), b"x");
     }
 
+    /// `"<st_dev> <st_ino>"` of a folder, as the marker writes it.
+    fn dev_ino(path: &Path) -> String {
+        let meta = fs::metadata(path).unwrap();
+        format!("{} {}", meta.dev(), meta.ino())
+    }
+
     fn marker_path(fx: &Fixture) -> PathBuf {
         fx.data("apps/browser/data/accounts/7/profile.owner")
     }
@@ -5029,7 +5210,11 @@ pub(crate) mod tests {
         fx.start(SESSION).unwrap();
         // A root-owned file beside the profile holds the account's stamp.
         let marker = marker_path(&fx);
-        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{STAMP}\n"));
+        // The stamp, and the device and inode of the profile folder.
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!("{STAMP} {}\n", dev_ino(&fx.profile()))
+        );
         assert_eq!(mode(&marker), 0o644);
         assert_eq!(fs::metadata(&marker).unwrap().uid(), euid());
         fx.sessions.stop("browser", SESSION).unwrap();
@@ -6139,7 +6324,10 @@ pub(crate) mod tests {
         fx.start(SESSION).unwrap_err();
         fx.assert_clean(SESSION);
         let marker = marker_path(&fx);
-        assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{STAMP}\n"));
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!("{STAMP} {}\n", dev_ino(&fx.profile()))
+        );
         assert!(fx.profile().is_dir(), "the profile was made after it");
         // Marker and no profile: healed.
         fs::remove_dir_all(fx.profile()).unwrap();
@@ -6181,9 +6369,9 @@ pub(crate) mod tests {
             let entry = &status["sessions"][0];
             if entry["usageStale"] == false {
                 assert!(entry["downloadsBytes"].is_u64());
-                // 30 files in a folder that lists 8 names at a time: too
-                // big to measure, so the walk says truncated.
-                assert_eq!(entry["usageTruncated"], true);
+                // 30 files in a folder that lists 8 names at a time: read
+                // as a stream, so nothing is cut.
+                assert_eq!(entry["usageTruncated"], false);
                 break;
             }
             assert!(begun.elapsed() < Duration::from_secs(10), "{entry}");
@@ -6199,31 +6387,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_folder_retries_of_a_status_stop_at_its_time_budget() {
+    fn the_folder_retries_take_turns_and_stop_at_their_time_budget() {
         if euid() == 0 {
             return;
         }
-        let mut fx = fixture();
-        fx.sessions.settings.timing.status_work = Duration::ZERO;
-        // A leftover that could go now.
-        let dir = fx.disk_dir(OTHER);
-        fs::create_dir_all(dir.join("downloads")).unwrap();
-        fx.sessions
-            .lock()
-            .leftovers
-            .insert(("browser".into(), OTHER.into()));
+        let fx = {
+            let mut fx = fixture();
+            fx.sessions.settings.timing.status_work = Duration::ZERO;
+            fx
+        };
+        // Three leftovers; the first (in order) can never go.
+        let make = |session: &str| {
+            let dir = fx.disk_dir(session);
+            fs::create_dir_all(dir.join("downloads")).unwrap();
+            fx.sessions
+                .lock()
+                .leftovers
+                .insert(("browser".into(), session.into()));
+            dir
+        };
+        let (a, b, c) = (make(OTHER), make(THIRD), make(SESSION));
+        let locked = a.join("downloads/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("f"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let left = |fx: &Fixture| fx.sessions.lock().leftovers.len();
+        // With no time at all each call still works on one, the next in turn
+        // after the one the last call ended on: the locked one does not
+        // keep the others waiting.
+        fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert!(
+            a.exists() && b.exists() && c.exists(),
+            "the locked one first"
+        );
+        assert_eq!(left(&fx), 3);
+        fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert!(!b.exists() && c.exists());
+        fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert!(!c.exists());
         let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
         assert_eq!(
             status["leftovers"],
-            json!([{"app": "browser", "session": OTHER}]),
-            "no time was left for it"
+            json!([{"app": "browser", "session": OTHER}])
         );
-        assert!(dir.exists());
-        // With time, the same call removes it.
+        // With time, one call goes through all of them.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut fx = fx;
         fx.sessions.settings.timing.status_work = Duration::from_secs(5);
         let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
         assert_eq!(status["leftovers"], json!([]));
-        assert!(!dir.exists());
+        assert!(!a.exists());
         let _ = &mut fx;
     }
 
@@ -6292,5 +6505,179 @@ pub(crate) mod tests {
         assert!(remove_tree_all(&parent, name, &mut { 1000 }).unwrap());
         assert!(!dir.path().exists());
         std::mem::forget(dir);
+    }
+
+    // ---- gate A, last round
+
+    #[test]
+    fn a_profile_folder_of_more_than_65_536_entries_measures_and_is_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("Cache_Data");
+        fs::create_dir_all(&cache).unwrap();
+        for n in 0..70_000u32 {
+            fs::File::create(cache.join(format!("f_{n:06}"))).unwrap();
+        }
+        fs::write(dir.path().join("big"), vec![1u8; 1 << 20]).unwrap();
+        let (bytes, truncated) = tree_bytes(sys::open_dir(dir.path()).unwrap());
+        assert!(!truncated, "one folder of any size is no reason");
+        assert!(bytes >= 1 << 20);
+        // A start with such a profile is not refused.
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        let big = fx.profile().join("chrome/Default/Cache_Data");
+        fs::create_dir_all(&big).unwrap();
+        for n in 0..66_000u32 {
+            fs::File::create(big.join(format!("f_{n:06}"))).unwrap();
+        }
+        fx.start(OTHER).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["sessions"][0]["usageTruncated"], false);
+    }
+
+    #[test]
+    fn the_cache_is_a_folder_of_the_session_on_disk_that_goes_with_it() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let cache = fx.disk_dir(SESSION).join("cache");
+        assert!(cache.is_dir());
+        assert_eq!(mode(&cache), 0o700);
+        assert!(
+            !fx.session_dir(SESSION).join("cache").exists(),
+            "not on /run, which is memory"
+        );
+        // Chrome is pointed at the bind, not at the profile.
+        let flags = chrome::flags(&chrome::FlagInput {
+            width: 1920,
+            height: 1080,
+            scale: chrome::Scale::X1,
+            locale: "en-US",
+        })
+        .unwrap();
+        assert!(flags.contains(&"--disk-cache-dir=/run/session/cache".to_string()));
+        assert!(flags.iter().all(|f| !f.contains("profile/cache")));
+        fs::write(cache.join("data_0"), b"x").unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        assert!(!cache.exists());
+        fx.assert_clean(SESSION);
+    }
+
+    #[test]
+    fn an_old_profile_cache_is_cleared_before_a_big_profile_is_refused() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        *fx.sessions.profile_limit_override.lock().unwrap() = Some(1 << 20);
+        // The old layout's cache makes the profile big: it goes, the
+        // account may start.
+        let old = fx.profile().join("cache/Cache_Data");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("data_1"), vec![1u8; 2 << 20]).unwrap();
+        fs::write(fx.profile().join("chrome-pref"), b"keep").unwrap();
+        fx.start(OTHER).unwrap();
+        assert!(!fx.profile().join("cache").exists());
+        assert_eq!(fs::read(fx.profile().join("chrome-pref")).unwrap(), b"keep");
+        fx.sessions.stop("browser", OTHER).unwrap();
+        // A profile that is big on its own is still refused, and nothing but
+        // its cache was touched.
+        fs::create_dir_all(fx.profile().join("cache")).unwrap();
+        fs::create_dir_all(fx.profile().join("chrome")).unwrap();
+        fs::write(fx.profile().join("chrome/History"), vec![1u8; 2 << 20]).unwrap();
+        let r = fx.start(THIRD).unwrap_err();
+        assert_eq!(r.code, "disk", "{}", r.message);
+        assert!(!fx.profile().join("cache").exists());
+        assert!(fx.profile().join("chrome/History").exists());
+    }
+
+    #[test]
+    fn the_marker_names_the_profile_folder_and_an_old_marker_is_accepted_once() {
+        let fx = fixture();
+        let forget = || {
+            fx.host.with(|s| {
+                s.accounts.remove("rast-ses-browser-u7");
+            })
+        };
+        fx.start(SESSION).unwrap();
+        fx.sessions.stop("browser", SESSION).unwrap();
+        let marker = marker_path(&fx);
+        let current = format!("{STAMP} {}\n", dev_ino(&fx.profile()));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), current);
+        // A marker with the stamp only (from before the ids): accepted, and
+        // written again with them.
+        fs::write(&marker, format!("{STAMP}\n")).unwrap();
+        forget();
+        fx.start(OTHER).unwrap();
+        fx.sessions.stop("browser", OTHER).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), current);
+        assert_eq!(fs::metadata(&marker).unwrap().uid(), euid());
+        // Another folder in the profile's place (same owner, same mode):
+        // not the folder the marker was written for.
+        let profile = fx.profile();
+        fs::rename(&profile, profile.with_file_name("profile-away")).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        forget();
+        let r = fx.start(THIRD).unwrap_err();
+        assert_eq!(r.code, "user_conflict", "{}", r.message);
+        fx.assert_clean(THIRD);
+        // A marker of the wrong shape.
+        fs::remove_dir(&profile).unwrap();
+        fs::rename(profile.with_file_name("profile-away"), &profile).unwrap();
+        for bad in ["12 34\n", "12 34 56 78\n", "12 x 56\n"] {
+            fs::write(&marker, bad).unwrap();
+            forget();
+            assert_eq!(
+                fx.start(THIRD).unwrap_err().code,
+                "profile_owner",
+                "{bad:?}"
+            );
+        }
+        // The right marker again: the same folder is accepted.
+        fs::write(&marker, &current).unwrap();
+        forget();
+        fx.start(THIRD).unwrap();
+    }
+
+    #[test]
+    fn units_no_record_holds_are_listed_as_unrecorded() {
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["unrecorded"], json!([]));
+        // The helper loses its record (a table that was reset): the units
+        // are still loaded.
+        let loaded: String = Role::ALL
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} loaded active running RAST session\n",
+                    unit_name(SESSION, *r)
+                )
+            })
+            .collect();
+        fx.host.with(|s| s.list_units = loaded);
+        fx.sessions.lock().records.remove(SESSION);
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        let listed = status["unrecorded"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{status}");
+        assert_eq!(listed[0]["session"], SESSION);
+        assert_eq!(listed[0]["app"], "browser");
+        let mut roles: Vec<&str> = listed[0]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        roles.sort();
+        assert_eq!(roles, ["browser", "net", "stream"]);
+        // A stop by name removes them.
+        fx.sessions.stop("browser", SESSION).unwrap();
+        fx.host.with(|s| s.list_units.clear());
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["unrecorded"], json!([]));
+        // A session that is only starting has its record: never listed.
+        let _hold = fx.sessions.reserve("browser", OTHER, 8).unwrap();
+        let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
+        assert_eq!(status["unrecorded"], json!([]));
     }
 }

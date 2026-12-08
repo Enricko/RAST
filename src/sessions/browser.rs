@@ -288,11 +288,31 @@ pub enum ProfileError {
     Create(&'static str),
 }
 
-/// The folders Chrome uses inside the profile.
-pub const PROFILE_PARTS: [&str; 3] = ["chrome", "home", "cache"];
+/// The folders Chrome uses inside the profile (its disk cache is a folder of
+/// the session's own, [`check_cache`]).
+pub const PROFILE_PARTS: [&str; 2] = ["chrome", "home"];
+
+/// The session's disk cache at `dir` after systemd's bind: a folder (no
+/// link) owned by `uid` with mode 0700. Nothing is changed.
+pub fn check_cache(dir: &Path, uid: u32) -> Result<(), ProfileError> {
+    let meta = fs::symlink_metadata(dir).map_err(|_| ProfileError::Unreadable("the cache"))?;
+    if meta.file_type().is_symlink() {
+        return Err(ProfileError::Link("the cache"));
+    }
+    if !meta.is_dir() {
+        return Err(ProfileError::NotFolder("the cache"));
+    }
+    if meta.uid() != uid {
+        return Err(ProfileError::Owner("the cache"));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        return Err(ProfileError::Mode);
+    }
+    Ok(())
+}
 
 /// The profile at `dir` after systemd's bind: a folder (no link) owned by
-/// `uid` with mode 0700. `chrome/`, `home/` and `cache/` inside are made
+/// `uid` with mode 0700. `chrome/` and `home/` inside are made
 /// 0700 when absent, and are checked to be folders, no links, owned by
 /// `uid` otherwise. Nothing existing is changed.
 pub fn check_profile(dir: &Path, uid: u32) -> Result<(), ProfileError> {
@@ -1843,6 +1863,7 @@ fn run_inner(layout: &Layout, options: &Options) -> Result<(), BrowserError> {
     let uid = own_uid();
     let config = read_session(&layout.session, uid)?;
     check_profile(&layout.session.join("profile"), uid)?;
+    check_cache(&layout.session.join("cache"), uid)?;
     if !options.without_uplink {
         let end = Instant::now() + UPLINK_WAIT;
         while !uplink_up() {
@@ -1999,6 +2020,44 @@ mod tests {
     }
 
     #[test]
+    fn the_session_cache_is_a_plain_folder_of_the_browser_user_with_mode_0700() {
+        let dir = profile_dir(0o700);
+        check_cache(dir.path(), my_uid()).unwrap();
+        // The profile no longer holds a cache folder of its own.
+        check_profile(dir.path(), my_uid()).unwrap();
+        assert!(!dir.path().join("cache").exists());
+        assert_eq!(
+            check_cache(dir.path(), my_uid() + 1),
+            Err(ProfileError::Owner("the cache"))
+        );
+        for mode in [0o750, 0o755, 0o701, 0o500] {
+            assert_eq!(
+                check_cache(profile_dir(mode).path(), my_uid()),
+                Err(ProfileError::Mode),
+                "{mode:o}"
+            );
+        }
+        let target = profile_dir(0o700);
+        let holder = tempfile::tempdir().unwrap();
+        let link = holder.path().join("cache");
+        symlink(target.path(), &link).unwrap();
+        assert_eq!(
+            check_cache(&link, my_uid()),
+            Err(ProfileError::Link("the cache"))
+        );
+        let file = holder.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            check_cache(&file, my_uid()),
+            Err(ProfileError::NotFolder("the cache"))
+        );
+        assert_eq!(
+            check_cache(&holder.path().join("none"), my_uid()),
+            Err(ProfileError::Unreadable("the cache"))
+        );
+    }
+
+    #[test]
     fn profile_mode_must_be_0700() {
         for mode in [0o750, 0o755, 0o770, 0o701, 0o2700, 0o500] {
             let dir = profile_dir(mode);
@@ -2118,7 +2177,7 @@ mod tests {
                 "--window-size=1280,720",
                 "--force-device-scale-factor=1",
                 "--user-data-dir=/run/session/profile/chrome",
-                "--disk-cache-dir=/run/session/profile/cache",
+                "--disk-cache-dir=/run/session/cache",
                 "--disk-cache-size=268435456",
                 "--remote-debugging-pipe",
                 "--no-first-run",

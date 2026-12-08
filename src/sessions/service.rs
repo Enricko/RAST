@@ -1162,6 +1162,18 @@ impl Sessions {
                     .await;
             }
         }
+        // Units no helper record holds: stopped by name, as orphans are.
+        for unit in status["unrecorded"].as_array().into_iter().flatten() {
+            let (Some(session), Some(app)) = (unit["session"].as_str(), unit["app"].as_str())
+            else {
+                continue;
+            };
+            if self.table.knows(session) || entries.contains_key(session) {
+                continue;
+            }
+            tracing::info!(session, "stopping units no session record holds");
+            self.stop_units(app, session).await;
+        }
         for (id, entry) in &entries {
             if entry["state"] != "running" || ended_now.contains(id) || self.table.knows(id) {
                 continue;
@@ -1546,6 +1558,8 @@ mod tests {
         drop_start: bool,
         /// How many status calls the helper has answered.
         statuses: usize,
+        /// Loaded units no helper record holds, as its status lists them.
+        unrecorded: Value,
     }
 
     struct FakeHelper {
@@ -1581,6 +1595,7 @@ mod tests {
                 disk: json!({"freeBytes": 500u64 << 30, "totalBytes": 1000u64 << 30}),
                 drop_start: false,
                 statuses: 0,
+                unrecorded: json!([]),
             }));
             let shared = script.clone();
             tokio::spawn(async move {
@@ -1680,7 +1695,7 @@ mod tests {
                     Some("status") => {
                         s.statuses += 1;
                         json!({
-                            "ok": true, "sessions": s.entries, "disk": s.disk,
+                            "ok": true, "sessions": s.entries, "disk": s.disk, "unrecorded": s.unrecorded,
                             "ready": s.requirements["ready"], "requirements": s.requirements,
                         })
                     }
@@ -2769,6 +2784,25 @@ mod tests {
         rig.sessions.poll().await;
         rig.sessions.poll().await;
         drop(working);
+    }
+
+    #[tokio::test]
+    async fn units_without_a_record_are_stopped_by_name() {
+        let rig = rig().await;
+        let (session, _) = started_for(&rig, 1).await;
+        rig.helper.script().unrecorded = json!([
+            {"session": "s00000000000000dd", "app": "browser", "units": ["net", "browser"]},
+            // Ours is never stopped, whatever the list says.
+            {"session": session.id, "app": "browser", "units": ["net"]},
+            // An entry that is no use is passed over.
+            {"session": 5},
+        ]);
+        rig.sessions.poll().await;
+        let stops = rig.helper.asked("stop");
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0]["session"], "s00000000000000dd");
+        assert_eq!(stops[0]["app"], "browser");
+        assert!(rig.sessions.table().get(&session.id).is_some());
     }
 
     #[tokio::test]

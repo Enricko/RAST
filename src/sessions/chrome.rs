@@ -562,6 +562,10 @@ pub const FORBIDDEN_FLAGS: [&str; 29] = [
 
 /// Where the session's profile is, inside the browser unit.
 pub const PROFILE_DIR: &str = "/run/session/profile";
+/// Where the session's disk cache is, inside the browser unit: a folder of
+/// the session's own on disk (not in the profile, whose size RAST limits, and
+/// not on /run, which is memory). It goes with the session.
+pub const CACHE_DIR: &str = "/run/session/cache";
 /// Chrome's disk cache limit: 256 MiB.
 pub const DISK_CACHE_BYTES: u64 = 268_435_456;
 
@@ -602,7 +606,7 @@ pub fn flags(input: &FlagInput<'_>) -> Result<Vec<String>, FlagError> {
         format!("--window-size={width},{height}"),
         format!("--force-device-scale-factor={}", scale.text()),
         format!("--user-data-dir={PROFILE_DIR}/chrome"),
-        format!("--disk-cache-dir={PROFILE_DIR}/cache"),
+        format!("--disk-cache-dir={CACHE_DIR}"),
         format!("--disk-cache-size={DISK_CACHE_BYTES}"),
         "--remote-debugging-pipe".to_string(),
         "--no-first-run".to_string(),
@@ -1146,7 +1150,7 @@ mod tests {
 --window-size=1920,1080
 --force-device-scale-factor=1
 --user-data-dir=/run/session/profile/chrome
---disk-cache-dir=/run/session/profile/cache
+--disk-cache-dir=/run/session/cache
 --disk-cache-size=268435456
 --remote-debugging-pipe
 --no-first-run

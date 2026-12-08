@@ -4094,6 +4094,11 @@ Gate A additions to `status` and `stop`:
   numbers (none before the first) and `usageStale: true`; the thread
   finishes behind it and the next call has fresh numbers. RAST checks stale
   numbers as it does fresh ones, and missing numbers check nothing.
+- `status` lists `unrecorded`: loaded `rast-session-*` units that no record
+  holds (`session`, `app` from the runtime folder or `unknown`, `units`).
+  RAST's poll stops them by name, as it stops orphan sessions. The leftover
+  retries of a status call start after the one the last call ended on, so a
+  package that keeps refilling one folder cannot starve the rest.
 - RAST counts status calls that fail in a row while its sessions run. The
   third ends those sessions with `exited` and detail `helper` (fail
   closed: the disk and address checks are blind). The end goes to the
@@ -4277,6 +4282,7 @@ own unit (`BindPaths=-…`, a fifth bind in `apps.rs`):
 | --- | --- | --- | --- |
 | `downloads/` | browser:`rast-app-<app>` 2770 | rw at `/run/session/downloads` (`UMask=0027`, so files arrive 0640) | reads, deletes after the move |
 | `uploads/` | `rast-app-<app>`:browser 2750 | ro at `/run/session/uploads` | writes |
+| `cache/` | browser:browser 0700 | rw at `/run/session/cache` (`NoExecPaths`) | nothing: Chrome's disk cache (256 MiB), on disk (not on /run, which is memory), outside the profile whose size RAST limits, removed with the session |
 
 **The profile.** `<RAST_APP_DATA>/accounts/<id>/profile`, owned by the
 browser user, 0700. The package creates `accounts/<id>/` (it owns them);
@@ -4293,17 +4299,27 @@ the helper:
   never adopted. After opening, the descriptor's owner must be the helper's
   own uid before the empty check and the `fchown`;
 - the root-owned file `accounts/<id>/profile.owner` beside `profile` holds
-  the account's `userStamp`; an existing profile needs a matching file
-  (`user_conflict` otherwise), and the file is written with the new profile.
+  the account's `userStamp` and, once the profile folder exists, its
+  `st_dev` and `st_ino` (`<stamp> <dev> <ino>`). An existing profile needs a
+  matching file (`user_conflict` otherwise, also when the folder is another
+  one than the marker names). A marker with the stamp only, from before the
+  ids were kept, is accepted once and written again with them. The file is
+  written before the profile is made (stamp only) and again after;
+- when the profile is over 8 GiB or too big to measure at a start, the
+  helper first removes `profile/cache` (an older layout's disk cache, rebuilt
+  by Chrome) by descriptor and measures again before it refuses with `disk`.
+  The measuring reads each folder as a stream: one folder of any number of
+  files is no reason to refuse, only the 400 000 entries in all (or a depth
+  of 64) are.
 
 The package owns the parent folders and could move them between the
 helper's walk and systemd's bind, so the browser program checks again
 inside the unit: `/run/session/profile` is a directory owned by its own uid
-with mode 0700, and `chrome/`, `home/` and `cache/` inside it are its own
-too. Everything the browser user owns belongs to that one account, so a
+with mode 0700, and `chrome/` and `home/` inside it are its own too, and
+`/run/session/cache` is a folder owned by its own uid with mode 0700. Everything the browser user owns belongs to that one account, so a
 swapped folder either fails the check or is the account's own. Chrome uses
 `profile/chrome` (`--user-data-dir`), `profile/home` (`HOME`) and
-`profile/cache` (disk cache, 256 MiB).
+`/run/session/cache` (disk cache, 256 MiB).
 
 **Clean-up.** Stop removes both session folders; the profile and the users
 stay. Uninstalling the package ends its sessions and keeps the data folder,
@@ -4477,9 +4493,9 @@ and these properties; every value comes from the helper's own checks.
 -p BindReadOnlyPaths=<rs>/config/resolv.conf:/etc/resolv.conf <rs>/config/hosts:/etc/hosts
 -p BindReadOnlyPaths=<rs>/config/session.json:/run/session/session.json
 -p BindPaths=<rs>/x11:/tmp/.X11-unix <rs>/audio:/run/session/audio <rs>/cdp:/run/session/cdp <rs>/private:/run/session/private
--p BindPaths=<profile>:/run/session/profile <ds>/downloads:/run/session/downloads
+-p BindPaths=<profile>:/run/session/profile <ds>/downloads:/run/session/downloads <ds>/cache:/run/session/cache
 -p BindReadOnlyPaths=<ds>/uploads:/run/session/uploads
--p NoExecPaths=/run/session/downloads /run/session/uploads
+-p NoExecPaths=/run/session/downloads /run/session/uploads /run/session/cache
 -p InaccessiblePaths=-<data_dir> -<storage roots> -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec
 -p TemporaryFileSystem=/dev/shm:mode=1777,size=512M
 -p UMask=0027 -p LimitCORE=0
@@ -4545,8 +4561,8 @@ reads `/run/session/session.json` (format 1, root-written, no secret: size,
 scale, locale, the browser's path and kind, the package's uid, the audio
 switch) and then:
 
-1. Checks the profile (§18.5) and creates `chrome/`, `home/` and `cache/`
-   inside it when absent.
+1. Checks the profile (§18.5) and the cache folder, and creates `chrome/`
+   and `home/` inside the profile when absent.
 2. Waits up to 5 s for `tap0` with a default route in its netns, then
    watches it over netlink; the uplink's end ends the program (`uplink`).
 3. Makes a 128-bit X cookie, writes `/tmp/.X11-unix/Xauthority` (0640, the
@@ -4584,7 +4600,7 @@ switch) and then:
 ```
 --kiosk --window-position=0,0 --window-size=<w>,<h> --force-device-scale-factor=<scale>
 --user-data-dir=/run/session/profile/chrome
---disk-cache-dir=/run/session/profile/cache --disk-cache-size=268435456
+--disk-cache-dir=/run/session/cache --disk-cache-size=268435456
 --remote-debugging-pipe --no-first-run --no-default-browser-check --password-store=basic
 --hide-crash-restore-bubble --lang=<locale> --ozone-platform=x11
 --disable-background-timer-throttling --disable-renderer-backgrounding
@@ -4831,7 +4847,7 @@ with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
 | 3 | Manifest field and needs | implementer | `src/packages/manifest.rs`, `docs/rast-package.schema.json`, `src/hardware/needs.rs` | the manifest and needs tests | — | S |
 | 4 | Helper `session` area: users, folders, profile walk, netns and ruleset, holder and net unit, browser and stream units, stop, status, sweep | implementer | `src/terminal/{mod,helper,unit,sessions}.rs`, `src/terminal/apps.rs` (the `sessions` bind) | the fixture tests and golden argv | 1, 2, 3 | L |
 | 5 | Browser program | implementer | `src/sessions/browser.rs`, `src/main.rs` | its unit tests; a manual run under `systemd-run` on this server shows Chrome sandboxed with the relay answering | 2 | L |
-| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs` | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
+| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs`; (9) a profile with more than 65 536 files in one folder (a page fetching about 70 000 small unique URLs) still starts and measures, and Chrome's cache lives in `/run/session/cache` on the data disk and is gone after the stop; (10) `status` lists `unrecorded` for a unit with no record and RAST stops it | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
 | 7 | Session table and service | implementer | `src/sessions/{mod,service}.rs`, `src/hardware/{lease_service,leases}.rs`, `src/apphost/mod.rs`, `src/main.rs` | the session tests | 4 | M |
 | 8 | Host API 13 routes, chunked upload, byte ranges | implementer | `src/apphost/{host_sessions,host_api}.rs`, `tests/api_e2e.rs` | the host API 13 tests | 7 | M |
 | 9 | Administrator routes, `sessions` grant key, events, audit | implementer | `src/api/hardware.rs`, `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs`, `tests/api_e2e.rs` | the administrator tests | 7 | S |
