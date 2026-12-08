@@ -3870,9 +3870,9 @@ current revision the answer waits up to `waitSecs` for a change.
 ```
 
 - `helper`: `ok`, `old` (restart `rast-terminal.service`) or `off`.
-- Each other requirement: `ok`, or `missing` with `need` (§17.18.3's id) and
-  a `message` for people ("An administrator installs pasta in Control Panel
-  → Hardware"). `browser.version` is null when the package manager knows
+- Each other requirement: `ok`, or `missing` with a `message` for people
+  ("An administrator installs pasta in Control Panel → Hardware") and, when
+  Control Panel offers an Install button for it, `need` (§17.18.3's id). `browser.version` is null when the package manager knows
   nothing about the binary. `ready` is true when everything but `audio` is `ok`.
   `media` also covers `env` (coreutils), which starts the stream program; a
   helper too old to report it counts as having it.
