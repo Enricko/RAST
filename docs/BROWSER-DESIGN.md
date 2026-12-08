@@ -3874,6 +3874,8 @@ current revision the answer waits up to `waitSecs` for a change.
   a `message` for people ("An administrator installs pasta in Control Panel
   → Hardware"). `browser.version` is null when the package manager knows
   nothing about the binary. `ready` is true when everything but `audio` is `ok`.
+  `media` also covers `env` (coreutils), which starts the stream program; a
+  helper too old to report it counts as having it.
 - `ended`: the app's sessions that ended in the last 10 minutes, newest
   first, at most 64.
 
@@ -4041,7 +4043,7 @@ true, "browser": {"name": "Google Chrome", "version": "158.0.8127.36"}}`.
 | `unsupported` | a helper older than `session` 1 (the `Launcher` trait's default) |
 | `bad_request` | a field failed its check |
 | `exists` | a unit, netns or folder of that session exists |
-| `no_browser`, `no_pasta`, `no_xvfb`, `no_nft` | a requirement is missing |
+| `no_browser`, `no_pasta`, `no_xvfb`, `no_nft`, `no_ip`, `no_env` | a requirement is missing |
 | `user_conflict` | a user of that name exists without RAST's marker, or with another `userStamp`; an existing profile has no matching `profile.owner` |
 | `profile_owner` | the profile is a link, has another owner or mode, or a fresh one was not empty; the folder appeared between the look and the `mkdirat` (never adopted); it is not owned by the helper's own uid; the marker file is odd |
 | `addresses` | the host's address list or route list is odd, unreadable or empty |
@@ -4602,8 +4604,8 @@ run under this filter.
 -p MemoryHigh=1536M -p MemoryMax=2G -p TasksMax=512 -p CPUWeight=100
 -p Environment=GST_PLUGIN_SYSTEM_PATH_1_0=<the system plugin folder> GST_PLUGIN_PATH_1_0= GST_REGISTRY_1_0=/tmp/gst-registry.bin
 -p Environment=LD_LIBRARY_PATH=<RAST's NVIDIA folder>   (only when the lease uses it)
--p StandardOutput=null -p StandardError=journal
-/run/session/package/<sessions.stream>
+-p StandardOutput=null -p StandardError=journal -p SyslogIdentifier=rast-session-stream
+/usr/bin/env /run/session/package/<sessions.stream>
 ```
 
 - Leased nodes: VA-API → the render node; NVENC → `nvidiactl`,
@@ -4612,6 +4614,11 @@ run under this filter.
 - Host netns, so LAN and Tailscale clients reach R; private ranges stay
   allowed here, as §4 and §9 say. No TCP listener (`SocketBindDeny`); the
   package reaches the program over `stream.sock` only.
+- `env` (the host's, found like every other tool: root's, writable by
+  nobody else) starts the program: `systemd-run` looks for the command on
+  the host before it makes the unit, and the program exists only inside the
+  unit, at `/run/session/package`. `Executable` allows no `=` and the path
+  starts with `/`, so `env` takes it as the command.
 - The deny list writes out the prefixes systemd's `localhost`, `link-local`
   and `multicast` stand for: `systemd-run -p` and `systemctl set-property`
   take those words only as the whole value, and one rule per

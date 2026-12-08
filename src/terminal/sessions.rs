@@ -583,6 +583,10 @@ pub struct StreamUnit<'a> {
     pub version_dir: &'a Path,
     /// The stream program, relative to the version folder.
     pub program: &'a str,
+    /// The host's `env`, which starts the program: `systemd-run` looks for
+    /// the command on the host before it makes the unit, and the program
+    /// exists only inside it, at `/run/session/package`.
+    pub env: &'a str,
     /// RAST's NVIDIA library folder, when the lease uses it.
     pub nvidia_dir: Option<&'a str>,
     /// The system's GStreamer plugin folder, when the helper found it.
@@ -692,8 +696,11 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
     }
     properties.push("StandardOutput=null".into());
     properties.push("StandardError=journal".into());
+    // Its lines carry this name, not `env`'s.
+    properties.push("SyslogIdentifier=rast-session-stream".into());
     let mut argv = with_properties(run_head(session, Role::Stream), properties);
     argv.push("--".into());
+    argv.push(unit.env.to_string());
     argv.push(format!("/run/session/package/{}", unit.program));
     argv
 }
@@ -1086,6 +1093,7 @@ struct Ready {
     browser: Browser,
     ip: String,
     nft: String,
+    env: String,
     pulse: bool,
 }
 
@@ -1184,6 +1192,8 @@ const IP_PATHS: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip
 const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/usr/bin/nft", "/sbin/nft", "/bin/nft"];
 const XVFB_PATHS: [&str; 1] = ["/usr/bin/Xvfb"];
 const PULSE_PATHS: [&str; 2] = ["/usr/bin/pulseaudio", "/usr/sbin/pulseaudio"];
+/// What starts the stream program ([`StreamUnit::env`]).
+const ENV_PATHS: [&str; 2] = ["/usr/bin/env", "/bin/env"];
 
 impl Sessions {
     pub fn new(
@@ -1410,10 +1420,14 @@ impl Sessions {
         let ip = self
             .tool(&IP_PATHS)
             .ok_or_else(|| refusal("no_ip", "iproute2 is not installed"))?;
+        let env = self
+            .tool(&ENV_PATHS)
+            .ok_or_else(|| refusal("no_env", "env (coreutils) is not installed"))?;
         Ok(Ready {
             browser,
             ip,
             nft,
+            env,
             pulse: self.tool(&PULSE_PATHS).is_some(),
         })
     }
@@ -1453,13 +1467,20 @@ impl Sessions {
         );
         let xvfb = tool(self.tool(&XVFB_PATHS), "no_xvfb", "Xvfb is not installed");
         let ip = tool(self.tool(&IP_PATHS), "no_ip", "iproute2 is not installed");
+        let env = tool(
+            self.tool(&ENV_PATHS),
+            "no_env",
+            "env (coreutils) is not installed",
+        );
         let pulse = tool(
             self.tool(&PULSE_PATHS),
             "no_pulseaudio",
             "PulseAudio is not installed: sessions run without sound",
         );
         let ok = |v: &Value| v["state"] == "ok";
-        let ready = [&browser, &nft, &pasta, &xvfb, &ip].into_iter().all(ok);
+        let ready = [&browser, &nft, &pasta, &xvfb, &ip, &env]
+            .into_iter()
+            .all(ok);
         // Not part of `ready`: it only stops a browser user nobody has had
         // yet, so the accounts that have one keep their sessions.
         let system_uids = match self.free_system_uids() {
@@ -1483,6 +1504,7 @@ impl Sessions {
             "xvfb": xvfb,
             "nft": nft,
             "ip": ip,
+            "env": env,
             "pulseaudio": pulse,
         })
     }
@@ -2177,6 +2199,7 @@ impl Sessions {
                 deny: &stream_deny(&hosts),
                 version_dir,
                 program: a.stream.as_str(),
+                env: &ready.env,
                 nvidia_dir: leased.nvidia_dir.as_deref(),
                 plugin_dir: leased.plugin_dir.as_deref(),
                 data_dir: &self.settings.data_dir,
@@ -4224,6 +4247,7 @@ pub(crate) mod tests {
             "usr/bin/Xvfb",
             "usr/sbin/nft",
             "usr/sbin/ip",
+            "usr/bin/env",
             "usr/bin/pulseaudio",
             "usr/bin/apt-get",
             "usr/bin/dpkg-query",
@@ -4760,6 +4784,7 @@ pub(crate) mod tests {
             deny,
             version_dir: Path::new("/var/lib/rast/packages/runtimes/rast-browser/0.1.0"),
             program: "bin/rast-browser-stream",
+            env: "/usr/bin/env",
             nvidia_dir: nvidia,
             plugin_dir: Some("/usr/lib/x86_64-linux-gnu/gstreamer-1.0"),
             data_dir: Path::new("/var/lib/rast"),
@@ -4854,8 +4879,13 @@ pub(crate) mod tests {
                 "Environment=LD_LIBRARY_PATH=/var/lib/rast/hardware/nvidia/595.112.07",
                 "StandardOutput=null",
                 "StandardError=journal",
+                "SyslogIdentifier=rast-session-stream",
             ],
-            &["--", "/run/session/package/bin/rast-browser-stream"],
+            &[
+                "--",
+                "/usr/bin/env",
+                "/run/session/package/bin/rast-browser-stream",
+            ],
         );
         assert_eq!(argv, expected);
         assert_systemd_run_takes(&argv);
@@ -5407,6 +5437,7 @@ pub(crate) mod tests {
             ("usr/bin/Xvfb", "no_xvfb"),
             ("usr/sbin/nft", "no_nft"),
             ("usr/sbin/ip", "no_ip"),
+            ("usr/bin/env", "no_env"),
         ] {
             let fx = fixture();
             fs::remove_file(fx.sysroot.join(remove)).unwrap();

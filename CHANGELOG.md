@@ -224,7 +224,12 @@ this file by `scripts/changelog-section.sh`.
   words stand for (`127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/64 224.0.0.0/4
   ff00::/8`) before each of the host's own addresses, and denies TCP listeners
   with two `SocketBindDeny=` lines; what it denies is unchanged. The same list
-  now also applies when the host's addresses change during a session.
+  now also applies when the host's addresses change during a session. And
+  `systemd-run` looks for the command on the host before it makes a unit,
+  where the package's stream program (inside the unit at
+  `/run/session/package`) is not: the host's `env` now starts it. The helper
+  reports `env` with its requirements (`no_env` when it is missing; RAST
+  shows it under media).
 
 ### Planned
 

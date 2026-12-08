@@ -311,10 +311,17 @@ pub fn build_requirements(
             "An administrator installs Xvfb in Control Panel → Hardware",
         )
     };
+    // `env` starts the stream program. A helper from before it reported
+    // `env` has no such key: only a `missing` one counts.
     let media = if media_missing {
         missing(
             Some("gst-base"),
             "An administrator installs GStreamer in Control Panel → Hardware",
+        )
+    } else if status["env"]["state"] == "missing" {
+        missing(
+            None,
+            "An administrator installs coreutils (env) on the server",
         )
     } else {
         json!({ "state": "ok" })
@@ -1576,6 +1583,7 @@ mod tests {
             "xvfb": {"state": "ok"},
             "nft": {"state": "ok", "version": "1.1.6"},
             "ip": {"state": "ok"},
+            "env": {"state": "ok"},
             "pulseaudio": {"state": "ok"},
         })
     }
@@ -3045,6 +3053,7 @@ mod tests {
             ("nft", "network", Some("nftables")),
             ("ip", "network", None),
             ("xvfb", "display", Some("xvfb")),
+            ("env", "media", None),
         ] {
             let mut status = good_requirements();
             status[key] = json!({"state": "missing"});
@@ -3062,6 +3071,10 @@ mod tests {
                 .unwrap()
                 .starts_with("An administrator"));
         }
+        // A helper from before it reported `env` is not missing it.
+        let mut older = good_requirements();
+        older.as_object_mut().unwrap().remove("env");
+        assert!(build_requirements(Helper::Ok, Some(&older), false).ready);
         let r = build_requirements(Helper::Ok, Some(&good_requirements()), true);
         assert!(!r.ready);
         assert_eq!(r.json["media"]["need"], "gst-base");
