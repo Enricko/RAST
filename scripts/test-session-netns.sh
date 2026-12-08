@@ -37,8 +37,8 @@
 #     (`trusted.rast.owner` is kept, the marker matches).
 #
 # Needs: bash, jq, nsenter, nft, ip, ss, findmnt, setpriv, socat, systemctl,
-# journalctl. Optional (a check is skipped without it): dig, curl, getfattr
-# (package `attr`), aa-status.
+# journalctl, python3. Optional (a check is skipped without it): dig, curl,
+# aa-status.
 
 # shellcheck disable=SC2015,SC2016,SC2295
 set -euo pipefail
@@ -959,10 +959,12 @@ check_profile() {
         fail "profile.owner holds no token in the expected form"
         return 0
     fi
-    if ! have getfattr; then
-        skip "getfattr is not installed (package attr); trusted.rast.owner not read"
+    # Read with Python's os.getxattr, which every host with python3 has.
+    local read_owner='import os, sys; sys.stdout.write(os.getxattr(sys.argv[1], "trusted.rast.owner", follow_symlinks=False).decode())'
+    if ! have python3; then
+        skip "python3 is not installed; trusted.rast.owner not read"
     else
-        xattr=$(getfattr -h -n trusted.rast.owner --only-values "$PROFILE" 2>/dev/null || true)
+        xattr=$(python3 -I -c "$read_owner" "$PROFILE" 2>/dev/null || true)
         if [[ $xattr == "$token" ]]; then
             pass "trusted.rast.owner equals the marker's token"
         else
@@ -970,7 +972,7 @@ check_profile() {
         fi
         for owner in "$B_UID:$B_GID" "65534:65534"; do
             rc=0
-            out=$(setpriv --reuid="${owner%%:*}" --regid="${owner##*:}" --clear-groups getfattr -h -n trusted.rast.owner --only-values "$PROFILE" 2>/dev/null) || rc=$?
+            out=$(setpriv --reuid="${owner%%:*}" --regid="${owner##*:}" --clear-groups python3 -I -c "$read_owner" "$PROFILE" 2>/dev/null) || rc=$?
             if [[ $rc != 0 || -z $out ]]; then
                 pass "uid ${owner%%:*} cannot read trusted.rast.owner"
             else
