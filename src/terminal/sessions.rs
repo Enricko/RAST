@@ -319,7 +319,11 @@ pub struct NetUnit<'a> {
     pub pasta: &'a [String],
 }
 
-/// The net unit of §18.7: root until pasta drops to its own user.
+/// The net unit of §18.7: pasta as [`netrules::PASTA_USER`] from the start,
+/// with ambient `CAP_SYS_ADMIN` (to join the holder's netns) and
+/// `CAP_NET_ADMIN` (to make the tap). pasta keeps `CAP_SYS_ADMIN` only once
+/// it is set up, under its own seccomp filter; without `CAP_NET_ADMIN` it
+/// cannot change the netns' firewall.
 pub fn net_unit_argv(unit: &NetUnit<'_>) -> Vec<String> {
     let (app, session) = (unit.app, unit.session);
     let properties = vec![
@@ -330,8 +334,10 @@ pub fn net_unit_argv(unit: &NetUnit<'_>) -> Vec<String> {
         "KillMode=control-group".into(),
         "TimeoutStopSec=5".into(),
         "Restart=no".into(),
-        "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE"
-            .into(),
+        format!("User={}", netrules::PASTA_USER),
+        format!("Group={}", netrules::PASTA_USER),
+        "AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN".into(),
+        "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN".into(),
         "NoNewPrivileges=yes".into(),
         "ProtectSystem=strict".into(),
         "ProtectHome=yes".into(),
@@ -676,15 +682,18 @@ fn host_set(host: &[HostAddress]) -> BTreeSet<IpAddr> {
 // -------------------------------------------------------------- the seams
 
 /// A process that keeps a network namespace alive until the uplink is up.
-/// Dropping it ends the process.
+/// It runs as pasta's user and group: pasta opens the netns through the
+/// holder's `/proc/<pid>/ns/net`, which the kernel's ptrace check grants to
+/// the same uid and gid only. Dropping it ends the process.
 pub trait Holder {
     fn pid(&self) -> u32;
 }
 
 /// Starts the namespace's holder. Tests answer with a stand-in.
 pub trait Netns: Send + Sync {
-    /// A holder inside the namespace `/run/netns/<name>`.
-    fn hold(&self, name: &str) -> io::Result<Box<dyn Holder>>;
+    /// A holder inside the namespace `/run/netns/<name>`, running as
+    /// `uid`:`gid` with no supplementary groups.
+    fn hold(&self, name: &str, uid: u32, gid: u32) -> io::Result<Box<dyn Holder>>;
 }
 
 /// This machine: `cat` started inside the namespace, waiting on a pipe.
@@ -710,7 +719,13 @@ impl Drop for CatHolder {
 }
 
 impl Netns for SystemNetns {
-    fn hold(&self, name: &str) -> io::Result<Box<dyn Holder>> {
+    fn hold(&self, name: &str, uid: u32, gid: u32) -> io::Result<Box<dyn Holder>> {
+        if uid == 0 || gid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the holder runs as pasta's user, never as root",
+            ));
+        }
         let path = Path::new(NETNS_DIR).join(name);
         let file = fs::File::open(&path)?;
         let fd = file.as_raw_fd();
@@ -720,11 +735,16 @@ impl Netns for SystemNetns {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: between fork and exec the child only calls `setns`, which
-        // is async-signal-safe; `file` outlives the spawn.
+        // SAFETY: between fork and exec the child only calls `setns`,
+        // `setgroups`, `setgid` and `setuid`, which are async-signal-safe;
+        // `file` outlives the spawn.
         unsafe {
             command.pre_exec(move || {
-                if libc::setns(fd, libc::CLONE_NEWNET) < 0 {
+                if libc::setns(fd, libc::CLONE_NEWNET) < 0
+                    || libc::setgroups(0, std::ptr::null()) < 0
+                    || libc::setgid(gid) < 0
+                    || libc::setuid(uid) < 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -1857,7 +1877,7 @@ impl Sessions {
         clock.check()?;
         let stream_user =
             self.ensure_user(&stream_user_name(app, slot), &stream_comment(app, slot))?;
-        self.ensure_user(netrules::PASTA_USER, NET_COMMENT)?;
+        let net_user = self.ensure_user(netrules::PASTA_USER, NET_COMMENT)?;
         clock.check()?;
         // 3. Folders.
         let folders =
@@ -1992,7 +2012,7 @@ impl Sessions {
         let deny = netrules::ip_address_deny(&sets);
         let holder = self
             .netns
-            .hold(&ns)
+            .hold(&ns, net_user.uid, net_user.gid)
             .map_err(|e| refusal("netns_failed", format!("cannot hold the namespace: {e}")))?;
         let pasta = netrules::pasta_args(holder.pid()).map_err(net_refusal)?;
         made.units.push(Role::Net);
@@ -3797,6 +3817,8 @@ pub(crate) mod tests {
         run_dir: PathBuf,
         /// `ip -j addr` answers these in turn, the last one for good.
         later_addr: Vec<String>,
+        /// The uid and gid the last netns holder was asked to run as.
+        holder_ids: Option<(u32, u32)>,
     }
 
     #[derive(Clone, Default)]
@@ -4017,9 +4039,10 @@ pub(crate) mod tests {
     struct FakeNetns(FakeHost);
 
     impl Netns for FakeNetns {
-        fn hold(&self, name: &str) -> io::Result<Box<dyn Holder>> {
+        fn hold(&self, name: &str, uid: u32, gid: u32) -> io::Result<Box<dyn Holder>> {
             let mut s = (self.0).0.lock().unwrap();
             s.log.push(format!("holder start {name}"));
+            s.holder_ids = Some((uid, gid));
             drop(s);
             Ok(Box::new(FakeHolder {
                 log: (self.0).0.clone(),
@@ -4392,7 +4415,10 @@ pub(crate) mod tests {
                 "KillMode=control-group",
                 "TimeoutStopSec=5",
                 "Restart=no",
-                "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE",
+                "User=rast-ses-net",
+                "Group=rast-ses-net",
+                "AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN",
+                "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN",
                 "NoNewPrivileges=yes",
                 "ProtectSystem=strict",
                 "ProtectHome=yes",
@@ -4422,8 +4448,6 @@ pub(crate) mod tests {
                 "--netns",
                 "/proc/4242/ns/net",
                 "--no-netns-quit",
-                "--runas",
-                "rast-ses-net",
                 "--foreground",
                 "--quiet",
                 "--ns-ifname",
@@ -4443,8 +4467,6 @@ pub(crate) mod tests {
                 "--no-dhcp",
                 "--no-dhcpv6",
                 "--no-ra",
-                "--no-dhcp-dns",
-                "--no-dhcp-search",
             ],
         );
         assert_eq!(argv, expected);
@@ -4777,6 +4799,10 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{step} is missing or out of order in {log:#?}"));
             from += at + 1;
         }
+        // The holder runs as pasta's user, so pasta may open its netns.
+        let net = fx.host.account("rast-ses-net").unwrap();
+        assert_ne!(net.uid, 0);
+        assert_eq!(fx.host.with(|s| s.holder_ids), Some((net.uid, net.gid)));
 
         // The folders, owners and modes (the ids are the test user's).
         let rs = fx.session_dir(SESSION);
@@ -5950,7 +5976,17 @@ pub(crate) mod tests {
     #[test]
     fn the_real_netns_holder_needs_a_namespace() {
         // Not root, and no namespace of that name: an error, no process.
-        assert!(SystemNetns.hold("rast-s0000000000000000").is_err());
+        assert!(SystemNetns
+            .hold("rast-s0000000000000000", 65534, 65534)
+            .is_err());
+        // Never as root.
+        for (uid, gid) in [(0, 65534), (65534, 0)] {
+            let error = SystemNetns
+                .hold("rast-s0000000000000000", uid, gid)
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

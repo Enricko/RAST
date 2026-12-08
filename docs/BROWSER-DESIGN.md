@@ -606,7 +606,7 @@ package proxy (`src/apphost/proxy.rs`) also drops `Upgrade` and
 | --- | --- | --- | --- | --- | --- |
 | `rast.service` (unchanged) | RAST; proxies `/api/<prefix>/` to the package and passes its WebSockets through | `rast` | host | none | shared 1 G |
 | package server program | `rast-browser`: window API, sessions, signalling, CDP control, downloads and uploads through the host API | package user | host, through `rast.service` | none | inside `rast.service` |
-| net unit, per session | pasta, the uplink of the browser unit's netns | `rast-ses-net` (pasta drops to it) | joins the session's netns; host-side sockets denied the same ranges | `/dev/net/tun` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
+| net unit, per session | pasta, the uplink of the browser unit's netns | `rast-ses-net`, ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN` | joins the session's netns; host-side sockets denied the same ranges | `/dev/net/tun` | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
 | browser unit, per session | RAST's own program `rast session browser`: Xvfb + Chrome (sandbox on) + CDP pipe relay | its own user | own netns, deny list, own resolver | none (`PrivateDevices`; GPU drawing is later) | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
 | stream unit, per session | the package's stream program: capture, encode, XTest input, WebRTC; audio in phase 4 | a second user | host netns (reaches LAN and Tailscale clients); loopback, link-local, multicast and the host's own addresses denied (§9) | the leased encoder | `MemoryHigh=1.5G`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
 
@@ -4418,11 +4418,22 @@ deny rules.
 
 ```
 /usr/bin/pasta --config-net --netns /proc/<holder pid>/ns/net --no-netns-quit
-  --runas rast-ses-net --foreground --quiet --ns-ifname tap0
+  --foreground --quiet --ns-ifname tap0
   --map-host-loopback none --map-guest-addr none
   -t none -u none -T none -U none
-  --no-dhcp --no-dhcpv6 --no-ra --no-dhcp-dns --no-dhcp-search
+  --no-dhcp --no-dhcpv6 --no-ra
 ```
+
+- No `--runas`: the unit runs pasta as `rast-ses-net` from the start (§18.7).
+  pasta started as root drops to its user *before* it opens the netns, and
+  then the open of the root holder's `/proc/<pid>/ns/net` fails (the
+  kernel's ptrace check) and `setns` lacks `CAP_SYS_ADMIN`. Paths under
+  `/run/netns/` are denied by Ubuntu's AppArmor profile for pasta, so the
+  `/proc` path stays. (Found on Ubuntu 26.04 with passt
+  0.0~git20260120, task 6.)
+- No `--no-dhcp-dns` or `--no-dhcp-search`: they are passt-mode options and
+  pasta refuses to start with them; with `--no-dhcp`, `--no-dhcpv6` and
+  `--no-ra` pasta answers no request that could carry a resolver.
 
 - `--map-host-loopback none` and `--map-guest-addr none`: pasta's default
   maps the gateway's address to the host's loopback (§14), and the guest's
@@ -4438,8 +4449,10 @@ deny rules.
   a pasta that lacks one refuses starts (`no_pasta`, "pasta is too old").
 
 **Holder.** The helper forks a child that enters the netns
-(`setns(/run/netns/rast-<session>)`) and waits on a pipe; pasta joins it
-through `/proc/<child>/ns/net`. The child lives until the helper sees `tap0`
+(`setns(/run/netns/rast-<session>)`), then drops to `rast-ses-net`'s uid and
+gid with no supplementary groups, and waits on a pipe; pasta joins it
+through `/proc/<child>/ns/net`, which the kernel opens for the same uid and
+gid only. The child lives until the helper sees `tap0`
 with its addresses inside the netns, so the pid stays the holder's while
 pasta joins, and the tap's presence inside the right netns confirms the join.
 
@@ -4473,14 +4486,18 @@ The helper starts each unit with `systemd-run --unit=… --collect --quiet`
 and these properties; every value comes from the helper's own checks.
 `<s>` is the session id, `<rs>` its runtime folder, `<ds>` its disk folder.
 
-**Net unit** `rast-session-<s>-net.service`, root until pasta drops to
-`rast-ses-net`:
+**Net unit** `rast-session-<s>-net.service`, as `rast-ses-net` with the
+ambient capabilities pasta needs to join the netns (`CAP_SYS_ADMIN`) and make
+its tap (`CAP_NET_ADMIN`); pasta drops what it does not need once it is set
+up and runs under its own seccomp filter:
 
 ```
 -p Description=RAST session <s> network
 -p BindsTo=rast-app-<app>.service -p After=rast-app-<app>.service
 -p Type=exec -p KillMode=control-group -p TimeoutStopSec=5 -p Restart=no
--p CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE
+-p User=rast-ses-net -p Group=rast-ses-net
+-p AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN
+-p CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
 -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes
 -p DevicePolicy=closed -p DeviceAllow=/dev/net/tun rw
 -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes

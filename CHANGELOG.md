@@ -203,6 +203,16 @@ this file by `scripts/changelog-section.sh`.
   contributions require signing the [CLA](CLA.md). Commercial licensing is
   available from the maintainer for those who need non-AGPL terms.
 
+### Fixed
+
+- **Browser sessions start their uplink.** The net unit now runs pasta as
+  `rast-ses-net` from the start, with ambient `CAP_SYS_ADMIN` and
+  `CAP_NET_ADMIN` and a smaller capability bounding set, and the netns holder
+  runs as the same user; pasta started as root dropped to its user before it
+  joined the namespace and then had no permission to, so every start ended
+  with `uplink_failed`. pasta also loses `--no-dhcp-dns` and
+  `--no-dhcp-search`, passt-mode options it refuses.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
