@@ -25,8 +25,17 @@ this file by `scripts/changelog-section.sh`.
   of its own; an nftables deny list (loopback, private and link-local ranges,
   cloud metadata, every address of the server) read back after loading, its
   own resolver and a pasta uplink with no port forwards keep it to the public
-  internet. A helper restart is needed (`sudo systemctl restart
-  rast-terminal.service`). Host API 13 also adds a chunked upload into an
+  internet. The helper unit gains `LimitNOFILE=65536` (the
+  session walks keep a few descriptors per level), so an existing install runs
+  `sudo rast terminal enable` once: it rewrites the unit, reloads systemd and
+  restarts the helper (a plain restart keeps the old unit).
+  Profiles are proven by a random token in the `trusted.rast.owner` attribute
+  (`ino:<n>` on a file system without it) and a root-owned `profile.owner`
+  marker; Chrome's disk cache is a folder of the session on disk, not in the
+  profile; `status` reports disk use (`usageStale`, `unrecorded`), and
+  sessions end with the details `addresses`, `disk`, `profile-changed` or
+  `helper`; starts can refuse with `cancelled`, `profile_unmarked`, `disk`,
+  `timeout` and `no_system_uids`. Host API 13 also adds a chunked upload into an
   account's files (`/v1/files/upload/…`) and `offset`/`length` byte ranges on
   `POST /v1/files/bytes` (with `X-Rast-File-Size`). Control Panel → Hardware
   gets a Browser sessions switch per app, running sessions with End, and the

@@ -1863,7 +1863,7 @@ impl Sessions {
         let folders =
             self.make_folders(app, session, &package, &browser_user, &stream_user, made)?;
         // 4. The profile.
-        let profile = self.profile(app, a.user, a.stamp, &package, &browser_user)?;
+        let (profile, profile_id) = self.profile(app, a.user, a.stamp, &package, &browser_user)?;
         // A profile over the limit would be ended at the first look.
         if let Some((bytes, truncated)) = self.profile_bytes(app, a.user) {
             if truncated || bytes > self.profile_limit() {
@@ -1983,6 +1983,8 @@ impl Sessions {
                 package_uid: package.uid,
                 browser_uid: browser_user.uid,
                 stream_uid: stream_user.uid,
+                profile_id,
+                cache_id: folders.cache_id,
             },
         )?;
         // 8. The holder, the net unit, the tap.
@@ -2316,8 +2318,11 @@ impl Sessions {
         // Chrome's disk cache: the browser user's own, on disk, gone with the
         // session (the profile's size is RAST's to limit, so no cache lives
         // in it).
-        ensure_folder(&ds_fd, "cache", browser.uid, browser.gid, 0o700)?;
+        let (cache_fd, _) = ensure_folder(&ds_fd, "cache", browser.uid, browser.gid, 0o700)?;
+        let cache =
+            sys::fstat(cache_fd.as_raw_fd()).map_err(|e| io_failed("read the cache folder", e))?;
         Ok(Folders {
+            cache_id: (cache.st_dev, cache.st_ino),
             rs: self.settings.run_dir.join(app).join(session),
             ds: self
                 .settings
@@ -2345,7 +2350,7 @@ impl Sessions {
         stamp: u64,
         package: &Account,
         browser: &Account,
-    ) -> Result<PathBuf, Refusal> {
+    ) -> Result<(PathBuf, (u64, u64)), Refusal> {
         let owner = |what: &str| refusal("profile_owner", what.to_string());
         let walk = |e: io::Error, what: &str| {
             if matches!(
@@ -2396,6 +2401,11 @@ impl Sessions {
         if let Some(hook) = &*self.profile_race.lock().unwrap_or_else(|e| e.into_inner()) {
             hook(&path);
         }
+        // `st_dev` and `st_ino` of the folder this function checked, by
+        // descriptor: the browser program compares them with the folder the
+        // unit mounts (the package could rename the profile and put another
+        // folder in its place between the check and the mount).
+        let checked: (u64, u64);
         match found {
             Ok(st) => {
                 if !sys::is(&st, libc::S_IFDIR)
@@ -2417,6 +2427,7 @@ impl Sessions {
                 if held.st_ino != st.st_ino || held.st_uid != browser.uid {
                     return Err(owner("the profile changed while it was opened"));
                 }
+                checked = (held.st_dev, held.st_ino);
                 match &marker {
                     Some(m) if m.stamp == stamp_text => match &m.proof {
                         Some(Proof::Token(token)) => {
@@ -2502,10 +2513,11 @@ impl Sessions {
                 // start completes next to this still empty profile.
                 let proof = self.prove(&fd, &st)?;
                 self.write_marker(&own, &stamp_text, Some(&proof), true)?;
+                checked = (st.st_dev, st.st_ino);
             }
             Err(e) => return Err(io_failed("read the profile", e)),
         }
-        Ok(path)
+        Ok((path, checked))
     }
 
     /// Makes the proof of a profile folder: a fresh 128-bit token in the
@@ -3375,6 +3387,8 @@ struct Folders {
     session_fd: OwnedFd,
     /// Its `config/`, open.
     config: OwnedFd,
+    /// `st_dev` and `st_ino` of the cache folder, by descriptor.
+    cache_id: (u64, u64),
 }
 
 /// What `session.json` says.
@@ -3390,6 +3404,10 @@ struct ConfigFiles<'a> {
     package_uid: u32,
     browser_uid: u32,
     stream_uid: u32,
+    /// The profile and cache folders as the helper checked them: the browser
+    /// program requires the mounted folders to be these (`profile-changed`).
+    profile_id: (u64, u64),
+    cache_id: (u64, u64),
 }
 
 impl ConfigFiles<'_> {
@@ -3414,6 +3432,10 @@ impl ConfigFiles<'_> {
             "packageUid": self.package_uid,
             "browserUid": self.browser_uid,
             "streamUid": self.stream_uid,
+            "profileDev": self.profile_id.0,
+            "profileIno": self.profile_id.1,
+            "cacheDev": self.cache_id.0,
+            "cacheIno": self.cache_id.1,
         })
     }
 }
@@ -6102,10 +6124,11 @@ pub(crate) mod tests {
     #[test]
     fn a_start_past_its_deadline_is_undone_and_refused_with_timeout() {
         // A socket that never comes, with a long wait of its own: the
-        // deadline ends it first.
+        // deadline ends it first. Five seconds leave a loaded machine time to
+        // make the units before the deadline, so their stop is seen.
         let mut fx = fixture();
         fx.sessions.settings.timing.cdp = Duration::from_secs(60);
-        fx.sessions.settings.timing.deadline = Duration::from_secs(1);
+        fx.sessions.settings.timing.deadline = Duration::from_secs(5);
         fx.host.with(|s| s.make_cdp = false);
         let begun = Instant::now();
         let r = fx.start(SESSION).unwrap_err();
@@ -6974,5 +6997,68 @@ pub(crate) mod tests {
         fs::remove_dir_all(fx.disk_dir(SESSION)).unwrap();
         let status = fx.sessions.serve(SessionAction::Status {}).unwrap();
         assert_eq!(status["unrecorded"][0]["app"], "unknown");
+    }
+
+    #[test]
+    fn session_json_carries_the_numbers_of_the_folders_the_helper_checked() {
+        use std::os::unix::fs::MetadataExt;
+        let fx = fixture();
+        fx.start(SESSION).unwrap();
+        let text = fs::read_to_string(fx.session_dir(SESSION).join("config/session.json")).unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let of = |path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        // The very folders the unit mounts, as the helper's descriptors saw
+        // them.
+        let (dev, ino) = of(&fx.profile());
+        assert_eq!(json["profileDev"], dev);
+        assert_eq!(json["profileIno"], ino);
+        let (dev, ino) = of(&fx.disk_dir(SESSION).join("cache"));
+        assert_eq!(json["cacheDev"], dev);
+        assert_eq!(json["cacheIno"], ino);
+        // And the browser program reads them back.
+        let config = crate::sessions::browser::parse_session(
+            &text,
+            json["browserUid"].as_u64().unwrap() as u32,
+        )
+        .unwrap();
+        assert_eq!(config.profile_id, of(&fx.profile()));
+        fx.sessions.stop("browser", SESSION).unwrap();
+        // A profile made fresh later has other numbers in the next file: the
+        // fields follow the folder checked at that start.
+        let before = of(&fx.profile());
+        fs::remove_dir_all(fx.profile()).unwrap();
+        fx.host.with(|s| {
+            s.accounts.remove("rast-ses-browser-u7");
+        });
+        fx.start(OTHER).unwrap();
+        let text = fs::read_to_string(fx.session_dir(OTHER).join("config/session.json")).unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        let now = of(&fx.profile());
+        assert_eq!(
+            (
+                json["profileDev"].as_u64().unwrap(),
+                json["profileIno"].as_u64().unwrap()
+            ),
+            now
+        );
+        let _ = before;
+        // An existing profile (the token path) gives its numbers the same way.
+        fx.sessions.stop("browser", OTHER).unwrap();
+        fx.host.with(|s| {
+            s.accounts.remove("rast-ses-browser-u7");
+        });
+        fx.start(THIRD).unwrap();
+        let text = fs::read_to_string(fx.session_dir(THIRD).join("config/session.json")).unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (
+                json["profileDev"].as_u64().unwrap(),
+                json["profileIno"].as_u64().unwrap()
+            ),
+            of(&fx.profile())
+        );
     }
 }

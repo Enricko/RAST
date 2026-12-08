@@ -537,6 +537,15 @@ goes with the package like the device grants.
   missing parts also appear as Install rows (`for: sessions`) in `install[]` of
   `GET /api/hardware` while an installed app declares sessions.
 - `limits.perServer` is 4 (a constant); one account has one session per app.
+- A session ends with reason `exited` and a detail: `sandbox`, `uplink`,
+  `display`, `crashed`, `profile-changed` (the mounted profile was not the
+  folder the helper checked), `addresses` (the rules for the server's
+  addresses were not applied), `disk` (downloads over 4 GiB, the profile over
+  8 GiB, or the data disk nearly full) or `helper` (the root helper did not
+  answer three status calls in a row, so its checks could not run).
+- `requirements.users` is `{state: "missing", message}` while fewer than 100
+  system user ids are free for a new browser user (a start then refuses with
+  `no_system_uids`); it is not part of `ready`.
 
 Activity log actions: `hardware.rescan` (with the devices skipped),
 `hardware.grant` and `hardware.revoke` (the app; a revoke also records

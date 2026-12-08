@@ -82,7 +82,7 @@ const REFUSAL_WINDOW_MS: i64 = 60_000;
 /// The refusal memory keeps at most this many entries.
 const REFUSALS_MAX: usize = 1024;
 /// The reasons the browser program leaves for an `exited` end.
-const EXIT_DETAILS: [&str; 4] = ["sandbox", "uplink", "display", "crashed"];
+const EXIT_DETAILS: [&str; 5] = ["sandbox", "uplink", "display", "crashed", "profile-changed"];
 /// The `exited` detail of a session whose rules for the host's addresses
 /// were not applied (the list was unreadable, odd, or the update failed).
 pub const DETAIL_ADDRESSES: &str = "addresses";
@@ -2879,6 +2879,17 @@ mod tests {
         assert_eq!(
             exit_detail(&alive("active", "active", "failed", Value::Null)).as_deref(),
             Some("crashed")
+        );
+        // The mounted profile was not the folder the helper checked.
+        assert_eq!(
+            exit_detail(&alive(
+                "active",
+                "failed",
+                "active",
+                json!("profile-changed")
+            ))
+            .as_deref(),
+            Some("profile-changed")
         );
         // A reason RAST does not know is not passed on.
         assert_eq!(

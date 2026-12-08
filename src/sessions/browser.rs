@@ -129,6 +129,7 @@ impl BrowserError {
     pub fn end_reason(&self) -> &'static str {
         match self {
             Self::Config(_) => "config",
+            Self::Profile(ProfileError::Changed(_)) => "profile-changed",
             Self::Profile(_) => "profile",
             Self::Start { .. } | Self::Display(_) => "display",
             Self::Uplink => "uplink",
@@ -172,6 +173,12 @@ pub struct SessionFile {
     pub package_uid: u32,
     pub browser_uid: u32,
     pub stream_uid: u32,
+    /// `st_dev` and `st_ino` of the profile and the cache folder as the
+    /// helper checked them (by descriptor).
+    pub profile_dev: u64,
+    pub profile_ino: u64,
+    pub cache_dev: u64,
+    pub cache_ino: u64,
 }
 
 /// A checked `session.json`: the values the program uses, in their types.
@@ -186,6 +193,9 @@ pub struct SessionConfig {
     pub browser_path: &'static str,
     pub package_uid: u32,
     pub browser_uid: u32,
+    /// `(st_dev, st_ino)` the mounted profile and cache must have.
+    pub profile_id: (u64, u64),
+    pub cache_id: (u64, u64),
 }
 
 /// `Europe/Berlin`, `UTC`, `Etc/GMT+5`: letters, digits and `_+-/`, no `..`.
@@ -250,6 +260,8 @@ pub fn parse_session(text: &str, own_uid: u32) -> Result<SessionConfig, BrowserE
         browser_path: candidate.path,
         package_uid: file.package_uid,
         browser_uid: file.browser_uid,
+        profile_id: (file.profile_dev, file.profile_ino),
+        cache_id: (file.cache_dev, file.cache_ino),
     })
 }
 
@@ -286,6 +298,25 @@ pub enum ProfileError {
     Mode,
     #[error("{0} cannot be made")]
     Create(&'static str),
+    /// The folder mounted is not the one the helper checked.
+    #[error("{0} is not the folder the helper checked")]
+    Changed(&'static str),
+}
+
+/// The folder at `dir` must be the one the helper checked: the same device
+/// and inode as `session.json` says. The package owns the folders around the
+/// profile and could rename it between the helper's check and the unit's
+/// mount; a bind mount shows the source's own numbers, so a swap shows here.
+pub fn check_identity(
+    dir: &Path,
+    expect: (u64, u64),
+    what: &'static str,
+) -> Result<(), ProfileError> {
+    let meta = fs::symlink_metadata(dir).map_err(|_| ProfileError::Unreadable(what))?;
+    if (meta.dev(), meta.ino()) != expect {
+        return Err(ProfileError::Changed(what));
+    }
+    Ok(())
 }
 
 /// The folders Chrome uses inside the profile (its disk cache is a folder of
@@ -1864,6 +1895,14 @@ fn run_inner(layout: &Layout, options: &Options) -> Result<(), BrowserError> {
     let config = read_session(&layout.session, uid)?;
     check_profile(&layout.session.join("profile"), uid)?;
     check_cache(&layout.session.join("cache"), uid)?;
+    // The folders mounted are the ones the helper checked, not others put in
+    // their place since.
+    check_identity(
+        &layout.session.join("profile"),
+        config.profile_id,
+        "the profile",
+    )?;
+    check_identity(&layout.session.join("cache"), config.cache_id, "the cache")?;
     if !options.without_uplink {
         let end = Instant::now() + UPLINK_WAIT;
         while !uplink_up() {
@@ -1902,6 +1941,10 @@ mod tests {
             "packageUid": 980,
             "browserUid": 1234,
             "streamUid": 1235,
+            "profileDev": 64512,
+            "profileIno": 4242,
+            "cacheDev": 64512,
+            "cacheIno": 4343,
         });
         for (k, v) in extra {
             value[*k] = v.clone();
@@ -1925,6 +1968,41 @@ mod tests {
         assert!(c.audio);
         assert_eq!(c.browser_path, "/opt/google/chrome/chrome");
         assert_eq!((c.package_uid, c.browser_uid), (980, 1234));
+        assert_eq!((c.profile_id, c.cache_id), ((64512, 4242), (64512, 4343)));
+    }
+
+    #[test]
+    fn the_mounted_folders_must_be_the_ones_the_helper_checked() {
+        let dir = profile_dir(0o700);
+        let meta = fs::metadata(dir.path()).unwrap();
+        let id = (meta.dev(), meta.ino());
+        check_identity(dir.path(), id, "the profile").unwrap();
+        // Another folder with the same owner and mode in its place.
+        let other = profile_dir(0o700);
+        assert_eq!(
+            check_identity(other.path(), id, "the profile"),
+            Err(ProfileError::Changed("the profile"))
+        );
+        // Either number off.
+        assert!(check_identity(dir.path(), (id.0 + 1, id.1), "the cache").is_err());
+        assert!(check_identity(dir.path(), (id.0, id.1 + 1), "the cache").is_err());
+        assert_eq!(
+            check_identity(&dir.path().join("none"), id, "the cache"),
+            Err(ProfileError::Unreadable("the cache"))
+        );
+        // The end reason says so, and the exit is a refusal.
+        let error = BrowserError::from(ProfileError::Changed("the profile"));
+        assert_eq!(error.end_reason(), "profile-changed");
+        assert_eq!(error.exit_code(), EXIT_REFUSED);
+        assert!(error.end_reason().len() <= 32);
+        assert!(error
+            .end_reason()
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'-'));
+        assert_eq!(
+            BrowserError::from(ProfileError::Mode).end_reason(),
+            "profile"
+        );
     }
 
     #[test]
@@ -1957,6 +2035,12 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&session_json(&[])).unwrap();
         v.as_object_mut().unwrap().remove("packageUid");
         assert!(parse_session(&v.to_string(), 1234).is_err());
+        // the folders' numbers are required too
+        for key in ["profileDev", "profileIno", "cacheDev", "cacheIno"] {
+            let mut v: serde_json::Value = serde_json::from_str(&session_json(&[])).unwrap();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(parse_session(&v.to_string(), 1234).is_err(), "{key}");
+        }
     }
 
     #[test]

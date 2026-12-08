@@ -4327,7 +4327,15 @@ the helper:
   of 64) are.
 
 The package owns the parent folders and could move them between the
-helper's walk and systemd's bind, so the browser program checks again
+helper's walk and systemd's bind. The helper therefore writes the
+`st_dev` and `st_ino` of the profile folder it checked by descriptor (and of
+the session's cache folder) into the root-owned `session.json`
+(`profileDev`, `profileIno`, `cacheDev`, `cacheIno`), and the browser program
+requires the mounted folders to have the same numbers (a bind mount shows its
+source's own numbers; the device number is stable within one boot, which is all
+this check needs): another folder in its place ends the session with the end
+reason `profile-changed` before Chrome starts. The browser program also checks
+again
 inside the unit: `/run/session/profile` is a directory owned by its own uid
 with mode 0700, and `chrome/` and `home/` inside it are its own too, and
 `/run/session/cache` is a folder owned by its own uid with mode 0700. Everything the browser user owns belongs to that one account, so a
@@ -4861,7 +4869,7 @@ with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
 | 3 | Manifest field and needs | implementer | `src/packages/manifest.rs`, `docs/rast-package.schema.json`, `src/hardware/needs.rs` | the manifest and needs tests | — | S |
 | 4 | Helper `session` area: users, folders, profile walk, netns and ruleset, holder and net unit, browser and stream units, stop, status, sweep | implementer | `src/terminal/{mod,helper,unit,sessions}.rs`, `src/terminal/apps.rs` (the `sessions` bind) | the fixture tests and golden argv | 1, 2, 3 | L |
 | 5 | Browser program | implementer | `src/sessions/browser.rs`, `src/main.rs` | its unit tests; a manual run under `systemd-run` on this server shows Chrome sandboxed with the relay answering | 2 | L |
-| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs`; (9) a profile with more than 65 536 files in one folder (a page fetching about 70 000 small unique URLs) still starts and measures, and Chrome's cache lives in `/run/session/cache` on the data disk and is gone after the stop; (10) `status` lists `unrecorded` for a unit with no record and RAST stops it; (11) after a reboot an existing profile is still accepted; (12) the `trusted.rast.owner` attribute is present on the profile (`getfattr -n trusted.rast.owner`) and a non-root user cannot read it | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
+| 6 | Root-only checks, including pasta's flags against the installed `--help`, and the gate A list: (1) `findmnt /dev/shm` inside both units shows a private 512M tmpfs and Chrome and GStreamer work with it; (2) running a file from downloads or uploads fails inside the browser unit (`NoExecPaths`); (3) `systemd-run --expand-environment=no` is accepted; (4) `fs.protected_hardlinks=1` is set; (5) route reads work with Tailscale, Docker, a def1 VPN and `ipv6.disable=1`, and the 64 KiB deny limit holds; (6) a start with slow `systemctl` answers, and a stop during a start (the `cancelled` case) leaves no unit, netns or folder; (7) deep and non-UTF-8 trees are removed over several passes; (8) note what the GTK file dialog lists until task 23 decides on `AllowFileSelectionDialogs`; (9) a profile with more than 65 536 files in one folder (a page fetching about 70 000 small unique URLs) still starts and measures, and Chrome's cache lives in `/run/session/cache` on the data disk and is gone after the stop; (10) `status` lists `unrecorded` for a unit with no record and RAST stops it; (11) after a reboot an existing profile is still accepted; (12) the `trusted.rast.owner` attribute is present on the profile (`getfattr -n trusted.rast.owner`) and a non-root user cannot read it; (13) rename the profile between the helper's check and the unit start (a second folder, same owner and mode 0700, in its place) and confirm the browser program refuses with the end reason `profile-changed` | implementer writes, test-runner runs | `scripts/test-session-netns.sh` | every check passes on this server; output kept with the PR | 4, 5; passt installed (§18.12 step 4) | M |
 | 7 | Session table and service | implementer | `src/sessions/{mod,service}.rs`, `src/hardware/{lease_service,leases}.rs`, `src/apphost/mod.rs`, `src/main.rs` | the session tests | 4 | M |
 | 8 | Host API 13 routes, chunked upload, byte ranges | implementer | `src/apphost/{host_sessions,host_api}.rs`, `tests/api_e2e.rs` | the host API 13 tests | 7 | M |
 | 9 | Administrator routes, `sessions` grant key, events, audit | implementer | `src/api/hardware.rs`, `src/access/mod.rs`, `frontend/src/core/sse.ts`, `tests/event_kinds.rs`, `tests/api_e2e.rs` | the administrator tests | 7 | S |
@@ -4893,7 +4901,14 @@ with `nice`/`ionice`. Sizes: S up to ~300 lines, M up to ~800, L more.
    Hardware shows Browser sessions with "Restart the terminal helper"; RAST
    AI and RAST Web work as before.
 3. Helper restart with the maintainer's OK (open root shells end). The
-   status then reports `session: 1`.
+   status then reports `session: 1`. The helper unit gains
+   `LimitNOFILE=65536`, and only `sudo rast terminal enable` rewrites the
+   unit file (it compares the text, writes it, runs `daemon-reload` and
+   restarts the helper). `deploy-build.sh` restarts `rast` and `rast-worker`
+   only, `rast update` does not touch the unit, and Control Panel's
+   "Restart the terminal helper" runs `systemctl restart
+   rast-terminal.service`, which keeps the old unit file: an existing install
+   runs `sudo rast terminal enable` for this step.
 4. passt with the maintainer's OK: the Install row on Control Panel →
    Hardware (Ubuntu universe). Task 6's script runs now unless it ran
    before.

@@ -636,7 +636,7 @@ Refusals of `POST /v1/sessions`, in RAST's error shape:
 | 503 | `low_memory` | less than 3 GiB available |
 | 503 | `busy` | 2 starts are in progress; `Retry-After` and `error.retryAfterSecs` are 2 |
 | 503 | `unavailable` | the app's server has no running process, or the lease or the grant ended while the session started |
-| 503 | `start_failed` | the helper refused or a unit failed; `error.detail` is the helper's code. Nothing is left behind |
+| 503 | `start_failed` | the helper refused or a unit failed; `error.detail` is the helper's code (`disk`, `no_system_uids`, `timeout`, `cancelled`, `profile_unmarked`, `user_conflict`, …). Nothing is left behind |
 
 `no_access` and the other refusals are written to the activity log once a
 minute per app, account and code.

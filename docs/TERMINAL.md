@@ -374,7 +374,8 @@ shells).
 
 ```
 {"op":"session","action":{"do":"start","app":"browser","package":"rast-browser",
- "version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,"kind":"browser",
+ "version":"0.1.0","session":"s3f9a0c41d2b7e655","user":7,
+ "userStamp":1780000000000,"kind":"browser",
  "width":1920,"height":1080,"scale":1,"audio":true,"locale":"en-US",
  "timezone":"Europe/Berlin","stream":"bin/rast-browser-stream",
  "encoder":{"device":"0000:01:00.0","api":"nvenc","element":"nvh264enc"}}}
@@ -406,9 +407,14 @@ line names a page.
 | `exists` | a unit, namespace or folder of that session exists |
 | `session_exists`, `too_many_sessions`, `busy`, `low_memory` | the helper's own limits: 1 session per account and app, 4 on the server (or every stream slot of the app taken), 2 starts at once, less than 3 GiB available |
 | `no_browser`, `no_pasta`, `no_xvfb`, `no_nft`, `no_ip`, `no_pulseaudio` | a requirement is missing (`no_pulseaudio` only turns the sound off) |
-| `user_conflict` | a user of the name exists without RAST's marker comment |
-| `profile_owner` | the profile is a link, has another owner or mode, or a new one was not empty |
-| `addresses` | the server's address list is empty or odd |
+| `user_conflict` | a user of the name exists without RAST's marker comment or with another account's `userStamp`; a profile whose token does not match its marker |
+| `profile_owner` | the profile is a link, has another owner or mode, or a new one was not empty; the marker file is odd |
+| `profile_unmarked` | the profile exists without its `profile.owner` marker; the message says how an administrator clears it |
+| `addresses` | the server's address list or route list is empty, odd or too long (`IPAddressDeny=` over 64 KiB) |
+| `no_system_uids` | a new browser user is needed and fewer than 100 system uids are free |
+| `disk` | at a start: the data disk has less free than max(2 GiB, 2 %), or the account's profile is over 8 GiB or too big to measure |
+| `timeout` | the start passed its 80 second deadline and was undone |
+| `cancelled` | a `stop` of the session arrived while its start ran; the start undid itself |
 | `netns_failed`, `nft_failed`, `nft_mismatch` | the namespace, the ruleset, or its read-back |
 | `uplink_failed` | pasta gave the namespace no address within 5 seconds |
 | `unit_failed` | a unit failed to start, or its socket was missing at its deadline (20 seconds for the browser's, 10 for the stream's) |
@@ -455,12 +461,24 @@ only the package's user can open), `stream/` (stream user, the package's group,
 2750: the stream program's `stream.sock`) and `private/` (browser user, 0700:
 the sound server's socket and the browser program's end reason). On disk,
 `<data_dir>/apps/<app>/sessions/<session>/` (0711) holds `downloads/` (browser
-user, the package's group, 2770) and `uploads/` (the package's user, the
-browser's group, 2750; the browser reads it only). The profile is
+user, the package's group, 2770), `uploads/` (the package's user, the
+browser's group, 2750; the browser reads it only) and `cache/` (browser user,
+0700: Chrome's disk cache, 256 MiB, on disk and not in the profile, gone with
+the session). The profile is
 `<data_dir>/apps/<app>/data/accounts/<account id>/profile` (0700, the browser
 user's). The helper walks to it with `O_NOFOLLOW`, creates it empty with
 `mkdirat` and `fchown` on the opened descriptor, and refuses one with another
-owner or mode. `stop` stops the stream, browser and net units in that order,
+owner or mode. Beside it the root-owned `profile.owner` holds
+`<creation stamp of the account> <token>`: a random 128-bit token, also set as
+the `trusted.rast.owner` extended attribute of the profile folder (only root
+reads it; `cp -a` and `rsync -aX` keep it, so it survives a reboot and a
+restore). A start reads the attribute by descriptor and refuses a profile
+whose token differs (`user_conflict`). On a file system without trusted
+attributes the marker holds `ino:<inode>` and the inode is compared instead.
+The folders the unit mounts are the ones the helper checked: their device and
+inode numbers go into `session.json`, and the browser program ends the session
+with the end reason `profile-changed` when the mounted profile or cache is
+another folder. `stop` stops the stream, browser and net units in that order,
 deletes the namespace and both session folders, and keeps the profile and the
 users: `{stopped: true}`.
 
@@ -492,7 +510,13 @@ new addresses to that session's sets and never takes any out.
 
 `status` answers each session's three units (`active`, `inactive` or
 `failed`), the end reason the browser program left (`sandbox`, `uplink`,
-`display` or `crashed`), `addressesApplied`, and the requirements (the browser
+`display`, `crashed` or `profile-changed`), `addressesApplied`,
+`downloadsBytes`, `profileBytes`, `usageTruncated` and `usageStale` (the
+folders are measured on a thread of their own; a call that takes longer than
+its 3 second budget answers with the last numbers and `usageStale: true`),
+`unrecorded` (loaded `rast-session-*` units no record holds, which RAST stops
+by name), `leftovers` (session folders a removal could not finish), the data
+disk's free and total bytes, and the requirements (the browser
 and its version, pasta, Xvfb, nftables, iproute2, PulseAudio and the nftables
 version the read-back was checked against). RAST asks at start and every 10
 seconds while sessions run.
