@@ -5114,9 +5114,9 @@ Also for the reviewer:
   letterboxing and a restart.
 - **Memory.** Four sessions at their limits take 16 GB; the 3 GiB floor and
   the cap keep RAST and the server responsive.
-- **System uids.** One per account that uses the browser, plus 9 per app (the package
-  user, 4 stream users and 4 net users);
-  the system uid range holds several hundred.
+- **System uids.** One per account that uses the browser, plus 9 per app
+  (the package user, 4 stream users and 4 net users); the system uid range
+  holds several hundred.
 - **Deploys end sessions** (`BindsTo` on the app's server); tabs return at
   the next start.
 - **Chrome updates under a running session** (§14): new sessions take the
