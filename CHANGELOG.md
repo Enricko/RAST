@@ -172,6 +172,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Browser sessions: pages cannot read the clipboard.** The session's
+  managed Chrome policy sets `DefaultClipboardSetting` to 2:
+  `navigator.clipboard` reads, and writes without the person's click or key,
+  are refused, and no site can be granted more (a grant already in a profile
+  is overridden). Copy and paste by keys and menus work as before. The RAST Browser package bridges
+  the session's clipboard to the person's device (its task 22), so a granted
+  site could otherwise read the person's last paste or replace their
+  device's clipboard at any time.
 - **Control Panel pages with several parts use tabs and sections.** Mail
   (Domain, Receiving, Sending, DNS records), Components (Component health,
   Host resources, Database), Settings (Preferences, Server configuration),
