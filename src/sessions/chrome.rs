@@ -669,6 +669,13 @@ pub fn policy() -> Value {
         "DefaultWebBluetoothGuardSetting": 2,
         "DefaultFileSystemReadGuardSetting": 2,
         "DefaultFileSystemWriteGuardSetting": 2,
+        // `navigator.clipboard` reads, and writes without the person's click
+        // or key, are refused, and no site can be granted more (a grant
+        // already in the profile is overridden): the package bridges X's
+        // clipboard to the person's device, so a granted site could read
+        // their last paste or replace their clipboard at will. Copy and
+        // paste by the keyboard and the menu still work.
+        "DefaultClipboardSetting": 2,
         "AudioCaptureAllowed": false,
         "VideoCaptureAllowed": false,
         // Kept on for now: the file dialogs list the unit's own file system
@@ -1395,6 +1402,7 @@ about:blank"
             "DefaultWebHidGuardSetting",
             "DefaultWebBluetoothGuardSetting",
             "DefaultFileSystemWriteGuardSetting",
+            "DefaultClipboardSetting",
         ] {
             assert_eq!(p[key], 2, "{key}");
         }
@@ -1408,7 +1416,7 @@ about:blank"
         ] {
             assert_eq!(p[key], false, "{key}");
         }
-        assert_eq!(p.as_object().unwrap().len(), 33);
+        assert_eq!(p.as_object().unwrap().len(), 34);
         // No path or address of this host in it.
         assert!(!policy_json().contains("/home") && !policy_json().contains("/root"));
     }

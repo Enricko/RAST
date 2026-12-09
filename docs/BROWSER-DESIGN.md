@@ -4706,6 +4706,7 @@ numbers and checked locales only.
 | `PrintingEnabled` | false | — |
 | `WebRtcIPHandling` | `default_public_interface_only` | pasta copies the host's addresses into the netns |
 | `DefaultNotificationsSetting`, `DefaultGeolocationSetting`, `DefaultSensorsSetting`, `DefaultSerialGuardSetting`, `DefaultWebUsbGuardSetting`, `DefaultWebHidGuardSetting`, `DefaultWebBluetoothGuardSetting`, `DefaultFileSystemReadGuardSetting`, `DefaultFileSystemWriteGuardSetting` | 2 | §8: denied until the window asks per site (after the MVP) |
+| `DefaultClipboardSetting` | 2 | §7: `navigator.clipboard` reads, and writes without the person's click or key, are refused; no site can be granted more, and a grant already in the profile is overridden (checked on Chrome 158). Copy and paste by keys and menus still work. The package bridges X's clipboard to the person's device, so one granted site could otherwise read the person's last paste or replace their device's clipboard at any time |
 | `AudioCaptureAllowed`, `VideoCaptureAllowed` | false | the server has no microphone or camera for the person |
 | `AllowFileSelectionDialogs` | true, with every chooser intercepted over CDP | §14: the spike's `false` may stop `fileChooserOpened`; task 23 confirms. Until then a dialog that is not intercepted lists the unit's own file system (the sensitive paths are inaccessible to it, see §18.7); task 23 checks the interception and decides whether to turn the policy off |
 | `ExternalProtocolDialogShowAlwaysOpenCheckbox` | false | no "always open" choice for external protocols |
