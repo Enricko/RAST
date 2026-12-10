@@ -68,7 +68,7 @@ Merge ke `main` tidak menerbitkan apa pun. Workflow paket hanya membuat release 
 | 21: suara | selesai |
 | 22: clipboard dua arah | selesai, terpasang di produksi (preview.11) |
 | 23: download dan upload | selesai, review keamanan APPROVE; menunggu pemasangan dan uji penerimaan |
-| 24: sambung ulang, ambang W, ukuran layar | berikutnya |
+| 24: sambung ulang, ambang W, ukuran layar | kode dan tes selesai di branch `feat/rast-browser-task24` (rast-packages), review keamanan APPROVE; menunggu PR, preview, dan uji penerimaan |
 | 25: review keamanan gate B | belum |
 | 26: dokumentasi paket | belum |
 | 27: preview di produksi, uji langsung, rilis | belum |
@@ -104,10 +104,13 @@ Merge ke `main` tidak menerbitkan apa pun. Workflow paket hanya membuat release 
 2. **Uji penerimaan task 23 oleh pemilik:**
    - download PDF dan file 200 MB;
    - lampiran Gmail dari perangkat dan dari RAST files.
-3. **Task 24:**
-   - WebSocket yang putus tersambung lagi dalam 2 detik, dengan keyframe;
-   - ambang W mengikuti jitter;
-   - layar mengikuti ukuran jendela lewat letterbox ditambah "Fit to window".
+3. **Task 24 (sudah dibangun 2026-12-11, branch `feat/rast-browser-task24`):**
+   - WebSocket yang putus dibuka lagi seketika (lalu 0,25 s, berlipat sampai 8 s); socket yang diam di-ping setelah 1 s dan diputus setelah 3 s. Server mengirim keyframe ke jendela yang attach.
+   - R diawasi lewat ping di kanal `input` setiap 0,5 s; bila pong berhenti 2 s, W mengambil alih dengan keyframe.
+   - Ambang W mengikuti jitter ack (estimasi RFC 3550): 4× dan 8× jitter, 25–150 ms dan 60–300 ms.
+   - Letterbox tetap; tombol "Fit to window" muncul bila selisih ≥ 16 px. Setelah konfirmasi, server menghentikan sesi lalu memulainya lagi dengan ukuran jendela (paling sering sekali per 5 s per akun, hanya dari viewer); jendela lain ikut (`ended` `resized`).
+   - Bug lama ikut diperbaiki: "Start the browser" setelah sesi berakhir kini bekerja di socket yang sama.
+   - Uji penerimaan di server: putuskan Tunnel atau jaringan Mac sebentar, halaman tampil lagi ≤ 2 s; ubah ukuran jendela lalu "Fit to window", tab kembali.
 
    Sudah dicek 2026-12-10: Xvfb 21.1.22 (Ubuntu 26.04) tidak bisa mengubah ukuran di tempat. RandR hanya punya satu mode, `--newmode`/`--addmode` tidak tersimpan, dan `RRSetCrtcConfig` menolak ukuran lain. Jadi "Fit to window" mengakhiri sesi lalu memulainya lagi dengan `width`/`height` jendela (`POST /v1/sessions` sudah menerimanya, maksimal 3840 × 2160 dan ukuran lease). Tab dipulihkan oleh `RestoreOnStartup` 1. Perubahan ini cukup di paket, RAST tidak perlu diubah.
 4. **Task 25:** review keamanan gate B atas seluruh paket, dengan bekal §18.14.
