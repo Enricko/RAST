@@ -1,24 +1,141 @@
-# Handoff RAST Browser — Task 23
+# Handoff RAST Browser (fase 4, task 15–27)
 
-Status: **WIP, belum lulus review independen**. Dua branch ini berpasangan:
+Diperbarui 2026-12-10. Rencana lengkapnya ada di [BROWSER-DESIGN.md](BROWSER-DESIGN.md) §18:
 
-| Repo | Branch / commit |
-| --- | --- |
-| RAST | [`fix/session-file-dialogs`](https://github.com/Enricko/RAST/tree/fix/session-file-dialogs); kebijakan Chrome dan dokumen ini |
-| rast-packages | [`feat/rast-browser`](https://github.com/Enricko/rast-packages/tree/feat/rast-browser), commit [`bd29457041f1`](https://github.com/Enricko/rast-packages/commit/bd29457041f169d924209121f3face10106aad68) |
+- daftar task: §18.11
+- rollout: §18.12
+- uji langsung: §18.13
+- catatan untuk reviewer keamanan: §18.14
 
-Rencana: [BROWSER-DESIGN.md](BROWSER-DESIGN.md), §18.11–18.13.
+Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di perangkat mana pun bisa melanjutkan tanpa riwayat percakapan sebelumnya.
 
-## Progres
+## Branch
 
-- Task 22 (clipboard teks dua arah) sudah di-commit: RAST `82c620f` (PR #24) dan paket `6d48eeb`. `0.1.0-preview.11` adalah pemasangan terakhir yang tercatat; status produksi tidak diperiksa ulang di handoff ini.
-- Task 23: unduhan masuk ke **Home → Downloads**, dengan progres dan akses via File Station. Upload dapat berasal dari **This device** atau **RAST files**. RAST mematikan pemilih file bawaan Chrome (`AllowFileSelectionDialogs: false`); paket tetap menangani pemilih file.
-- Pengujian sebelumnya: 115 tes server, 79 tes stream, dan 16 tes kebijakan RAST lulus. Smoke test dengan Chrome 158 lulus untuk intersepsi pemilih file, upload, dan download. Tes tersebut tidak dijalankan ulang saat commit ini.
-- Hasil review keamanan independen dan uji penerimaan manual belum tercatat. Build `0.1.0-preview.12` belum terkonfirmasi, dan belum ada pemasangan yang tercatat.
+| Repo | Branch | Isi | PR |
+| --- | --- | --- | --- |
+| RAST | `fix/session-file-dialogs` | Kebijakan Chrome `AllowFileSelectionDialogs: false` dan dokumen ini | dibuka setelah review task 23 |
+| RAST | `test/session-netns` | `scripts/test-session-netns.sh`, pemeriksaan khusus root untuk sesi yang sedang berjalan (task 6) | dibuka bersama PR paket (task 27) |
+| rast-packages | `feat/rast-browser` | Paket `apps/rast-browser`, task 15–23 | dibuka di task 27 |
 
-## Lanjut dari sini
+## Status task
 
-1. Review kedua diff, selesaikan temuan, dan jalankan ulang tes yang terdampak. Uji penerimaan Task 23 mencakup unduhan PDF dan file 200 MB serta lampiran Gmail dari perangkat dan RAST files.
-2. Setelah review lulus, buka PR kebijakan, build `0.1.0-preview.12` dan minta persetujuan sebelum merge, deploy, atau pemasangan.
-3. Task 24: pemulihan koneksi dan perilaku resize/Fit to window.
-4. Task 25–27: review keamanan paket (Gate B), dokumentasi paket, lalu preview dan uji langsung sesuai rencana.
+| Task | Status | Commit paket |
+| --- | --- | --- |
+| 15–19: scaffold, server, stream W, jendela, uji pertama | selesai | `ef9de2a` … `96aedb2` |
+| 20: WebRTC (R) | selesai | `af52b62`, perbaikan `09e2097` |
+| 21: suara | selesai | `d1bd3e6` |
+| 22: clipboard dua arah | selesai, terpasang di produksi | `6d48eeb`; RAST `82c620f` (#24) |
+| 23: download dan upload | kode dan tes selesai; review keamanan, lihat di bawah | `bd29457` dan seterusnya |
+| 24: fallback, sambung ulang, ukuran layar | belum | — |
+| 25: review keamanan gate B | belum | — |
+| 26: dokumentasi paket | belum | — |
+| 27: preview di produksi dan uji langsung | belum | — |
+
+### Task 23
+
+- **Download:** masuk ke Home → Downloads, maksimal 4 GiB per file. Setiap download tampil sebagai baris di bawah halaman, dengan tombol Stop dan "Show in File Station", dan tercatat di activity log (`browser.download`).
+- **Upload:** pemilih file di halaman, termasuk di iframe situs lain, membuka dialog "This device" / "RAST files". Batasnya 100 file dan 2 GiB per pemilihan, serta 4 GiB per sesi.
+- **Dialog halaman** (`alert`, `confirm`, `prompt`) tetap memakai dialog Chrome yang tampil di gambar halaman.
+- Detail protokolnya ada di `apps/rast-browser/PROTOCOL.md`, bagian "Downloads" dan "File choosers".
+- **Tes:**
+  - Server 115, stream 79, jendela 35, dan tes kebijakan RAST semuanya lulus.
+  - `files_with_chrome` (Chrome 158 headless, dijalankan manual) juga lulus. Pemilih file tertangkap dengan `accept` + `multiple`, file dari perangkat sampai ke input, dan download pindah dengan isi yang sama persis.
+- **Uji penerimaan oleh pemilik setelah preview.12 terpasang:**
+  - download PDF dan file 200 MB;
+  - lampiran Gmail dari perangkat dan dari RAST files.
+
+## Produksi (server ROG ini)
+
+- **RAST:** `82c620f` (#24), di-deploy 2026-12-09 02:41 UTC (backup `rast-20261209-024116`). Helper `rast-terminal` sudah di-restart dan melaporkan `session: 1`.
+- **Paket:** `rast-browser 0.1.0-preview.11` (paket `6d48eeb`), di `/var/lib/rast/packages/runtimes/rast-browser/current`.
+- **preview.12:** sudah di-build tetapi belum dipasang, di `~/.cache/rast-tmp/rast-browser-preview/build12/`.
+- **Masalah yang ditunda pemilik:**
+  - Lag lewat R: saat ada packet loss, AIMD menurunkan bitrate sampai 0,5 Mbit/s, dan server memakai Wi-Fi.
+  - Grant `sessions` untuk akun non-admin belum diberikan sampai task 23 selesai.
+
+## Langkah berikutnya
+
+1. Selesaikan temuan review task 23, jalankan ulang tes, lalu commit.
+2. Buka PR RAST dari `fix/session-file-dialogs`.
+3. Dengan persetujuan pemilik:
+   - merge PR tersebut dan deploy (`deploy-build.sh`);
+   - restart helper, agar kebijakan baru tertulis;
+   - pasang preview.12.
+4. Pemilik menjalankan uji penerimaan task 23.
+5. **Task 24:**
+   - WebSocket yang putus tersambung lagi dalam 2 detik, dengan keyframe;
+   - ambang W mengikuti jitter;
+   - layar mengikuti ukuran jendela: RandR di Xvfb jika bisa, jika tidak letterbox ditambah "Fit to window" yang me-restart Chrome dengan tab dipulihkan.
+6. **Task 25:** review keamanan gate B oleh agen security-reviewer, dengan bekal §18.14.
+7. **Task 26:** dokumentasi paket (`README.md`, `CHANGELOG.md`, `PROTOCOL.md`).
+8. **Task 27:**
+   - preview di produksi dan uji langsung (§18.12 langkah 5–8, §18.13);
+   - PR untuk `feat/rast-browser` dan `test/session-netns`.
+
+## Perintah di server
+
+Semua perintah dijalankan sebagai `lufria`. File milik root di repo atau di `target/` akan merusak `deploy-build.sh` dan `git fetch`. Untuk build berat, jalankan satu per satu dengan `nice -n 10 ionice -c3`.
+
+```bash
+export TMPDIR=/home/lufria/.cache/rast-tmp
+cd /home/lufria/rast-packages/apps/rast-browser
+
+# Tes paket
+(cd server && cargo fmt && cargo clippy --all-targets -q -- -D warnings && cargo test -q)
+(cd stream && PKG_CONFIG_PATH=/home/lufria/.cache/gst-sysroot/pkgconfig cargo test -q)
+scripts/build.sh /home/lufria/RAST --check      # jendela: tsc + ui-tests
+python3 scripts/third-party.py --check           # setelah dependensi berubah
+FILES_E2E_CHROME=/opt/google/chrome/chrome cargo test -q files_with_chrome -- --ignored --nocapture   # di server/
+
+# Build preview
+PKG_CONFIG_PATH=/home/lufria/.cache/gst-sysroot/pkgconfig \
+  scripts/package.sh /home/lufria/RAST ~/.cache/rast-tmp/rast-browser-preview/build<N>
+```
+
+Langkah yang perlu persetujuan pemilik:
+
+```bash
+# Pasang preview (sebagai root)
+cd / && rast backup --scope db,config --note "before rast-browser 0.1.0-preview.<N>"
+/home/lufria/rast-packages/apps/rast-browser/scripts/install-preview.sh \
+  ~/.cache/rast-tmp/rast-browser-preview/build<N>/rast-browser-0.1.0-linux-x86_64.tar.gz \
+  0.1.0-preview.<N> <commit paket yang sudah di-push>
+systemctl restart rast
+curl -s http://127.0.0.1:8720/healthz; systemctl is-active rast-app-browser
+
+# Deploy RAST setelah PR di-merge (sebagai lufria; backup database dibuat otomatis)
+cd /home/lufria/RAST && git switch main && git pull && ~/rast-automation/deploy-build.sh "<catatan>"
+
+# Kebijakan Chrome ditulis oleh helper: restart helper hanya saat tidak ada shell root yang terbuka
+cat /sys/fs/cgroup/system.slice/rast-terminal.service/cgroup.procs   # harus 1 proses
+systemctl restart rast-terminal
+```
+
+## Aturan kerja
+
+- **Minta persetujuan pemilik dulu untuk:**
+  - merge PR, deploy, restart helper, memasang preview;
+  - perubahan firewall, instalasi paket `-dev`;
+  - menghapus apa pun, termasuk folder uji di `~/.cache/rast-tmp`.
+
+  Pertanyaan persetujuan ditulis di paragraf terakhir dan menyebut setiap tindakan beserta targetnya.
+- **Di server**, ikuti `/home/lufria/CLAUDE.md` (berkas sistem yang tidak boleh diubah).
+- **Keamanan:**
+  - jangan pernah memakai `--no-sandbox`;
+  - jangan ubah file AppArmor di `/etc`; eksperimen dijalankan di mount namespace privat;
+  - log tidak boleh memuat URL, nama atau path file, isi clipboard, SDP/ICE, atau kredensial;
+  - token tidak boleh muncul di argv;
+  - pemeriksaan keamanan tidak boleh dilemahkan.
+- **Alur per task:** rencana → kode dan tes → APPROVE dari security-reviewer → dokumentasi → commit dan push → build preview → minta izin pasang → pemilik menguji.
+- **Agen:** jalankan satu per satu, tanpa worktree (ukuran `target/` dan kuota `/tmp`).
+- **Balasan ke pemilik:** bahasa Indonesia, dengan kalimat positif (sebutkan apa yang dibangun atau ditawarkan).
+
+## Bekerja dari perangkat lain
+
+- **Kode dan tes unit** bisa dikerjakan di mana saja:
+  - Rust mengikuti `rust-toolchain.toml`;
+  - Node dibutuhkan untuk jendela;
+  - checkout RAST dibutuhkan untuk `scripts/build.sh <RAST>`;
+  - crate stream butuh pustaka dev GStreamer.
+- **Deploy, pemasangan preview, dan uji langsung** hanya bisa dilakukan di server ini, lewat SSH.
+- **Sebelum melanjutkan,** cek `git log` di kedua repo: sesi lain bisa saja bekerja di checkout yang sama.
