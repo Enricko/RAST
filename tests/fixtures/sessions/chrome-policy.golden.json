@@ -1,5 +1,5 @@
 {
-  "AllowFileSelectionDialogs": true,
+  "AllowFileSelectionDialogs": false,
   "AudioCaptureAllowed": false,
   "AutoLaunchProtocolsFromOrigins": [],
   "BackgroundModeEnabled": false,

@@ -678,10 +678,12 @@ pub fn policy() -> Value {
         "DefaultClipboardSetting": 2,
         "AudioCaptureAllowed": false,
         "VideoCaptureAllowed": false,
-        // Kept on for now: the file dialogs list the unit's own file system
-        // (the paths that matter are inaccessible to it). Task 23 checks
-        // whether CDP can intercept the dialog and decides then (§18.8).
-        "AllowFileSelectionDialogs": true,
+        // Off: Chrome opens no file dialog of its own (it would list the
+        // unit's file system). The package intercepts every chooser over
+        // CDP (`Page.setInterceptFileChooserDialog`), which still works with
+        // the policy off (checked on Chrome 158, frames of other sites
+        // included); a chooser it misses opens nothing (§18.8).
+        "AllowFileSelectionDialogs": false,
         "ExternalProtocolDialogShowAlwaysOpenCheckbox": false,
         "AutoLaunchProtocolsFromOrigins": [],
         "MetricsReportingEnabled": false,
@@ -1371,9 +1373,10 @@ about:blank"
         assert_eq!(p["RestoreOnStartup"], 1);
         assert_eq!(p["AudioCaptureAllowed"], false);
         assert_eq!(p["VideoCaptureAllowed"], false);
-        // The file dialogs stay on until task 23 decides (§18.8); the file
-        // system guards and the external protocol prompts are shut.
-        assert_eq!(p["AllowFileSelectionDialogs"], true);
+        // Chrome's own file dialogs, the file system guards and the
+        // external protocol prompts are shut (the package intercepts file
+        // choosers, §18.8).
+        assert_eq!(p["AllowFileSelectionDialogs"], false);
         assert_eq!(p["DefaultFileSystemReadGuardSetting"], 2);
         assert_eq!(p["DefaultFileSystemWriteGuardSetting"], 2);
         assert_eq!(p["ExternalProtocolDialogShowAlwaysOpenCheckbox"], false);

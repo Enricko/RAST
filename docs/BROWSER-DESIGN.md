@@ -761,7 +761,7 @@ Chrome runs in kiosk mode; the RAST window draws the tabs and address bar.
 | --- | --- |
 | Tabs | `Target.createTarget`, `closeTarget`, `activateTarget`; popups and new windows (`targetCreated` with an `openerId`) become tabs; ≤ 10 tabs |
 | Navigation | `Page.navigate`, `Page.reload`, `Page.stopLoading`, `Page.getNavigationHistory` + `navigateToHistoryEntry`; titles from the history (in 706fbc1 `targetInfoChanged` missed them) |
-| Downloads | `Browser.setDownloadBehavior` (`allowAndName`) into a per-session folder; on `Browser.downloadProgress` done, the package server copies the file into Home → Downloads through the host API (quota, File Station events) with 706fbc1's checks (`O_NOFOLLOW`, one link, owned by the session's user), then deletes it |
+| Downloads | `Browser.setDownloadBehavior` (`default`, events on): Chrome saves into the per-session folder (`DownloadDirectory`) with `DownloadRestrictions` and Safe Browsing applied (`allowAndName` would skip both, checked on Chrome 158); on `Browser.downloadProgress` completed, the package server takes the file named by `filePath`, only right in that folder, copies it into Home → Downloads through the host API (quota, File Station events) with 706fbc1's checks (`O_NOFOLLOW`, one link, owned by the session's user), then deletes it |
 | Uploads | `Page.setInterceptFileChooserDialog` → `fileChooserOpened` → the window's File Station picker → bytes from the host API into a read-only per-session folder → `DOM.setFileInputFiles` |
 | Page dialogs | `Page.javascriptDialogOpening` → a dialog inside the window → `Page.handleJavaScriptDialog` |
 | Permissions | Camera, microphone, location and notifications start denied (`Browser.setPermission`); a prompt in the window grants per site (after the MVP) |
@@ -882,7 +882,7 @@ Phase 5 ticks these before `rast-web` is marked deprecated.
 | Screen size | Fixed 1920×1080 | Resize Xvfb (RandR) to the window and its pixel ratio | 4 |
 | Session launcher details | — | A stable uid per account (so the profile keeps its owner), the netns uplink (pasta, or veth + nftables on the host), socket ownership between units. pasta runs with `--no-map-gw` (by default it maps the gateway address to the host's loopback, around the deny list), and the netns also denies its gateway address | 3 |
 | Chromium deb sandbox | Chrome uses the `chrome` AppArmor profile | Confirm a Chromium deb's profile allows user namespaces, or that its setuid sandbox is present | 4 |
-| Uploads under policy | The spike sets `AllowFileSelectionDialogs: false` | Check that `Page.setInterceptFileChooserDialog` still fires with it | 4 |
+| Uploads under policy | Done (task 23, Chrome 158): `Page.setInterceptFileChooserDialog` fires with `AllowFileSelectionDialogs: false`, in the page and in frames of other sites (auto-attached); it needs `Page.enable` on each session, and holds across cross-site navigations | The policy is off; the package intercepts every chooser | 4 |
 | Chrome updated under a running session | — | Confirm new tabs keep working after an apt upgrade; otherwise restart at once with tabs restored | 4 |
 | Google sign-in, Gmail, YouTube with sound | pending | Optional check in phase 0; phase 4's done-when | 0, 4 |
 | P1–P3 runs | Done 2026-12-05 from the maintainer's Mac: P1 home Wi-Fi, P2 and P2b phone hotspot, P3 Cloudflare Tunnel + Access (§2.5). TURN rows not run (no key) | TURN over UDP and TLS 443 once a key exists | 4 |
@@ -4708,7 +4708,7 @@ numbers and checked locales only.
 | `DefaultNotificationsSetting`, `DefaultGeolocationSetting`, `DefaultSensorsSetting`, `DefaultSerialGuardSetting`, `DefaultWebUsbGuardSetting`, `DefaultWebHidGuardSetting`, `DefaultWebBluetoothGuardSetting`, `DefaultFileSystemReadGuardSetting`, `DefaultFileSystemWriteGuardSetting` | 2 | §8: denied until the window asks per site (after the MVP) |
 | `DefaultClipboardSetting` | 2 | §7: `navigator.clipboard` reads, and writes without the person's click or key, are refused; no site can be granted more, and a grant already in the profile is overridden (checked on Chrome 158). Copy and paste by keys and menus still work. The package bridges X's clipboard to the person's device, so one granted site could otherwise read the person's last paste or replace their device's clipboard at any time |
 | `AudioCaptureAllowed`, `VideoCaptureAllowed` | false | the server has no microphone or camera for the person |
-| `AllowFileSelectionDialogs` | true, with every chooser intercepted over CDP | §14: the spike's `false` may stop `fileChooserOpened`; task 23 confirms. Until then a dialog that is not intercepted lists the unit's own file system (the sensitive paths are inaccessible to it, see §18.7); task 23 checks the interception and decides whether to turn the policy off |
+| `AllowFileSelectionDialogs` | false, with every chooser intercepted over CDP | Chrome opens no file dialog of its own (it would list the unit's file system). Task 23 checked on Chrome 158 that `Page.fileChooserOpened` still fires with the policy off, in the page and in frames of other sites; a chooser the package misses opens nothing |
 | `ExternalProtocolDialogShowAlwaysOpenCheckbox` | false | no "always open" choice for external protocols |
 | `AutoLaunchProtocolsFromOrigins` | `[]` | no origin launches an external program by itself |
 | `MetricsReportingEnabled`, `BackgroundModeEnabled`, `DefaultBrowserSettingEnabled` | false | — |
@@ -4809,13 +4809,18 @@ refused. What the build added to this section:
   the stream program for both transports: it sends a CDP-bound event to the
   server and waits for its acknowledgement before the next XTest event, so a
   committed word arrives before the Enter typed after it.
-- *Downloads.* `Browser.setDownloadBehavior` (`allowAndName`) into
-  `downloadsInBrowser`. On `downloadWillBegin` with a size over 4 GiB or the
-  account's free quota: `Browser.cancelDownload`. On completion: open the
-  file in `downloads/` with `O_NOFOLLOW`, require a regular file with one
-  link owned by `peers.browserUid`, move it into Home → Downloads with the
-  chunked upload, record `browser.download`, delete it. The window shows
-  progress and "Show in File Station".
+- *Downloads.* `Browser.setDownloadBehavior` (`default`, events on): Chrome
+  handles each download itself into `downloadsInBrowser` (the policy's
+  `DownloadDirectory`), so `DownloadRestrictions` and Safe Browsing apply.
+  `allow` and `allowAndName` skip both: on Chrome 158 `DownloadRestrictions`
+  3 still let a download complete under `allowAndName`, and cancelled it
+  under `default`. Over 4 GiB: `Browser.cancelDownload`. On completion:
+  take the name out of `filePath` only when its folder is
+  `downloadsInBrowser` and it is a plain name, open that file in
+  `downloads/` with `O_NOFOLLOW`, require a regular file with one link owned
+  by `peers.browserUid`, move it into Home → Downloads with the chunked
+  upload, record `browser.download`, delete it. The window shows progress
+  and "Show in File Station".
 - *Uploads.* `Page.setInterceptFileChooserDialog`; on `fileChooserOpened`
   the window asks "This device" or "RAST files" (`ui.pickFiles`). Bytes from
   the device travel over the WebSocket in 512 KiB pieces; RAST files come
