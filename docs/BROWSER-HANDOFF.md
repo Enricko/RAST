@@ -14,6 +14,7 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 | Repo | Branch | Isi | PR |
 | --- | --- | --- | --- |
 | RAST | `fix/session-file-dialogs` | Kebijakan Chrome `AllowFileSelectionDialogs: false` dan dokumen ini | [#25](https://github.com/Enricko/RAST/pull/25), menunggu persetujuan merge |
+| RAST | `fix/lettre-advisories` | lettre 0.11.26 untuk lima advisory 2026-12-09 (termasuk injeksi perintah SMTP) yang membuat `cargo audit` gagal di semua branch | [#26](https://github.com/Enricko/RAST/pull/26); merge sebelum #25, lalu update branch #25 |
 | RAST | `test/session-netns` | `scripts/test-session-netns.sh`, pemeriksaan khusus root untuk sesi yang sedang berjalan (task 6) | dibuka bersama PR paket (task 27) |
 | rast-packages | `feat/rast-browser` | Paket `apps/rast-browser`, task 15–23 | dibuka di task 27 |
 
@@ -61,9 +62,9 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 ## Langkah berikutnya
 
 1. Review task 23: selesai, APPROVE.
-2. PR RAST #25: sudah dibuka.
+2. PR RAST #25: sudah dibuka. Cek "Secrets and dependency audit" baru lulus setelah #26 (lettre) di-merge dan branch #25 di-update dari `main`.
 3. Dengan persetujuan pemilik:
-   - merge PR tersebut dan deploy (`deploy-build.sh`);
+   - merge #26 lalu #25, kemudian deploy (`deploy-build.sh`);
    - restart helper, agar kebijakan baru tertulis;
    - pasang preview.12: `install-preview.sh <archive build12> 0.1.0-preview.12 899b5e9`.
 4. Pemilik menjalankan uji penerimaan task 23.
