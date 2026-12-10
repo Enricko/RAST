@@ -172,6 +172,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Browser sessions: Chrome opens no file dialog of its own.** The
+  session's managed policy sets `AllowFileSelectionDialogs` to false. The
+  RAST Browser package intercepts every file chooser over DevTools (its
+  task 23: the person picks from the device or from their RAST files), and
+  on Chrome 158 the interception still works with the policy off, in frames
+  of other sites too. A chooser the package misses now opens nothing, where
+  it showed the browser unit's file system before.
 - **Browser sessions: pages cannot read the clipboard.** The session's
   managed Chrome policy sets `DefaultClipboardSetting` to 2:
   `navigator.clipboard` reads, and writes without the person's click or key,
