@@ -13,7 +13,7 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 
 | Repo | Branch | Isi | PR |
 | --- | --- | --- | --- |
-| RAST | `fix/session-file-dialogs` | Kebijakan Chrome `AllowFileSelectionDialogs: false` dan dokumen ini | dibuka setelah review task 23 |
+| RAST | `fix/session-file-dialogs` | Kebijakan Chrome `AllowFileSelectionDialogs: false` dan dokumen ini | [#25](https://github.com/Enricko/RAST/pull/25), menunggu persetujuan merge |
 | RAST | `test/session-netns` | `scripts/test-session-netns.sh`, pemeriksaan khusus root untuk sesi yang sedang berjalan (task 6) | dibuka bersama PR paket (task 27) |
 | rast-packages | `feat/rast-browser` | Paket `apps/rast-browser`, task 15–23 | dibuka di task 27 |
 
@@ -25,7 +25,7 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 | 20: WebRTC (R) | selesai | `af52b62`, perbaikan `09e2097` |
 | 21: suara | selesai | `d1bd3e6` |
 | 22: clipboard dua arah | selesai, terpasang di produksi | `6d48eeb`; RAST `82c620f` (#24) |
-| 23: download dan upload | kode dan tes selesai; review keamanan, lihat di bawah | `bd29457` dan seterusnya |
+| 23: download dan upload | selesai, review keamanan APPROVE (2026-12-10); menunggu pemasangan dan uji penerimaan | `bd29457`, `899b5e9` |
 | 24: fallback, sambung ulang, ukuran layar | belum | — |
 | 25: review keamanan gate B | belum | — |
 | 26: dokumentasi paket | belum | — |
@@ -40,6 +40,11 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 - **Tes:**
   - Server 115, stream 79, jendela 35, dan tes kebijakan RAST semuanya lulus.
   - `files_with_chrome` (Chrome 158 headless, dijalankan manual) juga lulus. Pemilih file tertangkap dengan `accept` + `multiple`, file dari perangkat sampai ke input, dan download pindah dengan isi yang sama persis.
+- **Review keamanan:** APPROVE setelah dua perbaikan di `899b5e9`.
+  - Download sekarang lewat penanganan Chrome sendiri (`Browser.setDownloadBehavior` `default`), sehingga `DownloadRestrictions` dan Safe Browsing berlaku. `allowAndName` melewati keduanya; reviewer membuktikannya di Chrome 158.
+  - File yang selesai hanya diambil bila `filePath` berada tepat di folder unduhan sesi.
+  - Upload hanya diterima dari jendela yang sedang menampilkan halaman (tidak dijeda).
+  - Saran yang belum dikerjakan, tidak memblokir: satu konstanta bersama di RAST untuk `/run/session/downloads` (`DownloadDirectory` di `src/sessions/chrome.rs` dan `downloadsInBrowser` di `src/sessions/service.rs`). Kalau keduanya berbeda, download gagal secara aman.
 - **Uji penerimaan oleh pemilik setelah preview.12 terpasang:**
   - download PDF dan file 200 MB;
   - lampiran Gmail dari perangkat dan dari RAST files.
@@ -48,19 +53,19 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 
 - **RAST:** `82c620f` (#24), di-deploy 2026-12-09 02:41 UTC (backup `rast-20261209-024116`). Helper `rast-terminal` sudah di-restart dan melaporkan `session: 1`.
 - **Paket:** `rast-browser 0.1.0-preview.11` (paket `6d48eeb`), di `/var/lib/rast/packages/runtimes/rast-browser/current`.
-- **preview.12:** sudah di-build tetapi belum dipasang, di `~/.cache/rast-tmp/rast-browser-preview/build12/`.
+- **preview.12:** sudah di-build dari paket `899b5e9` tetapi belum dipasang, di `~/.cache/rast-tmp/rast-browser-preview/build12/rast-browser-0.1.0-linux-x86_64.tar.gz`. `install-preview.sh` sudah diuji kering pada database tiruan (skema produksi, tanpa data).
 - **Masalah yang ditunda pemilik:**
   - Lag lewat R: saat ada packet loss, AIMD menurunkan bitrate sampai 0,5 Mbit/s, dan server memakai Wi-Fi.
   - Grant `sessions` untuk akun non-admin belum diberikan sampai task 23 selesai.
 
 ## Langkah berikutnya
 
-1. Selesaikan temuan review task 23, jalankan ulang tes, lalu commit.
-2. Buka PR RAST dari `fix/session-file-dialogs`.
+1. Review task 23: selesai, APPROVE.
+2. PR RAST #25: sudah dibuka.
 3. Dengan persetujuan pemilik:
    - merge PR tersebut dan deploy (`deploy-build.sh`);
    - restart helper, agar kebijakan baru tertulis;
-   - pasang preview.12.
+   - pasang preview.12: `install-preview.sh <archive build12> 0.1.0-preview.12 899b5e9`.
 4. Pemilik menjalankan uji penerimaan task 23.
 5. **Task 24:**
    - WebSocket yang putus tersambung lagi dalam 2 detik, dengan keyframe;
