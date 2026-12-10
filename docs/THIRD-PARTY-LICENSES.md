@@ -147,7 +147,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `ed25519` | 3.0.0 | Apache-2.0 OR MIT | <https://github.com/RustCrypto/signatures> |
 | `ed25519-dalek` | 3.0.0 | BSD-3-Clause | <https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek> |
 | `either` | 1.19.0 | MIT OR Apache-2.0 | <https://github.com/rayon-rs/either> |
-| `email-encoding` | 0.4.3 | MIT OR Apache-2.0 | <https://github.com/lettre/email-encoding> |
+| `email-encoding` | 0.4.4 | MIT OR Apache-2.0 | <https://github.com/lettre/email-encoding> |
 | `email_address` | 0.2.10 | MIT OR Apache-2.0 | <https://github.com/johnstonskj/rust-email_address.git> |
 | `encodify` | 1.0.3 | Apache-2.0 OR MIT | <https://github.com/stalwartlabs/encodify> |
 | `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | <https://github.com/hsivonen/encoding_rs> |
@@ -232,7 +232,7 @@ The web interface embedded in the binary bundles these frontend libraries (loade
 | `kqueue` | 1.2.1 | MIT | <https://crates.io/crates/kqueue/1.2.1> |
 | `kqueue-sys` | 1.1.2 | MIT | <https://crates.io/crates/kqueue-sys/1.1.2> |
 | `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | <https://github.com/rust-lang-nursery/lazy-static.rs> |
-| `lettre` | 0.11.24 | MIT | <https://github.com/lettre/lettre> |
+| `lettre` | 0.11.26 | MIT | <https://github.com/lettre/lettre> |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | <https://github.com/rust-lang/libc> |
 | `libm` | 0.2.16 | MIT | <https://github.com/rust-lang/compiler-builtins> |
 | `libsqlite3-sys` | 0.37.0 | MIT | <https://github.com/rusqlite/rusqlite> |
