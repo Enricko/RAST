@@ -68,9 +68,9 @@ Merge ke `main` tidak menerbitkan apa pun. Workflow paket hanya membuat release 
 | 21: suara | selesai |
 | 22: clipboard dua arah | selesai, terpasang di produksi (preview.11) |
 | 23: download dan upload | selesai, review keamanan APPROVE; menunggu pemasangan dan uji penerimaan |
-| 24: sambung ulang, ambang W, ukuran layar | kode dan tes selesai di branch `feat/rast-browser-task24` (rast-packages), review keamanan APPROVE; menunggu PR, preview, dan uji penerimaan |
-| 25: review keamanan gate B | belum |
-| 26: dokumentasi paket | belum |
+| 24: sambung ulang, ambang W, ukuran layar | selesai di rast-packages PR #8, review keamanan APPROVE, CI lulus; menunggu merge, preview, dan uji penerimaan |
+| 25: review keamanan gate B | APPROVE (2026-12-11), tanpa temuan high/medium; dua temuan low sudah diperbaiki di PR #8 |
+| 26: dokumentasi paket | selesai di PR #8 (`README.md`, `PROTOCOL.md`, `CHANGELOG.md`) |
 | 27: preview di produksi, uji langsung, rilis | belum |
 
 ### Task 23
@@ -113,8 +113,8 @@ Merge ke `main` tidak menerbitkan apa pun. Workflow paket hanya membuat release 
    - Uji penerimaan di server: putuskan Tunnel atau jaringan Mac sebentar, halaman tampil lagi ≤ 2 s; ubah ukuran jendela lalu "Fit to window", tab kembali.
 
    Sudah dicek 2026-12-10: Xvfb 21.1.22 (Ubuntu 26.04) tidak bisa mengubah ukuran di tempat. RandR hanya punya satu mode, `--newmode`/`--addmode` tidak tersimpan, dan `RRSetCrtcConfig` menolak ukuran lain. Jadi "Fit to window" mengakhiri sesi lalu memulainya lagi dengan `width`/`height` jendela (`POST /v1/sessions` sudah menerimanya, maksimal 3840 × 2160 dan ukuran lease). Tab dipulihkan oleh `RestoreOnStartup` 1. Perubahan ini cukup di paket, RAST tidak perlu diubah.
-4. **Task 25:** review keamanan gate B atas seluruh paket, dengan bekal §18.14.
-5. **Task 26:** dokumentasi paket (`README.md`, `CHANGELOG.md`, `PROTOCOL.md`).
+4. **Task 25 (selesai):** gate B APPROVE. `install-preview.sh` kini membongkar paket sebagai pengguna `rast`, dan rilis manual workflow hanya dari `main`.
+5. **Task 26 (selesai):** `README.md`, `PROTOCOL.md`, dan `CHANGELOG.md` paket diperbarui.
 6. **Task 27:**
    - preview di produksi dan uji langsung (§18.12 langkah 5–8, §18.13);
    - tag `rast-browser-v0.1.0` dan terbitkan di katalog, hanya dengan persetujuan pemilik.
