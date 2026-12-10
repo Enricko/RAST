@@ -9,6 +9,42 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.12.1] - 2026-12-10
+
+RAST now shares the server's video hardware with app packages: Control
+Panel → Hardware lists GPUs and encoders, installs the software they need on
+any distribution and lets administrators choose which apps use them;
+Resource Monitor shows live GPU metrics; package servers run under users of
+their own; and app packages can start sandboxed browser sessions (host API 12
+and 13). RAST is now licensed AGPL-3.0-only. Database schema v33 → v34.
+
+### Highlights
+
+- **Control Panel → Hardware**: GPUs and video encoders with a grant per
+  app, a Rescan, and Install rows for missing drivers and codecs (apt, dnf,
+  zypper or pacman).
+- **Live GPU metrics** in Resource Monitor: load, video engine load,
+  video memory, temperature, power and clock per GPU; a sleeping GPU stays
+  asleep.
+- **Package servers under their own users** (`rast-app-<app id>`), each in a
+  unit of its own with its own journal.
+- **Browser sessions for app packages** (host API 13): each account gets a
+  browser with its own user, profile and network namespace that reaches the
+  public internet only. App packages that use them arrive in later releases.
+- **Control Panel pages with tabs and sections**, as on the Network page.
+- **Security**: lettre 0.11.26 for five SMTP advisories.
+
 ### Added
 
 - **Browser sessions: host API 13, the session launcher and network
@@ -246,16 +282,22 @@ this file by `scripts/changelog-section.sh`.
   reports `env` with its requirements (`no_env` when it is missing; RAST
   shows it under media).
 
-### Planned
+### Security
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- **lettre 0.11.26** for RUSTSEC-2026-0665 to RUSTSEC-2026-0669 (published
+  2026-12-09): five advisories about SMTP command and mail header injection
+  in the mail library behind Mail Service and notification email.
+
+### Upgrade notes
+
+- The database moves from schema v33 to v34 (app grants) on the first start;
+  `rast update` takes a backup first, as always.
+- After updating, run `sudo rast terminal enable` once. It rewrites the root
+  helper's unit (`LimitNOFILE=65536`), reloads systemd and restarts the
+  helper, which starts the package servers under their own users and writes
+  the browser sessions' Chrome policy. Open Terminal shells end with the
+  restart. Until then the package servers stay stopped and App Center tells
+  administrators what to do.
 
 ## [0.12.0] - 2026-12-03
 
