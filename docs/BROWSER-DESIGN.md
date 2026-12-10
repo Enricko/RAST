@@ -761,7 +761,7 @@ Chrome runs in kiosk mode; the RAST window draws the tabs and address bar.
 | --- | --- |
 | Tabs | `Target.createTarget`, `closeTarget`, `activateTarget`; popups and new windows (`targetCreated` with an `openerId`) become tabs; ≤ 10 tabs |
 | Navigation | `Page.navigate`, `Page.reload`, `Page.stopLoading`, `Page.getNavigationHistory` + `navigateToHistoryEntry`; titles from the history (in 706fbc1 `targetInfoChanged` missed them) |
-| Downloads | `Browser.setDownloadBehavior` (`allowAndName`) into a per-session folder; on `Browser.downloadProgress` done, the package server copies the file into Home → Downloads through the host API (quota, File Station events) with 706fbc1's checks (`O_NOFOLLOW`, one link, owned by the session's user), then deletes it |
+| Downloads | `Browser.setDownloadBehavior` (`default`, events on): Chrome saves into the per-session folder (`DownloadDirectory`) with `DownloadRestrictions` and Safe Browsing applied (`allowAndName` would skip both, checked on Chrome 158); on `Browser.downloadProgress` completed, the package server takes the file named by `filePath`, only right in that folder, copies it into Home → Downloads through the host API (quota, File Station events) with 706fbc1's checks (`O_NOFOLLOW`, one link, owned by the session's user), then deletes it |
 | Uploads | `Page.setInterceptFileChooserDialog` → `fileChooserOpened` → the window's File Station picker → bytes from the host API into a read-only per-session folder → `DOM.setFileInputFiles` |
 | Page dialogs | `Page.javascriptDialogOpening` → a dialog inside the window → `Page.handleJavaScriptDialog` |
 | Permissions | Camera, microphone, location and notifications start denied (`Browser.setPermission`); a prompt in the window grants per site (after the MVP) |
@@ -4809,13 +4809,18 @@ refused. What the build added to this section:
   the stream program for both transports: it sends a CDP-bound event to the
   server and waits for its acknowledgement before the next XTest event, so a
   committed word arrives before the Enter typed after it.
-- *Downloads.* `Browser.setDownloadBehavior` (`allowAndName`) into
-  `downloadsInBrowser`. On `downloadWillBegin` with a size over 4 GiB or the
-  account's free quota: `Browser.cancelDownload`. On completion: open the
-  file in `downloads/` with `O_NOFOLLOW`, require a regular file with one
-  link owned by `peers.browserUid`, move it into Home → Downloads with the
-  chunked upload, record `browser.download`, delete it. The window shows
-  progress and "Show in File Station".
+- *Downloads.* `Browser.setDownloadBehavior` (`default`, events on): Chrome
+  handles each download itself into `downloadsInBrowser` (the policy's
+  `DownloadDirectory`), so `DownloadRestrictions` and Safe Browsing apply.
+  `allow` and `allowAndName` skip both: on Chrome 158 `DownloadRestrictions`
+  3 still let a download complete under `allowAndName`, and cancelled it
+  under `default`. Over 4 GiB: `Browser.cancelDownload`. On completion:
+  take the name out of `filePath` only when its folder is
+  `downloadsInBrowser` and it is a plain name, open that file in
+  `downloads/` with `O_NOFOLLOW`, require a regular file with one link owned
+  by `peers.browserUid`, move it into Home → Downloads with the chunked
+  upload, record `browser.download`, delete it. The window shows progress
+  and "Show in File Station".
 - *Uploads.* `Page.setInterceptFileChooserDialog`; on `fileChooserOpened`
   the window asks "This device" or "RAST files" (`ui.pickFiles`). Bytes from
   the device travel over the WebSocket in 512 KiB pieces; RAST files come

@@ -65,7 +65,9 @@ Dokumen ini mencatat posisi pekerjaan saat ini. Dengan dokumen ini, sesi baru di
 5. **Task 24:**
    - WebSocket yang putus tersambung lagi dalam 2 detik, dengan keyframe;
    - ambang W mengikuti jitter;
-   - layar mengikuti ukuran jendela: RandR di Xvfb jika bisa, jika tidak letterbox ditambah "Fit to window" yang me-restart Chrome dengan tab dipulihkan.
+   - layar mengikuti ukuran jendela lewat letterbox ditambah "Fit to window".
+
+   Sudah dicek 2026-12-10: Xvfb 21.1.22 (Ubuntu 26.04) tidak bisa mengubah ukuran di tempat. RandR hanya punya satu mode, `--newmode`/`--addmode` tidak tersimpan, dan `RRSetCrtcConfig` menolak ukuran lain. Jadi "Fit to window" mengakhiri sesi lalu memulainya lagi dengan `width`/`height` jendela (`POST /v1/sessions` sudah menerimanya, maksimal 3840 × 2160 dan ukuran lease). Tab dipulihkan oleh `RestoreOnStartup` 1. Perubahan ini cukup di paket, RAST tidak perlu diubah.
 6. **Task 25:** review keamanan gate B oleh agen security-reviewer, dengan bekal §18.14.
 7. **Task 26:** dokumentasi paket (`README.md`, `CHANGELOG.md`, `PROTOCOL.md`).
 8. **Task 27:**
