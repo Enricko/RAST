@@ -55,6 +55,16 @@ pub struct SamplePoint {
     pub unavailable: bool,
 }
 
+/// Averages over the last stretch of samples ([`SampleHistory::average_since`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Average {
+    pub cpu_percent: f64,
+    pub mem_used: u64,
+    /// The newest sample's total memory.
+    pub mem_total: u64,
+    pub samples: usize,
+}
+
 /// Bounded FIFO of samples.
 #[derive(Debug)]
 pub struct SampleHistory {
@@ -98,6 +108,32 @@ impl SampleHistory {
         let count = count.clamp(1, self.capacity);
         let skip = self.points.len().saturating_sub(count);
         self.points.iter().skip(skip).collect()
+    }
+
+    /// Averages of the usable samples taken at or after `since_ts` (ms):
+    /// what alerts compare with their thresholds, so one quiet sample does
+    /// not hide a busy half-minute.
+    pub fn average_since(&self, since_ts: i64) -> Option<Average> {
+        let mut cpu = 0.0_f64;
+        let mut mem: u128 = 0;
+        let mut mem_total = 0_u64;
+        let mut samples = 0_usize;
+        for point in self
+            .points
+            .iter()
+            .filter(|p| p.ts >= since_ts && !p.unavailable)
+        {
+            cpu += f64::from(point.cpu_percent);
+            mem += u128::from(point.mem_used);
+            mem_total = point.mem_total;
+            samples += 1;
+        }
+        (samples > 0).then(|| Average {
+            cpu_percent: cpu / samples as f64,
+            mem_used: (mem / samples as u128) as u64,
+            mem_total,
+            samples,
+        })
     }
 
     pub fn cpu_series(&self, points: usize) -> Vec<Value> {
@@ -226,6 +262,13 @@ impl Monitor {
     /// Latest snapshot, if the sampler has produced one.
     pub fn latest(&self) -> Option<Value> {
         self.lock().latest.clone()
+    }
+
+    /// Averages of the samples taken within `window` (`None` before the
+    /// first usable sample).
+    pub fn recent_average(&self, window: Duration) -> Option<Average> {
+        let since = now_ms().saturating_sub(i64::try_from(window.as_millis()).unwrap_or(i64::MAX));
+        self.lock().history.average_since(since)
     }
 
     /// Container samples from the latest snapshot (empty when Docker is
@@ -920,6 +963,25 @@ mod tests {
         single.push(point(2));
         assert_eq!(single.len(), 1);
         assert_eq!(single.last().unwrap().ts, 2);
+    }
+
+    #[test]
+    fn averages_cover_the_window_and_skip_unusable_samples() {
+        let mut history = SampleHistory::new(10);
+        assert_eq!(history.average_since(0), None);
+        for ts in 1..=4 {
+            history.push(point(ts * 10));
+        }
+        let mut broken = point(50);
+        broken.unavailable = true;
+        history.push(broken);
+        // ts 30 and 40: CPU 30 and 40, memory 300 and 400.
+        let average = history.average_since(30).unwrap();
+        assert_eq!(average.samples, 2);
+        assert_eq!(average.cpu_percent, 35.0);
+        assert_eq!(average.mem_used, 350);
+        assert_eq!(average.mem_total, 1000);
+        assert_eq!(history.average_since(41), None);
     }
 
     #[test]

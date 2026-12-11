@@ -710,6 +710,26 @@ Live updates: `GET /api/events` (SSE). Events: `monitor` (every interval),
 `job.queued|start|progress|done|failed|cancelled`, `notice`.
 Each event has `event: <kind>`, `data: {...}`; include `id` for `Last-Event-ID`.
 
+## Alerts (admin; Control Panel → Alerts)
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/alerts` | `{settings, active:[{key, title, severity, since, notified}], delivery:{email, webhook}, mail:{domain, sending, from}, docker, tickSecs}`; `email` and `webhook` are the last attempt `{at, ok, detail}` or `null` |
+| PUT | `/api/alerts` | the whole `settings` object (below); answers like `GET`. Audited as `alerts.update` without addresses or the webhook URL |
+| POST | `/api/alerts/test` | a `settings` object, saved or not: sends one test alert to the caller's notifications and to the email and webhook it turns on. Answers `{email, webhook}`, each `{at, ok, detail}` or `null`. Audited as `alerts.test` |
+
+`settings`: `{enabled, cpu:{enabled, percent, minutes}, memory:{…},
+disk:{…}, containers:{enabled, minutes, ignore:[name]}, cooldownMinutes,
+notifyResolved, email:{enabled, to:[address]}, webhook:{enabled, url}}`.
+`percent` is 10–99; `minutes` is 1–1440 for CPU and memory and 0–1440 for
+disks and containers; `cooldownMinutes` is 5–10080; at most 10 recipients and
+100 ignored containers. Email goes through RAST's Mail from the personal
+address of the administrator who last saved the settings. A webhook gets one
+`POST` per alert with JSON `{text, content, state, severity, key, title,
+message, server, url, at}` (`state` is `firing`, `resolved` or `test`), with
+no redirects and a 10 second timeout. Changes and alert state publish
+`alerts.changed` (Admin).
+
 ## Backup Center (admin; read-only grant sees status metadata)
 
 Archives contain the account database (password/session hashes), the server

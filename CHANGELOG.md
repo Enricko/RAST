@@ -9,6 +9,23 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Server alerts** (Control Panel → Alerts, administrators). RAST watches
+  disks, CPU, memory and Docker containers and tells every administrator when
+  a disk fills up (90 % by default), CPU or memory stays above 90 % for 5
+  minutes, or a container that was running stops, keeps restarting or turns
+  unhealthy. Each threshold, how long it must last, which containers to leave
+  alone and a cooldown are set on the page; alerts are checked every 30
+  seconds. Each alert sends one message when it starts and, optionally, one
+  when it ends. Besides the notification bell, alerts can go by **email**
+  through RAST's own Mail (from the address of the administrator who saved the
+  settings) and to a **webhook** (JSON that Slack, Mattermost and Discord show
+  as a message). **Send a test alert** tries both. New routes `GET`/`PUT
+  /api/alerts` and `POST /api/alerts/test`, a new realtime event
+  `alerts.changed`, and audit actions `alerts.update` and `alerts.test`. The
+  settings live in the settings table, so there is no schema change.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

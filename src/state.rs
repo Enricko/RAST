@@ -37,6 +37,8 @@ pub struct AppState {
     pub studio: crate::studio::StudioManager,
     /// Mail's queue, fetcher and SMTP server.
     pub mail: crate::mail::Runtime,
+    /// Server alerts: the rules' memory and how the last messages went.
+    pub alerts: crate::alerts::Runtime,
     pub started_at: i64,
     pub login_ip_limiter: Arc<RateLimiter>,
     pub login_user_limiter: Arc<RateLimiter>,
@@ -130,12 +132,15 @@ impl AppState {
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
             mail: crate::mail::Runtime::default(),
+            alerts: crate::alerts::Runtime::default(),
             desk: Arc::default(),
             hardware,
             sessions,
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);
+        // Alerts: disks, CPU, memory and containers, checked in the background.
+        crate::alerts::spawn(&state);
         Ok(state)
     }
 

@@ -10,6 +10,7 @@ import type { AppContext, AppDefinition } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
+import { renderAlertsTab } from "./alerts";
 import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
@@ -44,7 +45,7 @@ const GROUPS: NavGroup[] = [
   { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
   { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
   { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
-  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "update", "settings"] },
+  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "alerts", "update", "settings"] },
 ];
 
 interface SearchEntry {
@@ -90,6 +91,7 @@ const SEARCH: SearchEntry[] = [
   { tab: "components", words: "components health host resources database cpu memory install server" },
   { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel" },
   { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs" },
+  { tab: "alerts", words: "alerts alarm notify notification email webhook slack discord disk full cpu memory container down stopped threshold cooldown" },
   { tab: "update", words: "update upgrade version release helper whats new" },
   { tab: "settings", words: "settings preferences site name login message retention quota server" },
   { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
@@ -117,6 +119,7 @@ const TABS: TabDefinition[] = [
   { id: "hardware", label: "Hardware", icon: "gpu", adminOnly: true, render: renderHardwareTab },
   { id: "network", label: "Network", icon: "network", adminOnly: true, render: renderNetworkTab },
   { id: "security", label: "Security", icon: "shield", adminOnly: true, render: renderSecurityTab },
+  { id: "alerts", label: "Alerts", icon: "bell", adminOnly: true, render: renderAlertsTab },
   { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
   { id: "settings", label: "Settings", icon: "settings", adminOnly: true, render: renderSettingsTab },
 ];
@@ -402,6 +405,8 @@ function tabDescription(tabId: string, isAdmin: boolean): string {
       return "Sign-in protection, firewall, iptables, fail2ban, auto block and SSL certificates";
     case "hardware":
       return "Video encoders, who uses them and which apps may";
+    case "alerts":
+      return "Email and webhook alerts when a disk fills, CPU or memory stays high, or a container stops";
     case "update":
       return "RAST version and updates";
     case "settings":

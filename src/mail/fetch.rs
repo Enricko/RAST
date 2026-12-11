@@ -376,7 +376,7 @@ async fn fetch_one(state: &AppState, account: Account) {
                 folder: account.folder.clone(),
             };
             let job = Job::Take {
-                state: state.clone(),
+                state: Box::new(state.clone()),
                 account: Arc::new(account.clone()),
             };
             tokio::time::timeout(CHECK_TIMEOUT, connect(&target, job))
@@ -429,7 +429,7 @@ enum Job {
     Count,
     /// Take new messages for this account.
     Take {
-        state: AppState,
+        state: Box<AppState>,
         account: Arc<Account>,
     },
 }
