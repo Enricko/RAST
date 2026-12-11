@@ -1,0 +1,315 @@
+/* ==========================================================================
+   Start menu, laid out like the Windows start menu:
+
+     search box            (fixed)
+     recent + all apps     (scrolls on its own)
+     account | actions     (fixed footer, never scrolls out of view)
+
+   Loaded last so these rules win over the older, generic panel rules.
+   ========================================================================== */
+
+.menu-panel.start-menu {
+  left: max(12px, var(--safe-left, 0px));
+  right: auto;
+  width: min(560px, calc(100 * var(--vw) - 24px));
+  /* A fixed height, like Windows, so the menu does not jump while typing. */
+  height: min(640px, calc(100 * var(--vh) - var(--taskbar-total) - 22px));
+  max-height: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
+}
+
+/* ------------------------------------------------------------------ search */
+
+.start-menu .start-top {
+  flex: 0 0 auto;
+  padding: 18px 20px 8px;
+}
+
+.start-menu .start-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.start-menu .start-search > .icon {
+  position: absolute;
+  left: 12px;
+  width: 16px;
+  height: 16px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.start-menu .menu-search {
+  width: 100%;
+  height: 38px;
+  margin: 0;
+  padding: 0 92px 0 36px;
+  border-radius: 999px;
+  font-size: 13px;
+}
+
+.start-menu .start-hint {
+  position: absolute;
+  right: 10px;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------- scroll area */
+
+.start-menu .start-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.start-menu .menu-section-title {
+  margin: 10px 4px 6px;
+}
+
+/* All apps: icon above the name, as many columns as fit. */
+.start-menu .start-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 4px;
+}
+
+.start-menu .start-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 12px 4px 10px;
+  text-align: center;
+  height: auto;
+  min-width: 0;
+}
+
+.start-menu .start-tile .menu-app-glyph {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+}
+
+.start-menu .start-tile .menu-app-glyph .icon {
+  width: 26px;
+  height: 26px;
+}
+
+.start-menu .start-tile .menu-app-text {
+  align-items: center;
+  width: 100%;
+}
+
+.start-menu .start-tile .menu-app-name {
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.25;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* The description shows as the tile's tooltip; the tile stays compact. */
+.start-menu .start-tile .menu-app-desc {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ footer */
+
+.start-menu .start-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.start-menu .start-account {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 0 1 auto;
+  padding: 6px 10px 6px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.start-menu .start-account:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+
+.start-menu .start-account:focus-visible,
+.start-menu .start-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.start-menu .start-avatar {
+  width: 32px;
+  height: 32px;
+  font-size: 13px;
+}
+
+.start-menu .start-account-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.start-menu .start-account-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.start-menu .start-account-detail {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.start-menu .start-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.start-menu .start-action {
+  appearance: none;
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.start-menu .start-action .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.start-menu .start-action:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.start-menu .start-action-danger {
+  margin-left: 4px;
+}
+
+.start-menu .start-action-danger:hover {
+  background: var(--danger-soft);
+  border-color: transparent;
+  color: var(--danger-strong, var(--danger));
+}
+
+/* ----------------------------------------------------------- small screens */
+
+@container rast-stage (max-width: 820px) {
+  .menu-panel.start-menu {
+    left: 8px;
+    right: 8px;
+    width: auto;
+    height: auto;
+    max-height: calc(100 * var(--vh) - var(--taskbar-total) - 16px);
+    border-radius: var(--radius-lg) var(--radius-lg) 6px 6px;
+  }
+
+  .start-menu .start-top {
+    padding: 14px 14px 6px;
+  }
+
+  .start-menu .start-body {
+    padding: 2px 14px 12px;
+  }
+
+  .start-menu .start-grid {
+    grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  }
+
+  .start-menu .start-action {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+@container rast-stage (max-width: 480px) {
+  .menu-panel.start-menu {
+    max-height: calc(100 * var(--vh) - var(--taskbar-total) - 8px);
+  }
+
+  .start-menu .start-hint {
+    display: none;
+  }
+
+  .start-menu .menu-search {
+    padding-right: 12px;
+  }
+
+  .start-menu .start-grid {
+    grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  }
+
+  .start-menu .start-footer {
+    padding-left: 8px;
+    padding-right: 8px;
+    gap: 4px;
+  }
+
+  .start-menu .start-account-detail {
+    display: none;
+  }
+
+  .start-menu .start-action {
+    width: 38px;
+    height: 38px;
+  }
+
+  .start-menu .start-action-danger {
+    margin-left: 0;
+  }
+}

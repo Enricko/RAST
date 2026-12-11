@@ -40,8 +40,12 @@ settings that are yours. Server owners set RAST up with
   page or sign in from another browser and your windows come back, with
   their files, scroll position and typed text. Two tabs of the same account
   stay in step live.
-- **Applications** (the start button) lists every app your account may
-  open. Drag an app to the desktop or the taskbar to pin it. Its search box
+- **Applications** (the start button) opens the start menu: a search box
+  at the top, every app your account may open in the middle, and a footer
+  that stays in view with your account (click it for Account settings) and
+  buttons for Personalize, Display settings, Keyboard shortcuts, About RAST
+  and Sign out (the power button). Drag an app to the desktop or the
+  taskbar to pin it. The search box
   finds apps, Control Panel pages ("firewall", "2fa") and files and folders
   in your Home by name; up and down move through the results and Enter
   opens the first. A file opens File Station at its folder with the file

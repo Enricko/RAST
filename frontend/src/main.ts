@@ -12,6 +12,7 @@ import "./styles/controls.css";
 import "./styles/taskbar.css";
 import "./styles/widgets.css";
 import "./styles/responsive.css";
+import "./styles/start-menu.css";
 import { startDisplay } from "./core/display";
 import { boot } from "./shell";
 import { shareTokenFromPath } from "./apps/files/share-links";

@@ -115,6 +115,15 @@ this file by `scripts/changelog-section.sh`.
   administrator pages stay hidden from other accounts. A window opened with
   no page named now shows All settings instead of Profile.
 
+- **Start menu layout, like Windows.** The search box sits at the top, the
+  apps fill the middle as a grid of icons with their names (the description
+  shows on hover) and scroll on their own, and a footer that never scrolls
+  holds your account on the left (it opens Account settings) and
+  Personalize, Display settings, Keyboard shortcuts, About RAST and Sign out
+  on the right. Account settings and Sign out are always in view, on large
+  and small screens, however many apps the menu lists. The menu keeps one
+  height while you type, and search works as before.
+
 ### Fixed
 
 - The clock panel (click the time on the taskbar) opens again; it failed

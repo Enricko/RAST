@@ -303,42 +303,14 @@ pre {
   color: var(--text);
 }
 
-.start-menu {
-  width: 392px;
-  padding: 12px;
-}
-
 .user-menu {
   width: 292px;
   padding: 12px;
 }
 
-.start-head {
-  padding: 4px 6px 10px;
-}
 
-.start-logo {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: #fff;
-}
 
-.start-title {
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--text);
-}
 
-.start-hint {
-  font-size: 10px;
-  color: var(--text-faint);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 2px 5px;
-  background: var(--surface-2);
-}
 
 .menu-search {
   height: 32px;
@@ -1664,7 +1636,6 @@ pre.code {
     height: 26px;
   }
 
-  .start-menu,
   .user-menu {
     width: auto;
   }

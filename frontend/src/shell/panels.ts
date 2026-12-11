@@ -28,6 +28,7 @@ import {
   nextResultIndex,
   wantsFileSearch,
 } from "./start-search";
+import { START_ACTIONS, startAccount, type StartActionId } from "./start-menu-model";
 
 export interface PanelContext {
   deps: ShellDeps;
@@ -105,8 +106,8 @@ function appTile(
 ): HTMLButtonElement {
   const tile = h(
     "button",
-    { class: "menu-app", type: "button", onClick: open },
-    h("span", { class: "menu-app-glyph" }, appIconSvg(app.id, app.icon, 24)),
+    { class: "menu-app start-tile", type: "button", title: app.description, onClick: open },
+    h("span", { class: "menu-app-glyph" }, appIconSvg(app.id, app.icon, 26)),
     h(
       "span",
       { class: "menu-app-text" },
@@ -179,7 +180,7 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
     spellcheck: false,
   }) as HTMLInputElement;
   const grid = h("div", { class: "start-grid", role: "listbox", ariaLabel: "Applications" });
-  const appsTitle = h("div", { class: "menu-section-title" }, "Applications");
+  const appsTitle = h("div", { class: "menu-section-title" }, "All apps");
   const results = h("div", { class: "start-results", role: "listbox", ariaLabel: "Search results", hidden: true });
   const recentWrap = h("div", { class: "start-recent" });
   const hiddenLabel = h("div", { class: "menu-section-title", hidden: true }, "No matching applications");
@@ -375,72 +376,82 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
     }
   });
 
-  const footer = h(
-    "div",
-    { class: "start-footer" },
-    menuItem("user", "Account settings", () => {
-      onClose();
-      ctx.openAccount("profile");
-    }),
-    menuItem("wallpaper", "Personalize…", () => {
-      onClose();
-      ctx.showPersonalize();
-    }),
-    menuItem("monitor", "Display settings…", () => {
-      onClose();
-      openDisplaySettings();
-    }),
-    menuItem("grid", "Keyboard shortcuts", () => {
-      onClose();
-      ctx.showShortcuts();
-    }),
-    menuItem("info", "About RAST", () => {
-      onClose();
-      ctx.showAbout();
-    }),
-    h("div", { class: "menu-sep" }),
-    menuItem("logout", "Sign out", () => {
-      onClose();
-      ctx.requestSignOut();
-    }, { danger: true }),
+  // Windows-style layout: search on top, the apps (or the search results) in
+  // the middle, scrolling on their own, and a footer that never scrolls with
+  // the account on the left and the other actions, sign out last, on the
+  // right.
+  const runAction: Record<StartActionId, () => void> = {
+    personalize: () => ctx.showPersonalize(),
+    display: () => openDisplaySettings(),
+    shortcuts: () => ctx.showShortcuts(),
+    about: () => ctx.showAbout(),
+    signout: () => ctx.requestSignOut(),
+  };
+  const account = startAccount(store.get().user);
+  const accountButton = h(
+    "button",
+    {
+      class: "start-account",
+      type: "button",
+      title: "Account settings",
+      ariaLabel: `Account settings for ${account.name}`,
+      onClick: () => {
+        onClose();
+        ctx.openAccount("profile");
+      },
+    },
+    h("span", { class: "avatar start-avatar", ariaHidden: true }, account.initial),
+    h(
+      "span",
+      { class: "start-account-text" },
+      h("span", { class: "start-account-name" }, account.name),
+      h("span", { class: "start-account-detail" }, account.detail ? `${account.detail} · Account settings` : "Account settings"),
+    ),
   );
+  const actions = h(
+    "div",
+    { class: "start-actions", role: "group", ariaLabel: "Account and session" },
+    ...START_ACTIONS.map((action) =>
+      h(
+        "button",
+        {
+          class: `start-action${action.danger ? " start-action-danger" : ""}`,
+          type: "button",
+          title: action.label,
+          ariaLabel: action.label,
+          dataset: { action: action.id },
+          onClick: () => {
+            onClose();
+            runAction[action.id]();
+          },
+        },
+        iconSvg(action.icon, 18),
+      ),
+    ),
+  );
+  const footer = h("div", { class: "start-footer" }, accountButton, actions);
 
+  const siteName = store.get().siteName || "RAST";
+  const version = store.get().version;
   const panel = h(
     "div",
     {
       class: "menu-panel start-menu",
       role: "dialog",
-      ariaLabel: "Start menu",
+      ariaLabel: version ? `${siteName} start menu, version ${version}` : `${siteName} start menu`,
     },
     h(
       "div",
-      { class: "start-head" },
+      { class: "start-top" },
       h(
-        "div",
-        { class: "start-brand" },
-        h("span", { class: "start-logo" }, iconSvg("logo", 22)),
-        h(
-          "span",
-          { class: "start-brand-text" },
-          h("span", { class: "start-title" }, store.get().siteName || "RAST"),
-          h(
-            "span",
-            { class: "start-sub small muted" },
-            [store.get().version ? `v${store.get().version}` : null, store.get().user ? `signed in as ${store.get().user?.displayName || store.get().user?.username}` : null]
-              .filter(Boolean)
-              .join(" · "),
-          ),
-        ),
+        "label",
+        { class: "start-search" },
+        iconSvg("search", 16),
+        search,
+        h("span", { class: "start-hint", title: `Opens with ${startMenuHint().tip}` }, startMenuHint().short),
       ),
-      h("span", { class: "start-hint" }, startMenuHint().short),
     ),
-    search,
-    recentWrap,
-    appsTitle,
-    grid,
-    results,
-    hiddenLabel,
-    h("div", { class: "menu-sep" }),
+    h("div", { class: "start-body" }, recentWrap, appsTitle, grid, results, hiddenLabel),
     footer,
   );
   window.setTimeout(() => search.focus(), 20);
