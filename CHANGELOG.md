@@ -11,6 +11,20 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Every app brings its own desktop widgets, as on a phone.** File
+  Station (My Storage), Mail (Inbox), Docker (Containers) and Backup Center
+  (Backups) now have widgets next to Resource Monitor's four. Installing
+  Docker or Backup Center in App Center puts its widget on every desktop,
+  and uninstalling an app takes its widgets away. The Widgets gallery lists
+  widgets by app, each card shows its app's icon and an Open button, and a
+  desktop holds up to 12 widgets (was 4). Widgets of apps an account may not
+  open stay hidden and come back with the app. No database migration: the
+  layout keeps its saved format and old widget ids.
+- **App Center packages can offer widgets.** A package lists them in
+  `app.window.widgets` (name, title, description, `addOnInstall`) and mounts
+  them from its window module (`widgets[name].mount(ctx, sdk)`);
+  `addOnInstall` widgets appear on every desktop when the package is first
+  installed. See docs/APP-PACKAGES.md.
 - **A more detailed Resource Monitor with a new layout.** A page list on the
   left (Overview, CPU, Memory, Storage, Network, Processes, Containers, GPUs,
   Health) replaces the single long page. The Overview shows CPU, memory and

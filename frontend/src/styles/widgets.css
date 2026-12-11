@@ -408,6 +408,55 @@
   color: var(--text-dim);
 }
 
+/* The gallery lists widgets under the app that brings them. */
+.widget-catalog-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.widget-catalog-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.widget-catalog-app {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-dim);
+  text-transform: none;
+}
+
+/* A widget row that opens its app (Mail's unread count). */
+.widget-link {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.widget-link:hover .widget-strong {
+  color: var(--accent-text);
+}
+
+.widget-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .desktop-widget,
   .widget-action {

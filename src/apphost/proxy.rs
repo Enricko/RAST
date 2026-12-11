@@ -424,6 +424,7 @@ pub fn window_view(state: &AppState, app: &App, admin: bool) -> Value {
         "defaultSize": window.default_size,
         "minSize": window.min_size,
         "opens": window.opens,
+        "widgets": window.widgets,
         "web": web_page(state, app),
         "apiPrefix": app.api_prefix(),
         "server": server_view(app.status(), admin),
