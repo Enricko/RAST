@@ -330,6 +330,19 @@ export interface Job {
   error?: string | null;
 }
 
+/** How memory is split (bytes); `used + cache + free` is the total. */
+export interface MonitorMemory {
+  used: number;
+  cache: number;
+  free: number;
+  available: number;
+  /** From /proc/meminfo; null where it cannot be read. */
+  buffers: number | null;
+  cached: number | null;
+  shared: number | null;
+  dirty: number | null;
+}
+
 export interface MonitorHost {
   cpuPercent: number;
   cpuCores: number;
@@ -339,13 +352,47 @@ export interface MonitorHost {
   swapUsed: number;
   swapTotal: number;
   uptimeSecs: number;
+  /** Newer servers only. */
+  cpuModel?: string;
+  cpuMhz?: number;
+  physicalCores?: number | null;
+  cpuPerCore?: number[];
+  memory?: MonitorMemory;
+  processCount?: number;
+  os?: { name?: string | null; kernel?: string | null; arch?: string | null };
 }
 
 export interface MonitorDisk {
   mount: string;
   filesystem?: string;
+  name?: string;
   totalBytes: number;
   usedBytes: number;
+  availableBytes?: number;
+  readOnly?: boolean;
+  removable?: boolean;
+}
+
+/** One block device's I/O (`diskIo`). */
+export interface MonitorDiskIo {
+  device: string;
+  readBytesPerSec: number;
+  writeBytesPerSec: number;
+  readTotal: number;
+  writeTotal: number;
+  busyPercent: number;
+}
+
+export interface MonitorInterface {
+  name: string;
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  rxTotal: number;
+  txTotal: number;
+  rxErrors?: number;
+  txErrors?: number;
+  /** Administrators only. */
+  addresses?: string[];
 }
 
 export interface MonitorNetwork {
@@ -353,12 +400,32 @@ export interface MonitorNetwork {
   txBytesPerSec: number;
   rxTotal: number;
   txTotal: number;
+  interfaces?: MonitorInterface[];
+}
+
+export interface MonitorSensor {
+  label: string;
+  celsius: number;
+  criticalCelsius?: number | null;
+}
+
+/** A busy process (administrators only); CPU is a share of the whole machine. */
+export interface MonitorProcess {
+  pid: number;
+  name: string;
+  user?: string | null;
+  cpuPercent: number;
+  memoryBytes: number;
 }
 
 export interface ContainerMetric {
   name: string;
   cpuPercent: number;
   memoryBytes: number;
+  id?: string;
+  memoryLimitBytes?: number;
+  memoryPercent?: number;
+  pids?: number;
 }
 
 export interface ComponentHealth {
@@ -412,6 +479,13 @@ export interface MonitorSnapshot {
   containers?: ContainerMetric[];
   components?: ComponentHealth[];
   intervalSecs?: number;
+  diskIo?: MonitorDiskIo[];
+  temperatures?: MonitorSensor[];
+  processes?: MonitorProcess[];
+  /** Set for accounts that may not see the process list. */
+  processesRestricted?: boolean;
+  /** Set for accounts that may not see the container inventory. */
+  containersRestricted?: boolean;
 }
 
 export interface SessionInfo {

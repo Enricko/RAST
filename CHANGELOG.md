@@ -11,6 +11,41 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **A more detailed Resource Monitor with a new layout.** A page list on the
+  left (Overview, CPU, Memory, Storage, Network, Processes, Containers, GPUs,
+  Health) replaces the single long page. The Overview shows CPU, memory and
+  the main volume as ring gauges, network speed, a list of anything near a
+  limit, and four charts. Charts have a period switch (**1 hour**, **24
+  hours**, **7 days**, **30 days**), a scale with units, times along the
+  bottom and a tooltip with the exact values.
+  - **CPU**: use of each core, model, physical and logical cores, clock
+    speed, load, and temperature sensors (with their critical point) where
+    the hardware reports them. Saved periods also show the peak, not only the
+    average.
+  - **Memory**: a bar split into used by programs, cache and buffers, and
+    free, plus available memory, page cache, shared memory, memory waiting to
+    be written, and swap.
+  - **Storage**: every volume with its device, file system, free space and a
+    read-only mark, and read and write speed, busy time and totals for each
+    disk device.
+  - **Network**: download and upload, totals and errors for each interface
+    (loopback and container veth links are left out); administrators also see
+    each interface's addresses.
+  - **Processes** (administrators only): the busiest processes by CPU and by
+    memory, sortable, with PID and user.
+  - **Containers**: CPU, memory against its limit, and process count.
+- **30 days of saved monitor history.** RAST now keeps CPU (average and
+  peak), memory, swap, network and disk activity in the database: per minute
+  for 26 hours, per 15 minutes for 8 days and per hour for 32 days, so the
+  charts survive a restart. New migration `0036_monitor_history.sql` adds the
+  `monitor_history` table; old rows are pruned every hour.
+  - `GET /api/monitor/history` takes `range=1h|24h|7d|30d` (the default is
+    the live hour as before) and a new `metric=io` for disk activity; the
+    snapshot gains `cpuPerCore`, `cpuModel`, `cpuMhz`, `physicalCores`,
+    `memory`, `processCount`, `os`, `diskIo`, `network.interfaces`,
+    `temperatures` and `processes`. Other accounts get `processes: []` with
+    `processesRestricted: true` and no interface addresses.
+
 - **Server alerts** (Control Panel → Alerts, administrators). RAST watches
   disks, CPU, memory and Docker containers and tells every administrator when
   a disk fills up (90 % by default), CPU or memory stays above 90 % for 5

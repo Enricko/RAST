@@ -171,7 +171,15 @@ See [Terminal](TERMINAL.md) for the details.
 ## Resource Monitor, Docker, Backup Center and Activity Logs
 
 - **Resource Monitor**: live CPU, memory, swap, disks, network and
-  containers. A server with a GPU also shows one card per GPU with its load,
+  containers, with a page for each on the left. **Overview** shows the
+  whole server at a glance and lists anything close to a limit; select a
+  gauge to open its page. Chart pages switch between **1 hour**, **24
+  hours**, **7 days** and **30 days** (RAST keeps 30 days of history, so the
+  charts survive a restart); point at a chart for exact values. **CPU** shows
+  every core and temperatures where the hardware reports them, **Memory**
+  what uses it, **Storage** each volume and disk device, and **Network** each
+  interface. Administrators also get **Processes**, the busiest processes by
+  CPU and memory. A server with a GPU also shows one card per GPU with its load,
   video memory, temperature and power where the GPU reports them. A GPU that is
   asleep shows "Asleep", and an idle one "Idle"; load that starts while a GPU
   rests can take up to 30 seconds to show.
