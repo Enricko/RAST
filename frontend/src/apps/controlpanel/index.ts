@@ -1,10 +1,12 @@
 // Control Panel: profile, appearance, users, shared folders, storage, mail,
-// hardware, components, network, security (with its Certificate tab), update,
-// settings.
-// The sidebar groups the pages (Personal, File Sharing, Connectivity, System;
-// a group folds away and stays folded) under a search box that finds pages
-// and the tabs inside them ("iptables", "2fa", "dns"). Every value comes from
-// the live API and every page updates by itself.
+// hardware, components, network, security (with its Certificate tab), alerts,
+// update, settings.
+// Laid out like a NAS or desktop settings app: the sidebar has a search box
+// (it finds pages and the tabs inside them: "iptables", "2fa", "dns"), your
+// account card (Profile), All settings, and the pages under quiet group
+// labels, each with a coloured icon tile. The window opens on All settings,
+// every page as a tile by group. Every value comes from the live API and
+// every page updates by itself.
 
 import type { AppContext, AppDefinition } from "../../core/app";
 import { h } from "../../core/dom";
@@ -16,6 +18,7 @@ import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
 import { renderHardwareTab } from "./hardware";
 import { renderMailTab } from "./mail";
+import { pageTile, renderOverview } from "./overview";
 import { renderProfileTab } from "./profile";
 import { renderNetworkTab } from "./network";
 import { renderSecurityTab } from "./security";
@@ -24,21 +27,10 @@ import { renderSharesTab } from "./shares";
 import { renderStorageTab } from "./storage";
 import { renderUpdateTab } from "./update";
 import { renderUsersTab } from "./users";
-import { findPages, GROUPS, pageLabel, PAGES, type PageInfo } from "./pages";
+import { findPages, groupsFor, OVERVIEW, pageDescription, pageLabel, PAGES, type PageInfo } from "./pages";
 
 interface TabDefinition extends PageInfo {
   render: TabRenderer;
-}
-
-const FOLDED_KEY = "rast.controlpanel.folded";
-
-function foldedGroups(): Set<string> {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(FOLDED_KEY) ?? "[]") as unknown;
-    return new Set(Array.isArray(raw) ? raw.filter((id): id is string => typeof id === "string") : []);
-  } catch {
-    return new Set();
-  }
 }
 
 const RENDERERS: Record<string, TabRenderer> = {
@@ -78,8 +70,17 @@ export const controlPanelApp: AppDefinition = {
 async function mountControlPanel(ctx: AppContext): Promise<void> {
   const params = placeOf(ctx.params);
   const isAdmin = ctx.store.isAdmin();
-  const tabs = TABS.filter((tab) => !tab.adminOnly || isAdmin);
-  let active = tabs.find((tab) => tab.id === params.tab)?.id ?? "profile";
+  const groups = groupsFor(isAdmin);
+  const overview: TabDefinition = {
+    id: OVERVIEW,
+    label: "All settings",
+    icon: "grid",
+    tint: "blue",
+    adminOnly: false,
+    render: (tab) => renderOverview(tab, groups, isAdmin),
+  };
+  const tabs = [overview, ...TABS.filter((tab) => !tab.adminOnly || isAdmin)];
+  let active = tabs.find((tab) => tab.id === params.tab)?.id ?? OVERVIEW;
   let section = params.section;
   let cleanup: (() => void) | void;
   let renderToken = 0;
@@ -97,7 +98,6 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     autocomplete: "off",
     spellcheck: false,
   }) as HTMLInputElement;
-  const folded = foldedGroups();
   nav.append(h("label", { class: "cp-nav-search" }, iconSvg("search", 14), search), navList);
   if (!isAdmin) {
     nav.appendChild(
@@ -109,18 +109,26 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     );
   }
 
+  const headerIcon = h("span", { class: "cp-header-icon" });
   const headerTitle = h("h2", { class: "cp-header-title" });
   const headerDetail = h("div", { class: "cp-header-detail small muted" });
   const headerActions = h("div", { class: "cp-header-actions" });
   const content = h("div", { class: "cp-content", role: "region", ariaLabel: "Control Panel page" });
-  const header = h("header", { class: "cp-header" }, h("div", { class: "cp-header-text" }, headerTitle, headerDetail), headerActions);
+  const header = h(
+    "header",
+    { class: "cp-header" },
+    headerIcon,
+    h("div", { class: "cp-header-text" }, headerTitle, headerDetail),
+    headerActions,
+  );
   const main = h("div", { class: "cp-main" }, header, content);
   ctx.root.append(nav, main);
 
   const labelOf = (tab: TabDefinition): string => pageLabel(tab, isAdmin);
+  const tabOf = (id: string): TabDefinition | undefined => tabs.find((tab) => tab.id === id);
 
   /** The sidebar's buttons in order, for the arrow keys. */
-  const navButtons = (): HTMLButtonElement[] => [...navList.querySelectorAll<HTMLButtonElement>(".cp-nav-item")].filter((button) => !button.closest("[hidden]"));
+  const navButtons = (): HTMLButtonElement[] => [...navList.querySelectorAll<HTMLButtonElement>(".cp-nav-item")];
   const moveFocus = (event: KeyboardEvent): void => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const buttons = navButtons();
@@ -128,6 +136,11 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     if (at < 0) return;
     event.preventDefault();
     buttons[(at + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+  };
+
+  const go = (tabId: string, nextSection?: string): void => {
+    if (search.value) search.value = "";
+    void selectTab(tabId, nextSection);
   };
 
   const navButton = (tab: TabDefinition, options: { section?: string; sub?: string } = {}): HTMLElement => {
@@ -140,15 +153,10 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
         type: "button",
         // Tooltip for the narrow-window icon rail (the label stays the accessible name).
         title: options.sub ? `${label} › ${options.sub}` : label,
-        onClick: () => {
-          if (search.value) {
-            search.value = "";
-          }
-          void selectTab(tab.id, options.section);
-        },
+        onClick: () => go(tab.id, options.section),
         onKeyDown: moveFocus,
       },
-      h("span", { class: "cp-nav-icon" }, iconSvg(tab.icon, 17)),
+      pageTile(tab.icon, tab.tint),
       h(
         "span",
         { class: "cp-nav-label" },
@@ -160,11 +168,37 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     return button;
   };
 
+  /** Your account at the top of the sidebar: it opens Profile. */
+  const accountCard = (tab: TabDefinition): HTMLElement => {
+    const user = ctx.store.get().user;
+    const name = user?.displayName || user?.username || "Your account";
+    const current = tab.id === active;
+    const button = h(
+      "button",
+      {
+        class: `cp-nav-item cp-nav-account${current ? " is-active" : ""}`,
+        type: "button",
+        title: `${name}: ${labelOf(tab)}`,
+        onClick: () => go(tab.id),
+        onKeyDown: moveFocus,
+      },
+      h("span", { class: "avatar cp-nav-avatar", ariaHidden: true }, name.slice(0, 1).toUpperCase()),
+      h(
+        "span",
+        { class: "cp-nav-label cp-nav-account-text" },
+        h("span", { class: "cp-nav-account-name" }, name),
+        h("span", { class: "cp-nav-account-detail" }, "Profile, password & sign-in"),
+      ),
+    );
+    if (current) button.setAttribute("aria-current", "page");
+    return button;
+  };
+
   const renderNav = (): void => {
     const query = search.value.trim().toLowerCase();
     if (query) {
       const found = findPages(query, isAdmin).flatMap((hit) => {
-        const tab = tabs.find((candidate) => candidate.id === hit.tab);
+        const tab = tabOf(hit.tab);
         return tab ? [navButton(tab, { section: hit.section, sub: hit.sub })] : [];
       });
       navList.replaceChildren(
@@ -174,37 +208,25 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
       );
       return;
     }
-    navList.replaceChildren(
-      ...GROUPS.flatMap((group) => {
-        const items = group.tabs.map((id) => tabs.find((tab) => tab.id === id)).filter((tab): tab is TabDefinition => Boolean(tab));
-        if (!items.length) return [];
-        // The group of the page on screen stays open.
-        const closed = folded.has(group.id) && !items.some((tab) => tab.id === active);
-        const list = h("div", { class: "cp-nav-group-items", role: "group", ariaLabel: group.label }, ...items.map((tab) => navButton(tab)));
-        list.hidden = closed;
-        const head = h(
-          "button",
-          {
-            class: `cp-nav-group${closed ? " is-closed" : ""}`,
-            type: "button",
-            ariaExpanded: !closed,
-            onClick: () => {
-              if (folded.has(group.id)) folded.delete(group.id);
-              else folded.add(group.id);
-              try {
-                window.localStorage.setItem(FOLDED_KEY, JSON.stringify([...folded]));
-              } catch {
-                /* the fold lasts until the window closes */
-              }
-              renderNav();
-            },
-          },
-          h("span", { class: "cp-nav-group-label" }, group.label),
-          iconSvg("chevronDown", 13),
-        );
-        return [h("div", { class: "cp-nav-section" }, head, list)];
-      }),
-    );
+    const profile = tabOf("profile");
+    const sections = groups.map((group, index) => {
+      const items = group.pages
+        .filter((page) => page.id !== "profile")
+        .flatMap((page) => {
+          const tab = tabOf(page.id);
+          return tab ? [navButton(tab)] : [];
+        });
+      // The first group (Personal) sits under the account card with no label.
+      const first = index === 0;
+      return h(
+        "div",
+        { class: `cp-nav-section${first ? " is-first" : ""}`, role: "group", ariaLabel: group.label },
+        first ? null : h("div", { class: "cp-nav-group", ariaHidden: true }, group.label),
+        ...(first ? [navButton(overview)] : []),
+        ...items,
+      );
+    });
+    navList.replaceChildren(...(profile ? [accountCard(profile)] : []), ...sections);
   };
 
   search.addEventListener("input", () => renderNav());
@@ -223,21 +245,23 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     }
   });
 
-  const setHeader = (title: string, detail: string): void => {
+  const setHeader = (tab: TabDefinition): void => {
+    const title = labelOf(tab);
+    headerIcon.replaceChildren(pageTile(tab.icon, tab.tint, "md"));
     headerTitle.textContent = title;
-    headerDetail.textContent = detail;
-    ctx.setTitle(`Control Panel — ${title}`);
+    headerDetail.textContent = pageDescription(tab.id, isAdmin);
+    ctx.setTitle(tab.id === OVERVIEW ? "Control Panel" : `Control Panel — ${title}`);
   };
 
   async function selectTab(tabId: string, nextSection?: string): Promise<void> {
-    const tab = tabs.find((candidate) => candidate.id === tabId);
+    const tab = tabOf(tabId);
     if (!tab) return;
     const label = labelOf(tab);
     active = tab.id;
     section = nextSection;
     ctx.saveState(nextSection ? { tab: tab.id, section: nextSection } : { tab: tab.id });
     renderNav();
-    setHeader(label, tabDescription(tab.id, isAdmin));
+    setHeader(tab);
     headerActions.replaceChildren();
     content.replaceChildren();
     cleanup?.();
@@ -251,7 +275,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
         host: content,
         actions: headerActions,
         section,
-        open: (next, nextSection) => void selectTab(next, nextSection),
+        open: (next, nextSection) => go(next, nextSection),
       });
       if (token !== renderToken) {
         // A newer tab render superseded this one; discard its cleanup.
@@ -265,7 +289,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
         h(
           "div",
           { class: "error-state" },
-          h("div", { class: "error-title" }, `Could not load ${tab.label}`),
+          h("div", { class: "error-title" }, `Could not load ${label}`),
           h("div", { class: "error-detail" }, errorMessage(error)),
           h("button", { class: "btn btn-sm", type: "button", onClick: () => void selectTab(tab.id) }, "Retry"),
         ),
@@ -302,47 +326,4 @@ function placeOf(raw: unknown): { tab?: string; section?: string } {
     section = "certificate";
   }
   return { tab, section };
-}
-
-function tabDescription(tabId: string, isAdmin: boolean): string {
-  switch (tabId) {
-    case "profile":
-      return "Your account, password, appearance and active sessions";
-    case "appearance":
-      return "Theme, wallpaper, desktop layout and pinned apps";
-    case "users":
-      return isAdmin
-        ? "Accounts, groups, quotas, sign-in activity and access rules"
-        : "Your group memberships and effective application access (read-only)";
-    case "shares":
-      return isAdmin
-        ? "Shared folders and access permissions"
-        : "Shared folders available to your account (read-only)";
-    case "storage":
-      return isAdmin
-        ? "Storage locations, capacity and per-user usage"
-        : "Your storage quota and space usage (read-only)";
-    case "mail":
-      return isAdmin
-        ? "Mail domain, receiving, sending, DNS and addresses"
-        : "Your email addresses and mail service status (read-only)";
-    case "components":
-      return isAdmin
-        ? "System health, host resources and database"
-        : "System status and basic server information (read-only)";
-    case "network":
-      return "Server name, gateway, DNS, network interfaces and routes";
-    case "security":
-      return "Sign-in protection, firewall, iptables, fail2ban, auto block and SSL certificates";
-    case "hardware":
-      return "Video encoders, who uses them and which apps may";
-    case "alerts":
-      return "Email and webhook alerts when a disk fills, CPU or memory stays high, or a container stops";
-    case "update":
-      return "RAST version and updates";
-    case "settings":
-      return "Server-wide preferences and read-only configuration";
-    default:
-      return "";
-  }
 }
