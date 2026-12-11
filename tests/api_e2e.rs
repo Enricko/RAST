@@ -1859,8 +1859,8 @@ async fn migration_0004_applies_additively_and_preserves_legacy_access() {
             .expect("versions");
     assert_eq!(
         applied,
-        (1..=34).collect::<Vec<i64>>(),
-        "0004 to 0034 are the new migrations"
+        (1..=35).collect::<Vec<i64>>(),
+        "0004 to 0035 are the new migrations"
     );
     // Migration 0005 runs on the same upgrade and records rule-mapping stats.
     for (key, expected) in [
@@ -11138,4 +11138,414 @@ async fn host_api_13_reads_byte_ranges_and_keeps_whole_files() {
     // A folder or a missing file: as before.
     let (status, _, _) = read(json!({"userId": alice, "path": "/missing", "offset": 0})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Upload `body` as `dir/name` and assert it worked.
+async fn put_file(server: &TestServer, session: &Session, dir: &str, name: &str, body: &[u8]) {
+    let path = format!(
+        "/api/files/upload?dir={}&name={}",
+        urlencode(dir),
+        urlencode(name)
+    );
+    let (status, bytes) = server
+        .request_raw(
+            "POST",
+            &path,
+            body.to_vec(),
+            "application/octet-stream",
+            session.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "upload {dir}/{name}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+fn zip_names(bytes: &[u8]) -> Vec<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|i| {
+            archive
+                .by_index(i)
+                .expect("entry")
+                .name()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Folders and several items download as one zip; a zip in File Station
+/// unpacks next to itself as a background job.
+#[tokio::test]
+async fn folders_download_as_zip_and_archives_extract() {
+    let server = TestServer::start().await;
+    server.create_user("ada", USER_PASSWORD, Role::User).await;
+    let ada = server.login("ada", USER_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/Trip"})),
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    put_file(&server, &ada, "/Trip", "day1.txt", b"beach").await;
+    put_file(&server, &ada, "/Trip", "day2.txt", b"hills").await;
+    put_file(&server, &ada, "/", "notes.txt", b"pack sunscreen").await;
+
+    // One folder: named after it.
+    let (status, headers, _) = server
+        .request(
+            "HEAD",
+            "/api/files/archive?path=%2FTrip",
+            None,
+            ada.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("content-type").unwrap(), "application/zip");
+    assert!(headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Trip.zip"));
+    let (status, bytes) = server
+        .request_raw(
+            "GET",
+            "/api/files/archive?path=%2FTrip",
+            Vec::new(),
+            "application/octet-stream",
+            ada.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        zip_names(&bytes),
+        ["Trip/", "Trip/day1.txt", "Trip/day2.txt"]
+    );
+
+    // Several items at once.
+    let (status, mixed) = server
+        .request_raw(
+            "GET",
+            "/api/files/archive?path=%2FTrip&path=%2Fnotes.txt",
+            Vec::new(),
+            "application/octet-stream",
+            ada.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        zip_names(&mixed),
+        ["Trip/", "Trip/day1.txt", "Trip/day2.txt", "notes.txt"]
+    );
+
+    // Someone else's or a missing path is refused.
+    let (status, _, _) = server
+        .request(
+            "GET",
+            "/api/files/archive?path=%2Fnope",
+            None,
+            ada.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request("GET", "/api/files/archive", None, ada.headers())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Upload the zip and unpack it: one top folder keeps its name, and a
+    // clash gets a free one.
+    put_file(&server, &ada, "/", "Trip.zip", &bytes).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/extract",
+            Some(json!({"path": "/Trip.zip"})),
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = wait_for_job(&server, &ada, body["jobId"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let extracted = job["result"]["path"].as_str().unwrap().to_string();
+    assert_ne!(extracted, "/Trip");
+    let (status, copy) = server
+        .request_raw(
+            "GET",
+            &format!(
+                "/api/files/download?path={}",
+                urlencode(&format!("{extracted}/day2.txt"))
+            ),
+            Vec::new(),
+            "application/octet-stream",
+            ada.headers(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(copy, b"hills");
+
+    // Not an archive.
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/files/extract",
+            Some(json!({"path": "/notes.txt"})),
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A share link lets anyone with it read one file or folder until it
+/// expires or is deleted; a password locks it behind an unlock step.
+#[tokio::test]
+async fn share_links_open_without_an_account_and_stop_when_deleted() {
+    let server = TestServer::start().await;
+    server
+        .create_user("boss", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("ada", USER_PASSWORD, Role::User).await;
+    server.create_user("bob", USER_PASSWORD, Role::User).await;
+    let boss = server.login("boss", ADMIN_PASSWORD).await;
+    let ada = server.login("ada", USER_PASSWORD).await;
+    let bob = server.login("bob", USER_PASSWORD).await;
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/Photos"})),
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    put_file(&server, &ada, "/Photos", "cat.txt", b"meow").await;
+    put_file(&server, &ada, "/", "plan.txt", b"secret plan").await;
+
+    // A file link without a password.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/links",
+            Some(json!({"path": "/plan.txt", "expiresInHours": 24})),
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let file_url = body["link"]["url"].as_str().unwrap().to_string();
+    let file_token = file_url.trim_start_matches("/s/").to_string();
+    let file_id = body["link"]["id"].as_str().unwrap().to_string();
+    let (status, _, info) = server
+        .request(
+            "GET",
+            &format!("/api/public/links/{file_token}"),
+            None,
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["locked"], false);
+    assert_eq!(info["name"], "plan.txt");
+    assert_eq!(info["size"], 11);
+    let (status, bytes) = server
+        .request_raw(
+            "GET",
+            &format!("/api/public/links/{file_token}/download"),
+            Vec::new(),
+            "application/octet-stream",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"secret plan");
+    // A file link has nothing inside it.
+    let (status, _) = server
+        .request_raw(
+            "GET",
+            &format!("/api/public/links/{file_token}/download?path=..%2FPhotos"),
+            Vec::new(),
+            "application/octet-stream",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A folder link with a password.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/links",
+            Some(json!({"path": "/Photos", "expiresInHours": 1, "password": "Open-sesame-42"})),
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["link"]["hasPassword"], true);
+    let folder_token = body["link"]["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/s/")
+        .to_string();
+    let (_, _, info) = server
+        .request(
+            "GET",
+            &format!("/api/public/links/{folder_token}"),
+            None,
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(info, json!({"locked": true}));
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/public/links/{folder_token}/download"),
+            None,
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = server
+        .request(
+            "POST",
+            &format!("/api/public/links/{folder_token}/unlock"),
+            Some(json!({"password": "wrong"})),
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("/api/public/links/{folder_token}/unlock"),
+            Some(json!({"password": "Open-sesame-42"})),
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let grant = urlencode(body["grant"].as_str().unwrap());
+    let (status, _, info) = server
+        .request(
+            "GET",
+            &format!("/api/public/links/{folder_token}?grant={grant}"),
+            None,
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["kind"], "dir");
+    assert_eq!(info["entries"][0]["name"], "cat.txt");
+    assert_eq!(info["entries"][0]["path"], "cat.txt");
+    let (status, bytes) = server
+        .request_raw(
+            "GET",
+            &format!("/api/public/links/{folder_token}/download?path=cat.txt&grant={grant}"),
+            Vec::new(),
+            "application/octet-stream",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"meow");
+    let (status, bytes) = server
+        .request_raw(
+            "GET",
+            &format!("/api/public/links/{folder_token}/download?grant={grant}"),
+            Vec::new(),
+            "application/octet-stream",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(zip_names(&bytes), ["Photos/", "Photos/cat.txt"]);
+    // No way out of the shared folder.
+    let (status, _) = server
+        .request_raw(
+            "GET",
+            &format!("/api/public/links/{folder_token}/download?path=..%2Fplan.txt&grant={grant}"),
+            Vec::new(),
+            "application/octet-stream",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Lists: your own; an administrator can ask for everyone's.
+    let (_, _, mine) = server
+        .request("GET", "/api/links", None, ada.headers())
+        .await;
+    assert_eq!(mine["items"].as_array().unwrap().len(), 2);
+    assert!(mine["items"][0]["downloads"].as_i64().is_some());
+    let (_, _, theirs) = server
+        .request("GET", "/api/links", None, bob.headers())
+        .await;
+    assert_eq!(theirs["items"].as_array().unwrap().len(), 0);
+    let (status, _, _) = server
+        .request("GET", "/api/links?all=true", None, bob.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, all) = server
+        .request("GET", "/api/links?all=true", None, boss.headers())
+        .await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 2);
+
+    // Someone else can't delete it; its owner can, and the link stops.
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/links/{file_id}"),
+            None,
+            bob.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = server
+        .request(
+            "DELETE",
+            &format!("/api/links/{file_id}"),
+            None,
+            ada.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = server
+        .request(
+            "GET",
+            &format!("/api/public/links/{file_token}"),
+            None,
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A made-up address finds nothing.
+    let (status, _, _) = server
+        .request(
+            "GET",
+            "/api/public/links/not-a-real-token",
+            None,
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The audit log names what happened.
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_logs WHERE action LIKE 'share_link.%' ORDER BY id",
+    )
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    assert!(actions.contains(&"share_link.create".to_string()));
+    assert!(actions.contains(&"share_link.download".to_string()));
+    assert!(actions.contains(&"share_link.unlock".to_string()));
+    assert!(actions.contains(&"share_link.delete".to_string()));
 }

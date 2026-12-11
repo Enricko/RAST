@@ -46,6 +46,8 @@ import {
   type TrashPage,
   type UsageStats,
 } from "./types";
+import { archiveUrl, isExtractable } from "./share-links";
+import { openShareDialog, openShareLinksList } from "./share-dialogs";
 
 type Section = "files" | "trash";
 type ViewMode = "list" | "grid";
@@ -110,6 +112,7 @@ export class FileStation {
   private readonly uploadButton: HTMLButtonElement;
   private readonly newFolderButton: HTMLButtonElement;
   private readonly downloadButton: HTMLButtonElement;
+  private readonly linksButton: HTMLButtonElement;
   private readonly renameButton: HTMLButtonElement;
   private readonly copyButton: HTMLButtonElement;
   private readonly moveButton: HTMLButtonElement;
@@ -237,6 +240,7 @@ export class FileStation {
     // ------------------------------------------------------------- toolbar
     this.uploadButton = toolButton("Upload", "upload", () => this.fileInput.click(), "primary");
     this.newFolderButton = toolButton("New folder", "folder", () => void this.newFolder());
+    this.linksButton = toolButton("Share links", "link", () => openShareLinksList(this.ctx));
     this.downloadButton = toolButton("Download", "download", () => void this.downloadSelected());
     this.renameButton = toolButton("Rename", "rename", () => void this.renameSelected());
     this.copyButton = toolButton("Copy", "copy", () => void this.transferSelected("copy"));
@@ -246,7 +250,13 @@ export class FileStation {
     this.purgeButton = toolButton("Delete forever", "trash", () => void this.purgeSelected(), "danger");
     this.emptyBinButton = toolButton("Empty recycle bin", "trash", () => void this.emptyBin(), "danger");
 
-    this.filesGroup = h("div", { class: "fs-toolbar-group" }, this.uploadButton, this.newFolderButton);
+    this.filesGroup = h(
+      "div",
+      { class: "fs-toolbar-group" },
+      this.uploadButton,
+      this.newFolderButton,
+      this.linksButton,
+    );
     this.selectionGroup = h(
       "div",
       { class: "fs-toolbar-group" },
@@ -917,6 +927,41 @@ export class FileStation {
     this.ctx.api.download(path);
   }
 
+  /** Download files and folders as one zip (a single folder: named after it). */
+  private async downloadArchive(paths: string[]): Promise<void> {
+    const url = archiveUrl(paths);
+    try {
+      const probe = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+      if (probe.status === 403 || probe.status === 404) {
+        this.ctx.toast.warning(ACCESS_CHANGED_ITEM_MESSAGE);
+        return;
+      }
+      if (probe.status === 401) {
+        this.ctx.toast.error("Your session expired. Sign in again.");
+        return;
+      }
+      if (!probe.ok) {
+        const reason = await probe.json().catch(() => null);
+        this.ctx.toast.error(`Could not make the zip: ${reason?.message ?? `error ${probe.status}`}`);
+        return;
+      }
+    } catch {
+      // Network hiccup: still try the download itself.
+    }
+    this.ctx.api.downloadFrom(url);
+  }
+
+  /** Unpack an archive next to itself as a background job. */
+  private async extractArchive(path: string): Promise<void> {
+    try {
+      const job = await this.ctx.api.post<JobRef>("/api/files/extract", { path });
+      this.markSelfChange();
+      await this.runJob("Unzip", job.jobId);
+    } catch (error) {
+      this.ctx.toast.error(`Could not unzip: ${friendlyFileError(error)}`);
+    }
+  }
+
   private async loadUsage(): Promise<void> {
     try {
       const usage = await this.ctx.api.get<UsageStats>("/api/files/usage");
@@ -1515,6 +1560,11 @@ export class FileStation {
     const actions = h("div", { class: "fs-detail-actions" });
     if (entry.kind === "dir") {
       actions.appendChild(toolButton("Open", "folder", () => this.navigate(entry.path), "primary", undefined, true));
+      if (!this.inServer(entry.path)) {
+        actions.appendChild(
+          toolButton("Download as zip", "download", () => void this.downloadArchive([entry.path]), "ghost", undefined, true),
+        );
+      }
     } else {
       if (previewKind(entry)) {
         actions.appendChild(
@@ -1527,6 +1577,17 @@ export class FileStation {
         actions.appendChild(toolButton(`Open in ${app.name}`, "external", open, style, undefined, true));
       });
       actions.appendChild(toolButton("Download", "download", () => void this.downloadFile(entry.path), "ghost", undefined, true));
+      if (!this.inServer(entry.path) && isExtractable(entry.name)) {
+        actions.appendChild(
+          toolButton("Unzip here", "archive", () => void this.extractArchive(entry.path), "ghost", undefined, true),
+        );
+      }
+    }
+    if (!this.inServer(entry.path)) {
+      const kind = entry.kind === "dir" ? "dir" : "file";
+      actions.appendChild(
+        toolButton("Share link", "link", () => openShareDialog(this.ctx, entry.path, entry.name, kind), "ghost", undefined, true),
+      );
     }
     actions.appendChild(toolButton("Rename", "rename", () => void this.renameSelected(), "ghost", undefined, true));
     actions.appendChild(toolButton("Delete", "trash", () => void this.deleteSelected(), "danger", undefined, true));
@@ -1594,9 +1655,11 @@ export class FileStation {
   }
 
   private canDownload(): boolean {
-    if (this.selection.size !== 1) return false;
-    const entry = listingItems(this.listing).find((candidate) => this.selection.has(candidate.path));
-    return entry?.kind === "file";
+    if (this.selection.size === 0) return false;
+    const entries = listingItems(this.listing).filter((candidate) => this.selection.has(candidate.path));
+    if (entries.length === 1 && entries[0]?.kind === "file") return true;
+    // Zips are for your own and shared folders, not Server folders.
+    return entries.length > 0 && entries.every((entry) => !this.inServer(entry.path));
   }
 
   // ------------------------------------------------------------- navigation
@@ -1709,10 +1772,26 @@ export class FileStation {
           ),
       });
     }
-    if (entry.kind === "file") {
+    const server = this.inServer(entry.path);
+    const several = this.selection.size > 1 && this.selection.has(entry.path);
+    if (several && !server) {
+      items.push({ label: "Download as zip", icon: "download", onClick: () => void this.downloadSelected() });
+    } else if (entry.kind === "file") {
       items.push({ label: "Download", icon: "download", onClick: () => void this.downloadFile(entry.path) });
-      items.push("separator");
+    } else if (!server) {
+      items.push({ label: "Download as zip", icon: "download", onClick: () => void this.downloadArchive([entry.path]) });
     }
+    if (!server && !several && entry.kind === "file" && isExtractable(entry.name)) {
+      items.push({ label: "Unzip here", icon: "archive", onClick: () => void this.extractArchive(entry.path) });
+    }
+    if (!server && !several) {
+      items.push({
+        label: "Share link…",
+        icon: "link",
+        onClick: () => openShareDialog(this.ctx, entry.path, entry.name, entry.kind === "dir" ? "dir" : "file"),
+      });
+    }
+    items.push("separator");
     items.push(
       { label: "Rename…", icon: "rename", onClick: () => void this.renameSelected() },
       { label: "Copy to…", icon: "copy", onClick: () => void this.transferSelected("copy") },
@@ -1801,11 +1880,13 @@ export class FileStation {
 
   private async downloadSelected(): Promise<void> {
     if (!this.canDownload()) {
-      this.ctx.toast.warning("Select a single file to download.");
+      this.ctx.toast.warning("In Server folders, download one file at a time.");
       return;
     }
-    const entry = listingItems(this.listing).find((candidate) => this.selection.has(candidate.path));
-    if (entry) await this.downloadFile(entry.path);
+    const entries = listingItems(this.listing).filter((candidate) => this.selection.has(candidate.path));
+    const single = entries.length === 1 ? entries[0] : undefined;
+    if (single?.kind === "file") await this.downloadFile(single.path);
+    else await this.downloadArchive(entries.map((entry) => entry.path));
   }
 
   private async transferSelected(kind: "copy" | "move"): Promise<void> {

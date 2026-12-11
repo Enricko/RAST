@@ -61,6 +61,17 @@ administrator gave you or your groups.
   with**. Pictures, PDFs and text files preview in place.
 - **Copy, move and rename** with the toolbar, the right-click menu or
   drag and drop; long copies run as jobs you can follow.
+- **Download** a file, or select folders or several items and download
+  them as one **zip**. Right-click a `.zip`, `.tar`, `.tar.gz` or `.tar.xz`
+  file and choose **Unzip here** to unpack it next to itself; links inside
+  an archive are skipped.
+- **Share links**: right-click a file or folder and choose **Share link…**
+  to get an address anyone can open to download it, without an account.
+  Pick how long it works (1 hour to 90 days) and, if you like, a password.
+  **Share links** on the toolbar lists your links, how often each was
+  downloaded, and stops a link at once. A link stops by itself when it
+  expires, when the item is moved or deleted, or when your account loses
+  access to it. Server folders can't be shared or zipped.
 - **Deleted files** go to the **recycle bin** first, where you restore them
   or empty it.
 - **Quota**: File Station shows the space you use and your quota.

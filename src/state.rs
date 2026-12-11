@@ -189,6 +189,9 @@ fn spawn_maintenance(
                 if let Err(e) = crate::auth::totp::cleanup_expired(&db).await {
                     tracing::warn!(error = %e, "2FA challenge cleanup failed");
                 }
+                if let Err(e) = crate::storage::links::sweep_expired(&db).await {
+                    tracing::warn!(error = %e, "expired share link cleanup failed");
+                }
                 let audit_days = db::get_setting(&db, "auditRetentionDays")
                     .await
                     .and_then(|v| v.parse::<i64>().ok())
