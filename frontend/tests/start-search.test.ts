@@ -46,10 +46,32 @@ test("settings search leaves administrator pages out for other accounts", () => 
   assert.equal(findPages("groups", true).find((hit) => hit.tab === "users" && !hit.section)?.page, "Users & Groups");
 });
 
-test("files are searched from two characters, up to the server's limit", () => {
+test("settings search leaves administrator tabs out of pages everyone opens", () => {
+  const sections = (query: string, isAdmin: boolean): string[] =>
+    findPages(query, isAdmin).map((hit) => `${hit.tab}/${hit.section ?? ""}`);
+  // Other accounts get their own Mail, Storage and Components views there.
+  for (const [query, place] of [
+    ["smtp relay", "mail/sending"],
+    ["incoming mail", "mail/receiving"],
+    ["mx records", "mail/dns"],
+    ["recycle bin", "storage/locations"],
+    ["usage by account", "storage/usage"],
+    ["sqlite", "components/database"],
+    ["kernel", "components/resources"],
+  ] as const) {
+    assert.ok(sections(query, true).includes(place), `${place} for administrators`);
+    assert.ok(!sections(query, false).includes(place), `${place} hidden from others`);
+  }
+  // The pages themselves still show up.
+  assert.ok(sections("smtp", false).includes("mail/"));
+  assert.ok(sections("storage", false).includes("storage/"));
+});
+
+test("files are searched from three characters, up to the server's limit", () => {
   assert.equal(wantsFileSearch(""), false);
   assert.equal(wantsFileSearch(" a "), false);
-  assert.equal(wantsFileSearch("ab"), true);
+  assert.equal(wantsFileSearch(" ab "), false);
+  assert.equal(wantsFileSearch("abc"), true);
   assert.equal(wantsFileSearch("x".repeat(128)), true);
   assert.equal(wantsFileSearch("x".repeat(129)), false);
 });

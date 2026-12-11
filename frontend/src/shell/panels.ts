@@ -186,6 +186,7 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
   installGridKeys(grid);
 
   const launch = (appId: string, params?: unknown) => {
+    cancelFiles();
     pushRecentApp(appId);
     ctx.openApp(appId, params);
     onClose();
@@ -225,14 +226,19 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
   };
 
   // Files come from the server a moment after typing stops; a newer query
-  // cancels the older request.
+  // cancels the older request. Each search walks the whole Home on the
+  // server, so the same query (say, plus a space) is not sent again.
   let fileTimer = 0;
   let fileRequest: AbortController | null = null;
+  let fileQuery: string | null = null;
+  let filesPending = false;
   const filesGroup = h("div", { class: "start-result-group", role: "group", ariaLabel: "Files" });
   const cancelFiles = () => {
     window.clearTimeout(fileTimer);
     fileRequest?.abort();
     fileRequest = null;
+    fileQuery = null;
+    filesPending = false;
   };
 
   const groupOf = (title: string, rows: HTMLElement[]): HTMLElement =>
@@ -261,26 +267,34 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
     updateEmpty(query, false);
   };
 
-  const searchFiles = (query: string) => {
+  /** Searches files for `query` (once); true while the answer is still to come. */
+  const searchFiles = (query: string): boolean => {
+    if (query === fileQuery) return filesPending;
     cancelFiles();
+    fileQuery = query;
     if (!canOpenFiles || !wantsFileSearch(query)) {
       filesGroup.replaceChildren();
-      return;
+      return false;
     }
+    filesPending = true;
     filesGroup.replaceChildren(h("div", { class: "menu-section-title" }, "Files in Home"), h("div", { class: "start-result-note small faint", role: "status" }, "Searching…"));
     fileTimer = window.setTimeout(() => {
+      // The menu closed (an app opened, Escape, a click elsewhere): no search.
+      if (!panel.isConnected) return;
       const request = new AbortController();
       fileRequest = request;
       ctx.deps.api
         .get<FileSearchResponse>("/api/files/search", { q: query, path: "/", perPage: FILE_RESULTS }, { signal: request.signal })
         .then((response) => {
           if (request.signal.aborted || !panel.isConnected) return;
+          filesPending = false;
           const entries = Array.isArray(response?.items) ? response.items.slice(0, FILE_RESULTS) : [];
           const total = typeof response?.total === "number" ? response.total : entries.length;
           renderFiles(query, entries, total);
         })
         .catch((error: unknown) => {
           if (request.signal.aborted || !panel.isConnected) return;
+          filesPending = false;
           filesGroup.replaceChildren(
             h("div", { class: "menu-section-title" }, "Files in Home"),
             h("div", { class: "start-result-note small faint" }, `Could not search files: ${apiErrorMessage(error)}`),
@@ -291,6 +305,7 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
           if (fileRequest === request) fileRequest = null;
         });
     }, FILE_SEARCH_DELAY_MS);
+    return true;
   };
 
   /** Apps, Control Panel pages and files that match, grouped. */
@@ -311,8 +326,7 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
       ...(pageRows.length ? [groupOf("Settings", pageRows)] : []),
       filesGroup,
     );
-    searchFiles(query);
-    updateEmpty(query, canOpenFiles && wantsFileSearch(query));
+    updateEmpty(query, searchFiles(query));
   };
 
   const render = () => {
@@ -658,22 +672,23 @@ export function buildClockPanel(ctx: PanelContext, onClose: () => void): HTMLEle
       ),
     ),
   );
-  let stopped = false;
-  const tick = () => {
-    if (stopped) return;
-    if (!panel.isConnected) {
-      stopped = true;
-      window.clearInterval(interval);
-      return;
-    }
+  const render = () => {
     const now = Date.now();
     timeEl.textContent = formatClockSeconds(now);
     dateEl.textContent = formatWeekdayDate(now);
     const serverEl = panel.querySelector<HTMLElement>("#clock-server-time");
     if (serverEl) serverEl.textContent = formatClockSeconds(now + ctx.serverOffset);
   };
-  tick();
-  const interval = window.setInterval(tick, 1000);
+  // The first paint happens before the panel is attached; the ticks stop
+  // once it is closed.
+  render();
+  const interval = window.setInterval(() => {
+    if (!panel.isConnected) {
+      window.clearInterval(interval);
+      return;
+    }
+    render();
+  }, 1000);
   window.setTimeout(() => {
     if (!panel.isConnected) window.clearInterval(interval);
   }, 500);

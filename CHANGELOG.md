@@ -27,7 +27,14 @@ this file by `scripts/changelog-section.sh`.
   Settings and Files. Up and down move through every result; administrator
   pages stay out of other accounts' results, and files only show for accounts
   that may open File Station. A found file opens File Station at its folder,
-  filtered to its name, with the file selected.
+  filtered to its name, with the file selected. Files are searched from three
+  characters, once typing pauses; tabs only administrators see stay out of
+  other accounts' results.
+
+### Fixed
+
+- The clock panel (click the time on the taskbar) opens again; it failed
+  before showing anything.
 
 ## [0.12.1] - 2026-12-10
 

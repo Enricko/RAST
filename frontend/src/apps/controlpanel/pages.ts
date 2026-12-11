@@ -22,6 +22,11 @@ export interface SearchEntry {
   /** Shown after the page's name, e.g. "Security › iptables". */
   label?: string;
   words: string;
+  /**
+   * A tab only administrators see, inside a page everyone can open: other
+   * accounts get a page of their own there, so the hit would lead nowhere.
+   */
+  adminOnly?: true;
 }
 
 /** A place in the Control Panel that a search found. */
@@ -81,19 +86,19 @@ export const SEARCH: SearchEntry[] = [
   { tab: "security", section: "certificate", label: "Certificate", words: "certificate ssl tls https expiry domain" },
   { tab: "security", section: "advanced", label: "Advanced", words: "spectre meltdown cpu microcode mitigations" },
   { tab: "mail", words: "mail email smtp imap dkim spf dmarc dns domain addresses" },
-  { tab: "mail", section: "receiving", label: "Receiving", words: "receive incoming mail cloudflare email routing imap webhook port 25" },
-  { tab: "mail", section: "sending", label: "Sending", words: "send outgoing mail smtp relay queue gmail" },
-  { tab: "mail", section: "dns", label: "DNS records", words: "dns records mx spf dkim check" },
+  { tab: "mail", section: "receiving", label: "Receiving", words: "receive incoming mail cloudflare email routing imap webhook port 25", adminOnly: true },
+  { tab: "mail", section: "sending", label: "Sending", words: "send outgoing mail smtp relay queue gmail", adminOnly: true },
+  { tab: "mail", section: "dns", label: "DNS records", words: "dns records mx spf dkim check", adminOnly: true },
   { tab: "storage", words: "storage disk space volume capacity quota usage" },
-  { tab: "storage", section: "locations", label: "Locations", words: "locations folders paths data directory storage directory homes recycle bin where files are kept" },
-  { tab: "storage", section: "usage", label: "Usage by account", words: "usage by account per user quota space used largest" },
+  { tab: "storage", section: "locations", label: "Locations", words: "locations folders paths data directory storage directory homes recycle bin where files are kept", adminOnly: true },
+  { tab: "storage", section: "usage", label: "Usage by account", words: "usage by account per user quota space used largest", adminOnly: true },
   { tab: "hardware", words: "hardware gpu graphics video encoder nvenc vaapi v4l2 codec h264 hevc av1 devices rescan" },
   { tab: "hardware", section: "devices", label: "Devices", words: "devices gpu cpu graphics card driver install missing software videos at once" },
   { tab: "hardware", section: "inuse", label: "In use", words: "in use encoders reservations end" },
   { tab: "hardware", section: "apps", label: "Apps", words: "apps allowed permission devices gpu cpu" },
   { tab: "components", words: "components health host resources database cpu memory install server" },
-  { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel" },
-  { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs" },
+  { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel", adminOnly: true },
+  { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs", adminOnly: true },
   { tab: "update", words: "update upgrade version release helper whats new" },
   { tab: "settings", words: "settings preferences site name login message retention quota server" },
   { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
@@ -120,7 +125,7 @@ export function findPages(query: string, isAdmin: boolean): PageHit[] {
   const hits: PageHit[] = [];
   for (const entry of SEARCH) {
     const page = pages.find((candidate) => candidate.id === entry.tab);
-    if (!page) continue;
+    if (!page || (entry.adminOnly && !isAdmin)) continue;
     const name = pageLabel(page, isAdmin);
     const text = `${name} ${entry.label ?? ""} ${entry.words}`.toLowerCase();
     if (!words.every((word) => text.includes(word))) continue;

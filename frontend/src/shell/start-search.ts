@@ -5,14 +5,17 @@
 import { revealParams } from "../apps/files/reveal";
 import { parentPath } from "../apps/files/types";
 
-/** Shortest query that also searches files (one letter matches too much). */
-export const FILE_SEARCH_MIN = 2;
+/**
+ * Shortest query that also searches files: shorter ones match too much, and
+ * each search walks the whole Home on the server.
+ */
+export const FILE_SEARCH_MIN = 3;
 /** Longest query the server's file search takes. */
 export const FILE_SEARCH_MAX = 128;
 /** Files the menu shows; the rest are a refinement away. */
 export const FILE_RESULTS = 6;
 /** Pause after typing before the menu asks the server for files. */
-export const FILE_SEARCH_DELAY_MS = 250;
+export const FILE_SEARCH_DELAY_MS = 350;
 
 interface AppLike {
   id: string;
