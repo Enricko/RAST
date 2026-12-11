@@ -86,6 +86,35 @@ this file by `scripts/changelog-section.sh`.
   characters, once typing pauses; tabs only administrators see stay out of
   other accounts' results.
 
+- **File Station: zip downloads.** Download a folder, or several selected
+  items, as one zip that streams while it is made
+  (`GET /api/files/archive`). Links, devices and temporary upload files are
+  left out.
+- **File Station: Unzip here** for `.zip`, `.tar`, `.tar.gz`/`.tgz` and
+  `.tar.xz`/`.txz` files, as a background job (`POST /api/files/extract`).
+  Names that escape the folder fail the job, links and devices are skipped,
+  and quota applies.
+- **Share links that expire.** Share a file or folder with anyone through
+  a `/s/<token>` address, for 1 hour to 90 days, with an optional password;
+  see, count and stop your links from File Station (administrators: every
+  account's). Links read as their owner and stop when the item moves or the
+  owner loses access. New API: `/api/links` and `/api/public/links/{token}`.
+  Database schema v34 → v35 (`share_links`).
+
+### Changed
+
+- **Control Panel layout.** The Control Panel now opens on **All settings**,
+  every page as a tile with one line on what it holds, grouped as Personal,
+  Users & Files, Network & Security, Services and System (Storage moved to
+  Users & Files, Mail to Services, Components to the top of System). The
+  sidebar starts with your account card (it opens Profile), each page has a
+  coloured icon tile, and group labels no longer fold away. Pages show their
+  settings in rounded boxes with rows split by thin lines, under plain
+  headings, and the tabs at the top of a page are a segmented control. Every
+  page, tab, search result and link into the Control Panel works as before;
+  administrator pages stay hidden from other accounts. A window opened with
+  no page named now shows All settings instead of Profile.
+
 ### Fixed
 
 - The clock panel (click the time on the taskbar) opens again; it failed

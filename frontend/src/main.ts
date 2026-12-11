@@ -14,6 +14,8 @@ import "./styles/widgets.css";
 import "./styles/responsive.css";
 import { startDisplay } from "./core/display";
 import { boot } from "./shell";
+import { shareTokenFromPath } from "./apps/files/share-links";
+import { mountSharePage } from "./apps/files/share-page";
 
 // Size the desktop (resolution / scale) before anything renders.
 startDisplay();
@@ -51,7 +53,12 @@ function fatalFallback(error: unknown): void {
 }
 
 const app = document.getElementById("app");
-if (app) {
+const shareToken = shareTokenFromPath(window.location.pathname);
+if (app && shareToken) {
+  // A share link: its own small page, without signing in or the desktop.
+  mountSharePage(app, shareToken);
+  dismissSplash();
+} else if (app) {
   bootstrap();
 } else {
   dismissSplash();

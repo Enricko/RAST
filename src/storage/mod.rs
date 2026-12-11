@@ -20,6 +20,8 @@
 //! OWNER: teammate `backend-storage`.
 
 pub mod chunked;
+pub mod extract;
+pub mod links;
 pub mod ops;
 pub mod quota;
 pub mod safe_path;
@@ -27,6 +29,7 @@ pub mod server;
 pub mod shares;
 pub mod transfer;
 pub mod trash;
+pub mod zipstream;
 
 use std::{
     collections::HashMap,

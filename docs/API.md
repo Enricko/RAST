@@ -120,6 +120,8 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | POST | `/api/files/upload/complete?uploadId=` | finalize chunked upload → file entry |
 | DELETE | `/api/files/upload?uploadId=` | cancel chunked upload and release its quota reservation |
 | GET | `/api/files/download?path=` | streamed, `Content-Disposition: attachment`, supports `Range` |
+| GET/HEAD | `/api/files/archive?path=&path=…` | one zip of up to 100 files and folders, streamed as it is made (`application/zip`, no `Content-Length`); one folder is `<name>.zip`, several items `files.zip`; links, devices and temporary upload files are left out; at most 200,000 entries; Server folders: 400 |
+| POST | `/api/files/extract` | `{path}` of a `.zip`, `.tar`, `.tar.gz`/`.tgz` or `.tar.xz`/`.txz` → `{jobId}`; the job unpacks next to the archive (one top-level item keeps its name, otherwise a folder named after the archive; a taken name gets " (2)"), and its result is `{path, files, folders, skipped, bytes}`; links and devices in the archive are skipped, names with `..` or absolute paths fail the job, and quota and a 64 GiB / 200,000-entry cap apply; Server folders: 400 |
 | GET | `/api/files/preview?path=` | inline preview for images/PDF/text; sandboxed CSP |
 | GET | `/api/files/text?path=&maxBytes=262144` | `{content, truncated, encoding}` |
 | POST | `/api/files/rename` | `{path, newName}` |
@@ -162,6 +164,26 @@ fonts installed on this computer.
 | --- | --- | --- |
 | GET | `/api/fonts` | `{fonts:[{file, family, style, fullName, postscriptName, size, version}], getting}` (`getting`: RAST fetches fonts of its set now) |
 | GET | `/api/fonts/file/{file}?v=<version>` | the font file (`font/ttf`, `font/otf`, `font/collection`, `font/woff`, `font/woff2`); with the listing's `version` the browser keeps it for good; links and other files: 404 |
+
+Share links (every signed-in account; see `src/storage/links.rs`): anyone
+with a link reads one file or folder without signing in, until it expires
+(1 hour to 90 days) or its owner, or an administrator, stops it. A link reads
+as its owner: if the owner is disabled, loses access, or the item is moved,
+deleted or replaced by something else, it answers 404. Server folders and the
+Home root can't be shared; 500 links per account at most.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/links` | your links: `{items:[{id, url, path, name, kind, hasPassword, expiresAt, createdAt, downloads, lastUsedAt, ownerId, owner}]}`; `?all=true` (admins) every account's |
+| POST | `/api/links` | `{path, expiresInHours, password?}` → `{link}`; `url` is `/s/<token>`; a password follows the account password rules |
+| DELETE | `/api/links/{id}` | stop a link (its owner or an administrator; anyone else: 404) |
+| GET | `/api/public/links/{token}?path=&grant=` | public: `{locked:true}` until unlocked; then `{locked:false, name, kind, path, expiresAt, hasPassword}` plus `size, modified` for a file or `entries:[{name, path, kind, size, modified}]` (up to 2,000, folders first) for a folder; `path` is relative to a folder link |
+| POST | `/api/public/links/{token}/unlock` | public: `{password}` → `{grant}` (valid one hour); wrong: 403; 10 tries per address and link per 15 minutes |
+| GET/HEAD | `/api/public/links/{token}/download?path=&grant=` | public: the file (supports `Range`) or a folder as a zip; counts a download and is audited (`share_link.download`) |
+
+The page `/s/<token>` is the web UI's share page. Audit actions:
+`share_link.create`, `share_link.delete`, `share_link.unlock` (wrong
+password, denied), `share_link.download`; unzipping is `file.extract`.
 
 Shared folders (admin CRUD; ACL enforced on every files endpoint):
 

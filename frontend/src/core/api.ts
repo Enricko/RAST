@@ -283,8 +283,13 @@ export class ApiClient {
 
   /** Trigger a browser download without exposing credentials in the URL. */
   download(path: string): void {
+    this.downloadFrom(this.downloadUrl(path));
+  }
+
+  /** Start a browser download of a same-origin address. */
+  downloadFrom(url: string): void {
     const anchor = document.createElement("a");
-    anchor.href = this.downloadUrl(path);
+    anchor.href = url;
     anchor.rel = "noopener";
     anchor.click();
   }

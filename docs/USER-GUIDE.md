@@ -65,6 +65,17 @@ administrator gave you or your groups.
   with**. Pictures, PDFs and text files preview in place.
 - **Copy, move and rename** with the toolbar, the right-click menu or
   drag and drop; long copies run as jobs you can follow.
+- **Download** a file, or select folders or several items and download
+  them as one **zip**. Right-click a `.zip`, `.tar`, `.tar.gz` or `.tar.xz`
+  file and choose **Unzip here** to unpack it next to itself; links inside
+  an archive are skipped.
+- **Share links**: right-click a file or folder and choose **Share link…**
+  to get an address anyone can open to download it, without an account.
+  Pick how long it works (1 hour to 90 days) and, if you like, a password.
+  **Share links** on the toolbar lists your links, how often each was
+  downloaded, and stops a link at once. A link stops by itself when it
+  expires, when the item is moved or deleted, or when your account loses
+  access to it. Server folders can't be shared or zipped.
 - **Deleted files** go to the **recycle bin** first, where you restore them
   or empty it.
 - **Quota**: File Station shows the space you use and your quota.
@@ -203,15 +214,23 @@ App Center.
 
 ## Control Panel
 
-Pages in four groups, with a search box that also finds the tabs inside
-them:
+The Control Panel opens on **All settings**: every page you may open, as a
+tile with one line on what it holds, by group. The sidebar has a search box
+that also finds the tabs inside pages ("iptables", "2fa", "dns"), your
+account card at the top (it opens **Profile**), **All settings**, and the
+pages under these groups:
 
 | Group | Pages |
 | --- | --- |
 | **Personal** | **Profile** (name, password, 2-factor sign-in, your browsers and apps that open windows as you) · **Appearance** |
-| **File Sharing** | **Shared folders** · **Users & Groups** (for others: **My Groups**) |
-| **Connectivity** | **Network** (read only) · **Security** · **Mail** |
-| **System** | **Storage** · **Components** · **Alerts** · **Update** · **Settings** |
+| **Users & Files** | **Users & Groups** (for others: **My Groups**) · **Shared folders** · **Storage** |
+| **Network & Security** | **Network** (read only) · **Security** |
+| **Services** | **Mail** |
+| **System** | **Components** · **Hardware** · **Alerts** · **Update** · **Settings** |
+
+Accounts that are not administrators see only the pages they may open;
+Network & Security, Hardware, Alerts, Update and Settings are for
+administrators. In a narrow window the sidebar becomes a row of icons.
 
 **Security** (administrators) has tabs for sign-in and session policy,
 2-factor and lockout rules, the firewall (ufw), iptables, fail2ban, **Auto

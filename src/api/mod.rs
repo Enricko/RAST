@@ -23,6 +23,7 @@ pub mod groups;
 pub mod hardware;
 pub mod host_terminal;
 pub mod jobs;
+pub mod links;
 pub mod logs;
 pub mod mail;
 pub mod monitor;
@@ -56,6 +57,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(system::protected_routes())
         .merge(update::routes())
         .merge(files::routes())
+        .merge(links::routes())
         .merge(fonts::routes())
         .merge(groups::routes())
         .merge(appearance::routes())
@@ -129,6 +131,7 @@ fn public_routes() -> Router<AppState> {
             get(crate::apphost::proxy::web_files),
         )
         .merge(studio::public_routes())
+        .merge(links::public_routes())
         .merge(mail::public_routes())
 }
 

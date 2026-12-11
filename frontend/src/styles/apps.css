@@ -841,6 +841,132 @@
   max-width: 320px;
 }
 
+/* Share links: the dialogs in File Station and the page a link opens. */
+.fs-share-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: min(420px, 80vw);
+}
+
+.fs-share-address {
+  gap: 6px;
+  align-items: center;
+}
+
+.fs-share-address .input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.fs-share-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fs-share-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 60vh;
+  overflow: auto;
+}
+
+.fs-share-item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+
+.fs-share-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fs-share-item-name {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.fs-share-everyone {
+  gap: 8px;
+  align-items: center;
+}
+
+.share-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(560px, 100%);
+}
+
+.share-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.share-file-icon {
+  color: var(--text-muted);
+}
+
+.share-actions {
+  justify-content: flex-end;
+}
+
+.share-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.share-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 55vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+
+.share-entry {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.share-entry:last-child {
+  border-bottom: 0;
+}
+
+.share-entry-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-entry-icon {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
 .fs-actions-col {
   text-align: right;
   white-space: nowrap;

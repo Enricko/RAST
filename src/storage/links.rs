@@ -1,0 +1,723 @@
+//! Share links: an address that lets anyone who has it download one file or
+//! folder without signing in, until it expires.
+//!
+//! Security rules:
+//!
+//! * The secret in the address is 32 random bytes. Only its SHA-256 is used
+//!   for lookups; a copy encrypted with the server key lets the owner copy
+//!   the link again.
+//! * Every link expires ([`MAX_LINK_HOURS`] at most) and can be deleted at
+//!   any time by its owner or an administrator. Expired links stop working
+//!   at once and are swept from the table.
+//! * A link is never a grant of its own: on every use the item is resolved
+//!   again **as the owner**, through the normal ACL and symlink checks. A
+//!   disabled owner, a revoked folder permission or a moved file makes the
+//!   link answer 404.
+//! * Links are read-only. A folder link lists and downloads what is inside
+//!   that folder, never above it (`..` and absolute sub-paths are refused).
+//! * An optional password is stored as an Argon2 hash. Unlocking gives a
+//!   short-lived HMAC grant bound to the link, so the password itself is
+//!   never put in a download address.
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::RngCore;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
+
+use crate::{
+    auth::{password, AuthUser, Role},
+    db,
+    error::{AppError, AppResult},
+    secrets::Secrets,
+    storage::{safe_path, transfer, Access, LogicalPath, ResolvedPath, Storage},
+};
+
+/// Longest a link may live: 90 days.
+pub const MAX_LINK_HOURS: i64 = 24 * 90;
+/// How long an unlocked password-protected link stays open in one browser.
+pub const GRANT_SECS: i64 = 60 * 60;
+/// Most links one account may have at a time.
+pub const MAX_LINKS_PER_USER: i64 = 500;
+/// The address a link is opened at (`/s/<token>`).
+pub const LINK_PREFIX: &str = "/s/";
+
+const GRANT_PURPOSE: &str = "share-link-grant";
+
+/// A share link as its owner (or an administrator) sees it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkDto {
+    pub id: String,
+    /// `/s/<token>`; the client prefixes its own origin.
+    pub url: String,
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub has_password: bool,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub downloads: i64,
+    pub last_used_at: Option<i64>,
+    pub owner_id: i64,
+    pub owner: String,
+}
+
+/// A stored link, as the public routes need it.
+#[derive(Debug, Clone)]
+pub struct LinkRecord {
+    pub id: String,
+    pub owner_id: i64,
+    pub path: String,
+    pub kind: String,
+    pub password_hash: Option<String>,
+    pub expires_at: i64,
+}
+
+impl LinkRecord {
+    pub fn needs_password(&self) -> bool {
+        self.password_hash.is_some()
+    }
+}
+
+/// A new random link secret (43 URL-safe characters).
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The lookup key for a secret.
+pub fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Whether `token` has the shape of a link secret (cheap check before any
+/// database lookup).
+pub fn plausible_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn name_of(path: &str) -> String {
+    path.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or("Home")
+        .to_string()
+}
+
+/// Delete links that have expired.
+pub async fn sweep_expired(pool: &SqlitePool) -> AppResult<u64> {
+    let done = sqlx::query("DELETE FROM share_links WHERE expires_at <= ?")
+        .bind(db::now_ms())
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+/// Create a link to `path` for `user`. Returns the link with its address.
+pub async fn create(
+    pool: &SqlitePool,
+    secrets: &Secrets,
+    storage: &Storage,
+    user: &AuthUser,
+    path: &str,
+    expires_in_hours: i64,
+    link_password: Option<&str>,
+) -> AppResult<LinkDto> {
+    if !(1..=MAX_LINK_HOURS).contains(&expires_in_hours) {
+        return Err(AppError::bad_request(format!(
+            "a link can last from 1 hour to {} days",
+            MAX_LINK_HOURS / 24
+        )));
+    }
+    let resolved = storage.resolve(pool, user, path, Access::Read).await?;
+    if resolved.logical.is_root() {
+        return Err(AppError::bad_request(
+            "share a file or folder inside Home, not all of Home",
+        ));
+    }
+    let meta = tokio::fs::symlink_metadata(&resolved.physical).await?;
+    let kind = if meta.is_dir() {
+        "dir"
+    } else if meta.is_file() {
+        "file"
+    } else {
+        return Err(AppError::bad_request(
+            "only files and folders can be shared",
+        ));
+    };
+    let password_hash = match link_password.map(str::trim).filter(|p| !p.is_empty()) {
+        // Same rules as account passwords (length and character mix).
+        Some(value) => Some(password::hash_password_async(value.to_string()).await?),
+        None => None,
+    };
+    sweep_expired(pool).await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM share_links WHERE owner_id = ?")
+        .bind(user.id)
+        .fetch_one(pool)
+        .await?;
+    if count >= MAX_LINKS_PER_USER {
+        return Err(AppError::Conflict(format!(
+            "you already have {MAX_LINKS_PER_USER} share links; delete some first"
+        )));
+    }
+    let token = new_token();
+    let sealed = secrets
+        .encrypt_str(&token)
+        .map_err(|e| AppError::internal(format!("cannot seal link: {e}")))?;
+    let id = Uuid::new_v4().to_string();
+    let now = db::now_ms();
+    let expires_at = now + expires_in_hours * 3_600_000;
+    let logical = resolved.logical.as_string();
+    sqlx::query(
+        "INSERT INTO share_links
+           (id, token_hash, token_sealed, owner_id, path, kind, password_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(token_hash(&token))
+    .bind(&sealed)
+    .bind(user.id)
+    .bind(&logical)
+    .bind(kind)
+    .bind(&password_hash)
+    .bind(expires_at)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(LinkDto {
+        id,
+        url: format!("{LINK_PREFIX}{token}"),
+        name: name_of(&logical),
+        path: logical,
+        kind: kind.to_string(),
+        has_password: password_hash.is_some(),
+        expires_at,
+        created_at: now,
+        downloads: 0,
+        last_used_at: None,
+        owner_id: user.id,
+        owner: user.username.clone(),
+    })
+}
+
+/// The caller's links, or every account's for an administrator who asks.
+pub async fn list(
+    pool: &SqlitePool,
+    secrets: &Secrets,
+    user: &AuthUser,
+    everyone: bool,
+) -> AppResult<Vec<LinkDto>> {
+    if everyone {
+        user.require_admin()?;
+    }
+    sweep_expired(pool).await?;
+    let rows = sqlx::query(
+        "SELECT l.id, l.token_sealed, l.owner_id, l.path, l.kind,
+                l.password_hash IS NOT NULL AS has_password,
+                l.expires_at, l.created_at, l.downloads, l.last_used_at,
+                u.username AS owner
+         FROM share_links l JOIN users u ON u.id = l.owner_id
+         WHERE ? OR l.owner_id = ?
+         ORDER BY l.created_at DESC",
+    )
+    .bind(everyone)
+    .bind(user.id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sealed: String = row.get("token_sealed");
+        // A link sealed with another server key (restored database) can no
+        // longer be shown; it still works for whoever has its address.
+        let url = secrets
+            .decrypt_string(&sealed)
+            .map(|token| format!("{LINK_PREFIX}{token}"))
+            .unwrap_or_default();
+        let path: String = row.get("path");
+        out.push(LinkDto {
+            id: row.get("id"),
+            url,
+            name: name_of(&path),
+            path,
+            kind: row.get("kind"),
+            has_password: row.get::<i64, _>("has_password") != 0,
+            expires_at: row.get("expires_at"),
+            created_at: row.get("created_at"),
+            downloads: row.get("downloads"),
+            last_used_at: row.get("last_used_at"),
+            owner_id: row.get("owner_id"),
+            owner: row.get("owner"),
+        });
+    }
+    Ok(out)
+}
+
+/// Delete a link (its owner or an administrator). Returns its path.
+pub async fn delete(pool: &SqlitePool, user: &AuthUser, id: &str) -> AppResult<String> {
+    let row = sqlx::query("SELECT owner_id, path FROM share_links WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(AppError::NotFound("link not found"))?;
+    let owner: i64 = row.get("owner_id");
+    if owner != user.id && !user.is_admin() {
+        // Someone else's link looks like a missing one.
+        return Err(AppError::NotFound("link not found"));
+    }
+    sqlx::query("DELETE FROM share_links WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(row.get("path"))
+}
+
+/// Look a link up by its secret. Unknown and expired links are both `None`.
+pub async fn find(pool: &SqlitePool, token: &str) -> AppResult<Option<LinkRecord>> {
+    if !plausible_token(token) {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT id, owner_id, path, kind, password_hash, expires_at
+         FROM share_links WHERE token_hash = ?",
+    )
+    .bind(token_hash(token))
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let record = LinkRecord {
+        id: row.get("id"),
+        owner_id: row.get("owner_id"),
+        path: row.get("path"),
+        kind: row.get("kind"),
+        password_hash: row.get("password_hash"),
+        expires_at: row.get("expires_at"),
+    };
+    if record.expires_at <= db::now_ms() {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
+/// Check a link password.
+pub async fn check_password(record: &LinkRecord, candidate: &str) -> AppResult<bool> {
+    match &record.password_hash {
+        None => Ok(true),
+        Some(phc) => password::verify_password_async(candidate.to_string(), phc.clone()).await,
+    }
+}
+
+fn grant_message(record: &LinkRecord, until: i64) -> Vec<u8> {
+    format!("{}|{until}", record.id).into_bytes()
+}
+
+/// A short-lived proof that the link's password was given (`<until>.<mac>`).
+pub fn issue_grant(secrets: &Secrets, record: &LinkRecord, now_secs: i64) -> String {
+    let until = (now_secs + GRANT_SECS).min(record.expires_at / 1000);
+    let mac = secrets.hmac_hex(GRANT_PURPOSE, &grant_message(record, until));
+    format!("{until}.{mac}")
+}
+
+/// Whether the request may use the link: no password, or a valid grant.
+pub fn grant_ok(
+    secrets: &Secrets,
+    record: &LinkRecord,
+    grant: Option<&str>,
+    now_secs: i64,
+) -> bool {
+    if !record.needs_password() {
+        return true;
+    }
+    let Some((until, mac)) = grant.and_then(|g| g.split_once('.')) else {
+        return false;
+    };
+    let Ok(until) = until.parse::<i64>() else {
+        return false;
+    };
+    until > now_secs && secrets.verify_hmac_hex(GRANT_PURPOSE, &grant_message(record, until), mac)
+}
+
+/// The link's owner, if the account is still active. The returned principal
+/// has the owner's current role and folder access.
+pub async fn owner(pool: &SqlitePool, record: &LinkRecord) -> AppResult<Option<AuthUser>> {
+    let probe = AuthUser {
+        id: record.owner_id,
+        username: String::new(),
+        display_name: String::new(),
+        role: Role::User,
+        session_id: format!("share-link:{}", record.id),
+        quota_bytes: 0,
+        must_change_password: false,
+    };
+    match transfer::revalidate_actor(pool, &probe).await {
+        Ok(user) => Ok(Some(user)),
+        Err(AppError::Forbidden(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Join a sub-path (relative to a folder link) onto the link's path. Empty
+/// means the link's own item.
+pub fn target_path(record: &LinkRecord, sub: Option<&str>) -> AppResult<String> {
+    let sub = sub.unwrap_or("").trim_matches('/');
+    if sub.is_empty() {
+        return Ok(record.path.clone());
+    }
+    if record.kind != "dir" {
+        return Err(AppError::NotFound("path not found"));
+    }
+    let base = LogicalPath::parse(&record.path)?;
+    let mut parts = Vec::new();
+    for part in sub.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        safe_path::validate_component(part).map_err(|_| AppError::NotFound("path not found"))?;
+        parts.push(part.to_string());
+    }
+    Ok(base.with_segments(&parts)?.as_string())
+}
+
+/// Resolve what a link points at (or a path inside a folder link) as the
+/// owner, with read access. Anything that fails is a plain 404.
+pub async fn resolve(
+    pool: &SqlitePool,
+    storage: &Storage,
+    owner: &AuthUser,
+    record: &LinkRecord,
+    sub: Option<&str>,
+) -> AppResult<ResolvedPath> {
+    let path = target_path(record, sub)?;
+    let resolved = storage
+        .resolve(pool, owner, &path, Access::Read)
+        .await
+        .map_err(|_| AppError::NotFound("this link no longer works"))?;
+    let meta = tokio::fs::symlink_metadata(&resolved.physical)
+        .await
+        .map_err(|_| AppError::NotFound("this link no longer works"))?;
+    // The item must still be what the link was made for.
+    if sub.unwrap_or("").trim_matches('/').is_empty() {
+        let same =
+            (record.kind == "dir" && meta.is_dir()) || (record.kind == "file" && meta.is_file());
+        if !same {
+            return Err(AppError::NotFound("this link no longer works"));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Count a download.
+pub async fn record_use(pool: &SqlitePool, record: &LinkRecord) {
+    let _ = sqlx::query(
+        "UPDATE share_links SET downloads = downloads + 1, last_used_at = ? WHERE id = ?",
+    )
+    .bind(db::now_ms())
+    .bind(&record.id)
+    .execute(pool)
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Storage;
+
+    struct Ctx {
+        _dir: tempfile::TempDir,
+        storage: Storage,
+        pool: SqlitePool,
+        secrets: Secrets,
+        alice: AuthUser,
+        bob: AuthUser,
+    }
+
+    fn user(id: i64, name: &str, role: Role) -> AuthUser {
+        AuthUser {
+            id,
+            username: name.to_string(),
+            display_name: name.to_string(),
+            role,
+            session_id: "test".into(),
+            quota_bytes: 0,
+            must_change_password: false,
+        }
+    }
+
+    async fn setup() -> Ctx {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::storage::tests::test_config(dir.path());
+        let storage = Storage::new(&cfg).unwrap();
+        let pool = db::connect(&dir.path().join("links.db"), 4).await.unwrap();
+        for (id, name, role) in [
+            (1, "alice", "user"),
+            (2, "bob", "user"),
+            (3, "root", "admin"),
+        ] {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, role, quota_bytes, created_at, updated_at)
+                 VALUES (?, ?, 'x', ?, 0, 1, 1)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+            std::fs::create_dir_all(storage.home_dir(name)).unwrap();
+        }
+        let home = storage.home_dir("alice");
+        std::fs::create_dir_all(home.join("trip/day1")).unwrap();
+        std::fs::write(home.join("trip/day1/a.jpg"), b"jpg").unwrap();
+        std::fs::write(home.join("report.pdf"), b"pdf").unwrap();
+        let secrets = Secrets::load_or_create(&dir.path().join("secret.key")).unwrap();
+        Ctx {
+            _dir: dir,
+            storage,
+            pool,
+            secrets,
+            alice: user(1, "alice", Role::User),
+            bob: user(2, "bob", Role::User),
+        }
+    }
+
+    fn token_of(link: &LinkDto) -> &str {
+        link.url.strip_prefix(LINK_PREFIX).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_find_list_and_delete() {
+        let ctx = setup().await;
+        let link = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/trip",
+            24,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(link.kind, "dir");
+        assert_eq!(link.name, "trip");
+        assert!(plausible_token(token_of(&link)));
+
+        let record = find(&ctx.pool, token_of(&link)).await.unwrap().unwrap();
+        assert_eq!(record.path, "/trip");
+        assert!(find(&ctx.pool, &new_token()).await.unwrap().is_none());
+        assert!(find(&ctx.pool, "short").await.unwrap().is_none());
+
+        // The owner sees the same address again; Bob sees nothing.
+        let mine = list(&ctx.pool, &ctx.secrets, &ctx.alice, false)
+            .await
+            .unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].url, link.url);
+        assert!(list(&ctx.pool, &ctx.secrets, &ctx.bob, false)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(list(&ctx.pool, &ctx.secrets, &ctx.bob, true).await.is_err());
+        let admin = user(3, "root", Role::Admin);
+        assert_eq!(
+            list(&ctx.pool, &ctx.secrets, &admin, true)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Only the owner (or an administrator) can delete it.
+        assert!(delete(&ctx.pool, &ctx.bob, &link.id).await.is_err());
+        delete(&ctx.pool, &ctx.alice, &link.id).await.unwrap();
+        assert!(find(&ctx.pool, token_of(&link)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn create_checks_access_and_limits() {
+        let ctx = setup().await;
+        // Bob cannot share Alice's files: his "/report.pdf" is in his home.
+        assert!(create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.bob,
+            "/report.pdf",
+            24,
+            None
+        )
+        .await
+        .is_err());
+        assert!(create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/",
+            24,
+            None
+        )
+        .await
+        .is_err());
+        assert!(create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            0,
+            None
+        )
+        .await
+        .is_err());
+        assert!(create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            MAX_LINK_HOURS + 1,
+            None
+        )
+        .await
+        .is_err());
+        assert!(create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            1,
+            Some("ab")
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_links_stop_working_and_are_swept() {
+        let ctx = setup().await;
+        let link = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE share_links SET expires_at = ? WHERE id = ?")
+            .bind(db::now_ms() - 1)
+            .bind(&link.id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        assert!(find(&ctx.pool, token_of(&link)).await.unwrap().is_none());
+        assert_eq!(sweep_expired(&ctx.pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn passwords_and_grants() {
+        let ctx = setup().await;
+        let link = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            24,
+            Some("Open-sesame-42"),
+        )
+        .await
+        .unwrap();
+        assert!(link.has_password);
+        let record = find(&ctx.pool, token_of(&link)).await.unwrap().unwrap();
+        assert!(check_password(&record, "Open-sesame-42").await.unwrap());
+        assert!(!check_password(&record, "wrong").await.unwrap());
+
+        let now = db::now_ms() / 1000;
+        assert!(!grant_ok(&ctx.secrets, &record, None, now));
+        let grant = issue_grant(&ctx.secrets, &record, now);
+        assert!(grant_ok(&ctx.secrets, &record, Some(&grant), now));
+        // Expired, tampered and other links' grants are refused.
+        assert!(!grant_ok(
+            &ctx.secrets,
+            &record,
+            Some(&grant),
+            now + GRANT_SECS + 1
+        ));
+        let (until, mac) = grant.split_once('.').unwrap();
+        let later = format!("{}.{mac}", until.parse::<i64>().unwrap() + 3600);
+        assert!(!grant_ok(&ctx.secrets, &record, Some(&later), now));
+        let mut other = record.clone();
+        other.id = "other".into();
+        assert!(!grant_ok(&ctx.secrets, &other, Some(&grant), now));
+    }
+
+    #[tokio::test]
+    async fn folder_links_stay_inside_their_folder() {
+        let ctx = setup().await;
+        let link = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/trip",
+            24,
+            None,
+        )
+        .await
+        .unwrap();
+        let record = find(&ctx.pool, token_of(&link)).await.unwrap().unwrap();
+        let owner = owner(&ctx.pool, &record).await.unwrap().unwrap();
+        let file = resolve(&ctx.pool, &ctx.storage, &owner, &record, Some("day1/a.jpg"))
+            .await
+            .unwrap();
+        assert_eq!(file.logical.as_string(), "/trip/day1/a.jpg");
+        assert!(target_path(&record, Some("../report.pdf")).is_err());
+        assert!(target_path(&record, Some("day1/../../report.pdf")).is_err());
+        assert!(
+            resolve(&ctx.pool, &ctx.storage, &owner, &record, Some("missing"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_owner_or_a_changed_item_breaks_the_link() {
+        let ctx = setup().await;
+        let link = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            24,
+            None,
+        )
+        .await
+        .unwrap();
+        let record = find(&ctx.pool, token_of(&link)).await.unwrap().unwrap();
+
+        // The file is replaced by a folder of the same name.
+        let home = ctx.storage.home_dir("alice");
+        std::fs::remove_file(home.join("report.pdf")).unwrap();
+        std::fs::create_dir(home.join("report.pdf")).unwrap();
+        let owner_user = owner(&ctx.pool, &record).await.unwrap().unwrap();
+        assert!(resolve(&ctx.pool, &ctx.storage, &owner_user, &record, None)
+            .await
+            .is_err());
+
+        sqlx::query("UPDATE users SET active = 0 WHERE id = 1")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        assert!(owner(&ctx.pool, &record).await.unwrap().is_none());
+    }
+}
