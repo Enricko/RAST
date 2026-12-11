@@ -5,6 +5,7 @@
 // OWNER: teammate `frontend-apps`.
 
 import "./monitor.css";
+import { MONITOR_WIDGETS } from "./widgets";
 import type { AppDefinition, AppContext } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { formatBytes, formatDuration, formatPercent, formatSpeed, relativeTime } from "../../core/format";
@@ -1453,6 +1454,7 @@ export const monitorApp: AppDefinition = {
   singleton: true,
   defaultSize: { w: 1080, h: 720 },
   minSize: { w: 380, h: 320 },
+  widgets: MONITOR_WIDGETS,
   async mount(ctx: AppContext) {
     const app = new MonitorApp(ctx);
     await app.start();

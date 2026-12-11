@@ -204,6 +204,15 @@ async fn set_app(
         state
             .events
             .publish("package.changed", json!({"reason": "app", "appId": id}));
+        // Like a phone: the app's widgets come and go with it.
+        crate::appearance::app_install_changed(
+            &state.db,
+            &state.events,
+            id,
+            installed,
+            &crate::appearance::builtin_install_widgets(id),
+        )
+        .await;
     }
     Ok(Json(
         json!({ "ok": true, "changed": changed, "apps": apps_state(state).await }),

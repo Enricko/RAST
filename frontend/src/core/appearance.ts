@@ -8,6 +8,7 @@
 import type { ApiClient } from "./api";
 import { ApiError } from "./api";
 import { getRealtime } from "./realtime";
+import { MAX_WIDGETS, widgetAppId } from "./widget-ids";
 import type { EventStream } from "./sse";
 
 export type ThemeSetting = "light" | "dark" | "system";
@@ -63,9 +64,11 @@ export interface AppearanceUpload {
   url: string;
 }
 
-/** Desktop widget ids (stable API values). */
-export type WidgetId = "health" | "cpu-memory" | "storage" | "network";
-export const WIDGET_IDS: ReadonlyArray<WidgetId> = ["health", "cpu-memory", "storage", "network"];
+/**
+ * Desktop widget ids: `<app id>:<name>`, or one of Resource Monitor's older
+ * ids (see core/widgets.ts).
+ */
+export type WidgetId = string;
 
 /**
  * An enabled desktop widget. `x`/`y` are fractions (0..1) of the free desktop
@@ -492,17 +495,21 @@ function clampFraction(value: unknown): number {
   return Math.round(Math.max(0, Math.min(1, number)) * 10_000) / 10_000;
 }
 
-/** Known, unique widgets (at most one of each) with clamped placement. */
+/**
+ * Widget ids (whether or not this desktop knows the app: a layout keeps
+ * the widgets of an app the account cannot open right now), each once, with
+ * clamped placement, at most {@link MAX_WIDGETS}.
+ */
 export function normalizeWidgets(input: unknown): DesktopWidget[] {
   if (!Array.isArray(input)) return [];
   const out: DesktopWidget[] = [];
   for (const item of input) {
     const id = (item as { id?: unknown } | null)?.id;
-    if (typeof id !== "string" || !WIDGET_IDS.includes(id as WidgetId)) continue;
+    if (typeof id !== "string" || widgetAppId(id) === null) continue;
     if (out.some((widget) => widget.id === id)) continue;
-    out.push({ id: id as WidgetId, x: clampFraction((item as DesktopWidget).x), y: clampFraction((item as DesktopWidget).y) });
+    out.push({ id, x: clampFraction((item as DesktopWidget).x), y: clampFraction((item as DesktopWidget).y) });
   }
-  return out.slice(0, WIDGET_IDS.length);
+  return out.slice(0, MAX_WIDGETS);
 }
 
 /** Unique application ids in order; defaults when the field is missing. */

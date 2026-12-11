@@ -180,8 +180,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     realtime: getRealtime(deps.events),
     appearance,
     toast,
-    isMonitorAllowed: () => isAppAllowed("monitor", store.get().permissions, store.isAdmin()),
-    openMonitor: () => openApp("monitor"),
+    apps: () => visibleApps(),
+    openApp: (appId, params) => openApp(appId, params),
     iconRects: () => desktopIcons.occupiedRects(),
   });
   widgetLayerRef = widgets;

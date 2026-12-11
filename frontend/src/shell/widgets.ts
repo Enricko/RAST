@@ -1,16 +1,13 @@
-// Desktop resource widgets: System Health, CPU & Memory, Storage, Network.
+// Desktop widgets: each app brings its own (core/widgets.ts), as on a phone.
 //
-// Data: one shared feed per desktop uses the Resource Monitor's own data path
-// (GET /api/monitor/snapshot + /api/monitor/history, then the realtime
-// `monitor` events). The server applies the same application policy and
-// container redaction as for the Resource Monitor, so a widget never shows
-// more than that window would. States come from the data itself:
-//   loading     -> no sample yet
-//   live        -> samples arriving
-//   stale       -> no sample for 3 sampling intervals (>= 15 s)
-//   unavailable -> the monitor reported that it cannot sample this host
-//   denied      -> the account may not use Resource Monitor
-//   error       -> the snapshot could not be fetched (with Retry)
+// The layer shows the account's layout (saved with its appearance), but only
+// the widgets of apps the account may open now: a widget of an app that is
+// uninstalled or not allowed stays in the saved layout and comes back with
+// the app. Installing an app in App Center puts its `addOnInstall` widgets on
+// every desktop (the server adds them to each layout); uninstalling it takes
+// them off. People add more from the Widgets gallery (grouped by app), drag
+// a widget by its title, move it with the arrow keys and remove it with
+// Delete or its close button; a removed widget stays removed.
 //
 // Layout: widgets live in a layer covering the usable desktop (above the icons,
 // below windows). A widget's position is stored as fractions of the free area
@@ -21,222 +18,65 @@
 // spot, or hidden until there is room; a dragged widget lands in the nearest
 // free spot, which a dashed outline shows while dragging.
 
+import type { AppDefinition } from "../core/app";
 import type { ApiClient } from "../core/api";
-import { ApiError } from "../core/api";
 import type { Appearance, AppearanceService, DesktopWidget, WidgetId } from "../core/appearance";
 import { displayFactor } from "../core/display";
 import { h } from "../core/dom";
-import { formatBytes, formatDuration, formatPercent, formatSpeed, relativeTime } from "../core/format";
-import { iconSvg } from "../core/icons";
+import { appIconSvg, iconSvg } from "../core/icons";
 import type { RealtimeStore } from "../core/realtime";
 import type { ToastCenter } from "../core/toast";
-import type { ComponentHealth, MonitorDisk, MonitorSnapshot } from "../core/types";
-import { modal, sparkline } from "../core/ui";
+import { modal } from "../core/ui";
+import { MAX_WIDGETS, widgetMessage, type AppWidgetDefinition, type WidgetInstance, type WidgetStatus } from "../core/widgets";
 import { arrangeWidgets, inflate, nearestFreeSpot, translate, type Point, type Rect, type Size, type WidgetBox } from "./desktop-space";
 
-export interface WidgetDefinition {
-  id: WidgetId;
-  title: string;
-  description: string;
-  icon: string;
+// Resource Monitor's feed and its helpers moved with its widgets.
+export { MonitorFeed, sampleAge, staleAfterMs, type FeedState, type FeedStatus } from "../apps/monitor/widgets";
+
+/** A widget the desktop can show now, with the app it belongs to. */
+export interface AvailableWidget {
+  app: AppDefinition;
+  widget: AppWidgetDefinition;
 }
 
-export const WIDGET_CATALOG: ReadonlyArray<WidgetDefinition> = [
-  { id: "health", title: "System Health", description: "Component status and uptime", icon: "activity" },
-  { id: "cpu-memory", title: "CPU & Memory", description: "Current usage and recent history", icon: "cpu" },
-  { id: "storage", title: "Storage", description: "Used and available capacity", icon: "disk" },
-  { id: "network", title: "Network", description: "Current receive and transmit rates", icon: "network" },
+/** Every widget of the given apps (the ones the account may open now), in app order. */
+export function availableWidgets(apps: AppDefinition[]): AvailableWidget[] {
+  const out: AvailableWidget[] = [];
+  const seen = new Set<string>();
+  for (const app of apps) {
+    for (const widget of app.widgets ?? []) {
+      if (seen.has(widget.id)) continue;
+      seen.add(widget.id);
+      out.push({ app, widget });
+    }
+  }
+  return out;
+}
+
+/** Where starter widgets go: top right, then bottom right, then the rest top right. */
+const STARTER_PLACES: ReadonlyArray<{ x: number; y: number }> = [
+  { x: 1, y: 0 },
+  { x: 1, y: 1 },
 ];
 
-function definition(id: WidgetId): WidgetDefinition {
-  return WIDGET_CATALOG.find((item) => item.id === id) ?? WIDGET_CATALOG[0]!;
+/**
+ * The layout to show: the account's own list, or (for an account that never
+ * chose its own) the starter widgets of the apps it may open.
+ */
+export function effectiveWidgets(
+  appearance: Pick<Appearance, "widgets" | "widgetsCustomized">,
+  available: AvailableWidget[],
+): DesktopWidget[] {
+  if (appearance.widgetsCustomized) return appearance.widgets.map((widget) => ({ ...widget }));
+  return available
+    .filter((entry) => entry.widget.starter)
+    .map((entry, index) => ({ id: entry.widget.id, ...(STARTER_PLACES[index] ?? { x: 1, y: 0 }) }));
 }
 
-// ---------------------------------------------------------------------------
-// Shared monitor feed
-// ---------------------------------------------------------------------------
-
-export type FeedStatus = "idle" | "loading" | "live" | "stale" | "unavailable" | "denied" | "error";
-
-export interface FeedState {
-  status: FeedStatus;
-  snapshot: MonitorSnapshot | null;
-  /** Local time the last sample arrived (0 = never). */
-  receivedAt: number;
-  reason: string;
-  cpu: number[];
-  mem: number[];
-  rx: number[];
-  tx: number[];
-}
-
-const SERIES_POINTS = 40;
-const STALE_CHECK_MS = 5_000;
-
-function push(series: number[], value: number | undefined): number[] {
-  if (typeof value !== "number" || !Number.isFinite(value)) return series;
-  const next = [...series, value];
-  return next.length > SERIES_POINTS ? next.slice(next.length - SERIES_POINTS) : next;
-}
-
-/** `ts → points` series from /api/monitor/history (cpu, mem: `value`; net: rx/tx). */
-function historyPoints(payload: unknown): Array<Record<string, number>> {
-  const points = (payload as { points?: unknown } | null)?.points;
-  return Array.isArray(points) ? (points as Array<Record<string, number>>) : [];
-}
-
-/** "8 s", "3 min", "2 h": how long ago the last sample arrived. */
-export function sampleAge(receivedAt: number, now = Date.now()): string {
-  const seconds = Math.max(0, Math.round((now - receivedAt) / 1000));
-  if (seconds < 60) return `${seconds} s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  return `${Math.round(minutes / 60)} h`;
-}
-
-export function staleAfterMs(snapshot: MonitorSnapshot | null): number {
-  const interval = snapshot?.intervalSecs ?? 5;
-  return Math.max(15_000, interval * 3 * 1000);
-}
-
-export class MonitorFeed {
-  state: FeedState = { status: "idle", snapshot: null, receivedAt: 0, reason: "", cpu: [], mem: [], rx: [], tx: [] };
-  private readonly listeners = new Set<() => void>();
-  private offs: Array<() => void> = [];
-  private timer: number | undefined;
-  private running = false;
-  private generation = 0;
-
-  constructor(
-    private readonly api: ApiClient,
-    private readonly realtime: RealtimeStore,
-    private readonly allowed: () => boolean,
-  ) {}
-
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
-  private emit(): void {
-    for (const listener of this.listeners) {
-      try {
-        listener();
-      } catch (error) {
-        console.error("widget feed listener failed", error);
-      }
-    }
-  }
-
-  private set(patch: Partial<FeedState>): void {
-    this.state = { ...this.state, ...patch };
-    this.emit();
-  }
-
-  get isRunning(): boolean {
-    return this.running;
-  }
-
-  start(): void {
-    if (this.running) return;
-    this.running = true;
-    this.offs.push(this.realtime.on<MonitorSnapshot>("monitor", (snapshot) => this.accept(snapshot)));
-    this.offs.push(this.realtime.onResync(() => void this.refresh(false)));
-    this.timer = window.setInterval(() => this.tick(), STALE_CHECK_MS);
-    void this.refresh(true);
-  }
-
-  stop(): void {
-    this.running = false;
-    this.generation += 1;
-    for (const off of this.offs.splice(0)) off();
-    if (this.timer !== undefined) window.clearInterval(this.timer);
-    this.timer = undefined;
-    this.state = { status: "idle", snapshot: null, receivedAt: 0, reason: "", cpu: [], mem: [], rx: [], tx: [] };
-  }
-
-  /** Fetch a fresh snapshot (and the recent history when asked). */
-  async refresh(withHistory: boolean): Promise<void> {
-    if (!this.running) return;
-    const generation = ++this.generation;
-    if (!this.allowed()) {
-      this.set({ status: "denied", snapshot: null, reason: "Resource Monitor is not available for your account." });
-      return;
-    }
-    if (!this.state.snapshot) this.set({ status: "loading", reason: "" });
-    try {
-      const [snapshot, cpu, mem, net] = await Promise.all([
-        this.api.get<MonitorSnapshot>("/api/monitor/snapshot"),
-        withHistory ? this.history("cpu") : Promise.resolve(null),
-        withHistory ? this.history("mem") : Promise.resolve(null),
-        withHistory ? this.history("net") : Promise.resolve(null),
-      ]);
-      if (generation !== this.generation || !this.running) return;
-      if (cpu) this.state.cpu = cpu.map((point) => point.value ?? 0).slice(-SERIES_POINTS);
-      if (mem) this.state.mem = mem.map((point) => point.value ?? 0).slice(-SERIES_POINTS);
-      if (net) {
-        this.state.rx = net.map((point) => point.rxBytesPerSec ?? 0).slice(-SERIES_POINTS);
-        this.state.tx = net.map((point) => point.txBytesPerSec ?? 0).slice(-SERIES_POINTS);
-      }
-      this.accept(snapshot, { fromHistory: withHistory });
-    } catch (error) {
-      if (generation !== this.generation || !this.running) return;
-      if (error instanceof ApiError && (error.status === 403 || error.status === 401)) {
-        this.set({ status: "denied", snapshot: null, reason: "Resource Monitor is not available for your account." });
-        return;
-      }
-      const reason = error instanceof Error ? error.message : String(error);
-      // Keep showing the last data (marked stale) rather than blanking it.
-      if (this.state.snapshot) this.set({ status: "stale", reason });
-      else this.set({ status: "error", reason });
-    }
-  }
-
-  private async history(metric: "cpu" | "mem" | "net"): Promise<Array<Record<string, number>> | null> {
-    try {
-      const payload = await this.api.get<unknown>("/api/monitor/history", { metric, points: String(SERIES_POINTS) });
-      if ((payload as { available?: boolean } | null)?.available === false) return null;
-      return historyPoints(payload);
-    } catch {
-      return null; // history is optional; live samples still fill the charts
-    }
-  }
-
-  private accept(snapshot: MonitorSnapshot, options: { fromHistory?: boolean } = {}): void {
-    if (!this.running || !snapshot) return;
-    if (!this.allowed()) {
-      this.set({ status: "denied", snapshot: null, reason: "Resource Monitor is not available for your account." });
-      return;
-    }
-    const host = snapshot.host;
-    const next: Partial<FeedState> = { snapshot, receivedAt: Date.now() };
-    if (snapshot.unavailable) {
-      next.status = "unavailable";
-      next.reason = snapshot.reason || "The monitor could not sample this host.";
-    } else {
-      next.status = "live";
-      next.reason = "";
-      // The history already ends with (about) this sample.
-      if (!options.fromHistory || this.state.cpu.length === 0) {
-        next.cpu = push(this.state.cpu, host?.cpuPercent);
-        next.mem = push(this.state.mem, host && host.memoryTotal > 0 ? (host.memoryUsed / host.memoryTotal) * 100 : undefined);
-        next.rx = push(this.state.rx, snapshot.network?.rxBytesPerSec);
-        next.tx = push(this.state.tx, snapshot.network?.txBytesPerSec);
-      }
-    }
-    this.set(next);
-  }
-
-  private tick(): void {
-    if (!this.running) return;
-    const { status, receivedAt, snapshot } = this.state;
-    if (status === "live" && receivedAt > 0 && Date.now() - receivedAt > staleAfterMs(snapshot)) {
-      this.set({ status: "stale", reason: "" });
-      return;
-    }
-    // Refresh "updated … ago" labels.
-    this.emit();
-  }
+/** Widgets of a layout that this desktop shows now (known and allowed). */
+export function shownWidgets(layout: DesktopWidget[], available: AvailableWidget[]): DesktopWidget[] {
+  const ids = new Set(available.map((entry) => entry.widget.id));
+  return layout.filter((widget) => ids.has(widget.id));
 }
 
 // ---------------------------------------------------------------------------
@@ -250,10 +90,12 @@ interface Card {
   pill: HTMLElement;
   body: HTMLElement;
   foot: HTMLElement;
+  instance: WidgetInstance | null;
+  disposers: Array<() => void>;
+  disposed: boolean;
 }
 
-const STATUS_LABEL: Record<FeedStatus, string> = {
-  idle: "Loading",
+const STATUS_LABEL: Record<WidgetStatus, string> = {
   loading: "Loading",
   live: "Live",
   stale: "Stale",
@@ -262,176 +104,9 @@ const STATUS_LABEL: Record<FeedStatus, string> = {
   error: "Error",
 };
 
-function statusDot(status: ComponentHealth["status"]): HTMLElement {
-  return h("span", { class: `widget-dot is-${status}`, ariaHidden: true });
-}
-
-function componentLabel(status: ComponentHealth["status"]): string {
-  if (status === "ok") return "OK";
-  if (status === "warning") return "Warning";
-  if (status === "error") return "Error";
-  return "Off";
-}
-
-function meter(percent: number, label: string): HTMLElement {
-  const clamped = Math.max(0, Math.min(100, percent));
-  const level = clamped >= 90 ? "is-danger" : clamped >= 75 ? "is-warning" : "";
-  return h(
-    "div",
-    { class: `widget-meter ${level}`, role: "meter", ariaLabel: label, ariaValueMin: "0", ariaValueMax: "100", ariaValueNow: String(Math.round(clamped)) },
-    h("span", { class: "widget-meter-fill", style: `width:${clamped.toFixed(1)}%` }),
-  );
-}
-
-function renderHealth(snapshot: MonitorSnapshot): Node[] {
-  const components = snapshot.components ?? [];
-  const attention = components.filter((item) => item.status === "warning" || item.status === "error");
-  const summary =
-    components.length === 0
-      ? "No components reported"
-      : attention.length === 0
-        ? "All components OK"
-        : `${attention.length} need${attention.length === 1 ? "s" : ""} attention`;
-  return [
-    h(
-      "div",
-      { class: "widget-row widget-row-split" },
-      h("span", { class: "widget-strong" }, summary),
-      h("span", { class: "widget-muted" }, `Up ${formatDuration(snapshot.host?.uptimeSecs ?? 0)}`),
-    ),
-    h(
-      "ul",
-      { class: "widget-list" },
-      ...components.map((component) =>
-        h(
-          "li",
-          { class: "widget-list-item", ...(component.detail ? { title: component.detail } : {}) },
-          statusDot(component.status),
-          h("span", { class: "widget-list-name" }, component.name),
-          h("span", { class: `widget-list-value is-${component.status}` }, componentLabel(component.status)),
-        ),
-      ),
-    ),
-  ];
-}
-
-function renderCpuMemory(snapshot: MonitorSnapshot, state: FeedState): Node[] {
-  const host = snapshot.host;
-  const memPercent = host && host.memoryTotal > 0 ? (host.memoryUsed / host.memoryTotal) * 100 : 0;
-  const load = host?.loadAvg?.[0];
-  return [
-    h(
-      "div",
-      { class: "widget-metric" },
-      h(
-        "div",
-        { class: "widget-metric-head" },
-        h("span", { class: "widget-muted" }, "CPU"),
-        h("span", { class: "widget-value" }, formatPercent(host?.cpuPercent ?? 0)),
-      ),
-      sparkline(state.cpu, { width: 220, height: 30 }),
-      h(
-        "div",
-        { class: "widget-muted widget-small" },
-        `${host?.cpuCores ?? "?"} cores${typeof load === "number" ? ` · load ${load.toFixed(2)}` : ""}`,
-      ),
-    ),
-    h(
-      "div",
-      { class: "widget-metric" },
-      h(
-        "div",
-        { class: "widget-metric-head" },
-        h("span", { class: "widget-muted" }, "Memory"),
-        h("span", { class: "widget-value" }, formatPercent(memPercent)),
-      ),
-      sparkline(state.mem, { width: 220, height: 30, color: "var(--chart-2)" }),
-      h("div", { class: "widget-muted widget-small" }, `${formatBytes(host?.memoryUsed ?? 0)} of ${formatBytes(host?.memoryTotal ?? 0)}`),
-    ),
-  ];
-}
-
-const MAX_DISKS = 3;
-
-function renderStorage(snapshot: MonitorSnapshot): Node[] {
-  const disks = [...(snapshot.disks ?? [])]
-    .filter((disk) => disk.totalBytes > 0)
-    .sort((a, b) => b.totalBytes - a.totalBytes);
-  if (disks.length === 0) return [h("div", { class: "widget-muted" }, "No disks reported")];
-  const rows = disks.slice(0, MAX_DISKS).map((disk: MonitorDisk) => {
-    const percent = (disk.usedBytes / disk.totalBytes) * 100;
-    const free = Math.max(0, disk.totalBytes - disk.usedBytes);
-    return h(
-      "div",
-      { class: "widget-disk" },
-      h(
-        "div",
-        { class: "widget-row widget-row-split" },
-        h("span", { class: "widget-strong widget-ellipsis", title: disk.mount }, disk.mount),
-        h("span", { class: "widget-muted" }, formatPercent(percent)),
-      ),
-      meter(percent, `${disk.mount} used`),
-      h("div", { class: "widget-muted widget-small" }, `${formatBytes(free)} free of ${formatBytes(disk.totalBytes)}`),
-    );
-  });
-  if (disks.length > MAX_DISKS) {
-    rows.push(h("div", { class: "widget-muted widget-small" }, `+${disks.length - MAX_DISKS} more in Resource Monitor`));
-  }
-  return rows;
-}
-
-function renderNetwork(snapshot: MonitorSnapshot, state: FeedState): Node[] {
-  const net = snapshot.network;
-  const line = (label: string, icon: string, rate: number | undefined, series: number[], color: string): HTMLElement =>
-    h(
-      "div",
-      { class: "widget-metric" },
-      h(
-        "div",
-        { class: "widget-metric-head" },
-        h("span", { class: "widget-muted widget-icon-label" }, iconSvg(icon, 13), label),
-        h("span", { class: "widget-value" }, formatSpeed(rate ?? 0)),
-      ),
-      sparkline(series, { width: 220, height: 26, color }),
-    );
-  return [
-    line("Receive", "arrowDown", net?.rxBytesPerSec, state.rx, "var(--accent)"),
-    line("Transmit", "arrowUp", net?.txBytesPerSec, state.tx, "var(--chart-3)"),
-    h("div", { class: "widget-muted widget-small" }, `Total ↓ ${formatBytes(net?.rxTotal ?? 0)} · ↑ ${formatBytes(net?.txTotal ?? 0)}`),
-  ];
-}
-
-function renderBody(id: WidgetId, state: FeedState): Node[] {
-  const snapshot = state.snapshot;
-  if (!snapshot) return [];
-  if (id === "health") return renderHealth(snapshot);
-  if (id === "cpu-memory") return renderCpuMemory(snapshot, state);
-  if (id === "storage") return renderStorage(snapshot);
-  return renderNetwork(snapshot, state);
-}
-
 // ---------------------------------------------------------------------------
 // Layer controller
 // ---------------------------------------------------------------------------
-
-/**
- * Widgets shown to an account that never chose its own (and may use Resource
- * Monitor): System Health top-right, CPU & Memory bottom-right. Opposite
- * corners keep them apart whatever their content height.
- */
-export const DEFAULT_WIDGETS: ReadonlyArray<DesktopWidget> = [
-  { id: "health", x: 1, y: 0 },
-  { id: "cpu-memory", x: 1, y: 1 },
-];
-
-/** The layout to show: the account's own list, or the defaults it never replaced. */
-export function effectiveWidgets(
-  appearance: Pick<Appearance, "widgets" | "widgetsCustomized">,
-  monitorAllowed: boolean,
-): DesktopWidget[] {
-  if (appearance.widgetsCustomized) return appearance.widgets.map((widget) => ({ ...widget }));
-  return monitorAllowed ? DEFAULT_WIDGETS.map((widget) => ({ ...widget })) : [];
-}
 
 export interface WidgetLayerOptions {
   layer: HTMLElement;
@@ -439,19 +114,20 @@ export interface WidgetLayerOptions {
   realtime: RealtimeStore;
   appearance: AppearanceService;
   toast: ToastCenter;
-  isMonitorAllowed: () => boolean;
-  openMonitor: () => void;
+  /** Apps this account may open now (installed and allowed), in order. */
+  apps: () => AppDefinition[];
+  openApp: (appId: string, params?: unknown) => void;
   /** Cells the desktop icons use, in the desktop's pixels (the layers' shared offset parent). */
   iconRects?: () => Rect[];
 }
 
 export interface WidgetLayer {
-  /** Show exactly this layout. */
+  /** Show exactly this layout (widgets of apps the account cannot open stay hidden). */
   sync(widgets: DesktopWidget[]): void;
-  /** Show the layout being saved, else the account's saved (or default) layout. */
+  /** Show the layout being saved, else the account's saved (or starter) layout. */
   showSaved(): void;
   openCatalog(): void;
-  /** Re-evaluate access after a permission change. */
+  /** Apps were installed, uninstalled, allowed or revoked: show what is available now. */
   permissionsChanged(): void;
   /** Lay the widgets out again around the icons (after the icons moved). */
   arrange(): void;
@@ -468,7 +144,6 @@ const KEY_STEP = 24;
 
 export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
   const { layer, appearance, toast } = options;
-  const feed = new MonitorFeed(options.api, options.realtime, options.isMonitorAllowed);
   const cards = new Map<WidgetId, Card>();
   let layout: DesktopWidget[] = [];
   let dragging: WidgetId | null = null;
@@ -481,9 +156,8 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
   const dropMarker = h("div", { class: "widget-drop", ariaHidden: true, hidden: true });
   layer.prepend(dropMarker);
 
-  const offFeed = feed.subscribe(() => {
-    for (const card of cards.values()) renderCard(card);
-  });
+  const available = (): AvailableWidget[] => availableWidgets(options.apps());
+  const find = (id: WidgetId): AvailableWidget | undefined => available().find((entry) => entry.widget.id === id);
 
   // Keep every widget inside the usable desktop: on resize and whenever a
   // card's own size changes (content arrives, fonts load).
@@ -583,61 +257,83 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
     });
   }
 
-  function renderCard(card: Card): void {
-    const state = feed.state;
-    const status = state.status;
-    card.el.dataset.status = status;
-    card.pill.className = `widget-pill is-${status}`;
-    card.pill.textContent = STATUS_LABEL[status];
-    let body: Node[];
-    let foot = "";
-    if (status === "idle" || status === "loading" || (status === "live" && !state.snapshot)) {
-      body = [
-        h("div", { class: "skeleton-line", style: "width:70%" }),
-        h("div", { class: "skeleton-line", style: "width:90%" }),
-        h("div", { class: "skeleton-line", style: "width:55%" }),
-      ];
-      foot = "Loading live data…";
-    } else if (status === "denied") {
-      body = [h("div", { class: "widget-message" }, iconSvg("lock", 16), h("span", {}, state.reason))];
-      foot = "Remove it, or ask an administrator for access.";
-    } else if (status === "unavailable") {
-      body = [h("div", { class: "widget-message" }, iconSvg("warning", 16), h("span", {}, state.reason))];
-      foot = state.receivedAt ? `Reported ${relativeTime(state.receivedAt)}` : "";
-    } else if (status === "error") {
-      body = [
-        h("div", { class: "widget-message" }, iconSvg("warning", 16), h("span", {}, `Could not load monitoring data: ${state.reason}`)),
-        h(
-          "button",
-          { class: "btn btn-sm", type: "button", onClick: () => void feed.refresh(true) },
-          iconSvg("refresh", 13),
-          "Retry",
-        ),
-      ];
-    } else {
-      body = renderBody(card.id, state);
-      foot =
-        status === "stale"
-          ? state.reason
-            ? `No new data for ${sampleAge(state.receivedAt)}: ${state.reason}`
-            : `No new data for ${sampleAge(state.receivedAt)}. Waiting for the live connection…`
-          : `Updated ${relativeTime(state.receivedAt)}`;
-    }
+  function setStatus(card: Card, status: WidgetStatus | null): void {
+    card.el.dataset.status = status ?? "";
+    card.pill.hidden = status === null;
+    card.pill.className = status ? `widget-pill is-${status}` : "widget-pill";
+    card.pill.textContent = status ? STATUS_LABEL[status] : "";
     card.el.classList.toggle("is-stale", status === "stale");
-    card.body.replaceChildren(...body);
-    card.foot.textContent = foot;
-    card.foot.hidden = !foot;
   }
 
-  function buildCard(id: WidgetId): Card {
-    const def = definition(id);
-    const pill = h("span", { class: "widget-pill" });
+  function setFooter(card: Card, text: string): void {
+    card.foot.textContent = text;
+    card.foot.hidden = !text;
+  }
+
+  /** Hand the card's body to the widget's own code. */
+  function mountWidget(card: Card, entry: AvailableWidget): void {
+    const failed = (error: unknown): void => {
+      if (card.disposed) return;
+      console.error(`widget ${card.id} failed`, error);
+      setStatus(card, "error");
+      card.body.replaceChildren(widgetMessage("warning", `${entry.widget.title} could not start.`));
+      setFooter(card, "");
+    };
+    try {
+      const result = entry.widget.mount({
+        api: options.api,
+        realtime: options.realtime,
+        body: card.body,
+        setStatus: (status) => {
+          if (!card.disposed) setStatus(card, status);
+        },
+        setFooter: (text) => {
+          if (!card.disposed) setFooter(card, String(text ?? ""));
+        },
+        openApp: (params) => options.openApp(entry.app.id, params),
+        onDispose: (callback) => {
+          card.disposers.push(callback);
+        },
+      });
+      void Promise.resolve(result).then((instance) => {
+        if (!instance) return;
+        if (card.disposed) instance.destroy?.();
+        else card.instance = instance;
+      }, failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  function destroyCard(card: Card): void {
+    if (card.disposed) return;
+    card.disposed = true;
+    resizeObserver?.unobserve(card.el);
+    card.el.remove();
+    try {
+      card.instance?.destroy?.();
+    } catch (error) {
+      console.error(`widget ${card.id} failed to stop`, error);
+    }
+    for (const dispose of card.disposers.splice(0)) {
+      try {
+        dispose();
+      } catch (error) {
+        console.error(`widget ${card.id} failed to stop`, error);
+      }
+    }
+  }
+
+  function buildCard(entry: AvailableWidget): Card {
+    const { app, widget } = entry;
+    const id = widget.id;
+    const pill = h("span", { class: "widget-pill", hidden: true });
     const removeButton = h(
       "button",
       {
         class: "widget-action",
         type: "button",
-        ariaLabel: `Remove ${def.title} widget`,
+        ariaLabel: `Remove ${widget.title} widget`,
         title: "Remove widget",
         onClick: () => remove(id),
       },
@@ -648,40 +344,40 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
       {
         class: "widget-action",
         type: "button",
-        ariaLabel: `Open Resource Monitor`,
-        title: "Open Resource Monitor",
-        onClick: () => options.openMonitor(),
+        ariaLabel: `Open ${app.name}`,
+        title: `Open ${app.name}`,
+        onClick: () => options.openApp(app.id),
       },
       iconSvg("external", 13),
     );
     const head = h(
       "div",
       { class: "widget-head" },
-      h("span", { class: "widget-head-icon" }, iconSvg(def.icon, 15)),
-      h("span", { class: "widget-title" }, def.title),
+      h("span", { class: "widget-head-icon" }, appIconSvg(app.id, widget.icon ?? app.icon, 16)),
+      h("span", { class: "widget-title" }, widget.title),
       pill,
       h("span", { class: "widget-actions" }, openButton, removeButton),
     );
     const body = h("div", { class: "widget-body" });
-    const foot = h("div", { class: "widget-foot" });
+    const foot = h("div", { class: "widget-foot", hidden: true });
     const el = h(
       "section",
       {
         class: "desktop-widget",
         tabIndex: 0,
         role: "group",
-        ariaLabel: `${def.title} widget. Drag the title or use the arrow keys to move it; Delete removes it.`,
-        dataset: { widget: id },
+        ariaLabel: `${widget.title} widget from ${app.name}. Drag the title or use the arrow keys to move it; Delete removes it.`,
+        dataset: { widget: id, app: app.id },
       },
       head,
       body,
       foot,
     );
-    const card: Card = { id, el, head, pill, body, foot };
+    const card: Card = { id, el, head, pill, body, foot, instance: null, disposers: [], disposed: false };
     attachDrag(card);
     attachKeys(card);
     resizeObserver?.observe(el);
-    renderCard(card);
+    mountWidget(card, entry);
     return card;
   }
 
@@ -802,23 +498,25 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
       return;
     }
     if (layout.some((widget) => widget.id === id)) return;
-    const card = cards.get(id) ?? buildCard(id);
+    const entry = find(id);
+    if (!entry) return;
+    if (layout.length >= MAX_WIDGETS) {
+      toast.warning(`A desktop holds up to ${MAX_WIDGETS} widgets. Remove one to add ${entry.widget.title}.`);
+      return;
+    }
+    const card = cards.get(id) ?? buildCard(entry);
     cards.set(id, card);
     card.el.style.visibility = "hidden";
     layer.appendChild(card.el);
-    if (!feed.isRunning) feed.start();
-    renderCard(card);
     // The free spot nearest to the top right (icons fill from the top left).
     const size = sizeOf(card);
     const space = bounds();
     const at = nearestFreeSpot(size, { left: space.width - size.width, top: 0 }, space, obstaclesFor(id));
     if (!at) {
-      resizeObserver?.unobserve(card.el);
-      card.el.remove();
+      destroyCard(card);
       cards.delete(id);
-      if (layout.length === 0) feed.stop();
       toast.warning(
-        `There is no free space on the desktop for ${definition(id).title}. Move or remove icons or widgets, make the window bigger, or choose a smaller Scale in Display settings.`,
+        `There is no free space on the desktop for ${entry.widget.title}. Move or remove icons or widgets, make the window bigger, or choose a smaller Scale in Display settings.`,
       );
       return;
     }
@@ -837,12 +535,10 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
     const hadFocus = card?.el.contains(document.activeElement) ?? false;
     layout = layout.filter((widget) => widget.id !== id);
     if (card) {
-      resizeObserver?.unobserve(card.el);
-      card.el.remove();
+      destroyCard(card);
       cards.delete(id);
     }
     shownAt.delete(id);
-    if (layout.length === 0) feed.stop();
     // The space it used may fit a widget that had no room.
     positionAll();
     persist();
@@ -860,85 +556,108 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
     if (disposed) return;
     // A drag in progress owns its card; its drop saves the final layout.
     if (dragging) return;
+    // The whole layout is kept (and saved), the shown part is what this
+    // account may open now.
     layout = widgets.map((widget) => ({ ...widget }));
-    const wanted = new Set(layout.map((widget) => widget.id));
+    const entries = available();
+    const wanted = new Set(shownWidgets(layout, entries).map((widget) => widget.id));
     for (const [id, card] of cards) {
       if (wanted.has(id)) continue;
-      resizeObserver?.unobserve(card.el);
-      card.el.remove();
+      destroyCard(card);
       cards.delete(id);
       shownAt.delete(id);
     }
     for (const widget of layout) {
+      if (!wanted.has(widget.id)) continue;
       let card = cards.get(widget.id);
       if (!card) {
-        card = buildCard(widget.id);
+        const entry = entries.find((item) => item.widget.id === widget.id);
+        if (!entry) continue;
+        card = buildCard(entry);
         cards.set(widget.id, card);
       }
       // Array order is stacking order.
       layer.appendChild(card.el);
     }
-    if (layout.length > 0 && !feed.isRunning) feed.start();
-    if (layout.length === 0 && feed.isRunning) feed.stop();
     positionAll();
     catalogRefresh?.();
   }
 
   function showSaved(): void {
     if (!appearance.isKnown) return;
-    sync(appearance.pendingWidgets ?? effectiveWidgets(appearance.value, options.isMonitorAllowed()));
+    sync(appearance.pendingWidgets ?? effectiveWidgets(appearance.value, available()));
   }
 
   // ------------------------------------------------------------- catalog
   function openCatalog(): void {
-    const list = h("ul", { class: "widget-catalog", role: "list" });
+    const list = h("div", { class: "widget-catalog-groups" });
     const notice = h("div", { class: "banner banner-warning", hidden: true, role: "status" });
     const render = (): void => {
       const known = appearance.isKnown;
-      const allowed = options.isMonitorAllowed();
-      notice.hidden = known && allowed;
+      const entries = available();
+      const full = layout.length >= MAX_WIDGETS;
+      notice.hidden = known && entries.length > 0;
       notice.textContent = !known
         ? "Your saved desktop could not be loaded yet, so widgets cannot be changed. Try again in a moment."
-        : "These widgets show Resource Monitor data, which is not available for your account.";
+        : "None of the apps you can open offers a widget.";
+      const groups = new Map<string, AvailableWidget[]>();
+      for (const entry of entries) {
+        const group = groups.get(entry.app.id) ?? [];
+        group.push(entry);
+        groups.set(entry.app.id, group);
+      }
       list.replaceChildren(
-        ...WIDGET_CATALOG.map((def) => {
-          const active = layout.some((widget) => widget.id === def.id);
-          const noRoom = active && cards.has(def.id) && !shownAt.has(def.id) && dragging !== def.id;
-          const button = h(
-            "button",
-            {
-              class: `btn btn-sm ${active ? "btn-ghost" : "btn-primary"}`,
-              type: "button",
-              ariaPressed: active,
-              ariaLabel: active ? `Remove ${def.title} from the desktop` : `Add ${def.title} to the desktop`,
-              disabled: !known || (!active && !allowed),
-              onClick: () => (active ? remove(def.id) : add(def.id)),
-            },
-            iconSvg(active ? "close" : "plus", 13),
-            active ? "Remove" : "Add",
-          );
+        ...[...groups.values()].map((group) => {
+          const app = group[0]!.app;
           return h(
-            "li",
-            { class: `widget-catalog-item${active ? " is-active" : ""}` },
-            h("span", { class: "widget-catalog-icon" }, iconSvg(def.icon, 18)),
+            "section",
+            { class: "widget-catalog-group", ariaLabel: `${app.name} widgets` },
+            h("h3", { class: "widget-catalog-app" }, appIconSvg(app.id, app.icon, 18), h("span", {}, app.name)),
             h(
-              "span",
-              { class: "widget-catalog-text" },
-              h(
-                "span",
-                { class: "widget-catalog-title" },
-                def.title,
-                active ? h("span", { class: noRoom ? "badge warning" : "badge" }, noRoom ? "No room" : "On desktop") : null,
-              ),
-              h(
-                "span",
-                { class: "widget-catalog-detail" },
-                noRoom
-                  ? "Hidden: there is no free space for it on this screen. It comes back when there is room (a bigger window, a smaller Scale, or fewer icons)."
-                  : def.description,
-              ),
+              "ul",
+              { class: "widget-catalog", role: "list" },
+              ...group.map(({ widget }) => {
+                const active = layout.some((item) => item.id === widget.id);
+                const noRoom = active && cards.has(widget.id) && !shownAt.has(widget.id) && dragging !== widget.id;
+                const button = h(
+                  "button",
+                  {
+                    class: `btn btn-sm ${active ? "btn-ghost" : "btn-primary"}`,
+                    type: "button",
+                    ariaPressed: active,
+                    ariaLabel: active ? `Remove ${widget.title} from the desktop` : `Add ${widget.title} to the desktop`,
+                    disabled: !known || (!active && full),
+                    title: !active && full ? `A desktop holds up to ${MAX_WIDGETS} widgets` : undefined,
+                    onClick: () => (active ? remove(widget.id) : add(widget.id)),
+                  },
+                  iconSvg(active ? "close" : "plus", 13),
+                  active ? "Remove" : "Add",
+                );
+                return h(
+                  "li",
+                  { class: `widget-catalog-item${active ? " is-active" : ""}` },
+                  h("span", { class: "widget-catalog-icon" }, iconSvg(widget.icon ?? app.icon, 18)),
+                  h(
+                    "span",
+                    { class: "widget-catalog-text" },
+                    h(
+                      "span",
+                      { class: "widget-catalog-title" },
+                      widget.title,
+                      active ? h("span", { class: noRoom ? "badge warning" : "badge" }, noRoom ? "No room" : "On desktop") : null,
+                    ),
+                    h(
+                      "span",
+                      { class: "widget-catalog-detail" },
+                      noRoom
+                        ? "Hidden: there is no free space for it on this screen. It comes back when there is room (a bigger window, a smaller Scale, or fewer icons)."
+                        : widget.description,
+                    ),
+                  ),
+                  button,
+                );
+              }),
             ),
-            button,
           );
         }),
       );
@@ -953,7 +672,7 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
         h(
           "p",
           { class: "muted small" },
-          "Live resource widgets for your desktop. Drag a widget by its title to move it; your layout is saved to your account.",
+          "Each app brings its own widgets, and installing an app can add them for you. Drag a widget by its title to move it; your layout is saved to your account.",
         ),
         notice,
         list,
@@ -966,21 +685,17 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
   }
 
   function permissionsChanged(): void {
-    // Defaults depend on access: show them once Resource Monitor is granted,
-    // drop them when it is revoked (a saved layout shows "No access" instead).
+    // Apps installed, uninstalled, allowed or revoked: their widgets follow.
     showSaved();
-    if (feed.isRunning) void feed.refresh(true);
     catalogRefresh?.();
   }
 
   function dispose(): void {
     disposed = true;
     window.clearTimeout(keySaveTimer);
-    offFeed();
-    feed.stop();
+    for (const card of cards.values()) destroyCard(card);
     resizeObserver?.disconnect();
     if (!resizeObserver) window.removeEventListener("resize", onWindowResize);
-    for (const card of cards.values()) card.el.remove();
     cards.clear();
     shownAt.clear();
     dropMarker.remove();
