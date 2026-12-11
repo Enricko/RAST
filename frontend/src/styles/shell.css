@@ -1114,83 +1114,11 @@ body.app-ready #boot-splash {
 
 /* ------------------------------------------------------------- start menu */
 
-.start-menu {
-  left: max(12px, var(--safe-left, 0px));
-  width: min(472px, calc(100 * var(--vw) - 24px));
-  max-height: min(660px, calc(100 * var(--vh) - var(--taskbar-total) - 22px));
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  overflow: auto;
-}
-
-.start-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 2px 2px 4px;
-}
-
-.start-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.start-logo {
-  width: 36px;
-  height: 36px;
-  border-radius: 11px;
-  display: grid;
-  place-items: center;
-  background: linear-gradient(145deg, rgba(79, 140, 255, 0.32), rgba(45, 212, 191, 0.2));
-  border: 1px solid var(--border);
-  color: var(--text);
-  flex: 0 0 auto;
-}
-
-.start-brand-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.start-title {
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.start-sub {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.start-hint {
-  font-size: 10.5px;
-  color: var(--text-faint);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 2px 8px;
-  flex: 0 0 auto;
-}
+/* Layout, sizes and the fixed footer: styles/start-menu.css (loaded last). */
 
 .menu-search {
   width: 100%;
   height: 36px;
-}
-
-.start-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
 }
 
 .menu-app {
@@ -1308,12 +1236,6 @@ body.app-ready #boot-splash {
 .recent-chip:hover {
   color: var(--text);
   border-color: var(--border-strong);
-}
-
-.start-footer {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
 }
 
 .menu-item {
@@ -1831,18 +1753,6 @@ body.app-ready #boot-splash {
     display: none;
   }
 
-  .start-menu {
-    left: 8px;
-    right: 8px;
-    width: auto;
-    max-height: calc(100 * var(--vh) - var(--taskbar-total) - 16px);
-    border-radius: var(--radius-lg) var(--radius-lg) 6px 6px;
-  }
-
-  .start-grid {
-    grid-template-columns: 1fr;
-  }
-
   .menu-app-desc {
     -webkit-line-clamp: 1;
   }
@@ -1864,15 +1774,6 @@ body.app-ready #boot-splash {
 }
 
 @container rast-stage (max-width: 480px) {
-  .start-menu {
-    max-height: calc(100 * var(--vh) - var(--taskbar-total) - 8px);
-    padding: 12px;
-  }
-
-  .start-grid {
-    gap: 4px;
-  }
-
   .desktop-icon-glyph {
     width: 38px;
     height: 38px;
