@@ -9,18 +9,38 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
-
 ### Added
+
+- **Server alerts** (Control Panel → Alerts, administrators). RAST watches
+  disks, CPU, memory and Docker containers and tells every administrator when
+  a disk fills up (90 % by default), CPU or memory stays above 90 % for 5
+  minutes, or a container that was running stops, keeps restarting or turns
+  unhealthy. Each threshold, how long it must last, which containers to leave
+  alone and a cooldown are set on the page; alerts are checked every 30
+  seconds. Each alert sends one message when it starts and, optionally, one
+  when it ends. Besides the notification bell, alerts can go by **email**
+  through RAST's own Mail (from the address of the administrator who saved the
+  settings) and to a **webhook** (JSON that Slack, Mattermost and Discord show
+  as a message). **Send a test alert** tries both. New routes `GET`/`PUT
+  /api/alerts` and `POST /api/alerts/test`, a new realtime event
+  `alerts.changed`, and audit actions `alerts.update`, `alerts.test` and
+  `alerts.email`. The settings live in the settings table, so there is no
+  schema change.
+  - Alerts are **on by default** after the upgrade, with in-app notifications
+    only (email and the webhook stay off until set up).
+  - What the alerts know is saved too: a restart or an update does not send
+    an alert again, and a container that was running before a reboot and did
+    not come back still alerts. Docker itself not answering for the
+    container rule's minutes is an alert of its own.
+  - A webhook gets one post per check with every alert in it, tried again
+    after 2 and 5 seconds when it cannot be reached or answers with a server
+    error.
+  - Alert emails keep a copy in the sending administrator's Sent folder (it
+    counts toward their storage) and are logged as `alerts.email`, not as mail
+    they sent. A full data disk can stop the email; the notification still
+    shows.
+  - **Send a test alert** works once every 10 seconds, and only while alerts
+    are on.
 
 - The start menu's search finds Control Panel pages and their tabs and files
   and folders in your Home, as well as apps, grouped under Applications,
@@ -35,6 +55,17 @@ this file by `scripts/changelog-section.sh`.
 
 - The clock panel (click the time on the taskbar) opens again; it failed
   before showing anything.
+
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
 ## [0.12.1] - 2026-12-10
 

@@ -52,6 +52,7 @@ export const PAGES: PageInfo[] = [
   { id: "hardware", label: "Hardware", icon: "gpu", adminOnly: true },
   { id: "network", label: "Network", icon: "network", adminOnly: true },
   { id: "security", label: "Security", icon: "shield", adminOnly: true },
+  { id: "alerts", label: "Alerts", icon: "bell", adminOnly: true },
   { id: "update", label: "Update", icon: "download", adminOnly: true },
   { id: "settings", label: "Settings", icon: "settings", adminOnly: true },
 ];
@@ -61,7 +62,7 @@ export const GROUPS: NavGroup[] = [
   { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
   { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
   { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
-  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "update", "settings"] },
+  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "alerts", "update", "settings"] },
 ];
 
 /** What the search finds: pages, and the tabs inside them. */
@@ -99,6 +100,7 @@ export const SEARCH: SearchEntry[] = [
   { tab: "components", words: "components health host resources database cpu memory install server" },
   { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel", adminOnly: true },
   { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs", adminOnly: true },
+  { tab: "alerts", words: "alerts alarm notify notification email webhook slack discord disk full cpu memory container down stopped docker threshold cooldown" },
   { tab: "update", words: "update upgrade version release helper whats new" },
   { tab: "settings", words: "settings preferences site name login message retention quota server" },
   { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },

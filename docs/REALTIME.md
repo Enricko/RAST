@@ -74,6 +74,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `app.changed` | Admin | `{appId, status, containers}` |
 | `app.logs` | Admin | `{appId, lines:[{ts,stream,message}]}` (bounded stream) |
 | `docker.changed` | Admin | `{available, version, reason}` |
+| `alerts.changed` | Admin | `{part:"alerts"}` (Control Panel → Alerts reads the rules, what is firing and the last deliveries again) |
 | `docker.inventory` | Admin | `{kind: "containers"\|"images"\|"volumes", source?: "docker"}` after a container, image or volume change made in RAST, and (`source: "docker"`) the moment Docker reports one made outside it: the worker's `events` stream passes on `docker events` as type + action only (`src/worker/events.rs`, `src/docker/watch.rs`; changes within 400 ms are announced once). Applications reloads its lists and an open container page |
 | `studio.changed` | UserAndAdmin(owner), app `studio` | `{projectId, reason:"created"\|"updated"\|"deleted"\|"started"\|"stopped"\|"exited"\|"undeployed"\|"packaged"}` (Sandbox Studio reloads its projects; `started` reloads the preview in other windows) |
 | `studio.logs` | UserAndAdmin(owner), app `studio` | `{projectId, reason:"output"}` at most every 300 ms while a running project prints (Studio reads `GET …/logs` for the selected project) |

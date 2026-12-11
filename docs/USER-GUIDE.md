@@ -203,12 +203,25 @@ them:
 | **Personal** | **Profile** (name, password, 2-factor sign-in, your browsers and apps that open windows as you) · **Appearance** |
 | **File Sharing** | **Shared folders** · **Users & Groups** (for others: **My Groups**) |
 | **Connectivity** | **Network** (read only) · **Security** · **Mail** |
-| **System** | **Storage** · **Components** · **Update** · **Settings** |
+| **System** | **Storage** · **Components** · **Alerts** · **Update** · **Settings** |
 
 **Security** (administrators) has tabs for sign-in and session policy,
 2-factor and lockout rules, the firewall (ufw), iptables, fail2ban, **Auto
 Block** of addresses that keep guessing, SSL certificates and their expiry,
 and CPU mitigations. fail2ban, ufw and CPU microcode install with one click.
+
+**Alerts** (administrators) tells you when the server needs attention: a
+disk filling up, CPU or memory staying high, or a Docker container that was
+running and has stopped, keeps restarting or reports itself unhealthy. Every
+administrator gets a notification; alerts can also go by email (through
+RAST's Mail, so Mail needs a domain and, for outside addresses, sending set
+up) and to a webhook such as a Slack, Mattermost or Discord incoming webhook.
+Set the thresholds, how long a problem must last, containers to ignore and a
+cooldown on the page, and use **Send a test alert** to check that messages
+arrive. Each problem sends one message when it starts and, if you like, one
+when it is over. Alerts are on from the start (notifications only), and they
+carry on across restarts: a container that was running before a reboot and
+did not come back is reported too.
 
 **Update** (administrators) checks for new RAST releases every 6 hours and
 updates with **Update now**; RAST restarts by itself and the desktop offers

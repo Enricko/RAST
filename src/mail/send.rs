@@ -364,6 +364,28 @@ pub async fn send(
     ip: &str,
     compose: &Compose,
 ) -> AppResult<Value> {
+    send_as(state, user, ip, compose, By::Person).await
+}
+
+/// Who a message is sent by, for its record and the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// The account itself, from the compose window (`mail.send`).
+    Person,
+    /// RAST's alerts, from that account's address: the log says
+    /// `alerts.email`, not that the account sent it. The account still
+    /// keeps the Sent copy and hears when it could not be delivered.
+    Alerts,
+}
+
+/// [`send`], saying who sends it.
+pub async fn send_as(
+    state: &AppState,
+    user: &AuthUser,
+    ip: &str,
+    compose: &Compose,
+    by: By,
+) -> AppResult<Value> {
     let address = sender(state, user, compose.from).await?;
     let parse = |list: &[String]| -> AppResult<Vec<Mailbox>> {
         list.iter()
@@ -545,18 +567,20 @@ pub async fn send(
         }
     }
     super::changed(state, address.id).await;
+    let detail = format!(
+        "{} recipient(s), {} on this server",
+        all.len(),
+        all.len() - external.len()
+    );
+    let log = match by {
+        By::Person => AuditLog::new("mail.send").actor(user).ip(ip),
+        By::Alerts => AuditLog::new("alerts.email"),
+    };
     audit::record_with_events(
         &state.db,
         &state.events,
-        AuditLog::new("mail.send")
-            .actor(user)
-            .ip(ip)
-            .object("mail_address", address.address.clone())
-            .detail(format!(
-                "{} recipient(s), {} on this server",
-                all.len(),
-                all.len() - external.len()
-            )),
+        log.object("mail_address", address.address.clone())
+            .detail(detail),
     )
     .await;
     if !external.is_empty() {

@@ -11139,3 +11139,347 @@ async fn host_api_13_reads_byte_ranges_and_keeps_whole_files() {
     let (status, _, _) = read(json!({"userId": alice, "path": "/missing", "offset": 0})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// A web server that answers one request with 200 and hands back what it got.
+async fn fake_webhook() -> (u16, tokio::task::JoinHandle<(String, Value)>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), serde_json::from_str(body).unwrap())
+    });
+    (port, task)
+}
+
+/// Control Panel → Alerts: administrators only, checked settings, and a
+/// test that really goes out by email (through Mail's SMTP service) and to
+/// a webhook.
+#[tokio::test]
+async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
+    let server = TestServer::start().await;
+    let admin = mail_setup(&server).await;
+    let dana = server.login("dana", USER_PASSWORD).await;
+
+    let (status, _, _) = server
+        .request("GET", "/api/alerts", None, dana.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/alerts",
+            Some(json!({})),
+            dana.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The defaults: every rule on, nowhere to send yet.
+    let (status, _, view) = server
+        .request("GET", "/api/alerts", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["settings"]["enabled"], true);
+    assert_eq!(view["settings"]["disk"]["percent"], 90);
+    assert_eq!(view["settings"]["cpu"]["minutes"], 5);
+    assert_eq!(view["settings"]["cooldownMinutes"], 60);
+    assert_eq!(view["settings"]["email"]["enabled"], false);
+    assert_eq!(view["active"], json!([]));
+    assert_eq!(view["mail"]["domain"], "lufria.tech");
+    assert_eq!(view["mail"]["from"], "admin@lufria.tech");
+    assert_eq!(view["mail"]["sending"], false);
+
+    // Settings are checked.
+    let mut settings = view["settings"].clone();
+    settings["disk"]["percent"] = json!(100);
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/alerts",
+            Some(settings),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let mut settings = view["settings"].clone();
+    settings["email"] = json!({"enabled": true, "to": []});
+    let (status, _, _) = server
+        .request(
+            "PUT",
+            "/api/alerts",
+            Some(settings),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Email to an outside address and a webhook.
+    let (smtp_port, smtp) = fake_smtp().await;
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/mail/admin/smtp",
+            Some(json!({"host": "127.0.0.1", "port": smtp_port, "security": "none"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (hook_port, hook) = fake_webhook().await;
+    let mut settings = view["settings"].clone();
+    settings["disk"]["percent"] = json!(85);
+    settings["email"] = json!({"enabled": true, "to": ["Ops <ops@example.test>"]});
+    settings["webhook"] =
+        json!({"enabled": true, "url": format!("http://127.0.0.1:{hook_port}/hooks/secret-token")});
+    let (status, _, saved) = server
+        .request(
+            "PUT",
+            "/api/alerts",
+            Some(settings.clone()),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["settings"]["disk"]["percent"], 85);
+    assert_eq!(saved["mail"]["sending"], true);
+    let (_, _, reread) = server
+        .request("GET", "/api/alerts", None, admin.headers())
+        .await;
+    assert_eq!(reread["settings"], saved["settings"]);
+
+    let (status, _, report) = server
+        .request(
+            "POST",
+            "/api/alerts/test",
+            Some(settings.clone()),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["email"]["ok"], true, "{report}");
+    assert_eq!(report["webhook"]["ok"], true, "{report}");
+    // Another test right away waits (each may email ten addresses), and
+    // only administrators may test at all.
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/alerts/test",
+            Some(settings.clone()),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/alerts/test",
+            Some(settings),
+            dana.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (head, payload) = tokio::time::timeout(std::time::Duration::from_secs(20), hook)
+        .await
+        .expect("the webhook was called")
+        .unwrap();
+    assert!(
+        head.starts_with("POST /hooks/secret-token HTTP/1.1"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{head}"
+    );
+    assert_eq!(payload["state"], "test");
+    assert_eq!(payload["title"], "Test alert from RAST");
+    assert!(payload["text"]
+        .as_str()
+        .unwrap()
+        .contains("Test alert from RAST"));
+
+    let (commands, data) = tokio::time::timeout(std::time::Duration::from_secs(20), smtp)
+        .await
+        .expect("the alert reached the SMTP server")
+        .unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("MAIL FROM:<admin@lufria.tech>")),
+        "{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("RCPT TO:<ops@example.test>")),
+        "{commands:?}"
+    );
+    assert!(
+        data.contains("Subject: [RAST] Test alert from RAST"),
+        "{data}"
+    );
+    assert!(data.contains("TEST: Test alert from RAST"), "{data}");
+
+    // The test notification went to the caller only.
+    let notes = |user_id: i64| {
+        let db = server.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT title FROM notifications WHERE user_id = ? ORDER BY created_at",
+            )
+            .bind(user_id)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        notes(admin.user_id).await,
+        vec!["Test alert from RAST".to_string()]
+    );
+    assert!(notes(dana.user_id).await.is_empty());
+
+    // The last results show in Control Panel, and the log keeps no address
+    // or webhook URL.
+    let (_, _, view) = server
+        .request("GET", "/api/alerts", None, admin.headers())
+        .await;
+    assert_eq!(view["delivery"]["email"]["ok"], true);
+    assert_eq!(view["delivery"]["webhook"]["ok"], true);
+    let details: Vec<String> =
+        sqlx::query_scalar("SELECT detail FROM audit_logs WHERE action LIKE 'alerts.%'")
+            .fetch_all(&server.state.db)
+            .await
+            .unwrap();
+    // Saved, the email (sent by RAST's alerts, not by the administrator) and the test.
+    assert_eq!(details.len(), 3, "{details:?}");
+    let sent_by_admin: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'mail.send'")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert_eq!(sent_by_admin, 0);
+    assert!(
+        details
+            .iter()
+            .all(|d| !d.contains("secret-token") && !d.contains("ops@example.test")),
+        "{details:?}"
+    );
+}
+
+/// A real alert reaches every administrator in the app; with email off and
+/// no webhook nothing else is tried.
+#[tokio::test]
+async fn real_alerts_notify_every_administrator() {
+    use rast::alerts::{deliver, Event, Kind, Settings};
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("second", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("dana", USER_PASSWORD, Role::User).await;
+    let event = Event {
+        key: "disk:/srv".into(),
+        kind: Kind::Firing,
+        severity: "error",
+        title: "Disk /srv is 96% full".into(),
+        body: "4.0 GB free of 100 GB.".into(),
+        app: "monitor",
+    };
+    let report = deliver::deliver(
+        &server.state,
+        &Settings::default(),
+        &[event],
+        deliver::Audience::Admins,
+    )
+    .await;
+    assert!(report.email.is_none() && report.webhook.is_none());
+    for (name, expected) in [("admin", 1), ("second", 1), ("dana", 0)] {
+        let id = server.user_id(name).await;
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT title, kind, app_id FROM notifications WHERE user_id = ?")
+                .bind(id)
+                .fetch_all(&server.state.db)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), expected, "{name}: {rows:?}");
+        if expected == 1 {
+            assert_eq!(
+                rows[0],
+                (
+                    "Disk /srv is 96% full".into(),
+                    "error".into(),
+                    "monitor".into()
+                )
+            );
+        }
+    }
+}
+
+/// Email alerts need Mail: without a domain the test says so instead of
+/// failing quietly.
+#[tokio::test]
+async fn alert_emails_explain_what_mail_still_needs() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (_, _, view) = server
+        .request("GET", "/api/alerts", None, admin.headers())
+        .await;
+    assert_eq!(view["mail"]["domain"], Value::Null);
+    assert_eq!(view["mail"]["from"], Value::Null);
+    let mut settings = view["settings"].clone();
+    settings["email"] = json!({"enabled": true, "to": ["ops@example.test"]});
+    let (status, _, report) = server
+        .request(
+            "POST",
+            "/api/alerts/test",
+            Some(settings),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["email"]["ok"], false);
+    assert!(
+        report["email"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Control Panel → Mail"),
+        "{report}"
+    );
+    assert_eq!(report["webhook"], Value::Null);
+}

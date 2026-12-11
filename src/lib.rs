@@ -5,6 +5,7 @@
 //! backups and audit logs — shipped as a single Rust binary.
 
 pub mod access;
+pub mod alerts;
 pub mod api;
 pub mod appearance;
 pub mod apphost;

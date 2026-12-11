@@ -710,6 +710,32 @@ Live updates: `GET /api/events` (SSE). Events: `monitor` (every interval),
 `job.queued|start|progress|done|failed|cancelled`, `notice`.
 Each event has `event: <kind>`, `data: {...}`; include `id` for `Last-Event-ID`.
 
+## Alerts (admin; Control Panel → Alerts)
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/alerts` | `{settings, active:[{key, title, severity, since, notified}], delivery:{email, webhook}, mail:{domain, sending, from}, docker, tickSecs}`; `email` and `webhook` are the last attempt `{at, ok, detail}` or `null` |
+| PUT | `/api/alerts` | the whole `settings` object (below); answers like `GET`. Audited as `alerts.update` without addresses or the webhook URL |
+| POST | `/api/alerts/test` | a `settings` object, saved or not: sends one test alert to the caller's notifications and to the email and webhook it turns on. Answers `{email, webhook}`, each `{at, ok, detail}` or `null`. Audited as `alerts.test`. One test per 10 seconds (`429` with `Retry-After` otherwise) |
+
+`settings`: `{enabled, cpu:{enabled, percent, minutes}, memory:{…},
+disk:{…}, containers:{enabled, minutes, ignore:[name]}, cooldownMinutes,
+notifyResolved, email:{enabled, to:[address]}, webhook:{enabled, url}}`.
+`percent` is 10–99; `minutes` is 1–1440 for CPU and memory and 0–1440 for
+disks and containers; `cooldownMinutes` is 5–10080; at most 10 recipients and
+100 ignored containers. Email goes through RAST's Mail from the personal
+address of the administrator who last saved the settings (a copy stays in
+their Sent folder; the audit action is `alerts.email`). A webhook gets one
+`POST` per check with JSON `{text, content, count, alerts:[{state, severity,
+key, title, message}], server, url, at}` plus the first alert's `state,
+severity, key, title, message` at the top (`state` is `firing`, `resolved` or
+`test`; `text` and `content` hold one line per alert), with no redirects, a 10
+second timeout, and two more tries after 2 and 5 seconds when it cannot be
+reached or answers `5xx` or `429`. The rules' memory is kept in the settings
+table (`alerts.state`) across restarts. With the container rule on, Docker not
+answering for the rule's minutes is an alert with key `docker`. Changes and
+alert state publish `alerts.changed` (Admin).
+
 ## Backup Center (admin; read-only grant sees status metadata)
 
 Archives contain the account database (password/session hashes), the server

@@ -10,6 +10,7 @@ import type { AppContext, AppDefinition } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
+import { renderAlertsTab } from "./alerts";
 import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
@@ -51,6 +52,7 @@ const RENDERERS: Record<string, TabRenderer> = {
   hardware: renderHardwareTab,
   network: renderNetworkTab,
   security: renderSecurityTab,
+  alerts: renderAlertsTab,
   update: renderUpdateTab,
   settings: renderSettingsTab,
 };
@@ -334,6 +336,8 @@ function tabDescription(tabId: string, isAdmin: boolean): string {
       return "Sign-in protection, firewall, iptables, fail2ban, auto block and SSL certificates";
     case "hardware":
       return "Video encoders, who uses them and which apps may";
+    case "alerts":
+      return "Email and webhook alerts when a disk fills, CPU or memory stays high, or a container stops";
     case "update":
       return "RAST version and updates";
     case "settings":

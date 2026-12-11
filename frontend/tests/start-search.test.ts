@@ -113,3 +113,8 @@ test("arrow keys walk the results and leave for the search box at the top", () =
   assert.equal(nextResultIndex(0, 3, "Enter"), null);
   assert.equal(nextResultIndex(0, 0, "ArrowDown"), null);
 });
+
+test("the Alerts page is found by administrators only", () => {
+  assert.ok(findPages("webhook", true).some((hit) => hit.tab === "alerts" && hit.page === "Alerts"));
+  assert.ok(!findPages("webhook", false).some((hit) => hit.tab === "alerts"));
+});
