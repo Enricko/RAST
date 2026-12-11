@@ -23,8 +23,24 @@ this file by `scripts/changelog-section.sh`.
   settings) and to a **webhook** (JSON that Slack, Mattermost and Discord show
   as a message). **Send a test alert** tries both. New routes `GET`/`PUT
   /api/alerts` and `POST /api/alerts/test`, a new realtime event
-  `alerts.changed`, and audit actions `alerts.update` and `alerts.test`. The
-  settings live in the settings table, so there is no schema change.
+  `alerts.changed`, and audit actions `alerts.update`, `alerts.test` and
+  `alerts.email`. The settings live in the settings table, so there is no
+  schema change.
+  - Alerts are **on by default** after the upgrade, with in-app notifications
+    only (email and the webhook stay off until set up).
+  - What the alerts know is saved too: a restart or an update does not send
+    an alert again, and a container that was running before a reboot and did
+    not come back still alerts. Docker itself not answering for the
+    container rule's minutes is an alert of its own.
+  - A webhook gets one post per check with every alert in it, tried again
+    after 2 and 5 seconds when it cannot be reached or answers with a server
+    error.
+  - Alert emails keep a copy in the sending administrator's Sent folder (it
+    counts toward their storage) and are logged as `alerts.email`, not as mail
+    they sent. A full data disk can stop the email; the notification still
+    shows.
+  - **Send a test alert** works once every 10 seconds, and only while alerts
+    are on.
 
 ### Planned
 

@@ -16,8 +16,9 @@ use super::{Event, Kind, Outcome, Settings};
 
 /// How long a webhook may take to answer.
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Webhook calls per check at most (one per alert).
-const MAX_WEBHOOK_CALLS: usize = 10;
+/// Pauses before the second and third try when a webhook fails to answer
+/// or answers with a server error (Slack or Discord having a bad moment).
+const WEBHOOK_RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
 /// Who gets the in-app notification.
 #[derive(Debug, Clone, Copy)]
@@ -80,34 +81,31 @@ pub async fn deliver(
         report.email = Some(outcome);
     }
     if settings.webhook.enabled && !settings.webhook.url.is_empty() {
+        // One post per check with every alert in it (like the email), so a
+        // burst of alerts is one message, and none is left out.
         let site = site_name(state).await;
-        let mut outcome = Outcome {
-            at: db::now_ms(),
-            ok: true,
-            detail: String::new(),
-        };
-        let mut sent = 0;
-        for event in events.iter().take(MAX_WEBHOOK_CALLS) {
-            let payload = webhook_payload(
-                event,
-                &site,
-                state.config.public_url.as_deref(),
-                db::now_ms(),
-            );
-            match post_webhook(settings.webhook.url.clone(), payload).await {
-                Ok(()) => sent += 1,
-                Err(detail) => {
-                    // The URL is not logged: it often carries a token.
-                    tracing::warn!(error = %detail, "alert webhook failed");
-                    outcome.ok = false;
-                    outcome.detail = detail;
+        let payload = webhook_payload(
+            events,
+            &site,
+            state.config.public_url.as_deref(),
+            db::now_ms(),
+        );
+        let outcome = match post_with_retries(&settings.webhook.url, &payload).await {
+            Ok(()) => Outcome {
+                at: db::now_ms(),
+                ok: true,
+                detail: format!("{} alert(s) posted", events.len()),
+            },
+            Err(detail) => {
+                // The URL is not logged: it often carries a token.
+                tracing::warn!(error = %detail, "alert webhook failed");
+                Outcome {
+                    at: db::now_ms(),
+                    ok: false,
+                    detail,
                 }
             }
-        }
-        outcome.at = db::now_ms();
-        if outcome.ok {
-            outcome.detail = format!("{sent} alert(s) posted");
-        }
+        };
         state.alerts.note_webhook(outcome.clone());
         report.webhook = Some(outcome);
     }
@@ -204,7 +202,7 @@ async fn send_email(
         text,
         ..Default::default()
     };
-    mail::send::send(state, &user, "", &compose)
+    mail::send::send_as(state, &user, "", &compose, mail::send::By::Alerts)
         .await
         .map_err(|e| e.to_string())?;
     Ok(format!(
@@ -247,30 +245,79 @@ pub fn email_text(
     (subject, text)
 }
 
-/// What a webhook receives: `text` for Slack and Mattermost, `content` for
-/// Discord, and the fields one by one for anything else.
-pub fn webhook_payload(event: &Event, site: &str, public_url: Option<&str>, now: i64) -> Value {
-    let mark = match event.kind {
-        Kind::Firing => "🔴",
-        Kind::Resolved => "✅",
-        Kind::Test => "ℹ️",
+/// What a webhook receives for the alerts of one check: `text` for Slack
+/// and Mattermost, `content` for Discord (one line per alert), `alerts`
+/// with each alert's fields, and the first alert's fields at the top for
+/// tools that read one alert at a time.
+pub fn webhook_payload(events: &[Event], site: &str, public_url: Option<&str>, now: i64) -> Value {
+    let line = |event: &Event| {
+        let mark = match event.kind {
+            Kind::Firing => "🔴",
+            Kind::Resolved => "✅",
+            Kind::Test => "ℹ️",
+        };
+        format!("{mark} [{site}] {} — {}", event.title, event.body)
     };
-    let line = format!("{mark} [{site}] {} — {}", event.title, event.body);
-    json!({
-        "text": line,
-        "content": line,
-        "state": event.kind,
-        "severity": event.severity,
-        "key": event.key,
-        "title": event.title,
-        "message": event.body,
+    let text = events.iter().map(line).collect::<Vec<_>>().join("\n");
+    let fields = |event: &Event| {
+        json!({
+            "state": event.kind,
+            "severity": event.severity,
+            "key": event.key,
+            "title": event.title,
+            "message": event.body,
+        })
+    };
+    let mut payload = json!({
+        "text": text,
+        "content": text,
+        "count": events.len(),
+        "alerts": events.iter().map(fields).collect::<Vec<_>>(),
         "server": site,
         "url": public_url,
         "at": now,
-    })
+    });
+    if let (Some(first), Some(object)) = (events.first(), payload.as_object_mut()) {
+        if let Some(top) = fields(first).as_object() {
+            for (key, value) in top {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    payload
 }
 
-async fn post_webhook(url: String, payload: Value) -> Result<(), String> {
+/// Post `payload`, trying again after [`WEBHOOK_RETRIES`] when the webhook
+/// cannot be reached or answers with a server error.
+async fn post_with_retries(url: &str, payload: &Value) -> Result<(), String> {
+    let mut pauses = WEBHOOK_RETRIES.iter();
+    let mut tries = 1;
+    loop {
+        match post_webhook(url.to_string(), payload.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(failure) => match (failure.retry, pauses.next()) {
+                (true, Some(pause)) => {
+                    tokio::time::sleep(*pause).await;
+                    tries += 1;
+                }
+                _ if tries > 1 => return Err(format!("{} (tried {tries} times)", failure.detail)),
+                _ => return Err(failure.detail),
+            },
+        }
+    }
+}
+
+/// Why a webhook post failed, and whether another try may help.
+struct PostFailure {
+    detail: String,
+    retry: bool,
+}
+
+async fn post_webhook(url: String, payload: Value) -> Result<(), PostFailure> {
+    let final_ = |detail: String| PostFailure {
+        detail,
+        retry: false,
+    };
     tokio::task::spawn_blocking(move || {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(WEBHOOK_TIMEOUT))
@@ -279,26 +326,31 @@ async fn post_webhook(url: String, payload: Value) -> Result<(), String> {
             .http_status_as_error(false)
             .build()
             .new_agent();
-        let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(&payload).map_err(|e| final_(e.to_string()))?;
         let response = agent
             .post(&url)
             .header("content-type", "application/json")
             .send(&body[..])
-            .map_err(|e| {
-                format!(
+            .map_err(|e| PostFailure {
+                detail: format!(
                     "could not reach the webhook: {}",
                     redact(&e.to_string(), &url)
-                )
+                ),
+                retry: true,
             })?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             Ok(())
         } else {
-            Err(format!("the webhook answered HTTP {status}"))
+            Err(PostFailure {
+                detail: format!("the webhook answered HTTP {status}"),
+                // A server error or "slow down" may pass; a 4xx will not.
+                retry: status >= 500 || status == 429,
+            })
         }
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| final_(e.to_string()))?
 }
 
 /// Error texts may repeat the URL; keep its path (and any token) out.
@@ -373,7 +425,7 @@ mod tests {
     #[test]
     fn webhooks_get_slack_and_discord_fields() {
         let payload = webhook_payload(
-            &event(Kind::Firing, "Disk / is 96% full"),
+            &[event(Kind::Firing, "Disk / is 96% full")],
             "homelab",
             None,
             5,
@@ -388,6 +440,23 @@ mod tests {
             .contains("[homelab] Disk / is 96% full — 4.0 GB free"));
         assert_eq!(payload["url"], Value::Null);
         assert_eq!(payload["at"], 5);
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["alerts"][0]["key"], "disk:/");
+    }
+
+    #[test]
+    fn a_burst_of_alerts_is_one_webhook_post() {
+        let events: Vec<Event> = (0..15)
+            .map(|n| event(Kind::Firing, &format!("Container app{n} stopped")))
+            .collect();
+        let payload = webhook_payload(&events, "homelab", None, 5);
+        assert_eq!(payload["count"], 15);
+        assert_eq!(payload["alerts"].as_array().unwrap().len(), 15);
+        let text = payload["text"].as_str().unwrap();
+        assert_eq!(text.lines().count(), 15, "{text}");
+        assert!(text.contains("Container app14 stopped"));
+        // The first alert's fields stay at the top.
+        assert_eq!(payload["title"], "Container app0 stopped");
     }
 
     #[test]

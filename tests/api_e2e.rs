@@ -11280,13 +11280,33 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
         .request(
             "POST",
             "/api/alerts/test",
-            Some(settings),
+            Some(settings.clone()),
             admin.headers_with_csrf(),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["email"]["ok"], true, "{report}");
     assert_eq!(report["webhook"]["ok"], true, "{report}");
+    // Another test right away waits (each may email ten addresses), and
+    // only administrators may test at all.
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/alerts/test",
+            Some(settings.clone()),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/alerts/test",
+            Some(settings),
+            dana.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let (head, payload) = tokio::time::timeout(std::time::Duration::from_secs(20), hook)
         .await
@@ -11361,7 +11381,14 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
             .fetch_all(&server.state.db)
             .await
             .unwrap();
-    assert_eq!(details.len(), 2, "{details:?}");
+    // Saved, the email (sent by RAST's alerts, not by the administrator) and the test.
+    assert_eq!(details.len(), 3, "{details:?}");
+    let sent_by_admin: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'mail.send'")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert_eq!(sent_by_admin, 0);
     assert!(
         details
             .iter()

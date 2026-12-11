@@ -9,6 +9,7 @@ import { h } from "../../core/dom";
 import { formatDateTime, relativeTime } from "../../core/format";
 import { getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
+import { lines } from "./alert-lists";
 import { applyBar, checkOption, emptyList, hint, numberField, panelSection, toolButton, toolbar } from "./panel";
 
 interface Threshold {
@@ -76,11 +77,6 @@ function thresholdRule(label: string, hintText: string, rule: Threshold, minMinu
   };
 }
 
-const lines = (text: string): string[] =>
-  text
-    .split(/[\n,;]+/)
-    .map((line) => line.trim())
-    .filter(Boolean);
 
 export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
@@ -107,7 +103,7 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
         h(
           "table",
           { class: "syn-table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Alert"), h("th", {}, "Since"), h("th", {}, "Sent"))),
+          h("thead", {}, h("tr", {}, h("th", {}, "Alert"), h("th", {}, "Since"), h("th", {}, "Notified"))),
           h(
             "tbody",
             {},
@@ -136,7 +132,7 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
   const memory = thresholdRule("Memory stays high", "Memory in use by programs (not the cache the system can free).", view.settings.memory, 1, "For at least");
   const containers = checkOption({
     label: "A Docker container stops",
-    hint: "A container that was running and has stopped, keeps restarting or reports itself unhealthy. Containers you never started are left alone.",
+    hint: "A container RAST has seen running that stopped, keeps restarting or reports itself unhealthy, also after a restart of the server. Containers it never saw running are left alone. Docker itself not answering is an alert too.",
   });
   const containerMinutes = numberField({ label: "Down for at least", value: view.settings.containers.minutes, min: 0, max: 1440, unit: "minutes" });
   const ignore = h("textarea", { class: "input syn-textarea", rows: 3, spellcheck: false, placeholder: "One name per line, e.g.\nnightly-backup" }) as HTMLTextAreaElement;
@@ -170,6 +166,8 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     webhook: { enabled: webhook.input.checked, url: webhookUrl.value.trim() },
   });
 
+  const testButton = toolButton("Send a test alert", () => void sendTest(), { icon: "bell" });
+  let testing = false;
   const sync = (): void => {
     const on = master.input.checked;
     for (const rule of [disk, cpu, memory]) rule.sync(on);
@@ -183,6 +181,9 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     recipients.disabled = !on || !email.input.checked;
     webhook.input.disabled = !on;
     webhookUrl.disabled = !on || !webhook.input.checked;
+    // A test with alerts off would not match what happens for real.
+    testButton.disabled = !on || testing;
+    testButton.title = on ? "" : "Turn on alerts to send a test.";
   };
 
   const outcomeLine = (outcome: Outcome | null): HTMLElement | string =>
@@ -201,7 +202,9 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     );
     const mail = view.mail;
     const openMail = h("button", { class: "btn btn-sm", type: "button", onClick: () => tab.open?.("mail", "sending") }, "Open Mail settings");
-    if (!mail.domain) {
+    if (!email.input.checked) {
+      mailNote.replaceChildren();
+    } else if (!mail.domain) {
       mailNote.replaceChildren(
         banner({ kind: "warn", title: "Mail needs a domain first", message: "Alert emails go out through RAST's Mail. Set a mail domain and how mail is sent in Control Panel → Mail." }),
         openMail,
@@ -255,9 +258,9 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     },
   });
 
-  const testButton = toolButton("Send a test alert", () => void sendTest(), { icon: "bell" });
   async function sendTest(): Promise<void> {
-    testButton.disabled = true;
+    testing = true;
+    sync();
     try {
       const report = await ctx.api.post<{ email: Outcome | null; webhook: Outcome | null }>("/api/alerts/test", read());
       const failed = [report.email, report.webhook].filter((o): o is Outcome => Boolean(o && !o.ok));
@@ -273,12 +276,14 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
     } finally {
-      testButton.disabled = false;
+      testing = false;
+      sync();
     }
   }
 
   const changed = (): void => {
     sync();
+    drawNotes();
     bar.setDirty(JSON.stringify(read()) !== baseline);
   };
 

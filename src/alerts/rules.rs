@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::Settings;
 
@@ -59,7 +59,13 @@ pub struct Observation {
     pub memory: Option<(u64, u64)>,
     pub disks: Option<Vec<Disk>>,
     pub containers: Option<Vec<Container>>,
+    /// Whether Docker failed to list the containers (`None`: not asked, the
+    /// container rule is off or Docker is not set up).
+    pub docker_down: Option<bool>,
 }
+
+/// The key of the "Docker is not answering" alert.
+pub const DOCKER_KEY: &str = "docker";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,13 +123,46 @@ struct Reading {
     app: &'static str,
 }
 
+/// One alert's memory as it is saved between runs of RAST.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SavedTrack {
+    breach_since: Option<i64>,
+    firing: bool,
+    notified: bool,
+    last_notice: Option<i64>,
+    title: String,
+    severity: String,
+}
+
+/// The engine's memory as saved between runs of RAST, so a restart or an
+/// update neither repeats an alert that already went out nor forgets the
+/// containers that were running before it (one that does not come back
+/// after a reboot still alerts).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Memory {
+    tracks: BTreeMap<String, SavedTrack>,
+    seen_running: BTreeSet<String>,
+}
+
+/// A saved severity back as one of the words notifications know.
+fn severity_word(saved: &str) -> &'static str {
+    match saved {
+        "error" => "error",
+        "success" => "success",
+        "info" => "info",
+        _ => "warning",
+    }
+}
+
 /// The alerts' memory between checks.
 #[derive(Debug, Default)]
 pub struct Engine {
     tracks: BTreeMap<String, Track>,
-    /// Containers seen running since RAST started: only these can "stop".
-    /// One that was never running (made and left stopped on purpose) never
-    /// alerts.
+    /// Containers seen running (kept across restarts, see [`Memory`]): only
+    /// these can "stop". One that was never seen running (made and left
+    /// stopped on purpose) never alerts.
     seen_running: BTreeSet<String>,
 }
 
@@ -132,6 +171,48 @@ const MINUTE_MS: i64 = 60_000;
 impl Engine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What to save so the next run of RAST carries on from here.
+    pub fn memory(&self) -> Memory {
+        Memory {
+            tracks: self
+                .tracks
+                .iter()
+                .map(|(key, t)| {
+                    let saved = SavedTrack {
+                        breach_since: t.breach_since,
+                        firing: t.firing,
+                        notified: t.notified,
+                        last_notice: t.last_notice,
+                        title: t.title.clone(),
+                        severity: t.severity.to_string(),
+                    };
+                    (key.clone(), saved)
+                })
+                .collect(),
+            seen_running: self.seen_running.clone(),
+        }
+    }
+
+    /// Carry on from what an earlier run saved.
+    pub fn restore(&mut self, memory: Memory) {
+        self.tracks = memory
+            .tracks
+            .into_iter()
+            .map(|(key, t)| {
+                let track = Track {
+                    breach_since: t.breach_since,
+                    firing: t.firing,
+                    notified: t.notified,
+                    last_notice: t.last_notice,
+                    title: t.title,
+                    severity: severity_word(&t.severity),
+                };
+                (key, track)
+            })
+            .collect();
+        self.seen_running = memory.seen_running;
     }
 
     /// Forget everything (alerts were turned off).
@@ -295,33 +376,65 @@ impl Engine {
                 .retain(|key, _| !key.starts_with("disk:") || seen.contains(key));
         }
 
-        // Containers: one alert per container that was running and is not.
+        // Containers: one alert per container that was running and is not,
+        // and one when Docker itself stops answering (then every container
+        // alert keeps its state until it answers again).
         if !settings.containers.enabled {
             self.forget("container:");
+            self.forget(DOCKER_KEY);
             self.seen_running.clear();
-        } else if let Some(containers) = &obs.containers {
-            let rule = &settings.containers;
-            let present: BTreeSet<&str> = containers.iter().map(|c| c.name.as_str()).collect();
-            // Removed containers are forgotten, never reported as stopped.
-            self.seen_running
-                .retain(|name| present.contains(name.as_str()));
-            let mut seen = BTreeSet::new();
-            for container in containers {
-                let name = container.name.as_str();
-                if rule.ignore.iter().any(|ignored| ignored == name) {
-                    continue;
-                }
-                let state = container.state.to_ascii_lowercase();
-                if state == "running" {
-                    self.seen_running.insert(name.to_string());
-                }
-                if !self.seen_running.contains(name) {
-                    continue;
-                }
-                let key = format!("container:{name}");
-                seen.insert(key.clone());
-                let (down, what) = container_down(&state, &container.status);
+        } else {
+            if let Some(down) = obs.docker_down {
+                let rule = &settings.containers;
+                let held = held_for(rule.minutes);
                 let reading = Reading {
+                    breached: down,
+                    cleared: !down,
+                    hold_ms: i64::from(rule.minutes) * MINUTE_MS,
+                    firing: (
+                        "Docker is not answering".to_string(),
+                        format!(
+                            "RAST could not list the containers{held}. Container alerts wait until Docker answers again."
+                        ),
+                        "error",
+                    ),
+                    resolved: (
+                        "Docker is answering again".to_string(),
+                        "Container alerts are back on.".to_string(),
+                    ),
+                    app: "applications",
+                };
+                events.extend(self.step(
+                    DOCKER_KEY,
+                    reading,
+                    obs.now,
+                    cooldown_ms,
+                    settings.notify_resolved,
+                ));
+            }
+            if let Some(containers) = &obs.containers {
+                let rule = &settings.containers;
+                let present: BTreeSet<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+                // Removed containers are forgotten, never reported as stopped.
+                self.seen_running
+                    .retain(|name| present.contains(name.as_str()));
+                let mut seen = BTreeSet::new();
+                for container in containers {
+                    let name = container.name.as_str();
+                    if rule.ignore.iter().any(|ignored| ignored == name) {
+                        continue;
+                    }
+                    let state = container.state.to_ascii_lowercase();
+                    if state == "running" {
+                        self.seen_running.insert(name.to_string());
+                    }
+                    if !self.seen_running.contains(name) {
+                        continue;
+                    }
+                    let key = format!("container:{name}");
+                    seen.insert(key.clone());
+                    let (down, what) = container_down(&state, &container.status);
+                    let reading = Reading {
                     breached: down,
                     cleared: !down,
                     hold_ms: i64::from(rule.minutes) * MINUTE_MS,
@@ -343,16 +456,17 @@ impl Engine {
                     ),
                     app: "applications",
                 };
-                events.extend(self.step(
-                    &key,
-                    reading,
-                    obs.now,
-                    cooldown_ms,
-                    settings.notify_resolved,
-                ));
+                    events.extend(self.step(
+                        &key,
+                        reading,
+                        obs.now,
+                        cooldown_ms,
+                        settings.notify_resolved,
+                    ));
+                }
+                self.tracks
+                    .retain(|key, _| !key.starts_with("container:") || seen.contains(key));
             }
-            self.tracks
-                .retain(|key, _| !key.starts_with("container:") || seen.contains(key));
         }
 
         events
@@ -768,6 +882,68 @@ mod tests {
         );
         s.enabled = false;
         assert!(engine.evaluate(&s, &disk(3, 95)).is_empty());
+        assert!(engine.active().is_empty());
+    }
+
+    #[test]
+    fn a_restart_neither_repeats_alerts_nor_forgets_running_containers() {
+        let mut s = settings();
+        s.containers.minutes = 0;
+        let mut engine = Engine::new();
+        let mut both = containers(0, &[("web", "running", "Up 2 hours")]);
+        both.disks = disk(0, 95).disks;
+        // The disk alert goes out once; `web` is seen running.
+        assert_eq!(engine.evaluate(&s, &both).len(), 1);
+
+        // RAST restarts (an update, a reboot) and carries on from its saved memory.
+        let saved = serde_json::to_string(&engine.memory()).unwrap();
+        let mut restarted = Engine::new();
+        restarted.restore(serde_json::from_str(&saved).unwrap());
+        assert_eq!(restarted.active(), engine.active());
+
+        // The disk is still full: no second message.
+        let mut after = containers(8, &[("web", "exited", "Exited (1) 1 minute ago")]);
+        after.disks = disk(8, 95).disks;
+        let events = restarted.evaluate(&s, &after);
+        // `web` was running before the restart and did not come back.
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "container:web");
+    }
+
+    #[test]
+    fn docker_not_answering_is_an_alert_of_its_own() {
+        let mut s = settings();
+        s.containers.minutes = 2;
+        let mut engine = Engine::new();
+        let up = |minute: i64| {
+            let mut obs = containers(minute, &[("web", "running", "Up")]);
+            obs.docker_down = Some(false);
+            obs
+        };
+        let down = |minute: i64| Observation {
+            now: at(minute),
+            docker_down: Some(true),
+            ..Default::default()
+        };
+        assert!(engine.evaluate(&s, &up(0)).is_empty());
+        // A short hiccup passes silently.
+        assert!(engine.evaluate(&s, &down(1)).is_empty());
+        assert!(engine.evaluate(&s, &up(2)).is_empty());
+        // Down for the rule's minutes: one alert, and `web` keeps its state.
+        assert!(engine.evaluate(&s, &down(3)).is_empty());
+        let events = engine.evaluate(&s, &down(5));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, DOCKER_KEY);
+        assert_eq!(events[0].title, "Docker is not answering");
+        assert!(engine.evaluate(&s, &down(6)).is_empty());
+        let events = engine.evaluate(&s, &up(7));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].title, "Docker is answering again");
+        // Turning the container rule off forgets it.
+        engine.evaluate(&s, &down(8));
+        engine.evaluate(&s, &down(11));
+        s.containers.enabled = false;
+        engine.evaluate(&s, &down(12));
         assert!(engine.active().is_empty());
     }
 

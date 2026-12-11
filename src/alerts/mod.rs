@@ -23,7 +23,7 @@ pub mod rules;
 
 use std::{
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -37,13 +37,19 @@ use crate::{
     state::AppState,
 };
 
-pub use rules::{Active, Engine, Event, Kind, Observation};
+pub use rules::{Active, Engine, Event, Kind, Memory, Observation};
 
 /// Settings: the rules and where alerts go ([`Settings`], JSON).
 pub const SETTINGS_KEY: &str = "alerts.settings";
 /// Settings: the administrator whose address alert emails come from (the one
 /// who last saved the alerts).
 pub const SENDER_KEY: &str = "alerts.sender";
+/// Settings: the rules' memory ([`Memory`], JSON), so a restart neither
+/// repeats alerts nor forgets which containers were running.
+pub const STATE_KEY: &str = "alerts.state";
+/// The least time between two tests from Control Panel (each may email up
+/// to [`MAX_RECIPIENTS`] addresses).
+pub const TEST_INTERVAL: Duration = Duration::from_secs(10);
 /// The realtime event Control Panel → Alerts follows (administrators only).
 pub const EVENT: &str = "alerts.changed";
 
@@ -290,10 +296,13 @@ fn check_webhook_url(url: &str) -> AppResult<()> {
 
 /// The saved settings (the defaults until an administrator saves).
 pub async fn load(pool: &SqlitePool) -> Settings {
-    db::get_setting(pool, SETTINGS_KEY)
-        .await
-        .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
-        .unwrap_or_default()
+    let Some(raw) = db::get_setting(pool, SETTINGS_KEY).await else {
+        return Settings::default();
+    };
+    serde_json::from_str::<Settings>(&raw).unwrap_or_else(|error| {
+        tracing::warn!(%error, "saved alert settings cannot be read; using the defaults");
+        Settings::default()
+    })
 }
 
 /// Save checked settings; `admin_id` becomes the sender of alert emails.
@@ -331,6 +340,9 @@ struct Shared {
     engine: Mutex<Engine>,
     last_email: Mutex<Option<Outcome>>,
     last_webhook: Mutex<Option<Outcome>>,
+    /// The memory as last saved, to save only what changed.
+    saved: Mutex<Option<String>>,
+    last_test: Mutex<Option<Instant>>,
     wake: tokio::sync::Notify,
 }
 
@@ -361,6 +373,47 @@ impl Runtime {
         lock(&self.shared.engine).evaluate(settings, obs)
     }
 
+    /// Carry on from the memory an earlier run saved.
+    pub async fn restore(&self, pool: &SqlitePool) {
+        let Some(raw) = db::get_setting(pool, STATE_KEY).await else {
+            return;
+        };
+        match serde_json::from_str::<Memory>(&raw) {
+            Ok(memory) => {
+                lock(&self.shared.engine).restore(memory);
+                *lock(&self.shared.saved) = Some(raw);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "saved alert state cannot be read; starting afresh")
+            }
+        }
+    }
+
+    /// Save the memory when it changed since the last save.
+    pub async fn save(&self, pool: &SqlitePool) {
+        let memory = lock(&self.shared.engine).memory();
+        let Ok(raw) = serde_json::to_string(&memory) else {
+            return;
+        };
+        if lock(&self.shared.saved).as_deref() == Some(raw.as_str()) {
+            return;
+        }
+        match db::set_setting(pool, STATE_KEY, &raw).await {
+            Ok(()) => *lock(&self.shared.saved) = Some(raw),
+            Err(error) => tracing::warn!(%error, "alert state not saved"),
+        }
+    }
+
+    /// Whether a test may run now (one per [`TEST_INTERVAL`]); counts it.
+    pub fn take_test(&self) -> bool {
+        let mut last = lock(&self.shared.last_test);
+        if last.is_some_and(|at| at.elapsed() < TEST_INTERVAL) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
     pub fn note_email(&self, outcome: Outcome) {
         *lock(&self.shared.last_email) = Some(outcome);
     }
@@ -386,6 +439,7 @@ pub fn spawn(state: &AppState) {
             _ = tokio::time::sleep(STARTUP_GRACE) => {}
             _ = state.events.shutdown_signal() => return,
         }
+        state.alerts.restore(&state.db).await;
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -418,6 +472,7 @@ pub async fn check(state: &AppState) -> Vec<Event> {
     if !events.is_empty() || before != state.alerts.active().len() {
         changed(state);
     }
+    state.alerts.save(&state.db).await;
     events
 }
 
@@ -440,8 +495,14 @@ async fn observe(state: &AppState, settings: &Settings) -> Observation {
         }
     }
     if settings.containers.enabled && state.docker.enabled {
-        if let Ok(list) = state.docker.all_containers().await {
-            obs.containers = Some(containers_from_ps(&list));
+        match state.docker.all_containers().await {
+            Ok(list) => {
+                obs.containers = Some(containers_from_ps(&list));
+                obs.docker_down = Some(false);
+            }
+            // Its own alert after the container rule's minutes; the error
+            // text is not logged (it may name sockets and paths).
+            Err(_) => obs.docker_down = Some(true),
         }
     }
     obs

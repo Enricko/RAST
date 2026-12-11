@@ -12,7 +12,7 @@ use crate::{
     alerts::{self, deliver, Event, Kind, Settings},
     audit::{self, AuditLog},
     auth::{AdminUser, ClientIp},
-    error::AppResult,
+    error::{AppError, AppResult},
     mail,
     state::AppState,
 };
@@ -88,6 +88,12 @@ async fn test(
     Json(body): Json<Settings>,
 ) -> AppResult<Json<Value>> {
     let settings = body.normalize()?;
+    if !state.alerts.take_test() {
+        return Err(AppError::TooManyRequests {
+            retry_after_secs: alerts::TEST_INTERVAL.as_secs(),
+            message: "wait a few seconds before the next test",
+        });
+    }
     let site = crate::db::get_setting(&state.db, "siteName")
         .await
         .filter(|name| !name.trim().is_empty())

@@ -215,7 +215,9 @@ up) and to a webhook such as a Slack, Mattermost or Discord incoming webhook.
 Set the thresholds, how long a problem must last, containers to ignore and a
 cooldown on the page, and use **Send a test alert** to check that messages
 arrive. Each problem sends one message when it starts and, if you like, one
-when it is over.
+when it is over. Alerts are on from the start (notifications only), and they
+carry on across restarts: a container that was running before a reboot and
+did not come back is reported too.
 
 **Update** (administrators) checks for new RAST releases every 6 hours and
 updates with **Update now**; RAST restarts by itself and the desktop offers
