@@ -7,6 +7,7 @@ import "./styles/base.css";
 import "./styles/shell.css";
 import "./styles/apps.css";
 import "./styles/theme.css";
+import "./styles/desktop.css";
 import "./styles/tokens.css";
 import "./styles/controls.css";
 import "./styles/taskbar.css";
