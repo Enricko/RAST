@@ -52,6 +52,15 @@ settings that are yours. Server owners set RAST up with
   selected.
 - **Notifications** (the bell in the taskbar) collects what RAST and your
   apps tell you: updates, finished jobs, expiring certificates and more.
+- **Widgets** are small cards on the desktop that each app brings, as on a
+  phone: Resource Monitor (System Health, CPU & Memory, Storage, Network),
+  File Station (My Storage), Mail (Inbox), Docker (Containers) and Backup
+  Center (Backups), and App Center apps that offer one. Installing an app in
+  App Center puts its main widget on your desktop by itself; uninstalling
+  it takes the app's widgets away. Right-click the desktop and choose
+  **Widgets…** to add or remove widgets (grouped by app), drag a widget by
+  its title to move it, or select it and press Delete. You only see widgets
+  of apps your account may open; a desktop holds up to 12.
 - **Personalize** (right-click the desktop) sets the wallpaper (also your own
   picture, cropped per screen), light or dark mode, the accent colour,
   widgets and each screen's scale.

@@ -5,6 +5,7 @@
 // OWNER: teammate `frontend-apps`.
 
 import type { AppDefinition, AppContext } from "../../core/app";
+import { APPLICATIONS_WIDGETS } from "./widgets";
 import type { ConnectionState } from "../../core/sse";
 import { displayFactor } from "../../core/display";
 import { h, clear, field } from "../../core/dom";
@@ -2776,6 +2777,7 @@ export const applicationsApp: AppDefinition = {
   singleton: true,
   defaultSize: { w: 1040, h: 680 },
   minSize: { w: 380, h: 320 },
+  widgets: APPLICATIONS_WIDGETS,
   async mount(ctx: AppContext) {
     const app = new ApplicationsApp(ctx);
     await app.start();

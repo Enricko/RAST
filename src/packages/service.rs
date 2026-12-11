@@ -1899,6 +1899,9 @@ impl PackageManager {
             "package.changed",
             json!({"packageId": manifest.id, "version": manifest.version, "reason": "started", "jobId": ctx.id}),
         );
+        // A first install puts the app's widgets on desktops; an update or a
+        // second version leaves each desktop as its account arranged it.
+        let first_install = matches!(store::package(&self.db, &manifest.id).await, Ok(None));
         let result = self
             .install_inner(
                 &ctx,
@@ -1959,6 +1962,16 @@ impl PackageManager {
                     "package.changed",
                     json!({"packageId": manifest.id, "version": manifest.version, "reason": "installed", "jobId": ctx.id}),
                 );
+                if let Some(app) = manifest.app.as_ref().filter(|_| first_install) {
+                    crate::appearance::app_install_changed(
+                        &self.db,
+                        &self.events,
+                        &app.id,
+                        true,
+                        &app.install_widget_ids(),
+                    )
+                    .await;
+                }
             }
             Err(e) => {
                 audit::record_with_events(
@@ -2381,6 +2394,11 @@ impl PackageManager {
     async fn package_removed(&self, user: &AuthUser, package_id: &str, app_ids: &[String]) {
         if let Some(hardware) = self.hardware.get() {
             hardware.revoke_package(package_id, app_ids, user).await;
+        }
+        // Like a phone: an uninstalled app's widgets leave every desktop.
+        for app_id in app_ids {
+            crate::appearance::app_install_changed(&self.db, &self.events, app_id, false, &[])
+                .await;
         }
     }
 

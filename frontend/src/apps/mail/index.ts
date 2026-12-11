@@ -3,6 +3,7 @@
 // the middle, a compose panel at the bottom right.
 
 import "./mail.css";
+import { MAIL_WIDGETS } from "./widgets";
 
 import type { AppContext, AppDefinition } from "../../core/app";
 import { apiErrorMessage } from "../../core/api";
@@ -22,6 +23,7 @@ export const mailApp: AppDefinition = {
   singleton: true,
   defaultSize: { w: 1120, h: 720 },
   minSize: { w: 560, h: 420 },
+  widgets: MAIL_WIDGETS,
   mount(ctx) {
     void mountMail(ctx).catch((error) => console.error("Mail failed to start", error));
   },

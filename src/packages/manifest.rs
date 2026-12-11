@@ -404,6 +404,43 @@ pub struct AppWindow {
     /// parameters `{"path": "<the file>"}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opens: Vec<String>,
+    /// Desktop widgets the app offers (RAST 0.13 and later). The window's
+    /// module mounts each one: `export default { mount, widgets: { <name>:
+    /// { mount(ctx, sdk) } } }`. Not for web page windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widgets: Vec<AppWidget>,
+}
+
+/// A desktop widget an app offers. Its desktop id is `<app id>:<name>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppWidget {
+    /// 1-32 lowercase letters, digits or dashes, unique in the app.
+    pub name: String,
+    /// Shown on the widget and in the Widgets gallery (1-40 characters).
+    pub title: String,
+    /// One line in the Widgets gallery (at most 120 characters).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Put the widget on every desktop when the app is installed (as a phone
+    /// does); people can still remove it. Otherwise it waits in the gallery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_on_install: bool,
+}
+
+/// Most widgets one app may offer.
+pub const MAX_APP_WIDGETS: usize = 4;
+
+impl AppSpec {
+    /// The desktop ids of the widgets that go on desktops when the app is installed.
+    pub fn install_widget_ids(&self) -> Vec<String> {
+        self.window
+            .widgets
+            .iter()
+            .filter(|widget| widget.add_on_install)
+            .map(|widget| format!("{}:{}", self.id, widget.name))
+            .collect()
+    }
 }
 
 impl AppWindow {
@@ -1009,6 +1046,46 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
         if !extension && !WINDOW_OPENS_KINDS.contains(&entry.as_str()) {
             return Err(format!(
                 "app.window.opens entry {entry:?} must be text, image, pdf or a lowercase extension like \".py\""
+            ));
+        }
+    }
+    if !window.widgets.is_empty() && window.is_web() {
+        return Err("a web page window (app.window.entry ending in .html) has no widgets".into());
+    }
+    if window.widgets.len() > MAX_APP_WIDGETS {
+        return Err(format!(
+            "app.window.widgets lists at most {MAX_APP_WIDGETS} widgets"
+        ));
+    }
+    for (index, widget) in window.widgets.iter().enumerate() {
+        if !is_id(&widget.name, crate::appearance::MAX_WIDGET_NAME_LEN) {
+            return Err(format!(
+                "app.window.widgets name {:?} must be 1-32 lowercase letters, digits or dashes",
+                widget.name
+            ));
+        }
+        if window.widgets[..index]
+            .iter()
+            .any(|other| other.name == widget.name)
+        {
+            return Err(format!(
+                "app.window.widgets names must be unique ({:?} is listed twice)",
+                widget.name
+            ));
+        }
+        let title = widget.title.trim();
+        if title.is_empty() || title.chars().count() > 40 || title.chars().any(char::is_control) {
+            return Err(format!(
+                "app.window.widgets {:?} needs a title of 1-40 characters",
+                widget.name
+            ));
+        }
+        if widget.description.chars().count() > 120
+            || widget.description.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "app.window.widgets {:?} has a description over 120 characters",
+                widget.name
             ));
         }
     }
@@ -1777,7 +1854,64 @@ pub(crate) mod tests {
             parsed.app.unwrap().window.opens,
             ["text", ".py", ".c++", ".tar_gz"]
         );
+        // Widgets: names unique, and what the desktop puts on install.
+        let mut with_widgets = sample_app();
+        with_widgets["app"]["window"]["widgets"] = serde_json::json!([
+            {"name": "status", "title": "Status", "description": "Is it running", "addOnInstall": true},
+            {"name": "queue-2", "title": "Queue"}
+        ]);
+        let spec = parse_value(&with_widgets).unwrap().app.unwrap();
+        assert_eq!(spec.window.widgets.len(), 2);
+        assert_eq!(spec.install_widget_ids(), [format!("{}:status", spec.id)]);
+        assert!(parse_value(&sample_app())
+            .unwrap()
+            .app
+            .unwrap()
+            .window
+            .widgets
+            .is_empty());
         let cases: Vec<(&str, Mutation)> = vec![
+            (
+                "a widget with a bad name",
+                Box::new(|v| {
+                    v["app"]["window"]["widgets"] =
+                        serde_json::json!([{"name": "Status!", "title": "S"}])
+                }),
+            ),
+            (
+                "a widget without a title",
+                Box::new(|v| {
+                    v["app"]["window"]["widgets"] = serde_json::json!([{"name": "s", "title": " "}])
+                }),
+            ),
+            (
+                "a widget listed twice",
+                Box::new(|v| {
+                    v["app"]["window"]["widgets"] = serde_json::json!([{"name": "s", "title": "S"}, {"name": "s", "title": "T"}])
+                }),
+            ),
+            (
+                "too many widgets",
+                Box::new(|v| {
+                    v["app"]["window"]["widgets"] = serde_json::json!([
+                        {"name": "a", "title": "A"}, {"name": "b", "title": "B"}, {"name": "c", "title": "C"},
+                        {"name": "d", "title": "D"}, {"name": "e", "title": "E"}
+                    ])
+                }),
+            ),
+            (
+                "a widget field this RAST does not know",
+                Box::new(|v| {
+                    v["app"]["window"]["widgets"] =
+                        serde_json::json!([{"name": "s", "title": "S", "size": 2}])
+                }),
+            ),
+            (
+                "widgets on a web page window",
+                Box::new(|v| {
+                    v["app"]["window"] = serde_json::json!({"entry": "web/index.html", "sdk": 1, "widgets": [{"name": "s", "title": "S"}]});
+                }),
+            ),
             (
                 "no app section",
                 Box::new(|v| {

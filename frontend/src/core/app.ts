@@ -6,6 +6,7 @@ import type { Store } from "./store";
 import type { ToastCenter, ToastKind } from "./toast";
 import type { WindowHandle } from "./wm";
 import type { DialogSession } from "./ui";
+import type { AppWidgetDefinition } from "./widgets";
 
 /** Drag-and-drop type carried by app tiles (Applications folder, desktop icons). */
 export const APP_DRAG_TYPE = "application/x-rast-app";
@@ -123,5 +124,11 @@ export interface AppDefinition {
    * is opened with the parameters `{ path }`.
    */
   opens?: string[];
+  /**
+   * Desktop widgets the app offers (see core/widgets.ts): shown only while
+   * the account may open the app, and put on desktops when the app is
+   * installed when they say `addOnInstall`.
+   */
+  widgets?: AppWidgetDefinition[];
   mount(ctx: AppContext): AppInstance | void | Promise<AppInstance | void>;
 }

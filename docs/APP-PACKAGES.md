@@ -36,6 +36,15 @@ an `app` section; the `runtime` section is optional:
   `image`, `pdf`, as File Station recognizes them) or an extension with its
   dot (`.py`), at most 64. The app opens with the parameters `{ path }`; a
   file without a preview opens in the first such app on a double-click.
+- `window.widgets` (optional, a module window only): desktop widgets the app
+  brings, at most 4, each `{ name, title, description?, addOnInstall? }`
+  (`name` is lowercase letters, digits and `-`, up to 32; `title` up to 40
+  characters). On the desktop a widget's id is `<app id>:<name>` and it is
+  listed under the app in the Widgets gallery. With `addOnInstall: true` the
+  widget is put on every account's desktop when the package is first
+  installed (not on updates); uninstalling the package takes the app's
+  widgets off every desktop. A widget shows only to accounts that may open
+  the app. See [Widgets](#widgets) for the module side.
 - Access: an app with only a window may be opened by every account unless a
   group or account rule says otherwise (it does only what the person could
   do through RAST's API); an app with a server program needs an
@@ -685,6 +694,34 @@ closes the picker. It hands over no bytes: the app's server reads a chosen file
 with the host API (`POST /v1/files/bytes`, with `offset` and `length` from
 `hostApi` 13 for large files). The picker module loads when `pickFiles` is
 first used.
+
+### Widgets
+
+A widget named in `window.widgets` is mounted from the same window module:
+
+```js
+export default {
+  mount(ctx, sdk) { /* the window */ },
+  widgets: {
+    orders: {
+      mount(ctx, sdk) {
+        ctx.body.textContent = "3 new orders";
+        ctx.setFooter("Updated just now");
+        return { destroy() {} };
+      },
+    },
+  },
+};
+```
+
+The desktop draws the card, its title bar (app icon, title, Open and Remove
+buttons) and lets people move it; `ctx` gives the widget its content area
+`body`, `api` and `realtime`, `setStatus(status)` for the pill next to the
+title (`"loading"`, `"live"`, `"stale"`, `"unavailable"`, `"denied"`,
+`"error"` or `null`), `setFooter(text)`, `openApp(params?)` to open the app's
+window, and `onDispose(callback)`. `mount` may return `{ destroy() }`, called
+when the widget leaves the desktop. Keep widgets small: a card is about 280 by
+200 pixels.
 
 `frontend/scripts/build-app.mjs <entry.ts> <out dir>` bundles a window
 (`app.js` + `app.css`), pointing imports of those core modules at the SDK.
