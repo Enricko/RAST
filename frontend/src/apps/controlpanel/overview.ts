@@ -13,7 +13,9 @@ export function pageTile(icon: string, tint: PageTint, size: "sm" | "md" | "lg" 
 }
 
 export function renderOverview(tab: TabRenderContext, groups: GroupPages[], isAdmin: boolean): void {
-  tab.host.appendChild(
+  // Replace, never add to, what the host holds: the Control Panel puts its
+  // "Loading…" line there before calling a page's renderer.
+  tab.host.replaceChildren(
     h(
       "div",
       { class: "cp-overview" },
