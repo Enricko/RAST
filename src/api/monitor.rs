@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
-    monitor::{MonitorView, DEFAULT_HISTORY_POINTS, HISTORY_CAPACITY},
+    monitor::{store::Range, MonitorView, DEFAULT_HISTORY_POINTS, MAX_HISTORY_POINTS},
     state::AppState,
 };
 
@@ -32,6 +32,8 @@ pub struct HistoryQuery {
     pub points: Option<String>,
     /// `gpuN`, only with `metric=gpu`.
     pub device: Option<String>,
+    /// `live` (default), `1h`, `24h`, `7d` or `30d`; not with `metric=gpu`.
+    pub range: Option<String>,
 }
 
 /// May this account see host-wide container inventory?
@@ -65,9 +67,10 @@ pub fn parse_metric(metric: Option<&str>) -> AppResult<&'static str> {
         "cpu" => Ok("cpu"),
         "mem" | "memory" => Ok("mem"),
         "net" | "network" => Ok("net"),
+        "io" | "diskio" => Ok("io"),
         "gpu" | "gpus" => Ok("gpu"),
         other => Err(AppError::bad_request(format!(
-            "unsupported monitor metric {other:?} (expected cpu, mem, net or gpu)"
+            "unsupported monitor metric {other:?} (expected cpu, mem, net, io or gpu)"
         ))),
     }
 }
@@ -100,7 +103,18 @@ pub async fn snapshot(State(state): State<AppState>, user: AuthUser) -> Json<Val
     Json(crate::monitor::redact_for(&view, &snapshot))
 }
 
-/// GET /api/monitor/history?metric=cpu|mem|net|gpu&points=120[&device=gpu0]
+/// `range`: `live` (the default), `1h`, `24h`, `7d` or `30d`. GPUs have the
+/// live history only.
+pub fn parse_range(metric: &str, range: Option<&str>) -> AppResult<Range> {
+    let parsed = Range::parse(range)
+        .ok_or_else(|| AppError::bad_request("range must be live, 1h, 24h, 7d or 30d"))?;
+    if metric == "gpu" && parsed != Range::Live {
+        return Err(AppError::bad_request("GPUs have the live history only"));
+    }
+    Ok(parsed)
+}
+
+/// GET /api/monitor/history?metric=cpu|mem|net|io|gpu&range=live|1h|24h|7d|30d&points=120[&device=gpu0]
 pub async fn history(
     State(state): State<AppState>,
     user: AuthUser,
@@ -108,10 +122,11 @@ pub async fn history(
 ) -> AppResult<Json<Value>> {
     let metric = parse_metric(query.metric.as_deref())?;
     let device = parse_device(metric, query.device.as_deref())?;
+    let range = parse_range(metric, query.range.as_deref())?;
     let points = crate::api::parse_bounded(
         query.points.as_deref(),
         DEFAULT_HISTORY_POINTS,
-        HISTORY_CAPACITY,
+        MAX_HISTORY_POINTS,
     );
     if metric == "gpu" {
         // Every account with Resource Monitor access; labels follow the role.
@@ -123,8 +138,8 @@ pub async fn history(
     }
     let series = state
         .monitor
-        .history(metric, points)
-        .await
+        .history_range(&state.db, metric, range, points)
+        .await?
         .ok_or_else(|| AppError::bad_request("unsupported monitor metric"))?;
     Ok(Json(series))
 }
@@ -158,7 +173,7 @@ pub async fn containers(State(state): State<AppState>, user: AuthUser) -> Json<V
 pub fn endpoint_list() -> Value {
     json!([
         "GET /api/monitor/snapshot",
-        "GET /api/monitor/history?metric=cpu|mem|net&points=120",
+        "GET /api/monitor/history?metric=cpu|mem|net|io&range=live|1h|24h|7d|30d&points=120",
         "GET /api/monitor/history?metric=gpu&points=60[&device=gpu0]",
         "GET /api/monitor/containers"
     ])
@@ -252,6 +267,17 @@ mod tests {
         for metric in ["cpu", "mem", "net"] {
             assert!(parse_device(metric, Some("gpu0")).is_err(), "{metric}");
         }
+
+        assert_eq!(parse_metric(Some("io")).unwrap(), "io");
+        assert_eq!(parse_metric(Some("diskio")).unwrap(), "io");
+        assert_eq!(parse_range("cpu", None).unwrap(), Range::Live);
+        assert_eq!(parse_range("cpu", Some("7d")).unwrap(), Range::Week);
+        assert_eq!(parse_range("io", Some("30d")).unwrap(), Range::Month);
+        assert_eq!(parse_range("gpu", Some("live")).unwrap(), Range::Live);
+        for (metric, bad) in [("cpu", "1y"), ("mem", "-1"), ("gpu", "24h")] {
+            let err = parse_range(metric, Some(bad)).unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -286,6 +312,7 @@ mod tests {
                 metric: Some("mem".into()),
                 points: Some("5".into()),
                 device: None,
+                range: None,
             }),
         )
         .await
@@ -296,6 +323,25 @@ mod tests {
         assert_eq!(body["metric"], "mem");
         assert!(!body["points"].as_array().unwrap().is_empty());
 
+        // A saved range answers for every account (empty on a new server).
+        let response = history(
+            State(state.clone()),
+            normal_user(),
+            Query(HistoryQuery {
+                metric: Some("io".into()),
+                points: Some("500".into()),
+                device: None,
+                range: Some("7d".into()),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let body = body_json(response).await;
+        assert_eq!(body["range"], "7d");
+        assert_eq!(body["intervalSecs"], 900);
+        assert!(body["points"].is_array());
+
         let err = history(
             State(state.clone()),
             admin(),
@@ -303,6 +349,7 @@ mod tests {
                 metric: Some("disk".into()),
                 points: None,
                 device: None,
+                range: None,
             }),
         )
         .await
@@ -318,6 +365,7 @@ mod tests {
                     metric: Some("gpu".into()),
                     points: None,
                     device: None,
+                    range: None,
                 }),
             )
             .await
@@ -394,6 +442,7 @@ mod tests {
                         metric: Some("gpu".into()),
                         points,
                         device,
+                        range: None,
                     }),
                 )
                 .await
@@ -469,6 +518,7 @@ mod tests {
                 metric: Some("cpu".into()),
                 points: None,
                 device: Some("gpu0".into()),
+                range: None,
             }),
         )
         .await

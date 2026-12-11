@@ -1,0 +1,1116 @@
+/* Resource Monitor (see index.ts): a page list on the left, rounded boxes
+   with small headings on the right, ring gauges and line charts. */
+
+.monitor-app {
+  --mon-cpu: var(--accent);
+  --mon-mem: #8b5cf6;
+  --mon-swap: var(--warning);
+  --mon-rx: var(--ok);
+  --mon-tx: var(--accent);
+  --mon-read: #0ea5e9;
+  --mon-write: #ec4899;
+  --mon-gpu: var(--accent-2, var(--accent));
+  --mon-cache: #8b5cf6;
+}
+
+.mon-toolbar {
+  gap: 6px;
+}
+
+.mon-ticker {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- Frame: page list + content ------------------------------------------ */
+
+.mon-shell {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+}
+
+.mon-nav {
+  flex: none;
+  width: 176px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--border);
+  background: var(--surface-2);
+  overflow-y: auto;
+}
+
+.mon-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mon-nav-item:hover {
+  background: var(--surface-hover, var(--surface-3));
+  color: var(--text);
+}
+
+.mon-nav-item.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+}
+
+.mon-nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mon-nav-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--surface-3);
+  color: var(--text-dim);
+}
+
+.mon-nav-item.is-active .mon-nav-icon {
+  background: var(--accent);
+  color: #fff;
+}
+
+.mon-nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-app .mon-content {
+  flex: 1;
+  min-width: 0;
+  padding: 0 16px 20px;
+  overflow-y: auto;
+}
+
+.mon-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 0;
+}
+
+.mon-banners:empty {
+  display: none;
+}
+
+.mon-page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 14px 0 12px;
+}
+
+.mon-page-title {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mon-page-title h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+/* Segmented control for the chart period. */
+.mon-segmented {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.mon-segment {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mon-segment:hover {
+  color: var(--text);
+}
+
+.mon-segment.is-active {
+  background: var(--surface);
+  color: var(--accent-text, var(--accent));
+  box-shadow: var(--shadow-sm);
+}
+
+.mon-segment:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mon-page-body,
+.mon-live {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* ---- Boxes ----------------------------------------------------------------- */
+
+.mon-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+
+.mon-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.mon-card-head h3 {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.mon-card-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--accent-text, var(--accent));
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mon-card-more:hover {
+  background: var(--accent-soft);
+}
+
+.mon-card-body {
+  min-width: 0;
+}
+
+.mon-card.is-table {
+  padding-bottom: 8px;
+}
+
+.mon-row-2,
+.mon-row-3 {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.mon-row-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mon-row-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.mon-empty {
+  padding: 4px 0;
+  line-height: 1.45;
+}
+
+.mon-note {
+  padding: 8px 2px 2px;
+}
+
+.mon-restricted-note {
+  margin: 0;
+}
+
+/* ---- Overview tiles --------------------------------------------------------- */
+
+.mon-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mon-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.mon-tile:hover {
+  border-color: var(--border-strong, var(--border));
+  background: var(--surface-hover, var(--surface-3));
+}
+
+.mon-tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mon-tile.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+}
+
+.mon-tile.is-crit {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+}
+
+.mon-tile-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mon-tile-label,
+.mon-tile-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-tile-label {
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mon-tile-value {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-tile-sub {
+  color: var(--text-faint, var(--text-dim));
+  font-size: 11.5px;
+}
+
+.mon-tile-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+}
+
+.mon-tile-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 13.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-flow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.mon-flow.is-rx svg {
+  color: var(--mon-rx);
+}
+
+.mon-flow.is-tx svg {
+  color: var(--mon-tx);
+}
+
+/* Ring gauge (chart.ts ringGauge). */
+.mon-ring {
+  flex: none;
+  width: 54px;
+  height: 54px;
+  transform: rotate(-90deg);
+}
+
+.mon-ring-track {
+  fill: none;
+  stroke: var(--surface-3);
+  stroke-width: 3.6;
+}
+
+.mon-ring-bar {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 3.6;
+  stroke-linecap: round;
+  transition: stroke-dasharray 300ms ease;
+}
+
+.mon-ring.is-warn .mon-ring-bar {
+  stroke: var(--warning);
+}
+
+.mon-ring.is-crit .mon-ring-bar {
+  stroke: var(--danger);
+}
+
+/* ---- Status dots, attention list, facts ----------------------------------- */
+
+.mon-dot {
+  flex: none;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-faint, var(--text-dim));
+}
+
+.mon-dot.is-ok {
+  background: var(--ok);
+}
+
+.mon-dot.is-warn {
+  background: var(--warning);
+}
+
+.mon-dot.is-crit {
+  background: var(--danger);
+}
+
+.mon-all-good {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mon-attention {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mon-attention li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.4;
+}
+
+.mon-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 0;
+}
+
+.mon-facts dt {
+  color: var(--text-dim);
+}
+
+.mon-facts dd {
+  margin: 0;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-mini-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.mon-mini-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 52px;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-mini-row:last-child {
+  border-bottom: 0;
+}
+
+.mon-mini-row strong {
+  text-align: right;
+}
+
+.mon-mini-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-level-text.is-warn {
+  color: var(--warning);
+}
+
+.mon-level-text.is-crit {
+  color: var(--danger);
+}
+
+/* ---- Meters ---------------------------------------------------------------- */
+
+.mon-meter {
+  height: 6px;
+  min-width: 40px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.mon-meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 300ms ease;
+}
+
+.mon-meter-fill.is-warn {
+  background: var(--warning);
+}
+
+.mon-meter-fill.is-crit {
+  background: var(--danger);
+}
+
+.mon-inline-meter {
+  display: grid;
+  grid-template-columns: minmax(48px, 90px) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 120px;
+}
+
+.mon-inline-meter.is-right {
+  justify-content: end;
+}
+
+.mon-inline-meter span {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- Charts (chart.ts LineChart) -------------------------------------------- */
+
+.mon-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.mon-chart-grid.is-wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.mon-chart {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mon-chart-body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+}
+
+.mon-chart-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 34px;
+  margin: -6px 0;
+  color: var(--text-faint, var(--text-dim));
+  font-size: 10.5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mon-chart-plot {
+  position: relative;
+  height: 140px;
+  min-width: 0;
+}
+
+.mon-chart-grid.is-wide .mon-chart-plot {
+  height: 200px;
+}
+
+.mon-chart-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.mon-chart-gridlines line {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.mon-chart-line {
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.mon-chart-line.is-dashed {
+  stroke-width: 1.2;
+  stroke-dasharray: 4 3;
+  opacity: 0.75;
+}
+
+.mon-chart-area {
+  opacity: 0.14;
+  stroke: none;
+}
+
+.mon-chart-x {
+  position: relative;
+  height: 16px;
+  margin-left: 42px;
+  color: var(--text-faint, var(--text-dim));
+  font-size: 10.5px;
+}
+
+.mon-chart-x span {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.mon-chart-x span:first-child {
+  transform: none;
+}
+
+.mon-chart-x span:last-child:not(:first-child) {
+  transform: translateX(-100%);
+}
+
+.mon-chart-hover {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong, var(--text-faint));
+  pointer-events: none;
+}
+
+.mon-chart-tip {
+  position: absolute;
+  top: 6px;
+  z-index: 2;
+  min-width: 130px;
+  margin-left: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.mon-chart-tip.is-left {
+  margin-left: 0;
+  transform: translateX(calc(-100% - 10px));
+}
+
+.mon-chart-tip-time {
+  margin-bottom: 4px;
+  color: var(--text-dim);
+}
+
+.mon-chart-tip-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-chart-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+.mon-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-left: 42px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.mon-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mon-legend-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--swatch, var(--accent));
+}
+
+.mon-legend-swatch.is-dashed {
+  background: repeating-linear-gradient(90deg, var(--swatch, var(--accent)) 0 4px, transparent 4px 6px);
+}
+
+/* ---- CPU ------------------------------------------------------------------- */
+
+.mon-cores {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(30px, 1fr));
+  gap: 8px 6px;
+}
+
+.mon-core {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-core-bar {
+  position: relative;
+  width: 100%;
+  max-width: 26px;
+  height: 46px;
+  border-radius: 5px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.mon-core-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--mon-cpu);
+  transition: height 300ms ease;
+}
+
+.mon-core-fill.is-warn {
+  background: var(--warning);
+}
+
+.mon-core-fill.is-crit {
+  background: var(--danger);
+}
+
+.mon-sensors {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mon-sensor {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(60px, 1fr) 56px;
+  align-items: center;
+  gap: 10px;
+}
+
+.mon-sensor-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-sensor strong {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Memory ---------------------------------------------------------------- */
+
+.mon-stack-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mon-stack {
+  display: flex;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.mon-stack-part {
+  height: 100%;
+  transition: width 300ms ease;
+}
+
+.mon-stack-part.is-used,
+.mon-key-swatch.is-used {
+  background: var(--mon-mem);
+}
+
+.mon-stack-part.is-cache,
+.mon-key-swatch.is-cache {
+  background: color-mix(in srgb, var(--mon-cache) 40%, transparent);
+}
+
+.mon-stack-part.is-free,
+.mon-key-swatch.is-free {
+  background: var(--surface-3);
+}
+
+.mon-stack-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+.mon-stack-key {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-key-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  align-self: center;
+}
+
+.mon-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mon-usage-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mon-usage-top strong {
+  font-size: 20px;
+}
+
+/* ---- Storage --------------------------------------------------------------- */
+
+.mon-volumes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.mon-volume {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.mon-volume-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.mon-volume-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+}
+
+.mon-volume-name {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mon-volume-name > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-volume-foot {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-volume-badge {
+  align-self: flex-start;
+}
+
+/* ---- Tables ---------------------------------------------------------------- */
+
+.mon-table-wrap {
+  margin: 0 -4px;
+  overflow-x: auto;
+}
+
+.mon-table td,
+.mon-table th {
+  white-space: nowrap;
+}
+
+.mon-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-proc-name {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mon-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.mon-sort.is-active {
+  color: var(--accent-text, var(--accent));
+}
+
+/* ---- GPUs ------------------------------------------------------------------ */
+
+.mon-gpus {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.mon-gpu {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mon-gpu-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.mon-gpu-value {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A sleeping, resting or unread GPU shows its state in a calm tone. */
+.mon-gpu[data-state="asleep"] .mon-gpu-value,
+.mon-gpu[data-state="idle"] .mon-gpu-value,
+.mon-gpu[data-state="unavailable"] .mon-gpu-value,
+.mon-gpu[data-state="waiting"] .mon-gpu-value {
+  color: var(--text-dim);
+}
+
+.mon-spark {
+  height: 40px;
+}
+
+.mon-spark .sparkline {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* ---- Health ---------------------------------------------------------------- */
+
+.mon-components {
+  display: flex;
+  flex-direction: column;
+}
+
+.mon-component {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mon-component:last-child {
+  border-bottom: 0;
+}
+
+.mon-component-name {
+  min-width: 130px;
+  font-weight: 600;
+}
+
+.mon-component-detail {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- Narrow windows -------------------------------------------------------- */
+
+@container win (max-width: 980px) {
+  .mon-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mon-row-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container win (max-width: 760px) {
+  /* The page list becomes a scrolling strip above the content. */
+  .mon-shell {
+    flex-direction: column;
+  }
+
+  .mon-nav {
+    width: auto;
+    flex-direction: row;
+    padding: 6px 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .mon-nav-item {
+    width: auto;
+    flex: none;
+  }
+
+  .monitor-app .mon-content {
+    padding: 0 10px 16px;
+  }
+
+  .mon-chart-grid,
+  .mon-row-2,
+  .mon-row-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mon-ticker {
+    display: none;
+  }
+
+  .mon-stale {
+    display: inline-flex;
+  }
+}
+
+@container win (max-width: 480px) {
+  .mon-tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mon-nav-label {
+    display: none;
+  }
+
+  .mon-nav-item.is-active .mon-nav-label {
+    display: inline;
+  }
+}

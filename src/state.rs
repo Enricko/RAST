@@ -185,7 +185,17 @@ fn spawn_maintenance(
             ticker.tick().await;
             let snapshot = monitor.sample().await;
             events.publish("monitor", snapshot);
+            // Saved 24 h / 7 d / 30 d history: finished buckets, then (hourly)
+            // trim rows past their resolution's retention.
+            if let Err(e) = monitor.save_history(&db).await {
+                tracing::warn!(error = %e, "saving monitor history failed");
+            }
             tick = tick.wrapping_add(1);
+            if tick.is_multiple_of((3600 / interval_secs.max(1)).max(1)) {
+                if let Err(e) = crate::monitor::store::prune(&db, now_ms()).await {
+                    tracing::warn!(error = %e, "pruning monitor history failed");
+                }
+            }
             // Every ~5 minutes: prune sessions, old rows and expired trash.
             if tick.is_multiple_of((300 / interval_secs.max(1)).max(1)) {
                 if let Err(e) = crate::auth::session::cleanup(&db).await {

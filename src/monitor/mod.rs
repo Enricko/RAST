@@ -10,21 +10,35 @@
 //! of the snapshot stays usable.
 //!
 //! A bounded ring buffer ([`HISTORY_CAPACITY`] samples, roughly one hour at the
-//! default 5 s interval) serves the history endpoint. Downsampling to `points`
-//! happens at read time.
+//! default 5 s interval) serves the live history. Every sample also feeds the
+//! 1-minute, 15-minute and 1-hour averages that [`store`] saves in SQLite for
+//! the 24-hour, 7-day and 30-day views. Downsampling to `points` happens at
+//! read time.
+//!
+//! Besides the host totals, each snapshot carries per-core CPU load, the
+//! memory breakdown, per-device disk I/O, per-interface network throughput,
+//! temperatures and the busiest processes. Process details and interface
+//! addresses are for administrators only (see [`redact_for`]).
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub mod gpu;
+pub mod procfs;
+pub mod store;
 
 use serde_json::{json, Value};
-use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
+use sqlx::SqlitePool;
+use sysinfo::{
+    Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
+    ProcessesToUpdate, RefreshKind, System, UpdateKind, Users,
+};
 
 use crate::{config::Config, docker::DockerManager, error::AppResult};
+use store::{HistoryRow, Range, Rollups};
 
 /// Number of samples kept in the ring buffer (~1 hour at 5 s).
 pub const HISTORY_CAPACITY: usize = 720;
@@ -37,6 +51,16 @@ const CONTAINER_STATS_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_CONTAINERS: usize = 100;
 /// Maximum disks reported in one snapshot.
 const MAX_DISKS: usize = 64;
+/// Most network interfaces, temperature sensors and CPU cores reported.
+const MAX_INTERFACES: usize = 32;
+const MAX_SENSORS: usize = 32;
+const MAX_CORES: usize = 512;
+/// Processes reported: the busiest by CPU and by memory, merged.
+const TOP_PROCESSES: usize = 15;
+/// Re-read the account list (process owners) and sensor list this often.
+const SLOW_REFRESH: Duration = Duration::from_secs(300);
+/// Most points one history answer carries.
+pub const MAX_HISTORY_POINTS: usize = 1440;
 
 /// One compact history sample (kept small: 720 of these are always resident).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -52,6 +76,9 @@ pub struct SamplePoint {
     pub rx_total: u64,
     pub tx_total: u64,
     pub load_one: f64,
+    /// Read plus write rates summed over every listed block device.
+    pub disk_read_per_sec: u64,
+    pub disk_write_per_sec: u64,
     pub unavailable: bool,
 }
 
@@ -174,6 +201,27 @@ impl SampleHistory {
             })
             .collect()
     }
+
+    pub fn io_series(&self, points: usize) -> Vec<Value> {
+        self.tail(points)
+            .into_iter()
+            .map(|p| store::point_json("io", &HistoryRow::from_point(p)))
+            .collect()
+    }
+
+    /// The oldest kept sample's time, if any.
+    pub fn first_ts(&self) -> Option<i64> {
+        self.points.front().map(|p| p.ts)
+    }
+
+    /// Every kept sample at or after `since_ts` as history rows.
+    pub fn rows_since(&self, since_ts: i64) -> Vec<HistoryRow> {
+        self.points
+            .iter()
+            .filter(|p| p.ts >= since_ts && !p.unavailable)
+            .map(HistoryRow::from_point)
+            .collect()
+    }
 }
 
 /// Mutable sampler state; guarded by a `std::sync::Mutex` because reads
@@ -191,7 +239,45 @@ struct Inner {
     containers_available: bool,
     containers_reason: Option<String>,
     last_containers_at: Option<Instant>,
+    prev_disks: HashMap<String, procfs::DiskCounters>,
+    prev_disks_at: Option<Instant>,
+    users: Option<Users>,
+    sensors: Option<Components>,
+    slow_refresh_at: Option<Instant>,
+    rollups: Rollups,
+    /// Finished buckets waiting for [`Monitor::save_history`].
+    pending: Vec<HistoryRow>,
+    os: Value,
 }
+
+impl Inner {
+    fn new(history: SampleHistory) -> Self {
+        Self {
+            system: None,
+            networks: None,
+            prev_net: None,
+            prev_net_at: None,
+            history,
+            latest: None,
+            last_sample_at: None,
+            containers: Vec::new(),
+            containers_available: false,
+            containers_reason: None,
+            last_containers_at: None,
+            prev_disks: HashMap::new(),
+            prev_disks_at: None,
+            users: None,
+            sensors: None,
+            slow_refresh_at: None,
+            rollups: Rollups::default(),
+            pending: Vec::new(),
+            os: os_info(),
+        }
+    }
+}
+
+/// Most finished buckets held when saving keeps failing (a day of minutes).
+const MAX_PENDING_ROWS: usize = 1600;
 
 /// Process-wide resource sampler.
 pub struct Monitor {
@@ -214,19 +300,7 @@ impl Monitor {
             interval_secs: cfg.monitor_interval_secs.max(1),
             docker,
             gpu: gpu::GpuSampler::new(),
-            inner: Mutex::new(Inner {
-                system: None,
-                networks: None,
-                prev_net: None,
-                prev_net_at: None,
-                history: SampleHistory::new(HISTORY_CAPACITY),
-                latest: None,
-                last_sample_at: None,
-                containers: Vec::new(),
-                containers_available: false,
-                containers_reason: None,
-                last_containers_at: None,
-            }),
+            inner: Mutex::new(Inner::new(SampleHistory::new(HISTORY_CAPACITY))),
         }))
     }
 
@@ -282,9 +356,10 @@ impl Monitor {
         })
     }
 
-    /// Return the history for one metric as a chart-friendly series.
+    /// Return the live history (the ring buffer) for one metric as a
+    /// chart-friendly series.
     ///
-    /// `metric` must be one of `cpu`, `mem`, `net` (`gpu` has its own
+    /// `metric` must be one of `cpu`, `mem`, `net`, `io` (`gpu` has its own
     /// [`Monitor::gpu_history`]); `points` is clamped to the
     /// ring buffer capacity.
     pub async fn history(&self, metric: &str, points: usize) -> Option<Value> {
@@ -294,16 +369,82 @@ impl Monitor {
             "cpu" => (inner.history.cpu_series(points), inner.history.capacity()),
             "mem" => (inner.history.mem_series(points), inner.history.capacity()),
             "net" => (inner.history.net_series(points), inner.history.capacity()),
+            "io" => (inner.history.io_series(points), inner.history.capacity()),
             _ => return None,
         };
         let available = !series.is_empty();
         Some(json!({
             "metric": metric,
+            "range": "live",
             "intervalSecs": self.interval_secs,
             "retention": retention,
             "available": available,
             "points": series,
         }))
+    }
+
+    /// History over `range`: the ring buffer for `live`; the saved averages
+    /// for longer ranges. The last hour joins the saved minutes (from before
+    /// a restart) with the live samples, so it has no gap after a restart.
+    pub async fn history_range(
+        &self,
+        db: &SqlitePool,
+        metric: &str,
+        range: Range,
+        points: usize,
+    ) -> AppResult<Option<Value>> {
+        if !matches!(metric, "cpu" | "mem" | "net" | "io") {
+            return Ok(None);
+        }
+        if range == Range::Live {
+            return Ok(self.history(metric, points).await);
+        }
+        let points = points.clamp(1, MAX_HISTORY_POINTS);
+        let now = now_ms();
+        let since = now - range.span_secs() * 1000;
+        let width = range.width_secs();
+        let mut rows = store::load(db, width, since).await?;
+        let mut bucket_secs = width;
+        if range == Range::Hour {
+            let live = {
+                let inner = self.lock();
+                let first = inner.history.first_ts().unwrap_or(i64::MAX);
+                rows.retain(|row| row.ts + width * 1000 <= first);
+                inner.history.rows_since(since)
+            };
+            if !live.is_empty() {
+                bucket_secs = self.interval_secs as i64;
+            }
+            rows.extend(live);
+        }
+        let rows = store::downsample(&rows, points);
+        let series: Vec<Value> = rows
+            .iter()
+            .map(|row| store::point_json(metric, row))
+            .collect();
+        Ok(Some(json!({
+            "metric": metric,
+            "range": range.as_str(),
+            "intervalSecs": bucket_secs,
+            "since": since,
+            "available": !series.is_empty(),
+            "points": series,
+        })))
+    }
+
+    /// Write the finished history buckets; kept for the next try on failure.
+    pub async fn save_history(&self, db: &SqlitePool) -> AppResult<()> {
+        let rows = std::mem::take(&mut self.lock().pending);
+        if let Err(error) = store::save(db, &rows).await {
+            let mut inner = self.lock();
+            let mut kept = rows;
+            kept.append(&mut inner.pending);
+            let overflow = kept.len().saturating_sub(MAX_PENDING_ROWS);
+            kept.drain(..overflow);
+            inner.pending = kept;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Sample the host once and update the ring buffer / latest snapshot.
@@ -351,7 +492,7 @@ impl Monitor {
         inner.containers = containers.clone();
         inner.containers_available = docker_ok;
         inner.containers_reason = docker_reason.clone();
-        let snapshot = build_snapshot(
+        let mut snapshot = build_snapshot(
             &host,
             &containers,
             docker_ok,
@@ -359,6 +500,9 @@ impl Monitor {
             self.interval_secs,
             self.gpu.snapshot(),
         );
+        if let Some(host_info) = snapshot.get_mut("host").and_then(Value::as_object_mut) {
+            host_info.insert("os".to_string(), inner.os.clone());
+        }
         inner.latest = Some(snapshot.clone());
         inner.last_sample_at = Some(Instant::now());
         let point = SamplePoint {
@@ -373,8 +517,12 @@ impl Monitor {
             rx_total: host.rx_total,
             tx_total: host.tx_total,
             load_one: host.load_one.unwrap_or(0.0),
+            disk_read_per_sec: host.disk_io.iter().map(|d| d.read_per_sec).sum(),
+            disk_write_per_sec: host.disk_io.iter().map(|d| d.write_per_sec).sum(),
             unavailable: host.unavailable,
         };
+        let finished = inner.rollups.add(&point);
+        inner.pending.extend(finished);
         inner.history.push(point);
         snapshot
     }
@@ -437,6 +585,18 @@ struct HostSample {
     tx_total: u64,
     disks: Vec<Value>,
     failures: Vec<(String, String)>,
+    cpu_model: String,
+    cpu_mhz: u64,
+    physical_cores: Option<usize>,
+    per_core: Vec<f64>,
+    mem_available: u64,
+    mem_free: u64,
+    meminfo: Option<procfs::MemInfo>,
+    interfaces: Vec<Value>,
+    disk_io: Vec<procfs::DiskIo>,
+    sensors: Vec<Value>,
+    processes: Vec<Value>,
+    process_count: usize,
 }
 
 fn collect_host(inner: &mut Inner) -> HostSample {
@@ -473,6 +633,50 @@ fn collect_host(inner: &mut Inner) -> HostSample {
         sample.mem_used = system.used_memory();
         sample.swap_total = system.total_swap();
         sample.swap_used = system.used_swap();
+        sample.mem_available = system.available_memory();
+        sample.mem_free = system.free_memory();
+        system.refresh_cpu_frequency();
+        let cpus = system.cpus();
+        sample.cpu_model = cpus
+            .first()
+            .map(|cpu| cpu.brand().trim().to_string())
+            .unwrap_or_default();
+        sample.cpu_mhz = cpus.iter().map(|cpu| cpu.frequency()).max().unwrap_or(0);
+        sample.per_core = cpus
+            .iter()
+            .take(MAX_CORES)
+            .map(|cpu| round1(f64::from(sanitize_percent(cpu.usage()))))
+            .collect();
+    }
+    sample.physical_cores = System::physical_core_count().ok();
+    sample.meminfo = procfs::read_meminfo();
+
+    // Account list and sensors change rarely: re-read them every few minutes.
+    let slow_due = inner
+        .slow_refresh_at
+        .is_none_or(|at| at.elapsed() >= SLOW_REFRESH);
+    if slow_due {
+        inner.slow_refresh_at = Some(Instant::now());
+        inner.users = Users::new_with_refreshed_list().ok();
+        inner.sensors = Components::new_with_refreshed_list().ok();
+    } else if let Some(sensors) = inner.sensors.as_mut() {
+        sensors.refresh(false);
+    }
+    if let Some(sensors) = inner.sensors.as_ref() {
+        sample.sensors = sensor_list(sensors);
+    }
+
+    if let Some(system) = inner.system.as_mut() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet),
+        );
+        sample.process_count = system.processes().len();
+        sample.processes = top_processes(system, inner.users.as_ref(), sample.cpu_cores);
     }
 
     match System::load_average() {
@@ -540,19 +744,45 @@ fn collect_host(inner: &mut Inner) -> HostSample {
     }
     if let Some(networks) = inner.networks.as_mut() {
         networks.refresh(true);
-        let mut rx: u64 = 0;
-        let mut tx: u64 = 0;
-        for data in networks.values() {
-            rx = rx.saturating_add(data.total_received());
-            tx = tx.saturating_add(data.total_transmitted());
-        }
-        sample.rx_total = rx;
-        sample.tx_total = tx;
         let now = Instant::now();
         let elapsed = inner
             .prev_net_at
             .map(|previous| now.saturating_duration_since(previous))
             .unwrap_or(Duration::ZERO);
+        let mut rx: u64 = 0;
+        let mut tx: u64 = 0;
+        let mut entries: Vec<(String, &sysinfo::NetworkData)> = networks
+            .iter()
+            .map(|(name, data)| (name.to_string_lossy().into_owned(), data))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, data) in entries {
+            let name = name.as_str();
+            rx = rx.saturating_add(data.total_received());
+            tx = tx.saturating_add(data.total_transmitted());
+            if !is_listed_interface(name) || sample.interfaces.len() >= MAX_INTERFACES {
+                continue;
+            }
+            // `received()` is what arrived since the previous refresh.
+            let per_sec = |bytes: u64| rate_per_sec(0, bytes, elapsed);
+            let addresses: Vec<String> = data
+                .ip_networks()
+                .iter()
+                .map(|ip| format!("{}/{}", ip.addr, ip.prefix))
+                .collect();
+            sample.interfaces.push(json!({
+                "name": name,
+                "rxBytesPerSec": if inner.prev_net.is_some() { per_sec(data.received()) } else { 0 },
+                "txBytesPerSec": if inner.prev_net.is_some() { per_sec(data.transmitted()) } else { 0 },
+                "rxTotal": data.total_received(),
+                "txTotal": data.total_transmitted(),
+                "rxErrors": data.total_errors_on_received(),
+                "txErrors": data.total_errors_on_transmitted(),
+                "addresses": addresses,
+            }));
+        }
+        sample.rx_total = rx;
+        sample.tx_total = tx;
         if let Some((prev_rx, prev_tx)) = inner.prev_net {
             sample.rx_per_sec = rate_per_sec(prev_rx, rx, elapsed);
             sample.tx_per_sec = rate_per_sec(prev_tx, tx, elapsed);
@@ -561,7 +791,127 @@ fn collect_host(inner: &mut Inner) -> HostSample {
         inner.prev_net_at = Some(now);
     }
 
+    // Per-device disk I/O from the kernel's cumulative counters.
+    if let Some(counters) = procfs::read_diskstats() {
+        let now = Instant::now();
+        let elapsed = inner
+            .prev_disks_at
+            .map(|previous| now.saturating_duration_since(previous))
+            .unwrap_or(Duration::ZERO);
+        sample.disk_io = procfs::disk_rates(&inner.prev_disks, &counters, elapsed);
+        inner.prev_disks = counters.into_iter().collect();
+        inner.prev_disks_at = Some(now);
+    }
+
     sample
+}
+
+/// Interfaces worth listing: not the loopback, not the one-per-container
+/// `veth` pairs.
+pub fn is_listed_interface(name: &str) -> bool {
+    name != "lo" && !name.starts_with("veth")
+}
+
+/// The temperature sensors that report a reading, warmest first.
+fn sensor_list(sensors: &Components) -> Vec<Value> {
+    let mut list: Vec<(String, f32, Option<f32>)> = sensors
+        .iter()
+        .filter_map(|sensor| {
+            let celsius = sensor
+                .temperature()
+                .filter(|t| t.is_finite() && *t > -50.0)?;
+            let critical = sensor.critical().filter(|t| t.is_finite() && *t > 0.0);
+            Some((sensor.label().to_string(), celsius, critical))
+        })
+        .collect();
+    list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    list.into_iter()
+        .take(MAX_SENSORS)
+        .map(|(label, celsius, critical)| {
+            json!({
+                "label": label,
+                "celsius": round1(f64::from(celsius)),
+                "criticalCelsius": critical.map(|c| round1(f64::from(c))),
+            })
+        })
+        .collect()
+}
+
+/// One process for the snapshot (CPU as a share of the whole machine).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub name: String,
+    pub user: Option<String>,
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+}
+
+/// The [`TOP_PROCESSES`] busiest by CPU and the [`TOP_PROCESSES`] largest by
+/// memory, merged and sorted by CPU.
+pub fn pick_top_processes(mut rows: Vec<ProcessRow>, count: usize) -> Vec<ProcessRow> {
+    rows.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then(a.pid.cmp(&b.pid))
+    });
+    let mut chosen: Vec<ProcessRow> = rows.iter().take(count).cloned().collect();
+    let mut by_memory: Vec<&ProcessRow> = rows.iter().collect();
+    by_memory.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid)));
+    for row in by_memory.into_iter().take(count) {
+        if !chosen.iter().any(|c| c.pid == row.pid) {
+            chosen.push(row.clone());
+        }
+    }
+    chosen.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then(b.memory_bytes.cmp(&a.memory_bytes))
+    });
+    chosen
+}
+
+fn top_processes(system: &System, users: Option<&Users>, cores: usize) -> Vec<Value> {
+    let cores = cores.max(1) as f64;
+    let rows: Vec<ProcessRow> = system
+        .processes()
+        .iter()
+        // Threads are listed as processes on Linux; count each process once.
+        .filter(|(_, process)| process.thread_kind().is_none())
+        .map(|(pid, process)| ProcessRow {
+            pid: pid.as_u32(),
+            name: process.name().to_string_lossy().into_owned(),
+            user: process
+                .user_id()
+                .and_then(|uid| users.and_then(|u| u.get_user_by_id(uid)))
+                .map(|user| user.name().to_string()),
+            cpu_percent: round1(f64::from(sanitize_percent(
+                (f64::from(process.cpu_usage()) / cores) as f32,
+            ))),
+            memory_bytes: process.memory(),
+        })
+        .collect();
+    pick_top_processes(rows, TOP_PROCESSES)
+        .into_iter()
+        .map(|row| {
+            json!({
+                "pid": row.pid,
+                "name": row.name,
+                "user": row.user,
+                "cpuPercent": row.cpu_percent,
+                "memoryBytes": row.memory_bytes,
+            })
+        })
+        .collect()
+}
+
+/// Operating system, kernel and architecture, read once.
+fn os_info() -> Value {
+    json!({
+        "name": System::long_os_version().ok(),
+        "kernel": System::kernel_version().ok(),
+        "arch": System::cpu_arch(),
+    })
 }
 
 /// Is this mount an overlay/tmpfs/container-runtime internal that must never be
@@ -653,6 +1003,7 @@ pub fn redact_for(view: &MonitorView, snapshot: &Value) -> Value {
     let mut out = object.clone();
     if !view.admin {
         gpu::redact_snapshot(&mut out);
+        redact_host_details(&mut out);
     }
     if view.containers {
         return Value::Object(out);
@@ -684,6 +1035,26 @@ pub fn redact_for(view: &MonitorView, snapshot: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// For accounts other than administrators: no process list (names, owners)
+/// and no interface addresses. Counts and rates stay.
+fn redact_host_details(out: &mut serde_json::Map<String, Value>) {
+    if out.contains_key("processes") {
+        out.insert("processes".to_string(), Value::Array(Vec::new()));
+        out.insert("processesRestricted".to_string(), Value::Bool(true));
+    }
+    if let Some(interfaces) = out
+        .get_mut("network")
+        .and_then(|network| network.get_mut("interfaces"))
+        .and_then(Value::as_array_mut)
+    {
+        for interface in interfaces.iter_mut() {
+            if let Some(interface) = interface.as_object_mut() {
+                interface.remove("addresses");
+            }
+        }
+    }
 }
 
 fn build_snapshot(
@@ -753,14 +1124,31 @@ fn build_host_snapshot(
             "swapUsed": host.swap_used,
             "swapTotal": host.swap_total,
             "uptimeSecs": host.uptime_secs.unwrap_or(0),
+            "cpuModel": host.cpu_model,
+            "cpuMhz": host.cpu_mhz,
+            "physicalCores": host.physical_cores,
+            "cpuPerCore": host.per_core,
+            "memory": memory_breakdown(host),
+            "processCount": host.process_count,
         },
         "disks": host.disks,
+        "diskIo": host.disk_io.iter().map(|d| json!({
+            "device": d.device,
+            "readBytesPerSec": d.read_per_sec,
+            "writeBytesPerSec": d.write_per_sec,
+            "readTotal": d.read_total,
+            "writeTotal": d.write_total,
+            "busyPercent": d.busy_percent,
+        })).collect::<Vec<_>>(),
         "network": {
             "rxBytesPerSec": host.rx_per_sec,
             "txBytesPerSec": host.tx_per_sec,
             "rxTotal": host.rx_total,
             "txTotal": host.tx_total,
+            "interfaces": host.interfaces,
         },
+        "temperatures": host.sensors,
+        "processes": host.processes,
         "containers": containers,
         "components": component_health(host, true, docker_ok, docker_reason),
     })
@@ -839,6 +1227,28 @@ fn component_health(
     components
 }
 
+/// How memory is split: what programs use, what the kernel uses as cache
+/// (it gives it back when programs need it) and what is free. The three add
+/// up to the total. `buffers`, `cached`, `shared` and `dirty` come from
+/// `/proc/meminfo` where it can be read (`null` elsewhere).
+fn memory_breakdown(host: &HostSample) -> Value {
+    let total = host.mem_total;
+    let used = host.mem_used.min(total);
+    let free = host.mem_free.min(total.saturating_sub(used));
+    let cache = total.saturating_sub(used).saturating_sub(free);
+    let info = host.meminfo;
+    json!({
+        "used": used,
+        "cache": cache,
+        "free": free,
+        "available": host.mem_available,
+        "buffers": info.map(|i| i.buffers),
+        "cached": info.map(|i| i.cached),
+        "shared": info.map(|i| i.shared),
+        "dirty": info.map(|i| i.dirty),
+    })
+}
+
 /// Clamp a CPU/percent value into `0.0..=100.0` (sysinfo can briefly exceed
 /// 100 on virtualised hosts). Non-finite values are saturated: NaN/negative
 /// values become 0, positive infinity becomes 100, so the public snapshot can
@@ -890,6 +1300,10 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -915,6 +1329,8 @@ mod tests {
             rx_total: 1,
             tx_total: 2,
             load_one: 0.5,
+            disk_read_per_sec: ts as u64 * 3,
+            disk_write_per_sec: ts as u64 * 4,
             unavailable: false,
         }
     }
@@ -928,19 +1344,7 @@ mod tests {
             interval_secs: 5,
             docker: None,
             gpu: gpu::GpuSampler::new(),
-            inner: Mutex::new(Inner {
-                system: None,
-                networks: None,
-                prev_net: None,
-                prev_net_at: None,
-                history,
-                latest: None,
-                last_sample_at: None,
-                containers: Vec::new(),
-                containers_available: false,
-                containers_reason: None,
-                last_containers_at: None,
-            }),
+            inner: Mutex::new(Inner::new(history)),
         }
     }
 
@@ -1042,9 +1446,186 @@ mod tests {
         assert_eq!(net["points"][2]["rxBytesPerSec"], 3);
         assert_eq!(net["points"][2]["value"], 9);
 
+        let io = monitor.history("io", 3).await.unwrap();
+        assert_eq!(io["points"][2]["readBytesPerSec"], 9);
+        assert_eq!(io["points"][2]["value"], 21);
+
         assert!(monitor.history("bogus", 10).await.is_none());
         assert!(monitor.latest().is_none());
         assert!(!monitor.is_fresh());
+    }
+
+    #[tokio::test]
+    async fn long_ranges_read_the_saved_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("t.db"), 1)
+            .await
+            .unwrap();
+        let now = now_ms();
+        // Saved minutes from before a restart, then live samples.
+        let minute = |ago_min: i64, cpu: f64| HistoryRow {
+            resolution: 60,
+            ts: (now - ago_min * 60_000) - (now - ago_min * 60_000).rem_euclid(60_000),
+            samples: 12,
+            cpu_avg: cpu,
+            cpu_max: cpu + 10.0,
+            ..Default::default()
+        };
+        store::save(&db, &[minute(50, 10.0), minute(40, 20.0), minute(2, 99.0)])
+            .await
+            .unwrap();
+        let live = |ago_ms: i64| {
+            let mut p = point(1);
+            p.ts = now - ago_ms;
+            p.cpu_percent = 50.0;
+            p
+        };
+        let monitor = test_monitor(&[live(150_000), live(100_000), live(50_000)]);
+
+        let day = monitor
+            .history_range(&db, "cpu", Range::Day, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(day["range"], "24h");
+        assert_eq!(day["intervalSecs"], 60);
+        assert_eq!(day["points"].as_array().unwrap().len(), 3);
+        assert_eq!(day["points"][0]["max"], 20.0);
+
+        // The hour: saved minutes before the first live sample, then live.
+        let hour = monitor
+            .history_range(&db, "cpu", Range::Hour, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let values: Vec<f64> = hour["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["value"].as_f64().unwrap())
+            .collect();
+        assert_eq!(values, vec![10.0, 20.0, 50.0, 50.0, 50.0]);
+        assert_eq!(hour["intervalSecs"], 5);
+
+        // Downsampled to the points asked for; unknown metrics: None.
+        let two = monitor
+            .history_range(&db, "cpu", Range::Hour, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(two["points"].as_array().unwrap().len(), 2);
+        let empty = monitor
+            .history_range(&db, "mem", Range::Month, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty["available"], false);
+        assert!(monitor
+            .history_range(&db, "gpu", Range::Day, 10)
+            .await
+            .unwrap()
+            .is_none());
+        let live_range = monitor
+            .history_range(&db, "cpu", Range::Live, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_range["range"], "live");
+    }
+
+    #[tokio::test]
+    async fn finished_buckets_are_saved_and_kept_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("t.db"), 1)
+            .await
+            .unwrap();
+        let monitor = test_monitor(&[]);
+        {
+            let mut inner = monitor.lock();
+            for ts in [0, 30_000, 60_000] {
+                let finished = inner.rollups.add(&point(ts));
+                inner.pending.extend(finished);
+            }
+            assert_eq!(inner.pending.len(), 1, "one minute closed");
+        }
+        monitor.save_history(&db).await.unwrap();
+        assert!(monitor.lock().pending.is_empty());
+        assert_eq!(store::load(&db, 60, 0).await.unwrap().len(), 1);
+
+        // A closed database: the rows wait for the next try.
+        monitor.lock().pending.push(HistoryRow {
+            resolution: 60,
+            ts: 120_000,
+            ..Default::default()
+        });
+        db.close().await;
+        assert!(monitor.save_history(&db).await.is_err());
+        assert_eq!(monitor.lock().pending.len(), 1);
+    }
+
+    #[test]
+    fn top_processes_merge_cpu_and_memory() {
+        let row = |pid: u32, cpu: f64, mem: u64| ProcessRow {
+            pid,
+            name: format!("p{pid}"),
+            user: None,
+            cpu_percent: cpu,
+            memory_bytes: mem,
+        };
+        let rows = vec![
+            row(1, 50.0, 10),
+            row(2, 0.0, 9_000),
+            row(3, 20.0, 20),
+            row(4, 0.1, 5),
+            row(5, 0.0, 8_000),
+        ];
+        let top = pick_top_processes(rows, 2);
+        let pids: Vec<u32> = top.iter().map(|r| r.pid).collect();
+        // Busiest two by CPU, then the two largest by memory, sorted by CPU.
+        assert_eq!(pids, vec![1, 3, 2, 5]);
+        assert!(pick_top_processes(Vec::new(), 5).is_empty());
+    }
+
+    #[test]
+    fn listed_interfaces_skip_loopback_and_veth() {
+        assert!(!is_listed_interface("lo"));
+        assert!(!is_listed_interface("veth1a2b3c"));
+        assert!(is_listed_interface("eth0"));
+        assert!(is_listed_interface("docker0"));
+        assert!(is_listed_interface("wlp3s0"));
+    }
+
+    #[test]
+    fn memory_breakdown_adds_up_to_the_total() {
+        let host = HostSample {
+            mem_total: 1000,
+            mem_used: 400,
+            mem_free: 100,
+            mem_available: 600,
+            meminfo: Some(procfs::MemInfo {
+                buffers: 50,
+                cached: 300,
+                shared: 20,
+                dirty: 1,
+            }),
+            ..Default::default()
+        };
+        let memory = memory_breakdown(&host);
+        assert_eq!(memory["used"], 400);
+        assert_eq!(memory["cache"], 500);
+        assert_eq!(memory["free"], 100);
+        assert_eq!(memory["buffers"], 50);
+        // Odd readings (free larger than what is left) never overflow.
+        let odd = HostSample {
+            mem_total: 100,
+            mem_used: 90,
+            mem_free: 50,
+            ..Default::default()
+        };
+        let memory = memory_breakdown(&odd);
+        assert_eq!(memory["free"], 10);
+        assert_eq!(memory["cache"], 0);
+        assert_eq!(memory["buffers"], Value::Null);
     }
 
     fn test_config() -> Config {
@@ -1067,6 +1648,16 @@ mod tests {
         assert!(snapshot["host"]["memoryTotal"].as_u64().unwrap() > 0);
         assert!(snapshot["disks"].is_array());
         assert!(snapshot["network"]["rxTotal"].as_u64().is_some());
+        assert!(snapshot["network"]["interfaces"].is_array());
+        assert!(snapshot["diskIo"].is_array());
+        assert!(snapshot["temperatures"].is_array());
+        assert!(snapshot["processes"].is_array());
+        assert!(!snapshot["host"]["cpuPerCore"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(snapshot["host"]["memory"]["used"].as_u64().is_some());
+        assert!(snapshot["host"]["os"].is_object());
         assert!(snapshot["components"]
             .as_array()
             .unwrap()
@@ -1165,8 +1756,20 @@ mod tests {
                  "detail": "socket /run/rast/worker.sock is missing"},
             ],
             "host": {"cpuCores": 4},
+            "processes": [{"pid": 1, "name": "secret-tool", "user": "root"}],
+            "network": {"interfaces": [{"name": "eth0", "rxBytesPerSec": 5,
+                                        "addresses": ["192.0.2.10/24"]}]},
         });
         let restricted = redact_for(&view(false, false), &snapshot);
+        assert_eq!(restricted["processes"], json!([]));
+        assert_eq!(restricted["processesRestricted"], json!(true));
+        assert!(restricted["network"]["interfaces"][0]
+            .get("addresses")
+            .is_none());
+        assert_eq!(restricted["network"]["interfaces"][0]["rxBytesPerSec"], 5);
+        // Applications access shows containers, not processes.
+        let apps_only = redact_for(&view(false, true), &snapshot);
+        assert_eq!(apps_only["processes"], json!([]));
         assert_eq!(restricted["containers"], json!([]));
         assert_eq!(restricted["containersRestricted"], json!(true));
         assert_eq!(
@@ -1176,6 +1779,11 @@ mod tests {
         assert_eq!(restricted["host"]["cpuCores"], 4, "host metrics stay");
 
         let admin = redact_for(&view(true, true), &snapshot);
+        assert_eq!(admin["processes"][0]["name"], "secret-tool");
+        assert_eq!(
+            admin["network"]["interfaces"][0]["addresses"][0],
+            "192.0.2.10/24"
+        );
         assert_eq!(admin["containers"][0]["name"], "other-project-db-1");
         assert!(admin.get("containersRestricted").is_none());
         assert!(admin["components"][0]["detail"]

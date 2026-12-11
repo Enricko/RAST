@@ -646,8 +646,8 @@ domain; shared addresses go to accounts and groups. Setup:
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/monitor/snapshot` | latest sample: `{ts, host:{cpuPercent, cpuCores, loadAvg:[...], memoryUsed/Total, swapUsed/Total, uptimeSecs}, disks:[{mount, totalBytes, usedBytes}], network:{rxBytesPerSec, txBytesPerSec, rxTotal, txTotal}, containers:[{name, cpuPercent, memoryBytes}], gpus:[...], components:[...]}`, `unavailable` + `reason` when sampling failed; `gpus` is described [below](#gpus) |
-| GET | `/api/monitor/history?metric=cpu&points=120` | ring buffer, bounded retention; `metric` is `cpu`, `mem`, `net` or `gpu` |
+| GET | `/api/monitor/snapshot` | latest sample: `{ts, host:{cpuPercent, cpuCores, cpuPerCore:[...], cpuModel, cpuMhz, physicalCores, loadAvg:[...], memoryUsed/Total, swapUsed/Total, memory:{used, cache, free, available, buffers, cached, shared, dirty}, processCount, uptimeSecs, os:{name, kernel, arch}}, disks:[{mount, filesystem, name, totalBytes, usedBytes, availableBytes, readOnly, removable}], diskIo:[{device, readBytesPerSec, writeBytesPerSec, readTotal, writeTotal, busyPercent}], network:{rxBytesPerSec, txBytesPerSec, rxTotal, txTotal, interfaces:[{name, rxBytesPerSec, txBytesPerSec, rxTotal, txTotal, rxErrors, txErrors, addresses}]}, temperatures:[{label, celsius, criticalCelsius}], processes:[{pid, name, user, cpuPercent, memoryBytes}], containers:[{id, name, cpuPercent, memoryBytes, memoryLimitBytes, memoryPercent, pids}], gpus:[...], components:[...]}`, `unavailable` + `reason` when sampling failed; `gpus` is described [below](#gpus). Fields a host cannot report are `null` or empty (no sensors in most virtual machines; `memory.buffers`/`cached`/`shared`/`dirty` and `diskIo` on Linux only) |
+| GET | `/api/monitor/history?metric=cpu&points=120[&range=1h]` | `metric` is `cpu`, `mem`, `net`, `io` (disk read + write) or `gpu`; `range` is `live` (the default: the in-memory ring of the last hour), `1h`, `24h`, `7d` or `30d`; `points` (at most 1440) evenly averages the range down. Answers `{metric, range, intervalSecs, since, available, points:[...]}`; saved ranges come from the database (one row a minute, 15 minutes or hour), and `1h` joins saved minutes with the live ring. Points: `cpu` `{ts, value, max, load}`, `mem` `{ts, value (%), usedBytes, totalBytes, swapUsedBytes, swapTotalBytes}`, `net` `{ts, value, rxBytesPerSec, txBytesPerSec}`, `io` `{ts, value, readBytesPerSec, writeBytesPerSec}`. `gpu` is live only |
 | GET | `/api/monitor/history?metric=gpu&points=60[&device=gpu0]` | the GPU history, see [below](#gpus) |
 | GET | `/api/monitor/containers` | container resources (empty when Docker unavailable) |
 
@@ -655,7 +655,17 @@ Container inventory (names/ids/resources) is returned only to administrators
 and accounts allowed to use Applications; other accounts receive
 `containers: []` with `containersRestricted: true` — in REST responses and in
 live `monitor` events, re-evaluated per sample. Disks exclude overlay,
-container-runtime and virtual filesystems for everyone.
+container-runtime and virtual filesystems for everyone. The process list and
+interface addresses are for administrators only: other accounts receive
+`processes: []` with `processesRestricted: true`, and interfaces without
+`addresses`.
+
+Saved history lives in the `monitor_history` table (migration 0036): the
+sampler adds every sample to per-minute, 15-minute and hourly buckets and
+writes each bucket once it closes; minutes are kept 26 hours, 15-minute
+buckets 8 days and hours 32 days, and older rows are pruned hourly. A
+database write that fails is retried with the next one, so a short outage
+loses no history.
 
 ### GPUs
 
