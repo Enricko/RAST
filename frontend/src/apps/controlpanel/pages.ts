@@ -1,12 +1,16 @@
 // The Control Panel's pages and what its search finds, without the pages'
 // renderers, so the start menu can search them too without loading them.
 
+/** The colour of a page's icon tile in the sidebar, header and overview. */
+export type PageTint = "blue" | "indigo" | "teal" | "green" | "orange" | "red" | "purple" | "pink" | "slate";
+
 export interface PageInfo {
   id: string;
   label: string;
   /** The page's name for accounts that are not administrators. */
   userLabel?: string;
   icon: string;
+  tint: PageTint;
   adminOnly: boolean;
 }
 
@@ -15,6 +19,9 @@ export interface NavGroup {
   label: string;
   tabs: string[];
 }
+
+/** The start page: every page as a tile, by group. */
+export const OVERVIEW = "overview";
 
 export interface SearchEntry {
   tab: string;
@@ -42,28 +49,86 @@ export interface PageHit {
 
 /** The pages, in the order the Control Panel builds them. */
 export const PAGES: PageInfo[] = [
-  { id: "profile", label: "Profile", icon: "user", adminOnly: false },
-  { id: "appearance", label: "Appearance", icon: "wallpaper", adminOnly: false },
-  { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", adminOnly: false },
-  { id: "shares", label: "Shared folders", icon: "share", adminOnly: false },
-  { id: "storage", label: "Storage", icon: "disk", adminOnly: false },
-  { id: "mail", label: "Mail", icon: "mail", adminOnly: false },
-  { id: "components", label: "Components", icon: "activity", adminOnly: false },
-  { id: "hardware", label: "Hardware", icon: "gpu", adminOnly: true },
-  { id: "network", label: "Network", icon: "network", adminOnly: true },
-  { id: "security", label: "Security", icon: "shield", adminOnly: true },
-  { id: "alerts", label: "Alerts", icon: "bell", adminOnly: true },
-  { id: "update", label: "Update", icon: "download", adminOnly: true },
-  { id: "settings", label: "Settings", icon: "settings", adminOnly: true },
+  { id: "profile", label: "Profile", icon: "user", tint: "blue", adminOnly: false },
+  { id: "appearance", label: "Appearance", icon: "wallpaper", tint: "purple", adminOnly: false },
+  { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", tint: "blue", adminOnly: false },
+  { id: "shares", label: "Shared folders", icon: "share", tint: "orange", adminOnly: false },
+  { id: "storage", label: "Storage", icon: "disk", tint: "slate", adminOnly: false },
+  { id: "mail", label: "Mail", icon: "mail", tint: "indigo", adminOnly: false },
+  { id: "components", label: "Components", icon: "activity", tint: "green", adminOnly: false },
+  { id: "hardware", label: "Hardware", icon: "gpu", tint: "slate", adminOnly: true },
+  { id: "network", label: "Network", icon: "network", tint: "teal", adminOnly: true },
+  { id: "security", label: "Security", icon: "shield", tint: "red", adminOnly: true },
+  { id: "alerts", label: "Alerts", icon: "bell", tint: "red", adminOnly: true },
+  { id: "update", label: "Update", icon: "download", tint: "green", adminOnly: true },
+  { id: "settings", label: "Settings", icon: "settings", tint: "slate", adminOnly: true },
 ];
 
-/** The sidebar's groups, in order. */
+/**
+ * The sidebar's and the overview's groups, in order. The first group's first
+ * page (Profile) heads the sidebar as the account card.
+ */
 export const GROUPS: NavGroup[] = [
   { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
-  { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
-  { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
-  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "alerts", "update", "settings"] },
+  { id: "sharing", label: "Users & Files", tabs: ["users", "shares", "storage"] },
+  { id: "connectivity", label: "Network & Security", tabs: ["network", "security"] },
+  { id: "services", label: "Services", tabs: ["mail"] },
+  { id: "system", label: "System", tabs: ["components", "hardware", "alerts", "update", "settings"] },
 ];
+
+/** A group with the pages this account may open, in the group's order. */
+export interface GroupPages {
+  id: string;
+  label: string;
+  pages: PageInfo[];
+}
+
+/** The groups as this account sees them; groups left with no page drop out. */
+export function groupsFor(isAdmin: boolean): GroupPages[] {
+  const pages = pagesFor(isAdmin);
+  return GROUPS.flatMap((group) => {
+    const found = group.tabs.flatMap((id) => pages.filter((page) => page.id === id));
+    return found.length ? [{ id: group.id, label: group.label, pages: found }] : [];
+  });
+}
+
+/** One line on what a page holds, as this account sees it. */
+export function pageDescription(id: string, isAdmin: boolean): string {
+  switch (id) {
+    case OVERVIEW:
+      return "Every setting, by group";
+    case "profile":
+      return "Your account, password, 2-factor sign-in and active sessions";
+    case "appearance":
+      return "Theme, wallpaper, desktop layout and pinned apps";
+    case "users":
+      return isAdmin
+        ? "Accounts, groups, quotas, sign-in activity and access rules"
+        : "Your group memberships and the apps you may open (read-only)";
+    case "shares":
+      return isAdmin ? "Shared folders and who may open them" : "Shared folders available to your account (read-only)";
+    case "storage":
+      return isAdmin ? "Storage locations, capacity and per-user usage" : "Your storage quota and space usage (read-only)";
+    case "mail":
+      return isAdmin ? "Mail domain, receiving, sending, DNS and addresses" : "Your email addresses and mail service status (read-only)";
+    case "components":
+      return isAdmin ? "System health, host resources and database" : "System status and basic server information (read-only)";
+    case "network":
+      return "Server name, gateway, DNS, network interfaces and routes";
+    case "security":
+      return "Sign-in protection, firewall, iptables, fail2ban, auto block and SSL certificates";
+    case "hardware":
+      return "Video encoders, who uses them and which apps may";
+    case "alerts":
+      return "Email and webhook alerts when a disk fills, CPU or memory stays high, or a container stops";
+    case "update":
+      return "RAST version and updates";
+    case "settings":
+      return "Server-wide preferences and read-only configuration";
+    default:
+      return "";
+  }
+}
 
 /** What the search finds: pages, and the tabs inside them. */
 export const SEARCH: SearchEntry[] = [

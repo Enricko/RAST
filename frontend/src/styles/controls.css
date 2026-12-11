@@ -994,14 +994,14 @@ input[type="radio"]:disabled {
   outline-offset: -2px;
 }
 
-/* Control Panel navigation (older rules used fixed blue tints). */
+/* Control Panel navigation: theme colours for the sidebar (layout in base.css). */
 .cp-nav-item {
   appearance: none;
-  border: 1px solid transparent;
+  border: 0;
   background: transparent;
-  color: var(--text-dim);
-  border-radius: var(--radius-sm);
+  color: var(--text);
   font: inherit;
+  font-size: 13px;
   cursor: pointer;
 }
 
@@ -1012,9 +1012,8 @@ input[type="radio"]:disabled {
 
 .cp-nav-item.is-active,
 .cp-nav-item[aria-selected="true"] {
-  background: var(--selection);
-  color: var(--accent-text);
-  border-color: var(--accent-border);
+  background: var(--selection-strong);
+  color: var(--text);
 }
 
 .cp-nav-item:focus-visible {

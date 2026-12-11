@@ -195,15 +195,23 @@ App Center.
 
 ## Control Panel
 
-Pages in four groups, with a search box that also finds the tabs inside
-them:
+The Control Panel opens on **All settings**: every page you may open, as a
+tile with one line on what it holds, by group. The sidebar has a search box
+that also finds the tabs inside pages ("iptables", "2fa", "dns"), your
+account card at the top (it opens **Profile**), **All settings**, and the
+pages under these groups:
 
 | Group | Pages |
 | --- | --- |
 | **Personal** | **Profile** (name, password, 2-factor sign-in, your browsers and apps that open windows as you) · **Appearance** |
-| **File Sharing** | **Shared folders** · **Users & Groups** (for others: **My Groups**) |
-| **Connectivity** | **Network** (read only) · **Security** · **Mail** |
-| **System** | **Storage** · **Components** · **Alerts** · **Update** · **Settings** |
+| **Users & Files** | **Users & Groups** (for others: **My Groups**) · **Shared folders** · **Storage** |
+| **Network & Security** | **Network** (read only) · **Security** |
+| **Services** | **Mail** |
+| **System** | **Components** · **Hardware** · **Alerts** · **Update** · **Settings** |
+
+Accounts that are not administrators see only the pages they may open;
+Network & Security, Hardware, Alerts, Update and Settings are for
+administrators. In a narrow window the sidebar becomes a row of icons.
 
 **Security** (administrators) has tabs for sign-in and session policy,
 2-factor and lockout rules, the firewall (ufw), iptables, fail2ban, **Auto

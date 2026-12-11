@@ -1,4 +1,6 @@
-/* NAS-style settings pages (Control Panel → Security, Network): see panel.ts. */
+/* Control Panel pages (see panel.ts): a segmented row of tabs, sections as
+   rounded boxes with a small heading above them, rows split by thin lines,
+   and Reset / Apply in a bar at the bottom. */
 
 .syn-page {
   display: flex;
@@ -7,21 +9,28 @@
 }
 
 .syn-tabs {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: 4px 26px;
-  border-bottom: 1px solid var(--border);
-  margin: -6px 0 6px;
+  align-self: flex-start;
+  gap: 2px;
+  max-width: 100%;
+  margin: -4px 0 8px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
 }
 
 .syn-tab {
-  position: relative;
-  padding: 9px 1px 10px;
+  padding: 5px 13px;
   border: 0;
+  border-radius: 6px;
   background: none;
   color: var(--text-dim);
   font: inherit;
-  font-weight: 600;
+  font-size: 12.8px;
+  font-weight: 560;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -30,27 +39,14 @@
 }
 
 .syn-tab.is-active {
-  color: var(--accent-text, var(--accent));
-}
-
-/* The small notch under the open tab. */
-.syn-tab.is-active::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  bottom: -1px;
-  width: 10px;
-  height: 10px;
-  transform: translate(-50%, 50%) rotate(45deg);
   background: var(--surface);
-  border-left: 1px solid var(--border);
-  border-top: 1px solid var(--border);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
 }
 
 .syn-tab:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: 3px;
+  outline-offset: 1px;
 }
 
 .syn-body {
@@ -63,19 +59,17 @@
 /* ---- Sections ------------------------------------------------------------- */
 
 .syn-section {
-  margin-top: 14px;
+  margin-top: 18px;
 }
 
 .syn-section-title {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 0 0 10px;
-  padding: 4px 0 7px;
-  border-bottom: 1px dashed var(--border-strong, var(--border));
-  color: var(--accent-text, var(--accent));
-  font-size: 16px;
-  font-weight: 500;
+  margin: 0 0 7px 2px;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 650;
   list-style: none;
 }
 
@@ -104,11 +98,44 @@
   transform: rotate(0deg);
 }
 
+/* The section's box. */
 .syn-section-body {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 0 2px 4px;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+}
+
+/* Rows in a box are split by a thin line. */
+.syn-section-body > :is(.syn-field, .syn-option) + :is(.syn-field, .syn-option) {
+  border-top: 1px solid var(--border-subtle, var(--border));
+}
+
+.syn-section-body > .syn-field,
+.syn-section-body > .syn-option {
+  padding: 8px 0;
+}
+
+/* Lists and tables fill their box edge to edge. */
+.syn-section-body > .syn-table-wrap,
+.syn-section-body > .syn-list {
+  margin: 0 -14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.syn-section-body > .syn-table-wrap:first-child,
+.syn-section-body > .syn-list:first-child {
+  margin-top: -6px;
+}
+
+.syn-section-body > .syn-table-wrap:last-child,
+.syn-section-body > .syn-list:last-child {
+  margin-bottom: -6px;
 }
 
 
@@ -211,8 +238,8 @@
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  margin: auto -20px -26px;
-  padding: 12px 20px 14px;
+  margin: auto calc(-1 * var(--cp-pad-x, 20px)) -26px;
+  padding: 12px var(--cp-pad-x, 20px) 14px;
   border-top: 1px solid var(--border);
   background: var(--surface);
   z-index: 2;
@@ -244,8 +271,16 @@
   margin-left: auto;
 }
 
+/* Lists and tables on their own sit in a rounded box too. */
 .syn-list {
-  border-top: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.syn-item:last-child {
+  border-bottom: 0;
 }
 
 .syn-item {
@@ -411,7 +446,13 @@
 /* Plain tables in these pages: full width, quiet header. */
 .syn-table-wrap {
   overflow-x: auto;
-  border-top: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+}
+
+.syn-table tbody tr:last-child td {
+  border-bottom: 0;
 }
 
 .syn-table {
@@ -613,11 +654,11 @@
 }
 
 .syn-appearance .appearance-section {
-  margin-top: 14px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  margin-top: 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
 }
 
 .syn-appearance .appearance-section-head {
@@ -628,11 +669,9 @@
 }
 
 .syn-appearance .appearance-section-title {
-  padding: 4px 0 7px;
-  border-bottom: 1px dashed var(--border-strong, var(--border));
-  color: var(--accent-text, var(--accent));
-  font-size: 16px;
-  font-weight: 500;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 650;
   letter-spacing: 0;
 }
 

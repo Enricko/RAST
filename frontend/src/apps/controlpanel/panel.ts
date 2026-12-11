@@ -1,7 +1,8 @@
-// Settings pages in the NAS style of Control Panel → Security and Network: a
-// row of text tabs, blue section headings over a dashed rule, check boxes
-// with a grey line under them, a toolbar over lists whose rows open in place,
-// and Reset / Apply at the bottom of a page that changes settings.
+// Building blocks for every Control Panel page: a segmented row of tabs,
+// sections as rounded boxes under a plain heading with their rows split by
+// thin lines, check boxes with a grey line under them, a toolbar over lists
+// whose rows open in place, and Reset / Apply at the bottom of a page that
+// changes settings.
 
 import "./panel.css";
 import { h } from "../../core/dom";
@@ -54,7 +55,7 @@ export function tabStrip(
   return { el, set };
 }
 
-/** A blue section heading over a dashed rule. `collapsible` folds it. */
+/** A heading over a rounded box of rows. `collapsible` folds it. */
 export function panelSection(
   title: string,
   children: Array<Node | null | false | undefined>,
