@@ -41,7 +41,11 @@ settings that are yours. Server owners set RAST up with
   their files, scroll position and typed text. Two tabs of the same account
   stay in step live.
 - **Applications** (the start button) lists every app your account may
-  open. Drag an app to the desktop or the taskbar to pin it.
+  open. Drag an app to the desktop or the taskbar to pin it. Its search box
+  finds apps, Control Panel pages ("firewall", "2fa") and files and folders
+  in your Home by name; up and down move through the results and Enter
+  opens the first. A file opens File Station at its folder with the file
+  selected.
 - **Notifications** (the bell in the taskbar) collects what RAST and your
   apps tell you: updates, finished jobs, expiring certificates and more.
 - **Personalize** (right-click the desktop) sets the wallpaper (also your own

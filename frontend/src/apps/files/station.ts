@@ -27,6 +27,7 @@ import {
   type ProgressHandle,
 } from "../../components/states";
 import { openPreview } from "./preview";
+import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
 import { pickDestination } from "./picker";
 import { UploadManager } from "./upload";
@@ -172,6 +173,8 @@ export class FileStation {
   private jobUpdate: JobUpdate | null = null;
   private readonly jobBar: ProgressHandle;
   private searchTimer = 0;
+  /** An item to select once the current folder is listed. */
+  private pendingReveal: string | null = null;
   private dragDepth = 0;
   private disposed = false;
   /** Ignore realtime echoes for a short window after our own refetch. */
@@ -402,6 +405,15 @@ export class FileStation {
     if (typeof saved.path === "string" && saved.path.startsWith("/") && saved.path.length <= 2048) {
       this.path = saved.path;
     }
+    // Opened at one item (the start menu's search): its folder, filtered to it.
+    const reveal = revealPlace(saved);
+    if (reveal) {
+      this.path = reveal.folder;
+      this.query = reveal.name;
+      this.searchInput.value = reveal.name;
+      this.pendingReveal = reveal.path;
+      this.savePlace();
+    }
     this.ctx.setTitle(this.path === "/" ? "File Station" : `File Station — ${this.path}`);
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
@@ -409,6 +421,18 @@ export class FileStation {
       if (place.section === "trash") {
         void this.showSection("trash");
       } else if (typeof place.path === "string" && place.path.startsWith("/") && place.path.length <= 2048) {
+        if (this.section !== "files" || place.path !== this.path) void this.navigate(place.path);
+      }
+    });
+    // Opened again while open, e.g. at a file the start menu found.
+    this.ctx.onReopen((params) => {
+      const reveal = revealPlace(params);
+      if (reveal) {
+        void this.navigate(reveal.folder, reveal);
+        return;
+      }
+      const place = (params ?? {}) as { path?: unknown };
+      if (typeof place.path === "string" && place.path.startsWith("/") && place.path.length <= 2048) {
         if (this.section !== "files" || place.path !== this.path) void this.navigate(place.path);
       }
     });
@@ -451,6 +475,19 @@ export class FileStation {
       return;
     }
     await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage()]);
+    this.selectPendingReveal();
+  }
+
+  /** Select the item File Station was opened at, once its folder is listed. */
+  private selectPendingReveal(): void {
+    const path = this.pendingReveal;
+    this.pendingReveal = null;
+    if (!path || this.disposed || this.section !== "files") return;
+    const entry = listingItems(this.listing).find((candidate) => candidate.path === path);
+    if (!entry) return;
+    this.selectSingle(entry);
+    this.updateSelectionUi();
+    this.rowEls.get(path)?.scrollIntoView({ block: "nearest" });
   }
 
   /** Where File Station is, saved with its window. */
@@ -1601,14 +1638,15 @@ export class FileStation {
 
   // ------------------------------------------------------------- navigation
 
-  private async navigate(path: string): Promise<void> {
+  private async navigate(path: string, reveal?: RevealPlace): Promise<void> {
     this.section = "files";
     this.accessBlocked = false;
     this.path = path || "/";
     this.savePlace();
     this.page = 1;
-    this.query = "";
-    this.searchInput.value = "";
+    this.query = reveal?.name ?? "";
+    this.searchInput.value = this.query;
+    this.pendingReveal = reveal?.path ?? null;
     this.selection.clear();
     this.anchorPath = null;
     this.listing = null;
@@ -1617,6 +1655,7 @@ export class FileStation {
     this.ctx.setTitle(`File Station — ${this.path}`);
     this.renderChrome();
     await this.loadListing();
+    this.selectPendingReveal();
     this.renderUsage();
   }
 

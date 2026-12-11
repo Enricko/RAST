@@ -20,6 +20,15 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+### Added
+
+- The start menu's search finds Control Panel pages and their tabs and files
+  and folders in your Home, as well as apps, grouped under Applications,
+  Settings and Files. Up and down move through every result; administrator
+  pages stay out of other accounts' results, and files only show for accounts
+  that may open File Station. A found file opens File Station at its folder,
+  filtered to its name, with the file selected.
+
 ## [0.12.1] - 2026-12-10
 
 RAST now shares the server's video hardware with app packages: Control

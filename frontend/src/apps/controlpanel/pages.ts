@@ -1,0 +1,136 @@
+// The Control Panel's pages and what its search finds, without the pages'
+// renderers, so the start menu can search them too without loading them.
+
+export interface PageInfo {
+  id: string;
+  label: string;
+  /** The page's name for accounts that are not administrators. */
+  userLabel?: string;
+  icon: string;
+  adminOnly: boolean;
+}
+
+export interface NavGroup {
+  id: string;
+  label: string;
+  tabs: string[];
+}
+
+export interface SearchEntry {
+  tab: string;
+  section?: string;
+  /** Shown after the page's name, e.g. "Security › iptables". */
+  label?: string;
+  words: string;
+}
+
+/** A place in the Control Panel that a search found. */
+export interface PageHit {
+  tab: string;
+  section?: string;
+  /** The page's name as this account sees it. */
+  page: string;
+  /** The tab inside the page, when the hit is one. */
+  sub?: string;
+  icon: string;
+}
+
+/** The pages, in the order the Control Panel builds them. */
+export const PAGES: PageInfo[] = [
+  { id: "profile", label: "Profile", icon: "user", adminOnly: false },
+  { id: "appearance", label: "Appearance", icon: "wallpaper", adminOnly: false },
+  { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", adminOnly: false },
+  { id: "shares", label: "Shared folders", icon: "share", adminOnly: false },
+  { id: "storage", label: "Storage", icon: "disk", adminOnly: false },
+  { id: "mail", label: "Mail", icon: "mail", adminOnly: false },
+  { id: "components", label: "Components", icon: "activity", adminOnly: false },
+  { id: "hardware", label: "Hardware", icon: "gpu", adminOnly: true },
+  { id: "network", label: "Network", icon: "network", adminOnly: true },
+  { id: "security", label: "Security", icon: "shield", adminOnly: true },
+  { id: "update", label: "Update", icon: "download", adminOnly: true },
+  { id: "settings", label: "Settings", icon: "settings", adminOnly: true },
+];
+
+/** The sidebar's groups, in order. */
+export const GROUPS: NavGroup[] = [
+  { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
+  { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
+  { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
+  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "update", "settings"] },
+];
+
+/** What the search finds: pages, and the tabs inside them. */
+export const SEARCH: SearchEntry[] = [
+  { tab: "profile", section: "security", label: "Sign-in & security", words: "password change two-factor 2fa authenticator recovery codes" },
+  { tab: "profile", section: "sessions", label: "Sessions", words: "sessions devices signed in sign out revoke" },
+  { tab: "profile", section: "apps", label: "App access", words: "apps windows allow consent open as you" },
+  { tab: "users", section: "groups", label: "Groups", words: "groups members shared folder rules application rules" },
+  { tab: "profile", words: "account name avatar password two-factor 2fa authenticator sessions sign out devices" },
+  { tab: "appearance", words: "theme dark light wallpaper desktop icons taskbar pinned apps colors" },
+  { tab: "shares", words: "shared folders permissions access files" },
+  { tab: "users", words: "accounts users groups members roles admin quota sign-in activity" },
+  { tab: "network", words: "network ip address gateway dns hostname server name proxy" },
+  { tab: "network", section: "interface", label: "Network Interface", words: "interface ethernet wifi wireless lan tailscale docker bridge mac speed" },
+  { tab: "network", section: "route", label: "Static Route", words: "route routing table gateway" },
+  { tab: "security", section: "security", label: "Security", words: "security sign-in session timeout idle logout cookies https" },
+  { tab: "security", section: "account", label: "Account", words: "2fa two-factor authentication lockout password protection" },
+  { tab: "security", section: "firewall", label: "Firewall", words: "firewall ufw ports rules allow deny blocked open ports" },
+  { tab: "security", section: "iptables", label: "iptables", words: "iptables ip6tables chains nat port forwarding nftables rules" },
+  { tab: "security", section: "fail2ban", label: "fail2ban", words: "fail2ban ban unban jail ssh brute force failed sign-ins" },
+  { tab: "security", section: "protection", label: "Protection", words: "auto block allow list block list blocked addresses" },
+  { tab: "security", section: "certificate", label: "Certificate", words: "certificate ssl tls https expiry domain" },
+  { tab: "security", section: "advanced", label: "Advanced", words: "spectre meltdown cpu microcode mitigations" },
+  { tab: "mail", words: "mail email smtp imap dkim spf dmarc dns domain addresses" },
+  { tab: "mail", section: "receiving", label: "Receiving", words: "receive incoming mail cloudflare email routing imap webhook port 25" },
+  { tab: "mail", section: "sending", label: "Sending", words: "send outgoing mail smtp relay queue gmail" },
+  { tab: "mail", section: "dns", label: "DNS records", words: "dns records mx spf dkim check" },
+  { tab: "storage", words: "storage disk space volume capacity quota usage" },
+  { tab: "storage", section: "locations", label: "Locations", words: "locations folders paths data directory storage directory homes recycle bin where files are kept" },
+  { tab: "storage", section: "usage", label: "Usage by account", words: "usage by account per user quota space used largest" },
+  { tab: "hardware", words: "hardware gpu graphics video encoder nvenc vaapi v4l2 codec h264 hevc av1 devices rescan" },
+  { tab: "hardware", section: "devices", label: "Devices", words: "devices gpu cpu graphics card driver install missing software videos at once" },
+  { tab: "hardware", section: "inuse", label: "In use", words: "in use encoders reservations end" },
+  { tab: "hardware", section: "apps", label: "Apps", words: "apps allowed permission devices gpu cpu" },
+  { tab: "components", words: "components health host resources database cpu memory install server" },
+  { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel" },
+  { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs" },
+  { tab: "update", words: "update upgrade version release helper whats new" },
+  { tab: "settings", words: "settings preferences site name login message retention quota server" },
+  { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
+];
+
+/** The pages this account may open. */
+export function pagesFor(isAdmin: boolean): PageInfo[] {
+  return PAGES.filter((page) => !page.adminOnly || isAdmin);
+}
+
+/** A page's name as this account sees it. */
+export function pageLabel(page: PageInfo, isAdmin: boolean): string {
+  return !isAdmin && page.userLabel ? page.userLabel : page.label;
+}
+
+/**
+ * The pages and tabs whose name or keywords hold every word of `query`, in
+ * the search list's order. Administrator pages are left out for everyone else.
+ */
+export function findPages(query: string, isAdmin: boolean): PageHit[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const pages = pagesFor(isAdmin);
+  const hits: PageHit[] = [];
+  for (const entry of SEARCH) {
+    const page = pages.find((candidate) => candidate.id === entry.tab);
+    if (!page) continue;
+    const name = pageLabel(page, isAdmin);
+    const text = `${name} ${entry.label ?? ""} ${entry.words}`.toLowerCase();
+    if (!words.every((word) => text.includes(word))) continue;
+    hits.push({
+      tab: entry.tab,
+      ...(entry.section ? { section: entry.section } : {}),
+      page: name,
+      ...(entry.label ? { sub: entry.label } : {}),
+      icon: page.icon,
+    });
+  }
+  return hits;
+}

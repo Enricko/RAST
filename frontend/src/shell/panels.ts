@@ -1,6 +1,7 @@
 import type { NotificationItem, NotificationService } from "../core/notifications";
 // Start menu, user menu, connection-status panel and clock popover.
 
+import { findPages } from "../apps/controlpanel/pages";
 import { appsForPermissions, isAppAllowed } from "../apps/registry";
 import { segmented } from "../core/components";
 import { h } from "../core/dom";
@@ -10,13 +11,23 @@ import {
   formatWeekdayDate,
   relativeTime,
 } from "../core/format";
-import { appIconSvg, iconSvg } from "../core/icons";
+import { appIconSvg, fileIcon, iconSvg } from "../core/icons";
 import { startMenuHint } from "../core/os-key";
 import type { ThemePreference } from "../core/store";
 import { getRealtime } from "../core/realtime";
-import { ApiError } from "../core/api";
+import { ApiError, apiErrorMessage } from "../core/api";
+import type { FileEntry } from "../core/types";
 import { openDisplaySettings } from "./display-settings";
 import type { ShellDeps } from "./shared";
+import {
+  FILE_RESULTS,
+  FILE_SEARCH_DELAY_MS,
+  fileLocation,
+  fileTarget,
+  matchApps,
+  nextResultIndex,
+  wantsFileSearch,
+} from "./start-search";
 
 export interface PanelContext {
   deps: ShellDeps;
@@ -106,10 +117,12 @@ function appTile(
   return tile;
 }
 
-function installGridKeys(container: HTMLElement, tiles: HTMLButtonElement[]): void {
+/** Arrow keys move between the app tiles; one listener serves every render. */
+function installGridKeys(container: HTMLElement): void {
   container.addEventListener("keydown", (event) => {
     const target = event.target as HTMLElement;
     if (!target.classList.contains("menu-app")) return;
+    const tiles = Array.from(container.querySelectorAll<HTMLButtonElement>(".menu-app"));
     const index = tiles.indexOf(target as HTMLButtonElement);
     if (index < 0) return;
     if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -128,23 +141,53 @@ function installGridKeys(container: HTMLElement, tiles: HTMLButtonElement[]): vo
   });
 }
 
+/** One row of the search results: an app, a Control Panel page or a file. */
+function resultRow(glyph: SVGSVGElement, name: string, detail: string, open: () => void): HTMLButtonElement {
+  return h(
+    "button",
+    { class: "menu-app start-result", type: "button", role: "option", onClick: open },
+    h("span", { class: "menu-app-glyph" }, glyph),
+    h(
+      "span",
+      { class: "menu-app-text" },
+      h("span", { class: "menu-app-name" }, name),
+      h("span", { class: "menu-app-desc" }, detail),
+    ),
+  );
+}
+
+interface FileSearchResponse {
+  items?: FileEntry[];
+  total?: number;
+  truncated?: boolean;
+}
+
 export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElement {
   const store = ctx.deps.store;
   const isAdmin = store.isAdmin();
-  const apps = appsForPermissions(store.get().permissions, isAdmin);
+  const permissions = store.get().permissions;
+  const apps = appsForPermissions(permissions, isAdmin);
+  const canOpenSettings = isAppAllowed("controlpanel", permissions, isAdmin);
+  const canOpenFiles = isAppAllowed("files", permissions, isAdmin);
+  const placeholder = canOpenFiles ? "Search apps, settings and files…" : "Search apps and settings…";
   const search = h("input", {
     class: "input menu-search",
     type: "search",
-    placeholder: "Search applications…",
-    ariaLabel: "Search applications",
-  });
+    placeholder,
+    ariaLabel: placeholder.replace("…", ""),
+    autocomplete: "off",
+    spellcheck: false,
+  }) as HTMLInputElement;
   const grid = h("div", { class: "start-grid", role: "listbox", ariaLabel: "Applications" });
+  const appsTitle = h("div", { class: "menu-section-title" }, "Applications");
+  const results = h("div", { class: "start-results", role: "listbox", ariaLabel: "Search results", hidden: true });
   const recentWrap = h("div", { class: "start-recent" });
   const hiddenLabel = h("div", { class: "menu-section-title", hidden: true }, "No matching applications");
+  installGridKeys(grid);
 
-  const launch = (appId: string) => {
+  const launch = (appId: string, params?: unknown) => {
     pushRecentApp(appId);
-    ctx.openApp(appId);
+    ctx.openApp(appId, params);
     onClose();
   };
 
@@ -173,37 +216,148 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
     recentWrap.appendChild(chips);
   };
 
-  const renderApps = (query: string) => {
-    const normalized = query.trim().toLowerCase();
-    const matches = normalized
-      ? apps.filter(
-          (app) =>
-            app.name.toLowerCase().includes(normalized) ||
-            app.description.toLowerCase().includes(normalized) ||
-            app.id.includes(normalized),
-        )
-      : apps;
-    grid.replaceChildren();
-    for (const app of matches) {
-      grid.appendChild(appTile(app, () => launch(app.id)));
-    }
-    const tiles = Array.from(grid.querySelectorAll<HTMLButtonElement>(".menu-app"));
-    installGridKeys(grid, tiles);
-    hiddenLabel.hidden = matches.length > 0;
-    hiddenLabel.textContent = normalized ? `No applications match “${query.trim()}”` : "No applications available for your account";
+  /** Every app, as tiles: the menu with nothing typed. */
+  const renderApps = () => {
+    grid.replaceChildren(...apps.map((app) => appTile(app, () => launch(app.id))));
+    hiddenLabel.hidden = apps.length > 0;
+    hiddenLabel.textContent = "No applications available for your account";
     renderRecent();
-    recentWrap.hidden = recentWrap.hidden || Boolean(normalized);
   };
-  renderApps("");
 
-  search.addEventListener("input", () => renderApps(search.value));
+  // Files come from the server a moment after typing stops; a newer query
+  // cancels the older request.
+  let fileTimer = 0;
+  let fileRequest: AbortController | null = null;
+  const filesGroup = h("div", { class: "start-result-group", role: "group", ariaLabel: "Files" });
+  const cancelFiles = () => {
+    window.clearTimeout(fileTimer);
+    fileRequest?.abort();
+    fileRequest = null;
+  };
+
+  const groupOf = (title: string, rows: HTMLElement[]): HTMLElement =>
+    h("div", { class: "start-result-group", role: "group", ariaLabel: title }, h("div", { class: "menu-section-title" }, title), ...rows);
+
+  const updateEmpty = (query: string, filesPending: boolean) => {
+    const found = results.querySelector(".start-result") !== null;
+    hiddenLabel.hidden = found || filesPending;
+    hiddenLabel.textContent = `Nothing matches “${query}”`;
+  };
+
+  const renderFiles = (query: string, entries: FileEntry[], total: number) => {
+    if (!entries.length) {
+      filesGroup.replaceChildren();
+      updateEmpty(query, false);
+      return;
+    }
+    const rows = entries.map((entry) => {
+      const target = fileTarget(entry);
+      return resultRow(iconSvg(fileIcon(entry), 22), entry.name, fileLocation(entry.path), () => launch(target.appId, target.params));
+    });
+    filesGroup.replaceChildren(h("div", { class: "menu-section-title" }, "Files in Home"), ...rows);
+    if (total > entries.length) {
+      filesGroup.appendChild(h("div", { class: "start-result-note small faint" }, `${total - entries.length} more. Type more of the name to narrow them down.`));
+    }
+    updateEmpty(query, false);
+  };
+
+  const searchFiles = (query: string) => {
+    cancelFiles();
+    if (!canOpenFiles || !wantsFileSearch(query)) {
+      filesGroup.replaceChildren();
+      return;
+    }
+    filesGroup.replaceChildren(h("div", { class: "menu-section-title" }, "Files in Home"), h("div", { class: "start-result-note small faint", role: "status" }, "Searching…"));
+    fileTimer = window.setTimeout(() => {
+      const request = new AbortController();
+      fileRequest = request;
+      ctx.deps.api
+        .get<FileSearchResponse>("/api/files/search", { q: query, path: "/", perPage: FILE_RESULTS }, { signal: request.signal })
+        .then((response) => {
+          if (request.signal.aborted || !panel.isConnected) return;
+          const entries = Array.isArray(response?.items) ? response.items.slice(0, FILE_RESULTS) : [];
+          const total = typeof response?.total === "number" ? response.total : entries.length;
+          renderFiles(query, entries, total);
+        })
+        .catch((error: unknown) => {
+          if (request.signal.aborted || !panel.isConnected) return;
+          filesGroup.replaceChildren(
+            h("div", { class: "menu-section-title" }, "Files in Home"),
+            h("div", { class: "start-result-note small faint" }, `Could not search files: ${apiErrorMessage(error)}`),
+          );
+          updateEmpty(query, false);
+        })
+        .finally(() => {
+          if (fileRequest === request) fileRequest = null;
+        });
+    }, FILE_SEARCH_DELAY_MS);
+  };
+
+  /** Apps, Control Panel pages and files that match, grouped. */
+  const renderResults = (query: string) => {
+    const appRows = matchApps(apps, query).map((app) => resultRow(appIconSvg(app.id, app.icon, 22), app.name, app.description, () => launch(app.id)));
+    const pageRows = canOpenSettings
+      ? findPages(query, isAdmin).map((hit) =>
+          resultRow(
+            iconSvg(hit.icon, 22),
+            hit.sub ? `${hit.page} › ${hit.sub}` : hit.page,
+            "Control Panel",
+            () => launch("controlpanel", hit.section ? { tab: hit.tab, section: hit.section } : { tab: hit.tab }),
+          ),
+        )
+      : [];
+    results.replaceChildren(
+      ...(appRows.length ? [groupOf("Applications", appRows)] : []),
+      ...(pageRows.length ? [groupOf("Settings", pageRows)] : []),
+      filesGroup,
+    );
+    searchFiles(query);
+    updateEmpty(query, canOpenFiles && wantsFileSearch(query));
+  };
+
+  const render = () => {
+    const query = search.value.trim();
+    const searching = query.length > 0;
+    grid.hidden = searching;
+    appsTitle.hidden = searching;
+    results.hidden = !searching;
+    if (searching) {
+      recentWrap.hidden = true;
+      renderResults(query);
+    } else {
+      cancelFiles();
+      results.replaceChildren();
+      filesGroup.replaceChildren();
+      renderApps();
+    }
+  };
+  render();
+
+  const resultButtons = () => Array.from(results.querySelectorAll<HTMLButtonElement>(".start-result"));
+  const firstResult = (): HTMLButtonElement | null =>
+    results.hidden ? grid.querySelector<HTMLButtonElement>(".menu-app") : (resultButtons()[0] ?? null);
+
+  // Up and down walk the results in order, through every group; up from the
+  // first goes back to the search box.
+  results.addEventListener("keydown", (event) => {
+    const buttons = resultButtons();
+    const index = buttons.indexOf(event.target as HTMLButtonElement);
+    if (index < 0) return;
+    const next = nextResultIndex(index, buttons.length, event.key);
+    if (next === null) return;
+    event.preventDefault();
+    if (next < 0) search.focus();
+    else buttons[next]?.focus();
+  });
+
+  search.addEventListener("input", () => render());
   search.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      grid.querySelector<HTMLButtonElement>(".menu-app")?.focus();
+      firstResult()?.focus();
     } else if (event.key === "Enter") {
       event.preventDefault();
-      grid.querySelector<HTMLButtonElement>(".menu-app")?.click();
+      firstResult()?.click();
     }
   });
 
@@ -268,8 +422,9 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
     ),
     search,
     recentWrap,
-    h("div", { class: "menu-section-title" }, "Applications"),
+    appsTitle,
     grid,
+    results,
     hiddenLabel,
     h("div", { class: "menu-sep" }),
     footer,
