@@ -24,78 +24,11 @@ import { renderSharesTab } from "./shares";
 import { renderStorageTab } from "./storage";
 import { renderUpdateTab } from "./update";
 import { renderUsersTab } from "./users";
+import { findPages, GROUPS, pageLabel, PAGES, type PageInfo } from "./pages";
 
-interface TabDefinition {
-  id: string;
-  label: string;
-  userLabel?: string;
-  icon: string;
-  adminOnly: boolean;
+interface TabDefinition extends PageInfo {
   render: TabRenderer;
 }
-
-interface NavGroup {
-  id: string;
-  label: string;
-  tabs: string[];
-}
-
-/** The sidebar's groups, in order. */
-const GROUPS: NavGroup[] = [
-  { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
-  { id: "sharing", label: "File Sharing", tabs: ["shares", "users"] },
-  { id: "connectivity", label: "Connectivity", tabs: ["network", "security", "mail"] },
-  { id: "system", label: "System", tabs: ["storage", "hardware", "components", "alerts", "update", "settings"] },
-];
-
-interface SearchEntry {
-  tab: string;
-  section?: string;
-  /** Shown after the page's name, e.g. "Security › iptables". */
-  label?: string;
-  words: string;
-}
-
-/** What the sidebar's search finds: pages, and the tabs inside them. */
-const SEARCH: SearchEntry[] = [
-  { tab: "profile", section: "security", label: "Sign-in & security", words: "password change two-factor 2fa authenticator recovery codes" },
-  { tab: "profile", section: "sessions", label: "Sessions", words: "sessions devices signed in sign out revoke" },
-  { tab: "profile", section: "apps", label: "App access", words: "apps windows allow consent open as you" },
-  { tab: "users", section: "groups", label: "Groups", words: "groups members shared folder rules application rules" },
-  { tab: "profile", words: "account name avatar password two-factor 2fa authenticator sessions sign out devices" },
-  { tab: "appearance", words: "theme dark light wallpaper desktop icons taskbar pinned apps colors" },
-  { tab: "shares", words: "shared folders permissions access files" },
-  { tab: "users", words: "accounts users groups members roles admin quota sign-in activity" },
-  { tab: "network", words: "network ip address gateway dns hostname server name proxy" },
-  { tab: "network", section: "interface", label: "Network Interface", words: "interface ethernet wifi wireless lan tailscale docker bridge mac speed" },
-  { tab: "network", section: "route", label: "Static Route", words: "route routing table gateway" },
-  { tab: "security", section: "security", label: "Security", words: "security sign-in session timeout idle logout cookies https" },
-  { tab: "security", section: "account", label: "Account", words: "2fa two-factor authentication lockout password protection" },
-  { tab: "security", section: "firewall", label: "Firewall", words: "firewall ufw ports rules allow deny blocked open ports" },
-  { tab: "security", section: "iptables", label: "iptables", words: "iptables ip6tables chains nat port forwarding nftables rules" },
-  { tab: "security", section: "fail2ban", label: "fail2ban", words: "fail2ban ban unban jail ssh brute force failed sign-ins" },
-  { tab: "security", section: "protection", label: "Protection", words: "auto block allow list block list blocked addresses" },
-  { tab: "security", section: "certificate", label: "Certificate", words: "certificate ssl tls https expiry domain" },
-  { tab: "security", section: "advanced", label: "Advanced", words: "spectre meltdown cpu microcode mitigations" },
-  { tab: "mail", words: "mail email smtp imap dkim spf dmarc dns domain addresses" },
-  { tab: "mail", section: "receiving", label: "Receiving", words: "receive incoming mail cloudflare email routing imap webhook port 25" },
-  { tab: "mail", section: "sending", label: "Sending", words: "send outgoing mail smtp relay queue gmail" },
-  { tab: "mail", section: "dns", label: "DNS records", words: "dns records mx spf dkim check" },
-  { tab: "storage", words: "storage disk space volume capacity quota usage" },
-  { tab: "storage", section: "locations", label: "Locations", words: "locations folders paths data directory storage directory homes recycle bin where files are kept" },
-  { tab: "storage", section: "usage", label: "Usage by account", words: "usage by account per user quota space used largest" },
-  { tab: "hardware", words: "hardware gpu graphics video encoder nvenc vaapi v4l2 codec h264 hevc av1 devices rescan" },
-  { tab: "hardware", section: "devices", label: "Devices", words: "devices gpu cpu graphics card driver install missing software videos at once" },
-  { tab: "hardware", section: "inuse", label: "In use", words: "in use encoders reservations end" },
-  { tab: "hardware", section: "apps", label: "Apps", words: "apps allowed permission devices gpu cpu" },
-  { tab: "components", words: "components health host resources database cpu memory install server" },
-  { tab: "components", section: "resources", label: "Host resources", words: "host resources memory cpu disk uptime kernel" },
-  { tab: "components", section: "database", label: "Database", words: "database sqlite wal size records users jobs" },
-  { tab: "alerts", words: "alerts alarm notify notification email webhook slack discord disk full cpu memory container down stopped threshold cooldown" },
-  { tab: "update", words: "update upgrade version release helper whats new" },
-  { tab: "settings", words: "settings preferences site name login message retention quota server" },
-  { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
-];
 
 const FOLDED_KEY = "rast.controlpanel.folded";
 
@@ -108,21 +41,26 @@ function foldedGroups(): Set<string> {
   }
 }
 
-const TABS: TabDefinition[] = [
-  { id: "profile", label: "Profile", icon: "user", adminOnly: false, render: renderProfileTab },
-  { id: "appearance", label: "Appearance", icon: "wallpaper", adminOnly: false, render: renderAppearanceTab },
-  { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", adminOnly: false, render: renderUsersTab },
-  { id: "shares", label: "Shared folders", icon: "share", adminOnly: false, render: renderSharesTab },
-  { id: "storage", label: "Storage", icon: "disk", adminOnly: false, render: renderStorageTab },
-  { id: "mail", label: "Mail", icon: "mail", adminOnly: false, render: renderMailTab },
-  { id: "components", label: "Components", icon: "activity", adminOnly: false, render: renderComponentsTab },
-  { id: "hardware", label: "Hardware", icon: "gpu", adminOnly: true, render: renderHardwareTab },
-  { id: "network", label: "Network", icon: "network", adminOnly: true, render: renderNetworkTab },
-  { id: "security", label: "Security", icon: "shield", adminOnly: true, render: renderSecurityTab },
-  { id: "alerts", label: "Alerts", icon: "bell", adminOnly: true, render: renderAlertsTab },
-  { id: "update", label: "Update", icon: "download", adminOnly: true, render: renderUpdateTab },
-  { id: "settings", label: "Settings", icon: "settings", adminOnly: true, render: renderSettingsTab },
-];
+const RENDERERS: Record<string, TabRenderer> = {
+  profile: renderProfileTab,
+  appearance: renderAppearanceTab,
+  users: renderUsersTab,
+  shares: renderSharesTab,
+  storage: renderStorageTab,
+  mail: renderMailTab,
+  components: renderComponentsTab,
+  hardware: renderHardwareTab,
+  network: renderNetworkTab,
+  security: renderSecurityTab,
+  alerts: renderAlertsTab,
+  update: renderUpdateTab,
+  settings: renderSettingsTab,
+};
+
+const TABS: TabDefinition[] = PAGES.flatMap((page) => {
+  const render = RENDERERS[page.id];
+  return render ? [{ ...page, render }] : [];
+});
 
 export const controlPanelApp: AppDefinition = {
   id: "controlpanel",
@@ -179,7 +117,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   const main = h("div", { class: "cp-main" }, header, content);
   ctx.root.append(nav, main);
 
-  const labelOf = (tab: TabDefinition): string => (!isAdmin && tab.userLabel ? tab.userLabel : tab.label);
+  const labelOf = (tab: TabDefinition): string => pageLabel(tab, isAdmin);
 
   /** The sidebar's buttons in order, for the arrow keys. */
   const navButtons = (): HTMLButtonElement[] => [...navList.querySelectorAll<HTMLButtonElement>(".cp-nav-item")].filter((button) => !button.closest("[hidden]"));
@@ -225,20 +163,13 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   const renderNav = (): void => {
     const query = search.value.trim().toLowerCase();
     if (query) {
-      const words = query.split(/\s+/);
-      const found = SEARCH.filter((entry) => {
-        const tab = tabs.find((candidate) => candidate.id === entry.tab);
-        if (!tab) return false;
-        const text = `${labelOf(tab)} ${entry.label ?? ""} ${entry.words}`.toLowerCase();
-        return words.every((word) => text.includes(word));
+      const found = findPages(query, isAdmin).flatMap((hit) => {
+        const tab = tabs.find((candidate) => candidate.id === hit.tab);
+        return tab ? [navButton(tab, { section: hit.section, sub: hit.sub })] : [];
       });
       navList.replaceChildren(
         found.length
-          ? h(
-              "div",
-              { class: "cp-nav-results", role: "group", ariaLabel: "Search results" },
-              ...found.map((entry) => navButton(tabs.find((tab) => tab.id === entry.tab)!, { section: entry.section, sub: entry.label })),
-            )
+          ? h("div", { class: "cp-nav-results", role: "group", ariaLabel: "Search results" }, ...found)
           : h("p", { class: "cp-nav-empty small muted" }, `Nothing named “${search.value.trim()}”.`),
       );
       return;
