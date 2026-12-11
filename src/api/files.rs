@@ -9,8 +9,8 @@
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::{Path, Query, RawQuery, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
@@ -30,9 +30,9 @@ use crate::{
     realtime,
     state::AppState,
     storage::{
-        chunked, ops, safe_path, server, shares, transfer, trash, Access, EntryDto, LogicalPath,
-        ResolvedPath, DEFAULT_PAGE_SIZE, DEFAULT_TEXT_PREVIEW_BYTES, MAX_PAGE_SIZE,
-        MAX_TEXT_PREVIEW_BYTES,
+        chunked, extract as archive_extract, ops, safe_path, server, shares, transfer, trash,
+        zipstream, Access, EntryDto, LogicalPath, ResolvedPath, DEFAULT_PAGE_SIZE,
+        DEFAULT_TEXT_PREVIEW_BYTES, MAX_BATCH_PATHS, MAX_PAGE_SIZE, MAX_TEXT_PREVIEW_BYTES,
     },
     terminal::{TerminalClient, MAX_FILE_READ},
 };
@@ -58,6 +58,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/files/upload/chunk", post(write_chunk))
         .route("/api/files/upload/complete", post(complete_chunked_upload))
         .route("/api/files/download", get(download))
+        .route("/api/files/archive", get(archive))
+        .route("/api/files/extract", post(extract))
         .route("/api/files/preview", get(preview))
         .route("/api/files/text", get(text_preview))
         .route("/api/files/rename", post(rename))
@@ -820,7 +822,7 @@ pub async fn cancel_chunked_upload(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Disposition {
+pub(crate) enum Disposition {
     Attachment,
     Inline,
 }
@@ -910,7 +912,7 @@ fn numeric_header(value: u64) -> HeaderValue {
 }
 
 /// Stream a resolved file with optional `Range` support.
-async fn serve_file(
+pub(crate) async fn serve_file(
     resolved: &ResolvedPath,
     request_headers: &HeaderMap,
     content_type: &str,
@@ -1120,6 +1122,170 @@ pub async fn download(
         None,
     )
     .await
+}
+
+/// A zip archive of `plan`, written while it is sent. `head_only` answers a
+/// `HEAD` probe without reading any file.
+pub(crate) fn zip_response(
+    plan: zipstream::ArchivePlan,
+    file_name: &str,
+    head_only: bool,
+) -> Response {
+    let body = if head_only {
+        Body::empty()
+    } else {
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(8);
+        tokio::task::spawn_blocking(move || {
+            let writer = zipstream::ChannelWriter::new(tx.clone());
+            if let Err(error) = zipstream::write_zip(&plan, writer, &|| tx.is_closed()) {
+                tracing::debug!(error = %error, "zip download stopped");
+                // An error ends the response early, so the browser reports a
+                // failed download instead of keeping a cut-off archive.
+                let _ = tx.blocking_send(Err(error));
+            }
+        });
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+    };
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        content_disposition(Disposition::Attachment, file_name),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// Walk `sources` for a zip download (on a blocking thread).
+pub(crate) async fn plan_archive(
+    sources: Vec<zipstream::ArchiveSource>,
+) -> AppResult<zipstream::ArchivePlan> {
+    tokio::task::spawn_blocking(move || zipstream::plan_blocking(&sources))
+        .await
+        .map_err(AppError::from)?
+}
+
+/// The name a resolved item has at the top of a zip download.
+pub(crate) fn archive_name(resolved: &ResolvedPath) -> String {
+    let name = resolved.name();
+    if !name.is_empty() {
+        name.to_string()
+    } else {
+        "Home".to_string()
+    }
+}
+
+/// GET /api/files/archive?path=…&path=… — selected files and folders (Home
+/// and shared folders) as one zip archive.
+pub async fn archive(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ip: ClientIp,
+    method: Method,
+    RawQuery(raw): RawQuery,
+) -> AppResult<Response> {
+    let paths: Vec<String> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .filter(|(key, _)| key == "path")
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let paths = validated_paths(paths)?;
+    if paths.len() > MAX_BATCH_PATHS {
+        return Err(AppError::bad_request(format!(
+            "at most {MAX_BATCH_PATHS} items can be downloaded together"
+        )));
+    }
+    if server::involved(&paths, None) {
+        return Err(AppError::bad_request(
+            "Server folders download one file at a time",
+        ));
+    }
+    let mut sources = Vec::with_capacity(paths.len());
+    let mut parents = std::collections::HashSet::new();
+    let mut single_name = None;
+    for path in &paths {
+        let resolved = state
+            .storage
+            .resolve(&state.db, &user, path, Access::Read)
+            .await?;
+        let name = archive_name(&resolved);
+        if paths.len() == 1 {
+            single_name = Some(name.trim_end_matches(".zip").to_string());
+        }
+        parents.insert(resolved.logical.parent().map(|p| p.as_string()));
+        sources.push(zipstream::ArchiveSource {
+            name,
+            physical: resolved.physical.clone(),
+            root: resolved.root_physical.clone(),
+        });
+    }
+    let parent_name = if parents.len() == 1 {
+        parents
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(|parent| LogicalPath::parse(&parent).ok())
+            .map(|parent| parent.name().unwrap_or("Home").to_string())
+    } else {
+        None
+    };
+    let file_name = zipstream::archive_file_name(single_name.as_deref(), parent_name.as_deref());
+    let plan = plan_archive(sources).await?;
+    let head_only = method == Method::HEAD;
+    if !head_only {
+        audit_file(
+            &state,
+            &user,
+            &ip,
+            "file.download",
+            &paths.join(", "),
+            format!("zip: {} file(s), {} byte(s)", plan.files, plan.bytes),
+        )
+        .await;
+    }
+    Ok(zip_response(plan, &file_name, head_only))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExtractRequest {
+    pub path: String,
+}
+
+/// POST /api/files/extract — unpack a zip or tar archive next to itself, as
+/// a File Station job.
+pub async fn extract(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<ExtractRequest>,
+) -> AppResult<Json<Value>> {
+    if server::involved(std::slice::from_ref(&body.path), None) {
+        return Err(AppError::bad_request(
+            "archives in Server folders cannot be extracted here",
+        ));
+    }
+    let (archive, _, _) =
+        archive_extract::plan_extract(&state.db, &state.storage, &user, &body.path).await?;
+    let name = archive.name().to_string();
+    let pool = state.db.clone();
+    let storage = (*state.storage).clone();
+    let events = state.events.clone();
+    let actor = user.clone();
+    let path = body.path.clone();
+    let spec = JobSpec::new("file.extract", move |ctx| async move {
+        archive_extract::run_extract_job(ctx, pool, storage, events, actor, path).await
+    })
+    .actor(&user)
+    .message(format!("extract {name}"));
+    let job_id = state.jobs.submit(spec).await?;
+    Ok(Json(json!({"jobId": job_id})))
 }
 
 /// GET /api/files/preview
