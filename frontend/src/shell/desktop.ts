@@ -1556,6 +1556,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       "package.update": "Package update",
       "app.deploy": "App deployment",
       "docker.pull": "Image download",
+      "file.extract": "Unzip",
     };
     return labels[kind] ?? (kind ? kind.charAt(0).toUpperCase() + kind.slice(1) : "Background job");
   };
