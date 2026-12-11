@@ -117,6 +117,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Tidier desktop and taskbar styles.** The taskbar is now styled in one
+  stylesheet (`taskbar.css`) and the desktop icons in one (`desktop.css`);
+  `base.css`, `shell.css` and `theme.css` used to set the same parts up to
+  three times, and over half of those rules were overridden anyway. The look
+  stays the same, with two fixes: a pressed desktop icon shrinks slightly
+  again (the hover lift hid it), and an icon being dragged is no longer
+  painted as hovered or selected.
+
 - **Control Panel layout.** The Control Panel now opens on **All settings**,
   every page as a tile with one line on what it holds, grouped as Personal,
   Users & Files, Network & Security, Services and System (Storage moved to
