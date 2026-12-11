@@ -11,6 +11,12 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Automatic deployment of `main`.** A new **Deploy** workflow installs the
+  build that CI made for each merge to `main` on your own server, through a
+  self-hosted GitHub runner, after CI passes. A root-owned
+  `rast-deploy` command backs up the database first, swaps the binary,
+  restarts RAST, checks `/healthz` and puts the previous binary back when the
+  new one does not answer. Setup: [docs/DEPLOY.md](docs/DEPLOY.md).
 - **A more detailed Resource Monitor with a new layout.** A page list on the
   left (Overview, CPU, Memory, Storage, Network, Processes, Containers, GPUs,
   Health) replaces the single long page. The Overview shows CPU, memory and

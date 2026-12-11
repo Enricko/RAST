@@ -404,6 +404,11 @@ What `rast update` does:
 `rast update` must run as root (it writes `/usr/local/bin` and drives systemd).
 `--check` is safe for unprivileged monitoring.
 
+### Every merge to `main` (self-hosted runner)
+
+A server that runs `main` can deploy each merge by itself, with the same
+backup, swap, restart and health check: see [DEPLOY.md](DEPLOY.md).
+
 **Provenance:** `rast update` verifies the release `SHA256SUMS` (integrity) but
 does not query Sigstore attestations yet. Verify provenance manually — the
 installed binary is byte-identical to the published asset:
