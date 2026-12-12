@@ -73,22 +73,87 @@ test("widgets are arranged without covering icons or each other; the rest are hi
   }
 });
 
-test("a widget whose saved place is taken stays where it is shown while that is free", () => {
-  const bounds = { width: 1000, height: 600 };
+// Saved places are fractions of the free area, so on a smaller desktop they
+// move closer together; these mirror what the widget layer computes.
+const fromFractions = (fractions: Array<[string, number, number]>, size: { width: number; height: number }, bounds: { width: number; height: number }) =>
+  fractions.map(([id, x, y]) => ({
+    id,
+    size,
+    desired: { left: Math.round(x * (bounds.width - size.width)), top: Math.round(y * (bounds.height - size.height)) },
+  }));
+
+test("a stack of widgets stays a tidy stack, in order, when the desktop gets shorter", () => {
   const size = { width: 260, height: 200 };
+  // Three widgets stacked on the right of a tall desktop.
+  const saved: Array<[string, number, number]> = [
+    ["clock", 1, 0],
+    ["cpu", 1, 212 / 700],
+    ["network", 1, 424 / 700],
+  ];
+  const short = { width: 1200, height: 560 };
+  const placed = arrangeWidgets(fromFractions(saved, size, short), short, [], 12);
+  assert.deepEqual(placed.get("clock"), { left: 940, top: 0 });
+  assert.deepEqual(placed.get("cpu"), { left: 940, top: 212 }, "right below the first, not somewhere else");
+  // The third no longer fits under them: it starts the next column on the same side.
+  assert.deepEqual(placed.get("network"), { left: 668, top: 0 });
+});
+
+test("the layout depends only on the desktop's size, so resizing back restores it", () => {
+  const size = { width: 260, height: 200 };
+  const saved: Array<[string, number, number]> = [
+    ["clock", 1, 0],
+    ["cpu", 1, 0.3],
+    ["network", 1, 0.6],
+    ["storage", 0.7, 0],
+  ];
+  const icons = [inflate(box(0, 0, 104, 560), 6)];
+  const big = { width: 1400, height: 900 };
+  const small = { width: 820, height: 560 };
+  const first = arrangeWidgets(fromFractions(saved, size, big), big, icons, 12);
+  arrangeWidgets(fromFractions(saved, size, small), small, icons, 12);
+  const again = arrangeWidgets(fromFractions(saved, size, big), big, icons, 12);
+  assert.deepEqual([...again], [...first]);
+});
+
+test("on a narrow desktop widgets stack by the edge they belong to and never cover icons", () => {
+  const size = { width: 260, height: 180 };
+  const bounds = { width: 700, height: 640 };
+  const icons = [inflate(box(0, 0, 104, 600), 6)];
   const placed = arrangeWidgets(
-    [
-      { id: "a", size, desired: { left: 740, top: 0 } },
-      { id: "b", size, desired: { left: 740, top: 0 }, current: { left: 100, top: 300 } },
-    ],
+    fromFractions(
+      [
+        ["clock", 1, 0],
+        ["cpu", 0.6, 0.1],
+        ["network", 0.55, 0.2],
+        ["notes", 0.2, 0.1],
+      ],
+      size,
+      bounds,
+    ),
     bounds,
-    [],
+    icons,
     12,
   );
-  assert.deepEqual(placed.get("b"), { left: 100, top: 300 });
-  // Once its own place is free again it goes back there.
-  const alone = arrangeWidgets([{ id: "b", size, desired: { left: 740, top: 0 }, current: { left: 100, top: 300 } }], bounds, [], 12);
-  assert.deepEqual(alone.get("b"), { left: 740, top: 0 });
+  const rects = [...placed.values()].map((at) => {
+    assert.ok(at, "every widget still has room");
+    return box(at.left, at.top, size.width, size.height);
+  });
+  for (const [i, a] of rects.entries()) {
+    assert.ok(!intersects(a, icons[0]!), "never over the icons");
+    assert.ok(a.left + a.width <= bounds.width && a.top + a.height <= bounds.height, "inside the desktop");
+    for (const b of rects.slice(i + 1)) assert.ok(!intersects(inflate(a, 12), b), "never over another widget");
+  }
+  // Widgets of the right half line up against the right edge, top to
+  // bottom; one from the left half lines up beside the icons.
+  assert.deepEqual(
+    ["clock", "cpu", "network", "notes"].map((id) => placed.get(id)),
+    [
+      { left: 440, top: 0 },
+      { left: 440, top: 192 },
+      { left: 440, top: 384 },
+      { left: 110, top: 0 },
+    ],
+  );
 });
 
 test("cells under a widget are blocked for icons", () => {

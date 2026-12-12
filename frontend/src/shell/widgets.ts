@@ -28,7 +28,7 @@ import type { RealtimeStore } from "../core/realtime";
 import type { ToastCenter } from "../core/toast";
 import { modal } from "../core/ui";
 import { MAX_WIDGETS, widgetMessage, type AppWidgetDefinition, type WidgetInstance, type WidgetStatus } from "../core/widgets";
-import { arrangeWidgets, inflate, nearestFreeSpot, translate, type Point, type Rect, type Size, type WidgetBox } from "./desktop-space";
+import { arrangeWidgets, inflate, nearestFreeSpot, tidySpot, translate, type Point, type Rect, type Size, type WidgetBox } from "./desktop-space";
 
 // Resource Monitor's feed and its helpers moved with its widgets.
 export { MonitorFeed, sampleAge, staleAfterMs, type FeedState, type FeedStatus } from "../apps/monitor/widgets";
@@ -216,16 +216,24 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
     else delete card.el.dataset.noRoom;
   }
 
-  /** Lay every widget out around the icons; the widget moved last keeps its place first. */
+  /**
+   * Lay every widget out around the icons. The widget moved last keeps its
+   * place first; the others follow from the top down, so a stack of widgets
+   * stays in the same order when the desktop gets smaller and they have to
+   * make room for each other.
+   */
   function positionAll(): void {
     if (disposed) return;
     const boxes: WidgetBox[] = [];
-    for (const widget of [...layout].reverse()) {
+    for (const widget of layout) {
       if (widget.id === dragging) continue;
       const card = cards.get(widget.id);
       if (!card) continue;
-      boxes.push({ id: widget.id, size: sizeOf(card), desired: desiredFor(card, widget), current: shownAt.get(widget.id) ?? null });
+      boxes.push({ id: widget.id, size: sizeOf(card), desired: desiredFor(card, widget) });
     }
+    const last = boxes.pop();
+    boxes.sort((a, b) => a.desired.top - b.desired.top || b.desired.left - a.desired.left);
+    if (last) boxes.unshift(last);
     const draggedCard = dragging ? cards.get(dragging) : undefined;
     const draggedAt = dragging ? shownAt.get(dragging) : undefined;
     const obstacles = iconObstacles();
@@ -508,10 +516,10 @@ export function createWidgetLayer(options: WidgetLayerOptions): WidgetLayer {
     cards.set(id, card);
     card.el.style.visibility = "hidden";
     layer.appendChild(card.el);
-    // The free spot nearest to the top right (icons fill from the top left).
+    // Next in the stack on the right (icons fill from the top left).
     const size = sizeOf(card);
     const space = bounds();
-    const at = nearestFreeSpot(size, { left: space.width - size.width, top: 0 }, space, obstaclesFor(id));
+    const at = tidySpot(size, { left: space.width - size.width, top: 0 }, space, obstaclesFor(id));
     if (!at) {
       destroyCard(card);
       cards.delete(id);
