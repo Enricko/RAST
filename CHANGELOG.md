@@ -9,6 +9,33 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.13.1] - 2026-12-12
+
+File Station now works like Windows File Explorer, VS Code can keep a long job
+running with the computer closed, and RAST supports the Android Emulator
+package. No database change (schema v37).
+
+### Highlights
+
+- **File Station like Windows File Explorer**: address bar, folder tree, cut,
+  copy and paste, drag and drop, icon views and a details pane.
+- **VS Code: Keep running**, so a build or a coding agent finishes on the
+  server, and VS Code opens where you left it.
+- **Android Emulator support**: an Android phone in a window for each
+  administrator (App Center → Android Emulator; needs Docker and KVM on an
+  x86-64 server).
+
 ### Added
 
 - **Support for the Android Emulator package**: an Android phone in a window
@@ -48,16 +75,12 @@ this file by `scripts/changelog-section.sh`.
   RAST was updated, which ended what ran in its terminals; the change applies
   when it next starts.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. VS Code windows
+  that are open keep running through the update.
+- The Android Emulator downloads Google's Android SDK (about 1.1 GB) after you
+  accept Google's licence in its window.
 
 ## [0.13.0] - 2026-12-12
 
