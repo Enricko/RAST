@@ -26,6 +26,7 @@ import {
   createAppearanceAutoSave,
   createAppearanceEditor,
   validateAppearanceDraft,
+  type AppearanceEditorOptions,
 } from "../core/appearance-editor";
 
 export interface PersonalizeOptions {
@@ -34,6 +35,7 @@ export interface PersonalizeOptions {
   /** Signed-in account; appearance is cached per user. */
   userId: number;
   toast: ToastCenter;
+  chooseFiles: AppearanceEditorOptions["chooseFiles"];
   /** Re-apply the saved theme choice to the store (after a change that was not saved). */
   restoreTheme: () => void;
   /** After a save, once nothing is left to save. */
@@ -90,6 +92,7 @@ export function openPersonalizeDialog(options: PersonalizeOptions): void {
     showTheme: true,
     showAccents: true,
     onLocalMutation: () => sync.markLocalSave(),
+    chooseFiles: options.chooseFiles,
     maxUploadBytes: service.value.limits?.maxBytes,
     onChange: (draft) => {
       if (editor.isDirty()) enterPreview();

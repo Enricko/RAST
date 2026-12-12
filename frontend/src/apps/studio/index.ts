@@ -6,7 +6,7 @@ import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
-import { confirmDialog, copyText, errorMessage, modal } from "../../core/ui";
+import { confirmDialog, copyText, errorMessage, modal, pickFolder } from "../../core/ui";
 import { fullDeployUrl, STUDIO_COMMANDS, type ProjectView, type ViewportMode } from "./model";
 
 export { fullDeployUrl, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
@@ -405,7 +405,13 @@ export function mountStudio(ctx: AppContext): AppInstance {
 
   function openCreateDialog(initialFolder = "/"): void {
     const nameIn = h("input", { class: "input", placeholder: "e.g. Profile Website" }) as HTMLInputElement;
-    const folderIn = h("input", { class: "input", value: initialFolder, placeholder: "/projects/profile" }) as HTMLInputElement;
+    const folderIn = h("input", { class: "input", value: initialFolder, placeholder: "/projects/profile", style: "flex:1;min-width:0" }) as HTMLInputElement;
+    const browse = h("button", { class: "btn", type: "button" }, "Browse…") as HTMLButtonElement;
+    browse.addEventListener("click", () => {
+      void pickFolder(ctx, { title: "Choose the project's folder", startPath: folderIn.value.trim() || "/" }).then((folder) => {
+        if (folder !== null) folderIn.value = folder;
+      });
+    });
     const slugIn = h("input", { class: "input", placeholder: "auto from name (e.g. profile-website)" }) as HTMLInputElement;
     const modeSel = h(
       "select",
@@ -430,7 +436,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
         "div",
         { style: "display:flex;flex-direction:column;gap:10px;min-width:340px" },
         h("div", { class: "st-field" }, h("label", {}, "Project Name"), nameIn),
-        h("div", { class: "st-field" }, h("label", {}, "Folder in RAST Files"), folderIn),
+        h("div", { class: "st-field" }, h("label", {}, "Folder in RAST Files"), h("div", { class: "row" }, folderIn, browse)),
         h("div", { class: "st-field" }, h("label", {}, "Deploy Slug (optional)"), slugIn),
         h("div", { class: "st-field" }, h("label", {}, "Mode"), modeSel),
         h("div", { class: "st-field" }, h("label", {}, "Start Command (optional)"), cmdIn),

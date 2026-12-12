@@ -77,7 +77,8 @@ What still ends it:
 
 - a restart of the server (processes are not started again);
 - an update or removal of VS Code in App Center;
-- losing the administrator role, or being turned off.
+- losing the administrator role, or being turned off;
+- losing access to a shared folder it shows ([below](#shared-folders)).
 
 A restart or an update of RAST does not: a code-server that runs stays as it
 is, and what changed for new ones (limits, runtimes) applies when it next

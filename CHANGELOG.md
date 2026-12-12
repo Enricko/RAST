@@ -11,12 +11,80 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
-- **VS Code: shared folders.** VS Code shows the shared folders a person may
-  use beside their home folder, at `/shared/<name>`, so files can be copied
-  between them. Access is File Station's: read-only shared folders are mounted
-  read-only, and losing access to one stops VS Code within a minute. See
-  [docs/VSCODE.md](docs/VSCODE.md#shared-folders).
+- **Shared folders in VS Code.** VS Code shows your home folder and the shared
+  folders you may use side by side (at `/shared/<name>`, as in RAST), so files
+  can be copied between them, also in its terminals. The access is File
+  Station's: a folder you may only read is read-only there too. Losing access
+  to one stops VS Code within a minute. Needs VS Code 4.150.0.4 or later from
+  App Center to show them.
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.13.2] - 2026-12-12
+
+Every app now chooses files and folders in File Station, in a window over the
+app, as on Windows. No database change (schema v37).
+
+### Highlights
+
+- **One file dialog for every app**: File Station itself, with its folder
+  tree, address bar, search and New folder, to open files, choose a folder or
+  save under a name.
+- **Attachments and wallpapers from your RAST files**, as well as from the
+  computer you are using.
+
+### Changed
+
+- Choosing a file or a folder works like on Windows in every app: File
+  Station opens in a window over the app, with its folder tree, address bar,
+  search, views and New folder. The dialog can be moved and resized, names
+  can be typed, and it starts where the app last chose something. Copy to and
+  Move to in File Station, Open and Save as in the Craft apps, the project
+  folder in Sandbox Studio, attachments in Mail and the wallpaper use it.
+- Mail attachments and wallpapers can come from RAST files as well as from
+  the computer you are using (**From this computer**).
+- Window SDK: `ui.pickFiles` opens the new dialog; `ui.pickFolder`,
+  `ui.pickSave` and `ui.pickUploads` are new.
+
+### Upgrade notes
+
+- Update with Control Panel → Update or `sudo rast update`. VS Code windows
+  that are open keep running through the update.
+- VS Code, Code Editor and RAST AI use the dialog from their next versions:
+  update them in App Center after RAST. Updating VS Code closes the VS Code
+  that is running, so let its work finish first.
+
+## [0.13.1] - 2026-12-12
+
+File Station now works like Windows File Explorer, VS Code can keep a long job
+running with the computer closed, and RAST supports the Android Emulator
+package. No database change (schema v37).
+
+### Highlights
+
+- **File Station like Windows File Explorer**: address bar, folder tree, cut,
+  copy and paste, drag and drop, icon views and a details pane.
+- **VS Code: Keep running**, so a build or a coding agent finishes on the
+  server, and VS Code opens where you left it.
+- **Android Emulator support**: an Android phone in a window for each
+  administrator (App Center → Android Emulator; needs Docker and KVM on an
+  x86-64 server).
+
+### Added
+
+- **Support for the Android Emulator package**: an Android phone in a window
+  for each administrator, run in a container with `/dev/kvm`. VS Code's
+  terminals reach it with `adb`, and RAST AI can work in its window. See
+  [docs/ANDROID.md](docs/ANDROID.md).
 - **VS Code: Keep running.** Administrators have a switch in VS Code's title
   bar that keeps their code-server, and what runs in its terminals, going
   while the window, the browser or the computer is closed, so a long build or
@@ -26,6 +94,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **File Station looks and works like Windows File Explorer**: Back, Forward
+  and Up with an address bar you can type in, a command bar, a navigation
+  pane with Quick access pins and a folder tree, Details, List and icon views
+  with thumbnails, a details pane with previews, a status bar, cut, copy and
+  paste between folders and shared folders, drag and drop onto folders and
+  the tree, rename in place, box selection, Properties and Explorer's
+  keyboard shortcuts. Access to files and shared folders is unchanged; see
+  [docs/USER-GUIDE.md](docs/USER-GUIDE.md#file-station).
 - **VS Code comes back to the folder last open in it**, also when that folder
   was opened inside VS Code, after a reload, the next sign-in or on another
   device. A computer that slept for more than 3 hours reconnects too.
@@ -42,16 +118,12 @@ this file by `scripts/changelog-section.sh`.
   RAST was updated, which ended what ran in its terminals; the change applies
   when it next starts.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. VS Code windows
+  that are open keep running through the update.
+- The Android Emulator downloads Google's Android SDK (about 1.1 GB) after you
+  accept Google's licence in its window.
 
 ## [0.13.0] - 2026-12-12
 

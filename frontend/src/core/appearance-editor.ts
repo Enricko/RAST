@@ -58,6 +58,8 @@ export interface AppearanceEditorOptions {
   maxUploadBytes?: number;
   /** In a window: confirmations stay with it (see AppContext.dialog). */
   dialogs?: Pick<AppContext, "dialog" | "onDialog">;
+  /** The file dialog, for a wallpaper of the person's own. */
+  chooseFiles: (options: { title: string; confirmLabel: string; accept: string }) => Promise<File[]>;
 }
 
 export interface AppearanceEditor {
@@ -520,12 +522,6 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
   function buildUploadSection(): { el: HTMLElement; refresh: (draft: Appearance) => void } {
     const list = h("div", { class: "wallpaper-upload-row" });
     const empty = h("div", { class: "wallpaper-upload-empty" }, "No private wallpapers yet.");
-    const fileInput = h("input", {
-      class: "hidden",
-      type: "file",
-      accept: "image/jpeg,image/png,image/webp",
-      ariaLabel: "Upload wallpaper",
-    });
     const choose = h(
       "button",
       { class: "btn btn-sm", type: "button" },
@@ -533,19 +529,17 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
       "Choose image…",
     );
     const status = h("span", { class: "field-hint" }, `JPEG, PNG or WebP · up to ${formatBytes(maxBytes)}`);
-    choose.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", () => {
-      const file = fileInput.files?.[0];
-      fileInput.value = "";
-      if (!file) return;
-      void handleUpload(file);
+    choose.addEventListener("click", () => {
+      void options
+        .chooseFiles({ title: "Choose a wallpaper", confirmLabel: "Choose", accept: "image/jpeg,image/png,image/webp" })
+        .then((files) => (files[0] ? handleUpload(files[0]) : undefined))
+        .catch((error: unknown) => toast.error(errorMessage(error)));
     });
     const zone = h(
       "div",
       { class: "wallpaper-upload-zone" },
       choose,
       status,
-      fileInput,
     );
 
     async function handleUpload(file: File): Promise<void> {

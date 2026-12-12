@@ -51,6 +51,8 @@ pub struct AppState {
     pub sessions: Arc<crate::sessions::service::Sessions>,
     /// VS Code workspaces (the code-server package; `crate::codeserver`).
     pub code: Arc<crate::codeserver::Workspaces>,
+    /// Android phones (the android-emulator package), run the same way.
+    pub phones: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -139,14 +141,21 @@ impl AppState {
             desk: Arc::default(),
             hardware,
             sessions,
-            code: crate::codeserver::Workspaces::new(&config_worker_socket),
+            code: crate::codeserver::Workspaces::new(
+                &crate::codeserver::CODE,
+                &config_worker_socket,
+            ),
+            phones: crate::codeserver::Workspaces::new(
+                &crate::codeserver::PHONE,
+                &config_worker_socket,
+            ),
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);
         // Alerts: disks, CPU, memory and containers, checked in the background.
         crate::alerts::spawn(&state);
         // VS Code: stop idle workspaces and those of accounts without access.
-        crate::codeserver::workspaces::spawn_reaper(&state);
+        crate::codeserver::workspaces::spawn_reapers(&state);
         Ok(state)
     }
 

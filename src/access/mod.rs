@@ -295,9 +295,10 @@ fn app_default_read_only(_app_id: &str) -> bool {
 /// Studio runs project code as RAST's own service account (uid `rast`, no
 /// per-project confinement), which reaches `secret.key`, `rast.db` and the
 /// root Terminal helper's socket: a grant would make any account an
-/// administrator.
+/// administrator. An Android phone is a virtual machine on the server's
+/// `/dev/kvm` with a network.
 pub fn app_admin_only(app_id: &str) -> bool {
-    app_id == "studio"
+    app_id == "studio" || app_id == crate::codeserver::PHONE.app_id
 }
 
 /// Admin-only surfaces whose group grant is a full grant rather than

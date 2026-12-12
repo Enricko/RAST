@@ -15,7 +15,7 @@ import {
   type WebPickedFile,
   type WebSave,
 } from "../src/core/web-bridge";
-import { accepts } from "../src/apps/files/picker";
+import { acceptLabel, accepts, typedNames } from "../src/apps/files/picker";
 
 function harness() {
   const posted: Array<{ message: Record<string, unknown>; origin: string; transfer: unknown[] }> = [];
@@ -377,4 +377,13 @@ test("the app's own AutoSave switch and the window's say the same", () => {
   bridge.receive({ rastWeb: 1, kind: "autosave-placed" });
   assert.deepEqual(placed, [true, false], "only a plain true places the switch in the app");
   assert.deepEqual(chosen, [true, false], "only a plain true turns AutoSave on");
+});
+
+test("the file dialog names the kinds it lists and reads typed names", () => {
+  assert.equal(acceptLabel("image/*"), "Pictures");
+  assert.equal(acceptLabel("image/jpeg,image/png"), "Pictures (*.jpeg, *.png)");
+  assert.equal(acceptLabel(".md, .docx"), "Supported files (*.md, *.docx)");
+  assert.deepEqual(typedNames(' "a b.txt" "c.txt" '), ["a b.txt", "c.txt"]);
+  assert.deepEqual(typedNames("a b.txt"), ["a b.txt"]);
+  assert.deepEqual(typedNames("  "), []);
 });

@@ -71,6 +71,35 @@ settings that are yours. Server owners set RAST up with
 Your files: **Home** is yours alone; **Shared folders** are the ones an
 administrator gave you or your groups.
 
+File Station works like Windows File Explorer:
+
+- **Back, Forward and Up** sit next to the address bar (also Alt+Left,
+  Alt+Right, Alt+Up, Backspace and the mouse's side buttons). Right-click
+  Back or Forward for the places you visited. Click the address bar, or press
+  Ctrl+L, to type a path; the arrow after each folder lists its subfolders.
+- **The navigation pane** on the left has **Quick access** (right-click a
+  folder and choose **Pin to Quick access**), a folder tree for Home and each
+  shared folder, the **Recycle bin** and your storage.
+- **The command bar** has New, Upload, Cut, Copy, Paste, Rename, Share,
+  Delete, Sort and View; **See more** holds the rest.
+- **Views**: Details, List, Medium icons and Large icons (Ctrl+Shift+6, 5, 3
+  and 2), with picture thumbnails in the icon views. Click a column heading
+  to sort; folders come first.
+- **Select** with a click, Ctrl+click, Shift+click, by dragging a box over
+  empty space, Ctrl+A, or with item check boxes (View menu).
+- **Cut, copy and paste** (Ctrl+X, Ctrl+C, Ctrl+V) work between folders,
+  between File Station windows, and between Home and a shared folder you may
+  change. Dragging moves within one place and copies to another; hold Ctrl
+  to copy or Shift to move. A name that already exists in the destination is
+  skipped, after File Station asks.
+- **New folder** (Ctrl+Shift+N) makes "New folder" and lets you name it in
+  place; **F2** renames in place.
+- **Search** (Ctrl+F or F3) looks through the folder and its subfolders. In
+  Server folders it filters the folder you are in.
+- **The details pane** (Alt+P) previews pictures and text files and shows an
+  item's size, dates and access; **Properties** (Alt+Enter) shows the same
+  for several items at once.
+
 - **Upload** with the button or by dropping files on the window; large
   files upload in parts, so reverse proxies with size limits let them
   through.
@@ -85,7 +114,7 @@ administrator gave you or your groups.
 - **Share links**: right-click a file or folder and choose **Share link…**
   to get an address anyone can open to download it, without an account.
   Pick how long it works (1 hour to 90 days) and, if you like, a password.
-  **Share links** on the toolbar lists your links, how often each was
+  **Share links…** under **See more** lists your links, how often each was
   downloaded, and stops a link at once. A link stops by itself when it
   expires, when the item is moved or deleted, or when your account loses
   access to it. Server folders can't be shared or zipped.

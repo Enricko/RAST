@@ -5,7 +5,7 @@
 //! code-server's own sign-in is off, so RAST is the only door:
 //!
 //! * the request goes to the account's own workspace only
-//!   ([`super::workspace_socket`] by account id), and only when the process
+//!   ([`super::Program::workspace_socket`] by account id), and only when the process
 //!   on the other end is the home folder's owner;
 //! * code-server's pages are not RAST's API, so they carry no CSRF token:
 //!   anything that is not a plain read, and every WebSocket, must come from
@@ -17,8 +17,11 @@
 //! Requests and WebSockets pass through unchanged otherwise: code-server is
 //! served below `/code/` with the prefix removed, as it expects behind a
 //! reverse proxy.
+//!
+//! `/api/android/phone/…` is the account's Android phone
+//! ([`super::PHONE`]), passed through the same way.
 
-use std::os::unix::fs::MetadataExt;
+use std::{os::unix::fs::MetadataExt, sync::Arc};
 
 use axum::{
     body::Body,
@@ -29,8 +32,15 @@ use axum::{
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 
-use super::{workspace_socket, workspaces::installed_version, URL_PREFIX};
-use crate::{api::terminal::same_origin, auth::AuthUser, state::AppState};
+use super::{
+    workspaces::{installed_version, not_installed, Workspaces},
+    Program, URL_PREFIX,
+};
+use crate::{
+    api::terminal::same_origin,
+    auth::{AdminUser, AuthUser},
+    state::AppState,
+};
 
 /// Headers that belong to one connection, never passed on (`host` is kept:
 /// code-server checks a WebSocket's `Origin` against it).
@@ -97,50 +107,72 @@ pub async fn redirect(uri: Uri) -> Response {
 
 /// `/code/{*rest}`, any method, WebSockets included.
 pub async fn serve(State(state): State<AppState>, user: AuthUser, request: Request) -> Response {
-    if installed_version(&state).is_none() {
+    let code = state.code.clone();
+    serve_from(state, code, user, request).await
+}
+
+/// `/api/android/phone/{*rest}`, any method, WebSockets included.
+pub async fn serve_phone(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    request: Request,
+) -> Response {
+    let phones = state.phones.clone();
+    serve_from(state, phones, admin.0, request).await
+}
+
+async fn serve_from(
+    state: AppState,
+    workspaces: Arc<Workspaces>,
+    user: AuthUser,
+    request: Request,
+) -> Response {
+    let program = workspaces.program();
+    let name = program.name;
+    if installed_version(&state, program).is_none() {
         return page(
             StatusCode::NOT_FOUND,
-            "VS Code is not installed",
-            "Install VS Code (code-server) from App Center.",
+            &format!("{name} is not installed"),
+            &not_installed(program),
         );
     }
     if !request_allowed(request.method(), request.headers(), &state.config) {
         return page(
             StatusCode::FORBIDDEN,
             "Cross-origin request rejected",
-            "Open VS Code from the RAST desktop.",
+            &format!("Open {name} from the RAST desktop."),
         );
     }
-    let stream = match connect(&state, &user).await {
+    let stream = match connect(&state, program, &user).await {
         Ok(stream) => stream,
         Err(()) => {
             return page(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "VS Code is not running",
-                "Open VS Code from the RAST desktop to start it.",
+                &format!("{name} is not running"),
+                &format!("Open {name} from the RAST desktop to start it."),
             )
         }
     };
-    state.code.touch(user.id);
+    workspaces.touch(user.id);
     let result = if is_websocket(request.headers()) {
-        websocket(&state, &user, stream, request).await
+        websocket(&state, &workspaces, &user, stream, request).await
     } else {
-        http(stream, request).await
+        http(program, stream, request).await
     };
     result.unwrap_or_else(|message| {
-        tracing::debug!(user = user.id, %message, "VS Code did not answer");
+        tracing::debug!(user = user.id, %message, name, "a workspace did not answer");
         page(
             StatusCode::BAD_GATEWAY,
-            "VS Code did not answer",
-            "Close the VS Code window and open it again.",
+            &format!("{name} did not answer"),
+            &format!("Close the {name} window and open it again."),
         )
     })
 }
 
 /// The account's code-server socket, when the process on the other end is
 /// the account's (the home folder's owner): nothing is written before then.
-async fn connect(state: &AppState, user: &AuthUser) -> Result<UnixStream, ()> {
-    let socket = workspace_socket(&state.config.worker_socket, user.id);
+async fn connect(state: &AppState, program: &Program, user: &AuthUser) -> Result<UnixStream, ()> {
+    let socket = program.workspace_socket(&state.config.worker_socket, user.id);
     let home = state.storage.home_dir(&user.username);
     let owner = std::fs::metadata(&home).map_err(|_| ())?.uid();
     let stream = UnixStream::connect(&socket).await.map_err(|_| ())?;
@@ -149,7 +181,8 @@ async fn connect(state: &AppState, user: &AuthUser) -> Result<UnixStream, ()> {
         _ => {
             tracing::warn!(
                 user = user.id,
-                "the VS Code socket is not the account's; not used"
+                program = program.name,
+                "a workspace socket is not the account's; not used"
             );
             Err(())
         }
@@ -157,9 +190,9 @@ async fn connect(state: &AppState, user: &AuthUser) -> Result<UnixStream, ()> {
 }
 
 /// `/code/x?y` → `/x?y`.
-fn target(uri: &Uri) -> String {
+fn target(program: &Program, uri: &Uri) -> String {
     let path = uri.path();
-    let rest = path.strip_prefix(URL_PREFIX).unwrap_or(path);
+    let rest = path.strip_prefix(program.url_prefix).unwrap_or(path);
     let rest = if rest.is_empty() { "/" } else { rest };
     match uri.query() {
         Some(query) => format!("{rest}?{query}"),
@@ -227,7 +260,7 @@ fn to_browser(from: &HeaderMap) -> HeaderMap {
     to
 }
 
-async fn http(stream: UnixStream, request: Request) -> Result<Response, String> {
+async fn http(program: &Program, stream: UnixStream, request: Request) -> Result<Response, String> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| e.to_string())?;
@@ -237,7 +270,7 @@ async fn http(stream: UnixStream, request: Request) -> Result<Response, String> 
     let (parts, body) = request.into_parts();
     let mut outgoing = hyper::Request::builder()
         .method(parts.method)
-        .uri(target(&parts.uri))
+        .uri(target(program, &parts.uri))
         .body(body)
         .map_err(|e| e.to_string())?;
     *outgoing.headers_mut() = to_code(&parts.headers);
@@ -261,10 +294,12 @@ async fn http(stream: UnixStream, request: Request) -> Result<Response, String> 
 /// answers 101, the browser's connection and code-server's are joined.
 async fn websocket(
     state: &AppState,
+    workspaces: &Arc<Workspaces>,
     user: &AuthUser,
     stream: UnixStream,
     mut request: Request,
 ) -> Result<Response, String> {
+    let program = workspaces.program();
     let Some(from_browser) = request
         .extensions_mut()
         .remove::<hyper::upgrade::OnUpgrade>()
@@ -294,7 +329,7 @@ async fn websocket(
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     let mut outgoing = hyper::Request::builder()
         .method(Method::GET)
-        .uri(target(&parts.uri))
+        .uri(target(program, &parts.uri))
         .body(Body::empty())
         .map_err(|e| e.to_string())?;
     *outgoing.headers_mut() = headers;
@@ -310,7 +345,7 @@ async fn websocket(
         return Ok(response);
     }
     let from_code = hyper::upgrade::on(&mut incoming);
-    let guard = state.code.socket_opened(user.id);
+    let guard = workspaces.socket_opened(user.id);
     let (state, user) = (state.clone(), user.clone());
     tokio::spawn(async move {
         let _in_use = guard;
@@ -323,8 +358,8 @@ async fn websocket(
         // whose retry then meets RAST's sign-in).
         tokio::select! {
             _ = tokio::io::copy_bidirectional(&mut browser, &mut code) => {}
-            _ = watch_session(&state, &user) => {
-                tracing::info!(user = user.id, "closing a VS Code connection: signed out or no access");
+            _ = watch_session(&state, program, &user) => {
+                tracing::info!(user = user.id, program = program.name, "closing a workspace connection: signed out or no access");
             }
         }
     });
@@ -341,8 +376,8 @@ async fn websocket(
 /// How often an open connection's session is checked.
 const SESSION_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Returns once the account's session or access to VS Code has ended.
-async fn watch_session(state: &AppState, user: &AuthUser) {
+/// Returns once the account's session or access to the program has ended.
+async fn watch_session(state: &AppState, program: &Program, user: &AuthUser) {
     let mut ticker = tokio::time::interval(SESSION_CHECK);
     ticker.tick().await;
     loop {
@@ -364,13 +399,13 @@ async fn watch_session(state: &AppState, user: &AuthUser) {
             Ok(Some((role,))) if role != user.role.as_str() => return,
             Ok(Some(_)) => {}
         }
-        if !super::workspaces::allowed(state, user.id).await {
+        if !super::workspaces::allowed(state, program, user.id).await {
             return;
         }
     }
 }
 
-/// A small page for the VS Code window when code-server cannot answer.
+/// A small page for the window when its program cannot answer.
 fn page(status: StatusCode, title: &str, text: &str) -> Response {
     let escape = |s: &str| {
         s.replace('&', "&amp;")
@@ -421,9 +456,15 @@ mod tests {
         assert!(!is_code_path("/codex"));
         assert!(!is_code_path("/api/code/start"));
         let uri: Uri = "/code/?folder=/home/alice".parse().unwrap();
-        assert_eq!(target(&uri), "/?folder=/home/alice");
+        assert_eq!(target(&super::super::CODE, &uri), "/?folder=/home/alice");
         let uri: Uri = "/code/stable-1/static/out/a.js".parse().unwrap();
-        assert_eq!(target(&uri), "/stable-1/static/out/a.js");
+        assert_eq!(
+            target(&super::super::CODE, &uri),
+            "/stable-1/static/out/a.js"
+        );
+        let uri: Uri = "/api/android/phone/screen?w=1".parse().unwrap();
+        assert_eq!(target(&super::super::PHONE, &uri), "/screen?w=1");
+        assert!(!is_code_path("/api/android/phone/screen"));
     }
 
     #[test]

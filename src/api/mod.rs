@@ -9,6 +9,7 @@ use axum::{http::StatusCode, middleware, response::IntoResponse, routing::get, R
 use crate::{auth::middleware::require_auth, error::AppError, server, state::AppState};
 
 pub mod alerts;
+pub mod android;
 pub mod appearance;
 pub mod apps;
 pub mod auth;
@@ -69,6 +70,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(docker::routes())
         .merge(terminal::routes())
         .merge(code::routes())
+        .merge(android::routes())
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
@@ -97,6 +99,11 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route(
             "/code/{*rest}",
             axum::routing::any(crate::codeserver::proxy::serve),
+        )
+        // The account's own Android phone (`crate::codeserver::PHONE`).
+        .route(
+            "/api/android/phone/{*rest}",
+            axum::routing::any(crate::codeserver::proxy::serve_phone),
         )
         // Package Center apps: their windows, and their APIs (any
         // `/api/<segment>` RAST does not answer itself).

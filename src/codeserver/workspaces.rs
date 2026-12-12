@@ -11,7 +11,7 @@ use std::{
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{still_allowed, Client, Listed, Refused, ShareMount, APP_ID, IDLE_STOP, PACKAGE_ID};
+use super::{still_allowed, Client, Listed, Program, Refused, ShareMount, CODE};
 use crate::{
     auth::{AuthUser, Role},
     error::{AppError, AppResult},
@@ -31,6 +31,7 @@ struct Use {
 
 /// What the web server knows of the accounts' workspaces.
 pub struct Workspaces {
+    program: &'static Program,
     client: Client,
     uses: Mutex<HashMap<i64, Use>>,
 }
@@ -52,11 +53,16 @@ impl Drop for SocketGuard {
 }
 
 impl Workspaces {
-    pub fn new(worker_socket: &std::path::Path) -> Arc<Self> {
+    pub fn new(program: &'static Program, worker_socket: &std::path::Path) -> Arc<Self> {
         Arc::new(Self {
-            client: Client::new(worker_socket),
+            program,
+            client: Client::new(program, worker_socket),
             uses: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn program(&self) -> &'static Program {
+        self.program
     }
 
     pub fn client(&self) -> &Client {
@@ -124,11 +130,10 @@ impl Workspaces {
     /// Start (or find running) the account's workspace with the installed
     /// code-server package.
     pub async fn start(&self, state: &AppState, user: &AuthUser) -> Result<Value, Refused> {
-        let Some(version) = installed_version(state) else {
+        let Some(version) = installed_version(state, self.program) else {
             return Err(Refused {
                 code: "missing".into(),
-                message: "VS Code (code-server) is not installed; install it from App Center"
-                    .into(),
+                message: not_installed(self.program),
             });
         };
         let name = user.username.to_ascii_lowercase();
@@ -136,10 +141,14 @@ impl Workspaces {
         // a container on Docker's bridge reaches the server's own services
         // and its private networks, which an administrator already can.
         let network = user.role == Role::Admin;
-        let shares = share_mounts(state, user).await.map_err(|e| Refused {
-            code: "unavailable".into(),
-            message: format!("cannot read the shared folders: {e}"),
-        })?;
+        let shares = if self.program.shares {
+            share_mounts(state, user).await.map_err(|e| Refused {
+                code: "unavailable".into(),
+                message: format!("cannot read the shared folders: {e}"),
+            })?
+        } else {
+            Vec::new()
+        };
         let started = self
             .client
             .start(user.id, &name, &version, network, shares)
@@ -182,15 +191,22 @@ pub async fn share_mounts(state: &AppState, user: &AuthUser) -> AppResult<Vec<Sh
 }
 
 /// The installed code-server package's version, when App Center has it.
-pub fn installed_version(state: &AppState) -> Option<String> {
+pub fn installed_version(state: &AppState, program: &Program) -> Option<String> {
     state
         .apps
-        .get(APP_ID)
-        .filter(|app| app.package_id == PACKAGE_ID)
+        .get(program.app_id)
+        .filter(|app| app.package_id == program.package_id)
         .map(|app| app.version.clone())
 }
 
-/// The setting that keeps an account's workspace running.
+pub fn not_installed(program: &Program) -> String {
+    format!(
+        "{} is not installed; install it from App Center",
+        program.name
+    )
+}
+
+/// The setting that keeps an account's VS Code running.
 fn keep_key(owner: i64) -> String {
     format!("code.keep_running.{owner}")
 }
@@ -222,22 +238,28 @@ pub async fn set_keeps_running(state: &AppState, owner: i64, on: bool) -> AppRes
 
 /// Every minute, stop workspaces that are idle (and not kept running),
 /// whose account may no longer use VS Code (deactivated, lost the app), or when the package is gone.
-pub fn spawn_reaper(state: &AppState) {
-    let state = state.clone();
+pub fn spawn_reapers(state: &AppState) {
+    for workspaces in [&state.code, &state.phones] {
+        spawn_reaper(state.clone(), workspaces.clone());
+    }
+}
+
+fn spawn_reaper(state: AppState, workspaces: Arc<Workspaces>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(REAP_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let Ok(listed) = state.code.client().list().await else {
+            let Ok(listed) = workspaces.client().list().await else {
                 continue;
             };
             for workspace in listed {
                 let owner = workspace.owner;
-                let why = reason_to_stop(&state, &workspace).await;
+                let why = reason_to_stop(&state, &workspaces, &workspace).await;
                 if let Some(why) = why {
-                    tracing::info!(user = owner, why, "stopping a VS Code workspace");
-                    let _ = state.code.stop(owner).await;
+                    let program = workspaces.program().name;
+                    tracing::info!(user = owner, why, program, "stopping a workspace");
+                    let _ = workspaces.stop(owner).await;
                 }
             }
         }
@@ -247,9 +269,14 @@ pub fn spawn_reaper(state: &AppState) {
 /// Why a workspace stops now, if it does. Someone's work may go on in it, so
 /// anything that cannot be told (RAST is starting or shutting down, the
 /// database does not answer) leaves it until the next look.
-pub(super) async fn reason_to_stop(state: &AppState, workspace: &Listed) -> Option<&'static str> {
+pub(super) async fn reason_to_stop(
+    state: &AppState,
+    workspaces: &Workspaces,
+    workspace: &Listed,
+) -> Option<&'static str> {
     let owner = workspace.owner;
-    let installed = installed_version(state);
+    let program = workspaces.program();
+    let installed = installed_version(state, program);
     if !state.apps.known() {
         return None;
     }
@@ -259,7 +286,7 @@ pub(super) async fn reason_to_stop(state: &AppState, workspace: &Listed) -> Opti
     if workspace.version != installed {
         return Some("the package was updated");
     }
-    if !may_use(state, owner).await.ok()? {
+    if !may_use(state, program, owner).await.ok()? {
         return Some("no access anymore");
     }
     if lost_a_share(state, workspace).await? {
@@ -268,7 +295,8 @@ pub(super) async fn reason_to_stop(state: &AppState, workspace: &Listed) -> Opti
     if !workspace.running {
         return Some("not running anymore");
     }
-    if state.code.idle(owner, IDLE_STOP) && !keeps_running(state, owner).await.ok()? {
+    let kept = program.id == CODE.id && keeps_running(state, owner).await.ok()?;
+    if workspaces.idle(owner, program.idle_stop) && !kept {
         return Some("idle");
     }
     None
@@ -291,26 +319,29 @@ pub(super) async fn lost_a_share(state: &AppState, workspace: &Listed) -> Option
 /// Stop an account's workspace at once (deactivated, deleted, lost access).
 /// Best effort: nothing to do without Docker.
 pub async fn stop_for(state: &AppState, owner: i64) {
-    match state.code.stop(owner).await {
-        Ok(()) => {}
-        Err(refused) if refused.code == "off" => {}
-        Err(refused) => {
-            tracing::warn!(user = owner, error = %refused, "could not stop the account's VS Code")
+    for workspaces in [&state.code, &state.phones] {
+        match workspaces.stop(owner).await {
+            Ok(()) => {}
+            Err(refused) if refused.code == "off" => {}
+            Err(refused) => {
+                let program = workspaces.program().name;
+                tracing::warn!(user = owner, program, error = %refused, "could not stop the account's workspace")
+            }
         }
     }
 }
 
-/// Whether an account may use VS Code now (active, granted the app); no when
+/// Whether an account may use the program now (active, granted the app); no when
 /// that cannot be told.
-pub async fn allowed(state: &AppState, user_id: i64) -> bool {
-    may_use(state, user_id).await.unwrap_or(false)
+pub async fn allowed(state: &AppState, program: &Program, user_id: i64) -> bool {
+    may_use(state, program, user_id).await.unwrap_or(false)
 }
 
-async fn may_use(state: &AppState, user_id: i64) -> AppResult<bool> {
+async fn may_use(state: &AppState, program: &Program, user_id: i64) -> AppResult<bool> {
     let Some(user) = account(state, user_id).await? else {
         return Ok(false);
     };
-    Ok(crate::access::app_access(&state.db, &user, APP_ID)
+    Ok(crate::access::app_access(&state.db, &user, program.app_id)
         .await?
         .allowed)
 }
@@ -336,11 +367,12 @@ async fn account(state: &AppState, user_id: i64) -> AppResult<Option<AuthUser>> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::IDLE_STOP;
     use super::*;
 
     #[test]
     fn open_windows_keep_a_workspace_in_use() {
-        let workspaces = Workspaces::new(std::path::Path::new("/nonexistent/worker.sock"));
+        let workspaces = Workspaces::new(&CODE, std::path::Path::new("/nonexistent/worker.sock"));
         let start = Instant::now();
         let later = |times: u32| start + IDLE_STOP * times + Duration::from_secs(1);
         // First seen now: not idle yet; idle once IDLE_STOP has passed.
@@ -363,7 +395,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_docker_starting_says_so() {
-        let workspaces = Workspaces::new(std::path::Path::new("/nonexistent/worker.sock"));
+        let workspaces = Workspaces::new(&CODE, std::path::Path::new("/nonexistent/worker.sock"));
         let refused = workspaces
             .client()
             .start(1, "alice", "4.96.4", false, Vec::new())
