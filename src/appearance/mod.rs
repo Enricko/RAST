@@ -104,6 +104,9 @@ pub const MAX_WIDGET_NAME_LEN: usize = 32;
 /// Taskbar pins of an account that never changed them (also the column
 /// default in migration 0007).
 pub const DEFAULT_TASKBAR_PINS: &[&str] = &["files", "monitor", "controlpanel"];
+/// Screen edges the taskbar can sit on (migration 0037).
+pub const TASKBAR_POSITIONS: &[&str] = &["bottom", "top", "left", "right"];
+pub const DEFAULT_TASKBAR_POSITION: &str = "bottom";
 
 pub const MIME_JPEG: &str = "image/jpeg";
 pub const MIME_PNG: &str = "image/png";
@@ -189,6 +192,8 @@ pub struct AppearanceDto {
     /// Pinned taskbar applications in order (ids may include applications the
     /// account cannot open right now; the taskbar hides those).
     pub taskbar_pins: Vec<String>,
+    /// The screen edge the taskbar sits on: bottom, top, left or right.
+    pub taskbar_position: String,
     /// The apps on the desktop and their cells; `null` until the account
     /// arranges its desktop (every app it may open, in the default order).
     pub desktop_icons: Option<Vec<DesktopIconDto>>,
@@ -236,6 +241,9 @@ pub struct UpdateAppearanceRequest {
     /// The complete ordered pin list (replaces the stored one when present).
     #[serde(default)]
     pub taskbar_pins: Option<Vec<String>>,
+    /// The screen edge for the taskbar (bottom, top, left or right).
+    #[serde(default)]
+    pub taskbar_position: Option<String>,
     /// The complete desktop layout (replaces the stored one when present);
     /// `null` goes back to the default layout.
     #[serde(default, deserialize_with = "present")]
@@ -277,6 +285,7 @@ impl Default for AppearanceDto {
             widgets: Vec::new(),
             widgets_customized: false,
             taskbar_pins: default_taskbar_pins(),
+            taskbar_position: DEFAULT_TASKBAR_POSITION.to_string(),
             desktop_icons: None,
             uploads: Vec::new(),
             limits: LimitsDto {
@@ -353,6 +362,17 @@ fn normalize_theme(raw: &str) -> AppResult<String> {
         Ok(value)
     } else {
         Err(bad_request("invalid theme; expected light, dark or system"))
+    }
+}
+
+fn normalize_taskbar_position(raw: &str) -> AppResult<String> {
+    let value = raw.trim().to_ascii_lowercase();
+    if TASKBAR_POSITIONS.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(bad_request(
+            "invalid taskbarPosition; expected bottom, top, left or right",
+        ))
     }
 }
 
@@ -1018,6 +1038,7 @@ struct StoredWallpaper {
     widgets: Vec<WidgetDto>,
     widgets_customized: bool,
     taskbar_pins: Vec<String>,
+    taskbar_position: String,
     desktop_icons: Option<Vec<DesktopIconDto>>,
 }
 
@@ -1039,6 +1060,7 @@ impl StoredWallpaper {
             widgets: Vec::new(),
             widgets_customized: false,
             taskbar_pins: default_taskbar_pins(),
+            taskbar_position: DEFAULT_TASKBAR_POSITION.to_string(),
             desktop_icons: None,
         }
     }
@@ -1050,6 +1072,9 @@ impl StoredWallpaper {
         }
         if !ACCENTS.contains(&self.accent.as_str()) {
             self.accent = DEFAULT_ACCENT.to_string();
+        }
+        if !TASKBAR_POSITIONS.contains(&self.taskbar_position.as_str()) {
+            self.taskbar_position = DEFAULT_TASKBAR_POSITION.to_string();
         }
         if !WALLPAPER_KINDS.contains(&self.kind.as_str()) {
             self.kind = "builtin".to_string();
@@ -1097,7 +1122,7 @@ async fn load_stored(pool: &SqlitePool, user_id: i64) -> AppResult<StoredWallpap
     let row = sqlx::query(
         "SELECT theme, accent, wallpaper_kind, builtin_id, upload_id, color, fit, position, overlay,
                 crop_x, crop_y, crop_zoom,
-                widgets, widgets_customized, taskbar_pins, desktop_icons
+                widgets, widgets_customized, taskbar_pins, taskbar_position, desktop_icons
          FROM user_appearance WHERE user_id = ?",
     )
     .bind(user_id)
@@ -1120,6 +1145,7 @@ async fn load_stored(pool: &SqlitePool, user_id: i64) -> AppResult<StoredWallpap
             widgets: parse_stored_widgets(row.get::<String, _>("widgets").as_str()),
             widgets_customized: row.get::<i64, _>("widgets_customized") != 0,
             taskbar_pins: parse_stored_pins(row.get::<String, _>("taskbar_pins").as_str()),
+            taskbar_position: row.get("taskbar_position"),
             desktop_icons: parse_stored_desktop_icons(
                 row.get::<Option<String>, _>("desktop_icons").as_deref(),
             ),
@@ -1184,6 +1210,7 @@ fn build_appearance(stored: StoredWallpaper, uploads: Vec<AppearanceUploadDto>) 
         widgets: stored.widgets,
         widgets_customized: stored.widgets_customized,
         taskbar_pins: stored.taskbar_pins,
+        taskbar_position: stored.taskbar_position,
         desktop_icons: stored.desktop_icons,
         uploads,
         limits: LimitsDto {
@@ -1219,8 +1246,8 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
         "INSERT INTO user_appearance
             (user_id, theme, accent, wallpaper_kind, builtin_id, upload_id, color, fit, position, overlay,
              crop_x, crop_y, crop_zoom,
-             widgets, widgets_customized, taskbar_pins, desktop_icons, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             widgets, widgets_customized, taskbar_pins, taskbar_position, desktop_icons, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET
             theme = excluded.theme,
             accent = excluded.accent,
@@ -1237,6 +1264,7 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
             widgets = excluded.widgets,
             widgets_customized = excluded.widgets_customized,
             taskbar_pins = excluded.taskbar_pins,
+            taskbar_position = excluded.taskbar_position,
             desktop_icons = excluded.desktop_icons,
             updated_at = excluded.updated_at",
     )
@@ -1256,6 +1284,7 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
     .bind(serde_json::to_string(&stored.widgets).unwrap_or_else(|_| "[]".to_string()))
     .bind(i64::from(stored.widgets_customized))
     .bind(serde_json::to_string(&stored.taskbar_pins).unwrap_or_else(|_| "[]".to_string()))
+    .bind(&stored.taskbar_position)
     .bind(
         stored
             .desktop_icons
@@ -1465,6 +1494,9 @@ pub async fn update(
     if let Some(pins) = patch.taskbar_pins {
         stored.taskbar_pins = validate_taskbar_pins(pins)?;
     }
+    if let Some(position) = patch.taskbar_position.as_deref() {
+        stored.taskbar_position = normalize_taskbar_position(position)?;
+    }
     if let Some(layout) = patch.desktop_icons {
         stored.desktop_icons = layout.map(validate_desktop_icons).transpose()?;
     }
@@ -1503,6 +1535,7 @@ pub async fn reset(pool: &SqlitePool, user: &AuthUser) -> AppResult<AppearanceDt
         widgets: stored.widgets,
         widgets_customized: stored.widgets_customized,
         taskbar_pins: stored.taskbar_pins,
+        taskbar_position: stored.taskbar_position,
         desktop_icons: stored.desktop_icons,
         ..defaults
     };
@@ -2304,6 +2337,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn taskbar_position_defaults_persists_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool_with_users(dir.path()).await;
+        let alice = auth_user(1, "alice");
+        assert_eq!(get(&pool, 1).await.unwrap().taskbar_position, "bottom");
+
+        let saved = update(
+            &pool,
+            &alice,
+            UpdateAppearanceRequest {
+                taskbar_position: Some(" Left ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.taskbar_position, "left");
+        // Other settings and a wallpaper reset keep it.
+        update(
+            &pool,
+            &alice,
+            UpdateAppearanceRequest {
+                theme: Some("dark".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reset(&pool, &alice).await.unwrap().taskbar_position, "left");
+        assert_eq!(get(&pool, 2).await.unwrap().taskbar_position, "bottom", "per account");
+
+        for bad in ["middle", ""] {
+            let result = update(
+                &pool,
+                &alice,
+                UpdateAppearanceRequest {
+                    taskbar_position: Some(bad.into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(result.is_err(), "{bad:?} must be rejected");
+        }
+        assert_eq!(get(&pool, 1).await.unwrap().taskbar_position, "left");
+    }
+
+    #[tokio::test]
     async fn desktop_icons_default_persist_reset_and_validate() {
         let dir = tempfile::tempdir().unwrap();
         let pool = pool_with_users(dir.path()).await;
@@ -2425,6 +2505,7 @@ pub(crate) mod tests {
             UpdateAppearanceRequest {
                 widgets: None,
                 taskbar_pins: None,
+                taskbar_position: None,
                 desktop_icons: None,
                 accent: None,
                 theme: Some("dark".into()),
@@ -2492,6 +2573,7 @@ pub(crate) mod tests {
                 UpdateAppearanceRequest {
                     widgets: None,
                     taskbar_pins: None,
+                    taskbar_position: None,
                     desktop_icons: None,
                     accent: None,
                     theme: None,
@@ -2507,6 +2589,7 @@ pub(crate) mod tests {
             UpdateAppearanceRequest {
                 widgets: None,
                 taskbar_pins: None,
+                taskbar_position: None,
                 desktop_icons: None,
                 accent: None,
                 theme: Some("sepia".into()),
@@ -2588,6 +2671,7 @@ pub(crate) mod tests {
             UpdateAppearanceRequest {
                 widgets: None,
                 taskbar_pins: None,
+                taskbar_position: None,
                 desktop_icons: None,
                 accent: None,
                 theme: None,
@@ -2709,6 +2793,7 @@ pub(crate) mod tests {
             UpdateAppearanceRequest {
                 widgets: None,
                 taskbar_pins: None,
+                taskbar_position: None,
                 desktop_icons: None,
                 accent: None,
                 theme: None,

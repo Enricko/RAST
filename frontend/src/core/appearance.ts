@@ -25,6 +25,18 @@ export type AccentId =
   | "graphite";
 export type ResolvedTheme = "light" | "dark";
 export type WallpaperKind = "builtin" | "upload" | "color";
+/** The screen edge the taskbar sits on (like Windows' taskbar location). */
+export type TaskbarPosition = "bottom" | "top" | "left" | "right";
+export const TASKBAR_POSITIONS: ReadonlyArray<{ id: TaskbarPosition; label: string }> = [
+  { id: "bottom", label: "Bottom" },
+  { id: "top", label: "Top" },
+  { id: "left", label: "Left" },
+  { id: "right", label: "Right" },
+];
+
+export function isTaskbarPosition(value: unknown): value is TaskbarPosition {
+  return value === "bottom" || value === "top" || value === "left" || value === "right";
+}
 export type WallpaperFit = "cover" | "contain" | "center";
 export type WallpaperPosition =
   | "center"
@@ -104,6 +116,8 @@ export interface Appearance {
   widgetsCustomized: boolean;
   /** Pinned taskbar application ids, in order (the account's own choice). */
   taskbarPins: string[];
+  /** The screen edge the taskbar sits on; bottom for older servers and caches. */
+  taskbarPosition: TaskbarPosition;
   /**
    * The apps on the desktop and their cells; null until the account arranges
    * its desktop (every app it may open, in the default order).
@@ -237,6 +251,7 @@ export const DEFAULT_APPEARANCE: Appearance = {
   widgets: [],
   widgetsCustomized: true,
   taskbarPins: [...DEFAULT_TASKBAR_PINS],
+  taskbarPosition: "bottom",
   desktopIcons: null,
   uploads: [],
   limits: { maxBytes: 10 * 1024 * 1024, maxUploads: 20 },
@@ -566,6 +581,7 @@ export function normalizeAppearance(input: Partial<Appearance> | null | undefine
     widgets: normalizeWidgets(input?.widgets),
     widgetsCustomized: input?.widgetsCustomized !== false,
     taskbarPins: normalizeTaskbarPins(input?.taskbarPins),
+    taskbarPosition: isTaskbarPosition(input?.taskbarPosition) ? input!.taskbarPosition : "bottom",
     desktopIcons: normalizeDesktopIcons(input?.desktopIcons),
     uploads: Array.isArray(input?.uploads) ? input!.uploads! : [],
     limits: input?.limits ?? DEFAULT_APPEARANCE.limits,
@@ -606,6 +622,7 @@ export function applyAppearance(appearance: Appearance, options: { preview?: boo
   root.style.setProperty("--wallpaper-zoom", String(wallpaper.cropZoom));
   root.style.setProperty("--wallpaper-overlay", String(wallpaper.overlay / 100));
   root.dataset.accent = appearance.accent;
+  root.dataset.taskbar = appearance.taskbarPosition;
   root.dataset.wallpaperKind = wallpaper.kind;
   if (wallpaper.kind !== "color" && !url) {
     root.dataset.wallpaperKind = "color";
@@ -674,12 +691,14 @@ export interface AppearancePatch {
   widgets?: DesktopWidget[];
   /** The complete ordered pin list (replaces the saved one). */
   taskbarPins?: string[];
+  /** The taskbar's screen edge. */
+  taskbarPosition?: TaskbarPosition;
   /** The complete desktop layout (replaces the saved one); null restores the default. */
   desktopIcons?: DesktopIcon[] | null;
 }
 
 /**
- * The editor settings (theme, accent, wallpaper) of `draft` that differ from
+ * The editor settings (theme, accent, wallpaper, taskbar edge) of `draft` that differ from
  * `baseline`, as an update payload. Widgets are arranged on the desktop, not
  * in the editors, so they are never part of an editor's changes.
  * Saving only what the user changed means a stale baseline (cached copy,
@@ -689,6 +708,7 @@ export function appearancePatch(baseline: Appearance, draft: Appearance): Appear
   const patch: AppearancePatch = {};
   if (draft.theme !== baseline.theme) patch.theme = draft.theme;
   if (draft.accent !== baseline.accent) patch.accent = draft.accent;
+  if (draft.taskbarPosition !== baseline.taskbarPosition) patch.taskbarPosition = draft.taskbarPosition;
   const wallpaper: Partial<WallpaperSettings> = {};
   const keys: Array<keyof WallpaperSettings> = ["kind", "builtinId", "uploadId", "color", "fit", "position", "overlay", "cropX", "cropY", "cropZoom"];
   for (const key of keys) {
@@ -702,6 +722,26 @@ export function appearancePatch(baseline: Appearance, draft: Appearance): Appear
   return patch;
 }
 
+/**
+ * Lay the editor fields of `patch` (theme, accent, taskbar edge, wallpaper)
+ * over `base`. Used to keep edits that are not saved yet on top of a newer
+ * saved appearance, so a change made elsewhere is never undone by them.
+ */
+export function applyAppearancePatch(base: Appearance, patch: AppearancePatch): Appearance {
+  return normalizeAppearance({
+    ...base,
+    ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
+    ...(patch.accent !== undefined ? { accent: patch.accent } : {}),
+    ...(patch.taskbarPosition !== undefined ? { taskbarPosition: patch.taskbarPosition } : {}),
+    wallpaper: { ...base.wallpaper, ...(patch.wallpaper ?? {}) },
+  });
+}
+
+/** True when the patch changes nothing. */
+export function isEmptyAppearancePatch(patch: AppearancePatch): boolean {
+  return isEmptyPatch(patch);
+}
+
 function isEmptyPatch(patch: AppearancePatch): boolean {
   return (
     patch.theme === undefined &&
@@ -709,6 +749,7 @@ function isEmptyPatch(patch: AppearancePatch): boolean {
     patch.wallpaper === undefined &&
     patch.widgets === undefined &&
     patch.taskbarPins === undefined &&
+    patch.taskbarPosition === undefined &&
     patch.desktopIcons === undefined
   );
 }
@@ -916,6 +957,7 @@ export class AppearanceService {
     if (patch.wallpaper && Object.keys(patch.wallpaper).length > 0) payload.wallpaper = { ...patch.wallpaper };
     if (patch.widgets !== undefined) payload.widgets = normalizeWidgets(patch.widgets);
     if (patch.taskbarPins !== undefined) payload.taskbarPins = normalizeTaskbarPins(patch.taskbarPins);
+    if (patch.taskbarPosition !== undefined) payload.taskbarPosition = patch.taskbarPosition;
     if (patch.desktopIcons !== undefined) payload.desktopIcons = patch.desktopIcons === null ? null : normalizeDesktopIcons(patch.desktopIcons);
     const updated = normalizeAppearance(await this.api.put<Appearance>("/api/appearance", payload));
     return this.commit(generation, updated, options);

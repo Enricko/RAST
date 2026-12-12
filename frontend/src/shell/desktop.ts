@@ -4,7 +4,7 @@
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions } from "../core/app";
-import { rectToStage, stageSize } from "../core/display";
+import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
 import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, onFullscreenChange, toggleFullscreen } from "../core/fullscreen";
@@ -14,12 +14,14 @@ import type { MeResponse, Settings } from "../core/types";
 import {
   DEFAULT_APPEARANCE,
   DEFAULT_TASKBAR_PINS,
+  TASKBAR_POSITIONS,
   applyAppearance,
   getAppearanceService,
   getAppearanceSync,
   isAppearancePreviewActive,
   isStaleAppearanceError,
   type Appearance,
+  type TaskbarPosition,
   type ThemeSetting,
 } from "../core/appearance";
 import { ToastCenter } from "../core/toast";
@@ -42,7 +44,7 @@ import {
 import type { DesktopController, DesktopOptions, SessionSnapshot, ShellDeps } from "./shared";
 import { openDisplaySettings } from "./display-settings";
 import { openPersonalizeDialog } from "./personalize";
-import { taskbarSlots } from "./taskbar-order";
+import { dropIndex, moveTo, taskbarSlots } from "./taskbar-order";
 import { createDesktopIcons } from "./desktop-icons";
 import { createWidgetLayer, type WidgetLayer } from "./widgets";
 import {
@@ -101,6 +103,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   // The account's pins (saved with its appearance); defaults until loaded.
   let pinned: string[] = [...DEFAULT_TASKBAR_PINS];
+  /** Windows of unpinned apps in the order the user dragged them into (this tab only). */
+  let runningOrder: string[] = [];
   let panel: HTMLElement | null = null;
   let panelKind: string | null = null;
   let panelCleanup: (() => void) | null = null;
@@ -648,13 +652,15 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     return true;
   }
 
-  function pinApp(appId: string): void {
+  /** Pin an app at the end, or before the pin now at `index` (a drop on the taskbar). */
+  function pinApp(appId: string, index?: number): void {
     if (isPinned(appId)) return;
     if (pinned.length >= MAX_PINNED) {
       toast.warning(`The taskbar holds ${MAX_PINNED} pinned apps. Unpin one first.`);
       return;
     }
-    if (savePins([...pinned, appId])) toast.success(`Pinned ${findApp(appId)?.name ?? appId} to the taskbar`);
+    const next = index === undefined ? [...pinned, appId] : moveTo([...pinned, appId], appId, index);
+    if (savePins(next)) toast.success(`Pinned ${findApp(appId)?.name ?? appId} to the taskbar`);
   }
 
   function unpinApp(appId: string): void {
@@ -1091,11 +1097,23 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     // Measured on screen, placed in desktop pixels (see core/display.ts).
     const anchorRect = rectToStage(anchor.getBoundingClientRect());
     const tipRect = rectToStage(taskbarTooltip.getBoundingClientRect());
-    const viewportWidth = stageSize().width;
-    const maxLeft = Math.max(TOOLTIP_MARGIN, viewportWidth - tipRect.width - TOOLTIP_MARGIN);
-    const left = Math.min(Math.max(anchorRect.left + anchorRect.width / 2 - tipRect.width / 2, TOOLTIP_MARGIN), maxLeft);
-    let top = anchorRect.top - tipRect.height - TOOLTIP_MARGIN;
-    if (top < TOOLTIP_MARGIN) top = anchorRect.bottom + TOOLTIP_MARGIN;
+    const stage = stageSize();
+    const maxLeft = Math.max(TOOLTIP_MARGIN, stage.width - tipRect.width - TOOLTIP_MARGIN);
+    const maxTop = Math.max(TOOLTIP_MARGIN, stage.height - tipRect.height - TOOLTIP_MARGIN);
+    const edge = taskbarEdge();
+    let left: number;
+    let top: number;
+    if (edge === "left" || edge === "right") {
+      // Beside a vertical taskbar, on the desktop side.
+      top = Math.min(Math.max(anchorRect.top + anchorRect.height / 2 - tipRect.height / 2, TOOLTIP_MARGIN), maxTop);
+      left = edge === "left" ? anchorRect.right + TOOLTIP_MARGIN : anchorRect.left - tipRect.width - TOOLTIP_MARGIN;
+      left = Math.min(Math.max(left, TOOLTIP_MARGIN), maxLeft);
+    } else {
+      left = Math.min(Math.max(anchorRect.left + anchorRect.width / 2 - tipRect.width / 2, TOOLTIP_MARGIN), maxLeft);
+      top = edge === "top" ? anchorRect.bottom + TOOLTIP_MARGIN : anchorRect.top - tipRect.height - TOOLTIP_MARGIN;
+      if (top < TOOLTIP_MARGIN) top = anchorRect.bottom + TOOLTIP_MARGIN;
+      top = Math.min(top, maxTop);
+    }
     taskbarTooltip.style.left = `${Math.round(left)}px`;
     taskbarTooltip.style.top = `${Math.round(top)}px`;
     taskbarTooltip.classList.add("is-visible");
@@ -1152,6 +1170,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (disposed) return;
     const overflowing = (): boolean => taskbarApps.scrollWidth > taskbarApps.clientWidth + 1;
     taskbar.classList.remove("is-compact", "is-tight");
+    // A vertical taskbar shows icons only (taskbar.css).
+    if (isVerticalTaskbar()) return;
     if (!overflowing()) return;
     taskbar.classList.add("is-compact");
     if (!overflowing()) return;
@@ -1181,7 +1201,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         class: `taskbar-app${win.focused && !win.minimized ? " is-active" : ""}${win.minimized ? " is-minimized" : ""}`,
         type: "button",
         ariaLabel: `${app?.name ?? win.title}${win.minimized ? " (minimized)" : ""}`,
-        dataset: { tip: win.minimized ? `${win.title} (minimized)` : win.title },
+        dataset: {
+          tip: win.minimized ? `${win.title} (minimized)` : win.title,
+          // Pinned apps move among the pins, other windows among each other.
+          reorderGroup: isPinned(win.appId) ? "pinned" : "running",
+          reorderKey: isPinned(win.appId) ? win.appId : win.id,
+        },
         onClick: () => {
           if (win.minimized) wm.toggleMinimize(win.id);
           else if (win.focused) wm.minimize(win.id);
@@ -1228,7 +1253,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         class: "taskbar-app is-pinned",
         type: "button",
         ariaLabel: `Open ${app.name}`,
-        dataset: { tip: `${app.name} — ${app.description}` },
+        dataset: { tip: `${app.name} — ${app.description}`, reorderGroup: "pinned", reorderKey: app.id },
         onClick: () => openApp(app.id),
       },
       h(
@@ -1256,12 +1281,271 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     return button;
   }
 
+  // ------------------------------------------------------- taskbar order
+  // Like Windows, buttons are dragged into a new order along the taskbar:
+  // pinned apps among the pins (saved with the account), other windows among
+  // each other. Alt+arrow moves the focused button one place.
+  interface ReorderEntry {
+    key: string;
+    els: HTMLElement[];
+    start: number;
+    end: number;
+  }
+  interface Reorder {
+    group: string;
+    key: string;
+    active: boolean;
+    pointerId: number;
+    vertical: boolean;
+    startPoint: number;
+    startCross: number;
+    entries: ReorderEntry[];
+    from: number;
+    index: number;
+    holdTimer: number | undefined;
+    source: HTMLElement;
+  }
+  const REORDER_THRESHOLD = 5;
+  const REORDER_TOUCH_SLOP = 8;
+  const REORDER_HOLD_MS = 400;
+  let reorder: Reorder | null = null;
+  let reorderClickGuard = 0;
+
+  function taskbarEdge(): string {
+    return document.documentElement.dataset.taskbar ?? "bottom";
+  }
+  function isVerticalTaskbar(): boolean {
+    const edge = taskbarEdge();
+    return edge === "left" || edge === "right";
+  }
+
+  /** The buttons of one group in taskbar order, one entry per key (an app's windows share one). */
+  function reorderEntries(group: string, vertical: boolean): ReorderEntry[] {
+    const entries: ReorderEntry[] = [];
+    for (const el of taskbarApps.querySelectorAll<HTMLElement>(".taskbar-app[data-reorder-group]")) {
+      if (el.dataset.reorderGroup !== group) continue;
+      const key = el.dataset.reorderKey ?? "";
+      const rect = el.getBoundingClientRect();
+      const start = vertical ? rect.top : rect.left;
+      const end = vertical ? rect.bottom : rect.right;
+      const last = entries[entries.length - 1];
+      if (last && last.key === key) {
+        last.els.push(el);
+        last.end = Math.max(last.end, end);
+      } else {
+        entries.push({ key, els: [el], start, end });
+      }
+    }
+    return entries;
+  }
+
+  function shiftEntry(entry: ReorderEntry, by: number, vertical: boolean): void {
+    const value = by === 0 ? "" : `translate${vertical ? "Y" : "X"}(${Math.round(by / displayFactor())}px)`;
+    for (const el of entry.els) el.style.transform = value;
+  }
+
+  /** Save a new order of one group's keys (as shown). */
+  function commitOrder(group: string, keys: string[]): void {
+    if (group === "pinned") {
+      // Pins not shown (an app this account cannot open now) keep their slots.
+      const shown = new Set(keys);
+      const queue = [...keys];
+      const next = pinned.map((id) => (shown.has(id) ? (queue.shift() ?? id) : id));
+      if (JSON.stringify(next) !== JSON.stringify(pinned)) savePins(next);
+      else renderTaskbar();
+    } else {
+      runningOrder = keys;
+      renderTaskbar();
+    }
+  }
+
+  function activateReorder(state: Reorder): void {
+    state.active = true;
+    state.entries = reorderEntries(state.group, state.vertical);
+    state.from = state.entries.findIndex((entry) => entry.key === state.key);
+    if (state.from === -1 || state.entries.length < 2) {
+      reorder = null;
+      return;
+    }
+    state.index = state.from;
+    hideTaskbarTooltip();
+    taskbarApps.classList.add("is-reordering");
+    for (const el of state.entries[state.from]!.els) el.classList.add("is-dragging");
+    try {
+      state.source.setPointerCapture(state.pointerId);
+    } catch {
+      // The pointer is gone already; the next pointerup ends the drag.
+    }
+  }
+
+  function moveReorder(state: Reorder, point: number): void {
+    const { entries, from, vertical } = state;
+    const dragged = entries[from]!;
+    const first = entries[0]!;
+    const last = entries[entries.length - 1]!;
+    // The button stays within its group.
+    const delta = Math.max(first.start - dragged.start, Math.min(last.end - dragged.end, point - state.startPoint));
+    shiftEntry(dragged, delta, vertical);
+    const others = entries.filter((_, i) => i !== from);
+    const centre = (dragged.start + dragged.end) / 2 + delta;
+    state.index = dropIndex(
+      others.map((entry) => (entry.start + entry.end) / 2),
+      centre,
+    );
+    const gap = entries.length > 1 ? Math.max(0, (entries[1]!.start - entries[0]!.end)) : 0;
+    const span = dragged.end - dragged.start + gap;
+    others.forEach((entry, i) => {
+      let by = 0;
+      if (i >= from && i < state.index) by = -span;
+      else if (i < from && i >= state.index) by = span;
+      shiftEntry(entry, by, vertical);
+    });
+  }
+
+  function endReorder(commit: boolean): void {
+    const state = reorder;
+    reorder = null;
+    if (!state) return;
+    window.clearTimeout(state.holdTimer);
+    if (!state.active) return;
+    taskbarApps.classList.remove("is-reordering");
+    for (const entry of state.entries) {
+      shiftEntry(entry, 0, state.vertical);
+      for (const el of entry.els) el.classList.remove("is-dragging");
+    }
+    // The click that ends a drag does not open or minimize anything.
+    reorderClickGuard = Date.now() + 350;
+    const keys = state.entries.map((entry) => entry.key);
+    if (commit && state.index !== state.from) commitOrder(state.group, moveTo(keys, state.key, state.index));
+    else renderTaskbar();
+  }
+
+  taskbarApps.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !event.isPrimary || reorder) return;
+    const button = event.target instanceof Element ? event.target.closest<HTMLElement>(".taskbar-app[data-reorder-group]") : null;
+    if (!button) return;
+    const vertical = isVerticalTaskbar();
+    const state: Reorder = {
+      group: button.dataset.reorderGroup ?? "",
+      key: button.dataset.reorderKey ?? "",
+      active: false,
+      pointerId: event.pointerId,
+      vertical,
+      startPoint: vertical ? event.clientY : event.clientX,
+      startCross: vertical ? event.clientX : event.clientY,
+      entries: [],
+      from: -1,
+      index: -1,
+      holdTimer: undefined,
+      source: button,
+    };
+    reorder = state;
+    // Touch: hold still first, so a swipe still scrolls the taskbar.
+    if (event.pointerType === "touch") {
+      state.holdTimer = window.setTimeout(() => {
+        if (reorder === state && !state.active) activateReorder(state);
+      }, REORDER_HOLD_MS);
+    }
+  });
+  const onReorderMove = (event: PointerEvent): void => {
+    const state = reorder;
+    if (!state || event.pointerId !== state.pointerId) return;
+    const point = state.vertical ? event.clientY : event.clientX;
+    const cross = state.vertical ? event.clientX : event.clientY;
+    if (!state.active) {
+      const distance = Math.hypot(point - state.startPoint, cross - state.startCross);
+      if (event.pointerType === "touch") {
+        if (distance > REORDER_TOUCH_SLOP) endReorder(false);
+        return;
+      }
+      if (distance < REORDER_THRESHOLD) return;
+      activateReorder(state);
+      if (!reorder) return;
+    }
+    event.preventDefault();
+    moveReorder(state, point);
+  };
+  const onReorderUp = (event: PointerEvent): void => {
+    if (reorder && event.pointerId === reorder.pointerId) endReorder(true);
+  };
+  const onReorderCancel = (event: PointerEvent): void => {
+    if (reorder && event.pointerId === reorder.pointerId) endReorder(false);
+  };
+  document.addEventListener("pointermove", onReorderMove);
+  document.addEventListener("pointerup", onReorderUp);
+  document.addEventListener("pointercancel", onReorderCancel);
+  disposers.push(() => {
+    document.removeEventListener("pointermove", onReorderMove);
+    document.removeEventListener("pointerup", onReorderUp);
+    document.removeEventListener("pointercancel", onReorderCancel);
+  });
+  // While a touch drag runs the taskbar does not scroll.
+  taskbarApps.addEventListener(
+    "touchmove",
+    (event) => {
+      if (reorder?.active) event.preventDefault();
+    },
+    { passive: false },
+  );
+  taskbarApps.addEventListener(
+    "click",
+    (event) => {
+      if (Date.now() >= reorderClickGuard) return;
+      event.stopPropagation();
+      event.preventDefault();
+    },
+    true,
+  );
+  taskbarApps.addEventListener(
+    "contextmenu",
+    (event) => {
+      if (!reorder?.active && Date.now() >= reorderClickGuard) return;
+      event.stopPropagation();
+      event.preventDefault();
+    },
+    true,
+  );
+  const onReorderEscape = (event: KeyboardEvent): void => {
+    if (event.key === "Escape" && reorder?.active) {
+      event.preventDefault();
+      endReorder(false);
+    }
+  };
+  document.addEventListener("keydown", onReorderEscape);
+  disposers.push(() => document.removeEventListener("keydown", onReorderEscape));
+
+  // Alt+arrow: move the focused button one place (along the taskbar).
+  taskbarApps.addEventListener("keydown", (event) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const step = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : 0;
+    if (step === 0) return;
+    const button = event.target instanceof Element ? event.target.closest<HTMLElement>(".taskbar-app[data-reorder-group]") : null;
+    if (!button) return;
+    event.preventDefault();
+    const group = button.dataset.reorderGroup ?? "";
+    const key = button.dataset.reorderKey ?? "";
+    const keys = reorderEntries(group, isVerticalTaskbar()).map((entry) => entry.key);
+    const from = keys.indexOf(key);
+    const to = from + step;
+    if (from === -1 || to < 0 || to >= keys.length) return;
+    commitOrder(group, moveTo(keys, key, to));
+    const moved = [...taskbarApps.querySelectorAll<HTMLElement>(".taskbar-app[data-reorder-group]")].find(
+      (el) => el.dataset.reorderGroup === group && el.dataset.reorderKey === key,
+    );
+    moved?.focus();
+  });
+
   function renderTaskbar(): void {
     if (disposed) return;
     taskbarApps.replaceChildren();
+    if (reorder?.active) return;
     const windows = wm.list();
-    const slots = taskbarSlots(pinned, windows, (appId) =>
-      Boolean(findApp(appId)) && isAppAllowed(appId, store.get().permissions, store.isAdmin()),
+    runningOrder = runningOrder.filter((id) => windows.some((win) => win.id === id));
+    const slots = taskbarSlots(
+      pinned,
+      windows,
+      (appId) => Boolean(findApp(appId)) && isAppAllowed(appId, store.get().permissions, store.isAdmin()),
+      runningOrder,
     );
     let shownWindows = 0;
     for (const [index, slot] of slots.entries()) {
@@ -1288,13 +1572,14 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           const rect = more.getBoundingClientRect();
           contextMenu(
             rect.left,
-            rect.top - 8 - Math.min(remaining.length * 34, 300),
+            rect.top,
             remaining.map<ContextMenuEntry>((entry) => ({
               label: entry.title || findApp(entry.appId)?.name || "Window",
               icon: entry.icon || "grid",
               onClick: () => wm.focus(entry.id),
             })),
-            { ariaLabel: "More windows" },
+            // Under the button, or above it when the taskbar is at the bottom.
+            { ariaLabel: "More windows", anchor: more },
           );
         });
         taskbarApps.appendChild(more);
@@ -1302,6 +1587,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       }
       taskbarApps.appendChild(taskbarWindowButton(slot.win));
       shownWindows += 1;
+    }
+    for (const button of taskbarApps.querySelectorAll(".taskbar-app[data-reorder-group]")) {
+      button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
     }
     // The anchor of an open tooltip may have been replaced by this render.
     if (tooltipAnchor && !tooltipAnchor.isConnected) hideTaskbarTooltip();
@@ -1697,6 +1985,23 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }),
   );
 
+  /** Move the taskbar to another screen edge now and save it to the account. */
+  function setTaskbarPosition(position: TaskbarPosition): void {
+    if (!appearance.isKnown || taskbarEdge() === position) return;
+    document.documentElement.dataset.taskbar = position;
+    renderTaskbar();
+    appearanceSync.markLocalSave();
+    void appearance
+      .save({ taskbarPosition: position })
+      .then(() => appearanceSync.markLocalSave())
+      .catch((error) => {
+        if (disposed || isStaleAppearanceError(error)) return;
+        document.documentElement.dataset.taskbar = appearance.value.taskbarPosition;
+        renderTaskbar();
+        toast.error(`Could not move the taskbar: ${errorMessage(error)}`);
+      });
+  }
+
   const onTaskbarContext = (event: MouseEvent): void => {
     const targetEl = event.target as HTMLElement;
     if (targetEl.closest(".taskbar-app, .taskbar-start, .tray-button, .tray-clock, .user-chip")) return;
@@ -1709,6 +2014,13 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         { label: "Show desktop", icon: "monitor", onClick: () => wm.minimizeAll(), disabled: wm.list().length === 0 },
         ...fullscreenMenuItem(),
         "separator",
+        ...TASKBAR_POSITIONS.map((position) => ({
+          label: `Taskbar on ${position.label.toLowerCase()}`,
+          checked: taskbarEdge() === position.id,
+          disabled: !appearance.isKnown,
+          onClick: () => setTaskbarPosition(position.id),
+        })),
+        "separator",
         { label: "Keyboard shortcuts", icon: "grid", onClick: () => showShortcuts() },
         { label: "About RAST", icon: "info", onClick: () => showAbout() },
       ],
@@ -1716,6 +2028,19 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     );
   };
   taskbar.addEventListener("contextmenu", onTaskbarContext);
+
+  // The edge can change from a preview (Appearance, Personalize) as well as a
+  // save: lay the buttons out again for a row or a column.
+  let shownEdge = taskbarEdge();
+  const edgeObserver = new MutationObserver(() => {
+    const edge = taskbarEdge();
+    if (edge === shownEdge) return;
+    shownEdge = edge;
+    hideTaskbarTooltip();
+    renderTaskbar();
+  });
+  edgeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-taskbar"] });
+  disposers.push(() => edgeObserver.disconnect());
 
   // Apps dragged from the Applications folder (or a desktop icon) pin here.
   const carriesApp = (event: DragEvent): boolean => Boolean(event.dataTransfer?.types.includes(APP_DRAG_TYPE));
@@ -1733,7 +2058,14 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     event.preventDefault();
     taskbar.classList.remove("is-drop-target");
     const appId = event.dataTransfer?.getData(APP_DRAG_TYPE) ?? "";
-    if (appId && findApp(appId)) pinApp(appId);
+    if (!appId || !findApp(appId)) return;
+    // Pinned where it was dropped among the pins (else after them).
+    const vertical = isVerticalTaskbar();
+    const shownPins = reorderEntries("pinned", vertical);
+    const point = vertical ? event.clientY : event.clientX;
+    const before = shownPins[dropIndex(shownPins.map((entry) => (entry.start + entry.end) / 2), point)];
+    const index = before ? pinned.indexOf(before.key) : undefined;
+    pinApp(appId, index === -1 ? undefined : index);
   });
   const clearTaskbarDrop = (): void => taskbar.classList.remove("is-drop-target");
   document.addEventListener("dragend", clearTaskbarDrop);

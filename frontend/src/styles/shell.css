@@ -672,7 +672,8 @@ body.app-ready #boot-splash {
    ========================================================================== */
 
 .windows-layer {
-  inset: 0 0 var(--taskbar-total) 0;
+  /* --desk-*: the space the taskbar takes on each edge (taskbar-edges.css). */
+  inset: var(--desk-top, 0px) var(--desk-right, 0px) var(--desk-bottom, var(--taskbar-total)) var(--desk-left, 0px);
   z-index: 3;
 }
 
