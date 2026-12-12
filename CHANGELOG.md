@@ -9,15 +9,6 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
-### Added
-
-- **Shared folders in VS Code.** VS Code shows your home folder and the shared
-  folders you may use side by side (at `/shared/<name>`, as in RAST), so files
-  can be copied between them, also in its terminals. The access is File
-  Station's: a folder you may only read is read-only there too. Losing access
-  to one stops VS Code within a minute. Needs VS Code 4.150.0.4 or later from
-  App Center to show them.
-
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
@@ -28,6 +19,31 @@ this file by `scripts/changelog-section.sh`.
 - Automated restore drills and a documented JSON schema for backup manifests.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.13.3] - 2026-12-12
+
+VS Code shows your shared folders beside your home folder. No database change
+(schema v37).
+
+### Added
+
+- **Shared folders in VS Code.** VS Code shows your home folder and the shared
+  folders you may use side by side (at `/shared/<name>`, as in RAST), so files
+  can be copied between them, also in its terminals. The access is File
+  Station's: a folder you may only read is read-only there too. Losing access
+  to one stops VS Code within a minute. Needs VS Code 4.150.0.4 or later from
+  App Center to show them.
+
+### Upgrade notes
+
+- Update with Control Panel → Update or `sudo rast update`, then VS Code in
+  App Center. VS Code windows that are open keep running through the RAST
+  update; updating VS Code closes the one that runs, so let its work finish
+  first.
+- The programs in VS Code's terminals and its extensions can read the shared
+  folders the person may read, and change the ones they may write in.
+- VS Code asks once whether you trust the new workspace (Restricted Mode):
+  its extensions start after you do.
 
 ## [0.13.2] - 2026-12-12
 
