@@ -30,7 +30,7 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
   `rast-shell` image: the home folder at `/home/<name>` and nothing else of
   the server, RAST's service account as the user (not root), no
   capabilities, `no-new-privileges`, a read-only system, `/tmp` in memory
-  (512 MB), 2 GB memory, 2 CPUs and 1024 processes. App Center's runtimes
+  (512 MB), 2 GB memory (administrators: 4 GB), 2 CPUs and 1024 processes. App Center's runtimes
   are on `PATH`, read-only, as in Terminal. The package's folder is mounted
   read-only at `/opt/code-server`. At most 8 run on the server at once.
 - **No ports, no password.** code-server listens only on a Unix socket in
@@ -53,11 +53,36 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
   (a container on Docker's network could reach services on the server and
   its private networks); they can install an extension from a `.vsix` file
   in their home folder.
+- **Coming back.** The window stays in the person's desktop session: after a
+  reload, the next sign-in or on another device it opens again on the folder
+  that was open in VS Code, and VS Code shows its terminals again, with what
+  still runs in them. VS Code keeps its own layout in each browser, so on a
+  new device the terminal panel may be closed: Ctrl+` opens it.
 - **Stopping.** A code-server stops 30 minutes after its last window
-  closes, when the person loses the grant, is turned off or changes role,
+  closes (unless it is [kept running](#keep-running)), when the person loses the grant, is turned off or changes role,
   and when the package is removed or updated (the next window starts the new
   version). Settings and extensions stay in the home folder
   (`~/.local/share/code-server`, `~/.config/code-server`).
+
+## Keep running
+
+Administrators have a **Keep running** switch in the window's title bar. With
+it on, their code-server and everything that runs in its terminals (a build, a
+coding agent) go on when the window, the browser or the computer is closed,
+until they turn it off. The switch is the account's own, on every device.
+
+What still ends it:
+
+- a restart of the server (processes are not started again);
+- an update or removal of VS Code in App Center;
+- losing the administrator role, or being turned off.
+
+A restart or an update of RAST does not: a code-server that runs stays as it
+is, and what changed for new ones (limits, runtimes) applies when it next
+starts. Start long jobs in VS Code's **terminal**: extensions
+run in VS Code's extension host, which may end with the window.
+
+Programs installed into `~/.local/bin` are on `PATH` in VS Code's terminals.
 
 Other apps open a folder in it with `ctx.openApp("vscode", { path })` (a
 folder in the person's home). Shared folders are not in the workspace yet.

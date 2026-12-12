@@ -20,7 +20,6 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -33,9 +32,9 @@ use super::{
 };
 use crate::{
     codeserver::{
-        control_socket, valid_version, workspace_dir, Request, CONTAINER_PREFIX, CPUS, LABEL,
-        LABEL_SPEC, LABEL_USER, LABEL_VERSION, MAX_RUNNING, MEMORY_MB, PACKAGE_ID, PACKAGE_MOUNT,
-        PIDS, PROGRAM, SOCKET_MOUNT, SOCKET_NAME, TMP_MB,
+        control_socket, valid_version, workspace_dir, Request, ADMIN_MEMORY_MB, CONTAINER_PREFIX,
+        CPUS, LABEL, LABEL_USER, LABEL_VERSION, MAX_RUNNING, MEMORY_MB, PACKAGE_ID, PACKAGE_MOUNT,
+        PIDS, PROGRAM, RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, TMP_MB,
     },
     config::Config,
     sandbox::valid_name,
@@ -195,19 +194,6 @@ impl CodeLauncher {
 
         let container = format!("{CONTAINER_PREFIX}{owner}");
         let runtimes = self.sandbox.runtimes();
-        let mut spec = Sha256::new();
-        for part in [
-            self.sandbox.image.clone(),
-            home.path.display().to_string(),
-            format!("{}:{}:{}", home.name, home.uid, home.gid),
-            package.display().to_string(),
-            format!("{MEMORY_MB}/{CPUS}/{PIDS}/{TMP_MB}/network={network}"),
-            format!("{runtimes:?}"),
-        ] {
-            spec.update(part.as_bytes());
-            spec.update([0]);
-        }
-        let spec = hex::encode(spec.finalize())[..16].to_string();
         let dir = self.dir(owner);
         let socket = dir.join("sock").join(SOCKET_NAME);
 
@@ -219,15 +205,24 @@ impl CodeLauncher {
                     "inspect",
                     "--format",
                     &format!(
-                        "{{{{.State.Running}}}} {{{{index .Config.Labels \"{LABEL_SPEC}\"}}}}"
+                        "{{{{.State.Running}}}} {{{{.HostConfig.NetworkMode}}}} {{{{.Config.User}}}} {{{{index .Config.Labels \"{LABEL_VERSION}\"}}}}"
                     ),
                     &container,
                 ]),
                 QUICK,
             )
             .await;
-        let same =
-            matches!(&state, Ok(out) if out.success && out.stdout.trim() == format!("true {spec}"));
+        // Whatever runs in it goes on: a workspace that runs is used as it
+        // is, also when a new one would be made differently (other runtimes,
+        // a RAST update); that waits until it next starts. Only another
+        // code-server, network or user makes it start again at once.
+        let wanted = format!(
+            "true {} {}:{} {version}",
+            network_mode(network),
+            home.uid,
+            home.gid
+        );
+        let same = matches!(&state, Ok(out) if out.success && out.stdout.trim() == wanted);
         if same && socket.exists() {
             return Ok(json!({"state": "running", "version": version}));
         }
@@ -246,8 +241,8 @@ impl CodeLauncher {
                     ),
                 ));
             }
-            // Missing, stopped, or made differently (an update): start it
-            // afresh. The home folder (settings, extensions) is what stays.
+            // Missing, stopped, or not the one wanted: start it afresh. The
+            // home folder (settings, extensions) is what stays.
             let _ = self
                 .sandbox
                 .docker(args(&["rm", "-f", &container]), QUICK)
@@ -257,7 +252,6 @@ impl CodeLauncher {
             let run = run_args(RunSpec {
                 container: &container,
                 owner,
-                spec: &spec,
                 version,
                 home: &home,
                 dir: &dir,
@@ -346,11 +340,28 @@ impl CodeLauncher {
     }
 }
 
+/// Docker's network of a workspace.
+fn network_mode(network: bool) -> &'static str {
+    if network {
+        "bridge"
+    } else {
+        "none"
+    }
+}
+
+/// Memory of a workspace: only administrators' have a network.
+fn memory_mb(network: bool) -> u64 {
+    if network {
+        ADMIN_MEMORY_MB
+    } else {
+        MEMORY_MB
+    }
+}
+
 /// What makes one workspace container.
 struct RunSpec<'a> {
     container: &'a str,
     owner: i64,
-    spec: &'a str,
     version: &'a str,
     home: &'a Home,
     /// The account's folder in the worker's run folder.
@@ -387,8 +398,6 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         "--label",
         &format!("{LABEL_USER}={}", spec.owner),
         "--label",
-        &format!("{LABEL_SPEC}={}", spec.spec),
-        "--label",
         &format!("{LABEL_VERSION}={}", spec.version),
         "--hostname",
         "rast",
@@ -402,11 +411,11 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         "--security-opt",
         "no-new-privileges",
         "--network",
-        if spec.network { "bridge" } else { "none" },
+        network_mode(spec.network),
         "--memory",
-        &format!("{MEMORY_MB}m"),
+        &format!("{}m", memory_mb(spec.network)),
         "--memory-swap",
-        &format!("{MEMORY_MB}m"),
+        &format!("{}m", memory_mb(spec.network)),
         "--cpus",
         CPUS,
         "--pids-limit",
@@ -440,6 +449,10 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         mount(spec.package, Path::new(PACKAGE_MOUNT), true),
         mount(&spec.dir.join("sock"), Path::new(SOCKET_MOUNT), false),
     ];
+    // VS Code's terminals and tasks are not login shells, so the image's
+    // profile script does not set PATH for them: App Center's runtimes come
+    // first, the programs the person installed for themselves last.
+    let mut path = OsString::from("PATH=");
     if let Some((bin, runtimes)) = spec.runtimes {
         mounts.push(mount(bin, bin, true));
         mounts.push(mount(runtimes, runtimes, true));
@@ -447,16 +460,15 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         env.push(bin);
         run.push("-e".into());
         run.push(env);
-        // VS Code's terminals and tasks are not login shells, so the image's
-        // profile script does not add the runtimes: put them first here.
         if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
-            let mut path = OsString::from("PATH=");
             path.push(bin);
-            path.push(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-            run.push("-e".into());
-            run.push(path);
+            path.push(":");
         }
     }
+    path.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:");
+    path.push(home_target.join(".local/bin"));
+    run.push("-e".into());
+    run.push(path);
     for value in mounts {
         run.push("--mount".into());
         run.push(value);
@@ -474,6 +486,8 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         "--disable-telemetry",
         "--disable-update-check",
         "--disable-getting-started-override",
+        "--reconnection-grace-time",
+        &RECONNECT_GRACE_SECS.to_string(),
         &home_target.display().to_string(),
     ] {
         run.push(arg.into());
@@ -621,7 +635,6 @@ mod tests {
             run_args(RunSpec {
                 container: "rast-code-7",
                 owner: 7,
-                spec: "abc",
                 version: "4.96.4",
                 home: &home,
                 dir: &made,
@@ -635,7 +648,11 @@ mod tests {
             .collect::<Vec<_>>()
         };
         let run = build(false, None);
-        assert!(!run.iter().any(|a| a.starts_with("PATH=")));
+        // Programs the person installed for themselves are on PATH, last.
+        assert!(run.contains(
+            &"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin"
+                .to_string()
+        ));
         let after = |flag: &str| {
             run.iter()
                 .position(|a| a == flag)
@@ -643,6 +660,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(after("--network"), "none");
+        assert_eq!(after("--memory"), "2048m");
         assert_eq!(after("--user"), "993:980");
         assert_eq!(after("--cap-drop"), "ALL");
         assert_eq!(after("--security-opt"), "no-new-privileges");
@@ -666,6 +684,8 @@ mod tests {
                 "--disable-telemetry",
                 "--disable-update-check",
                 "--disable-getting-started-override",
+                "--reconnection-grace-time",
+                "604800",
                 "/home/alice",
             ]
         );
@@ -673,6 +693,8 @@ mod tests {
         let run = build(true, None);
         let network = run.iter().position(|a| a == "--network").unwrap();
         assert_eq!(run[network + 1], "bridge");
+        let memory = run.iter().position(|a| a == "--memory").unwrap();
+        assert_eq!(run[memory + 1], "4096m");
         // App Center's runtimes come first on PATH (VS Code's terminals are
         // not login shells).
         let run = build(
@@ -683,7 +705,7 @@ mod tests {
             )),
         );
         assert!(run.contains(
-            &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin"
                 .to_string()
         ));
     }

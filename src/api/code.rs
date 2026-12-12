@@ -1,23 +1,30 @@
 //! VS Code workspaces (`crate::codeserver`), for the code-server package's
 //! window.
 //!
-//! * `GET /api/code/status` → `{installed, version, network}`
+//! * `GET /api/code/status` → `{installed, version, network, canKeepRunning,
+//!   keepRunning}`
 //! * `POST /api/code/start` → `{state: "running", version, url}` once the
 //!   account's code-server answers, or `{state: "preparing", message}` while
 //!   the server builds the container image (ask again in a few seconds)
 //! * `POST /api/code/stop` → `{}`: the account's workspace stops (its files
 //!   stay)
+//! * `POST /api/code/keep` `{on}` → `{keepRunning}`: administrators keep their
+//!   own workspace running without an open window
 //!
 //! `/api/code` belongs to the `vscode` app: accounts that are not
 //! administrators need an administrator's grant, like Terminal.
 
 use axum::{extract::State, routing::get, routing::post, Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
     audit::{self, AuditLog},
-    auth::{AuthUser, Role},
-    codeserver::{workspaces::installed_version, Refused, URL_PREFIX},
+    auth::{AdminUser, AuthUser, Role},
+    codeserver::{
+        workspaces::{installed_version, keeps_running, set_keeps_running},
+        Refused, URL_PREFIX,
+    },
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -27,15 +34,41 @@ pub fn routes() -> Router<AppState> {
         .route("/api/code/status", get(status))
         .route("/api/code/start", post(start))
         .route("/api/code/stop", post(stop))
+        .route("/api/code/keep", post(keep))
 }
 
-async fn status(State(state): State<AppState>, user: AuthUser) -> Json<Value> {
+async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     let version = installed_version(&state);
-    Json(json!({
+    Ok(Json(json!({
         "installed": version.is_some(),
         "version": version,
         "network": user.role == Role::Admin,
-    }))
+        "canKeepRunning": user.role == Role::Admin,
+        "keepRunning": keeps_running(&state, user.id).await?,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Keep {
+    on: bool,
+}
+
+async fn keep(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(body): Json<Keep>,
+) -> AppResult<Json<Value>> {
+    let user = admin.0;
+    set_keeps_running(&state, user.id, body.on).await?;
+    let entry = AuditLog::new("code.keep").actor(&user);
+    let entry = entry.detail(if body.on { "on" } else { "off" });
+    audit::record_with_events(&state.db, &state.events, entry.success()).await;
+    let answer = json!({"keepRunning": body.on});
+    state
+        .events
+        .publish_user("code.changed", user.id, answer.clone());
+    Ok(Json(answer))
 }
 
 async fn start(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {

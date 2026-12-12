@@ -26,8 +26,9 @@
 //! code-server listens on a Unix socket the worker shares with the web
 //! server ([`workspace_socket`]); RAST serves it at [`URL_PREFIX`] to the
 //! signed-in account ([`proxy`]), with code-server's own sign-in off. A
-//! workspace stops after [`IDLE_STOP`] without an open window, and when the
-//! account loses the app.
+//! workspace stops after [`IDLE_STOP`] without an open window, unless an
+//! administrator keeps theirs running ([`workspaces::keeps_running`]), and
+//! when the account loses the app.
 //!
 //! Accounts that are not administrators need an administrator's grant
 //! (Control Panel → Groups or Users, like Terminal): VS Code runs their code.
@@ -70,14 +71,15 @@ pub const CONTAINER_PREFIX: &str = "rast-code-";
 pub const LABEL: &str = "rast.code";
 /// Label with the owning account id.
 pub const LABEL_USER: &str = "rast.code.user";
-/// Label with a hash of how the container was made (made again on change).
-pub const LABEL_SPEC: &str = "rast.code.spec";
 /// Label: the code-server version the container runs.
 pub const LABEL_VERSION: &str = "rast.code.version";
 
 /// Memory (and memory + swap) of one workspace, in MiB: VS Code's server,
 /// its extension host and language servers.
 pub const MEMORY_MB: u64 = 2048;
+/// The same for an administrator's workspace, which may be left working
+/// alone for hours (builds, coding agents).
+pub const ADMIN_MEMORY_MB: u64 = 4096;
 /// CPUs one workspace may use.
 pub const CPUS: &str = "2";
 /// Processes (and threads) in one workspace.
@@ -88,6 +90,11 @@ pub const TMP_MB: u64 = 512;
 pub const MAX_RUNNING: usize = 8;
 /// A workspace without an open window for this long stops.
 pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+/// How long code-server waits for a window that lost its connection (a
+/// laptop asleep) before it lets go of it and of terminals detached from it,
+/// in seconds; its own default is 3 hours. RAST decides when a workspace
+/// stops, so this only has to outlast a long absence.
+pub const RECONNECT_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long starting a workspace may take (the container and code-server).
 pub const START_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -126,7 +133,8 @@ pub fn valid_version(version: &str) -> bool {
 #[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
     /// Make sure the account's workspace runs code-server `version` of the
-    /// installed package. `network`: Docker's bridge, or none.
+    /// installed package. `network`: Docker's bridge, or none. One that runs
+    /// this version with this network already stays as it is.
     Start {
         owner: i64,
         name: String,

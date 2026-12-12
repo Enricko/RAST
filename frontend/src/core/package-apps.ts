@@ -5,6 +5,7 @@
 
 import type { ApiClient } from "./api";
 import type { AppDefinition, AppInstance } from "./app";
+import { attachCodeWindow, CODE_APP, CODE_PACKAGE } from "./code-window";
 import { setPackageAppIcon } from "./icons";
 import { sdk } from "./sdk";
 import { mountWebPage } from "./web-window";
@@ -133,7 +134,9 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
       const module = (await import(/* @vite-ignore */ window.entry)) as WindowModule;
       const app = module.default;
       if (!app || typeof app.mount !== "function") throw new Error(`${window.name} has no window to show`);
-      return app.mount(ctx, lent);
+      const mounted = await app.mount(ctx, lent);
+      if (window.appId === CODE_APP && window.packageId === CODE_PACKAGE) attachCodeWindow(ctx);
+      return mounted;
     },
   };
 }

@@ -9,6 +9,33 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **VS Code: Keep running.** Administrators have a switch in VS Code's title
+  bar that keeps their code-server, and what runs in its terminals, going
+  while the window, the browser or the computer is closed, so a long build or
+  coding agent finishes on the server. Off by default: without it VS Code
+  stops 30 minutes after its last window closes, as before. New endpoint
+  `POST /api/code/keep`; see [docs/VSCODE.md](docs/VSCODE.md#keep-running).
+
+### Changed
+
+- **VS Code comes back to the folder last open in it**, also when that folder
+  was opened inside VS Code, after a reload, the next sign-in or on another
+  device. A computer that slept for more than 3 hours reconnects too.
+- An administrator's VS Code has 4 GB of memory (was 2 GB), and programs in
+  `~/.local/bin` are on `PATH` in VS Code's terminals.
+
+### Fixed
+
+- Restarting or updating RAST no longer ends every running VS Code: right
+  after its start RAST did not know its installed apps yet and took VS Code
+  for removed. A moment when the database does not answer no longer ends one
+  either.
+- A running VS Code is no longer started again when a runtime was installed or
+  RAST was updated, which ended what ran in its terminals; the change applies
+  when it next starts.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

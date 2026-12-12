@@ -283,6 +283,8 @@ pub struct AppHost {
     helper: Arc<TerminalClient>,
     /// What the pass-through's sockets of all apps share.
     ws: Arc<ws::Shared>,
+    /// Whether the list of apps says what is installed (see [`AppHost::known`]).
+    known: Arc<AtomicBool>,
 }
 
 impl AppHost {
@@ -320,10 +322,18 @@ impl AppHost {
     /// Run `app` as if installed (no server started): for tests.
     #[doc(hidden)]
     pub fn insert_for_tests(&self, app: Arc<App>) {
+        self.known.store(true, Ordering::SeqCst);
         self.apps
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(app.app_id.clone(), app);
+    }
+
+    /// Whether an app that is not in the list is not installed. False until
+    /// the installed packages were read after RAST started, and once it is
+    /// shutting down: the list is empty then. Read the list first, then this.
+    pub fn known(&self) -> bool {
+        self.known.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, app_id: &str) -> Option<Arc<App>> {
@@ -407,6 +417,7 @@ impl AppHost {
                 })
                 .collect(),
         );
+        self.known.store(true, Ordering::SeqCst);
         for app in stopping {
             tracing::info!(app = %app.app_id, version = %app.version, "stopping app");
             let _ = app.stop.send(true);
@@ -448,6 +459,7 @@ impl AppHost {
 
     /// Stop every app (RAST is shutting down).
     pub async fn stop_all(&self) {
+        self.known.store(false, Ordering::SeqCst);
         let apps: Vec<Arc<App>> = {
             let mut map = self.apps.write().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *map).into_values().collect()

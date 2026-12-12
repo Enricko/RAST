@@ -11,9 +11,10 @@ use std::{
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{Client, Refused, APP_ID, IDLE_STOP, PACKAGE_ID};
+use super::{Client, Listed, Refused, APP_ID, IDLE_STOP, PACKAGE_ID};
 use crate::{
     auth::{AuthUser, Role},
+    error::AppResult,
     state::AppState,
 };
 
@@ -156,8 +157,38 @@ pub fn installed_version(state: &AppState) -> Option<String> {
         .map(|app| app.version.clone())
 }
 
-/// Every minute, stop workspaces that are idle, whose account may no longer
-/// use VS Code (deactivated, lost the app), or when the package is gone.
+/// The setting that keeps an account's workspace running.
+fn keep_key(owner: i64) -> String {
+    format!("code.keep_running.{owner}")
+}
+
+/// Whether the account's workspace goes on without an open window: its
+/// administrator turned that on. Asked each time, so an account that is no
+/// longer an administrator's loses it at once.
+pub async fn keeps_running(state: &AppState, owner: i64) -> AppResult<bool> {
+    let on: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(keep_key(owner))
+        .fetch_optional(&state.db)
+        .await?;
+    if on.as_deref() != Some("1") {
+        return Ok(false);
+    }
+    Ok(crate::users::find_by_id(&state.db, owner)
+        .await?
+        .is_some_and(|record| record.active && record.role == Role::Admin))
+}
+
+/// Turn that on or off. Off counts the idle time from now.
+pub async fn set_keeps_running(state: &AppState, owner: i64, on: bool) -> AppResult<()> {
+    crate::db::set_setting(&state.db, &keep_key(owner), if on { "1" } else { "0" }).await?;
+    if !on {
+        state.code.touch(owner);
+    }
+    Ok(())
+}
+
+/// Every minute, stop workspaces that are idle (and not kept running),
+/// whose account may no longer use VS Code (deactivated, lost the app), or when the package is gone.
 pub fn spawn_reaper(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -168,20 +199,9 @@ pub fn spawn_reaper(state: &AppState) {
             let Ok(listed) = state.code.client().list().await else {
                 continue;
             };
-            let installed = installed_version(&state);
             for workspace in listed {
                 let owner = workspace.owner;
-                let why = if installed.is_none() {
-                    Some("the package was removed")
-                } else if workspace.version != installed {
-                    Some("the package was updated")
-                } else if !allowed(&state, owner).await {
-                    Some("no access anymore")
-                } else if !workspace.running || state.code.idle(owner, IDLE_STOP) {
-                    Some("idle")
-                } else {
-                    None
-                };
+                let why = reason_to_stop(&state, &workspace).await;
                 if let Some(why) = why {
                     tracing::info!(user = owner, why, "stopping a VS Code workspace");
                     let _ = state.code.stop(owner).await;
@@ -189,6 +209,33 @@ pub fn spawn_reaper(state: &AppState) {
             }
         }
     });
+}
+
+/// Why a workspace stops now, if it does. Someone's work may go on in it, so
+/// anything that cannot be told (RAST is starting or shutting down, the
+/// database does not answer) leaves it until the next look.
+pub(super) async fn reason_to_stop(state: &AppState, workspace: &Listed) -> Option<&'static str> {
+    let owner = workspace.owner;
+    let installed = installed_version(state);
+    if !state.apps.known() {
+        return None;
+    }
+    if installed.is_none() {
+        return Some("the package was removed");
+    }
+    if workspace.version != installed {
+        return Some("the package was updated");
+    }
+    if !may_use(state, owner).await.ok()? {
+        return Some("no access anymore");
+    }
+    if !workspace.running {
+        return Some("not running anymore");
+    }
+    if state.code.idle(owner, IDLE_STOP) && !keeps_running(state, owner).await.ok()? {
+        return Some("idle");
+    }
+    None
 }
 
 /// Stop an account's workspace at once (deactivated, deleted, lost access).
@@ -203,13 +250,18 @@ pub async fn stop_for(state: &AppState, owner: i64) {
     }
 }
 
-/// Whether an account may use VS Code now (active, granted the app).
+/// Whether an account may use VS Code now (active, granted the app); no when
+/// that cannot be told.
 pub async fn allowed(state: &AppState, user_id: i64) -> bool {
-    let Ok(Some(record)) = crate::users::find_by_id(&state.db, user_id).await else {
-        return false;
+    may_use(state, user_id).await.unwrap_or(false)
+}
+
+async fn may_use(state: &AppState, user_id: i64) -> AppResult<bool> {
+    let Some(record) = crate::users::find_by_id(&state.db, user_id).await? else {
+        return Ok(false);
     };
     if !record.active {
-        return false;
+        return Ok(false);
     }
     let user = AuthUser {
         id: record.id,
@@ -220,9 +272,9 @@ pub async fn allowed(state: &AppState, user_id: i64) -> bool {
         quota_bytes: record.quota_bytes,
         must_change_password: record.must_change_password,
     };
-    crate::access::app_access(&state.db, &user, APP_ID)
-        .await
-        .is_ok_and(|access| access.allowed)
+    Ok(crate::access::app_access(&state.db, &user, APP_ID)
+        .await?
+        .allowed)
 }
 
 #[cfg(test)]
