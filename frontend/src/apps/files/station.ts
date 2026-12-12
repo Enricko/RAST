@@ -1,20 +1,29 @@
-// File Station: browsing, uploads, downloads, previews, share roots, recycle
-// bin, quota display and keyboard shortcuts. All user data is rendered with
-// textContent through h() — never innerHTML.
+// File Station: an Explorer-style file manager. Back/forward/up and an
+// address bar, a command bar, a navigation pane (Quick access, a folder tree
+// per location, Recycle bin, storage), Details/List/Icon views, a details
+// pane with previews, a status bar, cut/copy/paste between folders and
+// locations, drag and drop, inline rename, search across subfolders and
+// Windows keyboard shortcuts. Uploads, downloads, share links, the recycle
+// bin, realtime updates and access checks work as before.
+//
+// All user data is rendered with textContent through h() — never innerHTML.
 
 import type { AppContext } from "../../core/app";
 import { ApiError } from "../../core/api";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, quotedPath, type LiveIndicator } from "../../components/live";
+import { formatBytes, formatBytesShort, formatDateTime, relativeTime } from "../../core/format";
+import { iconSvg } from "../../core/icons";
 import {
-  formatBytes,
-  formatBytesShort,
-  formatDateTime,
-  relativeTime,
-} from "../../core/format";
-import { fileIcon, iconSvg } from "../../core/icons";
-import { confirmDialog, contextMenu, dialogOpen, promptDialog } from "../../core/ui";
+  confirmDialog,
+  contextMenu,
+  copyText,
+  dialogOpen,
+  promptDialog,
+  type ContextMenuEntry,
+} from "../../core/ui";
+import { displayFactor } from "../../core/display";
 import type { FileEntry, FileListing, FileRoot, TrashEntry } from "../../core/types";
 import { AppLifecycle, isAbortError } from "../../components/lifecycle";
 import { watchJob, jobProgressFraction, jobProgressLabel, type JobUpdate } from "../../components/jobs";
@@ -34,6 +43,7 @@ import { UploadManager } from "./upload";
 import {
   ACCESS_CHANGED_ITEM_MESSAGE,
   ACCESS_CHANGED_MESSAGE,
+  baseName,
   friendlyFileError,
   isAccessError,
   joinPath,
@@ -41,23 +51,71 @@ import {
   openersFor,
   parentPath,
   previewKind,
-  sortEntries,
   validateFileName,
   type JobRef,
+  type TextPayload,
   type TrashPage,
   type UsageStats,
 } from "./types";
 import { archiveUrl, isExtractable } from "./share-links";
 import { openShareDialog, openShareLinksList } from "./share-dialogs";
+import {
+  EXPLORER_VIEWS,
+  NavHistory,
+  dropEffect,
+  fileCategory,
+  findByPrefix,
+  forgetClipboardPaths,
+  getClipboard,
+  isWithin,
+  itemCount,
+  moveFocus,
+  normalizeTypedPath,
+  onClipboardChange,
+  parseView,
+  placeName,
+  readPins,
+  readPref,
+  renameSelectionEnd,
+  rootOf,
+  serverSortKey,
+  setClipboard,
+  sortExplorer,
+  totalFileBytes,
+  typeLabel,
+  uniqueName,
+  writePins,
+  writePref,
+  type ExplorerSortKey,
+  type ExplorerView,
+} from "./explorer";
+import { fileTypeIcon } from "./explorer-icons";
+import { openProperties } from "./properties";
 
 type Section = "files" | "trash";
-type ViewMode = "list" | "grid";
-type SortKey = "name" | "size" | "modified";
+type JobOutcome = "done" | "failed" | "cancelled";
 
 const VIEW_KEY = "rast.files.view";
-const PER_PAGE_DEFAULT = 50;
+const PANE_KEY = "rast.files.pane";
+const CHECKS_KEY = "rast.files.checkboxes";
+const SORT_KEY = "rast.files.sort";
+const PER_PAGE_DEFAULT = 100;
+const PER_PAGE_CHOICES = [50, 100, 200, 500];
 /** How often an open Server folder looks again (it changes outside RAST too). */
 const SERVER_REFRESH_MS = 5000;
+/** The history entry for the recycle bin (paths always start with "/"). */
+const TRASH_PLACE = "trash:";
+/** Drag data type for items dragged between File Station windows. */
+const DRAG_TYPE = "application/x-rast-files";
+/** Image thumbnails load only for pictures up to this size. */
+const THUMB_MAX_BYTES = 12 * 1024 * 1024;
+/** How much of a text file the details pane shows. */
+const TEXT_PEEK_BYTES = 4096;
+/** Folder tree: deepest level opened automatically to show where you are. */
+const TREE_REVEAL_DEPTH = 8;
+
+/** Items being dragged from a File Station window on this page. */
+let activeDrag: { paths: string[]; from: string } | null = null;
 
 const SPECIAL_LABELS: Record<string, string> = {
   socket: "socket",
@@ -65,6 +123,13 @@ const SPECIAL_LABELS: Record<string, string> = {
   char: "device",
   block: "disk device",
   broken: "dangling link",
+};
+
+const SORT_LABELS: Record<ExplorerSortKey, string> = {
+  name: "Name",
+  modified: "Date modified",
+  type: "Type",
+  size: "Size",
 };
 
 /** A Server folders entry's link and special kind; owner and mode in its tooltip. */
@@ -75,9 +140,9 @@ function appendServerDetails(name: HTMLElement, entry: FileEntry): void {
   const lines = [entry.name, `Owner ${owner} · mode ${meta.mode}`];
   if (meta.link) lines.push(`Link to ${meta.link}`);
   name.title = lines.join("\n");
-  if (meta.link) name.appendChild(h("span", { class: "fs-entry-kind small muted" }, `→ ${meta.link}`));
+  if (meta.link) name.appendChild(h("span", { class: "fx-kind" }, `→ ${meta.link}`));
   if (meta.special) {
-    name.appendChild(h("span", { class: "badge warn fs-entry-badge" }, SPECIAL_LABELS[meta.special] ?? meta.special));
+    name.appendChild(h("span", { class: "badge warn fx-badge" }, SPECIAL_LABELS[meta.special] ?? meta.special));
   }
 }
 
@@ -101,68 +166,105 @@ interface FileQuotaEvent {
   userId?: number;
 }
 
+/** GET /api/files/search */
+interface SearchPayload {
+  items: FileEntry[];
+  page: number;
+  perPage: number;
+  total: number;
+  truncated: boolean;
+  scanned: number;
+}
+
+type TreeChildren = FileEntry[] | "loading" | "error";
+
 export class FileStation {
   private readonly ctx: AppContext;
   private readonly lc: AppLifecycle;
 
-  // Persistent DOM.
-  private readonly toolbar: HTMLElement;
-  private readonly filesGroup: HTMLElement;
-  private readonly selectionGroup: HTMLElement;
-  private readonly trashGroup: HTMLElement;
-  private readonly uploadButton: HTMLButtonElement;
-  private readonly newFolderButton: HTMLButtonElement;
-  private readonly downloadButton: HTMLButtonElement;
-  private readonly linksButton: HTMLButtonElement;
-  private readonly renameButton: HTMLButtonElement;
-  private readonly copyButton: HTMLButtonElement;
-  private readonly moveButton: HTMLButtonElement;
-  private readonly deleteButton: HTMLButtonElement;
-  private readonly restoreButton: HTMLButtonElement;
-  private readonly purgeButton: HTMLButtonElement;
-  private readonly emptyBinButton: HTMLButtonElement;
-  private readonly searchInput: HTMLInputElement;
-  private readonly listViewButton: HTMLButtonElement;
-  private readonly gridViewButton: HTMLButtonElement;
-  private readonly fileInput: HTMLInputElement;
-  private readonly rootsNav: HTMLElement;
-  private readonly trashNav: HTMLButtonElement;
-  private readonly usageHost: HTMLElement;
-  private readonly crumbs: HTMLElement;
-  private readonly statusLine: HTMLElement;
-  private readonly panel: HTMLElement;
-  private readonly selectionInfo: HTMLElement;
+  // Persistent DOM (built in the constructor's helpers).
+  private backButton!: HTMLButtonElement;
+  private forwardButton!: HTMLButtonElement;
+  private upButton!: HTMLButtonElement;
+  private refreshButton!: HTMLButtonElement;
+  private address!: HTMLElement;
+  private crumbs!: HTMLElement;
+  private addressInput!: HTMLInputElement;
+  private searchInput!: HTMLInputElement;
+  private filesCommands!: HTMLElement;
+  private trashCommands!: HTMLElement;
+  private newButton!: HTMLButtonElement;
+  private uploadButton!: HTMLButtonElement;
+  private cutButton!: HTMLButtonElement;
+  private copyButton!: HTMLButtonElement;
+  private pasteButton!: HTMLButtonElement;
+  private renameButton!: HTMLButtonElement;
+  private shareButton!: HTMLButtonElement;
+  private deleteButton!: HTMLButtonElement;
+  private sortButton!: HTMLButtonElement;
+  private viewButton!: HTMLButtonElement;
+  private moreButton!: HTMLButtonElement;
+  private paneButton!: HTMLButtonElement;
+  private restoreButton!: HTMLButtonElement;
+  private purgeButton!: HTMLButtonElement;
+  private emptyBinButton!: HTMLButtonElement;
+  private navPane!: HTMLElement;
+  private usageHost!: HTMLElement;
+  private body!: HTMLElement;
+  private panel!: HTMLElement;
+  private detailPane!: HTMLElement;
+  private statusCount!: HTMLElement;
+  private statusSelection!: HTMLElement;
+  private statusClipboard!: HTMLElement;
+  private statusJob!: HTMLElement;
+  private detailsViewButton!: HTMLButtonElement;
+  private largeViewButton!: HTMLButtonElement;
   private readonly pager: Pager;
-  private readonly detail: HTMLElement;
-  private readonly split: HTMLElement;
+  private readonly fileInput: HTMLInputElement;
   private readonly dropOverlay: HTMLElement;
+  private readonly dropTitle: HTMLElement;
   private readonly uploads: UploadManager;
   private readonly realtime: RealtimeStore;
   private readonly liveIndicator: LiveIndicator;
   private readonly notice: NoticeBar;
+  private readonly jobBar: ProgressHandle;
   private readonly syncListing: { run: () => void; cancel: () => void };
   private readonly syncUsage: { run: () => void; cancel: () => void };
+  private readonly syncTree: { run: () => void; cancel: () => void };
+  private readonly accessCheck: { run: () => void; cancel: () => void };
 
   // State.
   private section: Section = "files";
   private path = "/";
+  private readonly history: NavHistory;
   private roots: FileRoot[] = [];
   private rootsError: unknown = null;
   private listing: FileListing | null = null;
+  /** The items of the page shown: a folder's listing or search results. */
+  private items: FileEntry[] = [];
+  private search: SearchPayload | null = null;
   private loading = true;
   private loadError: unknown = null;
   private query = "";
-  private sort: SortKey = "name";
+  /** The query only filters this folder by name (opened at one item). */
+  private folderFilter = false;
+  private sortKey: ExplorerSortKey = "name";
   private order: "asc" | "desc" = "asc";
   private page = 1;
   private perPage = PER_PAGE_DEFAULT;
   private total = 0;
-  private view: ViewMode;
+  private view: ExplorerView;
+  private paneOpen: boolean;
+  private showChecks: boolean;
   private selection = new Set<string>();
   private anchorPath: string | null = null;
-  private rowEls = new Map<string, HTMLElement>();
-  private checkboxEls = new Map<string, HTMLInputElement>();
+  private focusPath: string | null = null;
+  private itemEls = new Map<string, HTMLElement>();
   private selectAllBox: HTMLInputElement | null = null;
+  private pins: string[] = [];
+  private treeOpen = new Set<string>();
+  private treeKids = new Map<string, TreeChildren>();
+  private treeDirty = new Set<string>();
   private usage: UsageStats | null = null;
   private usageError: unknown = null;
   private trashItems: TrashEntry[] = [];
@@ -172,12 +274,17 @@ export class FileStation {
   private trashRows = new Map<string, HTMLElement>();
   private listingRequest: AbortController | null = null;
   private trashRequest: AbortController | null = null;
+  private detailRequest: AbortController | null = null;
+  private detailKey = "";
   private activeJobId: string | null = null;
   private jobUpdate: JobUpdate | null = null;
-  private readonly jobBar: ProgressHandle;
   private searchTimer = 0;
-  /** An item to select once the current folder is listed. */
-  private pendingReveal: string | null = null;
+  private typeahead = "";
+  private typeaheadTimer = 0;
+  /** An item to select once the current folder is listed (and maybe rename). */
+  private pendingSelect: { path: string; rename?: boolean } | null = null;
+  private renaming: { path: string; input: HTMLInputElement } | null = null;
+  private dropHighlight: HTMLElement | null = null;
   private dragDepth = 0;
   private disposed = false;
   /** Ignore realtime echoes for a short window after our own refetch. */
@@ -186,7 +293,7 @@ export class FileStation {
   private quietTimer: number | undefined;
   /** Identity of the view the panel currently shows (scroll is kept within it). */
   private renderedViewKey = "";
-  /** Open edit dialog context: background changes touching it are deferred. */
+  /** Open edit context: background changes touching it are deferred. */
   private editContext: { paths: Set<string>; label: string } | null = null;
   private syncDeferred = false;
   /** Set when an event says the current directory disappeared. */
@@ -196,12 +303,17 @@ export class FileStation {
   private accessMessage = ACCESS_CHANGED_MESSAGE;
   private lastAccessSignature = "";
   private lastPermissionsRef: unknown = undefined;
-  private readonly accessCheck: { run: () => void; cancel: () => void };
 
   constructor(ctx: AppContext) {
     this.ctx = ctx;
     this.lc = new AppLifecycle(ctx);
-    this.view = readViewPreference();
+    this.history = new NavHistory("/");
+    this.view = parseView(readPref(VIEW_KEY));
+    this.paneOpen = readPref(PANE_KEY) !== "0";
+    const checks = readPref(CHECKS_KEY);
+    this.showChecks = checks === null ? prefersCoarsePointer() : checks === "1";
+    this.readSortPreference();
+    this.pins = readPins(this.userId());
     this.jobBar = progressBar();
     this.realtime = getRealtime(ctx.events);
     this.notice = new NoticeBar(this.lc);
@@ -215,10 +327,12 @@ export class FileStation {
       this.syncListing.run();
     }, SERVER_REFRESH_MS);
     this.syncUsage = debounceTask(() => void this.loadUsage(), 900);
+    this.syncTree = debounceTask(() => this.reloadDirtyTree(), 400);
     this.accessCheck = debounceTask(() => void this.onAccessChanged(), 200);
     this.lc.add(() => {
       this.syncListing.cancel();
       this.syncUsage.cancel();
+      this.syncTree.cancel();
       this.accessCheck.cancel();
       if (this.quietTimer !== undefined) window.clearTimeout(this.quietTimer);
       this.quietTimer = undefined;
@@ -239,82 +353,11 @@ export class FileStation {
         this.accessCheck.run();
       }),
     );
-
-    // ------------------------------------------------------------- toolbar
-    this.uploadButton = toolButton("Upload", "upload", () => this.fileInput.click(), "primary");
-    this.newFolderButton = toolButton("New folder", "folder", () => void this.newFolder());
-    this.linksButton = toolButton("Share links", "link", () => openShareLinksList(this.ctx));
-    this.downloadButton = toolButton("Download", "download", () => void this.downloadSelected());
-    this.renameButton = toolButton("Rename", "rename", () => void this.renameSelected());
-    this.copyButton = toolButton("Copy", "copy", () => void this.transferSelected("copy"));
-    this.moveButton = toolButton("Move", "move", () => void this.transferSelected("move"));
-    this.deleteButton = toolButton("Delete", "trash", () => void this.deleteSelected(), "danger");
-    this.restoreButton = toolButton("Restore", "restore", () => void this.restoreSelected());
-    this.purgeButton = toolButton("Delete forever", "trash", () => void this.purgeSelected(), "danger");
-    this.emptyBinButton = toolButton("Empty recycle bin", "trash", () => void this.emptyBin(), "danger");
-
-    this.filesGroup = h(
-      "div",
-      { class: "fs-toolbar-group" },
-      this.uploadButton,
-      this.newFolderButton,
-      this.linksButton,
-    );
-    this.selectionGroup = h(
-      "div",
-      { class: "fs-toolbar-group" },
-      this.downloadButton,
-      this.renameButton,
-      this.copyButton,
-      this.moveButton,
-      this.deleteButton,
-    );
-    this.trashGroup = h(
-      "div",
-      { class: "fs-toolbar-group" },
-      this.restoreButton,
-      this.purgeButton,
-      this.emptyBinButton,
-    );
-
-    this.searchInput = h("input", {
-      class: "input fs-search",
-      type: "search",
-      placeholder: "Search this folder…",
-      ariaLabel: "Search files in this folder",
-    });
-    this.searchInput.addEventListener("input", () => {
-      this.lc.clearTimeout(this.searchTimer);
-      this.searchTimer = this.lc.setTimeout(() => {
-        this.query = this.searchInput.value.trim();
-        this.page = 1;
-        this.selection.clear();
-        void this.loadListing();
-      }, 350);
-    });
-    this.searchInput.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter") return;
-      event.preventDefault();
-      this.lc.clearTimeout(this.searchTimer);
-      this.query = this.searchInput.value.trim();
-      this.page = 1;
-      this.selection.clear();
-      void this.loadListing();
-    });
-
-    this.listViewButton = viewButton("list", "List view", () => this.setView("list"));
-    this.gridViewButton = viewButton("grid", "Grid view", () => this.setView("grid"));
-
-    this.toolbar = h(
-      "div",
-      { class: "app-toolbar fs-toolbar", role: "toolbar", ariaLabel: "File actions" },
-      this.filesGroup,
-      this.selectionGroup,
-      this.trashGroup,
-      h("div", { class: "app-toolbar-spacer" }),
-      this.searchInput,
-      this.listViewButton,
-      this.gridViewButton,
+    this.lc.add(
+      onClipboardChange(() => {
+        if (this.disposed) return;
+        this.updateSelectionUi();
+      }),
     );
 
     this.fileInput = h("input", { type: "file", multiple: true, class: "hidden", tabIndex: -1 });
@@ -324,32 +367,6 @@ export class FileStation {
       this.fileInput.value = "";
     });
 
-    // ------------------------------------------------------------ sidebar
-    this.rootsNav = h("div", { class: "nav-list", role: "navigation", ariaLabel: "File locations" });
-    this.trashNav = h(
-      "button",
-      { class: "nav-item fs-trash-nav", type: "button" },
-      iconSvg("trash", 16),
-      h("span", {}, "Recycle bin"),
-    );
-    this.trashNav.addEventListener("click", () => void this.showSection("trash"));
-    this.usageHost = h("div", { class: "fs-usage" });
-    const sidebar = h(
-      "aside",
-      { class: "app-sidebar fs-sidebar", ariaLabel: "Locations" },
-      h("div", { class: "fs-sidebar-title" }, "Locations"),
-      this.rootsNav,
-      h("div", { class: "menu-sep" }),
-      this.trashNav,
-      h("div", { class: "menu-sep" }),
-      this.usageHost,
-    );
-
-    // --------------------------------------------------------------- main
-    this.crumbs = h("div", { class: "fs-crumb-list", role: "navigation", ariaLabel: "Breadcrumbs" });
-    this.statusLine = h("div", { class: "fs-status-line" });
-    this.panel = h("div", { class: "fs-panel", role: "region", ariaLabel: "Files" });
-    this.selectionInfo = h("div", { class: "fs-selection-info small muted" });
     this.pager = new Pager({
       onChange: (page, perPage) => {
         if (this.section === "trash") {
@@ -363,33 +380,26 @@ export class FileStation {
           void this.loadListing();
         }
       },
+      perPageOptions: PER_PAGE_CHOICES,
       label: "File pages",
     });
-    const main = h(
-      "main",
-      { class: "app-main fs-main" },
-      h(
-        "div",
-        { class: "fs-crumbs" },
-        this.crumbs,
-        h("div", { class: "fs-crumbs-spacer" }),
-        this.liveIndicator.el,
-        this.statusLine,
-      ),
-      this.panel,
-      h("div", { class: "fs-footer" }, this.selectionInfo, this.pager.el),
-    );
 
-    this.detail = h("aside", { class: "fs-detail", ariaLabel: "Details" });
+    const addressBar = this.buildAddressBar();
+    const commandBar = this.buildCommandBar();
+    this.navPane = h("nav", { class: "fx-navpane", ariaLabel: "Navigation pane" });
+    this.usageHost = h("div", { class: "fx-usage" });
+    this.panel = h("div", { class: "fx-panel", role: "region", ariaLabel: "Files", tabIndex: -1 });
+    this.detailPane = h("aside", { class: "fx-detailpane", ariaLabel: "Details pane" });
+    this.body = h("div", { class: "fx-body" }, this.navPane, this.panel, this.detailPane);
+    const statusBar = this.buildStatusBar();
 
-    this.split = h("div", { class: "app-split fs-split" }, sidebar, main, this.detail);
-
+    this.dropTitle = h("div", { class: "fs-drop-title" }, "Drop files to upload");
     this.dropOverlay = h(
       "div",
-      { class: "fs-drop-overlay hidden" },
+      { class: "fs-drop-overlay fx-drop-overlay hidden" },
       iconSvg("upload", 34),
-      h("div", { class: "fs-drop-title" }, "Drop files to upload"),
-      h("div", { class: "small muted" }, "They will be uploaded to the current folder."),
+      this.dropTitle,
+      h("div", { class: "small muted" }, "Drop on a folder to upload into it."),
     );
 
     this.uploads = new UploadManager(this.ctx, this.lc, {
@@ -397,77 +407,291 @@ export class FileStation {
       onUploaded: () => {
         /* refresh once the queue drains to keep requests bounded */
       },
-      onDrained: () => void this.refresh(),
+      onDrained: () => this.refresh(),
       maxUploadBytes: () => this.ctx.store.get().maxUploadBytes,
     });
 
-    ctx.root.classList.add("fs-app");
-    ctx.root.append(this.toolbar, this.notice.el, this.split, this.dropOverlay, this.uploads.el, this.fileInput);
+    ctx.root.classList.add("fs-app", "fx-app");
+    ctx.root.append(
+      addressBar,
+      commandBar,
+      this.notice.el,
+      this.body,
+      statusBar,
+      this.dropOverlay,
+      this.uploads.el,
+      this.fileInput,
+    );
     this.registerInteractions();
     this.subscribeRealtime();
-    this.setView(this.view, false);
+    this.applyLayoutState();
     this.renderChrome();
+  }
+
+  // ------------------------------------------------------------ chrome
+
+  private buildAddressBar(): HTMLElement {
+    this.backButton = navButton("arrowLeft", "Back (Alt+Left Arrow)", () => void this.goBack());
+    this.forwardButton = navButton("arrowRight", "Forward (Alt+Right Arrow)", () => void this.goForward());
+    this.upButton = navButton("arrowUp", "Up to the parent folder (Alt+Up Arrow)", () => void this.goUp());
+    this.refreshButton = navButton("refresh", "Refresh (F5)", () => this.refresh());
+    this.backButton.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      this.showHistoryMenu("back", this.backButton);
+    });
+    this.forwardButton.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      this.showHistoryMenu("forward", this.forwardButton);
+    });
+
+    this.crumbs = h("div", { class: "fx-crumbs", role: "navigation", ariaLabel: "Address" });
+    this.addressInput = h("input", {
+      class: "fx-address-input",
+      type: "text",
+      ariaLabel: "Address",
+      spellcheck: false,
+      autocomplete: "off",
+    });
+    this.address = h("div", { class: "fx-address", title: "Type a path (Ctrl+L)" }, this.crumbs, this.addressInput);
+    this.address.addEventListener("click", (event) => {
+      if (event.target instanceof Element && event.target.closest("button, input")) return;
+      this.editAddress();
+    });
+    this.addressInput.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void this.commitAddress();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        this.stopEditingAddress(true);
+      }
+    });
+    this.addressInput.addEventListener("blur", () => this.stopEditingAddress(false));
+
+    this.searchInput = h("input", {
+      class: "fx-search",
+      type: "search",
+      placeholder: "Search",
+      ariaLabel: "Search",
+      spellcheck: false,
+    });
+    this.searchInput.addEventListener("input", () => {
+      this.lc.clearTimeout(this.searchTimer);
+      this.searchTimer = this.lc.setTimeout(() => this.applySearch(this.searchInput.value), 400);
+    });
+    this.searchInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        this.lc.clearTimeout(this.searchTimer);
+        this.applySearch(this.searchInput.value);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.lc.clearTimeout(this.searchTimer);
+        if (this.searchInput.value) {
+          this.searchInput.value = "";
+          this.applySearch("");
+        }
+        this.panel.focus({ preventScroll: true });
+      }
+    });
+    const searchBox = h("label", { class: "fx-search-box" }, iconSvg("search", 14), this.searchInput);
+
+    return h(
+      "div",
+      { class: "fx-addressbar" },
+      this.backButton,
+      this.forwardButton,
+      this.upButton,
+      this.refreshButton,
+      this.address,
+      searchBox,
+    );
+  }
+
+  private buildCommandBar(): HTMLElement {
+    this.newButton = commandButton("New", "newItem", "Create a folder or upload files", () => this.showNewMenu(), {
+      label: true,
+      caret: true,
+      primary: true,
+    });
+    this.uploadButton = commandButton("Upload", "upload", "Upload files to this folder", () => this.fileInput.click(), {
+      label: true,
+    });
+    this.cutButton = commandButton("Cut", "cut", "Cut (Ctrl+X)", () => this.clipSelection("cut"));
+    this.copyButton = commandButton("Copy", "copy", "Copy (Ctrl+C)", () => this.clipSelection("copy"));
+    this.pasteButton = commandButton("Paste", "paste", "Paste (Ctrl+V)", () => void this.paste());
+    this.renameButton = commandButton("Rename", "rename", "Rename (F2)", () => this.renameSelected());
+    this.shareButton = commandButton("Share", "link", "Share a link", () => this.shareSelected());
+    this.deleteButton = commandButton("Delete", "trash", "Delete (Delete)", () => void this.deleteSelected(), {
+      danger: true,
+    });
+    this.sortButton = commandButton("Sort", "sortBy", "Sort items", () => this.showSortMenu(this.sortButton), {
+      label: true,
+      caret: true,
+    });
+    this.viewButton = commandButton("View", "view", "Change the view", () => this.showViewMenu(this.viewButton), {
+      label: true,
+      caret: true,
+    });
+    this.moreButton = commandButton("See more", "more", "See more", () => this.showMoreMenu());
+    this.paneButton = commandButton("Details", "pane", "Details pane (Alt+P)", () => this.togglePane(), {
+      label: true,
+    });
+
+    this.filesCommands = h(
+      "div",
+      { class: "fx-cmd-group" },
+      this.newButton,
+      this.uploadButton,
+      h("span", { class: "fx-cmd-sep", ariaHidden: true }),
+      this.cutButton,
+      this.copyButton,
+      this.pasteButton,
+      this.renameButton,
+      this.shareButton,
+      this.deleteButton,
+      h("span", { class: "fx-cmd-sep", ariaHidden: true }),
+      this.sortButton,
+      this.viewButton,
+      this.moreButton,
+    );
+
+    this.restoreButton = commandButton(
+      "Restore",
+      "restore",
+      "Restore the selected items",
+      () => void this.restoreSelected(),
+      { label: true },
+    );
+    this.purgeButton = commandButton(
+      "Delete forever",
+      "trash",
+      "Delete the selected items for good",
+      () => void this.purgeSelected(),
+      { label: true, danger: true },
+    );
+    this.emptyBinButton = commandButton(
+      "Empty recycle bin",
+      "trash",
+      "Empty the recycle bin",
+      () => void this.emptyBin(),
+      { label: true, danger: true },
+    );
+    this.trashCommands = h("div", { class: "fx-cmd-group" }, this.restoreButton, this.purgeButton, this.emptyBinButton);
+
+    return h(
+      "div",
+      { class: "fx-cmdbar", role: "toolbar", ariaLabel: "Commands" },
+      this.filesCommands,
+      this.trashCommands,
+      h("div", { class: "fx-cmd-spacer" }),
+      this.paneButton,
+    );
+  }
+
+  private buildStatusBar(): HTMLElement {
+    this.statusCount = h("span", { class: "fx-status-count" });
+    this.statusSelection = h("span", { class: "fx-status-count" });
+    this.statusClipboard = h("span", { class: "fx-status-count fx-status-clip" });
+    this.statusJob = h("span", { class: "fx-status-job" });
+    this.detailsViewButton = h("button", {
+      class: "fx-viewbtn",
+      type: "button",
+      title: "Details (Ctrl+Shift+6)",
+      ariaLabel: "Details view",
+    });
+    this.detailsViewButton.appendChild(iconSvg("details", 15));
+    this.detailsViewButton.addEventListener("click", () => this.setView("details"));
+    this.largeViewButton = h("button", {
+      class: "fx-viewbtn",
+      type: "button",
+      title: "Large icons (Ctrl+Shift+2)",
+      ariaLabel: "Large icons view",
+    });
+    this.largeViewButton.appendChild(iconSvg("largeIcons", 15));
+    this.largeViewButton.addEventListener("click", () => this.setView("large"));
+    return h(
+      "div",
+      { class: "fx-statusbar", role: "status" },
+      this.statusCount,
+      this.statusSelection,
+      this.statusClipboard,
+      this.statusJob,
+      h("div", { class: "fx-status-spacer" }),
+      this.liveIndicator.el,
+      this.pager.el,
+      h("div", { class: "fx-status-views" }, this.detailsViewButton, this.largeViewButton),
+    );
   }
 
   async start(): Promise<void> {
     // A reopened window (reload, another device) shows the folder it showed.
     const saved = (this.ctx.params ?? {}) as { path?: unknown; section?: unknown };
-    if (typeof saved.path === "string" && saved.path.startsWith("/") && saved.path.length <= 2048) {
-      this.path = saved.path;
-    }
+    if (isSafePath(saved.path)) this.path = saved.path;
     // Opened at one item (the start menu's search): its folder, filtered to it.
     const reveal = revealPlace(saved);
     if (reveal) {
       this.path = reveal.folder;
       this.query = reveal.name;
+      this.folderFilter = true;
       this.searchInput.value = reveal.name;
-      this.pendingReveal = reveal.path;
+      this.pendingSelect = { path: reveal.path };
       this.savePlace();
     }
-    this.ctx.setTitle(this.path === "/" ? "File Station" : `File Station — ${this.path}`);
+    this.history.replace(saved.section === "trash" ? TRASH_PLACE : this.path);
+    this.setWindowTitle();
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
       const place = (params ?? {}) as { path?: unknown; section?: unknown };
       if (place.section === "trash") {
         void this.showSection("trash");
-      } else if (typeof place.path === "string" && place.path.startsWith("/") && place.path.length <= 2048) {
+      } else if (isSafePath(place.path)) {
         if (this.section !== "files" || place.path !== this.path) void this.navigate(place.path);
       }
     });
     // Opened again while open, e.g. at a file the start menu found.
     this.ctx.onReopen((params) => {
-      const reveal = revealPlace(params);
-      if (reveal) {
-        void this.navigate(reveal.folder, reveal);
+      const found = revealPlace(params);
+      if (found) {
+        void this.navigate(found.folder, found);
         return;
       }
       const place = (params ?? {}) as { path?: unknown };
-      if (typeof place.path === "string" && place.path.startsWith("/") && place.path.length <= 2048) {
+      if (isSafePath(place.path)) {
         if (this.section !== "files" || place.path !== this.path) void this.navigate(place.path);
       }
     });
     // Dialogs that were open (a reload, another device) open again.
     const folderParam = (params: unknown, key: string): string | null => {
       const value = ((params ?? {}) as Record<string, unknown>)[key];
-      return typeof value === "string" && value.startsWith("/") && value.length <= 2048 ? value : null;
+      return isSafePath(value) ? value : null;
     };
     this.ctx.onDialog("new-folder", (params) => {
       const folder = folderParam(params, "folder");
-      if (folder) void this.newFolder(folder);
+      if (folder) void this.newFolderDialog(folder);
     });
     // Confirmations open again only for what still exists.
     const stringList = (params: unknown, key: string): string[] | null => {
       const value = ((params ?? {}) as Record<string, unknown>)[key];
-      return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string") ? (value as string[]) : null;
+      return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string")
+        ? (value as string[])
+        : null;
     };
     this.ctx.onDialog("trash-items", (params) => {
       const paths = stringList(params, "paths");
       if (!paths) return;
-      void Promise.all(paths.map((path) => this.ctx.api.get("/api/files/stat", { path }).then(() => true, () => false))).then(
-        (found) => {
-          if (found.every(Boolean)) void this.trashPaths(paths);
-        },
-      );
+      void Promise.all(
+        paths.map((path) =>
+          this.ctx.api.get("/api/files/stat", { path }).then(
+            () => true,
+            () => false,
+          ),
+        ),
+      ).then((found) => {
+        if (found.every(Boolean)) void this.trashPaths(paths);
+      });
     });
     this.ctx.onDialog("purge-items", (params) => {
       const ids = stringList(params, "ids");
@@ -481,28 +705,32 @@ export class FileStation {
     });
     this.renderUsage();
     if (saved.section === "trash") {
-      await Promise.all([this.loadRoots(), this.loadUsage(), this.showSection("trash")]);
+      await Promise.all([this.loadRoots(), this.loadUsage(), this.showSection("trash", false)]);
       return;
     }
     await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage()]);
-    this.selectPendingReveal();
-  }
-
-  /** Select the item File Station was opened at, once its folder is listed. */
-  private selectPendingReveal(): void {
-    const path = this.pendingReveal;
-    this.pendingReveal = null;
-    if (!path || this.disposed || this.section !== "files") return;
-    const entry = listingItems(this.listing).find((candidate) => candidate.path === path);
-    if (!entry) return;
-    this.selectSingle(entry);
-    this.updateSelectionUi();
-    this.rowEls.get(path)?.scrollIntoView({ block: "nearest" });
+    this.revealInTree(this.path);
   }
 
   /** Where File Station is, saved with its window. */
   private savePlace(): void {
     this.ctx.saveState(this.section === "trash" ? { section: "trash" } : { path: this.path });
+  }
+
+  private setWindowTitle(): void {
+    if (this.section === "trash") this.ctx.setTitle("File Station — Recycle bin");
+    else this.ctx.setTitle(this.path === "/" ? "File Station" : `File Station — ${this.path}`);
+  }
+
+  private userId(): number | undefined {
+    return this.ctx.store.get().user?.id;
+  }
+
+  private readSortPreference(): void {
+    const stored = readPref(SORT_KEY) ?? "";
+    const [key, order] = stored.split(":");
+    if (key === "name" || key === "size" || key === "modified" || key === "type") this.sortKey = key;
+    if (order === "asc" || order === "desc") this.order = order;
   }
 
   // ------------------------------------------------------------- lifecycle
@@ -515,62 +743,115 @@ export class FileStation {
       document.removeEventListener("keydown", keyHandler);
       this.listingRequest?.abort();
       this.trashRequest?.abort();
+      this.detailRequest?.abort();
     });
 
-    this.ctx.root.addEventListener("dragenter", (event) => {
-      if (this.section !== "files" || !hasFileDrag(event)) return;
+    // Mouse back/forward buttons, like Explorer (and not the browser's).
+    const mouseNav = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
       event.preventDefault();
-      this.dragDepth += 1;
-      this.dropOverlay.classList.remove("hidden");
+      if (event.type !== "mouseup") return;
+      if (event.button === 3) void this.goBack();
+      else void this.goForward();
+    };
+    this.ctx.root.addEventListener("mousedown", mouseNav);
+    this.ctx.root.addEventListener("mouseup", mouseNav);
+
+    // ---------------------------------------------------------- the panel
+    this.panel.addEventListener("click", (event) => {
+      if (this.section !== "files") return;
+      if (event.target instanceof Element && event.target.closest(".fx-rename")) return;
+      const entry = this.entryAt(event.target);
+      if (!entry) return;
+      if (event.target instanceof Element && event.target.closest(".fx-check")) {
+        if (this.selection.has(entry.path)) this.selection.delete(entry.path);
+        else this.selection.add(entry.path);
+        this.anchorPath = entry.path;
+        this.focusPath = entry.path;
+        this.updateSelectionUi();
+        return;
+      }
+      this.selectEntry(entry, event);
+    });
+    this.panel.addEventListener("dblclick", (event) => {
+      if (this.section !== "files") return;
+      if (event.target instanceof Element && event.target.closest(".fx-check, .fx-rename")) return;
+      const entry = this.entryAt(event.target);
+      if (entry) this.openEntry(entry);
+    });
+    this.panel.addEventListener("contextmenu", (event) => {
+      if (this.section !== "files" || this.renaming) return;
+      if (event.target instanceof Element && event.target.closest("thead, .fx-rename")) return;
+      event.preventDefault();
+      const entry = this.entryAt(event.target);
+      if (entry) {
+        if (!this.selection.has(entry.path)) this.selectSingle(entry);
+        this.focusPath = entry.path;
+        this.updateSelectionUi();
+        this.showItemMenu(entry, event.clientX, event.clientY);
+      } else {
+        if (this.selection.size > 0) this.clearSelection();
+        this.showBackgroundMenu(event.clientX, event.clientY);
+      }
+    });
+    this.panel.addEventListener("pointerdown", (event) => {
+      if (this.section !== "files" || event.button !== 0 || event.pointerType === "touch") return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest(".fx-item, thead, button, input, a, .fx-empty, .fs-access-state")) return;
+      this.startMarquee(event);
+    });
+    this.panel.addEventListener("dragstart", (event) => this.onItemDragStart(event));
+    this.panel.addEventListener("dragend", () => this.endItemDrag());
+
+    // --------------------------------------------------- drops everywhere
+    this.ctx.root.addEventListener("dragenter", (event) => {
+      if (this.section !== "files") return;
+      if (!activeDrag && hasDragType(event, "Files")) {
+        event.preventDefault();
+        this.dragDepth += 1;
+        this.dropOverlay.classList.remove("hidden");
+      }
+      this.onDragOver(event);
     });
     this.ctx.root.addEventListener("dragover", (event) => {
-      if (this.section !== "files" || !hasFileDrag(event)) return;
-      event.preventDefault();
-      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      if (this.section !== "files") return;
+      this.onDragOver(event);
     });
     this.ctx.root.addEventListener("dragleave", (event) => {
-      if (this.section !== "files" || !hasFileDrag(event)) return;
-      this.dragDepth = Math.max(0, this.dragDepth - 1);
-      if (this.dragDepth === 0) this.dropOverlay.classList.add("hidden");
+      if (this.section !== "files") return;
+      if (!activeDrag && hasDragType(event, "Files")) {
+        this.dragDepth = Math.max(0, this.dragDepth - 1);
+        if (this.dragDepth === 0) {
+          this.dropOverlay.classList.add("hidden");
+          this.setDropHighlight(null);
+        }
+      } else if (!(event.relatedTarget instanceof Node) || !this.ctx.root.contains(event.relatedTarget)) {
+        this.setDropHighlight(null);
+      }
     });
-    this.ctx.root.addEventListener("drop", (event) => {
-      if (this.section !== "files" || !hasFileDrag(event)) return;
-      event.preventDefault();
-      this.dragDepth = 0;
-      this.dropOverlay.classList.add("hidden");
-      const files = event.dataTransfer?.files;
-      if (files && files.length > 0) this.uploads.enqueue(files, this.path);
-    });
-    // Clicking blank space clears the selection.
-    this.panel.addEventListener("pointerdown", (event) => {
-      if (event.target instanceof HTMLElement && event.target.closest(".fs-table, .fs-grid")) return;
-      if (this.selection.size > 0) this.clearSelection();
-    });
+    this.ctx.root.addEventListener("drop", (event) => this.onDrop(event));
   }
 
   // -------------------------------------------------------------- realtime
 
   private subscribeRealtime(): void {
-    this.lc.add(
-      this.realtime.on<FileChangedEvent>("file.changed", (data) => this.onFileChanged(data)),
-    );
-    this.lc.add(
-      this.realtime.on<FileQuotaEvent>("file.quota", (data) => this.onFileQuota(data)),
-    );
-    this.lc.add(
-      this.realtime.on("files.resync", (data) => {
-        const reason = (data as { reason?: string } | null)?.reason;
-        this.onFilesResync(typeof reason === "string" ? reason : "server");
-      }),
-    );
+    this.lc.add(this.realtime.on<FileChangedEvent>("file.changed", (data) => this.onFileChanged(data)));
+    this.lc.add(this.realtime.on<FileQuotaEvent>("file.quota", (data) => this.onFileQuota(data)));
+    this.lc.add(this.realtime.on("files.resync", () => this.onFilesResync()));
     // Group/user policy changes: revalidate roots + the open directory.
     this.lc.add(this.realtime.on("access.changed", () => this.accessCheck.run()));
     // Reconnect, sequence gap, tab wake or sign-in refresh.
-    this.lc.add(this.realtime.onResync((reason) => this.onFilesResync(reason)));
+    this.lc.add(this.realtime.onResync(() => this.onFilesResync()));
   }
 
   private onFileChanged(data: FileChangedEvent | null): void {
     if (this.disposed || !data || typeof data !== "object") return;
+    const changedPath = typeof data.path === "string" ? data.path : "";
+    const parents = Array.isArray(data.paths)
+      ? data.paths.filter((candidate): candidate is string => typeof candidate === "string")
+      : [];
+    this.noteTreeChange([changedPath, ...parents]);
     if (this.isQuiet()) {
       // Usually the echo of our own change, but another account may have
       // changed the same folder meanwhile: reconcile once the window ends
@@ -578,18 +859,16 @@ export class FileStation {
       this.deferUntilQuietEnds();
       return;
     }
-    const changedPath = typeof data.path === "string" ? data.path : "";
-    const parents = Array.isArray(data.paths)
-      ? data.paths.filter((candidate): candidate is string => typeof candidate === "string")
-      : [];
     const op = typeof data.op === "string" ? data.op : "";
 
     if (this.editContext && this.touchesEditContext(changedPath, parents)) {
       this.syncDeferred = true;
-      this.notice.show(
-        `A background change affected ${quotedPath(changedPath || parents[0] || this.path)} while the ${this.editContext.label} dialog is open. Review before applying.`,
-        { kind: "warning", timeoutMs: 0 },
-      );
+      if (!this.renaming) {
+        this.notice.show(
+          `A background change affected ${quotedPath(changedPath || parents[0] || this.path)} while the ${this.editContext.label} dialog is open. Review before applying.`,
+          { kind: "warning", timeoutMs: 0 },
+        );
+      }
       return;
     }
 
@@ -602,7 +881,10 @@ export class FileStation {
     if (changedPath === this.path && (op === "delete" || op === "rename" || op === "move")) {
       this.checkMissingCurrent = true;
     }
-    if (this.pathRelevant(changedPath, parents)) this.requestListingSync();
+    // Search results span subfolders: any change below the searched folder counts.
+    if (this.pathRelevant(changedPath, parents) || (this.search !== null && isWithin(changedPath, this.path))) {
+      this.requestListingSync();
+    }
     this.scheduleUsageSync();
   }
 
@@ -622,11 +904,15 @@ export class FileStation {
     this.scheduleUsageSync();
   }
 
-  private onFilesResync(_reason: string): void {
+  private onFilesResync(): void {
     if (this.disposed) return;
+    for (const path of [...this.treeKids.keys()]) {
+      if (this.treeOpen.has(path)) this.treeDirty.add(path);
+      else this.treeKids.delete(path);
+    }
+    this.syncTree.run();
     void this.onAccessChanged();
   }
-
 
   /** Access/groups changed (or the tab resynced): revalidate roots + current view. */
   private async onAccessChanged(): Promise<void> {
@@ -658,7 +944,7 @@ export class FileStation {
     }, wait);
   }
 
-  /** Debounced 250 ms; defers while quiet, skips while an edit dialog is open. */
+  /** Debounced 250 ms; defers while quiet, skips while an edit is open. */
   private runBackgroundSync(): void {
     if (this.disposed) return;
     if (this.isQuiet()) {
@@ -705,11 +991,15 @@ export class FileStation {
     try {
       return await run();
     } finally {
-      this.editContext = null;
-      if (this.syncDeferred) {
-        this.syncDeferred = false;
-        this.syncListing.run();
-      }
+      this.endEditContext();
+    }
+  }
+
+  private endEditContext(): void {
+    this.editContext = null;
+    if (this.syncDeferred) {
+      this.syncDeferred = false;
+      this.syncListing.run();
     }
   }
 
@@ -722,50 +1012,231 @@ export class FileStation {
     this.quietUntil = Date.now() + 1200;
   }
 
+  // -------------------------------------------------------------- keyboard
+
   private onKeyDown(event: KeyboardEvent): void {
     if (this.disposed) return;
     if (!this.windowFocused()) return;
     if (dialogOpen(this.ctx.root)) return;
-    const target = event.target;
-    if (target instanceof HTMLElement && target.closest("input, textarea, select, [contenteditable='true']")) return;
+    const ctrl = event.ctrlKey || event.metaKey;
+    const key = event.key;
+    const lower = key.length === 1 ? key.toLowerCase() : key;
 
-    if (event.key === "F5") {
+    // Shortcuts that work even while typing in File Station's own boxes.
+    if ((ctrl && !event.shiftKey && lower === "l") || (event.altKey && lower === "d") || key === "F4") {
+      if (this.section !== "files") return;
+      event.preventDefault();
+      this.editAddress();
+      return;
+    }
+    if (key === "F3" || (ctrl && !event.shiftKey && (lower === "f" || lower === "e"))) {
+      event.preventDefault();
+      this.searchInput.focus();
+      this.searchInput.select();
+      return;
+    }
+    if (key === "F5") {
       event.preventDefault();
       this.refresh();
       return;
     }
-    if (event.key === "F2" && this.section === "files") {
-      event.preventDefault();
-      if (this.selection.size === 1) void this.renameSelected();
+
+    const target = event.target;
+    if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
+
+    if (event.altKey && !ctrl) {
+      if (key === "ArrowLeft") {
+        event.preventDefault();
+        void this.goBack();
+      } else if (key === "ArrowRight") {
+        event.preventDefault();
+        void this.goForward();
+      } else if (key === "ArrowUp") {
+        event.preventDefault();
+        void this.goUp();
+      } else if (lower === "p") {
+        event.preventDefault();
+        this.togglePane();
+      } else if (key === "Enter" && this.section === "files") {
+        event.preventDefault();
+        this.showProperties();
+      }
       return;
     }
-    if (event.key === "Delete") {
-      if (this.section === "trash") {
-        if (this.trashSelection.size > 0) void this.purgeSelected();
-      } else if (this.selection.size > 0) {
+    if (key === "Backspace") {
+      event.preventDefault();
+      void this.goBack();
+      return;
+    }
+    if (ctrl && event.shiftKey) {
+      const views: Record<string, ExplorerView> = { "2": "large", "3": "medium", "5": "list", "6": "details" };
+      const digit = event.code.startsWith("Digit") ? event.code.slice(5) : key;
+      const view = views[digit];
+      if (view && this.section === "files") {
+        event.preventDefault();
+        this.setView(view);
+        return;
+      }
+      if (lower === "n" && this.section === "files") {
+        event.preventDefault();
+        void this.createFolderHere();
+        return;
+      }
+    }
+
+    if (this.section === "trash") {
+      if (key === "Delete" && this.trashSelection.size > 0) {
+        event.preventDefault();
+        void this.purgeSelected();
+      } else if (ctrl && lower === "a") {
+        event.preventDefault();
+        for (const item of this.trashItems) this.trashSelection.add(item.id);
+        this.renderPanel();
+        this.updateSelectionUi();
+      } else if (key === "Escape" && this.trashSelection.size > 0) {
+        this.trashSelection.clear();
+        this.renderPanel();
+        this.updateSelectionUi();
+      }
+      return;
+    }
+
+    if (key === "F2") {
+      event.preventDefault();
+      this.renameSelected();
+      return;
+    }
+    if (key === "Delete") {
+      if (this.selection.size > 0) {
         event.preventDefault();
         void this.deleteSelected();
       }
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && (event.key === "a" || event.key === "A")) {
-      if (this.section !== "files") return;
-      event.preventDefault();
-      this.selectAllOnPage();
+    if (ctrl && !event.shiftKey && !event.altKey) {
+      if (lower === "a") {
+        event.preventDefault();
+        this.selectAll();
+        return;
+      }
+      if (lower === "c" || lower === "x") {
+        if (this.selection.size === 0) return;
+        event.preventDefault();
+        this.clipSelection(lower === "c" ? "copy" : "cut");
+        return;
+      }
+      if (lower === "v") {
+        if (!getClipboard()) return;
+        event.preventDefault();
+        void this.paste();
+        return;
+      }
+      if (key === " ") {
+        event.preventDefault();
+        const entry = this.focusedEntry();
+        if (entry) {
+          if (this.selection.has(entry.path)) this.selection.delete(entry.path);
+          else this.selection.add(entry.path);
+          this.anchorPath = entry.path;
+          this.updateSelectionUi();
+        }
+        return;
+      }
+    }
+    if (key === "Escape") {
+      if (this.selection.size > 0) this.clearSelection();
       return;
     }
-    if (event.key === "Escape") {
-      if (this.selection.size > 0) this.clearSelection();
-      else if (this.trashSelection.size > 0) {
-        this.trashSelection.clear();
-        this.updateSelectionUi();
+    if (key === "Enter") {
+      const entry = this.focusedEntry() ?? this.selectedEntries()[0];
+      if (entry) {
+        event.preventDefault();
+        this.openEntry(entry);
       }
+      return;
+    }
+    if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End", "PageDown", "PageUp"].includes(key)) {
+      event.preventDefault();
+      this.moveKeyboardFocus(key, event.shiftKey, ctrl);
+      return;
+    }
+    if (key.length === 1 && !ctrl && key !== " ") {
+      this.typeAhead(key);
     }
   }
 
   private windowFocused(): boolean {
     const win = this.ctx.root.closest(".window");
     return win ? win.classList.contains("is-focused") : true;
+  }
+
+  private moveKeyboardFocus(key: string, shift: boolean, ctrl: boolean): void {
+    const entries = this.entries();
+    if (entries.length === 0) return;
+    const index = this.focusPath ? entries.findIndex((entry) => entry.path === this.focusPath) : -1;
+    const next = moveFocus(index, entries.length, key, this.columnsPerRow(), this.rowsPerPage());
+    const entry = entries[next];
+    if (!entry) return;
+    this.focusPath = entry.path;
+    if (shift) {
+      if (!this.anchorPath) this.anchorPath = entries[Math.max(0, index)]?.path ?? entry.path;
+      this.selection = new Set();
+      this.rangeSelect(entry);
+    } else if (!ctrl) {
+      this.selectSingle(entry);
+    }
+    this.updateSelectionUi();
+    const el = this.itemEls.get(entry.path);
+    el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    el?.focus({ preventScroll: true });
+  }
+
+  /** How many items one row holds in the current view. */
+  private columnsPerRow(): number {
+    if (this.view === "details" || this.view === "list") return 1;
+    const items = this.panel.querySelectorAll<HTMLElement>(".fx-item");
+    const first = items[0];
+    if (!first) return 1;
+    let count = 0;
+    for (const el of items) {
+      if (el.offsetTop !== first.offsetTop) break;
+      count += 1;
+    }
+    return Math.max(1, count);
+  }
+
+  private rowsPerPage(): number {
+    const first = this.panel.querySelector<HTMLElement>(".fx-item");
+    const height = first?.offsetHeight ?? 0;
+    if (height <= 0) return 10;
+    return Math.max(1, Math.floor(this.panel.clientHeight / height) - 1);
+  }
+
+  private typeAhead(char: string): void {
+    this.lc.clearTimeout(this.typeaheadTimer);
+    this.typeahead += char;
+    this.typeaheadTimer = this.lc.setTimeout(() => {
+      this.typeahead = "";
+    }, 900);
+    const entries = this.entries();
+    const from = this.focusPath ? entries.findIndex((entry) => entry.path === this.focusPath) : -1;
+    // "aaa" cycles through names starting with "a", like Explorer.
+    const first = this.typeahead[0] ?? char;
+    const repeated = [...this.typeahead].every((c) => c === first);
+    const prefix = repeated ? char : this.typeahead;
+    const index = findByPrefix(
+      entries.map((entry) => entry.name),
+      prefix,
+      from,
+    );
+    const entry = entries[index];
+    if (!entry) return;
+    this.focusPath = entry.path;
+    this.selectSingle(entry);
+    this.updateSelectionUi();
+    const el = this.itemEls.get(entry.path);
+    el?.scrollIntoView({ block: "nearest" });
+    el?.focus({ preventScroll: true });
   }
 
   // --------------------------------------------------------------- loading
@@ -790,13 +1261,19 @@ export class FileStation {
         this.notice.show(ACCESS_CHANGED_MESSAGE, { kind: "warning" });
       }
     }
-    this.renderRoots();
     this.renderChrome();
   }
 
-  private async loadListing(options: { preserveScroll?: boolean; silent?: boolean; accessCheck?: boolean } = {}): Promise<void> {
+  /** Search looks through subfolders, except in Server folders (filter by name). */
+  private searching(): boolean {
+    return this.query.length > 0 && !this.folderFilter && !this.inServer(this.path);
+  }
+
+  private async loadListing(
+    options: { preserveScroll?: boolean; silent?: boolean; accessCheck?: boolean } = {},
+  ): Promise<void> {
     if (this.disposed || this.section !== "files") return;
-    const previousScroll = options.preserveScroll ? this.captureScroll() : null;
+    const previousScroll = options.preserveScroll ? this.panel.scrollTop : null;
     this.listingRequest?.abort();
     const request = this.lc.trackController(new AbortController());
     this.listingRequest = request;
@@ -807,31 +1284,49 @@ export class FileStation {
     let missingFolder: string | null = null;
     let accessLostPath: string | null = null;
     try {
-      const listing = await this.ctx.api.get<FileListing>(
-        "/api/files",
-        {
-          path: this.path,
-          page: this.page,
-          perPage: this.perPage,
-          sort: this.sort,
-          order: this.order,
-          q: this.query || undefined,
-        },
-        { signal: request.signal },
-      );
-      if (request.signal.aborted || this.disposed) return;
-      this.listing = listing;
+      let items: FileEntry[];
+      if (this.searching()) {
+        const result = await this.ctx.api.get<SearchPayload>(
+          "/api/files/search",
+          { q: this.query, path: this.path, page: this.page, perPage: this.perPage },
+          { signal: request.signal },
+        );
+        if (request.signal.aborted || this.disposed) return;
+        items = Array.isArray(result?.items) ? result.items : [];
+        this.search = { ...result, items };
+        this.total = typeof result?.total === "number" ? result.total : items.length;
+        this.page = typeof result?.page === "number" ? result.page : this.page;
+      } else {
+        const listing = await this.ctx.api.get<FileListing>(
+          "/api/files",
+          {
+            path: this.path,
+            page: this.page,
+            perPage: this.perPage,
+            sort: serverSortKey(this.sortKey),
+            order: this.order,
+            q: this.query || undefined,
+          },
+          { signal: request.signal },
+        );
+        if (request.signal.aborted || this.disposed) return;
+        this.listing = listing;
+        this.search = null;
+        items = listingItems(listing);
+        this.page = typeof listing?.page === "number" ? listing.page : this.page;
+        this.perPage = typeof listing?.perPage === "number" ? listing.perPage : this.perPage;
+        this.total = typeof listing?.total === "number" ? listing.total : items.length;
+      }
+      this.items = items;
       this.loadError = null;
       this.checkMissingCurrent = false;
       this.accessBlocked = false;
-      this.page = typeof listing?.page === "number" ? listing.page : this.page;
-      this.perPage = typeof listing?.perPage === "number" ? listing.perPage : this.perPage;
-      this.total = typeof listing?.total === "number" ? listing.total : listingItems(listing).length;
-      const valid = new Set(listingItems(listing).map((entry) => entry.path));
-      const previousSelection = new Set(this.selection);
+      const valid = new Set(items.map((entry) => entry.path));
+      const previousSelection = this.selection.size;
       this.selection = new Set([...this.selection].filter((path) => valid.has(path)));
       this.anchorPath = this.anchorPath && valid.has(this.anchorPath) ? this.anchorPath : null;
-      if (this.selection.size < previousSelection.size) {
+      this.focusPath = this.focusPath && valid.has(this.focusPath) ? this.focusPath : null;
+      if (options.silent && this.selection.size < previousSelection) {
         this.notice.show("One or more selected items are no longer accessible.", { kind: "warning" });
       }
       this.pager.set(this.page, this.perPage, this.total);
@@ -844,12 +1339,14 @@ export class FileStation {
       } else if (this.checkMissingCurrent && error instanceof ApiError && error.status === 404 && this.path !== "/") {
         this.checkMissingCurrent = false;
         missingFolder = this.path;
-      } else if (options.silent && this.listing) {
-        // Background refresh failed: keep showing the last good listing.
+      } else if (options.silent && (this.listing || this.search)) {
+        // Background refresh failed: keep showing the last good page.
         this.notice.show(`Could not refresh this folder: ${friendlyFileError(error)}`, { kind: "warning" });
       } else {
         this.loadError = error;
         this.listing = null;
+        this.search = null;
+        this.items = [];
         this.selection.clear();
         this.anchorPath = null;
       }
@@ -859,12 +1356,12 @@ export class FileStation {
         this.loading = false;
       }
       this.lc.releaseController(request);
-      if (!this.disposed) {
+      if (!this.disposed && !request.signal.aborted) {
         this.renderPanel();
         this.renderCrumbs();
         this.renderStatusLine();
         this.updateSelectionUi();
-        if (previousScroll) this.restoreScroll(previousScroll);
+        if (previousScroll !== null) this.panel.scrollTop = previousScroll;
       }
     }
     if (accessLostPath && !this.disposed) {
@@ -873,33 +1370,35 @@ export class FileStation {
     }
     if (missingFolder && !this.disposed) {
       this.ctx.toast.warning(`The folder ${quotedPath(missingFolder)} is no longer available.`);
-      await this.navigate(parentPath(missingFolder));
-    }
-  }
-
-  /** The table wrapper is the actual scroll container; the grid scrolls in the panel. */
-  private captureScroll(): { el: HTMLElement; top: number } | null {
-    const table = this.panel.querySelector<HTMLElement>(".fs-table-wrap");
-    if (table) return { el: table, top: table.scrollTop };
-    const grid = this.panel.querySelector<HTMLElement>(".fs-grid");
-    if (grid) return { el: this.panel, top: this.panel.scrollTop };
-    return { el: this.panel, top: this.panel.scrollTop };
-  }
-
-  private restoreScroll(saved: { el: HTMLElement; top: number } | null): void {
-    if (!saved) return;
-    if (saved.el === this.panel) {
-      this.panel.scrollTop = saved.top;
+      await this.navigate(parentPath(missingFolder), undefined, false);
       return;
     }
-    const current = this.panel.querySelector<HTMLElement>(".fs-table-wrap, .fs-grid");
-    (current ?? saved.el).scrollTop = saved.top;
+    this.applyPendingSelect();
+  }
+
+  /** Select the item File Station was asked to show, once its folder is listed. */
+  private applyPendingSelect(): void {
+    const pending = this.pendingSelect;
+    this.pendingSelect = null;
+    if (!pending || this.disposed || this.section !== "files") return;
+    const entry = this.items.find((candidate) => candidate.path === pending.path);
+    if (!entry) {
+      if (pending.rename) this.ctx.toast.success(`Created ${quotedPath(baseName(pending.path))}`);
+      return;
+    }
+    this.selectSingle(entry);
+    this.focusPath = entry.path;
+    this.updateSelectionUi();
+    this.itemEls.get(entry.path)?.scrollIntoView({ block: "nearest" });
+    if (pending.rename) this.startRename(entry);
   }
 
   /** A background revalidation found the current directory/selected data revoked. */
   private handleAccessLost(path: string): void {
     if (this.disposed) return;
     this.listing = null;
+    this.search = null;
+    this.items = [];
     this.total = 0;
     this.loadError = null;
     this.selection.clear();
@@ -919,16 +1418,15 @@ export class FileStation {
       void this.navigate("/");
       return;
     }
-    this.renderAccessLost(ACCESS_CHANGED_MESSAGE, "files");
+    this.renderAccessLost(ACCESS_CHANGED_MESSAGE);
   }
 
-  private renderAccessLost(message: string, section: "files" | "trash"): void {
+  private renderAccessLost(message: string): void {
     clear(this.panel);
-    this.rowEls.clear();
-    this.checkboxEls.clear();
+    this.itemEls.clear();
     this.trashRows.clear();
     this.selectAllBox = null;
-    const home = toolButton("Go to Home", "files", () => void this.navigate("/"), "primary", undefined, false);
+    const home = toolButton("Go to Home", "home", () => void this.navigate("/"), "primary", undefined, false);
     this.panel.appendChild(
       h(
         "div",
@@ -942,7 +1440,6 @@ export class FileStation {
     this.renderCrumbs();
     this.renderStatusLine();
     this.updateSelectionUi();
-    void section;
   }
 
   private async downloadFile(path: string): Promise<void> {
@@ -978,7 +1475,7 @@ export class FileStation {
         return;
       }
       if (!probe.ok) {
-        const reason = await probe.json().catch(() => null);
+        const reason = (await probe.json().catch(() => null)) as { message?: string } | null;
         this.ctx.toast.error(`Could not make the zip: ${reason?.message ?? `error ${probe.status}`}`);
         return;
       }
@@ -994,6 +1491,7 @@ export class FileStation {
       const job = await this.ctx.api.post<JobRef>("/api/files/extract", { path });
       this.markSelfChange();
       await this.runJob("Unzip", job.jobId);
+      this.noteTreeChange([parentPath(path)]);
     } catch (error) {
       this.ctx.toast.error(`Could not unzip: ${friendlyFileError(error)}`);
     }
@@ -1019,10 +1517,7 @@ export class FileStation {
     this.trashRequest = request;
     this.loading = true;
     this.loadError = null;
-    this.trashItems = [];
-    this.trashSelection.clear();
     this.renderStatusLine();
-    this.renderPanel();
     try {
       const page = await this.ctx.api.get<TrashPage>(
         "/api/files/trash",
@@ -1033,13 +1528,16 @@ export class FileStation {
       this.trashItems = Array.isArray(page?.items) ? page.items : [];
       this.trashTotal = typeof page?.total === "number" ? page.total : this.trashItems.length;
       this.trashPage = typeof page?.page === "number" ? page.page : this.trashPage;
+      const valid = new Set(this.trashItems.map((item) => item.id));
+      this.trashSelection = new Set([...this.trashSelection].filter((id) => valid.has(id)));
       this.pager.set(this.trashPage, this.perPage, this.trashTotal);
     } catch (error) {
       if (isAbortError(error) || request.signal.aborted || this.disposed) return;
       if (error instanceof ApiError && error.status === 403) {
         this.trashItems = [];
         this.trashTotal = 0;
-        this.renderAccessLost(ACCESS_CHANGED_MESSAGE, "trash");
+        this.loading = false;
+        this.renderAccessLost(ACCESS_CHANGED_MESSAGE);
         return;
       }
       this.loadError = error;
@@ -1050,7 +1548,7 @@ export class FileStation {
         this.loading = false;
       }
       this.lc.releaseController(request);
-      if (!this.disposed) {
+      if (!this.disposed && !request.signal.aborted && this.section === "trash") {
         this.renderPanel();
         this.renderCrumbs();
         this.renderStatusLine();
@@ -1060,75 +1558,300 @@ export class FileStation {
   }
 
   private refresh(): void {
+    if (this.disposed) return;
     this.markSelfChange();
-    this.renderRoots();
-    this.renderUsage();
+    for (const path of this.treeOpen) this.treeDirty.add(path);
+    this.syncTree.run();
     if (this.section === "trash") void this.loadTrash();
     else void this.loadListing({ preserveScroll: true });
     void this.loadUsage();
   }
 
-  // -------------------------------------------------------------- rendering
+  // ------------------------------------------------------------ folder tree
+
+  private async loadTreeKids(path: string): Promise<void> {
+    const current = this.treeKids.get(path);
+    if (current === "loading") return;
+    if (current === undefined) {
+      this.treeKids.set(path, "loading");
+      this.renderNav();
+    }
+    try {
+      const listing = await this.ctx.api.get<FileListing>("/api/files", {
+        path,
+        page: 1,
+        perPage: 500,
+        sort: "name",
+        order: "asc",
+      });
+      if (this.disposed) return;
+      const dirs = listingItems(listing).filter((entry) => entry.kind === "dir");
+      this.treeKids.set(
+        path,
+        dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })),
+      );
+    } catch (error) {
+      if (isAbortError(error) || this.disposed) return;
+      this.treeKids.set(path, "error");
+    }
+    this.renderNav();
+  }
+
+  private toggleTree(path: string): void {
+    if (this.treeOpen.has(path)) {
+      this.treeOpen.delete(path);
+    } else {
+      this.treeOpen.add(path);
+      if (!Array.isArray(this.treeKids.get(path))) void this.loadTreeKids(path);
+    }
+    this.renderNav();
+  }
+
+  /** Open the tree down to `path`'s parent so the current folder shows. */
+  private revealInTree(path: string): void {
+    const root = rootOf(path, this.roots);
+    if (!root || path === root.path) return;
+    const relative = root.path === "/" ? path.slice(1) : path.slice(root.path.length + 1);
+    const parts = relative.split("/").filter(Boolean);
+    let folder = root.path;
+    const chain = [folder];
+    for (const part of parts.slice(0, -1).slice(0, TREE_REVEAL_DEPTH)) {
+      folder = joinPath(folder, part);
+      chain.push(folder);
+    }
+    for (const step of chain) {
+      if (this.treeOpen.has(step)) continue;
+      this.treeOpen.add(step);
+      if (!Array.isArray(this.treeKids.get(step))) void this.loadTreeKids(step);
+    }
+    this.renderNav();
+  }
+
+  /** Folders whose contents changed: reload their tree branches soon. */
+  private noteTreeChange(paths: string[]): void {
+    let dirty = false;
+    for (const path of paths) {
+      if (!path) continue;
+      for (const candidate of [path, parentPath(path)]) {
+        if (this.treeKids.has(candidate)) {
+          this.treeDirty.add(candidate);
+          dirty = true;
+        }
+      }
+    }
+    if (dirty) this.syncTree.run();
+  }
+
+  private reloadDirtyTree(): void {
+    if (this.disposed) return;
+    const dirty = [...this.treeDirty];
+    this.treeDirty.clear();
+    for (const path of dirty) {
+      if (this.treeOpen.has(path)) void this.loadTreeKids(path);
+      else this.treeKids.delete(path);
+    }
+  }
+
+  // ------------------------------------------------------------- rendering
+
+  private applyLayoutState(): void {
+    this.body.classList.toggle("has-detail", this.paneOpen);
+    this.detailPane.classList.toggle("hidden", !this.paneOpen);
+    this.paneButton.classList.toggle("is-active", this.paneOpen);
+    this.paneButton.setAttribute("aria-pressed", String(this.paneOpen));
+    this.detailsViewButton.classList.toggle("is-active", this.view === "details");
+    this.largeViewButton.classList.toggle("is-active", this.view === "large");
+    this.detailsViewButton.setAttribute("aria-pressed", String(this.view === "details"));
+    this.largeViewButton.setAttribute("aria-pressed", String(this.view === "large"));
+  }
 
   private renderChrome(): void {
-    this.renderRoots();
-    this.renderUsage();
+    const inFiles = this.section === "files";
+    this.filesCommands.classList.toggle("hidden", !inFiles);
+    this.trashCommands.classList.toggle("hidden", inFiles);
+    this.searchInput.placeholder = inFiles ? `Search ${placeName(this.path, this.roots)}` : "Search";
+    this.renderNav();
     this.renderCrumbs();
     this.renderPanel();
     this.renderStatusLine();
     this.updateSelectionUi();
-    this.filesGroup.classList.toggle("hidden", this.section !== "files");
-    this.selectionGroup.classList.toggle("hidden", this.section !== "files");
-    this.trashGroup.classList.toggle("hidden", this.section !== "trash");
-    this.searchInput.classList.toggle("hidden", this.section !== "files");
-    this.listViewButton.classList.toggle("hidden", this.section !== "files");
-    this.gridViewButton.classList.toggle("hidden", this.section !== "files");
   }
 
-  private renderRoots(): void {
-    clear(this.rootsNav);
-    let activeRoot: FileRoot | null = null;
-    for (const root of this.roots) {
-      const matches =
-        this.section === "files" &&
-        (this.path === root.path || this.path.startsWith(root.path === "/" ? "/" : `${root.path}/`));
-      if (matches && (!activeRoot || root.path.length > activeRoot.path.length)) activeRoot = root;
+  private renderNav(): void {
+    const scroll = this.navPane.scrollTop;
+    clear(this.navPane);
+    // Quick access.
+    const quick = h("div", { class: "fx-nav-section", role: "group", ariaLabel: "Quick access" });
+    quick.appendChild(h("div", { class: "fx-nav-head" }, iconSvg("star", 13), h("span", {}, "Quick access")));
+    if (this.pins.length === 0) {
+      quick.appendChild(h("div", { class: "fx-nav-hint" }, "Right-click a folder and pick Pin to Quick access."));
     }
-    for (const root of this.roots) {
-      const btn = h(
-        "button",
-        {
-          class: `nav-item${activeRoot === root ? " is-active" : ""}`,
-          type: "button",
-          title: root.path,
-        },
-        iconSvg(root.kind === "home" ? "files" : root.kind === "server" ? "disk" : root.group ? "users" : "folder", 16),
-        h("span", { class: "nav-label" }, root.name),
-      );
-      if (root.group) {
-        btn.title = `${root.path} · shared workspace of ${root.group}`;
-        btn.classList.add("fs-root-group");
-      } else if (root.kind === "server") {
-        btn.title = "The server's own folders, as root";
-        btn.appendChild(h("span", { class: "badge warn fs-root-badge" }, "root"));
-      } else if (root.kind === "share" && root.perms) {
-        btn.appendChild(h("span", { class: `badge ${root.perms === "read" ? "" : "info"} fs-root-badge` }, root.perms === "read" ? "read-only" : root.perms));
-      }
-      btn.addEventListener("click", () => void this.navigate(root.path));
-      this.rootsNav.appendChild(btn);
+    for (const pin of this.pins) {
+      const item = this.navItem(pin, placeName(pin, this.roots), "folder", 0);
+      item.title = pin;
+      item.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        contextMenu(event.clientX, event.clientY, [
+          { label: "Open", icon: "folder", onClick: () => void this.navigate(pin) },
+          { label: "Unpin from Quick access", icon: "unpin", onClick: () => this.togglePin(pin) },
+          { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([pin]) },
+        ]);
+      });
+      quick.appendChild(item);
     }
-    this.trashNav.classList.toggle("is-active", this.section === "trash");
+    this.navPane.appendChild(quick);
+
+    // Locations with their folder trees.
+    const places = h("div", { class: "fx-nav-section", role: "tree", ariaLabel: "Locations" });
+    places.appendChild(h("div", { class: "fx-nav-head" }, iconSvg("disk", 13), h("span", {}, "Locations")));
+    for (const root of this.roots) {
+      places.appendChild(this.treeNode(root.path, root.name, 0, root));
+    }
     if (this.rootsError) {
-      this.rootsNav.appendChild(
+      places.appendChild(
         h(
           "div",
-          { class: "fs-sidebar-note small" },
+          { class: "fx-nav-hint" },
           isUnavailableError(this.rootsError)
             ? `Shared folders unavailable: ${unavailableReason(this.rootsError)}`
             : `Could not load locations: ${friendlyFileError(this.rootsError)}`,
         ),
       );
     }
+    this.navPane.appendChild(places);
+
+    this.navPane.appendChild(h("div", { class: "fx-nav-divider" }));
+    const trash = h(
+      "button",
+      {
+        class: `fx-nav-item fx-trash-nav${this.section === "trash" ? " is-active" : ""}`,
+        type: "button",
+      },
+      h("span", { class: "fx-twisty is-empty" }),
+      iconSvg("trash", 16),
+      h("span", { class: "fx-nav-label" }, "Recycle bin"),
+    );
+    trash.addEventListener("click", () => void this.showSection("trash"));
+    this.navPane.appendChild(trash);
+    this.navPane.appendChild(h("div", { class: "fx-nav-spacer" }));
+    this.navPane.appendChild(this.usageHost);
+    this.navPane.scrollTop = scroll;
+  }
+
+  private navItem(path: string, label: string, icon: string, depth: number): HTMLButtonElement {
+    const active = this.section === "files" && this.path === path;
+    const item = h(
+      "button",
+      {
+        class: `fx-nav-item${active ? " is-active" : ""}`,
+        type: "button",
+        dataset: { drop: path },
+      },
+      h("span", { class: "fx-twisty is-empty" }),
+      iconSvg(icon, 16),
+      h("span", { class: "fx-nav-label" }, label),
+    );
+    item.style.setProperty("--depth", String(depth));
+    if (active) item.setAttribute("aria-current", "page");
+    item.addEventListener("click", () => void this.navigate(path));
+    return item;
+  }
+
+  private treeNode(path: string, label: string, depth: number, root?: FileRoot): HTMLElement {
+    const open = this.treeOpen.has(path);
+    const kids = this.treeKids.get(path);
+    const empty = Array.isArray(kids) && kids.length === 0;
+    const active = this.section === "files" && this.path === path;
+    const twisty = h("span", {
+      class: `fx-twisty${open ? " is-open" : ""}${empty ? " is-empty" : ""}`,
+      ariaHidden: true,
+    });
+    if (!empty) twisty.appendChild(iconSvg("chevronRight", 12));
+    twisty.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.toggleTree(path);
+    });
+    const icon = root
+      ? root.kind === "home"
+        ? "home"
+        : root.kind === "server"
+          ? "disk"
+          : root.group
+            ? "users"
+            : "share"
+      : "folder";
+    const row = h(
+      "button",
+      {
+        class: `fx-nav-item fx-tree-item${root ? " is-root" : ""}${active ? " is-active" : ""}`,
+        type: "button",
+        role: "treeitem",
+        dataset: { drop: path },
+        title: path,
+      },
+      twisty,
+      iconSvg(icon, 16),
+      h("span", { class: "fx-nav-label" }, label),
+    );
+    if (!empty) row.setAttribute("aria-expanded", String(open));
+    row.style.setProperty("--depth", String(depth));
+    if (active) row.setAttribute("aria-current", "page");
+    if (root?.group) {
+      row.title = `${root.path} · shared workspace of ${root.group}`;
+    } else if (root?.kind === "server") {
+      row.title = "The server's own folders, as root";
+      row.appendChild(h("span", { class: "badge warn fx-root-badge" }, "root"));
+    } else if (root?.kind === "share" && root.perms) {
+      row.appendChild(
+        h(
+          "span",
+          { class: `badge${root.perms === "read" ? "" : " info"} fx-root-badge` },
+          root.perms === "read" ? "read-only" : root.perms,
+        ),
+      );
+    }
+    row.addEventListener("click", () => void this.navigate(path));
+    row.addEventListener("keydown", (event) => {
+      if ((event.key === "ArrowRight" && !open) || (event.key === "ArrowLeft" && open)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.toggleTree(path);
+      }
+    });
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      const pinned = this.pins.includes(path);
+      const menu: ContextMenuEntry[] = [
+        {
+          label: open ? "Collapse" : "Expand",
+          icon: open ? "chevronDown" : "chevronRight",
+          onClick: () => this.toggleTree(path),
+        },
+        { label: "Open", icon: "folder", onClick: () => void this.navigate(path) },
+        {
+          label: pinned ? "Unpin from Quick access" : "Pin to Quick access",
+          icon: pinned ? "unpin" : "pin",
+          onClick: () => this.togglePin(path),
+        },
+        "separator",
+        { label: "Paste", icon: "paste", disabled: !getClipboard(), onClick: () => void this.paste(path) },
+        { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([path]) },
+      ];
+      contextMenu(event.clientX, event.clientY, menu, { ariaLabel: `${label} menu` });
+    });
+    const wrap = h("div", { class: "fx-tree-node", role: "none" }, row);
+    if (open) {
+      const children = h("div", { class: "fx-tree-children", role: "group" });
+      if (kids === "loading" || kids === undefined) {
+        children.appendChild(treeNote("Loading…", depth + 1));
+      } else if (kids === "error") {
+        children.appendChild(treeNote("Couldn't open this folder", depth + 1));
+      } else {
+        for (const kid of kids) children.appendChild(this.treeNode(kid.path, kid.name, depth + 1));
+      }
+      wrap.appendChild(children);
+    }
+    return wrap;
   }
 
   private renderUsage(): void {
@@ -1136,13 +1859,12 @@ export class FileStation {
     const quota = this.usage?.quotaBytes ?? this.listing?.quota?.quotaBytes ?? 0;
     const used = this.usage?.usedBytes ?? this.listing?.quota?.usedBytes ?? 0;
     const free = Math.max(0, quota - used);
-    const title = h("div", { class: "fs-sidebar-title" }, "Storage");
-    this.usageHost.appendChild(title);
+    this.usageHost.appendChild(h("div", { class: "fx-usage-title" }, "Storage"));
     if (this.usageError && !this.usage) {
       this.usageHost.appendChild(
         h(
           "div",
-          { class: "fs-sidebar-note small" },
+          { class: "fx-nav-hint" },
           isUnavailableError(this.usageError)
             ? `Usage unavailable: ${unavailableReason(this.usageError)}`
             : `Usage unavailable: ${friendlyFileError(this.usageError)}`,
@@ -1151,98 +1873,178 @@ export class FileStation {
       return;
     }
     const fraction = quota > 0 ? Math.min(1, used / quota) : 0;
-    const bar = h("div", { class: "progress fs-usage-bar" });
+    const bar = h("div", { class: "progress fx-usage-bar" });
     const fill = h("div", { class: "progress-bar" });
     fill.style.width = `${(fraction * 100).toFixed(1)}%`;
     if (fraction > 0.92) fill.classList.add("is-error");
     bar.appendChild(fill);
     this.usageHost.appendChild(bar);
     this.usageHost.appendChild(
-      h("div", { class: "fs-usage-line" }, quota > 0 ? `${formatBytes(used)} of ${formatBytes(quota)}` : `${formatBytes(used)} used · unlimited`),
+      h(
+        "div",
+        { class: "fx-usage-line" },
+        quota > 0 ? `${formatBytes(free)} free of ${formatBytes(quota)}` : `${formatBytes(used)} used · unlimited`,
+      ),
     );
-    if (quota > 0) {
-      this.usageHost.appendChild(h("div", { class: "fs-usage-line muted" }, `${formatBytes(free)} free`));
-    }
     if (this.usage) {
-      this.usageHost.appendChild(
-        h("div", { class: "fs-usage-line muted" }, `Recycle bin: ${formatBytes(this.usage.trashBytes ?? 0)}`),
-      );
-      const byType = Object.entries(this.usage.byType ?? {}).sort((a, b) => b[1] - a[1]);
-      if (byType.length > 0) {
-        const chips = h("div", { class: "fs-type-chips" });
-        for (const [label, bytes] of byType.slice(0, 4)) {
-          chips.appendChild(h("span", { class: "badge", title: label }, `${label} · ${formatBytes(bytes)}`));
-        }
-        this.usageHost.appendChild(chips);
-      }
+      const byType = Object.entries(this.usage.byType ?? {})
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([label, bytes]) => `${label} ${formatBytesShort(bytes)}`);
+      const binLine = `Recycle bin: ${formatBytes(this.usage.trashBytes ?? 0)}`;
+      this.usageHost.title = byType.length > 0 ? `${binLine}\n${byType.join(" · ")}` : binLine;
+      this.usageHost.appendChild(h("div", { class: "fx-usage-line muted" }, binLine));
     }
   }
 
   private renderCrumbs(): void {
     clear(this.crumbs);
     if (this.section === "trash") {
-      this.crumbs.appendChild(h("span", { class: "fs-crumb is-current", ariaLabel: "Current folder" }, "Recycle bin"));
+      this.crumbs.appendChild(this.placesButton("trash"));
+      this.crumbs.appendChild(h("span", { class: "fx-crumb is-current" }, "Recycle bin"));
+      this.updateNavButtons();
       return;
     }
-    const listing = this.listing;
-    const crumbs = Array.isArray(listing?.breadcrumbs) ? listing.breadcrumbs : [];
-    if (crumbs.length > 0) {
-      crumbs.forEach((crumb, index) => {
-        if (index > 0) this.crumbs.appendChild(h("span", { class: "fs-crumb-sep" }, "/"));
-        const isLast = index === crumbs.length - 1;
-        const btn = h(
-          "button",
-          {
-            class: `fs-crumb${isLast ? " is-current" : ""}`,
-            type: "button",
-            disabled: isLast,
-          },
-          crumb.name,
-        );
-        if (isLast) btn.setAttribute("aria-current", "page");
-        if (!isLast) btn.addEventListener("click", () => void this.navigate(crumb.path));
-        this.crumbs.appendChild(btn);
+    const steps = this.crumbSteps();
+    const root = rootOf(this.path, this.roots);
+    const rootIcon =
+      !root || root.kind === "home" ? "home" : root.kind === "server" ? "disk" : root.group ? "users" : "share";
+    this.crumbs.appendChild(this.placesButton(rootIcon));
+    steps.forEach((step, index) => {
+      const isLast = index === steps.length - 1;
+      const crumb = h(
+        "button",
+        {
+          class: `fx-crumb${isLast ? " is-current" : ""}`,
+          type: "button",
+          dataset: { drop: step.path },
+          title: step.path,
+        },
+        step.name,
+      );
+      if (isLast) crumb.setAttribute("aria-current", "page");
+      crumb.addEventListener("click", () => {
+        if (!isLast || this.query) void this.navigate(step.path);
+        else this.editAddress();
       });
-    } else {
-      this.crumbs.appendChild(h("span", { class: "fs-crumb is-current" }, this.path));
-    }
+      this.crumbs.appendChild(crumb);
+      const sep = h("button", {
+        class: "fx-crumb-sep",
+        type: "button",
+        ariaLabel: `Folders in ${step.name}`,
+        title: `Folders in ${step.name}`,
+      });
+      sep.appendChild(iconSvg("chevronRight", 12));
+      sep.addEventListener("click", () => void this.showCrumbChildren(step.path, sep));
+      this.crumbs.appendChild(sep);
+    });
     if (this.query) {
-      this.crumbs.appendChild(h("span", { class: "fs-crumb-sep" }, "·"));
       this.crumbs.appendChild(
         h(
           "span",
-          { class: "fs-search-chip" },
-          `Search “${this.query}”`,
-          (() => {
-            const clearBtn = h("button", { class: "fs-search-clear", type: "button", ariaLabel: "Clear search" }, "×");
-            clearBtn.addEventListener("click", () => {
-              this.query = "";
-              this.searchInput.value = "";
-              this.page = 1;
-              void this.loadListing();
-            });
-            return clearBtn;
-          })(),
+          { class: "fx-search-crumb" },
+          this.searching() ? `Search results for “${this.query}”` : `Filtered by “${this.query}”`,
         ),
       );
     }
+    this.updateNavButtons();
+  }
+
+  /**
+   * The address bar's first button: every location, pin and the recycle bin.
+   * Narrow windows hide the navigation pane, so this is the way there.
+   */
+  private placesButton(icon: string): HTMLButtonElement {
+    const button = h("button", { class: "fx-crumb-icon", type: "button", ariaLabel: "Locations", title: "Locations" });
+    button.setAttribute("aria-haspopup", "menu");
+    button.appendChild(iconSvg(icon, 15));
+    button.addEventListener("click", () => {
+      const rect = button.getBoundingClientRect();
+      const items: ContextMenuEntry[] = this.roots.map((root) => ({
+        label: root.name,
+        icon: root.kind === "home" ? "home" : root.kind === "server" ? "disk" : root.group ? "users" : "share",
+        onClick: () => void this.navigate(root.path),
+      }));
+      if (this.pins.length > 0) items.push("separator");
+      for (const pin of this.pins) {
+        items.push({ label: placeName(pin, this.roots), icon: "pin", onClick: () => void this.navigate(pin) });
+      }
+      items.push("separator", { label: "Recycle bin", icon: "trash", onClick: () => void this.showSection("trash") });
+      contextMenu(rect.left, rect.bottom, items, { anchor: button, ariaLabel: "Locations" });
+    });
+    return button;
+  }
+
+  /** The address bar's steps from the location down to the current folder. */
+  private crumbSteps(): Array<{ name: string; path: string }> {
+    const listing = this.listing;
+    if (listing && listing.path === this.path && Array.isArray(listing.breadcrumbs) && listing.breadcrumbs.length > 0) {
+      return listing.breadcrumbs.map((crumb) => ({ name: crumb.name, path: crumb.path }));
+    }
+    const root = rootOf(this.path, this.roots);
+    const rootPath = root?.path ?? "/";
+    const steps = [{ name: root?.name ?? "Home", path: rootPath }];
+    const rest = rootPath === "/" ? this.path.slice(1) : this.path.slice(rootPath.length + 1);
+    let folder = rootPath;
+    for (const part of rest.split("/").filter(Boolean)) {
+      folder = joinPath(folder, part);
+      steps.push({ name: part, path: folder });
+    }
+    return steps;
+  }
+
+  private updateNavButtons(): void {
+    this.backButton.disabled = !this.history.canGoBack();
+    this.forwardButton.disabled = !this.history.canGoForward();
+    this.upButton.disabled = this.section === "trash" || this.path === "/";
   }
 
   private renderStatusLine(): void {
-    clear(this.statusLine);
-    if (this.loading) {
-      this.statusLine.appendChild(h("span", { class: "spinner spinner-sm" }));
-      this.statusLine.appendChild(h("span", { class: "small muted" }, "Loading…"));
-      return;
-    }
+    clear(this.statusJob);
     if (this.activeJobId && this.jobUpdate) {
-      const wrap = h("div", { class: "fs-job" }, this.jobBar.el, h("span", { class: "small" }, jobProgressLabel(this.jobUpdate)));
+      const wrap = h(
+        "div",
+        { class: "fs-job" },
+        this.jobBar.el,
+        h("span", { class: "small" }, jobProgressLabel(this.jobUpdate)),
+      );
       const cancel = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "Cancel");
       cancel.addEventListener("click", () => void this.cancelActiveJob());
       wrap.appendChild(cancel);
       this.jobBar.update(jobProgressFraction(this.jobUpdate));
-      this.statusLine.appendChild(wrap);
+      this.statusJob.appendChild(wrap);
+    } else if (this.loading) {
+      this.statusJob.append(h("span", { class: "spinner spinner-sm" }), h("span", {}, "Loading…"));
     }
+    this.renderStatusCounts();
+  }
+
+  private renderStatusCounts(): void {
+    if (this.section === "trash") {
+      this.statusCount.textContent = itemCount(this.trashTotal);
+      const count = this.trashSelection.size;
+      this.statusSelection.textContent = count > 0 ? `${itemCount(count)} selected` : "";
+      this.statusClipboard.textContent = "";
+      this.pager.el.classList.toggle("hidden", this.trashTotal <= this.perPage && this.trashPage <= 1);
+      return;
+    }
+    const truncated = this.search?.truncated ? " (search stopped early)" : "";
+    this.statusCount.textContent =
+      this.loading && this.items.length === 0 ? "" : `${itemCount(this.total)}${truncated}`;
+    const selected = this.selectedEntries();
+    if (selected.length > 0) {
+      const hasFiles = selected.some((entry) => entry.kind === "file");
+      this.statusSelection.textContent = `${itemCount(selected.length)} selected${
+        hasFiles ? `  ${formatBytes(totalFileBytes(selected))}` : ""
+      }`;
+    } else {
+      this.statusSelection.textContent = "";
+    }
+    const clip = getClipboard();
+    this.statusClipboard.textContent = clip
+      ? `${itemCount(clip.paths.length)} ${clip.mode === "cut" ? "cut" : "copied"} from ${placeName(clip.from, this.roots)}`
+      : "";
+    this.pager.el.classList.toggle("hidden", this.total <= this.perPage && this.page <= 1);
   }
 
   private setJob(update: JobUpdate | null, jobId: string | null): void {
@@ -1252,204 +2054,289 @@ export class FileStation {
   }
 
   private renderPanel(): void {
+    if (this.renaming) {
+      // Keep an inline rename open; the panel refreshes when it ends.
+      this.syncDeferred = true;
+      return;
+    }
     // Re-rendering the same view (roots refresh, access re-check, background
     // sync) must not jump back to the top: keep the scroll offset.
-    const viewKey = `${this.section}|${this.path}|${this.view}|${this.sort}|${this.order}|${this.page}|${this.query}`;
-    const keepScroll = viewKey === this.renderedViewKey ? this.captureScroll() : null;
+    const viewKey = `${this.section}|${this.path}|${this.view}|${this.sortKey}|${this.order}|${this.page}|${this.query}`;
+    const keepScroll = viewKey === this.renderedViewKey ? this.panel.scrollTop : null;
     this.renderedViewKey = viewKey;
     this.renderPanelContent();
-    if (keepScroll) this.restoreScroll(keepScroll);
+    if (keepScroll !== null) this.panel.scrollTop = keepScroll;
   }
 
   private renderPanelContent(): void {
     if (this.accessBlocked && this.section === "files" && !this.loading) {
-      this.renderAccessLost(this.accessMessage, "files");
+      this.renderAccessLost(this.accessMessage);
       return;
     }
     clear(this.panel);
-    this.rowEls.clear();
-    this.checkboxEls.clear();
+    this.itemEls.clear();
     this.trashRows.clear();
     this.selectAllBox = null;
+    this.panel.dataset.view = this.section === "trash" ? "trash" : this.view;
     if (this.section === "trash") {
+      delete this.panel.dataset.drop;
       this.renderTrashPanel();
       return;
     }
-    if (this.loading && !this.listing) {
+    this.panel.dataset.drop = this.path;
+    if (this.loading && this.items.length === 0 && !this.loadError) {
       this.panel.appendChild(h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading files…"));
       return;
     }
     if (this.loadError) {
       renderLoadFailure(this.panel, this.loadError, {
-        title: "Could not load this folder",
+        title: this.searching() ? "Could not search this folder" : "Could not load this folder",
         retry: () => void this.loadListing(),
       });
       return;
     }
-    const items = this.currentEntries();
+    const items = this.entries();
     if (items.length === 0) {
-      if (this.query) {
-        this.panel.appendChild(
-          h(
-            "div",
-            { class: "empty-state" },
-            h("div", { class: "empty-title" }, "No matches"),
-            h("div", { class: "empty-detail" }, `Nothing in this folder matches “${this.query}”.`),
-          ),
-        );
-      } else {
-        this.panel.appendChild(
-          h(
-            "div",
-            { class: "empty-state" },
-            h("div", { class: "empty-title" }, "This folder is empty"),
-            h("div", { class: "empty-detail" }, "Upload files or create a folder to get started."),
-            toolButton("Upload files", "upload", () => this.fileInput.click(), "primary"),
-          ),
-        );
-      }
+      this.renderEmpty();
       return;
     }
-    if (this.view === "grid") this.renderGrid(items);
-    else this.renderTable(items);
+    if (this.view === "details") this.renderDetails(items);
+    else if (this.view === "list") this.renderList(items);
+    else this.renderTiles(items);
   }
 
-  private currentEntries(): FileEntry[] {
-    const items = listingItems(this.listing);
-    return sortEntries(items, this.sort, this.order);
-  }
-
-  private renderTable(items: FileEntry[]): void {
-    const allOnPageSelected = items.length > 0 && items.every((entry) => this.selection.has(entry.path));
-    this.selectAllBox = h("input", {
-      type: "checkbox",
-      ariaLabel: "Select all files on this page",
-    });
-    this.selectAllBox.checked = allOnPageSelected;
-    this.selectAllBox.indeterminate = !allOnPageSelected && items.some((entry) => this.selection.has(entry.path));
-    this.selectAllBox.addEventListener("change", () => {
-      if (this.selectAllBox?.checked) this.selectAllOnPage();
-      else this.clearSelection();
-    });
-
-    const head = h(
-      "tr",
-      {},
-      h("th", { class: "fs-check" }, this.selectAllBox),
-      sortHeader("Name", "name", this.sort, this.order, () => this.changeSort("name")),
-      sortHeader("Size", "size", this.sort, this.order, () => this.changeSort("size"), "num fs-col-size"),
-      sortHeader("Modified", "modified", this.sort, this.order, () => this.changeSort("modified"), "fs-col-modified"),
-    );
-    const body = h("tbody");
-    for (const entry of items) body.appendChild(this.buildTableRow(entry));
-    const table = h("table", { class: "table fs-table" }, h("thead", {}, head), body);
-    this.panel.appendChild(h("div", { class: "table-wrap fs-table-wrap" }, table));
-  }
-
-  private buildTableRow(entry: FileEntry): HTMLTableRowElement {
-    const checkbox = h("input", { type: "checkbox", ariaLabel: `Select ${entry.name}` });
-    checkbox.checked = this.selection.has(entry.path);
-    checkbox.addEventListener("click", (event) => {
-      event.stopPropagation();
-      event.preventDefault();
-      this.selectEntry(entry, event);
-    });
-    this.checkboxEls.set(entry.path, checkbox);
-
-    const icon = h("span", { class: "fs-entry-icon" });
-    icon.appendChild(iconSvg(fileIcon(entry), 17));
-    const name = h(
-      "span",
-      { class: "fs-entry-name", title: entry.name },
-      entry.name,
-      entry.kind === "dir" ? h("span", { class: "fs-entry-kind small muted" }, "folder") : null,
-    );
-    if (entry.server) {
-      appendServerDetails(name, entry);
-    } else {
-      if (!entry.readable) name.appendChild(h("span", { class: "badge warn fs-entry-badge" }, "no read"));
-      if (!entry.writable) name.appendChild(h("span", { class: "badge fs-entry-badge" }, "read-only"));
+  private renderEmpty(): void {
+    if (this.query) {
+      this.panel.appendChild(
+        h(
+          "div",
+          { class: "fx-empty" },
+          iconSvg("search", 28),
+          h("div", { class: "empty-title" }, "No items match your search."),
+          h(
+            "div",
+            { class: "empty-detail" },
+            this.searching()
+              ? `Nothing in ${placeName(this.path, this.roots)} or its subfolders is called “${this.query}”.`
+              : `Nothing in this folder matches “${this.query}”.`,
+          ),
+        ),
+      );
+      return;
     }
-
-    const row = h(
-      "tr",
-      { tabIndex: 0, class: this.selection.has(entry.path) ? "is-selected" : "" },
-      h("td", { class: "fs-check" }, checkbox),
-      h("td", { class: "fs-name-cell" }, h("div", { class: "fs-entry" }, icon, name)),
+    const readOnly = this.readOnlyHere();
+    const actions = h("div", { class: "row" });
+    if (!readOnly) {
+      actions.append(
+        toolButton("Upload files", "upload", () => this.fileInput.click(), "primary"),
+        toolButton("New folder", "folder", () => void this.createFolderHere(), "ghost"),
+      );
+    }
+    this.panel.appendChild(
       h(
-        "td",
-        { class: "num fs-col-size" },
-        entry.kind === "dir" ? "—" : formatBytesShort(entry.size),
-      ),
-      h(
-        "td",
-        { class: "fs-col-modified", title: formatDateTime(entry.modifiedAt) },
-        relativeTime(entry.modifiedAt),
+        "div",
+        { class: "fx-empty" },
+        fileTypeIcon("folder", 56),
+        h("div", { class: "empty-title" }, "This folder is empty."),
+        readOnly ? null : h("div", { class: "empty-detail" }, "Drop files here, or use New and Upload."),
+        actions,
       ),
     );
-    row.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest("input")) return;
-      this.selectEntry(entry, event);
-    });
-    row.addEventListener("dblclick", (event) => {
-      if ((event.target as HTMLElement).closest("input")) return;
-      this.openEntry(entry);
-    });
-    row.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
-      if (!this.selection.has(entry.path)) this.selectSingle(entry);
-      this.showItemMenu(entry, event.clientX, event.clientY);
-    });
-    row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        this.openEntry(entry);
-      }
-    });
-    this.rowEls.set(entry.path, row);
-    return row;
   }
 
-  private renderGrid(items: FileEntry[]): void {
-    const grid = h("div", { class: "fs-grid", role: "list" });
+  /** The items on this page, sorted like Explorer (folders first). */
+  private entries(): FileEntry[] {
+    return sortExplorer(this.items, this.sortKey, this.order);
+  }
+
+  private entryByPath(path: string): FileEntry | undefined {
+    return this.items.find((entry) => entry.path === path);
+  }
+
+  private entryAt(target: EventTarget | null): FileEntry | undefined {
+    if (!(target instanceof Element)) return undefined;
+    const el = target.closest<HTMLElement>(".fx-item");
+    const path = el?.dataset.path;
+    return path ? this.entryByPath(path) : undefined;
+  }
+
+  private selectedEntries(): FileEntry[] {
+    return this.entries().filter((entry) => this.selection.has(entry.path));
+  }
+
+  private focusedEntry(): FileEntry | undefined {
+    return this.focusPath ? this.entryByPath(this.focusPath) : undefined;
+  }
+
+  private itemData(entry: FileEntry): Record<string, string> {
+    return entry.kind === "dir" ? { path: entry.path, drop: entry.path } : { path: entry.path };
+  }
+
+  private renderDetails(items: FileEntry[]): void {
+    const head = h("tr", {});
+    if (this.showChecks) {
+      const box = h("input", { type: "checkbox", ariaLabel: "Select all items on this page" });
+      box.addEventListener("change", () => {
+        if (box.checked) this.selectAll();
+        else this.clearSelection();
+      });
+      this.selectAllBox = box;
+      head.appendChild(h("th", { class: "fx-col-check" }, box));
+    }
+    head.appendChild(this.sortHeader("name", "fx-col-name"));
+    if (this.search) head.appendChild(h("th", { class: "fx-col-location" }, "Folder"));
+    head.appendChild(this.sortHeader("modified", "fx-col-date"));
+    head.appendChild(this.sortHeader("type", "fx-col-type"));
+    head.appendChild(this.sortHeader("size", "fx-col-size num"));
+    const body = h("tbody");
     for (const entry of items) {
-      const card = h(
+      const row = h("tr", { class: "fx-item", tabIndex: -1, dataset: this.itemData(entry) });
+      if (this.showChecks) row.appendChild(h("td", { class: "fx-col-check" }, this.itemCheckbox(entry)));
+      row.appendChild(h("td", { class: "fx-col-name" }, this.nameCell(entry, 16)));
+      if (this.search) {
+        const folder = parentPath(entry.path);
+        row.appendChild(h("td", { class: "fx-col-location", title: folder }, folder));
+      }
+      row.appendChild(
+        h("td", { class: "fx-col-date", title: relativeTime(entry.modifiedAt) }, formatDateTime(entry.modifiedAt)),
+      );
+      row.appendChild(h("td", { class: "fx-col-type" }, typeLabel(entry)));
+      row.appendChild(
+        h("td", { class: "fx-col-size num" }, entry.kind === "dir" ? "" : formatBytesShort(entry.size)),
+      );
+      this.registerItem(entry, row);
+      body.appendChild(row);
+    }
+    this.panel.appendChild(h("table", { class: "fx-details", ariaLabel: "Files" }, h("thead", {}, head), body));
+  }
+
+  private renderList(items: FileEntry[]): void {
+    const list = h("div", { class: "fx-listview", role: "listbox", ariaLabel: "Files" });
+    list.setAttribute("aria-multiselectable", "true");
+    for (const entry of items) {
+      const item = h("div", {
+        class: "fx-item fx-list-item",
+        role: "option",
+        tabIndex: -1,
+        dataset: this.itemData(entry),
+      });
+      if (this.showChecks) item.appendChild(this.itemCheckbox(entry));
+      item.appendChild(this.nameCell(entry, 16));
+      this.registerItem(entry, item);
+      list.appendChild(item);
+    }
+    this.panel.appendChild(list);
+  }
+
+  private renderTiles(items: FileEntry[]): void {
+    const large = this.view === "large";
+    const grid = h("div", {
+      class: `fx-tiles ${large ? "is-large" : "is-medium"}`,
+      role: "listbox",
+      ariaLabel: "Files",
+    });
+    grid.setAttribute("aria-multiselectable", "true");
+    for (const entry of items) {
+      const thumb = h("div", { class: "fx-thumb" });
+      const category = fileCategory(entry);
+      const size = large ? 84 : 48;
+      if (category === "image" && entry.size <= THUMB_MAX_BYTES && entry.readable !== false && !entry.server?.special) {
+        const img = h("img", { class: "fx-thumb-img" });
+        img.alt = "";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.draggable = false;
+        img.addEventListener("error", () => img.replaceWith(fileTypeIcon(category, size)), { once: true });
+        img.src = this.ctx.api.previewUrl(entry.path);
+        thumb.appendChild(img);
+      } else {
+        thumb.appendChild(fileTypeIcon(category, size));
+      }
+      if (this.pins.includes(entry.path)) {
+        thumb.appendChild(h("span", { class: "fx-tile-badge", title: "Pinned to Quick access" }, iconSvg("pin", 11)));
+      }
+      const tile = h(
         "div",
         {
-          class: `fs-card${this.selection.has(entry.path) ? " is-selected" : ""}`,
-          role: "listitem",
-          tabIndex: 0,
-          title: entry.path,
+          class: "fx-item fx-tile",
+          role: "option",
+          tabIndex: -1,
+          title: tileTitle(entry),
+          dataset: this.itemData(entry),
         },
-        h("div", { class: "fs-card-icon" }, iconSvg(fileIcon(entry), 30)),
-        h("div", { class: "fs-card-name" }, entry.name),
-        h("div", { class: "fs-card-meta small muted" }, entry.kind === "dir" ? "Folder" : formatBytesShort(entry.size)),
+        this.showChecks ? this.itemCheckbox(entry) : null,
+        thumb,
+        h("div", { class: "fx-label" }, entry.name),
       );
-      card.addEventListener("click", (event) => this.selectEntry(entry, event));
-      card.addEventListener("dblclick", (event) => {
-        if ((event.target as HTMLElement).closest("input")) return;
-        this.openEntry(entry);
-      });
-      card.addEventListener("contextmenu", (event) => {
-        event.preventDefault();
-        if (!this.selection.has(entry.path)) this.selectSingle(entry);
-        this.showItemMenu(entry, event.clientX, event.clientY);
-      });
-      card.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          this.openEntry(entry);
-        }
-      });
-      this.rowEls.set(entry.path, card);
-      grid.appendChild(card);
+      if (large) {
+        tile.appendChild(
+          h(
+            "div",
+            { class: "fx-kind" },
+            entry.kind === "dir" ? typeLabel(entry) : `${typeLabel(entry)} · ${formatBytesShort(entry.size)}`,
+          ),
+        );
+      }
+      this.registerItem(entry, tile);
+      grid.appendChild(tile);
     }
     this.panel.appendChild(grid);
   }
 
+  private nameCell(entry: FileEntry, iconSize: number): HTMLElement {
+    const name = h(
+      "span",
+      { class: "fx-name", title: entry.name },
+      h("span", { class: "fx-icon" }, fileTypeIcon(fileCategory(entry), iconSize)),
+      h("span", { class: "fx-label" }, entry.name),
+    );
+    const extras = h("span", { class: "fx-extras" });
+    if (entry.server) {
+      appendServerDetails(extras, entry);
+      if (extras.title) name.title = extras.title;
+    } else {
+      if (!entry.readable) extras.appendChild(h("span", { class: "badge warn fx-badge" }, "no read"));
+      if (!entry.writable) extras.appendChild(h("span", { class: "badge fx-badge" }, "read-only"));
+    }
+    if (this.pins.includes(entry.path)) {
+      extras.appendChild(h("span", { class: "fx-pin-mark", title: "Pinned to Quick access" }, iconSvg("pin", 11)));
+    }
+    if (extras.childNodes.length > 0) name.appendChild(extras);
+    return name;
+  }
+
+  private itemCheckbox(entry: FileEntry): HTMLElement {
+    const box = h("input", { type: "checkbox", ariaLabel: `Select ${entry.name}`, tabIndex: -1 });
+    box.checked = this.selection.has(entry.path);
+    return h("span", { class: "fx-check" }, box);
+  }
+
+  private registerItem(entry: FileEntry, el: HTMLElement): void {
+    el.draggable = true;
+    el.setAttribute("aria-label", entry.name);
+    this.itemEls.set(entry.path, el);
+  }
+
+  private sortHeader(key: ExplorerSortKey, className: string): HTMLTableCellElement {
+    const active = this.sortKey === key;
+    const btn = h("button", { class: `fx-sort${active ? " is-active" : ""}`, type: "button" }, SORT_LABELS[key]);
+    if (active) {
+      const arrow = h("span", { class: "fx-sort-arrow" });
+      arrow.appendChild(iconSvg(this.order === "asc" ? "chevronUp" : "chevronDown", 11));
+      btn.appendChild(arrow);
+    }
+    btn.addEventListener("click", () => this.changeSort(key));
+    const th = h("th", { class: className });
+    th.setAttribute("aria-sort", active ? (this.order === "asc" ? "ascending" : "descending") : "none");
+    th.appendChild(btn);
+    return th;
+  }
+
   private renderTrashPanel(): void {
     if (this.loading && this.trashItems.length === 0) {
-      this.panel.appendChild(h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading recycle bin…"));
+      this.panel.appendChild(
+        h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading recycle bin…"),
+      );
       return;
     }
     if (this.loadError) {
@@ -1463,7 +2350,8 @@ export class FileStation {
       this.panel.appendChild(
         h(
           "div",
-          { class: "empty-state" },
+          { class: "fx-empty" },
+          iconSvg("trash", 30),
           h("div", { class: "empty-title" }, "Recycle bin is empty"),
           h("div", { class: "empty-detail" }, "Deleted files are kept here until you restore or permanently remove them."),
         ),
@@ -1473,12 +2361,12 @@ export class FileStation {
     const head = h(
       "tr",
       {},
-      h("th", { class: "fs-check" }),
-      h("th", {}, "Original location"),
-      h("th", {}, "Type"),
-      h("th", { class: "num fs-col-size" }, "Size"),
-      h("th", { class: "fs-col-modified" }, "Deleted"),
-      h("th", { class: "fs-actions-col" }, "Actions"),
+      h("th", { class: "fx-col-check" }),
+      h("th", { class: "fx-col-name" }, "Original location"),
+      h("th", { class: "fx-col-type" }, "Type"),
+      h("th", { class: "fx-col-size num" }, "Size"),
+      h("th", { class: "fx-col-date" }, "Date deleted"),
+      h("th", { class: "fs-actions-col" }, ""),
     );
     const body = h("tbody");
     for (const item of this.trashItems) {
@@ -1493,24 +2381,46 @@ export class FileStation {
       restore.addEventListener("click", () => void this.restoreIds([item.id]));
       const purge = h("button", { class: "btn btn-danger btn-sm", type: "button" }, "Delete");
       purge.addEventListener("click", () => void this.purgeIds([item.id]));
-
+      const entryLike = {
+        kind: item.kind === "dir" ? ("dir" as const) : ("file" as const),
+        name: baseName(item.originalPath),
+      };
       const row = h(
         "tr",
         {},
-        h("td", { class: "fs-check" }, checkbox),
-        h("td", { class: "fs-trash-path" }, item.originalPath),
-        h("td", {}, item.kind === "dir" ? "Folder" : "File"),
-        h("td", { class: "num fs-col-size" }, formatBytesShort(item.sizeBytes)),
-        h("td", { class: "fs-col-modified", title: formatDateTime(item.deletedAt) }, relativeTime(item.deletedAt)),
+        h("td", { class: "fx-col-check" }, checkbox),
+        h(
+          "td",
+          { class: "fx-col-name", title: item.originalPath },
+          h(
+            "span",
+            { class: "fx-name" },
+            h("span", { class: "fx-icon" }, fileTypeIcon(fileCategory(entryLike), 16)),
+            h("span", { class: "fx-label" }, item.originalPath),
+          ),
+        ),
+        h("td", { class: "fx-col-type" }, typeLabel(entryLike)),
+        h("td", { class: "fx-col-size num" }, formatBytesShort(item.sizeBytes)),
+        h("td", { class: "fx-col-date", title: relativeTime(item.deletedAt) }, formatDateTime(item.deletedAt)),
         h("td", { class: "fs-actions-col" }, h("div", { class: "row" }, restore, purge)),
       );
-      row.classList.toggle("is-selected", this.trashSelection.has(item.id));
+      row.addEventListener("click", (event) => {
+        if (event.target instanceof Element && event.target.closest("button, input")) return;
+        const additive = event.ctrlKey || event.metaKey;
+        const had = this.trashSelection.has(item.id);
+        if (!additive) this.trashSelection.clear();
+        if (had && additive) this.trashSelection.delete(item.id);
+        else this.trashSelection.add(item.id);
+        for (const [id, el] of this.trashRows) {
+          const box = el.querySelector<HTMLInputElement>("input[type=checkbox]");
+          if (box) box.checked = this.trashSelection.has(id);
+        }
+        this.updateTrashSelectionUi();
+      });
       this.trashRows.set(item.id, row);
       body.appendChild(row);
     }
-    this.panel.appendChild(
-      h("div", { class: "table-wrap fs-table-wrap" }, h("table", { class: "table fs-table" }, h("thead", {}, head), body)),
-    );
+    this.panel.appendChild(h("table", { class: "fx-details fx-trash-table" }, h("thead", {}, head), body));
   }
 
   private updateTrashSelectionUi(): void {
@@ -1519,129 +2429,272 @@ export class FileStation {
     this.restoreButton.disabled = count === 0;
     this.purgeButton.disabled = count === 0;
     this.emptyBinButton.disabled = this.trashTotal === 0 && this.trashItems.length === 0;
-    this.selectionInfo.textContent =
-      count > 0 ? `${count} item(s) selected` : this.trashTotal > 0 ? `${this.trashTotal} item(s) in recycle bin` : "";
+    this.renderStatusCounts();
   }
 
   private updateSelectionUi(): void {
     if (this.section === "trash") {
-      this.detail.classList.remove("is-open");
-      this.split.classList.remove("has-detail");
-      clear(this.detail);
+      this.renderDetailPane();
       this.updateTrashSelectionUi();
+      this.updateNavButtons();
       return;
     }
-    const items = this.currentEntries();
-    for (const entry of items) {
-      const selected = this.selection.has(entry.path);
-      this.rowEls.get(entry.path)?.classList.toggle("is-selected", selected);
-      const box = this.checkboxEls.get(entry.path);
+    const clip = getClipboard();
+    const cut = clip?.mode === "cut" ? new Set(clip.paths) : null;
+    for (const [path, el] of this.itemEls) {
+      const selected = this.selection.has(path);
+      el.classList.toggle("is-selected", selected);
+      el.classList.toggle("is-focus", path === this.focusPath);
+      el.classList.toggle("is-cut", cut?.has(path) ?? false);
+      el.setAttribute("aria-selected", String(selected));
+      el.tabIndex = path === this.focusPath || (!this.focusPath && selected) ? 0 : -1;
+      const box = el.querySelector<HTMLInputElement>(".fx-check input");
       if (box) box.checked = selected;
     }
     if (this.selectAllBox) {
-      const all = items.length > 0 && items.every((entry) => this.selection.has(entry.path));
+      const all = this.items.length > 0 && this.items.every((entry) => this.selection.has(entry.path));
       this.selectAllBox.checked = all;
-      this.selectAllBox.indeterminate = !all && items.some((entry) => this.selection.has(entry.path));
+      this.selectAllBox.indeterminate = !all && this.items.some((entry) => this.selection.has(entry.path));
     }
-    const count = this.selection.size;
-    this.downloadButton.disabled = !this.canDownload();
-    this.renameButton.disabled = count !== 1;
-    this.copyButton.disabled = count === 0;
-    this.moveButton.disabled = count === 0;
-    this.deleteButton.disabled = count === 0;
-    this.newFolderButton.disabled = this.section !== "files" || this.accessBlocked;
-    this.uploadButton.disabled = this.section !== "files" || this.accessBlocked;
-    this.copyButton.disabled = count === 0 || this.accessBlocked;
-    this.moveButton.disabled = count === 0 || this.accessBlocked;
-    this.deleteButton.disabled = count === 0 || this.accessBlocked;
-    this.renameButton.disabled = count !== 1 || this.accessBlocked;
-    this.selectionInfo.textContent =
-      count > 0 ? `${count} item(s) selected` : this.total > 0 ? `${this.total.toLocaleString()} item(s)` : "";
-    this.renderDetail();
+    this.updateCommandState();
+    this.renderStatusCounts();
+    this.renderDetailPane();
+    this.updateNavButtons();
   }
 
-  private renderDetail(): void {
-    clear(this.detail);
-    if (this.section !== "files" || this.selection.size !== 1) {
-      this.detail.classList.remove("is-open");
-      this.split.classList.remove("has-detail");
+  private updateCommandState(): void {
+    const selected = this.selectedEntries();
+    const count = selected.length;
+    const blocked = this.accessBlocked;
+    const readOnly = this.readOnlyHere();
+    const single = count === 1 ? selected[0] : undefined;
+    this.newButton.disabled = blocked || readOnly;
+    this.uploadButton.disabled = blocked || readOnly;
+    this.cutButton.disabled = count === 0 || blocked;
+    this.copyButton.disabled = count === 0 || blocked;
+    this.pasteButton.disabled = !getClipboard() || blocked || readOnly;
+    this.renameButton.disabled = count !== 1 || blocked;
+    this.deleteButton.disabled = count === 0 || blocked;
+    this.shareButton.disabled = !single || this.inServer(single.path) || blocked;
+  }
+
+  /** The folder shown is in a shared folder you may only read. */
+  private readOnlyHere(): boolean {
+    const root = rootOf(this.path, this.roots);
+    return root?.kind === "share" && root.perms === "read";
+  }
+
+  // ---------------------------------------------------------- details pane
+
+  private renderDetailPane(): void {
+    if (!this.paneOpen) return;
+    const selected = this.section === "files" ? this.selectedEntries() : [];
+    const single = selected.length === 1 ? selected[0] : undefined;
+    const key =
+      this.section === "trash"
+        ? `trash|${this.trashTotal}`
+        : single
+          ? `one|${single.path}|${single.modifiedAt}|${single.size}`
+          : selected.length > 1
+            ? `many|${selected.map((entry) => entry.path).join("\n")}`
+            : `folder|${this.path}|${this.total}|${this.query}|${this.loading}|${this.roots.length}`;
+    if (key === this.detailKey && this.detailPane.childNodes.length > 0) return;
+    this.detailKey = key;
+    this.detailRequest?.abort();
+    this.detailRequest = null;
+    clear(this.detailPane);
+
+    if (this.section === "trash") {
+      this.detailPane.append(
+        h("div", { class: "fx-preview fx-preview-icon" }, iconSvg("trash", 56)),
+        h("div", { class: "fx-detail-name" }, "Recycle bin"),
+        h(
+          "div",
+          { class: "fx-detail-hint" },
+          `${itemCount(this.trashTotal)}. Deleted items wait here until you restore them or delete them for good.`,
+        ),
+      );
       return;
     }
-    const entry = listingItems(this.listing).find((candidate) => this.selection.has(candidate.path));
-    if (!entry) {
-      this.detail.classList.remove("is-open");
-      this.split.classList.remove("has-detail");
+    if (selected.length === 0) {
+      this.renderFolderDetails();
       return;
     }
-    this.detail.classList.add("is-open");
-    this.split.classList.add("has-detail");
-    const icon = h("div", { class: "fs-detail-icon" });
-    icon.appendChild(iconSvg(fileIcon(entry), 34));
-    const close = h("button", { class: "fs-detail-close", type: "button", ariaLabel: "Clear selection" }, "×");
-    close.addEventListener("click", () => this.clearSelection());
+    if (!single) {
+      this.renderManyDetails(selected);
+      return;
+    }
+    this.renderEntryDetails(single);
+  }
+
+  private renderFolderDetails(): void {
+    const name = placeName(this.path, this.roots);
+    const kv = h("dl", { class: "kv fx-detail-kv" });
+    kv.append(h("dt", {}, "Items"), h("dd", {}, this.loading ? "…" : itemCount(this.total)));
+    const root = rootOf(this.path, this.roots);
+    if (root) kv.append(h("dt", {}, "Location"), h("dd", {}, root.name));
+    if (root?.perms) {
+      kv.append(h("dt", {}, "Access"), h("dd", {}, root.perms === "read" ? "Read only" : root.perms));
+    }
+    this.detailPane.append(
+      h("div", { class: "fx-preview fx-preview-icon" }, fileTypeIcon("folder", 72)),
+      h("div", { class: "fx-detail-name" }, this.query ? `Search in ${name}` : name),
+      h("div", { class: "fx-detail-path" }, this.path),
+      kv,
+      h("div", { class: "fx-detail-hint" }, "Select an item to see its details and a preview."),
+    );
+  }
+
+  private renderManyDetails(selected: FileEntry[]): void {
+    const kv = h("dl", { class: "kv fx-detail-kv" });
+    const folders = selected.filter((entry) => entry.kind === "dir").length;
+    kv.append(h("dt", {}, "Files"), h("dd", {}, String(selected.length - folders)));
+    kv.append(h("dt", {}, "Folders"), h("dd", {}, String(folders)));
+    kv.append(h("dt", {}, "Size of files"), h("dd", {}, formatBytes(totalFileBytes(selected))));
+    const actions = h("div", { class: "fx-detail-actions" });
+    if (this.canDownload()) {
+      actions.appendChild(toolButton("Download as zip", "download", () => void this.downloadSelected(), "ghost"));
+    }
+    actions.appendChild(toolButton("Properties", "properties", () => this.showProperties(), "ghost"));
+    actions.appendChild(toolButton("Delete", "trash", () => void this.deleteSelected(), "danger"));
+    this.detailPane.append(
+      h("div", { class: "fx-preview fx-preview-icon" }, fileTypeIcon("file", 64)),
+      h("div", { class: "fx-detail-name" }, `${itemCount(selected.length)} selected`),
+      kv,
+      actions,
+    );
+  }
+
+  private renderEntryDetails(entry: FileEntry): void {
+    const preview = h("div", { class: "fx-preview" });
+    const category = fileCategory(entry);
+    if (category === "image" && entry.size <= THUMB_MAX_BYTES && entry.readable !== false && !entry.server?.special) {
+      const img = h("img", { class: "fx-preview-img" });
+      img.alt = "";
+      img.decoding = "async";
+      img.addEventListener(
+        "error",
+        () => {
+          preview.classList.add("fx-preview-icon");
+          img.replaceWith(fileTypeIcon(category, 72));
+        },
+        { once: true },
+      );
+      img.src = this.ctx.api.previewUrl(entry.path);
+      preview.appendChild(img);
+    } else {
+      preview.classList.add("fx-preview-icon");
+      preview.appendChild(fileTypeIcon(category, 72));
+      if (
+        entry.kind === "file" &&
+        (category === "text" || category === "code") &&
+        entry.readable !== false &&
+        !entry.server?.special
+      ) {
+        void this.loadTextPeek(entry, preview);
+      }
+    }
+
     const rows: Array<[string, string]> = [
-      ["Type", entry.kind === "dir" ? "Folder" : entry.mime || "File"],
+      ["Type", typeLabel(entry)],
       ["Size", entry.kind === "dir" ? "—" : formatBytes(entry.size)],
-      ["Modified", `${formatDateTime(entry.modifiedAt)} (${relativeTime(entry.modifiedAt)})`],
-      ["Permissions", `${entry.readable ? "read" : "no read"} · ${entry.writable ? "write" : "read-only"}`],
+      ["Date modified", formatDateTime(entry.modifiedAt)],
+      ["Location", rootOf(entry.path, this.roots)?.name ?? "Home"],
     ];
     if (entry.server) {
       const meta = entry.server;
-      rows.splice(3, 1, ["Owner", `${meta.owner} · group ${meta.group}`], ["Mode", meta.mode]);
+      rows.push(["Owner", `${meta.owner} · group ${meta.group}`], ["Mode", meta.mode]);
       if (meta.link) rows.push(["Link to", meta.link]);
+    } else {
+      rows.push(["Access", `${entry.readable ? "Read" : "No read"} · ${entry.writable ? "write" : "read-only"}`]);
     }
-    const dl = h("dl", { class: "kv fs-detail-kv" });
-    for (const [label, value] of rows) {
-      dl.append(h("dt", {}, label), h("dd", {}, value));
-    }
-    const actions = h("div", { class: "fs-detail-actions" });
+    const kv = h("dl", { class: "kv fx-detail-kv" });
+    for (const [label, value] of rows) kv.append(h("dt", {}, label), h("dd", {}, value));
+
+    const actions = h("div", { class: "fx-detail-actions" });
+    const server = this.inServer(entry.path);
     if (entry.kind === "dir") {
-      actions.appendChild(toolButton("Open", "folder", () => this.navigate(entry.path), "primary", undefined, true));
-      if (!this.inServer(entry.path)) {
+      actions.appendChild(toolButton("Open", "folder", () => void this.navigate(entry.path), "primary"));
+      if (!server) {
         actions.appendChild(
-          toolButton("Download as zip", "download", () => void this.downloadArchive([entry.path]), "ghost", undefined, true),
+          toolButton("Download as zip", "download", () => void this.downloadArchive([entry.path]), "ghost"),
         );
       }
     } else {
-      if (previewKind(entry)) {
-        actions.appendChild(
-          toolButton("Preview", "eye", () => openPreview(this.ctx, this.lc, entry), "primary", undefined, true),
-        );
+      const hasPreview = Boolean(previewKind(entry));
+      if (hasPreview) {
+        actions.appendChild(toolButton("Preview", "eye", () => openPreview(this.ctx, this.lc, entry), "primary"));
       }
       openersFor(this.ctx.desktop.apps(), entry).forEach((app, index) => {
-        const style = index === 0 && !previewKind(entry) ? "primary" : "ghost";
-        const open = () => this.ctx.openApp(app.id, { path: entry.path });
-        actions.appendChild(toolButton(`Open in ${app.name}`, "external", open, style, undefined, true));
-      });
-      actions.appendChild(toolButton("Download", "download", () => void this.downloadFile(entry.path), "ghost", undefined, true));
-      if (!this.inServer(entry.path) && isExtractable(entry.name)) {
+        const style = index === 0 && !hasPreview ? "primary" : "ghost";
         actions.appendChild(
-          toolButton("Unzip here", "archive", () => void this.extractArchive(entry.path), "ghost", undefined, true),
+          toolButton(`Open in ${app.name}`, "external", () => this.ctx.openApp(app.id, { path: entry.path }), style),
         );
+      });
+      actions.appendChild(toolButton("Download", "download", () => void this.downloadFile(entry.path), "ghost"));
+      if (!server && isExtractable(entry.name)) {
+        actions.appendChild(toolButton("Unzip here", "archive", () => void this.extractArchive(entry.path), "ghost"));
       }
     }
-    if (!this.inServer(entry.path)) {
-      const kind = entry.kind === "dir" ? "dir" : "file";
+    if (!server) {
       actions.appendChild(
-        toolButton("Share link", "link", () => openShareDialog(this.ctx, entry.path, entry.name, kind), "ghost", undefined, true),
+        toolButton(
+          "Share link",
+          "link",
+          () => openShareDialog(this.ctx, entry.path, entry.name, entry.kind === "dir" ? "dir" : "file"),
+          "ghost",
+        ),
       );
     }
-    actions.appendChild(toolButton("Rename", "rename", () => void this.renameSelected(), "ghost", undefined, true));
-    actions.appendChild(toolButton("Delete", "trash", () => void this.deleteSelected(), "danger", undefined, true));
+    actions.appendChild(toolButton("Properties", "properties", () => this.showProperties(), "ghost"));
 
-    this.detail.append(
-      h("div", { class: "fs-detail-head" }, icon, close),
-      h("div", { class: "fs-detail-name" }, entry.name),
-      h("div", { class: "fs-detail-path mono small muted" }, entry.path),
-      dl,
+    this.detailPane.append(
+      preview,
+      h("div", { class: "fx-detail-name", title: entry.name }, entry.name),
+      h("div", { class: "fx-detail-path", title: entry.path }, entry.path),
+      kv,
       actions,
     );
+  }
+
+  /** The first few KB of a text file, for the details pane. */
+  private async loadTextPeek(entry: FileEntry, host: HTMLElement): Promise<void> {
+    const request = this.lc.trackController(new AbortController());
+    this.detailRequest = request;
+    try {
+      const payload = await this.ctx.api.get<TextPayload>(
+        "/api/files/text",
+        { path: entry.path, maxBytes: TEXT_PEEK_BYTES },
+        { signal: request.signal },
+      );
+      if (request.signal.aborted || this.disposed || !host.isConnected) return;
+      const text = typeof payload?.content === "string" ? payload.content : "";
+      if (!text.trim()) return;
+      clear(host);
+      host.classList.remove("fx-preview-icon");
+      host.appendChild(h("pre", { class: "fx-preview-text" }, text.slice(0, TEXT_PEEK_BYTES)));
+    } catch {
+      /* the icon stays */
+    } finally {
+      this.lc.releaseController(request);
+      if (this.detailRequest === request) this.detailRequest = null;
+    }
+  }
+
+  private togglePane(): void {
+    this.paneOpen = !this.paneOpen;
+    writePref(PANE_KEY, this.paneOpen ? "1" : "0");
+    this.detailKey = "";
+    clear(this.detailPane);
+    this.applyLayoutState();
+    this.renderDetailPane();
   }
 
   // ------------------------------------------------------------- selection
 
   private selectEntry(entry: FileEntry, event: MouseEvent): void {
     if (event.shiftKey && this.anchorPath) {
+      if (!(event.ctrlKey || event.metaKey)) this.selection = new Set();
       this.rangeSelect(entry);
     } else if (event.ctrlKey || event.metaKey) {
       if (this.selection.has(entry.path)) this.selection.delete(entry.path);
@@ -1650,6 +2703,7 @@ export class FileStation {
     } else {
       this.selectSingle(entry);
     }
+    this.focusPath = entry.path;
     this.updateSelectionUi();
   }
 
@@ -1659,7 +2713,7 @@ export class FileStation {
   }
 
   private rangeSelect(entry: FileEntry): void {
-    const items = this.currentEntries();
+    const items = this.entries();
     const anchorIndex = this.anchorPath ? items.findIndex((candidate) => candidate.path === this.anchorPath) : -1;
     const index = items.findIndex((candidate) => candidate.path === entry.path);
     if (index < 0) return;
@@ -1675,13 +2729,15 @@ export class FileStation {
     }
   }
 
-  private selectAllOnPage(): void {
-    const items = this.currentEntries();
-    if (items.length > 0 && items.every((entry) => this.selection.has(entry.path))) {
-      this.selection.clear();
-    } else {
-      for (const entry of items) this.selection.add(entry.path);
-    }
+  private selectAll(): void {
+    for (const entry of this.items) this.selection.add(entry.path);
+    this.updateSelectionUi();
+  }
+
+  private invertSelection(): void {
+    const next = new Set<string>();
+    for (const entry of this.items) if (!this.selection.has(entry.path)) next.add(entry.path);
+    this.selection = next;
     this.updateSelectionUi();
   }
 
@@ -1692,101 +2748,474 @@ export class FileStation {
   }
 
   private canDownload(): boolean {
-    if (this.selection.size === 0) return false;
-    const entries = listingItems(this.listing).filter((candidate) => this.selection.has(candidate.path));
+    const entries = this.selectedEntries();
+    if (entries.length === 0) return false;
     if (entries.length === 1 && entries[0]?.kind === "file") return true;
     // Zips are for your own and shared folders, not Server folders.
-    return entries.length > 0 && entries.every((entry) => !this.inServer(entry.path));
+    return entries.every((entry) => !this.inServer(entry.path));
   }
 
-  // ------------------------------------------------------------- navigation
+  /** Drag a rectangle over empty space to select what it touches. */
+  private startMarquee(event: PointerEvent): void {
+    const additive = event.ctrlKey || event.metaKey || event.shiftKey;
+    const base = additive ? new Set(this.selection) : new Set<string>();
+    const factor = displayFactor() || 1;
+    const panelRect = this.panel.getBoundingClientRect();
+    // A press on the scroll bar is not a marquee.
+    if ((event.clientX - panelRect.left) / factor > this.panel.clientWidth) return;
+    if ((event.clientY - panelRect.top) / factor > this.panel.clientHeight) return;
+    const toContent = (x: number, y: number) => {
+      const rect = this.panel.getBoundingClientRect();
+      return {
+        x: (x - rect.left) / factor + this.panel.scrollLeft,
+        y: (y - rect.top) / factor + this.panel.scrollTop,
+      };
+    };
+    const start = toContent(event.clientX, event.clientY);
+    let lastX = event.clientX;
+    let lastY = event.clientY;
+    let moved = false;
+    let finished = false;
+    const box = h("div", { class: "fx-marquee", ariaHidden: true });
+    const items = [...this.itemEls.entries()];
+    const update = () => {
+      const now = toContent(lastX, lastY);
+      const left = Math.min(start.x, now.x);
+      const top = Math.min(start.y, now.y);
+      const right = Math.max(start.x, now.x);
+      const bottom = Math.max(start.y, now.y);
+      box.style.left = `${left}px`;
+      box.style.top = `${top}px`;
+      box.style.width = `${right - left}px`;
+      box.style.height = `${bottom - top}px`;
+      const next = new Set(base);
+      for (const [path, el] of items) {
+        const rect = el.getBoundingClientRect();
+        const a = toContent(rect.left, rect.top);
+        const b = toContent(rect.right, rect.bottom);
+        if (a.x < right && b.x > left && a.y < bottom && b.y > top) {
+          if (additive && base.has(path)) next.delete(path);
+          else next.add(path);
+        }
+      }
+      this.selection = next;
+      this.updateSelectionUi();
+    };
+    const move = (ev: PointerEvent) => {
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (!moved && Math.hypot(lastX - event.clientX, lastY - event.clientY) < 4) return;
+      if (!moved) {
+        moved = true;
+        this.panel.appendChild(box);
+      }
+      // Scroll while the pointer is past an edge.
+      const rect = this.panel.getBoundingClientRect();
+      if (lastY > rect.bottom - 10) this.panel.scrollTop += 16;
+      else if (lastY < rect.top + 10) this.panel.scrollTop -= 16;
+      update();
+    };
+    const up = () => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      box.remove();
+      if (this.disposed) return;
+      if (!moved && !additive && this.selection.size > 0) this.clearSelection();
+      this.panel.focus({ preventScroll: true });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    this.lc.add(up);
+  }
 
-  private async navigate(path: string, reveal?: RevealPlace): Promise<void> {
+  // ------------------------------------------------------------ navigation
+
+  private async navigate(path: string, reveal?: RevealPlace, record = true): Promise<void> {
+    if (this.renaming) this.cancelRename();
+    const target = path || "/";
+    const sameFolder = this.section === "files" && target === this.path;
     this.section = "files";
     this.accessBlocked = false;
-    this.path = path || "/";
+    this.path = target;
+    if (!record) this.history.replace(this.path);
+    else if (!sameFolder) this.history.visit(this.path);
     this.savePlace();
     this.page = 1;
     this.query = reveal?.name ?? "";
+    this.folderFilter = Boolean(reveal);
     this.searchInput.value = this.query;
-    this.pendingReveal = reveal?.path ?? null;
+    this.pendingSelect = reveal ? { path: reveal.path } : null;
     this.selection.clear();
     this.anchorPath = null;
+    this.focusPath = null;
     this.listing = null;
+    this.search = null;
+    this.items = [];
     this.total = 0;
     this.loading = true;
-    this.ctx.setTitle(`File Station — ${this.path}`);
+    this.setWindowTitle();
     this.renderChrome();
+    this.revealInTree(this.path);
     await this.loadListing();
-    this.selectPendingReveal();
     this.renderUsage();
   }
 
-  private async showSection(section: Section): Promise<void> {
-    if (section === this.section) return;
+  private async showSection(section: Section, record = true): Promise<void> {
+    if (this.renaming) this.cancelRename();
+    if (section === "trash" && this.section === "trash") {
+      await this.loadTrash();
+      return;
+    }
     this.section = section;
     this.savePlace();
     this.selection.clear();
     this.anchorPath = null;
     this.trashSelection.clear();
     if (section === "trash") {
-      this.path = "/";
+      if (record) this.history.visit(TRASH_PLACE);
+      else this.history.replace(TRASH_PLACE);
       this.searchInput.value = "";
       this.query = "";
-      this.ctx.setTitle("File Station — Recycle bin");
       this.trashPage = 1;
+      this.trashItems = [];
       this.loading = true;
+      this.setWindowTitle();
       this.renderChrome();
       await this.loadTrash();
     } else {
+      if (record) this.history.visit(this.path);
       this.loading = true;
-      this.ctx.setTitle(`File Station — ${this.path}`);
+      this.setWindowTitle();
       this.renderChrome();
       await this.loadListing();
     }
   }
 
-  private setView(view: ViewMode, rerender = true): void {
-    this.view = view;
-    try {
-      window.localStorage.setItem(VIEW_KEY, view);
-    } catch {
-      /* storage disabled */
-    }
-    this.listViewButton.classList.toggle("is-active", view === "list");
-    this.gridViewButton.classList.toggle("is-active", view === "grid");
-    this.listViewButton.setAttribute("aria-pressed", String(view === "list"));
-    this.gridViewButton.setAttribute("aria-pressed", String(view === "grid"));
-    if (rerender) this.renderPanel();
+  private async openPlace(place: string): Promise<void> {
+    if (place === TRASH_PLACE) await this.showSection("trash", false);
+    else await this.navigate(place, undefined, false);
   }
 
-  private changeSort(key: SortKey): void {
-    if (this.sort === key) {
-      this.order = this.order === "asc" ? "desc" : "asc";
-    } else {
-      this.sort = key;
-      this.order = key === "name" ? "asc" : "desc";
+  private async goBack(): Promise<void> {
+    const place = this.history.goBack();
+    if (place !== null) await this.openPlace(place);
+  }
+
+  private async goForward(): Promise<void> {
+    const place = this.history.goForward();
+    if (place !== null) await this.openPlace(place);
+  }
+
+  private async goUp(): Promise<void> {
+    if (this.section === "trash" || this.path === "/") return;
+    const root = rootOf(this.path, this.roots);
+    // A shared folder's top goes up to Home, like a drive in "This PC".
+    const parent = root && root.path === this.path ? "/" : parentPath(this.path);
+    const from = this.path;
+    await this.navigate(parent);
+    const entry = this.entryByPath(from);
+    if (entry) {
+      this.selectSingle(entry);
+      this.focusPath = entry.path;
+      this.updateSelectionUi();
+      this.itemEls.get(entry.path)?.scrollIntoView({ block: "nearest" });
     }
+  }
+
+  private showHistoryMenu(direction: "back" | "forward", anchor: HTMLElement): void {
+    const places = direction === "back" ? this.history.backList() : this.history.forwardList();
+    if (places.length === 0) return;
+    const items: ContextMenuEntry[] = places.slice(0, 12).map((place, index) => ({
+      label: place === TRASH_PLACE ? "Recycle bin" : placeName(place, this.roots),
+      hint: place === TRASH_PLACE ? "" : place,
+      icon: place === TRASH_PLACE ? "trash" : "folder",
+      onClick: () => {
+        let target: string | null = null;
+        for (let step = 0; step <= index; step += 1) {
+          target = direction === "back" ? this.history.goBack() : this.history.goForward();
+        }
+        if (target !== null) void this.openPlace(target);
+      },
+    }));
+    const rect = anchor.getBoundingClientRect();
+    contextMenu(rect.left, rect.bottom, items, {
+      anchor,
+      ariaLabel: direction === "back" ? "Back history" : "Forward history",
+    });
+  }
+
+  private editAddress(): void {
+    this.addressInput.value = this.section === "files" ? this.path : "";
+    this.address.classList.add("is-editing");
+    this.addressInput.focus();
+    this.addressInput.select();
+  }
+
+  private stopEditingAddress(refocus: boolean): void {
+    if (!this.address.classList.contains("is-editing")) return;
+    this.address.classList.remove("is-editing");
+    if (refocus) this.panel.focus({ preventScroll: true });
+  }
+
+  private async commitAddress(): Promise<void> {
+    const typed = this.addressInput.value.trim();
+    if (/^(recycle bin|trash)$/i.test(typed)) {
+      this.stopEditingAddress(true);
+      await this.showSection("trash");
+      return;
+    }
+    const path = normalizeTypedPath(typed, this.path);
+    if (!path) {
+      this.ctx.toast.warning("Type a folder path such as /Documents.");
+      return;
+    }
+    this.stopEditingAddress(true);
+    if (path === this.path && this.section === "files") {
+      this.refresh();
+      return;
+    }
+    try {
+      const entry = await this.ctx.api.get<FileEntry>("/api/files/stat", { path });
+      if (this.disposed) return;
+      if (entry?.kind === "file") {
+        const folder = parentPath(path);
+        await this.navigate(folder, { folder, name: baseName(path), path });
+      } else {
+        await this.navigate(path);
+      }
+    } catch (error) {
+      if (this.disposed) return;
+      if (error instanceof ApiError && error.status === 404) {
+        this.ctx.toast.warning(`File Station can't find ${quotedPath(path)}. Check the spelling and try again.`);
+      } else {
+        this.ctx.toast.error(`Could not open ${quotedPath(path)}: ${friendlyFileError(error)}`);
+      }
+    }
+  }
+
+  /** The chevron after a crumb lists that folder's subfolders, like Explorer. */
+  private async showCrumbChildren(path: string, anchor: HTMLElement): Promise<void> {
+    if (!Array.isArray(this.treeKids.get(path))) {
+      this.treeKids.delete(path);
+      await this.loadTreeKids(path);
+    }
+    if (this.disposed || !anchor.isConnected) return;
+    const kids = this.treeKids.get(path);
+    const items: ContextMenuEntry[] = Array.isArray(kids)
+      ? kids.slice(0, 40).map((kid) => ({
+          label: kid.name,
+          icon: "folder",
+          checked: isWithin(this.path, kid.path),
+          onClick: () => void this.navigate(kid.path),
+        }))
+      : [];
+    if (items.length === 0) {
+      items.push({
+        label: kids === "error" ? "Couldn't open this folder" : "No subfolders",
+        disabled: true,
+        onClick: () => {},
+      });
+    }
+    const rect = anchor.getBoundingClientRect();
+    contextMenu(rect.left, rect.bottom, items, { anchor, ariaLabel: "Subfolders" });
+  }
+
+  private applySearch(value: string): void {
+    const query = value.trim();
+    if (query === this.query && !this.folderFilter && this.section === "files") return;
+    if (this.section === "trash") {
+      this.section = "files";
+      this.history.visit(this.path);
+      this.savePlace();
+      this.setWindowTitle();
+    }
+    this.query = query;
+    this.folderFilter = false;
     this.page = 1;
     this.selection.clear();
+    this.focusPath = null;
+    this.items = [];
+    this.search = null;
+    this.loading = true;
+    this.renderChrome();
     void this.loadListing();
   }
 
-  private onItemContextSelect(entry: FileEntry): void {
-    if (!this.selection.has(entry.path)) this.selectSingle(entry);
+  private setView(view: ExplorerView): void {
+    if (this.renaming) this.cancelRename();
+    this.view = view;
+    writePref(VIEW_KEY, view);
+    this.applyLayoutState();
+    this.renderPanel();
+    this.updateSelectionUi();
+  }
+
+  private changeSort(key: ExplorerSortKey, order?: "asc" | "desc"): void {
+    if (order) {
+      this.sortKey = key;
+      this.order = order;
+    } else if (this.sortKey === key) {
+      this.order = this.order === "asc" ? "desc" : "asc";
+    } else {
+      this.sortKey = key;
+      this.order = key === "name" || key === "type" ? "asc" : "desc";
+    }
+    writePref(SORT_KEY, `${this.sortKey}:${this.order}`);
+    if (this.total > this.items.length || this.page > 1) {
+      // More than one page: the server has to sort.
+      this.page = 1;
+      void this.loadListing();
+    } else {
+      this.renderPanel();
+      this.updateSelectionUi();
+    }
+  }
+
+  private setShowChecks(value: boolean): void {
+    this.showChecks = value;
+    writePref(CHECKS_KEY, value ? "1" : "0");
+    this.renderPanel();
+    this.updateSelectionUi();
+  }
+
+  private togglePin(path: string): void {
+    this.pins = this.pins.includes(path) ? this.pins.filter((pin) => pin !== path) : [...this.pins, path];
+    writePins(this.userId(), this.pins);
+    this.renderNav();
+    this.renderPanel();
+    this.updateSelectionUi();
+  }
+
+  /** Pins follow a folder that was renamed or moved. */
+  private movePins(from: string, to: string): void {
+    let changed = false;
+    this.pins = this.pins.map((pin) => {
+      if (!isWithin(pin, from)) return pin;
+      changed = true;
+      return to + pin.slice(from.length);
+    });
+    if (changed) {
+      writePins(this.userId(), this.pins);
+      this.renderNav();
+    }
+  }
+
+  // ------------------------------------------------------------------ menus
+
+  private showNewMenu(): void {
+    const rect = this.newButton.getBoundingClientRect();
+    contextMenu(
+      rect.left,
+      rect.bottom,
+      [
+        { label: "Folder", icon: "folder", shortcut: "Ctrl+Shift+N", onClick: () => void this.createFolderHere() },
+        "separator",
+        { label: "Upload files…", icon: "upload", onClick: () => this.fileInput.click() },
+      ],
+      { anchor: this.newButton, ariaLabel: "New" },
+    );
+  }
+
+  private sortMenuItems(): ContextMenuEntry[] {
+    const keys: ExplorerSortKey[] = ["name", "modified", "type", "size"];
+    const byKey: ContextMenuEntry[] = keys.map((key) => ({
+      label: SORT_LABELS[key],
+      checked: this.sortKey === key,
+      onClick: () =>
+        this.changeSort(key, this.sortKey === key ? this.order : key === "name" || key === "type" ? "asc" : "desc"),
+    }));
+    return [
+      ...byKey,
+      "separator",
+      { label: "Ascending", checked: this.order === "asc", onClick: () => this.changeSort(this.sortKey, "asc") },
+      { label: "Descending", checked: this.order === "desc", onClick: () => this.changeSort(this.sortKey, "desc") },
+    ];
+  }
+
+  private viewOptionItems(): ContextMenuEntry[] {
+    return EXPLORER_VIEWS.map((option) => ({
+      label: option.label,
+      icon: option.icon,
+      shortcut: option.shortcut,
+      checked: this.view === option.id,
+      onClick: () => this.setView(option.id),
+    }));
+  }
+
+  private showSortMenu(anchor: HTMLElement): void {
+    const rect = anchor.getBoundingClientRect();
+    contextMenu(rect.left, rect.bottom, this.sortMenuItems(), { anchor, ariaLabel: "Sort by" });
+  }
+
+  private showViewMenu(anchor: HTMLElement): void {
+    const rect = anchor.getBoundingClientRect();
+    contextMenu(
+      rect.left,
+      rect.bottom,
+      [
+        ...this.viewOptionItems(),
+        "separator",
+        { label: "Details pane", icon: "pane", shortcut: "Alt+P", checked: this.paneOpen, onClick: () => this.togglePane() },
+        {
+          label: "Item check boxes",
+          icon: "check",
+          checked: this.showChecks,
+          onClick: () => this.setShowChecks(!this.showChecks),
+        },
+      ],
+      { anchor, ariaLabel: "View" },
+    );
+  }
+
+  private showMoreMenu(): void {
+    const count = this.selection.size;
+    const rect = this.moreButton.getBoundingClientRect();
+    const items: ContextMenuEntry[] = [
+      { label: "Select all", icon: "selectAll", shortcut: "Ctrl+A", onClick: () => this.selectAll() },
+      { label: "Select none", disabled: count === 0, onClick: () => this.clearSelection() },
+      { label: "Invert selection", onClick: () => this.invertSelection() },
+      "separator",
+      { label: "Download", icon: "download", disabled: !this.canDownload(), onClick: () => void this.downloadSelected() },
+      {
+        label: "Copy to…",
+        icon: "copy",
+        disabled: count === 0 || this.accessBlocked,
+        onClick: () => void this.transferSelected("copy"),
+      },
+      {
+        label: "Move to…",
+        icon: "move",
+        disabled: count === 0 || this.accessBlocked,
+        onClick: () => void this.transferSelected("move"),
+      },
+      {
+        label: "Copy path",
+        icon: "copy",
+        onClick: () => void this.copyPaths(count > 0 ? this.selectedEntries().map((entry) => entry.path) : [this.path]),
+      },
+      "separator",
+      { label: "Share links…", icon: "link", onClick: () => openShareLinksList(this.ctx) },
+      { label: "Properties", icon: "properties", shortcut: "Alt+Enter", onClick: () => this.showProperties() },
+    ];
+    contextMenu(rect.left, rect.bottom, items, { anchor: this.moreButton, ariaLabel: "More commands" });
   }
 
   private showItemMenu(entry: FileEntry, x: number, y: number): void {
-    const items: Array<
-      | { label: string; icon?: string; danger?: boolean; disabled?: boolean; onClick: () => void }
-      | "separator"
-    > = [];
+    const items: ContextMenuEntry[] = [];
     const openers = openersFor(this.ctx.desktop.apps(), entry);
+    const several = this.selection.size > 1 && this.selection.has(entry.path);
+    const server = this.inServer(entry.path);
+    const selectedPaths = several ? this.selectedEntries().map((item) => item.path) : [entry.path];
     // Without a preview, opening is the first app that opens the file.
     if (entry.kind === "dir" || previewKind(entry) || openers.length === 0) {
       items.push({
         label: entry.kind === "dir" ? "Open" : previewKind(entry) ? "Preview" : "Open",
-        icon: entry.kind === "dir" ? "folder" : "file",
+        icon: entry.kind === "dir" ? "folder" : "eye",
+        shortcut: "Enter",
         onClick: () => this.openEntry(entry),
       });
     }
@@ -1797,24 +3226,48 @@ export class FileStation {
         onClick: () => this.ctx.openApp(app.id, { path: entry.path }),
       });
     }
+    if (this.search && !several) {
+      items.push({
+        label: "Open file location",
+        icon: "folder",
+        onClick: () => {
+          const folder = parentPath(entry.path);
+          void this.navigate(folder, { folder, name: entry.name, path: entry.path });
+        },
+      });
+    }
+    if (entry.kind === "dir" && !several) {
+      const pinned = this.pins.includes(entry.path);
+      items.push({
+        label: pinned ? "Unpin from Quick access" : "Pin to Quick access",
+        icon: pinned ? "unpin" : "pin",
+        onClick: () => this.togglePin(entry.path),
+      });
+    }
     if (canAskAi(this.ctx)) {
-      const paths = this.selection.size > 1 && this.selection.has(entry.path) ? [...this.selection] : [entry.path];
       items.push({
         label: "Ask AI",
         icon: "sparkle",
         onClick: () =>
           askAi(
             this.ctx,
-            paths.length > 1
-              ? `About these items in my files:\n${paths.map((path) => `- ${path}`).join("\n")}\n\n`
+            selectedPaths.length > 1
+              ? `About these items in my files:\n${selectedPaths.map((path) => `- ${path}`).join("\n")}\n\n`
               : `About my ${entry.kind === "dir" ? "folder" : "file"} ${entry.path}: `,
           ),
       });
     }
-    const server = this.inServer(entry.path);
-    const several = this.selection.size > 1 && this.selection.has(entry.path);
-    if (several && !server) {
-      items.push({ label: "Download as zip", icon: "download", onClick: () => void this.downloadSelected() });
+    items.push(
+      "separator",
+      { label: "Cut", icon: "cut", shortcut: "Ctrl+X", disabled: this.accessBlocked, onClick: () => this.clipSelection("cut") },
+      { label: "Copy", icon: "copy", shortcut: "Ctrl+C", onClick: () => this.clipSelection("copy") },
+    );
+    if (entry.kind === "dir" && !several && getClipboard()) {
+      items.push({ label: "Paste into folder", icon: "paste", onClick: () => void this.paste(entry.path) });
+    }
+    items.push("separator");
+    if (several) {
+      if (!server) items.push({ label: "Download as zip", icon: "download", onClick: () => void this.downloadSelected() });
     } else if (entry.kind === "file") {
       items.push({ label: "Download", icon: "download", onClick: () => void this.downloadFile(entry.path) });
     } else if (!server) {
@@ -1830,17 +3283,55 @@ export class FileStation {
         onClick: () => openShareDialog(this.ctx, entry.path, entry.name, entry.kind === "dir" ? "dir" : "file"),
       });
     }
-    items.push("separator");
     items.push(
-      { label: "Rename…", icon: "rename", onClick: () => void this.renameSelected() },
       { label: "Copy to…", icon: "copy", onClick: () => void this.transferSelected("copy") },
       { label: "Move to…", icon: "move", onClick: () => void this.transferSelected("move") },
+      { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths(selectedPaths) },
       "separator",
-      { label: "Delete", icon: "trash", danger: true, onClick: () => void this.deleteSelected() },
+      { label: "Rename", icon: "rename", shortcut: "F2", disabled: several, onClick: () => this.renameSelected() },
+      { label: "Delete", icon: "trash", shortcut: "Delete", danger: true, onClick: () => void this.deleteSelected() },
+      "separator",
+      { label: "Properties", icon: "properties", shortcut: "Alt+Enter", onClick: () => this.showProperties() },
     );
-    this.onItemContextSelect(entry);
-    this.updateSelectionUi();
-    contextMenu(x, y, items);
+    contextMenu(x, y, items, { ariaLabel: `${entry.name} menu` });
+  }
+
+  private showBackgroundMenu(x: number, y: number): void {
+    const readOnly = this.readOnlyHere() || this.accessBlocked;
+    const pinned = this.pins.includes(this.path);
+    const items: ContextMenuEntry[] = [
+      ...this.viewOptionItems(),
+      "separator",
+      ...this.sortMenuItems().slice(0, 4),
+      "separator",
+      { label: "Refresh", icon: "refresh", shortcut: "F5", onClick: () => this.refresh() },
+      "separator",
+      {
+        label: "Paste",
+        icon: "paste",
+        shortcut: "Ctrl+V",
+        disabled: !getClipboard() || readOnly,
+        onClick: () => void this.paste(),
+      },
+      {
+        label: "New folder",
+        icon: "folder",
+        shortcut: "Ctrl+Shift+N",
+        disabled: readOnly,
+        onClick: () => void this.createFolderHere(),
+      },
+      { label: "Upload files…", icon: "upload", disabled: readOnly, onClick: () => this.fileInput.click() },
+      "separator",
+      { label: "Select all", icon: "selectAll", shortcut: "Ctrl+A", onClick: () => this.selectAll() },
+      {
+        label: pinned ? "Unpin this folder from Quick access" : "Pin this folder to Quick access",
+        icon: pinned ? "unpin" : "pin",
+        onClick: () => this.togglePin(this.path),
+      },
+      { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([this.path]) },
+      { label: "Properties", icon: "properties", onClick: () => this.showProperties() },
+    ];
+    contextMenu(x, y, items, { ariaLabel: "Folder menu" });
   }
 
   private openEntry(entry: FileEntry): void {
@@ -1855,14 +3346,278 @@ export class FileStation {
     }
   }
 
-  // ---------------------------------------------------------------- actions
+  private showProperties(): void {
+    if (this.section !== "files") return;
+    openProperties(this.ctx, {
+      entries: this.selectedEntries(),
+      folder: { path: this.path, name: placeName(this.path, this.roots), itemCount: this.total },
+      locationLabel: (path) => rootOf(path, this.roots)?.name ?? "Home",
+    });
+  }
 
-  /** Ask for a name and create a folder in `folder` (the one shown). */
-  private async newFolder(folder?: string): Promise<void> {
-    if (folder === undefined) {
-      if (this.section !== "files") return;
-      folder = this.path;
+  private async copyPaths(paths: string[]): Promise<void> {
+    const ok = await copyText(paths.join("\n"));
+    if (ok) this.ctx.toast.success(paths.length === 1 ? "Path copied" : `${paths.length} paths copied`);
+    else this.ctx.toast.error("Could not copy to the clipboard");
+  }
+
+  private shareSelected(): void {
+    const selected = this.selectedEntries();
+    const entry = selected[0];
+    if (!entry || selected.length !== 1 || this.inServer(entry.path)) return;
+    openShareDialog(this.ctx, entry.path, entry.name, entry.kind === "dir" ? "dir" : "file");
+  }
+
+  // ------------------------------------------------------- clipboard, drag
+
+  private clipSelection(mode: "copy" | "cut"): void {
+    const paths = this.selectedEntries().map((entry) => entry.path);
+    if (paths.length === 0) return;
+    setClipboard({ mode, paths, from: this.path });
+  }
+
+  /** Paste what was cut or copied into `dest` (the folder shown by default). */
+  private async paste(dest = this.path): Promise<void> {
+    const clip = getClipboard();
+    if (!clip || this.section !== "files") return;
+    const kind = clip.mode === "cut" ? "move" : "copy";
+    if (kind === "move" && clip.paths.every((path) => parentPath(path) === dest)) {
+      this.ctx.toast.info("Those items are already in this folder.");
+      return;
     }
+    const moved = await this.transferPaths(kind, clip.paths, dest);
+    if (moved && kind === "move") forgetClipboardPaths(moved);
+  }
+
+  /**
+   * Copy or move `paths` into `dest` as a job, after checking for names that
+   * already exist there. Returns the paths that went, or null.
+   */
+  private async transferPaths(kind: "copy" | "move", paths: string[], dest: string): Promise<string[] | null> {
+    if (paths.length === 0) return null;
+    if (paths.some((path) => isWithin(dest, path))) {
+      this.ctx.toast.warning("A folder can't be copied or moved into itself.");
+      return null;
+    }
+    let list = paths.filter((path) => !(kind === "move" && parentPath(path) === dest));
+    if (list.length === 0) return null;
+    const conflicts = await this.findConflicts(list, dest);
+    if (this.disposed) return null;
+    const verb = kind === "copy" ? "copy" : "move";
+    if (conflicts.length > 0) {
+      const destName = placeName(dest, this.roots);
+      if (conflicts.length === list.length) {
+        const sameFolder = list.every((path) => parentPath(path) === dest);
+        this.ctx.toast.warning(
+          sameFolder
+            ? "These items are already in this folder. Rename them or paste into another folder."
+            : list.length === 1
+              ? `${quotedPath(baseName(list[0] ?? ""))} is already in ${quotedPath(destName)}.`
+              : `All ${list.length} items are already in ${quotedPath(destName)}.`,
+        );
+        return null;
+      }
+      const shown = conflicts
+        .slice(0, 5)
+        .map((path) => baseName(path))
+        .join(", ");
+      const go = await confirmDialog({
+        title: "Some items already exist",
+        message: `${conflicts.length} of the ${list.length} items already exist in ${quotedPath(destName)}: ${shown}${
+          conflicts.length > 5 ? "…" : ""
+        }. Skip those and ${verb} the rest?`,
+        confirmLabel: `Skip and ${verb}`,
+        within: this.ctx.root,
+      });
+      if (!go) return null;
+      const skip = new Set(conflicts);
+      list = list.filter((path) => !skip.has(path));
+    }
+    try {
+      const response = await this.ctx.api.post<JobRef>(kind === "copy" ? "/api/files/copy" : "/api/files/move", {
+        paths: list,
+        destDir: dest,
+      });
+      let outcome: JobOutcome = "done";
+      if (response?.jobId) {
+        outcome = await this.runJob(kind === "copy" ? "Copy" : "Move", response.jobId);
+      } else {
+        this.markSelfChange();
+        await this.loadListing({ preserveScroll: true });
+      }
+      this.noteTreeChange([dest, ...list.map((path) => parentPath(path))]);
+      if (kind === "move" && outcome === "done") {
+        for (const path of list) this.movePins(path, joinPath(dest, baseName(path)));
+      }
+      return outcome === "done" ? list : null;
+    } catch (error) {
+      this.ctx.toast.error(`${kind === "copy" ? "Copy" : "Move"} failed: ${friendlyFileError(error)}`);
+      return null;
+    }
+  }
+
+  /** Which of `paths` already have a namesake in `dest`. */
+  private async findConflicts(paths: string[], dest: string): Promise<string[]> {
+    if (!this.search && dest === this.path && this.listing && this.items.length >= this.total) {
+      const names = new Set(this.items.map((entry) => entry.name));
+      return paths.filter((path) => names.has(baseName(path)));
+    }
+    const checks = await Promise.all(
+      paths.map((path) =>
+        this.ctx.api.get("/api/files/stat", { path: joinPath(dest, baseName(path)) }).then(
+          () => true,
+          () => false,
+        ),
+      ),
+    );
+    return paths.filter((_, index) => checks[index]);
+  }
+
+  private onItemDragStart(event: DragEvent): void {
+    if (this.section !== "files" || this.renaming) {
+      event.preventDefault();
+      return;
+    }
+    const entry = this.entryAt(event.target);
+    if (!entry || !event.dataTransfer) return;
+    if (!this.selection.has(entry.path)) {
+      this.selectSingle(entry);
+      this.focusPath = entry.path;
+      this.updateSelectionUi();
+    }
+    const paths = this.selectedEntries().map((item) => item.path);
+    activeDrag = { paths, from: this.path };
+    event.dataTransfer.effectAllowed = "copyMove";
+    event.dataTransfer.setData(DRAG_TYPE, JSON.stringify(paths));
+    event.dataTransfer.setData("text/plain", paths.join("\n"));
+    if (paths.length > 1) {
+      const ghost = h("div", { class: "fx-drag-ghost" }, itemCount(paths.length));
+      document.body.appendChild(ghost);
+      event.dataTransfer.setDragImage(ghost, 12, 12);
+      window.setTimeout(() => ghost.remove(), 0);
+    }
+    for (const path of paths) this.itemEls.get(path)?.classList.add("is-dragging");
+  }
+
+  private endItemDrag(): void {
+    activeDrag = null;
+    for (const el of this.itemEls.values()) el.classList.remove("is-dragging");
+    this.setDropHighlight(null);
+  }
+
+  private dropTarget(target: EventTarget | null): HTMLElement | null {
+    if (!(target instanceof Element)) return null;
+    const el = target.closest<HTMLElement>("[data-drop]");
+    return el && this.ctx.root.contains(el) ? el : null;
+  }
+
+  private onDragOver(event: DragEvent): void {
+    const target = this.dropTarget(event.target);
+    const dest = target?.dataset.drop;
+    if (activeDrag || hasDragType(event, DRAG_TYPE)) {
+      if (!dest || !event.dataTransfer) {
+        this.setDropHighlight(null);
+        return;
+      }
+      const effect = activeDrag
+        ? dropEffect(activeDrag.paths, dest, this.roots, { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey })
+        : "copy";
+      if (!effect) {
+        event.dataTransfer.dropEffect = "none";
+        this.setDropHighlight(null);
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = effect;
+      this.setDropHighlight(target);
+      return;
+    }
+    if (hasDragType(event, "Files")) {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      const folder = dest ?? this.path;
+      this.dropTitle.textContent = `Drop to upload to ${placeName(folder, this.roots)}`;
+      this.setDropHighlight(target && target !== this.panel ? target : null);
+    }
+  }
+
+  private onDrop(event: DragEvent): void {
+    if (this.section !== "files") return;
+    const target = this.dropTarget(event.target);
+    const dest = target?.dataset.drop;
+    const internal = activeDrag !== null || hasDragType(event, DRAG_TYPE);
+    this.setDropHighlight(null);
+    if (internal) {
+      event.preventDefault();
+      let paths = activeDrag?.paths ?? [];
+      if (paths.length === 0) {
+        try {
+          const parsed: unknown = JSON.parse(event.dataTransfer?.getData(DRAG_TYPE) || "[]");
+          paths = Array.isArray(parsed) ? parsed.filter(isSafePath) : [];
+        } catch {
+          paths = [];
+        }
+      }
+      const effect = dest
+        ? dropEffect(paths, dest, this.roots, { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey })
+        : null;
+      this.endItemDrag();
+      if (dest && effect) void this.transferPaths(effect, paths, dest);
+      return;
+    }
+    if (!hasDragType(event, "Files")) return;
+    event.preventDefault();
+    this.dragDepth = 0;
+    this.dropOverlay.classList.add("hidden");
+    const files = event.dataTransfer?.files;
+    if (files && files.length > 0) this.uploads.enqueue(files, dest ?? this.path);
+  }
+
+  private setDropHighlight(el: HTMLElement | null): void {
+    if (this.dropHighlight === el) return;
+    this.dropHighlight?.classList.remove("is-drop-target");
+    this.dropHighlight = el;
+    el?.classList.add("is-drop-target");
+  }
+
+  // --------------------------------------------------------------- actions
+
+  /** Explorer's New folder: make "New folder" (or "(2)", ...) and rename it in place. */
+  private async createFolderHere(): Promise<void> {
+    if (this.section !== "files" || this.accessBlocked || this.readOnlyHere()) return;
+    if (this.query) {
+      this.searchInput.value = "";
+      this.query = "";
+      this.folderFilter = false;
+    }
+    const folder = this.path;
+    const taken = new Set(this.items.map((entry) => entry.name));
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const name = uniqueName("New folder", taken);
+      try {
+        await this.ctx.api.post("/api/files/mkdir", { path: joinPath(folder, name) });
+        if (this.disposed) return;
+        this.markSelfChange();
+        if (folder === this.path) this.pendingSelect = { path: joinPath(folder, name), rename: true };
+        else this.ctx.toast.success(`Created ${quotedPath(name)}`);
+        this.noteTreeChange([folder]);
+        await this.loadListing({ preserveScroll: true });
+        void this.loadUsage();
+        return;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) {
+          taken.add(name);
+          continue;
+        }
+        this.ctx.toast.error(`Could not create folder: ${friendlyFileError(error)}`);
+        return;
+      }
+    }
+    this.ctx.toast.error("Could not find a free name for the new folder.");
+  }
+
+  /** A New folder dialog reopened from an earlier session. */
+  private async newFolderDialog(folder: string): Promise<void> {
     const name = await this.withEditContext("new folder", [folder], () =>
       promptDialog({
         title: "New folder",
@@ -1878,6 +3633,7 @@ export class FileStation {
       await this.ctx.api.post("/api/files/mkdir", { path: joinPath(folder, name.trim()) });
       this.ctx.toast.success("Folder created");
       this.markSelfChange();
+      this.noteTreeChange([folder]);
       await this.loadListing();
       void this.loadUsage();
     } catch (error) {
@@ -1885,11 +3641,105 @@ export class FileStation {
     }
   }
 
-  private async renameSelected(): Promise<void> {
-    if (this.selection.size !== 1) return;
-    const entry = listingItems(this.listing).find((candidate) => this.selection.has(candidate.path));
-    if (!entry) return;
-    await this.renameEntry(entry.path, entry.name);
+  private renameSelected(): void {
+    if (this.accessBlocked) return;
+    const selected = this.selectedEntries();
+    const entry = selected[0];
+    if (!entry || selected.length !== 1) return;
+    if (this.itemEls.has(entry.path)) this.startRename(entry);
+    else void this.renameEntry(entry.path, entry.name);
+  }
+
+  /** Rename in place: the name becomes a text box (Enter keeps, Esc cancels). */
+  private startRename(entry: FileEntry): void {
+    if (this.renaming) this.cancelRename();
+    const el = this.itemEls.get(entry.path);
+    const label = el?.querySelector<HTMLElement>(".fx-label");
+    if (!el || !label) {
+      void this.renameEntry(entry.path, entry.name);
+      return;
+    }
+    const input = h("input", {
+      class: "fx-rename",
+      type: "text",
+      value: entry.name,
+      ariaLabel: `New name for ${entry.name}`,
+      spellcheck: false,
+      autocomplete: "off",
+    });
+    label.classList.add("hidden");
+    label.after(input);
+    el.classList.add("is-renaming");
+    el.draggable = false;
+    this.renaming = { path: entry.path, input };
+    this.editContext = { paths: new Set([entry.path, parentPath(entry.path)]), label: "rename" };
+    input.focus();
+    input.setSelectionRange(0, renameSelectionEnd(entry.name, entry.kind === "dir"));
+    let done = false;
+    const finish = (commit: boolean) => {
+      if (done) return;
+      done = true;
+      void this.finishRename(entry, commit ? input.value : null);
+    };
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finish(true);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+      }
+    });
+    for (const type of ["click", "dblclick", "pointerdown", "contextmenu", "dragstart"] as const) {
+      input.addEventListener(type, (event) => event.stopPropagation());
+    }
+    input.addEventListener("blur", () => finish(true));
+  }
+
+  private cancelRename(): void {
+    const current = this.renaming;
+    if (!current) return;
+    current.input.value = baseName(current.path);
+    current.input.blur();
+  }
+
+  private async finishRename(entry: FileEntry, value: string | null): Promise<void> {
+    const name = value?.trim() ?? "";
+    const restore = () => {
+      this.renaming = null;
+      this.renderedViewKey = "";
+      this.renderPanel();
+      this.updateSelectionUi();
+      this.endEditContext();
+    };
+    if (value === null || !name || name === entry.name) {
+      restore();
+      this.itemEls.get(entry.path)?.focus({ preventScroll: true });
+      return;
+    }
+    const problem = validateFileName(name);
+    if (problem) {
+      this.ctx.toast.warning(problem);
+      restore();
+      return;
+    }
+    try {
+      await this.ctx.api.post("/api/files/rename", { path: entry.path, newName: name });
+      const renamed = joinPath(parentPath(entry.path), name);
+      this.markSelfChange();
+      this.movePins(entry.path, renamed);
+      forgetClipboardPaths([entry.path]);
+      this.selection = new Set();
+      this.pendingSelect = { path: renamed };
+      this.renaming = null;
+      this.endEditContext();
+      this.noteTreeChange([parentPath(entry.path)]);
+      await this.loadListing({ preserveScroll: true });
+    } catch (error) {
+      this.ctx.toast.error(`Rename failed: ${friendlyFileError(error)}`);
+      restore();
+    }
   }
 
   /** Ask for a new name for `path` (now called `current`) and rename it. */
@@ -1909,7 +3759,10 @@ export class FileStation {
       await this.ctx.api.post("/api/files/rename", { path, newName: name.trim() });
       this.ctx.toast.success("Renamed");
       this.markSelfChange();
+      this.movePins(path, joinPath(parentPath(path), name.trim()));
+      forgetClipboardPaths([path]);
       this.selection.clear();
+      this.noteTreeChange([parentPath(path)]);
       await this.loadListing();
       void this.loadUsage();
     } catch (error) {
@@ -1922,50 +3775,39 @@ export class FileStation {
       this.ctx.toast.warning("In Server folders, download one file at a time.");
       return;
     }
-    const entries = listingItems(this.listing).filter((candidate) => this.selection.has(candidate.path));
+    const entries = this.selectedEntries();
     const single = entries.length === 1 ? entries[0] : undefined;
     if (single?.kind === "file") await this.downloadFile(single.path);
     else await this.downloadArchive(entries.map((entry) => entry.path));
   }
 
   private async transferSelected(kind: "copy" | "move"): Promise<void> {
-    if (this.selection.size === 0) return;
-    const entries = listingItems(this.listing).filter((entry) => this.selection.has(entry.path));
+    const entries = this.selectedEntries();
     if (entries.length === 0) return;
-    const destDir = await this.withEditContext(
-      kind === "copy" ? "copy" : "move",
-      [this.path, ...entries.map((entry) => entry.path)],
-      () =>
-        pickDestination(this.ctx, this.lc, {
-          title: kind === "copy" ? "Copy to folder" : "Move to folder",
-          confirmLabel: kind === "copy" ? "Copy here" : "Move here",
-          startPath: this.path,
-          exclude: new Set(entries.filter((entry) => entry.kind === "dir").map((entry) => entry.path)),
-        }),
+    const destDir = await this.withEditContext(kind, [this.path, ...entries.map((entry) => entry.path)], () =>
+      pickDestination(this.ctx, this.lc, {
+        title: kind === "copy" ? "Copy to folder" : "Move to folder",
+        confirmLabel: kind === "copy" ? "Copy here" : "Move here",
+        startPath: this.path,
+        exclude: new Set(entries.filter((entry) => entry.kind === "dir").map((entry) => entry.path)),
+      }),
     );
     if (!destDir) return;
-    const paths = entries.map((entry) => entry.path);
-    try {
-      const response = await this.ctx.api.post<JobRef>(kind === "copy" ? "/api/files/copy" : "/api/files/move", {
-        paths,
-        destDir,
-      });
+    const done = await this.transferPaths(
+      kind,
+      entries.map((entry) => entry.path),
+      destDir,
+    );
+    if (done) {
       this.selection.clear();
       this.updateSelectionUi();
-      if (response?.jobId) {
-        await this.runJob(kind === "copy" ? "Copy" : "Move", response.jobId);
-      } else {
-        this.markSelfChange();
-        await this.loadListing();
-      }
-    } catch (error) {
-      this.ctx.toast.error(`${kind === "copy" ? "Copy" : "Move"} failed: ${friendlyFileError(error)}`);
+      if (kind === "move") forgetClipboardPaths(done);
     }
   }
 
   private async deleteSelected(): Promise<void> {
     if (this.selection.size === 0) return;
-    await this.trashPaths([...this.selection]);
+    await this.trashPaths(this.selectedEntries().map((entry) => entry.path));
   }
 
   /** Whether `path` is in Server folders (the server's own files, as root). */
@@ -1977,23 +3819,24 @@ export class FileStation {
 
   /** Ask, then move `paths` to the recycle bin (Server folders: delete for good). */
   private async trashPaths(paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
     const count = paths.length;
     const forGood = paths.some((path) => this.inServer(path));
+    const what = count === 1 ? quotedPath(baseName(paths[0] ?? "")) : `these ${count} items`;
     const confirmed = await this.withEditContext("delete", paths, () =>
       confirmDialog(
         forGood
           ? {
               title: "Delete for good",
               message:
-                `Delete ${count} item(s) from the server for good? ` +
-                "Server folders skip the recycle bin, so this is final.",
+                `Delete ${what} from the server for good? ` + "Server folders skip the recycle bin, so this is final.",
               confirmLabel: "Delete for good",
               danger: true,
               session: this.ctx.dialog("delete-server-items", { paths }),
             }
           : {
               title: "Move to recycle bin",
-              message: `Move ${count} item(s) to the recycle bin? You can restore them later.`,
+              message: `Move ${what} to the recycle bin? You can restore them later.`,
               confirmLabel: "Move to recycle bin",
               danger: true,
               session: this.ctx.dialog("trash-items", { paths }),
@@ -2005,32 +3848,39 @@ export class FileStation {
       const response = await this.ctx.api.post<JobRef>("/api/files/delete", { paths });
       this.selection.clear();
       this.updateSelectionUi();
+      forgetClipboardPaths(paths);
       if (response?.jobId) await this.runJob("Delete", response.jobId);
       else {
         this.markSelfChange();
         await this.loadListing();
       }
+      this.noteTreeChange(paths.map((path) => parentPath(path)));
       void this.loadUsage();
     } catch (error) {
       this.ctx.toast.error(`Delete failed: ${friendlyFileError(error)}`);
     }
   }
 
-  private async runJob(label: string, jobId: string): Promise<void> {
+  private async runJob(label: string, jobId: string): Promise<JobOutcome> {
     this.setJob({ progress: 0, total: 0, message: label }, jobId);
     const outcome = await watchJob(this.ctx, this.lc, jobId, (update) => this.setJob(update, jobId));
     this.setJob(null, null);
-    if (this.disposed) return;
+    if (this.disposed) return "cancelled";
+    let status: JobOutcome;
     if (outcome.status === "done") {
       this.ctx.toast.success(`${label} finished`);
+      status = "done";
     } else if (outcome.status === "failed") {
       this.ctx.toast.error(`${label} failed: ${outcome.error ?? "unknown error"}`);
+      status = "failed";
     } else {
       this.ctx.toast.warning(`${label} was cancelled`);
+      status = "cancelled";
     }
     this.markSelfChange();
-    await this.loadListing();
+    if (this.section === "files") await this.loadListing({ preserveScroll: true });
     void this.loadUsage();
+    return status;
   }
 
   private async cancelActiveJob(): Promise<void> {
@@ -2058,6 +3908,8 @@ export class FileStation {
       this.ctx.toast.success(`${ids.length} item(s) restored`);
       this.markSelfChange();
       this.trashSelection.clear();
+      for (const path of this.treeOpen) this.treeDirty.add(path);
+      this.syncTree.run();
       await this.loadTrash();
       void this.loadUsage();
     } catch (error) {
@@ -2094,7 +3946,7 @@ export class FileStation {
   }
 
   private async emptyBin(): Promise<void> {
-    if (this.trashTotal === 0 && this.trashItems.length === 0) return;
+    if (this.section === "trash" && this.trashTotal === 0 && this.trashItems.length === 0) return;
     const confirmed = await confirmDialog({
       title: "Empty recycle bin",
       message: "Permanently delete every item in the recycle bin? This cannot be undone.",
@@ -2137,59 +3989,75 @@ function toolButton(
   return btn;
 }
 
-function viewButton(iconName: string, label: string, onClick: () => void): HTMLButtonElement {
-  const btn = h("button", { class: "fs-view-btn", type: "button", ariaLabel: label, title: label });
-  btn.appendChild(iconSvg(iconName, 17));
+/** A Back/Forward/Up/Refresh button in the address row. */
+function navButton(iconName: string, title: string, onClick: () => void): HTMLButtonElement {
+  const btn = h("button", { class: "fx-navbtn", type: "button", title, ariaLabel: title.replace(/ \(.*\)$/, "") });
+  btn.appendChild(iconSvg(iconName, 16));
   btn.addEventListener("click", onClick);
   return btn;
 }
 
-function sortHeader(
+/** A command bar button: icon, optional label and a caret for menus. */
+function commandButton(
   label: string,
-  key: SortKey,
-  active: SortKey,
-  order: "asc" | "desc",
+  iconName: string,
+  title: string,
   onClick: () => void,
-  className = "",
-): HTMLTableCellElement {
-  const btn = h("button", { class: `fs-sort-btn${active === key ? " is-active" : ""}`, type: "button" }, label);
-  if (active === key) {
-    const arrow = h("span", { class: "fs-sort-arrow" });
-    arrow.appendChild(iconSvg(order === "asc" ? "arrowUp" : "arrowDown", 12));
-    btn.appendChild(arrow);
-  } else {
-    const arrow = h("span", { class: "fs-sort-arrow is-idle" });
-    arrow.appendChild(iconSvg("sort", 12));
-    btn.appendChild(arrow);
+  options: { label?: boolean; caret?: boolean; danger?: boolean; primary?: boolean } = {},
+): HTMLButtonElement {
+  const classes = ["fx-cmd"];
+  if (options.label) classes.push("has-label");
+  if (options.danger) classes.push("is-danger");
+  if (options.primary) classes.push("is-primary");
+  const btn = h("button", { class: classes.join(" "), type: "button", title, ariaLabel: label });
+  btn.appendChild(iconSvg(iconName, 16));
+  if (options.label) btn.appendChild(h("span", { class: "fx-cmd-label" }, label));
+  if (options.caret) {
+    btn.setAttribute("aria-haspopup", "menu");
+    const caret = h("span", { class: "fx-cmd-caret" });
+    caret.appendChild(iconSvg("chevronDown", 11));
+    btn.appendChild(caret);
   }
   btn.addEventListener("click", onClick);
-  const th = h("th", { class: className });
-  th.setAttribute("aria-sort", active === key ? (order === "asc" ? "ascending" : "descending") : "none");
-  th.appendChild(btn);
-  return th;
+  return btn;
+}
+
+function treeNote(text: string, depth: number): HTMLElement {
+  const note = h("div", { class: "fx-tree-note" }, text);
+  note.style.setProperty("--depth", String(depth));
+  return note;
+}
+
+function tileTitle(entry: FileEntry): string {
+  const lines = [entry.name, `Type: ${typeLabel(entry)}`];
+  if (entry.kind === "file") lines.push(`Size: ${formatBytes(entry.size)}`);
+  lines.push(`Date modified: ${formatDateTime(entry.modifiedAt)}`);
+  return lines.join("\n");
 }
 
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-function hasFileDrag(event: DragEvent): boolean {
+function isSafePath(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("/") && value.length <= 2048;
+}
+
+function hasDragType(event: DragEvent, type: string): boolean {
   const types = event.dataTransfer?.types;
   if (!types) return false;
   for (let i = 0; i < types.length; i += 1) {
-    if (types[i] === "Files") return true;
+    if (types[i] === type) return true;
   }
   return false;
 }
 
-function readViewPreference(): ViewMode {
+function prefersCoarsePointer(): boolean {
   try {
-    const stored = window.localStorage.getItem(VIEW_KEY);
-    if (stored === "grid" || stored === "list") return stored;
+    return window.matchMedia("(pointer: coarse)").matches;
   } catch {
-    /* storage disabled */
+    return false;
   }
-  return "list";
 }
 
 /** Mount the File Station for the shell. */
