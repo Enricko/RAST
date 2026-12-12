@@ -94,6 +94,7 @@ function humanizeAction(action: string): string {
     "terminal.open": "Terminal shell opened",
     "terminal.close": "Terminal shell closed",
     "code.start": "VS Code started",
+    "code.keep": "VS Code keep running changed",
     "docker.image.pull": "Image pulled",
     "docker.image.remove": "Image deleted",
     "docker.image.prune": "Unused images removed",

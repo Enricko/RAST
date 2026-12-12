@@ -339,6 +339,99 @@ async fn the_account_reaches_its_own_code_server_and_nothing_of_rasts() {
 }
 
 #[tokio::test]
+async fn an_administrator_keeps_their_own_workspace_running() {
+    use super::workspaces::keeps_running;
+    let rig = Rig::start().await;
+    rig.install();
+    let (boss, boss_id) = rig.login("boss").await;
+    let (_, alice_id) = rig.login("alice").await;
+    let (status, _, body) = rig
+        .send("GET", "/api/code/status", Some(&boss), &[], "")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (&seen["canKeepRunning"], &seen["keepRunning"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(!keeps_running(&rig.state, boss_id).await.unwrap());
+
+    // Without RAST's CSRF token nothing changes.
+    let json_type = ("content-type", "application/json");
+    let (status, _, _) = rig
+        .send(
+            "POST",
+            "/api/code/keep",
+            Some(&boss),
+            &[json_type],
+            r#"{"on":true}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!keeps_running(&rig.state, boss_id).await.unwrap());
+
+    super::workspaces::set_keeps_running(&rig.state, boss_id, true)
+        .await
+        .unwrap();
+    assert!(keeps_running(&rig.state, boss_id).await.unwrap());
+    let (_, _, body) = rig
+        .send("GET", "/api/code/status", Some(&boss), &[], "")
+        .await;
+    assert!(body.contains(r#""keepRunning":true"#), "{body}");
+
+    // Only administrators: a setting left from before a role change is
+    // worth nothing.
+    super::workspaces::set_keeps_running(&rig.state, alice_id, true)
+        .await
+        .unwrap();
+    assert!(!keeps_running(&rig.state, alice_id).await.unwrap());
+
+    super::workspaces::set_keeps_running(&rig.state, boss_id, false)
+        .await
+        .unwrap();
+    assert!(!keeps_running(&rig.state, boss_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
+    use super::{workspaces::reason_to_stop, Listed};
+    let rig = Rig::start().await;
+    let (_, boss_id) = rig.login("boss").await;
+    let workspace = |version: &str, running| Listed {
+        owner: boss_id,
+        running,
+        version: Some(version.into()),
+    };
+
+    // RAST just started and has not read the installed packages: the list of
+    // apps is empty, which does not say that VS Code was removed.
+    assert!(!rig.state.apps.known());
+    assert_eq!(
+        reason_to_stop(&rig.state, &workspace("1.0.0", true)).await,
+        None
+    );
+
+    rig.install();
+    let version = super::workspaces::installed_version(&rig.state).unwrap();
+    assert_eq!(
+        reason_to_stop(&rig.state, &workspace("0.0.1", true)).await,
+        Some("the package was updated")
+    );
+    // The same while RAST shuts down.
+    rig.state.apps.stop_all().await;
+    assert_eq!(
+        reason_to_stop(&rig.state, &workspace(&version, true)).await,
+        None
+    );
+    rig.install();
+    rig.state.apps.remove_for_tests(APP_ID);
+    assert_eq!(
+        reason_to_stop(&rig.state, &workspace(&version, true)).await,
+        Some("the package was removed")
+    );
+}
+
+#[tokio::test]
 async fn others_need_a_grant_and_never_reach_someone_elses_workspace() {
     let rig = Rig::start().await;
     rig.install();
