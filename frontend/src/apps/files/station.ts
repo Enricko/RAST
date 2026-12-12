@@ -39,6 +39,7 @@ import { openPreview } from "./preview";
 import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
 import { pickDestination } from "./picker";
+import { PICK_LIMIT, PICK_SEARCH_PAGE, type PickMode } from "./pick-mode";
 import { UploadManager } from "./upload";
 import {
   ACCESS_CHANGED_ITEM_MESSAGE,
@@ -96,6 +97,8 @@ type Section = "files" | "trash";
 type JobOutcome = "done" | "failed" | "cancelled";
 
 const VIEW_KEY = "rast.files.view";
+/** The file dialog keeps a view of its own. */
+const PICK_VIEW_KEY = "rast.files.pickView";
 const PANE_KEY = "rast.files.pane";
 const CHECKS_KEY = "rast.files.checkboxes";
 const SORT_KEY = "rast.files.sort";
@@ -181,6 +184,10 @@ type TreeChildren = FileEntry[] | "loading" | "error";
 export class FileStation {
   private readonly ctx: AppContext;
   private readonly lc: AppLifecycle;
+  /** Set when this is a file dialog (picker.ts), not the File Station app. */
+  private readonly pick: PickMode | null;
+  /** The file dialog's folder has more entries than it lists. */
+  private cut = false;
 
   // Persistent DOM (built in the constructor's helpers).
   private backButton!: HTMLButtonElement;
@@ -304,14 +311,16 @@ export class FileStation {
   private lastAccessSignature = "";
   private lastPermissionsRef: unknown = undefined;
 
-  constructor(ctx: AppContext) {
+  constructor(ctx: AppContext, pick: PickMode | null = null) {
     this.ctx = ctx;
+    this.pick = pick;
     this.lc = new AppLifecycle(ctx);
     this.history = new NavHistory("/");
-    this.view = parseView(readPref(VIEW_KEY));
-    this.paneOpen = readPref(PANE_KEY) !== "0";
+    this.view = parseView(readPref(pick ? PICK_VIEW_KEY : VIEW_KEY));
+    this.paneOpen = !pick && readPref(PANE_KEY) !== "0";
     const checks = readPref(CHECKS_KEY);
     this.showChecks = checks === null ? prefersCoarsePointer() : checks === "1";
+    if (pick && !pick.multiple) this.showChecks = false;
     this.readSortPreference();
     this.pins = readPins(this.userId());
     this.jobBar = progressBar();
@@ -404,14 +413,16 @@ export class FileStation {
 
     this.uploads = new UploadManager(this.ctx, this.lc, {
       currentDir: () => this.path,
-      onUploaded: () => {
+      onUploaded: (entry) => {
         /* refresh once the queue drains to keep requests bounded */
+        if (this.pick && entry?.path) this.pendingSelect = { path: entry.path };
       },
       onDrained: () => this.refresh(),
       maxUploadBytes: () => this.ctx.store.get().maxUploadBytes,
     });
 
     ctx.root.classList.add("fs-app", "fx-app");
+    if (pick) ctx.root.classList.add("fx-pick");
     ctx.root.append(
       addressBar,
       commandBar,
@@ -558,6 +569,22 @@ export class FileStation {
       this.moreButton,
     );
 
+    if (this.pick) {
+      const computer = this.pick.computer;
+      this.newButton = commandButton("New folder", "newItem", "New folder (Ctrl+Shift+N)", () => void this.createFolderHere(), { label: true });
+      this.filesCommands.replaceChildren(
+        this.newButton,
+        ...(computer
+          ? [commandButton("From this computer", "upload", "Choose files on the computer you are using", () => computer.browse(), { label: true })]
+          : this.pick.kind === "folder"
+            ? []
+            : [this.uploadButton]),
+        h("span", { class: "fx-cmd-sep", ariaHidden: true }),
+        this.sortButton,
+        this.viewButton,
+      );
+    }
+
     this.restoreButton = commandButton(
       "Restore",
       "restore",
@@ -587,7 +614,7 @@ export class FileStation {
       this.filesCommands,
       this.trashCommands,
       h("div", { class: "fx-cmd-spacer" }),
-      this.paneButton,
+      this.pick ? null : this.paneButton,
     );
   }
 
@@ -1021,6 +1048,25 @@ export class FileStation {
     const ctrl = event.ctrlKey || event.metaKey;
     const key = event.key;
     const lower = key.length === 1 ? key.toLowerCase() : key;
+    if (this.pick) {
+      if (event.defaultPrevented) return;
+      if (key === "Escape") {
+        event.preventDefault();
+        this.pick.cancel();
+        return;
+      }
+      // Enter presses the dialog's own buttons; on empty space it confirms.
+      const pressed = event.target instanceof Element ? event.target.closest("button, a, select") : null;
+      if (pressed && !this.panel.contains(pressed) && key !== "F5") {
+        if (!ctrl && !event.altKey) return;
+      } else if (key === "Enter" && this.panel.contains(document.activeElement) && this.selection.size === 0) {
+        event.preventDefault();
+        this.pick.choose();
+        return;
+      }
+      // Choosing files changes none of them.
+      if (key === "Delete" || (ctrl && ["c", "x", "v"].includes(lower)) || (event.altKey && lower === "p")) return;
+    }
 
     // Shortcuts that work even while typing in File Station's own boxes.
     if ((ctrl && !event.shiftKey && lower === "l") || (event.altKey && lower === "d") || key === "F4") {
@@ -1249,7 +1295,9 @@ export class FileStation {
       if (!list.some((root) => root.kind === "home")) {
         list.unshift({ name: "Home", path: "/", kind: "home" });
       }
-      this.roots = list;
+      const pick = this.pick;
+      this.roots = pick ? list.filter((root) => pick.offers(root)) : list;
+      if (pick) this.pins = this.pins.filter((pin) => list.every((root) => pick.offers(root) || !isWithin(pin, root.path)));
       this.rootsError = null;
     } catch (error) {
       if (isAbortError(error) || this.disposed) return;
@@ -1286,6 +1334,7 @@ export class FileStation {
     try {
       let items: FileEntry[];
       if (this.searching()) {
+        if (this.pick) this.perPage = PICK_SEARCH_PAGE;
         const result = await this.ctx.api.get<SearchPayload>(
           "/api/files/search",
           { q: this.query, path: this.path, page: this.page, perPage: this.perPage },
@@ -1296,6 +1345,9 @@ export class FileStation {
         this.search = { ...result, items };
         this.total = typeof result?.total === "number" ? result.total : items.length;
         this.page = typeof result?.page === "number" ? result.page : this.page;
+      } else if (this.pick) {
+        items = await this.listForPick(request.signal);
+        if (request.signal.aborted || this.disposed) return;
       } else {
         const listing = await this.ctx.api.get<FileListing>(
           "/api/files",
@@ -1316,6 +1368,11 @@ export class FileStation {
         this.page = typeof listing?.page === "number" ? listing.page : this.page;
         this.perPage = typeof listing?.perPage === "number" ? listing.perPage : this.perPage;
         this.total = typeof listing?.total === "number" ? listing.total : items.length;
+      }
+      const pick = this.pick;
+      if (pick) {
+        items = items.filter((entry) => pick.shows(entry));
+        if (!this.search || this.total <= this.perPage) this.total = items.length;
       }
       this.items = items;
       this.loadError = null;
@@ -1374,6 +1431,78 @@ export class FileStation {
       return;
     }
     this.applyPendingSelect();
+  }
+
+  /**
+   * A folder for the file dialog, whole: it shows some kinds of files only,
+   * and a page of the server's might hold none of them.
+   */
+  private async listForPick(signal: AbortSignal): Promise<FileEntry[]> {
+    const items: FileEntry[] = [];
+    let total = 0;
+    for (let page = 1; items.length < PICK_LIMIT; page += 1) {
+      const listing = await this.ctx.api.get<FileListing>(
+        "/api/files",
+        { path: this.path, page, perPage: 500, sort: "name", order: "asc" },
+        { signal },
+      );
+      if (page === 1) this.listing = listing;
+      const got = listingItems(listing);
+      items.push(...got);
+      total = Number(listing?.total) || items.length;
+      if (got.length === 0 || items.length >= total) break;
+    }
+    this.search = null;
+    this.page = 1;
+    this.perPage = PICK_LIMIT;
+    this.cut = total > PICK_LIMIT;
+    const wanted = this.query.toLowerCase();
+    return wanted ? items.filter((entry) => entry.name.toLowerCase().includes(wanted)) : items.slice(0, PICK_LIMIT);
+  }
+
+  /** The file dialog's side: where it is, and what is chosen there. */
+  get folder(): string {
+    return this.path;
+  }
+
+  get chosen(): FileEntry[] {
+    return this.selectedEntries();
+  }
+
+  /** Whether the account may only look at the folder shown. */
+  get readOnly(): boolean {
+    return this.readOnlyHere();
+  }
+
+  /** What a path is called in the address bar. */
+  labelOf(path: string): string {
+    return placeName(path, this.roots);
+  }
+
+  focusList(): void {
+    this.panel.focus({ preventScroll: true });
+  }
+
+  /** Nothing to choose from yet, or the folder could not be opened. */
+  get waiting(): boolean {
+    return this.loading || this.failed;
+  }
+
+  get failed(): boolean {
+    return this.loadError !== null || this.accessBlocked;
+  }
+
+  get incomplete(): boolean {
+    return this.cut;
+  }
+
+  async show(path: string): Promise<void> {
+    await this.navigate(path);
+  }
+
+  /** The kinds of files shown changed. */
+  relist(): void {
+    void this.loadListing();
   }
 
   /** Select the item File Station was asked to show, once its folder is listed. */
@@ -1498,6 +1627,7 @@ export class FileStation {
   }
 
   private async loadUsage(): Promise<void> {
+    if (this.pick) return;
     try {
       const usage = await this.ctx.api.get<UsageStats>("/api/files/usage");
       if (this.disposed) return;
@@ -1683,7 +1813,7 @@ export class FileStation {
     // Quick access.
     const quick = h("div", { class: "fx-nav-section", role: "group", ariaLabel: "Quick access" });
     quick.appendChild(h("div", { class: "fx-nav-head" }, iconSvg("star", 13), h("span", {}, "Quick access")));
-    if (this.pins.length === 0) {
+    if (this.pins.length === 0 && !this.pick) {
       quick.appendChild(h("div", { class: "fx-nav-hint" }, "Right-click a folder and pick Pin to Quick access."));
     }
     for (const pin of this.pins) {
@@ -1699,7 +1829,7 @@ export class FileStation {
       });
       quick.appendChild(item);
     }
-    this.navPane.appendChild(quick);
+    if (this.pins.length > 0 || !this.pick) this.navPane.appendChild(quick);
 
     // Locations with their folder trees.
     const places = h("div", { class: "fx-nav-section", role: "tree", ariaLabel: "Locations" });
@@ -1719,6 +1849,10 @@ export class FileStation {
       );
     }
     this.navPane.appendChild(places);
+    if (this.pick) {
+      this.navPane.scrollTop = scroll;
+      return;
+    }
 
     this.navPane.appendChild(h("div", { class: "fx-nav-divider" }));
     const trash = h(
@@ -1837,6 +1971,7 @@ export class FileStation {
         { label: "Paste", icon: "paste", disabled: !getClipboard(), onClick: () => void this.paste(path) },
         { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([path]) },
       ];
+      if (this.pick) menu.splice(3);
       contextMenu(event.clientX, event.clientY, menu, { ariaLabel: `${label} menu` });
     });
     const wrap = h("div", { class: "fx-tree-node", role: "none" }, row);
@@ -1969,7 +2104,9 @@ export class FileStation {
       for (const pin of this.pins) {
         items.push({ label: placeName(pin, this.roots), icon: "pin", onClick: () => void this.navigate(pin) });
       }
-      items.push("separator", { label: "Recycle bin", icon: "trash", onClick: () => void this.showSection("trash") });
+      if (!this.pick) {
+        items.push("separator", { label: "Recycle bin", icon: "trash", onClick: () => void this.showSection("trash") });
+      }
       contextMenu(rect.left, rect.bottom, items, { anchor: button, ariaLabel: "Locations" });
     });
     return button;
@@ -2106,6 +2243,18 @@ export class FileStation {
   }
 
   private renderEmpty(): void {
+    if (this.pick && !this.query) {
+      const [title, detail] =
+        this.pick.kind === "folder"
+          ? ["No folders in here", "You can choose this folder itself."]
+          : this.pick.kind === "save"
+            ? ["Nothing in here yet", "The file is saved in this folder."]
+            : ["No files to choose here", "Open another folder, or show all files."];
+      this.panel.appendChild(
+        h("div", { class: "fx-empty" }, iconSvg("folder", 28), h("div", { class: "empty-title" }, title), h("div", { class: "empty-detail" }, detail)),
+      );
+      return;
+    }
     if (this.query) {
       this.panel.appendChild(
         h(
@@ -2439,6 +2588,10 @@ export class FileStation {
       this.updateNavButtons();
       return;
     }
+    if (this.pick && !this.pick.multiple && this.selection.size > 1) {
+      const kept = this.focusPath && this.selection.has(this.focusPath) ? this.focusPath : [...this.selection][0];
+      this.selection = new Set(kept ? [kept] : []);
+    }
     const clip = getClipboard();
     const cut = clip?.mode === "cut" ? new Set(clip.paths) : null;
     for (const [path, el] of this.itemEls) {
@@ -2460,6 +2613,7 @@ export class FileStation {
     this.renderStatusCounts();
     this.renderDetailPane();
     this.updateNavButtons();
+    this.pick?.changed();
   }
 
   private updateCommandState(): void {
@@ -2730,6 +2884,7 @@ export class FileStation {
   }
 
   private selectAll(): void {
+    if (this.pick && !this.pick.multiple) return;
     for (const entry of this.items) this.selection.add(entry.path);
     this.updateSelectionUi();
   }
@@ -2757,6 +2912,10 @@ export class FileStation {
 
   /** Drag a rectangle over empty space to select what it touches. */
   private startMarquee(event: PointerEvent): void {
+    if (this.pick && !this.pick.multiple) {
+      if (this.selection.size > 0) this.clearSelection();
+      return;
+    }
     const additive = event.ctrlKey || event.metaKey || event.shiftKey;
     const base = additive ? new Set(this.selection) : new Set<string>();
     const factor = displayFactor() || 1;
@@ -2915,6 +3074,8 @@ export class FileStation {
     const root = rootOf(this.path, this.roots);
     // A shared folder's top goes up to Home, like a drive in "This PC".
     const parent = root && root.path === this.path ? "/" : parentPath(this.path);
+    // The file dialog may offer some locations only.
+    if (this.pick && !this.roots.some((place) => isWithin(parent, place.path))) return;
     const from = this.path;
     await this.navigate(parent);
     const entry = this.entryByPath(from);
@@ -2963,7 +3124,7 @@ export class FileStation {
 
   private async commitAddress(): Promise<void> {
     const typed = this.addressInput.value.trim();
-    if (/^(recycle bin|trash)$/i.test(typed)) {
+    if (!this.pick && /^(recycle bin|trash)$/i.test(typed)) {
       this.stopEditingAddress(true);
       await this.showSection("trash");
       return;
@@ -3048,7 +3209,7 @@ export class FileStation {
   private setView(view: ExplorerView): void {
     if (this.renaming) this.cancelRename();
     this.view = view;
-    writePref(VIEW_KEY, view);
+    writePref(this.pick ? PICK_VIEW_KEY : VIEW_KEY, view);
     this.applyLayoutState();
     this.renderPanel();
     this.updateSelectionUi();
@@ -3204,7 +3365,36 @@ export class FileStation {
     contextMenu(rect.left, rect.bottom, items, { anchor: this.moreButton, ariaLabel: "More commands" });
   }
 
+  /** The menu of an item in the file dialog. */
+  private showPickMenu(entry: FileEntry, x: number, y: number): void {
+    const pick = this.pick;
+    if (!pick) return;
+    const items: ContextMenuEntry[] = [];
+    if (entry.kind === "dir") {
+      items.push({ label: "Open", icon: "folder", onClick: () => void this.navigate(entry.path) });
+      if (pick.kind === "folder") items.push({ label: "Choose this folder", icon: "check", onClick: () => pick.choose() });
+      const pinned = this.pins.includes(entry.path);
+      items.push({
+        label: pinned ? "Unpin from Quick access" : "Pin to Quick access",
+        icon: pinned ? "unpin" : "pin",
+        onClick: () => this.togglePin(entry.path),
+      });
+    } else {
+      items.push({ label: "Choose", icon: "check", onClick: () => pick.choose() });
+    }
+    items.push(
+      "separator",
+      { label: "Rename", icon: "rename", shortcut: "F2", disabled: this.selection.size > 1, onClick: () => this.renameSelected() },
+      { label: "Properties", icon: "properties", shortcut: "Alt+Enter", onClick: () => this.showProperties() },
+    );
+    contextMenu(x, y, items, { ariaLabel: `${entry.name} menu` });
+  }
+
   private showItemMenu(entry: FileEntry, x: number, y: number): void {
+    if (this.pick) {
+      this.showPickMenu(entry, x, y);
+      return;
+    }
     const items: ContextMenuEntry[] = [];
     const openers = openersFor(this.ctx.desktop.apps(), entry);
     const several = this.selection.size > 1 && this.selection.has(entry.path);
@@ -3331,12 +3521,22 @@ export class FileStation {
       { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([this.path]) },
       { label: "Properties", icon: "properties", onClick: () => this.showProperties() },
     ];
+    if (this.pick) {
+      const kept = ["Refresh", "New folder", "Upload files…", "Properties"];
+      items.splice(0, items.length, ...items.filter((item) => item !== "separator" && kept.includes(item.label)));
+    }
     contextMenu(x, y, items, { ariaLabel: "Folder menu" });
   }
 
   private openEntry(entry: FileEntry): void {
     if (entry.kind === "dir") {
       void this.navigate(entry.path);
+    } else if (this.pick) {
+      if (!this.selection.has(entry.path)) {
+        this.selectSingle(entry);
+        this.updateSelectionUi();
+      }
+      this.pick.choose();
     } else if (previewKind(entry)) {
       openPreview(this.ctx, this.lc, entry);
     } else {
@@ -3474,7 +3674,7 @@ export class FileStation {
   }
 
   private onItemDragStart(event: DragEvent): void {
-    if (this.section !== "files" || this.renaming) {
+    if (this.section !== "files" || this.renaming || this.pick) {
       event.preventDefault();
       return;
     }
@@ -3515,7 +3715,7 @@ export class FileStation {
     const target = this.dropTarget(event.target);
     const dest = target?.dataset.drop;
     if (activeDrag || hasDragType(event, DRAG_TYPE)) {
-      if (!dest || !event.dataTransfer) {
+      if (this.pick || !dest || !event.dataTransfer) {
         this.setDropHighlight(null);
         return;
       }
@@ -3536,7 +3736,9 @@ export class FileStation {
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
       const folder = dest ?? this.path;
-      this.dropTitle.textContent = `Drop to upload to ${placeName(folder, this.roots)}`;
+      this.dropTitle.textContent = this.pick?.computer
+        ? "Drop to choose these files"
+        : `Drop to upload to ${placeName(folder, this.roots)}`;
       this.setDropHighlight(target && target !== this.panel ? target : null);
     }
   }
@@ -3547,6 +3749,7 @@ export class FileStation {
     const dest = target?.dataset.drop;
     const internal = activeDrag !== null || hasDragType(event, DRAG_TYPE);
     this.setDropHighlight(null);
+    if (internal && this.pick) return;
     if (internal) {
       event.preventDefault();
       let paths = activeDrag?.paths ?? [];
@@ -3570,7 +3773,9 @@ export class FileStation {
     this.dragDepth = 0;
     this.dropOverlay.classList.add("hidden");
     const files = event.dataTransfer?.files;
-    if (files && files.length > 0) this.uploads.enqueue(files, dest ?? this.path);
+    if (!files || files.length === 0) return;
+    if (this.pick?.computer) this.pick.computer.take([...files]);
+    else this.uploads.enqueue(files, dest ?? this.path);
   }
 
   private setDropHighlight(el: HTMLElement | null): void {

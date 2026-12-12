@@ -6,7 +6,7 @@ import { apiErrorMessage } from "../../core/api";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
-import { promptDialog } from "../../core/ui";
+import { pickUploads, promptDialog } from "../../core/ui";
 import { sanitizeDraft, sanitizeDraftHtml } from "./sanitize";
 import type { ComposeData, MailAddress, MailMessage, Upload } from "./types";
 
@@ -188,12 +188,13 @@ export async function compose(host: ComposeHost, start: Partial<ComposeData> = {
   }
   renderChips();
 
-  const picker = h("input", { type: "file", multiple: true, hidden: true }) as HTMLInputElement;
-  picker.addEventListener("change", () => {
-    const files = [...(picker.files ?? [])];
-    picker.value = "";
-    void attach(files);
-  });
+  async function chooseAttachments(): Promise<void> {
+    try {
+      await attach(await pickUploads(ctx, { multiple: true, title: "Attach files", confirmLabel: "Attach" }));
+    } catch (error) {
+      ctx.toast.error(apiErrorMessage(error));
+    }
+  }
   async function attach(files: File[]): Promise<void> {
     for (const file of files) {
       const total = data.attachments.reduce((sum, f) => sum + f.size, 0) + file.size;
@@ -260,11 +261,10 @@ export async function compose(host: ComposeHost, start: Partial<ComposeData> = {
       tool("underline", "Underline", format("underline")),
       tool("list-ul", "List", format("insertUnorderedList")),
       tool("link", "Link", () => void addLink()),
-      tool("attach", "Attach files", () => picker.click()),
+      tool("attach", "Attach files", () => void chooseAttachments()),
       status,
       h("span", { class: "mail-spacer" }),
       tool("trash", "Discard", () => void discard()),
-      picker,
     ),
   );
   panel.addEventListener("dragover", (e) => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); panel.classList.add("is-drop"); } });

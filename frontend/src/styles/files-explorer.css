@@ -1124,3 +1124,98 @@
     display: none;
   }
 }
+
+/* ----------------------------------------------------------- file dialog */
+
+/* File Station choosing files for another app (core/dialog-window.ts). The
+   app's window dims a little and waits under it. */
+.dialog-shade {
+  padding: 0;
+}
+
+.dialog-window {
+  min-width: 0;
+  min-height: 0;
+}
+
+.dialog-window.is-mobile .win-resize {
+  display: none;
+}
+
+.file-dialog .win-body {
+  overflow: hidden;
+}
+
+.file-dialog .fx-pick {
+  flex: 1;
+  height: auto;
+}
+
+.fx-pick .live-badge,
+.fx-pick .fx-status-clip {
+  display: none;
+}
+
+.fx-pick-foot {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 250px);
+  gap: 10px 12px;
+  align-items: center;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.fx-pick-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  grid-column: 1 / -1;
+}
+
+.fx-pick-line:has(+ .fx-pick-kinds) {
+  grid-column: 1;
+}
+
+.fx-pick-label {
+  flex: none;
+  color: var(--text-dim);
+}
+
+.fx-pick-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.fx-pick-kinds {
+  min-width: 0;
+  width: 100%;
+}
+
+.fx-pick-foot .fx-pick-error {
+  margin: 0;
+  min-height: 0;
+}
+
+.fx-pick-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.fx-pick-actions .btn {
+  min-width: 96px;
+  justify-content: center;
+}
+
+@container win (max-width: 560px) {
+  .fx-pick-foot {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fx-pick-line:has(+ .fx-pick-kinds) {
+    grid-column: 1;
+  }
+}

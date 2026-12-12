@@ -84,6 +84,9 @@
     "errorMessage",
     "modal",
     "pickFiles",
+    "pickFolder",
+    "pickSave",
+    "pickUploads",
     "promptDialog",
     "sparkline"
   ]
