@@ -48,6 +48,7 @@ import type {
   ArtifactView,
   CatalogStatus,
   ConsumerView,
+  DockerSetup,
   ExecutablePath,
   InstalledView,
   JobEvent,
@@ -59,6 +60,10 @@ import type {
   ServerComponent,
   VersionChoice,
 } from "./types";
+
+/** The Docker app, and the server component it needs (src/packages/docker_engine.rs). */
+const DOCKER_APP = "applications";
+const DOCKER_COMPONENT = "docker";
 
 interface LiveJob {
   jobId: string;
@@ -400,7 +405,8 @@ class PackageCenterApp {
       const component = (known?.packageId ?? this.packageForJob(id) ?? "").startsWith("component:")
         ? this.overview?.components?.find((c) => `component:${c.id}` === (known?.packageId ?? this.packageForJob(id)))
         : undefined;
-      if (component && kind === "job.done") this.ctx.toast.success(`${component.name} is installed.`);
+      const said = typeof data.result?.message === "string" ? data.result.message : "";
+      if (component && kind === "job.done") this.ctx.toast.success(said || `${component.name} is installed.`);
       if (component && kind === "job.failed") this.ctx.toast.error(data.error || `${component.name} was not installed.`);
       // installVersion reports its own jobs; this covers jobs started elsewhere.
       if (!this.busy.has(id) && this.cancelling.delete(id)) this.reportCancel(kind, known?.packageId ?? this.packageForJob(id));
@@ -963,7 +969,7 @@ class PackageCenterApp {
         h(
           "div",
           { class: "pkg-hero-body" },
-          h("div", { class: "pkg-hero-publisher" }, iconSvg("shield", 13), "Ubuntu · Server component"),
+          h("div", { class: "pkg-hero-publisher" }, iconSvg("shield", 13), `${c.publisher ?? "Ubuntu"} · Server component`),
           h("h2", { class: "pkg-hero-name" }, c.name),
           h("div", { class: `pkg-hero-status is-${c.installed === "all" ? "installed" : "available"}` }, c.version ? `${status} · ${c.version}` : status),
           this.componentAction(c, "hero"),
@@ -992,10 +998,10 @@ class PackageCenterApp {
     );
     const items: Array<[string, string]> = [
       ["Used by", c.usedBy],
-      ["From", "Ubuntu's package archive, with apt (signed by Ubuntu)"],
+      ["From", c.from ?? "Ubuntu's package archive, with apt (signed by Ubuntu)"],
       ["Installs", c.packages.length ? c.packages.join(", ") : "Everything is installed"],
-      ["Updates", "With the server's other Ubuntu updates"],
-      ["Who installs it", "Administrators (Terminal must be on: apt runs as root)"],
+      ["Updates", c.from ? "With the server's other package updates" : "With the server's other Ubuntu updates"],
+      ["Who installs it", "Administrators (Terminal must be on: the install runs as root)"],
     ];
     content.appendChild(
       h(
@@ -1005,6 +1011,32 @@ class PackageCenterApp {
         h("dl", { class: "pkg-info" }, ...items.map(([k, v]) => h("div", { class: "pkg-info-item" }, h("dt", {}, k), h("dd", {}, v)))),
       ),
     );
+  }
+
+  /** The Docker app's page: what of Docker the server has, with Install. */
+  private dockerEngineSection(engine: ServerComponent): HTMLElement {
+    const state =
+      engine.installed === "all"
+        ? `Docker is ready${engine.version ? ` (Docker ${engine.version})` : ""}.`
+        : `The Docker app needs ${engine.packages.join(", ")} on the server.`;
+    const open = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Details");
+    open.addEventListener("click", () => this.openAppPage(`component:${engine.id}`));
+    return h(
+      "section",
+      { class: "pkg-section" },
+      h("h3", { class: "pkg-section-title" }, "Docker on this server"),
+      h("p", { class: "pkg-about" }, state, " ", open),
+      this.componentAction(engine, "hero") ?? h("span"),
+      this.componentProgress(engine, "hero"),
+    );
+  }
+
+  /** Show the Docker setup job that Install on the Docker app started. */
+  private followDockerJob(jobId: string): void {
+    const packageId = `component:${DOCKER_COMPONENT}`;
+    if (!this.jobs.has(jobId)) this.jobs.set(jobId, { jobId, packageId, progress: 0, total: 0, message: "Installing Docker" });
+    this.ctx.toast.info("Installing Docker Engine on the server…");
+    this.paintProgress(packageId);
   }
 
   private appIconEl(app: AppPackage, size: "tile" | "hero"): HTMLElement {
@@ -1051,6 +1083,10 @@ class PackageCenterApp {
       ),
       h("p", { class: "pkg-about" }, app.description),
     );
+    if (app.id === DOCKER_APP) {
+      const engine = this.overview.components?.find((c) => c.id === DOCKER_COMPONENT);
+      if (engine) content.appendChild(this.dockerEngineSection(engine));
+    }
     const items: Array<[string, string]> = [
       ["Developer", "RAST"],
       ["Version", this.ctx.store.get().version ? `RAST ${this.ctx.store.get().version}` : "Comes with RAST"],
@@ -1097,10 +1133,14 @@ class PackageCenterApp {
     const id = encodeURIComponent(app.id);
     try {
       const res = installed
-        ? await this.ctx.api.post<{ apps?: AppPackage[] }>(`/api/packages/apps/${id}/install`)
-        : await this.ctx.api.del<{ apps?: AppPackage[] }>(`/api/packages/apps/${id}`, { confirm: app.id });
+        ? await this.ctx.api.post<{ apps?: AppPackage[]; docker?: DockerSetup }>(`/api/packages/apps/${id}/install`)
+        : await this.ctx.api.del<{ apps?: AppPackage[]; docker?: DockerSetup }>(`/api/packages/apps/${id}`, { confirm: app.id });
       if (this.overview && res?.apps) this.overview.apps = res.apps;
       this.ctx.toast.success(installed ? `${app.name} is installed` : `${app.name} was uninstalled`);
+      // Installing the Docker app also adds Docker on the server.
+      const docker = installed ? res?.docker : undefined;
+      if (docker?.jobId) this.followDockerJob(docker.jobId);
+      else if (docker?.error) this.ctx.toast.warning(docker.error);
       // The desktop, menus and this window follow the new permissions.
       await this.ctx.refreshUser().catch(() => undefined);
     } catch (error) {

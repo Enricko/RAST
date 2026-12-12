@@ -873,7 +873,16 @@ class ApplicationsApp {
       h("li", {}, "rast-worker.service started (systemctl status rast-worker)"),
       h("li", {}, "Worker socket readable by the rast service user"),
     );
-    return h("div", { class: "appmgmt-prereq-box" }, h("div", { class: "small" }, "Prerequisites"), list);
+    const box = h("div", { class: "appmgmt-prereq-box" }, h("div", { class: "small" }, "Prerequisites"), list);
+    // App Center adds all of the above in one step (Docker Engine component).
+    if (this.ctx.store.isAdmin()) {
+      const install = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Install Docker from App Center");
+      install.addEventListener("click", () => this.ctx.openApp("packages", { component: "docker" }));
+      box.appendChild(install);
+    } else {
+      box.appendChild(h("div", { class: "small muted" }, "An administrator can install Docker from App Center."));
+    }
+    return box;
   }
 
   private renderSidebar(): void {
