@@ -6,8 +6,10 @@
   /* Cards keep a small margin from the screen edges and the taskbar. */
   --widget-margin: 12px;
   position: absolute;
-  inset: var(--widget-margin) var(--widget-margin)
-    calc(var(--taskbar-total, var(--taskbar-h)) + var(--widget-margin)) var(--widget-margin);
+  /* --desk-*: the space the taskbar takes on each edge (taskbar-edges.css). */
+  inset: calc(var(--desk-top, 0px) + var(--widget-margin)) calc(var(--desk-right, 0px) + var(--widget-margin))
+    calc(var(--desk-bottom, var(--taskbar-total, var(--taskbar-h))) + var(--widget-margin))
+    calc(var(--desk-left, 0px) + var(--widget-margin));
   /* Above the desktop icons (2, earlier in the DOM), below windows (3). */
   z-index: 2;
   pointer-events: none;

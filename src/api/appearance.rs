@@ -103,11 +103,12 @@ pub async fn update_appearance(
             .object("appearance", user.id.to_string())
             .success()
             .detail(format!(
-                "theme={} wallpaper={} widgets={} pins={}",
+                "theme={} wallpaper={} widgets={} pins={} taskbar={}",
                 updated.theme,
                 updated.wallpaper.kind,
                 updated.widgets.len(),
-                updated.taskbar_pins.join(",")
+                updated.taskbar_pins.join(","),
+                updated.taskbar_position
             ))
             .ip(ip.as_string()),
     )
@@ -549,6 +550,17 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["taskbarPins"], json!(["logs", "files"]));
+        assert_eq!(body["taskbarPosition"], "bottom");
+
+        let (status, body) = json_call(
+            &app,
+            Method::PUT,
+            "/api/appearance",
+            json!({"taskbarPosition": "top"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["taskbarPosition"], "top");
 
         // Persisted across requests.
         let (status, body) = json_call(&app, Method::GET, "/api/appearance", Value::Null).await;
@@ -556,6 +568,7 @@ mod tests {
         assert_eq!(body["theme"], "dark");
         assert_eq!(body["wallpaper"]["builtinId"], "forest-mist");
         assert_eq!(body["taskbarPins"], json!(["logs", "files"]));
+        assert_eq!(body["taskbarPosition"], "top");
 
         // Invalid payloads are rejected with our JSON error shape.
         for payload in [
@@ -570,6 +583,7 @@ mod tests {
             json!({"wallpaper": {"kind": "upload"}}),
             json!({"taskbarPins": ["weather"]}),
             json!({"taskbarPins": ["files", "files"]}),
+            json!({"taskbarPosition": "middle"}),
         ] {
             let (status, body) = json_call(&app, Method::PUT, "/api/appearance", payload).await;
             assert_eq!(

@@ -110,6 +110,8 @@ export class WindowManager {
   private focusedId: string | null = null;
   private readonly options: WindowManagerOptions;
   private readonly stopDisplayWatch: () => void;
+  /** Follows the layer itself (the taskbar moving to another edge resizes it). */
+  private readonly hostObserver: ResizeObserver | null;
   private readonly resizeHandler: () => void;
   private resizeFrame: number | undefined;
   private cascade = 0;
@@ -130,6 +132,8 @@ export class WindowManager {
     // browser viewport, so a scale change re-lays windows out like a resize.
     this.stopDisplayWatch = onDisplayChange(() => this.resizeHandler());
     window.addEventListener("resize", this.resizeHandler);
+    this.hostObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.resizeHandler()) : null;
+    this.hostObserver?.observe(host);
   }
 
   get isMobile(): boolean {
@@ -315,6 +319,7 @@ export class WindowManager {
     this.snapPreview?.remove();
     this.snapPreview = null;
     window.removeEventListener("resize", this.resizeHandler);
+    this.hostObserver?.disconnect();
     this.stopDisplayWatch();
     this.emitChange();
   }

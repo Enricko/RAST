@@ -1,0 +1,250 @@
+/* ==========================================================================
+   Taskbar edge (Control Panel → Appearance → Taskbar position) and
+   drag-to-reorder. Loaded last (main.ts).
+
+   The account's edge is `data-taskbar` on the document root (core/appearance.ts).
+   --desk-top/right/bottom/left are the space the taskbar takes on each edge;
+   windows, desktop icons, widgets, toasts and the panels keep clear of it.
+   ========================================================================== */
+
+.desktop {
+  /* Width of a taskbar on the left or right edge. */
+  --taskbar-side: var(--taskbar-h);
+  --desk-top: 0px;
+  --desk-right: 0px;
+  --desk-bottom: var(--taskbar-total);
+  --desk-left: 0px;
+}
+
+:root[data-taskbar="top"] .desktop {
+  --desk-top: var(--taskbar-h);
+  --desk-bottom: var(--safe-bottom);
+}
+
+:root[data-taskbar="left"] .desktop {
+  --desk-left: var(--taskbar-side);
+  --desk-bottom: var(--safe-bottom);
+}
+
+:root[data-taskbar="right"] .desktop {
+  --desk-right: var(--taskbar-side);
+  --desk-bottom: var(--safe-bottom);
+}
+
+/* An app's own window page has no taskbar. */
+:root .desktop.desktop-solo {
+  --desk-top: 0px;
+  --desk-right: 0px;
+  --desk-bottom: 0px;
+  --desk-left: 0px;
+}
+
+/* ------------------------------------------------------------------- top */
+
+:root[data-taskbar="top"] .taskbar {
+  top: 0;
+  bottom: auto;
+  height: var(--taskbar-h);
+  padding: 0 12px;
+  border-top: 0;
+  border-bottom: 1px solid var(--taskbar-border);
+  box-shadow: 0 1px 0 rgba(20, 30, 42, 0.03), 0 6px 20px rgba(20, 30, 42, 0.07);
+}
+
+:root[data-taskbar="top"] .taskbar-app-indicator {
+  top: 3px;
+  bottom: auto;
+}
+
+/* -------------------------------------------------------- left and right */
+
+:root[data-taskbar="left"] .taskbar,
+:root[data-taskbar="right"] .taskbar {
+  top: 0;
+  bottom: 0;
+  width: var(--taskbar-side);
+  height: auto;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0 calc(10px + var(--safe-bottom));
+  border-top: 0;
+}
+
+:root[data-taskbar="left"] .taskbar {
+  left: 0;
+  right: auto;
+  border-right: 1px solid var(--taskbar-border);
+  box-shadow: 1px 0 0 rgba(20, 30, 42, 0.03), 6px 0 20px rgba(20, 30, 42, 0.07);
+}
+
+:root[data-taskbar="right"] .taskbar {
+  left: auto;
+  right: 0;
+  border-left: 1px solid var(--taskbar-border);
+  box-shadow: -1px 0 0 rgba(20, 30, 42, 0.03), -6px 0 20px rgba(20, 30, 42, 0.07);
+}
+
+:root[data-taskbar="left"] .taskbar-apps,
+:root[data-taskbar="right"] .taskbar-apps {
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+/* Icon-only buttons, like a vertical Windows taskbar. */
+:root[data-taskbar="left"] .taskbar-app,
+:root[data-taskbar="right"] .taskbar-app {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  justify-content: center;
+}
+
+:root[data-taskbar="left"] .taskbar-app-label,
+:root[data-taskbar="right"] .taskbar-app-label,
+:root[data-taskbar="left"] .tray-clock-date,
+:root[data-taskbar="right"] .tray-clock-date,
+:root[data-taskbar="left"] .user-chip-text,
+:root[data-taskbar="right"] .user-chip-text {
+  display: none;
+}
+
+/* The running marker sits on the desktop side of the button. */
+:root[data-taskbar="left"] .taskbar-app-indicator,
+:root[data-taskbar="right"] .taskbar-app-indicator {
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%);
+}
+
+:root[data-taskbar="left"] .taskbar-app-indicator {
+  left: auto;
+  right: 2px;
+}
+
+:root[data-taskbar="right"] .taskbar-app-indicator {
+  left: 2px;
+  right: auto;
+}
+
+:root[data-taskbar="left"] .taskbar-app.is-active .taskbar-app-indicator,
+:root[data-taskbar="right"] .taskbar-app.is-active .taskbar-app-indicator {
+  width: 5px;
+  height: 14px;
+}
+
+:root[data-taskbar="left"] .taskbar-tray,
+:root[data-taskbar="right"] .taskbar-tray {
+  flex-direction: column;
+}
+
+:root[data-taskbar="left"] .tray-clock,
+:root[data-taskbar="right"] .tray-clock {
+  width: 48px;
+  height: auto;
+  padding: 5px 0;
+  align-items: center;
+  text-align: center;
+}
+
+:root[data-taskbar="left"] .tray-clock-time,
+:root[data-taskbar="right"] .tray-clock-time {
+  font-size: 11.5px;
+}
+
+:root[data-taskbar="left"] .user-chip,
+:root[data-taskbar="right"] .user-chip {
+  width: 40px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* ---------------------------------------------------- panels and toasts */
+
+/* Start menu and tray panels open next to the taskbar. */
+:root[data-taskbar="top"] .desktop .menu-panel {
+  top: calc(var(--desk-top) + 10px);
+  bottom: auto;
+}
+
+:root[data-taskbar="left"] .desktop .menu-panel,
+:root[data-taskbar="right"] .desktop .menu-panel {
+  top: auto;
+  bottom: calc(var(--desk-bottom) + 10px);
+}
+
+:root[data-taskbar="left"] .desktop .menu-panel {
+  left: calc(var(--desk-left) + 10px);
+  right: auto;
+}
+
+:root[data-taskbar="right"] .desktop .menu-panel {
+  left: auto;
+  right: calc(var(--desk-right) + 10px);
+}
+
+/* The start button is at the top of a vertical taskbar: so is the menu. */
+:root[data-taskbar="left"] .desktop .menu-panel.start-menu,
+:root[data-taskbar="right"] .desktop .menu-panel.start-menu {
+  top: 10px;
+  bottom: auto;
+  height: min(640px, calc(100 * var(--vh) - 20px - var(--safe-bottom)));
+}
+
+:root[data-taskbar="top"] .desktop .menu-panel.start-menu {
+  height: min(640px, calc(100 * var(--vh) - var(--taskbar-h) - 22px - var(--safe-bottom)));
+}
+
+.desktop .toast-center {
+  right: calc(var(--desk-right) + 16px);
+  bottom: calc(var(--desk-bottom) + 16px);
+}
+
+@container rast-stage (max-width: 820px) {
+  :root[data-taskbar="left"] .desktop .menu-panel:not(.start-menu),
+  :root[data-taskbar="right"] .desktop .menu-panel:not(.start-menu) {
+    left: calc(var(--desk-left) + 8px);
+    right: calc(var(--desk-right) + 8px);
+    width: auto;
+  }
+
+  :root[data-taskbar="top"] .desktop .menu-panel {
+    top: calc(var(--desk-top) + 8px);
+  }
+
+  .desktop .toast-center {
+    left: calc(var(--desk-left) + 8px);
+    right: calc(var(--desk-right) + 8px);
+    bottom: calc(var(--desk-bottom) + 8px);
+  }
+
+  /* Phones: the first five apps along a vertical taskbar too. */
+  :root[data-taskbar="left"] .taskbar-app,
+  :root[data-taskbar="right"] .taskbar-app {
+    width: 40px;
+  }
+}
+
+/* ------------------------------------------------------- drag to reorder */
+
+.taskbar-apps.is-reordering .taskbar-app {
+  transition: transform 0.16s cubic-bezier(0.22, 0.8, 0.3, 1), background-color 0.12s ease;
+}
+
+.taskbar-apps.is-reordering .taskbar-app.is-dragging {
+  z-index: 1;
+  transition: none;
+  cursor: grabbing;
+  background: var(--taskbar-pressed);
+  border-color: var(--taskbar-active-border);
+  color: var(--taskbar-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .taskbar-apps.is-reordering .taskbar-app {
+    transition: none;
+  }
+}
