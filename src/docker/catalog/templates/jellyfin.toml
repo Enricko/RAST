@@ -1,0 +1,41 @@
+id = "jellyfin"
+name = "Jellyfin"
+category = "Media"
+summary = "Stream your movies, shows and music to any device."
+description = "Jellyfin is a free media server. It organises your films, series and music and streams them to browsers, TVs and phones. You create the first account in its setup wizard."
+website = "https://jellyfin.org"
+color = "#7b3fbf"
+monogram = "Jf"
+images = ["jellyfin/jellyfin:12"]
+notes = [
+  "Open Jellyfin and follow its setup wizard to create your account and add the /media library.",
+  "Your media goes in the app's own media volume. Hardware transcoding and network discovery are not available, because RAST apps run without device access or host networking.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8096"
+
+[compose]
+text = '''
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:12
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:8096"
+    volumes:
+      - config:/config
+      - cache:/cache
+      - media:/media
+volumes:
+  config: {}
+  cache: {}
+  media: {}
+'''

@@ -11486,3 +11486,89 @@ async fn alert_emails_explain_what_mail_still_needs() {
     );
     assert_eq!(report["webhook"], Value::Null);
 }
+
+#[tokio::test]
+async fn app_catalog_is_listed_and_installs_are_checked() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+
+    let (status, _, body) = server
+        .request("GET", "/api/apps/catalog", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items");
+    assert!(items.len() >= 10, "{body}");
+    let nextcloud = items
+        .iter()
+        .find(|item| item["id"] == "nextcloud")
+        .expect("nextcloud");
+    assert!(nextcloud["compose"].as_str().unwrap().contains("services:"));
+    assert!(nextcloud["images"].as_array().unwrap().len() >= 2);
+    // Generated secrets are fields of kind `secret`, never values.
+    let fields = nextcloud["fields"].as_array().unwrap();
+    assert!(fields.iter().any(|f| f["kind"] == "secret"));
+    assert!(fields.iter().all(|f| f.get("value").is_none()));
+
+    // Catalog and installs are for administrators only.
+    let (status, _, _) = server
+        .request("GET", "/api/apps/catalog", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/apps/catalog/jellyfin/install",
+            Some(json!({"values": {}})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/apps/catalog/no-such-app/install",
+            Some(json!({"values": {}})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Form errors come back as 400 before Docker is needed.
+    for values in [
+        json!({"HTTP_PORT": "99999"}),
+        json!({"UNKNOWN": "x"}),
+        json!({"TRUSTED_DOMAINS": "nas"}), // no admin password
+    ] {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/apps/catalog/nextcloud/install",
+                Some(json!({"values": values})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{values}: {body}");
+    }
+
+    // A valid form gets as far as Docker, which is not running here.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/apps/catalog/jellyfin/install",
+            Some(json!({"name": "Films", "values": {"HTTP_PORT": "8096"}})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "nothing is created without Docker");
+}

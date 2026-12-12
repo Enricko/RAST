@@ -1,0 +1,49 @@
+id = "gitea"
+name = "Gitea"
+category = "Development"
+summary = "Host your own Git repositories, issues and pull requests."
+description = "Gitea is a lightweight Git server with a web interface for repositories, issues, pull requests and code review. It stores everything in a built-in SQLite database."
+website = "https://about.gitea.com"
+color = "#609926"
+monogram = "Gt"
+images = ["gitea/gitea:28-rootless"]
+notes = [
+  "Open Gitea to finish setup. The database is already chosen; set the server address and create the admin account there.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "3000"
+
+[[fields]]
+key = "SSH_PORT"
+label = "SSH port for git"
+kind = "port"
+default = "2222"
+help = "Used for git clone and push over SSH."
+
+[compose]
+text = '''
+services:
+  gitea:
+    image: gitea/gitea:28-rootless
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:3000"
+      - "${SSH_PORT}:2222"
+    environment:
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__server__SSH_PORT: ${SSH_PORT}
+    volumes:
+      - data:/var/lib/gitea
+      - config:/etc/gitea
+volumes:
+  data: {}
+  config: {}
+'''

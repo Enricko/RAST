@@ -1,0 +1,46 @@
+id = "syncthing"
+name = "Syncthing"
+category = "Files & sync"
+summary = "Keep folders in sync between this server and your devices."
+description = "Syncthing syncs folders directly between your computers, phones and this server, without a cloud in the middle. Files are encrypted in transit."
+website = "https://syncthing.net"
+color = "#0891d1"
+monogram = "St"
+images = ["syncthing/syncthing:2"]
+notes = [
+  "Set a GUI user name and password in Syncthing's settings right after opening it. Until then anyone on your network can open it.",
+  "Local discovery is off because RAST apps don't use host networking. Add devices by their ID.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8384"
+
+[[fields]]
+key = "SYNC_PORT"
+label = "Sync port"
+kind = "port"
+default = "22000"
+help = "Other devices connect to this port. Open it in your router to sync from outside your network."
+
+[compose]
+text = '''
+services:
+  syncthing:
+    image: syncthing/syncthing:2
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:8384"
+      - "${SYNC_PORT}:22000/tcp"
+      - "${SYNC_PORT}:22000/udp"
+    volumes:
+      - data:/var/syncthing
+volumes:
+  data: {}
+'''

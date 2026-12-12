@@ -1,0 +1,39 @@
+id = "navidrome"
+name = "Navidrome"
+category = "Media"
+summary = "Stream your music collection from anywhere."
+description = "Navidrome is a music server with a modern web player. It also works with Subsonic apps on phones and desktops."
+website = "https://www.navidrome.org"
+color = "#0560b5"
+monogram = "Nd"
+images = ["deluan/navidrome:latest"]
+notes = [
+  "The first account you create when you open Navidrome becomes the admin.",
+  "Your music goes in the app's own music volume.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "4533"
+
+[compose]
+text = '''
+services:
+  navidrome:
+    image: deluan/navidrome:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:4533"
+    volumes:
+      - data:/data
+      - music:/music
+volumes:
+  data: {}
+  music: {}
+'''

@@ -8,6 +8,7 @@
 //! one JSON line out, enforces per-operation deadlines, and validates that the
 //! response belongs to the request that was sent.
 
+pub mod catalog;
 pub mod compose;
 pub mod containers;
 pub mod exec;

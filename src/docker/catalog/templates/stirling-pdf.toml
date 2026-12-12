@@ -1,0 +1,38 @@
+id = "stirling-pdf"
+name = "Stirling PDF"
+category = "Productivity"
+summary = "Merge, split, convert, sign and edit PDFs in your browser."
+description = "Stirling PDF is a toolbox of more than fifty PDF tools: merge, split, compress, convert to and from Office files, OCR, sign and redact. Files are processed on this server and not sent anywhere else."
+website = "https://www.stirlingpdf.com"
+color = "#d9302c"
+monogram = "Sp"
+images = ["stirlingtools/stirling-pdf:latest"]
+notes = [
+  "There is no sign-in by default, so anyone who can reach the port can use it.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8082"
+
+[compose]
+text = '''
+services:
+  stirling-pdf:
+    image: stirlingtools/stirling-pdf:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:8080"
+    volumes:
+      - configs:/configs
+      - logs:/logs
+volumes:
+  configs: {}
+  logs: {}
+'''

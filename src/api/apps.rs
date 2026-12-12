@@ -45,7 +45,7 @@ use crate::{
     auth::{AdminUser, AuthUser},
     db,
     docker::{
-        compose,
+        catalog, compose,
         containers::derive_status,
         protocol::{validate_slug, WorkerOp, WorkerRequest},
         DockerError,
@@ -95,6 +95,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/docker/containers", get(docker_containers))
         .route("/api/docker/import", post(docker_import))
         .route("/api/apps", get(list_apps).post(create_app))
+        .route("/api/apps/catalog", get(list_catalog))
+        .route("/api/apps/catalog/{id}/install", post(install_catalog_app))
         .route("/api/apps/{id}", get(get_app).delete(delete_app))
         .route("/api/apps/{id}/start", post(start_app))
         .route("/api/apps/{id}/stop", post(stop_app))
@@ -130,6 +132,16 @@ pub struct CreateAppRequest {
     pub compose: String,
     #[serde(default)]
     pub env: Vec<EnvInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogInstallRequest {
+    /// Display name; defaults to the template's name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Install-form values by field key (secrets are generated server-side).
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -428,9 +440,39 @@ pub async fn create_app(
     admin: AdminUser,
     Json(request): Json<CreateAppRequest>,
 ) -> AppResult<Json<Value>> {
-    let name = validate_app_name(&request.name)?;
-    let stored_env = build_stored_env(&state.secrets, &request.env)?;
-    let compose_text = request.compose.trim().to_string();
+    create_managed_app(
+        &state,
+        &admin,
+        &request.name,
+        &request.compose,
+        &request.env,
+        None,
+    )
+    .await
+}
+
+/// Where a new app came from, when it is a catalog install.
+struct CatalogOrigin {
+    template_id: String,
+    /// Images downloaded before the first start (Compose `up` has a short
+    /// deadline and the first pull of a large image can exceed it).
+    images: Vec<String>,
+}
+
+/// Shared by `POST /api/apps` and catalog installs: validate, stage the files,
+/// have the worker validate them, insert the row and queue the deploy job.
+async fn create_managed_app(
+    state: &AppState,
+    admin: &AdminUser,
+    name: &str,
+    compose: &str,
+    env: &[EnvInput],
+    catalog: Option<CatalogOrigin>,
+) -> AppResult<Json<Value>> {
+    let state = state.clone();
+    let name = validate_app_name(name)?;
+    let stored_env = build_stored_env(&state.secrets, env)?;
+    let compose_text = compose.trim().to_string();
     if compose_text.len() > MAX_COMPOSE_BYTES {
         return Err(AppError::bad_request(format!(
             "compose file is too large (max {MAX_COMPOSE_BYTES} bytes)"
@@ -478,12 +520,22 @@ pub async fn create_app(
         return Err(error.into());
     }
 
-    let job_id = match enqueue_app_job(&state, &id, &slug, AppAction::Deploy, &admin.0).await {
+    let enqueued = match &catalog {
+        Some(origin) => {
+            enqueue_catalog_install_job(&state, &id, &slug, origin.images.clone(), &admin.0).await
+        }
+        None => enqueue_app_job(&state, &id, &slug, AppAction::Deploy, &admin.0).await,
+    };
+    let job_id = match enqueued {
         Ok(job_id) => job_id,
         Err(error) => {
             mark_app_error(&state, &id, &error.public_message()).await;
             return Err(error);
         }
+    };
+    let detail = match &catalog {
+        Some(origin) => format!("job {job_id}, catalog {}", origin.template_id),
+        None => format!("job {job_id}"),
     };
     audit::record_with_events(
         &state.db,
@@ -493,7 +545,7 @@ pub async fn create_app(
             .object("app", &id)
             .path(&slug)
             .success()
-            .detail(format!("job {job_id}")),
+            .detail(detail),
     )
     .await;
     let app = load_app(&state, &id).await?;
@@ -501,6 +553,55 @@ pub async fn create_app(
         "app": app_json(&app, &state.secrets, true, &[], &app.status),
         "jobId": job_id,
     })))
+}
+
+/// GET /api/apps/catalog — the one-click app catalog.
+pub async fn list_catalog(_admin: AdminUser) -> AppResult<Json<Value>> {
+    let items: Vec<Value> = catalog::templates()
+        .iter()
+        .map(catalog::Template::to_json)
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// POST /api/apps/catalog/{id}/install `{name?, values}` — render a catalog
+/// template into a managed app and deploy it. The result has the same shape
+/// as `POST /api/apps`.
+pub async fn install_catalog_app(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<CatalogInstallRequest>,
+) -> AppResult<Json<Value>> {
+    let template = catalog::find(&id).ok_or(AppError::NotFound("no such app in the catalog"))?;
+    let rendered = catalog::render(template, &request.values).map_err(AppError::bad_request)?;
+    let env: Vec<EnvInput> = rendered
+        .env
+        .into_iter()
+        .map(|entry| EnvInput {
+            key: entry.key,
+            value: entry.value,
+            secret: entry.secret,
+        })
+        .collect();
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&template.name);
+    create_managed_app(
+        &state,
+        &admin,
+        name,
+        &rendered.compose,
+        &env,
+        Some(CatalogOrigin {
+            template_id: template.id.clone(),
+            images: template.images.clone(),
+        }),
+    )
+    .await
 }
 
 /// POST /api/apps/{id}/start
@@ -1535,6 +1636,42 @@ async fn enqueue_app_job(
     })
     .actor(user)
     .message(action.message());
+    jobs.submit(spec).await
+}
+
+/// First deploy of a catalog app: download every image with the long pull
+/// deadline, then run the normal deploy.
+async fn enqueue_catalog_install_job(
+    state: &AppState,
+    app_id: &str,
+    slug: &str,
+    images: Vec<String>,
+    user: &AuthUser,
+) -> AppResult<String> {
+    let job_state = state.clone();
+    let jobs = state.jobs.clone();
+    let app_id = app_id.to_string();
+    let slug = slug.to_string();
+    let spec = JobSpec::new("app.deploy", move |ctx| async move {
+        let total = images.len() as u64;
+        for (index, image) in images.iter().enumerate() {
+            if let Err(error) = ctx.check_cancelled() {
+                mark_app_error(&job_state, &app_id, "installation was cancelled").await;
+                return Err(error);
+            }
+            let label = format!("downloading {image} ({} of {total})", index + 1);
+            ctx.progress(index as u64, total, &label).await;
+            let request = WorkerRequest::new(WorkerOp::ImagePull).image(image);
+            if let Err(error) = job_state.docker.call(request).await {
+                let message = format!("could not download {image}: {error}");
+                mark_app_error(&job_state, &app_id, &message).await;
+                return Err(AppError::from(error));
+            }
+        }
+        run_app_job(job_state, app_id, slug, AppAction::Deploy, ctx).await
+    })
+    .actor(user)
+    .message("installing application");
     jobs.submit(spec).await
 }
 
