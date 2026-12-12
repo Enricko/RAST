@@ -279,11 +279,13 @@ jobs:
         run: cargo tree -d || true
 
   # ---------------------------------------------------------------------------
-  # Pull requests: block new dependencies with known high-severity advisories
+  # Pull requests: block new dependencies with known high-severity advisories.
+  # Needs Settings -> Code security -> Dependency graph turned on; it then runs
+  # once the repository variable DEPENDENCY_REVIEW is set to "on".
   # ---------------------------------------------------------------------------
   dependency-review:
     name: Dependency review
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && vars.DEPENDENCY_REVIEW == 'on'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
