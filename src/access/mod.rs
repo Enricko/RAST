@@ -281,7 +281,10 @@ fn app_default_allowed(app_id: &str) -> bool {
     matches!(
         app_id,
         "files" | "monitor" | "logs" | "controlpanel" | "mail"
-    ) || package_app(app_id).is_some_and(|app| app.window_only)
+    ) || (package_app(app_id).is_some_and(|app| app.window_only)
+        // VS Code's window opens code-server, which runs the account's code
+        // (its terminal, tasks, extensions): granted like Terminal.
+        && app_id != crate::codeserver::APP_ID)
 }
 
 fn app_default_read_only(_app_id: &str) -> bool {
@@ -1412,6 +1415,7 @@ mod tests {
         set_package_apps(vec![
             app("zz-server-app", "Zeta", false),
             app("zz-window-app", "Alpha", true),
+            app("vscode", "VS Code", true),
             // RAST AI keeps its built-in rules.
             app("agent", "RAST AI", false),
         ]);
@@ -1421,7 +1425,7 @@ mod tests {
         assert_eq!(&ids[..APP_IDS.len()], APP_IDS);
         assert_eq!(
             &ids[APP_IDS.len()..],
-            [SERVER_FILES, "zz-window-app", "zz-server-app"]
+            [SERVER_FILES, "zz-window-app", "vscode", "zz-server-app"]
         );
         assert_eq!(app_label("zz-window-app"), "Alpha");
         assert_eq!(app_description("zz-server-app"), "Zeta does things");
@@ -1431,6 +1435,9 @@ mod tests {
         // A server program needs a grant, and a grant is a full one.
         assert!(!app_default_allowed("zz-server-app"));
         assert!(!app_grant_read_only("zz-server-app"));
+        // VS Code's window runs the account's code: granted like Terminal.
+        assert!(!app_default_allowed("vscode"));
+        assert!(!app_grant_read_only("vscode"));
         set_package_apps(Vec::new());
         assert!(!is_app_id("zz-window-app"));
         assert_eq!(app_label("zz-window-app"), "Unknown application");

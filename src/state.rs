@@ -49,6 +49,8 @@ pub struct AppState {
     pub hardware: Arc<crate::hardware::Hardware>,
     /// The browser sessions apps start through the root helper.
     pub sessions: Arc<crate::sessions::service::Sessions>,
+    /// VS Code workspaces (the code-server package; `crate::codeserver`).
+    pub code: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -73,6 +75,7 @@ impl AppState {
         );
         let docker = crate::docker::DockerManager::new(&config);
 
+        let config_worker_socket = config.worker_socket.clone();
         let config = Arc::new(config);
         let packages = crate::packages::PackageManager::new(
             config.clone(),
@@ -136,11 +139,14 @@ impl AppState {
             desk: Arc::default(),
             hardware,
             sessions,
+            code: crate::codeserver::Workspaces::new(&config_worker_socket),
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);
         // Alerts: disks, CPU, memory and containers, checked in the background.
         crate::alerts::spawn(&state);
+        // VS Code: stop idle workspaces and those of accounts without access.
+        crate::codeserver::workspaces::spawn_reaper(&state);
         Ok(state)
     }
 

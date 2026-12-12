@@ -1,0 +1,265 @@
+//! The web server's side of VS Code workspaces: starting the account's
+//! workspace for its window, knowing when one is in use, and stopping those
+//! that are idle or whose account lost the app.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::Value;
+use tokio::time::Instant;
+
+use super::{Client, Refused, APP_ID, IDLE_STOP, PACKAGE_ID};
+use crate::{
+    auth::{AuthUser, Role},
+    state::AppState,
+};
+
+/// How often idle workspaces are looked for.
+const REAP_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+struct Use {
+    /// The last request to the workspace.
+    last: Instant,
+    /// Open WebSockets (a window that is open keeps one).
+    sockets: usize,
+}
+
+/// What the web server knows of the accounts' workspaces.
+pub struct Workspaces {
+    client: Client,
+    uses: Mutex<HashMap<i64, Use>>,
+}
+
+/// Keeps a workspace in use while a WebSocket to it is open.
+pub struct SocketGuard {
+    workspaces: Arc<Workspaces>,
+    owner: i64,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let mut uses = self.workspaces.lock();
+        if let Some(entry) = uses.get_mut(&self.owner) {
+            entry.sockets = entry.sockets.saturating_sub(1);
+            entry.last = Instant::now();
+        }
+    }
+}
+
+impl Workspaces {
+    pub fn new(worker_socket: &std::path::Path) -> Arc<Self> {
+        Arc::new(Self {
+            client: Client::new(worker_socket),
+            uses: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Use>> {
+        self.uses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A request reached the account's workspace.
+    pub fn touch(&self, owner: i64) {
+        let now = Instant::now();
+        self.lock()
+            .entry(owner)
+            .and_modify(|entry| entry.last = now)
+            .or_insert(Use {
+                last: now,
+                sockets: 0,
+            });
+    }
+
+    /// A WebSocket to the account's workspace opened; it counts until the
+    /// guard drops.
+    pub fn socket_opened(self: &Arc<Self>, owner: i64) -> SocketGuard {
+        let now = Instant::now();
+        let mut uses = self.lock();
+        let entry = uses.entry(owner).or_insert(Use {
+            last: now,
+            sockets: 0,
+        });
+        entry.sockets += 1;
+        entry.last = now;
+        drop(uses);
+        SocketGuard {
+            workspaces: self.clone(),
+            owner,
+        }
+    }
+
+    /// Whether the workspace has been unused for `idle` (no open WebSocket,
+    /// no request). An account seen for the first time starts its count now.
+    fn idle(&self, owner: i64, idle: Duration) -> bool {
+        self.idle_at(owner, idle, Instant::now())
+    }
+
+    fn idle_at(&self, owner: i64, idle: Duration, now: Instant) -> bool {
+        let mut uses = self.lock();
+        let entry = uses.entry(owner).or_insert(Use {
+            last: now,
+            sockets: 0,
+        });
+        entry.sockets == 0 && now.duration_since(entry.last) >= idle
+    }
+
+    /// Open WebSockets to the account's workspace.
+    pub fn open_sockets(&self, owner: i64) -> usize {
+        self.lock().get(&owner).map_or(0, |entry| entry.sockets)
+    }
+
+    fn forget(&self, owner: i64) {
+        self.lock().remove(&owner);
+    }
+
+    /// Start (or find running) the account's workspace with the installed
+    /// code-server package.
+    pub async fn start(&self, state: &AppState, user: &AuthUser) -> Result<Value, Refused> {
+        let Some(version) = installed_version(state) else {
+            return Err(Refused {
+                code: "missing".into(),
+                message: "VS Code (code-server) is not installed; install it from App Center"
+                    .into(),
+            });
+        };
+        let name = user.username.to_ascii_lowercase();
+        // Only administrators' workspaces reach the network (Open VSX):
+        // a container on Docker's bridge reaches the server's own services
+        // and its private networks, which an administrator already can.
+        let network = user.role == Role::Admin;
+        let started = self.client.start(user.id, &name, &version, network).await?;
+        self.touch(user.id);
+        Ok(started)
+    }
+
+    pub async fn stop(&self, owner: i64) -> Result<(), Refused> {
+        self.client.stop(owner).await?;
+        self.forget(owner);
+        Ok(())
+    }
+}
+
+/// The installed code-server package's version, when App Center has it.
+pub fn installed_version(state: &AppState) -> Option<String> {
+    state
+        .apps
+        .get(APP_ID)
+        .filter(|app| app.package_id == PACKAGE_ID)
+        .map(|app| app.version.clone())
+}
+
+/// Every minute, stop workspaces that are idle, whose account may no longer
+/// use VS Code (deactivated, lost the app), or when the package is gone.
+pub fn spawn_reaper(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(REAP_EVERY);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let Ok(listed) = state.code.client().list().await else {
+                continue;
+            };
+            let installed = installed_version(&state);
+            for workspace in listed {
+                let owner = workspace.owner;
+                let why = if installed.is_none() {
+                    Some("the package was removed")
+                } else if workspace.version != installed {
+                    Some("the package was updated")
+                } else if !allowed(&state, owner).await {
+                    Some("no access anymore")
+                } else if !workspace.running || state.code.idle(owner, IDLE_STOP) {
+                    Some("idle")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    tracing::info!(user = owner, why, "stopping a VS Code workspace");
+                    let _ = state.code.stop(owner).await;
+                }
+            }
+        }
+    });
+}
+
+/// Stop an account's workspace at once (deactivated, deleted, lost access).
+/// Best effort: nothing to do without Docker.
+pub async fn stop_for(state: &AppState, owner: i64) {
+    match state.code.stop(owner).await {
+        Ok(()) => {}
+        Err(refused) if refused.code == "off" => {}
+        Err(refused) => {
+            tracing::warn!(user = owner, error = %refused, "could not stop the account's VS Code")
+        }
+    }
+}
+
+/// Whether an account may use VS Code now (active, granted the app).
+pub async fn allowed(state: &AppState, user_id: i64) -> bool {
+    let Ok(Some(record)) = crate::users::find_by_id(&state.db, user_id).await else {
+        return false;
+    };
+    if !record.active {
+        return false;
+    }
+    let user = AuthUser {
+        id: record.id,
+        username: record.username,
+        display_name: record.display_name,
+        role: record.role,
+        session_id: String::new(),
+        quota_bytes: record.quota_bytes,
+        must_change_password: record.must_change_password,
+    };
+    crate::access::app_access(&state.db, &user, APP_ID)
+        .await
+        .is_ok_and(|access| access.allowed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_windows_keep_a_workspace_in_use() {
+        let workspaces = Workspaces::new(std::path::Path::new("/nonexistent/worker.sock"));
+        let start = Instant::now();
+        let later = |times: u32| start + IDLE_STOP * times + Duration::from_secs(1);
+        // First seen now: not idle yet; idle once IDLE_STOP has passed.
+        assert!(!workspaces.idle_at(1, IDLE_STOP, start));
+        assert!(workspaces.idle_at(1, IDLE_STOP, later(1)));
+
+        workspaces.touch(1);
+        assert!(!workspaces.idle_at(1, IDLE_STOP, Instant::now()));
+        let socket = workspaces.socket_opened(1);
+        assert!(
+            !workspaces.idle_at(1, IDLE_STOP, later(3)),
+            "an open window keeps it"
+        );
+        drop(socket);
+        assert!(!workspaces.idle_at(1, IDLE_STOP, Instant::now()));
+        assert!(workspaces.idle_at(1, IDLE_STOP, later(2)));
+        workspaces.forget(1);
+        assert!(!workspaces.idle_at(1, IDLE_STOP, Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn without_docker_starting_says_so() {
+        let workspaces = Workspaces::new(std::path::Path::new("/nonexistent/worker.sock"));
+        let refused = workspaces
+            .client()
+            .start(1, "alice", "4.96.4", false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "off");
+    }
+}

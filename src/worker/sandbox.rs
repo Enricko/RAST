@@ -54,25 +54,25 @@ struct Builds {
 pub(super) struct SandboxLauncher {
     options: Arc<WorkerOptions>,
     homes_dir: PathBuf,
-    packages_dir: PathBuf,
+    pub(super) packages_dir: PathBuf,
     /// Per-account passwd/group files (`<run dir>/shells/<id>/`).
     identities: PathBuf,
-    image: String,
+    pub(super) image: String,
     builds: Arc<Builds>,
     /// One container start at a time.
     starting: tokio::sync::Mutex<()>,
 }
 
 /// A home folder that may go into a container.
-struct Home {
-    name: String,
-    path: PathBuf,
-    uid: u32,
-    gid: u32,
+pub(super) struct Home {
+    pub(super) name: String,
+    pub(super) path: PathBuf,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
 }
 
 impl SandboxLauncher {
-    fn new(cfg: &Config, options: Arc<WorkerOptions>) -> Self {
+    pub(super) fn new(cfg: &Config, options: Arc<WorkerOptions>) -> Self {
         let identities = options
             .socket_path
             .parent()
@@ -89,7 +89,7 @@ impl SandboxLauncher {
         }
     }
 
-    async fn docker(
+    pub(super) async fn docker(
         &self,
         args: Vec<OsString>,
         limit: Duration,
@@ -99,7 +99,7 @@ impl SandboxLauncher {
             .map_err(|error| error.message)
     }
 
-    async fn image_present(&self) -> bool {
+    pub(super) async fn image_present(&self) -> bool {
         self.docker(
             args(&["image", "inspect", "--format", "{{.Id}}", &self.image]),
             QUICK,
@@ -108,7 +108,7 @@ impl SandboxLauncher {
         .is_ok_and(|output| output.success)
     }
 
-    fn building(&self) -> bool {
+    pub(super) fn building(&self) -> bool {
         self.builds
             .running
             .lock()
@@ -117,7 +117,7 @@ impl SandboxLauncher {
     }
 
     /// Start building the image unless a build is running; never waits.
-    fn start_build(&self) {
+    pub(super) fn start_build(&self) {
         let mut running = self
             .builds
             .running
@@ -153,7 +153,7 @@ impl SandboxLauncher {
     }
 
     /// `ready`, `building`, `failed` (with the error) or `missing`.
-    async fn image_state(&self) -> (&'static str, Option<String>) {
+    pub(super) async fn image_state(&self) -> (&'static str, Option<String>) {
         if self.building() {
             return ("building", None);
         }
@@ -173,7 +173,7 @@ impl SandboxLauncher {
     }
 
     /// `<homes>/<name>`: a real directory owned by an ordinary account.
-    fn home(&self, name: &str) -> Result<Home, Refusal> {
+    pub(super) fn home(&self, name: &str) -> Result<Home, Refusal> {
         if !valid_name(name) {
             return Err(Refusal::new(
                 "invalid",
@@ -245,7 +245,7 @@ impl SandboxLauncher {
         Ok(dir)
     }
 
-    fn runtimes(&self) -> Option<(PathBuf, PathBuf)> {
+    pub(super) fn runtimes(&self) -> Option<(PathBuf, PathBuf)> {
         let bin = self.packages_dir.join("bin");
         let runtimes = self.packages_dir.join("runtimes");
         (bin.is_dir() && runtimes.is_dir()).then_some((bin, runtimes))
@@ -253,7 +253,7 @@ impl SandboxLauncher {
 
     /// Imported (third-party) packages' shims: appended to the sandbox's
     /// PATH, after the image's own commands (see `packages::shell::script`).
-    fn imported_bin(&self) -> Option<PathBuf> {
+    pub(super) fn imported_bin(&self) -> Option<PathBuf> {
         let dir = self
             .packages_dir
             .join(crate::packages::install::IMPORTED_BIN);
@@ -546,7 +546,7 @@ impl Launcher for SandboxLauncher {
     }
 }
 
-fn args(items: &[&str]) -> Vec<OsString> {
+pub(super) fn args(items: &[&str]) -> Vec<OsString> {
     items.iter().map(OsString::from).collect()
 }
 

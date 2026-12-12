@@ -137,6 +137,19 @@ this file by `scripts/changelog-section.sh`.
   owner loses access. New API: `/api/links` and `/api/public/links/{token}`.
   Database schema v34 → v35 (`share_links`).
 
+- **VS Code in a window (App Center → VS Code).** The new `code-server`
+  package from the official catalog runs
+  [code-server](https://github.com/coder/code-server), Visual Studio Code in
+  the browser, for each person in a sandbox container like Terminal's (their
+  home folder only, no root, read-only system, limits), on a Unix socket,
+  signed in with their RAST session: RAST serves it at `/code/` and never
+  passes its own cookies on. Administrators' code-servers can install
+  extensions from Open VSX; others have no network and are allowed per
+  person like Terminal (denied by default). A new code-server release shows
+  up in App Center as an update. Needs Docker. New endpoints
+  `GET /api/code/status`, `POST /api/code/start` and `POST /api/code/stop`;
+  see [docs/VSCODE.md](docs/VSCODE.md).
+
 ### Changed
 
 - **Tidier desktop and taskbar styles.** The taskbar is now styled in one

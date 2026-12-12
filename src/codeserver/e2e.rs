@@ -1,0 +1,359 @@
+//! `/code/…` end to end: RAST's real router on a TCP port, a stand-in for
+//! code-server on the account's workspace socket.
+
+use std::{net::SocketAddr, sync::Arc};
+
+use axum::{
+    body::Body,
+    extract::{ws::Message, Request, WebSocketUpgrade},
+    http::{header, HeaderMap, Request as HttpRequest, StatusCode},
+    response::IntoResponse,
+    routing::{any, get},
+    Router,
+};
+use futures::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
+use serde_json::json;
+use tokio::net::{TcpStream, UnixListener};
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{client::IntoClientRequest, Message as Msg},
+};
+use tower::ServiceExt;
+
+use super::{workspace_socket, APP_ID, PACKAGE_ID};
+use crate::{
+    api,
+    apphost::App,
+    auth::Role,
+    config::{Config, FileConfig},
+    state::AppState,
+};
+
+const PASSWORD: &str = "Test-Password-123!";
+
+struct Rig {
+    state: AppState,
+    addr: SocketAddr,
+    _dir: tempfile::TempDir,
+}
+
+/// What the stand-in answers on `/echo`: what it was sent.
+async fn echo(request: Request) -> impl IntoResponse {
+    let (parts, body) = request.into_parts();
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let body = body.collect().await.unwrap().to_bytes();
+    let seen = json!({
+        "method": parts.method.as_str(),
+        "uri": parts.uri.to_string(),
+        "cookie": header("cookie"),
+        "authorization": header("authorization"),
+        "body": String::from_utf8_lossy(&body),
+    });
+    (
+        [
+            (header::SET_COOKIE, "rast_session=forged; Path=/"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        seen.to_string(),
+    )
+}
+
+/// A WebSocket that says which `Host` it saw, then echoes.
+async fn ws(upgrade: WebSocketUpgrade, headers: HeaderMap) -> impl IntoResponse {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    upgrade.on_upgrade(move |mut socket| async move {
+        let _ = socket
+            .send(Message::Text(format!("host {host}").into()))
+            .await;
+        while let Some(Ok(message)) = socket.recv().await {
+            if let Message::Text(text) = message {
+                let _ = socket
+                    .send(Message::Text(format!("echo {text}").into()))
+                    .await;
+            }
+        }
+    })
+}
+
+impl Rig {
+    async fn start() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::from_parts(
+            None,
+            FileConfig {
+                data_dir: Some(dir.path().join("data")),
+                storage_dir: Some(dir.path().join("storage")),
+                public_url: Some("https://rast.test".into()),
+                secure_cookies: Some(false),
+                packages_check_interval_minutes: Some(0),
+                worker_socket: Some(dir.path().join("run/worker.sock")),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        let state = AppState::new(cfg).await.unwrap();
+        for (name, role) in [("boss", Role::Admin), ("alice", Role::User)] {
+            crate::users::create(&state.db, &state.config, name, PASSWORD, role, None, None)
+                .await
+                .unwrap();
+            std::fs::create_dir_all(state.storage.home_dir(name)).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = api::router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        Rig {
+            state,
+            addr,
+            _dir: dir,
+        }
+    }
+
+    fn install(&self) {
+        let spec = serde_json::from_value(json!({
+            "id": APP_ID, "window": {"entry": "ui/app.js", "sdk": 1}
+        }))
+        .unwrap();
+        let app: Arc<App> =
+            App::for_tests_in_package(APP_ID, PACKAGE_ID, spec, self._dir.path().join("app"));
+        self.state.apps.insert_for_tests(app);
+    }
+
+    /// Start the stand-in code-server for `user`.
+    fn code_server(&self, user: i64) {
+        let socket = workspace_socket(&self.state.config.worker_socket, user);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stand_in = Router::new()
+            .route("/echo", any(echo))
+            .route("/", any(echo))
+            .route("/ws", get(ws));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stand_in).await;
+        });
+    }
+
+    async fn login(&self, username: &str) -> (String, i64) {
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"username": username, "password": PASSWORD}).to_string(),
+            ))
+            .unwrap();
+        let response = api::router(self.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (cookie, body["user"]["id"].as_i64().unwrap())
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = HttpRequest::builder().method(method).uri(path);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, format!("{cookie}; theme=dark"));
+        }
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let response = api::router(self.state.clone())
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn websocket(
+        &self,
+        path: &str,
+        cookie: &str,
+        origin: &str,
+    ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error>
+    {
+        let mut request = format!("ws://{}{path}", self.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        let stream = TcpStream::connect(self.addr).await.unwrap();
+        client_async(request, stream)
+            .await
+            .map(|(socket, _)| socket)
+    }
+}
+
+#[tokio::test]
+async fn the_account_reaches_its_own_code_server_and_nothing_of_rasts() {
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+
+    // Not installed: nothing to open.
+    let (status, _, _) = rig.send("GET", "/code/echo", Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    rig.install();
+    // Installed, not started: says so.
+    let (status, headers, body) = rig.send("GET", "/code/echo", Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("VS Code is not running"));
+    assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+
+    rig.code_server(boss_id);
+    // Signed out: RAST's sign-in answers, not code-server.
+    let (status, _, _) = rig.send("GET", "/code/echo", None, &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A page: prefix gone, query kept, RAST's cookie kept back, code-server's
+    // own cookie for RAST's session dropped, framed by RAST only.
+    let (status, headers, body) = rig
+        .send(
+            "GET",
+            "/code/echo?folder=/home/boss",
+            Some(&boss),
+            &[("authorization", "Basic x")],
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/echo?folder=/home/boss");
+    assert_eq!(seen["cookie"], "theme=dark");
+    assert_eq!(seen["authorization"], "");
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+
+    // `/code` → `/code/`.
+    let (status, headers, _) = rig.send("GET", "/code?x=1", Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/code/?x=1");
+
+    // Changes: from RAST's page only (no CSRF token on code-server's pages).
+    let (status, _, _) = rig
+        .send("POST", "/code/echo", Some(&boss), &[], "hello")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = rig
+        .send(
+            "POST",
+            "/code/echo",
+            Some(&boss),
+            &[("origin", "https://evil.test")],
+            "hello",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = rig
+        .send(
+            "POST",
+            "/code/echo",
+            Some(&boss),
+            &[("origin", "https://rast.test")],
+            "hello",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["body"],
+        "hello"
+    );
+
+    // WebSockets: from RAST's page, passed through both ways; code-server
+    // sees the page's own host (its origin check).
+    assert!(rig
+        .websocket("/code/ws", &boss, "https://evil.test")
+        .await
+        .is_err());
+    let mut socket = rig
+        .websocket("/code/ws", &boss, "https://rast.test")
+        .await
+        .unwrap();
+    let first = socket.next().await.unwrap().unwrap();
+    assert_eq!(first, Msg::Text("host rast.test".into()));
+    socket.send(Msg::Text("hi".into())).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Msg::Text("echo hi".into())
+    );
+    assert_eq!(rig.state.code.open_sockets(boss_id), 1);
+    socket.close(None).await.unwrap();
+    while socket.next().await.is_some() {}
+    drop(socket);
+    for _ in 0..50 {
+        if rig.state.code.open_sockets(boss_id) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.state.code.open_sockets(boss_id), 0);
+}
+
+#[tokio::test]
+async fn others_need_a_grant_and_never_reach_someone_elses_workspace() {
+    let rig = Rig::start().await;
+    rig.install();
+    let (boss, _) = rig.login("boss").await;
+    let (alice, alice_id) = rig.login("alice").await;
+    rig.code_server(alice_id);
+
+    // No grant: VS Code is closed to her (it runs her code).
+    for path in ["/code/echo", "/api/code/status"] {
+        let (status, _, _) = rig.send("GET", path, Some(&alice), &[], "").await;
+        // 403, or 400 here: this test does not register the package's app
+        // with the access policy (the app host does when it installs).
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+            "{path}: {status}"
+        );
+    }
+    // A workspace answers its own account only: hers is not the
+    // administrator's.
+    let (status, _, _) = rig.send("GET", "/code/echo", Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}

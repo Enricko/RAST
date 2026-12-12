@@ -19,6 +19,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 | [Operations](OPERATIONS.md) | Services and logs, monitoring, backup and restore, updates, rollback, accounts and sessions |
 | [Mail](MAIL.md) | Mail on your own domain: receiving, sending, DNS records |
 | [Terminal](TERMINAL.md) | Root shells for administrators, sandboxed shells for others, the root helper |
+| [VS Code](VSCODE.md) | VS Code (code-server) from App Center: who can use it, its sandbox, updates, safety notes |
 | [Wallpapers](WALLPAPERS.md) | The bundled wallpapers and their licences |
 
 ## Build apps for RAST
