@@ -9,6 +9,39 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.13.0] - 2026-12-12
+
+Visual Studio Code now runs in a RAST window, App Center can install Docker
+itself, and Docker gains a catalog of ready-made apps. Resource Monitor keeps
+30 days of history, RAST sends alerts about the server, File Station makes zip
+downloads and expiring share links, and the taskbar, Start menu and Control
+Panel have new layouts. Database schema v34 → v37.
+
+### Highlights
+
+- **VS Code** for each account in a sandbox of its own (App Center →
+  VS Code; needs Docker).
+- **Docker in one click**: App Center installs Docker Engine and Compose, and
+  an App catalog sets up Nextcloud, Jellyfin, Gitea and seven more.
+- **Resource Monitor** with a page per resource and 30 days of history.
+- **Server alerts** for disks, CPU, memory and containers, by notification,
+  email or webhook.
+- **File Station**: zip downloads, Unzip here and share links that expire.
+- **A Windows-style desktop**: a taskbar you can reorder and move to any edge,
+  a new Start menu that also finds settings and files, and widgets from every
+  app.
+
 ### Added
 
 - **App Center installs Docker itself.** On a server without Docker, the
@@ -214,16 +247,15 @@ this file by `scripts/changelog-section.sh`.
 - The clock panel (click the time on the taskbar) opens again; it failed
   before showing anything.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- The database moves from schema v34 to v37 (share links, monitor history,
+  taskbar position) on the first start; `rast update` takes a backup first,
+  as always. Going back to 0.12.1 needs that backup restored.
+- Server alerts are on after the update, with in-app notifications only.
+  Change or turn them off in Control Panel → Alerts.
+- VS Code is open to administrators once it is installed. Allow it for other
+  accounts in their application rules, like Terminal.
 
 ## [0.12.1] - 2026-12-10
 
