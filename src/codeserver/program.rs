@@ -42,6 +42,9 @@ pub struct Program {
     /// It runs a virtual machine: the container gets `/dev/kvm` (and nothing
     /// else of the server's devices).
     pub kvm: bool,
+    /// It shows the shared folders the account may use, beside its home
+    /// folder.
+    pub shares: bool,
 }
 
 /// VS Code (the `code-server` package).
@@ -63,6 +66,7 @@ pub static CODE: Program = Program {
     max_running: MAX_RUNNING,
     idle_stop: IDLE_STOP,
     kvm: false,
+    shares: true,
 };
 
 /// An Android phone (the `android-emulator` package): the package's program
@@ -88,6 +92,7 @@ pub static PHONE: Program = Program {
     max_running: 2,
     idle_stop: IDLE_STOP,
     kvm: true,
+    shares: false,
 };
 
 /// The adb server of the person's phone, below their home folder: the phone's
@@ -112,6 +117,12 @@ impl Program {
     /// Label: the package version the container runs.
     pub fn label_version(&self) -> String {
         format!("rast.{}.version", self.id)
+    }
+
+    /// Label: the shared folders mounted in the container
+    /// ([`super::encode_shares`]).
+    pub fn label_shares(&self) -> String {
+        format!("rast.{}.shares", self.id)
     }
 
     /// The worker's socket, next to `worker.sock`.
@@ -190,6 +201,7 @@ mod tests {
             Path::new("/run/rast/android/7/sock/phone.sock")
         );
         assert!(!CODE.kvm && PHONE.kvm);
+        assert!(CODE.shares && !PHONE.shares);
         assert_eq!(
             PHONE.args("/home/alice"),
             ["serve", "/run/rast-android/phone.sock"]

@@ -9,6 +9,15 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Shared folders in VS Code.** VS Code shows your home folder and the shared
+  folders you may use side by side (at `/shared/<name>`, as in RAST), so files
+  can be copied between them, also in its terminals. The access is File
+  Station's: a folder you may only read is read-only there too. Losing access
+  to one stops VS Code within a minute. Needs VS Code 4.150.0.4 or later from
+  App Center to show them.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
