@@ -1900,7 +1900,7 @@ export class FileStation {
   private renderCrumbs(): void {
     clear(this.crumbs);
     if (this.section === "trash") {
-      this.crumbs.appendChild(h("span", { class: "fx-crumb-icon" }, iconSvg("trash", 15)));
+      this.crumbs.appendChild(this.placesButton("trash"));
       this.crumbs.appendChild(h("span", { class: "fx-crumb is-current" }, "Recycle bin"));
       this.updateNavButtons();
       return;
@@ -1909,7 +1909,7 @@ export class FileStation {
     const root = rootOf(this.path, this.roots);
     const rootIcon =
       !root || root.kind === "home" ? "home" : root.kind === "server" ? "disk" : root.group ? "users" : "share";
-    this.crumbs.appendChild(h("span", { class: "fx-crumb-icon" }, iconSvg(rootIcon, 15)));
+    this.crumbs.appendChild(this.placesButton(rootIcon));
     steps.forEach((step, index) => {
       const isLast = index === steps.length - 1;
       const crumb = h(
@@ -1948,6 +1948,31 @@ export class FileStation {
       );
     }
     this.updateNavButtons();
+  }
+
+  /**
+   * The address bar's first button: every location, pin and the recycle bin.
+   * Narrow windows hide the navigation pane, so this is the way there.
+   */
+  private placesButton(icon: string): HTMLButtonElement {
+    const button = h("button", { class: "fx-crumb-icon", type: "button", ariaLabel: "Locations", title: "Locations" });
+    button.setAttribute("aria-haspopup", "menu");
+    button.appendChild(iconSvg(icon, 15));
+    button.addEventListener("click", () => {
+      const rect = button.getBoundingClientRect();
+      const items: ContextMenuEntry[] = this.roots.map((root) => ({
+        label: root.name,
+        icon: root.kind === "home" ? "home" : root.kind === "server" ? "disk" : root.group ? "users" : "share",
+        onClick: () => void this.navigate(root.path),
+      }));
+      if (this.pins.length > 0) items.push("separator");
+      for (const pin of this.pins) {
+        items.push({ label: placeName(pin, this.roots), icon: "pin", onClick: () => void this.navigate(pin) });
+      }
+      items.push("separator", { label: "Recycle bin", icon: "trash", onClick: () => void this.showSection("trash") });
+      contextMenu(rect.left, rect.bottom, items, { anchor: button, ariaLabel: "Locations" });
+    });
+    return button;
   }
 
   /** The address bar's steps from the location down to the current folder. */
@@ -3402,6 +3427,7 @@ export class FileStation {
           conflicts.length > 5 ? "…" : ""
         }. Skip those and ${verb} the rest?`,
         confirmLabel: `Skip and ${verb}`,
+        within: this.ctx.root,
       });
       if (!go) return null;
       const skip = new Set(conflicts);

@@ -91,8 +91,13 @@
 .fx-crumb-icon {
   display: inline-flex;
   align-items: center;
-  padding: 0 6px 0 4px;
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   color: var(--text-dim, var(--text));
+  cursor: pointer;
   flex: none;
 }
 
@@ -130,6 +135,7 @@
 }
 
 .fx-crumb:hover,
+.fx-crumb-icon:hover,
 .fx-crumb-sep:hover {
   background: var(--surface-hover);
 }
@@ -464,6 +470,7 @@
 /* ------------------------------------------------------------------ panel */
 
 .fx-panel {
+  container: fxpanel / inline-size;
   position: relative;
   min-width: 0;
   min-height: 0;
@@ -945,6 +952,7 @@
 }
 
 .fx-detail-kv {
+  grid-template-columns: auto minmax(0, 1fr);
   margin: 4px 0 0;
 }
 
@@ -1063,6 +1071,20 @@
 }
 
 /* ------------------------------------------------------------ narrow windows */
+
+/* The recycle bin's rows have buttons too: keep the names readable first. */
+@container fxpanel (max-width: 760px) {
+  .fx-trash-table .fx-col-type,
+  .fx-trash-table .fx-col-size {
+    display: none;
+  }
+}
+
+@container fxpanel (max-width: 520px) {
+  .fx-trash-table .fx-col-date {
+    display: none;
+  }
+}
 
 @container win (max-width: 900px) {
   .fx-body.has-detail {
