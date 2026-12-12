@@ -925,13 +925,13 @@ Uploaded wallpapers are private: only the owner can read or delete them.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/appearance` | `{theme, accent, wallpaper:{kind,builtinId,uploadId,color,fit,position,overlay}, widgets:[{id,x,y}], widgetsCustomized, taskbarPins:[appId], desktopIcons:[{id,col,row}]\|null, uploads:[{id,width,height,sizeBytes,mime,createdAt,url}], limits:{maxBytes,maxUploads}}` |
-| PUT | `/api/appearance` | `{theme?, accent?, wallpaper:{kind?,builtinId?,uploadId?,color?,fit?,position?,overlay?}, widgets?:[{id,x,y}], taskbarPins?:[appId], desktopIcons?:[{id,col,row}]\|null}` (partial merge: omitted fields keep their saved value; `widgets`, `taskbarPins` and `desktopIcons`, when present, replace the whole list; concurrent updates are serialised). `desktopIcons` is the account's desktop layout: grid cells from the top left (0–63), at most 64 icons, one per cell and app id; `null` means the default layout (every app the account may open, in order); `[]` is an empty desktop |
+| GET | `/api/appearance` | `{theme, accent, wallpaper:{kind,builtinId,uploadId,color,fit,position,overlay}, widgets:[{id,x,y}], widgetsCustomized, taskbarPins:[appId], taskbarPosition, desktopIcons:[{id,col,row}]\|null, uploads:[{id,width,height,sizeBytes,mime,createdAt,url}], limits:{maxBytes,maxUploads}}` |
+| PUT | `/api/appearance` | `{theme?, accent?, wallpaper:{kind?,builtinId?,uploadId?,color?,fit?,position?,overlay?}, widgets?:[{id,x,y}], taskbarPins?:[appId], taskbarPosition?, desktopIcons?:[{id,col,row}]\|null}` (partial merge: omitted fields keep their saved value; `widgets`, `taskbarPins` and `desktopIcons`, when present, replace the whole list; concurrent updates are serialised). `desktopIcons` is the account's desktop layout: grid cells from the top left (0–63), at most 64 icons, one per cell and app id; `null` means the default layout (every app the account may open, in order); `[]` is an empty desktop. `taskbarPosition` is the taskbar's screen edge: `bottom` (default), `top`, `left` or `right` |
 | GET | `/api/appearance/wallpapers` | owner-only list of uploaded wallpapers |
 | POST | `/api/appearance/wallpapers` | raw image body (`image/jpeg`, `image/png` or `image/webp`, max 10 MiB, Content-Length required) -> created upload; validated by magic bytes and dimensions |
 | GET | `/api/appearance/wallpapers/{id}` | streamed image, owner only (`404` for every other account, including admins, also when revalidating); `Cache-Control: private, no-cache` + ETag, so a shared browser never reuses a previous account's image without the owner check |
 | DELETE | `/api/appearance/wallpapers/{id}` | deletes the file; if it is the active wallpaper the account falls back to the default built-in |
-| POST | `/api/appearance/reset` | reset wallpaper to defaults (theme, accent, widgets, taskbar pins and desktop icons are kept) |
+| POST | `/api/appearance/reset` | reset wallpaper to defaults (theme, accent, widgets, taskbar pins, taskbar position and desktop icons are kept) |
 
 Allowed values: theme `light|dark|system`, accent `ocean|forest|teal|sage|amber|terracotta|rose|plum|indigo|graphite`, kind `builtin|upload|color`,
 fit `cover|contain|center`, position `center|top|bottom|left|right|top-left|top-right|bottom-left|bottom-right`,

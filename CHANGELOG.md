@@ -11,6 +11,17 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **The taskbar works like Windows.** Drag taskbar buttons to change their
+  order (or press and hold on a touch screen, or use Alt+Arrow keys); pinned
+  apps keep the new order in your account. The taskbar can also sit on the
+  top, left or right edge of the screen: right-click the taskbar or use
+  Control Panel → Appearance. Windows, the Start menu, desktop icons and
+  widgets make room for it. Adds migration 0037 (`taskbar_position`).
+- **Appearance saves automatically.** Control Panel → Appearance and the
+  Personalize dialog no longer have Save, Discard, Apply or Cancel buttons:
+  every change shows at once and is saved a moment later, with a status line
+  and "Try again" if a save fails.
+
 - **Every app brings its own desktop widgets, as on a phone.** File
   Station (My Storage), Mail (Inbox), Docker (Containers) and Backup Center
   (Backups) now have widgets next to Resource Monitor's four. Installing
@@ -154,6 +165,10 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- Desktop widgets stay tidy when the browser window is resized. A widget
+  that has to make room lines up in a neat stack on its side of the desktop
+  instead of jumping somewhere else, a stack keeps its order, and resizing
+  back restores the layout you had.
 - The clock panel (click the time on the taskbar) opens again; it failed
   before showing anything.
 

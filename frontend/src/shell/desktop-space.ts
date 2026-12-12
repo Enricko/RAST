@@ -2,9 +2,11 @@
 // covers the other: pure geometry over rectangles in one layer's pixels.
 //
 //   * icons have priority: they keep their grid cells;
-//   * a widget is shown at its saved place when that is free, else where it is
-//     shown now (while that stays free), else in the nearest free spot; with no
-//     room at all it is hidden until there is;
+//   * a widget is shown at its saved place when that is free; else it joins
+//     the tidy stack on its side of the desktop (the outermost column with
+//     room, topmost first); with no room at all it is hidden until there is. The
+//     result depends only on the desktop's size, never on earlier sizes, so
+//     resizing the browser and back gives the same layout;
 //   * a dragged widget or icon lands in the nearest free spot to where it is
 //     dropped, so nothing else moves.
 
@@ -98,8 +100,40 @@ export interface WidgetBox {
   size: Size;
   /** Its saved place on this desktop. */
   desired: Point;
-  /** Where it is shown now, if anywhere. */
-  current?: Point | null;
+}
+
+/**
+ * Where a widget goes when its saved place is taken: pulled inside the
+ * desktop if it only sticks out, else the first free spot in a tidy stack on
+ * the side of the desktop it belongs to (the outermost column with room, top
+ * first), lined up with the widgets already there. Null when it fits nowhere.
+ */
+export function tidySpot(size: Size, desired: Point, bounds: Size, obstacles: ReadonlyArray<Rect>): Point | null {
+  const maxLeft = bounds.width - size.width;
+  const maxTop = bounds.height - size.height;
+  if (maxLeft < -EPSILON || maxTop < -EPSILON) return null;
+  const clamp = (value: number, max: number): number => Math.max(0, Math.min(Math.max(0, max), value));
+  const left = clamp(desired.left, maxLeft);
+  const top = clamp(desired.top, maxTop);
+  if (isFree({ left, top }, size, bounds, obstacles)) return { left, top };
+
+  // The stack on its side: outermost column first, then top to bottom.
+  const fromRight = left + size.width / 2 > bounds.width / 2;
+  const xs = new Set<number>([0, Math.max(0, maxLeft)]);
+  const ys = new Set<number>([0]);
+  for (const obstacle of obstacles) {
+    for (const x of [obstacle.left - size.width, obstacle.left + obstacle.width]) {
+      if (x >= -EPSILON && x <= maxLeft + EPSILON) xs.add(clamp(x, maxLeft));
+    }
+    const y = obstacle.top + obstacle.height;
+    if (y >= -EPSILON && y <= maxTop + EPSILON) ys.add(clamp(y, maxTop));
+  }
+  const columns = [...xs].sort((a, b) => (fromRight ? b - a : a - b));
+  const rows = [...ys].sort((a, b) => a - b);
+  for (const x of columns) {
+    for (const y of rows) if (isFree({ left: x, top: y }, size, bounds, obstacles)) return { left: x, top: y };
+  }
+  return null;
 }
 
 /**
@@ -119,9 +153,7 @@ export function arrangeWidgets(
   for (const box of boxes) {
     const spot = isFree(box.desired, box.size, bounds, taken)
       ? box.desired
-      : box.current && isFree(box.current, box.size, bounds, taken)
-        ? box.current
-        : nearestFreeSpot(box.size, box.desired, bounds, taken);
+      : tidySpot(box.size, box.desired, bounds, taken);
     placed.set(box.id, spot ? { left: spot.left, top: spot.top } : null);
     if (spot) taken.push(inflate({ ...spot, ...box.size }, gap));
   }

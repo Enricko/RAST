@@ -1,22 +1,29 @@
 // Reusable appearance editor: wallpaper source, fit/position/overlay and theme.
 //
-// Used by the Personalize dialog (with live preview) and by
-// Control Panel → Appearance (with explicit save). All state is draft-local;
-// only the caller persists it through the shared AppearanceService.
+// Used by the Personalize dialog and by Control Panel → Appearance, which both
+// save every change automatically (see createAppearanceAutoSave). The draft
+// is local; only the caller persists it through the shared AppearanceService.
+// Changes saved elsewhere (the tray theme toggle, the taskbar menu, another
+// session) are taken into the draft as they arrive, so the next automatic
+// save never undoes them.
 
 import {
   ACCENT_PRESETS,
   BUILTIN_WALLPAPERS,
+  TASKBAR_POSITIONS,
   WALLPAPER_POSITIONS,
   accentPreset,
   appearancePatch,
+  applyAppearancePatch,
   hasAppearanceChanges,
+  isEmptyAppearancePatch,
   normalizeAppearance,
   resolveTheme,
   uploadUrl,
   type AccentId,
   type Appearance,
   type AppearanceService,
+  type TaskbarPosition,
   type ThemeSetting,
   type WallpaperFit,
   type WallpaperPosition,
@@ -38,6 +45,8 @@ export interface AppearanceEditorOptions {
   showTheme?: boolean;
   /** Show the ten accent presets (default true). */
   showAccents?: boolean;
+  /** Show the taskbar edge (bottom, top, left, right) control (default true). */
+  showTaskbar?: boolean;
   /** Called for every draft change (used for live preview). */
   onChange?: (draft: Appearance) => void;
   /**
@@ -56,10 +65,11 @@ export interface AppearanceEditor {
   getDraft(): Appearance;
   setDraft(draft: Appearance): void;
   applyServerAppearance(appearance: Appearance): void;
-  /** True when the draft differs from the last saved appearance. */
+  /** True when the draft has changes that are not saved yet. */
   isDirty(): boolean;
   /** Revert the draft to the saved appearance (does not call the server). */
   discard(): Appearance;
+  /** Save what changed since the last save (keeps edits made meanwhile). */
   save(): Promise<Appearance>;
   reset(): Promise<Appearance>;
   dispose(): void;
@@ -80,7 +90,10 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
   const service = options.service;
   const toast = options.toast;
   const maxBytes = options.maxUploadBytes ?? service.value.limits?.maxBytes ?? 10 * 1024 * 1024;
-  let draft = normalizeAppearance(service.value);
+  // The saved appearance the draft is based on, and the draft itself. Their
+  // difference is what the next save sends.
+  let baseline = normalizeAppearance(service.value);
+  let draft = baseline;
   const disposers: Array<() => void> = [];
 
   async function askDeleteUpload(uploadId: string): Promise<void> {
@@ -112,6 +125,7 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
 
   const themeSection = options.showTheme === false ? null : buildThemeSection();
   const accentSection = options.showAccents === false ? null : buildAccentSection();
+  const taskbarSection = options.showTaskbar === false ? null : buildTaskbarSection();
   const gallerySection = buildGallerySection();
   const colorSection = buildColorSection();
   const layoutSection = buildLayoutSection();
@@ -122,6 +136,7 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
     { class: "appearance-layout" },
     themeSection?.el ?? null,
     accentSection?.el ?? null,
+    taskbarSection?.el ?? null,
     gallerySection.el,
     uploadSection.el,
     colorSection.el,
@@ -209,6 +224,7 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
   function refresh(): void {
     themeSection?.refresh(draft);
     accentSection?.refresh(draft);
+    taskbarSection?.refresh(draft);
     gallerySection.refresh(draft);
     uploadSection.refresh(draft);
     colorSection.refresh(draft);
@@ -244,6 +260,34 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
     return {
       el,
       refresh: (state) => control.setValue(state.theme),
+    };
+  }
+
+  // ------------------------------------------------------------ taskbar edge
+  function buildTaskbarSection(): { el: HTMLElement; refresh: (draft: Appearance) => void } {
+    const control = segmented<TaskbarPosition>({
+      items: TASKBAR_POSITIONS.map((position) => ({ value: position.id, label: position.label })),
+      value: draft.taskbarPosition,
+      ariaLabel: "Taskbar position",
+      onChange: (value) => {
+        draft = { ...draft, taskbarPosition: value };
+        emitChange();
+      },
+    });
+    const el = section(
+      "Taskbar",
+      "Put the taskbar on any edge of the screen. Windows, the Start menu and desktop icons make room for it.",
+      h("div", { class: "appearance-row" }, control.el),
+      h(
+        "div",
+        { class: "appearance-preview-note" },
+        iconSvg("info", 14),
+        "Drag taskbar buttons to change their order. You can also right-click the taskbar to move it.",
+      ),
+    );
+    return {
+      el,
+      refresh: (state) => control.setValue(state.taskbarPosition),
     };
   }
 
@@ -798,6 +842,20 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
 
   refresh();
 
+  // Follow the saved appearance: whatever was saved (here or elsewhere) becomes
+  // the new baseline, and edits not saved yet stay on top of it.
+  disposers.push(
+    service.subscribe((value) => {
+      const next = normalizeAppearance(value);
+      const pending = appearancePatch(baseline, normalizeAppearance(draft));
+      baseline = next;
+      const rebased = applyAppearancePatch(next, pending);
+      const changed = JSON.stringify(rebased) !== JSON.stringify(normalizeAppearance(draft));
+      draft = rebased;
+      if (changed) emitChange();
+    }),
+  );
+
   // "Delete wallpaper" opens again in a window (a reload, another device)
   // while the wallpaper is still there.
   if (options.dialogs) {
@@ -819,30 +877,33 @@ export function createAppearanceEditor(options: AppearanceEditorOptions): Appear
       refresh();
     },
     applyServerAppearance: (appearance) => {
-      draft = normalizeAppearance(appearance);
+      baseline = normalizeAppearance(appearance);
+      draft = baseline;
       refresh();
     },
-    isDirty: () => hasAppearanceChanges(service.value, draft),
+    isDirty: () => hasAppearanceChanges(baseline, draft),
     discard: () => {
-      draft = normalizeAppearance(service.value);
+      draft = baseline;
       refresh();
       return draft;
     },
     save: async () => {
-      options.onLocalMutation?.();
       // Only what the user changed: settings this tab did not touch keep
       // whatever the server has (another device may have saved meanwhile).
-      const saved = await service.save(appearancePatch(normalizeAppearance(service.value), normalizeAppearance(draft)));
-      draft = normalizeAppearance(saved);
-      refresh();
-      return saved;
+      // The draft is not replaced by the response: the subscription above
+      // moves the baseline, and edits made while this save ran stay.
+      const patch = appearancePatch(baseline, normalizeAppearance(draft));
+      if (isEmptyAppearancePatch(patch)) return baseline;
+      options.onLocalMutation?.();
+      return service.save(patch);
     },
     reset: async () => {
-      // The server keeps the persisted theme and accent on reset; use its
-      // response as the new draft baseline instead of the preview state.
+      // The server keeps the persisted theme and accent on reset; its
+      // response replaces the draft, unsaved edits included.
       options.onLocalMutation?.();
       const reset = await service.reset();
-      draft = normalizeAppearance(reset);
+      baseline = normalizeAppearance(reset);
+      draft = baseline;
       refresh();
       return draft;
     },
@@ -887,138 +948,117 @@ export function validateAppearanceDraft(appearance: Appearance): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Shared save workflow
+// Automatic saving
 //
-// Both surfaces (Control Panel → Appearance and the Personalize dialog) use the
-// same finite-state machine so the button, status line, spinner and error
-// handling always agree:
+// Both surfaces (Control Panel → Appearance and the Personalize dialog) save
+// every change on their own: there is no Save button. A change waits a moment
+// (so dragging the overlay slider or clicking through accents is one save),
+// saves run one at a time, and a change made while a save runs is saved right
+// after it. The status line says what is happening:
 //
-//   clean  -> Save disabled (neutral), status "All changes saved"
-//   dirty  -> Save enabled (accent), status "Unsaved changes"
-//   saving -> Save keeps the accent + spinner, ignores further clicks
-//   saved  -> label "Saved" for a moment, then back to clean
-//   invalid-> Save disabled, inline validation message
-//   error  -> draft kept, error banner + "Try again" (enabled)
+//   saved   -> "All changes saved"
+//   pending -> "Saving…" (waiting for the user to pause)
+//   saving  -> "Saving…"
+//   invalid -> the validation message; nothing is sent until it is fixed
+//   error   -> "Could not save" with the reason and a "Try again" button
 //
-// "Disabled" is aria-disabled, not the native attribute: a natively disabled
-// button drops keyboard focus to <body> the moment it is pressed, so keyboard
-// users would lose their place on every save. Clicks are ignored while it is
-// aria-disabled, and the shared .btn styles render both forms identically.
+// Closing the page or the dialog saves what is still waiting instead of
+// throwing it away.
 // ---------------------------------------------------------------------------
 
-export type AppearanceSaveState = "clean" | "dirty" | "saving" | "saved" | "invalid" | "error";
+export type AppearanceAutoSaveState = "saved" | "pending" | "saving" | "invalid" | "error";
 
-export interface AppearanceSaveWorkflowOptions {
-  /** Persist the current draft; must resolve with the saved appearance. */
+export interface AppearanceAutoSaveOptions {
+  /** True while the draft has changes that are not saved yet. */
+  isDirty: () => boolean;
+  /** A message when the draft cannot be saved as it is, otherwise null. */
+  validate: () => string | null;
+  /** Save the draft; resolves with the saved appearance. */
   save: () => Promise<Appearance>;
-  onSaved?: (saved: Appearance) => void;
-  /** Extra controls rendered at the start of the action row (Cancel, Reset…). */
+  /**
+   * Show the saved appearance as the draft (used when a save succeeded but
+   * the server kept something other than what was sent).
+   */
+  showSaved?: () => void;
+  /** After a save, with `idle` true when nothing is left to save. */
+  onSaved?: (saved: Appearance, idle: boolean) => void;
+  /** A save that failed after the surface was closed. */
+  onBackgroundError?: (error: unknown) => void;
+  onStateChange?: (state: AppearanceAutoSaveState) => void;
+  /** Controls at the start of the bar (Reset…). */
   leading?: Node[];
-  /** Notified whenever the FSM state changes (used to enable Discard). */
-  onStateChange?: (state: AppearanceSaveState) => void;
-  labels?: Partial<{ clean: string; dirty: string; saving: string; saved: string; retry: string }>;
+  /** Controls at the end of the bar (Done…). */
+  trailing?: Node[];
+  /** Pause after the last change before saving (ms, default 400). */
+  delayMs?: number;
 }
 
-export interface AppearanceSaveWorkflow {
+export interface AppearanceAutoSave {
   el: HTMLElement;
-  saveButton: HTMLButtonElement;
   status: HTMLElement;
-  error: HTMLElement;
-  readonly state: AppearanceSaveState;
-  isDirty(): boolean;
-  setDirty(dirty: boolean): void;
-  /** Show an inline validation message without contacting the server. */
-  setValidationError(message: string | null): void;
-  /** Run the save FSM (also used by the "Try again" button state). */
-  save(): Promise<void>;
-  /** Return to the pristine "All changes saved" state. */
-  reset(): void;
+  readonly state: AppearanceAutoSaveState;
+  /** True while a change is waiting, being saved, or failed to save. */
+  hasUnsaved(): boolean;
+  /** Call after every draft change. */
+  schedule(): void;
+  /** Save what is waiting now; resolves when nothing is in flight. */
+  flush(): Promise<void>;
+  /** Drop a waiting save (before a reset replaces the draft). */
+  cancel(): void;
+  /** Stop showing state; a waiting change is still saved. */
   dispose(): void;
 }
 
-const DEFAULT_LABELS = {
-  clean: "All changes saved",
-  dirty: "Save changes",
-  saving: "Saving…",
-  saved: "Saved",
-  retry: "Try again",
-};
+const DEFAULT_AUTOSAVE_DELAY_MS = 400;
 
-export function createAppearanceSaveWorkflow(options: AppearanceSaveWorkflowOptions): AppearanceSaveWorkflow {
-  const labels = { ...DEFAULT_LABELS, ...(options.labels ?? {}) };
-  let state: AppearanceSaveState = "clean";
-  let dirty = false;
-  let validation: string | null = null;
-  let savedTimer: number | undefined;
+export function createAppearanceAutoSave(options: AppearanceAutoSaveOptions): AppearanceAutoSave {
+  const delay = options.delayMs ?? DEFAULT_AUTOSAVE_DELAY_MS;
+  let state: AppearanceAutoSaveState = "saved";
+  let timer: number | undefined;
+  let inFlight: Promise<void> | null = null;
+  let editedDuringSave = false;
   let disposed = false;
-  let inFlight = false;
+  let lastError = "";
+  let validation: string | null = null;
 
+  const status = h("div", { class: "form-status", role: "status", ariaLive: "polite" });
+  const retryButton = h(
+    "button",
+    { class: "btn btn-sm", type: "button", hidden: true, onClick: () => void run() },
+    iconSvg("refresh", 14),
+    "Try again",
+  );
   const error = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
-  const status = h("div", { class: "form-status" });
-  const saveButton = h("button", { class: "btn btn-primary", type: "button" });
   const actions = h(
     "div",
     { class: "appearance-actions" },
     ...(options.leading ?? []),
     h("div", { class: "spacer" }),
     status,
-    saveButton,
+    retryButton,
+    ...(options.trailing ?? []),
   );
-  const el = h("div", { class: "appearance-save" }, error, actions);
+  const el = h("div", { class: "appearance-save appearance-autosave" }, error, actions);
 
-  function setActionable(actionable: boolean): void {
-    saveButton.setAttribute("aria-disabled", String(!actionable));
-  }
-
-  function setButtonContent(label: string, iconName?: string, loading = false): void {
-    saveButton.classList.toggle("is-loading", loading);
-    saveButton.setAttribute("aria-busy", String(loading));
-    const nodes: Node[] = [];
-    if (iconName && !loading) nodes.push(iconSvg(iconName, 15));
-    nodes.push(document.createTextNode(label));
-    saveButton.replaceChildren(...nodes);
-  }
-
-  function render(): void {
+  function setState(next: AppearanceAutoSaveState): void {
+    state = next;
     if (disposed) return;
-    if (savedTimer !== undefined) {
-      window.clearTimeout(savedTimer);
-      savedTimer = undefined;
-    }
+    status.className = "form-status";
     error.hidden = true;
     error.textContent = "";
-    status.className = "form-status";
-    saveButton.classList.remove("is-loading");
-    saveButton.removeAttribute("aria-busy");
+    retryButton.hidden = true;
     switch (state) {
-      case "clean":
-        setActionable(false);
-        setButtonContent(labels.dirty);
-        status.textContent = labels.clean;
+      case "saved":
+        status.replaceChildren(iconSvg("check", 14), document.createTextNode("All changes saved"));
         status.classList.add("is-saved");
         break;
-      case "dirty":
-        setActionable(true);
-        setButtonContent(labels.dirty, "check");
-        status.textContent = "Unsaved changes";
-        status.classList.add("is-dirty");
-        break;
+      case "pending":
       case "saving":
-        setActionable(false);
-        setButtonContent(labels.saving, undefined, true);
-        status.textContent = labels.saving;
+        status.replaceChildren(document.createTextNode("Saving…"));
         status.classList.add("is-saving");
         break;
-      case "saved":
-        setActionable(false);
-        setButtonContent(labels.saved, "check");
-        status.textContent = labels.saved;
-        status.classList.add("is-saved");
-        break;
       case "invalid":
-        setActionable(false);
-        setButtonContent(labels.dirty, "check");
-        status.textContent = validation ?? "Fix the highlighted fields";
+        status.replaceChildren(document.createTextNode("Not saved yet"));
         status.classList.add("is-error");
         if (validation) {
           error.hidden = false;
@@ -1026,99 +1066,107 @@ export function createAppearanceSaveWorkflow(options: AppearanceSaveWorkflowOpti
         }
         break;
       case "error":
-        setActionable(true);
-        setButtonContent(labels.retry, "refresh");
-        status.textContent = "Could not save";
+        status.replaceChildren(document.createTextNode("Could not save"));
         status.classList.add("is-error");
+        retryButton.hidden = false;
+        if (lastError) {
+          error.hidden = false;
+          error.textContent = lastError;
+        }
         break;
     }
     options.onStateChange?.(state);
   }
 
-  function toClean(): void {
-    state = "clean";
-    dirty = false;
-    validation = null;
-    render();
+  function clearTimer(): void {
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = undefined;
   }
 
-  function setDirty(next: boolean): void {
-    if (disposed || inFlight) return;
-    dirty = next;
-    if (!next) {
-      toClean();
+  function schedule(): void {
+    if (inFlight) editedDuringSave = true;
+    clearTimer();
+    validation = options.validate();
+    if (validation) {
+      if (!inFlight) setState("invalid");
       return;
     }
-    validation = null;
-    state = "dirty";
-    render();
-  }
-
-  function setValidationError(message: string | null): void {
-    if (disposed || inFlight) return;
-    validation = message;
-    state = message ? "invalid" : dirty ? "dirty" : "clean";
-    render();
-  }
-
-  async function runSave(): Promise<void> {
-    if (disposed || inFlight) return;
-    if (!dirty) {
-      render();
+    if (!options.isDirty()) {
+      if (!inFlight) setState("saved");
       return;
     }
-    inFlight = true;
-    state = "saving";
-    render();
-    try {
-      const saved = await options.save();
-      if (disposed) return;
-      inFlight = false;
-      state = "saved";
-      dirty = false;
-      validation = null;
-      render();
-      options.onSaved?.(saved);
-      savedTimer = window.setTimeout(() => {
-        savedTimer = undefined;
-        if (disposed || state !== "saved") return;
-        toClean();
-      }, 1800);
-    } catch (saveError) {
-      if (disposed) return;
-      inFlight = false;
-      state = "error";
-      dirty = true;
-      render();
-      error.hidden = false;
-      error.textContent = errorMessage(saveError);
-    }
+    if (!inFlight) setState("pending");
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      void run();
+    }, delay);
   }
 
-  saveButton.addEventListener("click", () => {
-    if (saveButton.getAttribute("aria-disabled") === "true") return;
-    void runSave();
-  });
+  function run(): Promise<void> {
+    clearTimer();
+    if (inFlight) {
+      editedDuringSave = true;
+      return inFlight;
+    }
+    validation = options.validate();
+    if (validation) {
+      setState("invalid");
+      return Promise.resolve();
+    }
+    if (!options.isDirty()) {
+      setState("saved");
+      return Promise.resolve();
+    }
+    editedDuringSave = false;
+    setState("saving");
+    const attempt = (async () => {
+      try {
+        const saved = await options.save();
+        inFlight = null;
+        if (editedDuringSave && options.isDirty()) {
+          options.onSaved?.(saved, false);
+          await run();
+          return;
+        }
+        // Nothing new since this save started: if the draft still differs,
+        // the server kept something else. Show what it saved.
+        if (options.isDirty()) options.showSaved?.();
+        options.onSaved?.(saved, true);
+        setState("saved");
+      } catch (saveError) {
+        inFlight = null;
+        lastError = errorMessage(saveError);
+        if (disposed) options.onBackgroundError?.(saveError);
+        setState("error");
+      }
+    })();
+    inFlight = attempt;
+    return attempt;
+  }
 
-  render();
+  setState("saved");
 
   return {
     el,
-    saveButton,
     status,
-    error,
     get state() {
       return state;
     },
-    isDirty: () => dirty,
-    setDirty,
-    setValidationError,
-    save: runSave,
-    reset: toClean,
+    hasUnsaved: () => state === "pending" || state === "saving" || state === "error" || inFlight !== null || timer !== undefined,
+    schedule,
+    flush: () => {
+      if (timer !== undefined || (!inFlight && options.isDirty())) return run();
+      return inFlight ?? Promise.resolve();
+    },
+    cancel: () => {
+      clearTimer();
+      if (!inFlight) setState(options.isDirty() ? "pending" : "saved");
+    },
     dispose: () => {
+      const waiting = timer !== undefined;
       disposed = true;
-      if (savedTimer !== undefined) window.clearTimeout(savedTimer);
-      savedTimer = undefined;
+      if (waiting) void run();
+      else clearTimer();
     },
   };
 }

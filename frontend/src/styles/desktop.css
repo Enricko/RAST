@@ -16,7 +16,9 @@
   --icon-cell-w: 104px;
   --icon-cell-h: 108px;
   position: absolute;
-  inset: 16px 12px calc(var(--taskbar-total, var(--taskbar-h)) + 16px) 12px;
+  /* --desk-*: the space the taskbar takes on each edge (taskbar-edges.css). */
+  inset: calc(var(--desk-top, 0px) + 16px) calc(var(--desk-right, 0px) + 12px)
+    calc(var(--desk-bottom, var(--taskbar-total, var(--taskbar-h))) + 16px) calc(var(--desk-left, 0px) + 12px);
   z-index: 2;
   pointer-events: none;
 }
@@ -167,7 +169,8 @@
   .desktop-icons {
     --icon-columns: 4;
     --icon-cell-h: 100px;
-    inset: 12px 8px calc(var(--taskbar-total, var(--taskbar-h)) + 12px) 8px;
+    inset: calc(var(--desk-top, 0px) + 12px) calc(var(--desk-right, 0px) + 8px)
+      calc(var(--desk-bottom, var(--taskbar-total, var(--taskbar-h))) + 12px) calc(var(--desk-left, 0px) + 8px);
   }
 
   .desktop-icon {

@@ -1,9 +1,9 @@
-// "Personalize" dialog: live preview of theme/accent/wallpaper with the same
-// save workflow as Control Panel → Appearance.
+// "Personalize" dialog: theme, accent, taskbar edge and wallpaper, saved
+// automatically like Control Panel → Appearance.
 //
-// Preview is transient and never persisted: Cancel (or Esc / backdrop click)
-// restores the last saved appearance, Apply persists theme + accent + wallpaper
-// together through the shared AppearanceService.
+// Every change shows on the live desktop at once and is saved to the account a
+// moment later, so there is no Apply or Cancel: Done (or Esc / the close
+// button) closes the dialog and saves whatever is still waiting.
 
 import {
   applyAppearance,
@@ -23,8 +23,8 @@ import type { EventStream } from "../core/sse";
 import type { ToastCenter } from "../core/toast";
 import { confirmDialog, errorMessage, modal } from "../core/ui";
 import {
+  createAppearanceAutoSave,
   createAppearanceEditor,
-  createAppearanceSaveWorkflow,
   validateAppearanceDraft,
 } from "../core/appearance-editor";
 
@@ -34,8 +34,9 @@ export interface PersonalizeOptions {
   /** Signed-in account; appearance is cached per user. */
   userId: number;
   toast: ToastCenter;
-  /** Re-apply the persisted theme choice to the store (used when cancelling). */
+  /** Re-apply the saved theme choice to the store (after a change that was not saved). */
   restoreTheme: () => void;
+  /** After a save, once nothing is left to save. */
   onApplied: (appearance: Appearance) => void;
 }
 
@@ -48,7 +49,6 @@ function setRootTheme(theme: ThemeSetting): void {
 export function openPersonalizeDialog(options: PersonalizeOptions): void {
   const service = getAppearanceService(options.api);
   const sync = getAppearanceSync(options.api, options.events);
-  const previous = normalizeAppearance(service.value);
   let settled = false;
   let previewing = false;
 
@@ -62,104 +62,29 @@ export function openPersonalizeDialog(options: PersonalizeOptions): void {
     endAppearancePreview();
     previewing = false;
   };
+  const showSaved = (): void => {
+    exitPreview();
+    const saved = normalizeAppearance(service.value);
+    applyAppearance(saved);
+    setRootTheme(saved.theme);
+    options.restoreTheme();
+  };
 
-  // Start from the applied look so the preview is WYSIWYG from the first click.
-  applyAppearance(previous);
-  setRootTheme(previous.theme);
+  // Start from the saved look so the preview is WYSIWYG from the first click.
+  showSaved();
 
-  // Same shared button styles as Control Panel → Appearance.
-  const cancelButton = h(
-    "button",
-    { class: "btn", type: "button" },
-    "Cancel",
-  );
   const resetButton = h(
     "button",
     { class: "btn", type: "button" },
     iconSvg("wallpaper", 15),
     "Reset to default",
   );
+  const doneButton = h("button", { class: "btn btn-primary", type: "button" }, "Done");
 
-  let editor: ReturnType<typeof createAppearanceEditor> | null = null;
-  let workflow: ReturnType<typeof createAppearanceSaveWorkflow> | null = null;
+  let autosave: ReturnType<typeof createAppearanceAutoSave> | null = null;
+  const isSaving = (): boolean => autosave?.state === "saving";
 
-  const conflictHost = h("div", { class: "cp-conflict", hidden: true });
-  let pendingExternal: Appearance | null = null;
-
-  const closeDialog = (): void => {
-    if (settled) return;
-    settled = true;
-    exitPreview();
-    // Restore whatever is saved (an earlier Apply may have persisted a new look).
-    applyAppearance(service.value);
-    options.restoreTheme();
-    unsubscribeConflict();
-    unsubscribeAdopt();
-    unsubscribeDirty();
-    workflow?.dispose();
-    editor?.dispose();
-    close();
-  };
-
-  const showConflict = (external: Appearance): void => {
-    pendingExternal = external;
-    conflictHost.hidden = false;
-    conflictHost.replaceChildren(
-      h(
-        "div",
-        { class: "banner banner-warn", role: "status" },
-        h("span", { class: "banner-icon" }, iconSvg("warning", 16)),
-        h(
-          "div",
-          { class: "banner-body" },
-          h("div", { class: "banner-title" }, "Appearance changed in another session"),
-          h(
-            "div",
-            { class: "banner-message" },
-            "Your preview was kept. Keep editing and apply to overwrite, or load the version saved from the other session.",
-          ),
-          h(
-            "div",
-            { class: "row wrap" },
-            h(
-              "button",
-              {
-                class: "btn btn-sm",
-                type: "button",
-                onClick: () => {
-                  conflictHost.hidden = true;
-                  pendingExternal = null;
-                },
-              },
-              "Keep mine",
-            ),
-            h(
-              "button",
-              {
-                class: "btn btn-sm btn-primary",
-                type: "button",
-                onClick: () => {
-                  if (!pendingExternal) return;
-                  const adopted = sync.adopt(pendingExternal);
-                  editor?.applyServerAppearance(adopted);
-                  applyAppearance(adopted);
-                  setRootTheme(adopted.theme);
-                  options.restoreTheme();
-                  workflow?.reset();
-                  exitPreview();
-                  conflictHost.hidden = true;
-                  pendingExternal = null;
-                },
-              },
-              "Use updated",
-            ),
-          ),
-        ),
-      ),
-    );
-  };
-
-  editor = createAppearanceEditor({
+  const editor = createAppearanceEditor({
     service,
     toast: options.toast,
     showTheme: true,
@@ -167,83 +92,94 @@ export function openPersonalizeDialog(options: PersonalizeOptions): void {
     onLocalMutation: () => sync.markLocalSave(),
     maxUploadBytes: service.value.limits?.maxBytes,
     onChange: (draft) => {
-      enterPreview();
+      if (editor.isDirty()) enterPreview();
       applyAppearance(draft, { preview: true });
       setRootTheme(draft.theme);
-      const invalid = validateAppearanceDraft(draft);
-      if (invalid) workflow?.setValidationError(invalid);
-      else workflow?.setDirty(editor?.isDirty() ?? true);
+      autosave?.schedule();
     },
   });
 
-  workflow = createAppearanceSaveWorkflow({
+  autosave = createAppearanceAutoSave({
+    isDirty: () => editor.isDirty(),
+    validate: () => validateAppearanceDraft(editor.getDraft()),
     save: () => {
       sync.markLocalSave();
-      return editor!.save();
+      return editor.save();
     },
-    labels: { clean: "All changes saved", dirty: "Apply", saving: "Applying…", saved: "Applied", retry: "Try again" },
+    showSaved: () => editor.discard(),
+    onSaved: (saved, idle) => {
+      sync.markLocalSave();
+      if (!idle || editor.isDirty()) return;
+      exitPreview();
+      setRootTheme(saved.theme);
+      options.onApplied(saved);
+    },
+    onBackgroundError: (error) => {
+      showSaved();
+      options.toast.error(`Your last appearance change was not saved: ${errorMessage(error)}`);
+    },
     onStateChange: (state) => {
       resetButton.disabled = state === "saving";
     },
-    onSaved: (saved) => {
-      sync.markLocalSave();
-      exitPreview();
-      applyAppearance(saved);
-      setRootTheme(saved.theme);
-      options.restoreTheme();
-      options.onApplied(saved);
-      options.toast.success("Appearance saved");
-      window.setTimeout(() => closeDialog(), 350);
-    },
+    leading: [h("div", { class: "appearance-actions-leading" }, resetButton)],
+    trailing: [doneButton],
   });
+  autosave.el.classList.add("appearance-save-bar");
 
-  const isSaving = (): boolean => workflow?.state === "saving";
   resetButton.addEventListener("click", () => {
     void (async () => {
       const ok = await confirmDialog({
         title: "Reset appearance",
-        message: "Restore the default wallpaper, fit, position and overlay? Your theme and accent are kept.",
+        message: "Restore the default wallpaper, fit, position and overlay? Your theme, accent and taskbar position are kept.",
         confirmLabel: "Reset wallpaper",
       });
-      if (!ok || isSaving()) return;
+      if (!ok || isSaving() || settled) return;
       resetButton.disabled = true;
+      autosave?.cancel();
       try {
-        const reset = await editor!.reset();
+        const reset = await editor.reset();
         sync.markLocalSave();
-        enterPreview();
-        applyAppearance(reset, { preview: true });
+        exitPreview();
+        applyAppearance(reset);
         setRootTheme(reset.theme);
-        workflow?.reset();
+        options.restoreTheme();
+        autosave?.schedule();
         options.toast.success("Wallpaper reset to default");
       } catch (error) {
         options.toast.error(errorMessage(error));
+        autosave?.schedule();
       } finally {
         resetButton.disabled = isSaving();
       }
     })();
   });
 
-  const leadingRow = h("div", { class: "appearance-actions-leading" }, resetButton, cancelButton);
-  workflow.el.querySelector(".appearance-actions")?.prepend(leadingRow);
-  workflow.el.classList.add("appearance-save-bar");
-
+  // Another session saved while a change here was still waiting: take theirs
+  // as the base (the waiting change stays on top) and let the save go ahead.
   const unsubscribeConflict = sync.onConflict((external) => {
     service.adopt(external);
-    showConflict(external);
+    autosave?.schedule();
   });
-  const unsubscribeAdopt = sync.onAdopt((adopted) => {
+  const unsubscribeAdopt = sync.onAdopt(() => {
+    if (!settled && !editor.isDirty()) showSaved();
+  });
+  const unsubscribeDirty = sync.registerDirtySource(() => editor.isDirty());
+
+  const closeDialog = (): void => {
     if (settled) return;
-    editor?.applyServerAppearance(adopted);
-    if (!previewing) {
-      applyAppearance(adopted);
-      setRootTheme(adopted.theme);
-      options.restoreTheme();
-      workflow?.reset();
-    }
-    conflictHost.hidden = true;
-    pendingExternal = null;
-  });
-  const unsubscribeDirty = sync.registerDirtySource(() => workflow?.isDirty() ?? false);
+    settled = true;
+    unsubscribeConflict();
+    unsubscribeAdopt();
+    unsubscribeDirty();
+    const waiting = autosave?.hasUnsaved() && autosave.state !== "error" && autosave.state !== "invalid";
+    // A change that is still waiting is saved, not thrown away; the desktop
+    // shows it once the save lands (or the saved look if it fails).
+    autosave?.dispose();
+    editor.dispose();
+    if (waiting) exitPreview();
+    else showSaved();
+    close();
+  };
 
   const body = h(
     "div",
@@ -251,11 +187,10 @@ export function openPersonalizeDialog(options: PersonalizeOptions): void {
     h(
       "p",
       { class: "small muted" },
-      "Changes preview on the live desktop, including open windows. Apply saves theme, accent and wallpaper to your account; Cancel restores the saved look.",
+      "Changes show on the live desktop, including open windows, and are saved to your account automatically.",
     ),
-    conflictHost,
     editor.el,
-    workflow.el,
+    autosave.el,
   );
 
   const close = modal({
@@ -265,6 +200,5 @@ export function openPersonalizeDialog(options: PersonalizeOptions): void {
     onClose: () => closeDialog(),
   });
 
-  cancelButton.addEventListener("click", () => closeDialog());
-  void previous;
+  doneButton.addEventListener("click", () => closeDialog());
 }
