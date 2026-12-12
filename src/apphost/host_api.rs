@@ -446,9 +446,10 @@ async fn user_apps(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
             if !user.is_admin() && !access::app_access(&state.db, &user, &app_id).await?.allowed {
                 continue;
             }
-            // A web page window may answer other apps' requests (an app
-            // that follows the Craft web host contract does).
-            let commands = window.as_ref().is_some_and(|w| w.is_web());
+            let commands = state
+                .apps
+                .get(&app_id)
+                .is_some_and(|app| takes_commands(&app));
             apps.push(json!({
                 "id": app_id,
                 "name": access::app_label(&app_id),
@@ -846,6 +847,15 @@ async fn desktop_request(
         wait,
     };
     Ok(Json(state.desk.ask(&state.events, user.id, ask).await))
+}
+
+/// Whether other apps (RAST AI) may work in the person's own window of `app`
+/// by its commands: a web page window, when its app follows the Craft web host
+/// contract, and the Android phone's, whose window answers the same methods
+/// (what is on the screen, taps, keys, apps and logs).
+fn takes_commands(app: &App) -> bool {
+    let phone = &crate::codeserver::PHONE;
+    app.spec.window.is_web() || (app.app_id == phone.app_id && app.package_id == phone.package_id)
 }
 
 async fn window_session_open(
@@ -1438,6 +1448,26 @@ mod tests {
             .expect("answer")
             .status()
             .as_u16()
+    }
+
+    #[test]
+    fn rast_ai_works_in_web_pages_and_in_the_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = |id: &str, package: &str, entry: &str| {
+            let spec =
+                serde_json::from_value(json!({"id": id, "window": {"entry": entry, "sdk": 1}}))
+                    .unwrap();
+            App::for_tests_in_package(id, package, spec, dir.path().join(id))
+        };
+        assert!(takes_commands(&app("notes", "notes", "web/index.html")));
+        assert!(!takes_commands(&app("notes", "notes", "ui/app.js")));
+        assert!(takes_commands(&app(
+            "android",
+            "android-emulator",
+            "ui/app.js"
+        )));
+        // The name alone is not enough.
+        assert!(!takes_commands(&app("android", "other", "ui/app.js")));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 
-use super::{workspace_socket, APP_ID, PACKAGE_ID};
+use super::{Program, APP_ID, CODE, PACKAGE_ID, PHONE};
 use crate::{
     api,
     apphost::App,
@@ -134,18 +134,26 @@ impl Rig {
     }
 
     fn install(&self) {
+        self.install_package(APP_ID, PACKAGE_ID);
+    }
+
+    fn install_package(&self, app_id: &str, package_id: &str) {
         let spec = serde_json::from_value(json!({
-            "id": APP_ID, "window": {"entry": "ui/app.js", "sdk": 1}
+            "id": app_id, "window": {"entry": "ui/app.js", "sdk": 1}
         }))
         .unwrap();
         let app: Arc<App> =
-            App::for_tests_in_package(APP_ID, PACKAGE_ID, spec, self._dir.path().join("app"));
+            App::for_tests_in_package(app_id, package_id, spec, self._dir.path().join(app_id));
         self.state.apps.insert_for_tests(app);
     }
 
     /// Start the stand-in code-server for `user`.
     fn code_server(&self, user: i64) {
-        let socket = workspace_socket(&self.state.config.worker_socket, user);
+        self.stand_in(&CODE, user);
+    }
+
+    fn stand_in(&self, program: &Program, user: i64) {
+        let socket = program.workspace_socket(&self.state.config.worker_socket, user);
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let listener = UnixListener::bind(&socket).unwrap();
         let stand_in = Router::new()
@@ -407,26 +415,26 @@ async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
     // apps is empty, which does not say that VS Code was removed.
     assert!(!rig.state.apps.known());
     assert_eq!(
-        reason_to_stop(&rig.state, &workspace("1.0.0", true)).await,
+        reason_to_stop(&rig.state, &rig.state.code, &workspace("1.0.0", true)).await,
         None
     );
 
     rig.install();
-    let version = super::workspaces::installed_version(&rig.state).unwrap();
+    let version = super::workspaces::installed_version(&rig.state, &CODE).unwrap();
     assert_eq!(
-        reason_to_stop(&rig.state, &workspace("0.0.1", true)).await,
+        reason_to_stop(&rig.state, &rig.state.code, &workspace("0.0.1", true)).await,
         Some("the package was updated")
     );
     // The same while RAST shuts down.
     rig.state.apps.stop_all().await;
     assert_eq!(
-        reason_to_stop(&rig.state, &workspace(&version, true)).await,
+        reason_to_stop(&rig.state, &rig.state.code, &workspace(&version, true)).await,
         None
     );
     rig.install();
     rig.state.apps.remove_for_tests(APP_ID);
     assert_eq!(
-        reason_to_stop(&rig.state, &workspace(&version, true)).await,
+        reason_to_stop(&rig.state, &rig.state.code, &workspace(&version, true)).await,
         Some("the package was removed")
     );
 }
@@ -453,4 +461,57 @@ async fn others_need_a_grant_and_never_reach_someone_elses_workspace() {
     // administrator's.
     let (status, _, _) = rig.send("GET", "/code/echo", Some(&boss), &[], "").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_phone_is_its_administrators_only() {
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    let (alice, alice_id) = rig.login("alice").await;
+    let echo = "/api/android/phone/echo?w=1";
+
+    let (status, _, _) = rig.send("GET", echo, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Another package under the app's name is not the phone.
+    rig.install_package(PHONE.app_id, "someone-elses");
+    let (status, _, _) = rig.send("GET", echo, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    rig.install_package(PHONE.app_id, PHONE.package_id);
+    rig.stand_in(&PHONE, boss_id);
+    rig.stand_in(&PHONE, alice_id);
+    let (status, _, body) = rig.send("GET", echo, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/echo?w=1");
+    assert_eq!(seen["cookie"], "theme=dark");
+
+    // Not for other accounts.
+    for path in [echo, "/api/android/status"] {
+        let (status, _, body) = rig.send("GET", path, Some(&alice), &[], "").await;
+        // 403, or 400 here: see the test above.
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+            "{path}: {status} {body}"
+        );
+    }
+    let (status, _, _) = rig.send("GET", echo, None, &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Its WebSocket: from RAST's page only, and it counts as use.
+    let ws = "/api/android/phone/ws";
+    assert!(rig
+        .websocket(ws, &boss, "http://evil.example")
+        .await
+        .is_err());
+    let origin = format!("http://{}", rig.addr);
+    let mut socket = rig.websocket(ws, &boss, &origin).await.unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(Msg::Text(_)))));
+    socket.send(Msg::Text("hi".into())).await.unwrap();
+    let Some(Ok(Msg::Text(text))) = socket.next().await else {
+        panic!("no answer")
+    };
+    assert_eq!(text.as_str(), "echo hi");
+    assert_eq!(rig.state.phones.open_sockets(boss_id), 1);
+    assert_eq!(rig.state.code.open_sockets(boss_id), 0);
 }
