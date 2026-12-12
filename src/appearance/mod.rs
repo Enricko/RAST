@@ -2366,7 +2366,11 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(reset(&pool, &alice).await.unwrap().taskbar_position, "left");
-        assert_eq!(get(&pool, 2).await.unwrap().taskbar_position, "bottom", "per account");
+        assert_eq!(
+            get(&pool, 2).await.unwrap().taskbar_position,
+            "bottom",
+            "per account"
+        );
 
         for bad in ["middle", ""] {
             let result = update(

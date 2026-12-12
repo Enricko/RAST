@@ -290,10 +290,12 @@ unsaved forms.
 
 Per user in SQLite (`user_appearance` + `appearance_uploads`, migration 0003
 adds `accent`, migration 0006 adds `widgets`, migration 0007 adds
-`widgets_customized` and `taskbar_pins`): mode, accent id, wallpaper source
+`widgets_customized` and `taskbar_pins`, migration 0037 adds
+`taskbar_position`): mode, accent id, wallpaper source
 (bundled scene, private upload or solid colour), fit, position, overlay, the
 enabled desktop widgets with their preferred position, whether the account ever
-chose its widgets, and its ordered taskbar pins (JSON arrays checked by SQLite,
+chose its widgets, its ordered taskbar pins and the taskbar's screen edge
+(`bottom`, `top`, `left` or `right`) (JSON arrays checked by SQLite,
 re-validated and sanitised on read). Wallpapers are validated by content
 and stored under `<data_dir>/wallpapers/<user-id>/<uuid>.<ext>`; the owner-only
 API serves them as `private, no-cache` with an ETag: every use revalidates with
@@ -304,9 +306,15 @@ per-user paint cache.
 Writes are partial and explicit. `PUT /api/appearance` merges only the fields
 it receives (serialised server-side, so concurrent partial saves from two tabs
 never drop each other's field). The tray toggle and account menu send only
-`{theme}`; the Appearance editors send only the fields that differ from the
-saved baseline. Nothing is saved implicitly (no store subscription writes the
-theme). The client `AppearanceService` is scoped to the signed-in account: it
+`{theme}`; the taskbar menu sends only `{taskbarPosition}`; the Appearance
+editors (Control Panel → Appearance and Personalize) save automatically: a
+change shows at once and, after a short pause, they send only the fields that
+differ from the saved baseline. Saves run one at a time, a change made during
+a save is sent right after it, and closing the editor saves what is still
+waiting. The editor follows the saved appearance as it changes (the tray
+toggle, the taskbar menu, another session), keeping edits that are not saved
+yet on top of it, so an automatic save never undoes a change made elsewhere.
+Nothing else is saved implicitly (no store subscription writes the theme). The client `AppearanceService` is scoped to the signed-in account: it
 tracks whether its value is server-confirmed (`ready`), the account's own paint
 cache (`cached`) or unknown (`error`, defaults for painting only), drops any
 response that arrives after sign-out or an account switch, and the editors
@@ -324,8 +332,14 @@ from the data itself: `loading`, `live`, `stale` (no sample for
 `max(15 s, 3 × interval)`; the card dims and shows the age), `unavailable` (the
 monitor reports it cannot sample, with its reason), `denied` (no Resource
 Monitor access or a `403`; no data is requested) and `error` (retryable).
-Positions are stored as fractions of the free desktop area and clamped on every
-resize, so cards stay inside the usable area above the taskbar. Layout changes
+Positions are stored as fractions of the free desktop area. On every resize
+the layout is worked out again from the desktop's size alone
+(`frontend/src/shell/desktop-space.ts`): a card stays at its saved place when
+that is free; otherwise it lines up in a tidy stack on its side of the desktop
+(the outermost column with room, top first), never over icons, another card or
+the taskbar, and is hidden only when there is no room at all. The card moved
+last keeps its place first; the others follow from the top down, so a stack
+keeps its order. Resizing the browser and back gives the same layout. Layout changes
 are saved through the coalesced `saveWidgets` path, which sends only
 `{widgets}`. An account that never saved a list (`widgetsCustomized: false`)
 sees System Health (top right) and CPU & Memory (bottom right) if it may use
@@ -341,7 +355,16 @@ fixed slot in the user's order: opening it shows its window(s) in that slot
 instead of moving it, and windows of unpinned applications follow the pins in
 opening order. Pin and unpin from a taskbar button's or desktop icon's menu;
 changes are saved through the coalesced `saveTaskbarPins` path (`{taskbarPins}`
-only).
+only). Buttons can be dragged into a new order (mouse, a long press on touch, or
+Alt+Arrow keys): a new order of pinned apps is saved as the pin list, and open
+windows of unpinned apps keep their new order for the session.
+
+The taskbar can sit on any screen edge (`taskbarPosition`, from the taskbar's
+right-click menu or the Appearance editors). It is applied as `data-taskbar`
+on the document root; `frontend/src/styles/taskbar-edges.css` turns it into
+`--desk-top/right/bottom/left` insets that windows, maximised windows, the
+Start menu and panels, toasts, desktop icons and widgets keep clear of. On the
+left or right the taskbar is a column of icon-only buttons.
 
 ## Storage layout
 
