@@ -78,6 +78,19 @@ scripts/sync-installer-assets.sh --check     # deploy/ ↔ embedded installer bl
 yamllint -c .github/yamllint.yml .github/workflows
 ```
 
+Security and dependency checks also run in CI (see
+[docs/DEPLOY.md](docs/DEPLOY.md#the-pipeline)):
+
+```bash
+cargo audit                                  # Rust advisories (two known ignores, see SECURITY.md)
+cargo deny check licenses bans sources       # licence allow-list and crates.io only (deny.toml)
+(cd frontend && npm audit --audit-level=high)
+actionlint                                   # workflow files
+```
+
+CodeQL scans Rust, TypeScript and the workflows, and pull requests also get
+GitHub's dependency review.
+
 Please run the relevant commands before opening a pull request. New behaviour
 needs tests; bug fixes should add a regression test where practical.
 
@@ -161,7 +174,8 @@ staple`, `example.test` hostnames, documentation IP ranges such as
 
 * Maintainers review for correctness, security, tests and documentation.
 * CI must be green (format, clippy, tests, frontend build, packaging checks,
-  secret scan) before merge.
+  secret scan, dependency audits, CodeQL) before merge. Every merge to `main`
+  deploys itself once CI passes ([docs/DEPLOY.md](docs/DEPLOY.md)).
 * Do not force-push a branch that is under review; push fixup commits and let
   the maintainer squash if desired.
 * Release tags (`vX.Y.Z`) and publishing are done by maintainers only.

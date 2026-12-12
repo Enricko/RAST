@@ -1,0 +1,141 @@
+name: Deploy
+
+# Deploys main to the self-hosted server after every CI job passes (lint,
+# tests, security audits, CodeQL, release builds). Setup and the
+# security model are in docs/DEPLOY.md.
+#
+# * Runs only after a successful CI run for a push to main in this repository
+#   (never for pull requests or forks), or when started by hand.
+# * Installs the release binary that CI already built and tested for that
+#   commit, so the server needs no Rust or Node.js toolchain.
+# * The server-side runner has the label `rast-deploy`; its only privilege is
+#   running /usr/local/sbin/rast-deploy (scripts/rast-deploy.sh) through sudo,
+#   which backs up the database, swaps the binary, restarts and checks health.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "CI run to deploy (default: the newest successful CI run for a push to main)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Pick the CI run whose build gets deployed (GitHub-hosted, no server access)
+  # ---------------------------------------------------------------------------
+  resolve:
+    name: Choose the build
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run_id: ${{ steps.pick.outputs.run_id }}
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - name: Find and check the CI run
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_RUN_ID: ${{ inputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == "workflow_run" ]]; then
+            run_id="$TRIGGER_RUN_ID"
+          elif [[ -n "$INPUT_RUN_ID" ]]; then
+            run_id="$INPUT_RUN_ID"
+          else
+            run_id=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')
+          fi
+          if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "No CI run to deploy (got '$run_id')" >&2
+            exit 1
+          fi
+          # Whatever picked it, deploy only a green CI run for a push to main
+          # of this repository.
+          gh api "repos/$REPO/actions/runs/$run_id" > run.json
+          jq -e --arg repo "$REPO" '
+            .path == ".github/workflows/ci.yml" and .event == "push" and
+            .head_branch == "main" and .conclusion == "success" and
+            .head_repository.full_name == $repo' run.json > /dev/null || {
+            echo "CI run $run_id is not a successful CI run for a push to main:" >&2
+            jq '{path, event, head_branch, conclusion, repo: .head_repository.full_name}' run.json >&2
+            exit 1
+          }
+          sha=$(jq -r .head_sha run.json)
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying $sha from CI run $run_id"
+
+  # ---------------------------------------------------------------------------
+  # Install it on the server (self-hosted runner)
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to the server
+    needs: resolve
+    runs-on: [self-hosted, linux, rast-deploy]
+    environment: production
+    permissions:
+      actions: read
+    timeout-minutes: 20
+    steps:
+      - name: Pick the artifact for this server
+        id: arch
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64 | amd64) arch=x86_64 ;;
+            aarch64 | arm64) arch=aarch64 ;;
+            *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          echo "arch=$arch" >> "$GITHUB_OUTPUT"
+
+      - name: Clear the download folder
+        run: rm -rf -- "$RUNNER_TEMP/rast-build"
+
+      - name: Download the build from CI
+        uses: actions/download-artifact@v4
+        with:
+          name: rast-linux-${{ steps.arch.outputs.arch }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/rast-build
+
+      - name: Verify and stage it
+        env:
+          ARCH: ${{ steps.arch.outputs.arch }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          incoming="${RAST_DEPLOY_INCOMING_DIR:-/var/lib/rast-deploy/incoming}"
+          cd "$RUNNER_TEMP/rast-build"
+          sha256sum -c "rast-linux-$ARCH.sha256"
+          install -d -m 0700 "$incoming"
+          install -m 0755 "rast-linux-$ARCH" "$incoming/rast.tmp"
+          mv -f "$incoming/rast.tmp" "$incoming/rast"
+          printf '%s\n' "$SHA" > "$incoming/commit"
+          rm -rf -- "$RUNNER_TEMP/rast-build"
+
+      - name: Install, restart and check health
+        run: sudo -n /usr/local/sbin/rast-deploy

@@ -1,0 +1,47 @@
+# cargo-deny: licence, ban and source policy for Rust dependencies.
+# CI runs `cargo deny check licenses bans sources` in the security job.
+# Security advisories are checked by `cargo audit` in the same job.
+
+[graph]
+# Only the platforms RAST is built for (docs/COMPATIBILITY.md).
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[licenses]
+# Permissive licences found in Cargo.lock (docs/THIRD-PARTY-LICENSES.md).
+# A crate offered under several licences passes when one of them is here.
+# Adding a licence is a deliberate choice: check it is compatible with
+# AGPL-3.0-only before you add it.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# RAST itself.
+exceptions = [{ allow = ["AGPL-3.0-only"], crate = "rast" }]
+
+[bans]
+# Duplicate versions are common in a graph this size; `cargo tree -d` in CI
+# lists them for information.
+multiple-versions = "allow"
+# No `*` version requirements.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io; a git or other registry dependency must be added here on
+# purpose.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
