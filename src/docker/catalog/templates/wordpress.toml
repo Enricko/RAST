@@ -1,0 +1,60 @@
+id = "wordpress"
+name = "WordPress"
+category = "Websites"
+summary = "Build a website or blog with the most widely used CMS."
+description = "WordPress runs websites and blogs of every size. This installs WordPress with its own MariaDB database; you pick the site title and admin account in its setup page."
+website = "https://wordpress.org"
+color = "#21759b"
+monogram = "Wp"
+images = ["wordpress:7-apache", "mariadb:11.8"]
+notes = [
+  "Open the site to finish setup: choose a language, site title and admin account.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8081"
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  wordpress:
+    image: wordpress:7-apache
+    restart: unless-stopped
+    depends_on:
+      - db
+    ports:
+      - "${HTTP_PORT}:80"
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - site:/var/www/html
+  db:
+    image: mariadb:11.8
+    restart: unless-stopped
+    environment:
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${DB_PASSWORD}
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - db:/var/lib/mysql
+volumes:
+  site: {}
+  db: {}
+'''

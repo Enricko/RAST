@@ -4447,6 +4447,165 @@ button.pkg-pill {
   margin: 0;
 }
 
+/* Docker app catalog: cards with a monogram tile, category chips, install form. */
+.dk-catalog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.dk-catalog-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  align-self: flex-start;
+}
+
+.dk-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.dk-catalog-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.dk-catalog-card:hover {
+  border-color: var(--border-strong, var(--border));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.dk-catalog-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dk-catalog-card-title {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.dk-catalog-card-title h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.dk-catalog-tile {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 11px;
+  background: var(--tile, #64748b);
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+}
+
+.dk-catalog-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.dk-catalog-summary {
+  flex: 1;
+  margin: 0;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.dk-catalog-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dk-catalog-image {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-catalog-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.dk-catalog-description {
+  margin: 0 0 4px;
+  line-height: 1.45;
+}
+
+.dk-catalog-port {
+  max-width: 140px;
+}
+
+.dk-catalog-secret {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dk-catalog-secret .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.dk-catalog-notes {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.dk-catalog-compose {
+  max-height: 260px;
+  margin: 0 0 8px;
+  padding: 10px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--surface-2);
+  white-space: pre;
+}
+
+.dk-catalog-open {
+  align-self: flex-start;
+}
+
+.dk-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
 /* Terminal: xterm.js on the same dark surface as the log viewer. */
 .dk-term-wrap {
   display: flex;

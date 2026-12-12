@@ -1,0 +1,36 @@
+id = "uptime-kuma"
+name = "Uptime Kuma"
+category = "Monitoring"
+summary = "Watch your websites and services and get told when one goes down."
+description = "Uptime Kuma checks websites, ports and services on a schedule, shows their history on status pages and sends alerts through email, Telegram, Discord and many other channels."
+website = "https://uptime.kuma.pet"
+color = "#5cdd8b"
+monogram = "Uk"
+images = ["louislam/uptime-kuma:2"]
+notes = [
+  "Open Uptime Kuma, choose the built-in SQLite database and create the admin account.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "3001"
+
+[compose]
+text = '''
+services:
+  uptime-kuma:
+    image: louislam/uptime-kuma:2
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:3001"
+    volumes:
+      - data:/app/data
+volumes:
+  data: {}
+'''

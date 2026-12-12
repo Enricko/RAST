@@ -205,6 +205,8 @@ and `/api/docker/status` reports why.
 | GET | `/api/docker/status` | `{enabled, available, version, reason, workerVersion, workerOutdated}`; `workerOutdated` is true when the Docker helper runs another RAST version (it needs `systemctl restart rast-worker.service`; helpers before 0.9.1 report no version) |
 | GET | `/api/apps` | managed apps with status (read-only grant: no `env`/`compose`; `envCount`, `secretCount`, first line of `lastError`) |
 | POST | `/api/apps` | `{name, compose, env:[{key,value,secret}]}` → validates compose then `{app, jobId}` |
+| GET | `/api/apps/catalog` | one-click app catalog: `{items:[{id, name, category, summary, description, website, color, monogram, images, notes, open:{port, path}, fields:[{key, label, kind, default, help, prefill}], compose}]}`. `kind` is `port`, `text`, `username`, `password`, `secret`, `hosts` or `timezone`; `prefill` is `hostname` or `timezone` (a hint for the form) |
+| POST | `/api/apps/catalog/{id}/install` | `{name?, values:{KEY: value}}` → `{app, jobId}` like `POST /api/apps`. Values are checked against the template (`400` with the reason); `secret` fields are generated here and any value sent for them is ignored; `password` and `secret` values are stored as secret env. The job (kind `app.deploy`) downloads every image first, then deploys. Unknown id → `404` |
 | GET | `/api/apps/{id}` | detail: status, containers, ports, volumes, resources, lastError |
 | POST | `/api/apps/{id}/start` | |
 | POST | `/api/apps/{id}/stop` | |
@@ -218,6 +220,12 @@ and `/api/docker/status` reports why.
 
 Env values marked `secret:true` are encrypted at rest and returned masked
 (`"••••"`); submit a new value to change them.
+
+Catalog templates are compiled into the binary from
+`src/docker/catalog/templates/*.toml`. An installed catalog app is an ordinary
+managed app: its Compose file reads the form values as `${KEY}` from the app's
+`.env`, and the worker validates it with the same sandbox policy as any other
+app. Templates use named volumes and published ports only.
 
 ### Docker engine (admin only)
 
