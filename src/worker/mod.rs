@@ -190,20 +190,23 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
             None
         }
     };
-    // VS Code workspaces (the code-server package), one container each.
-    let workspaces = match code::start(&cfg, &options) {
-        Ok(workspaces) => Some(tokio::spawn(workspaces.serve(stopped(rx.clone())))),
-        Err(error) => {
-            tracing::warn!(error = %error, "VS Code workspaces are unavailable");
-            None
+    // VS Code workspaces and Android phones (App Center packages), one
+    // container each.
+    let mut workspaces = Vec::new();
+    for program in [&crate::codeserver::CODE, &crate::codeserver::PHONE] {
+        match code::start(program, &cfg, &options) {
+            Ok(served) => workspaces.push(tokio::spawn(served.serve(stopped(rx.clone())))),
+            Err(error) => {
+                tracing::warn!(error = %error, program = program.name, "workspaces are unavailable");
+            }
         }
-    };
+    }
     let served = serve(Arc::unwrap_or_clone(options), stopped(rx.clone())).await;
     if let Some(shells) = shells {
         let _ = shells.await;
     }
-    if let Some(workspaces) = workspaces {
-        let _ = workspaces.await;
+    for served in workspaces {
+        let _ = served.await;
     }
     served.map_err(|e| -> Box<dyn std::error::Error> {
         format!("docker worker failed: {e}").into()

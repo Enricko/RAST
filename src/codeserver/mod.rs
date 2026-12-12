@@ -24,7 +24,7 @@
 //!   the server anyway, so extensions install from Open VSX.
 //!
 //! code-server listens on a Unix socket the worker shares with the web
-//! server ([`workspace_socket`]); RAST serves it at [`URL_PREFIX`] to the
+//! server ([`Program::workspace_socket`]); RAST serves it at [`URL_PREFIX`] to the
 //! signed-in account ([`proxy`]), with code-server's own sign-in off. A
 //! workspace stops after [`IDLE_STOP`] without an open window, unless an
 //! administrator keeps theirs running ([`workspaces::keeps_running`]), and
@@ -32,7 +32,11 @@
 //!
 //! Accounts that are not administrators need an administrator's grant
 //! (Control Panel → Groups or Users, like Terminal): VS Code runs their code.
+//!
+//! An Android phone ([`PHONE`], the `android-emulator` package) runs the same
+//! way; [`program`] says what differs.
 
+pub mod program;
 pub mod proxy;
 pub mod workspaces;
 
@@ -48,6 +52,7 @@ use tokio::{
     net::UnixStream,
 };
 
+pub use program::{Program, CODE, PHONE};
 pub use workspaces::Workspaces;
 
 /// The App Center package that brings code-server.
@@ -62,17 +67,8 @@ pub const PROGRAM: &str = "code-server/bin/code-server";
 pub const PACKAGE_MOUNT: &str = "/opt/code-server";
 /// Where the workspace's socket folder is inside its container.
 pub const SOCKET_MOUNT: &str = "/run/rast-code";
-/// The socket's name, in [`SOCKET_MOUNT`] and in [`workspace_socket`].
+/// The socket's name, in [`SOCKET_MOUNT`] and in [`Program::workspace_socket`].
 pub const SOCKET_NAME: &str = "code.sock";
-
-/// Containers are named `rast-code-<account id>`.
-pub const CONTAINER_PREFIX: &str = "rast-code-";
-/// Label on every workspace container (`1`).
-pub const LABEL: &str = "rast.code";
-/// Label with the owning account id.
-pub const LABEL_USER: &str = "rast.code.user";
-/// Label: the code-server version the container runs.
-pub const LABEL_VERSION: &str = "rast.code.version";
 
 /// Memory (and memory + swap) of one workspace, in MiB: VS Code's server,
 /// its extension host and language servers.
@@ -97,24 +93,6 @@ pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
 pub const RECONNECT_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long starting a workspace may take (the container and code-server).
 pub const START_TIMEOUT: Duration = Duration::from_secs(90);
-
-/// The worker's socket for workspaces: `code.sock` next to `worker.sock`.
-pub fn control_socket(worker_socket: &Path) -> PathBuf {
-    worker_socket.with_file_name("code.sock")
-}
-
-/// The folder the worker keeps for one account's workspace:
-/// `<run dir>/code/<account id>` (its passwd and group files, and `sock/`).
-pub fn workspace_dir(worker_socket: &Path, owner: i64) -> PathBuf {
-    worker_socket.with_file_name("code").join(owner.to_string())
-}
-
-/// Where an account's code-server listens, as the web server sees it.
-pub fn workspace_socket(worker_socket: &Path, owner: i64) -> PathBuf {
-    workspace_dir(worker_socket, owner)
-        .join("sock")
-        .join(SOCKET_NAME)
-}
 
 /// A package version as it may name a folder: what App Center accepts.
 pub fn valid_version(version: &str) -> bool {
@@ -178,13 +156,15 @@ pub struct Listed {
 /// The web server's client of the worker's workspace socket.
 #[derive(Debug, Clone)]
 pub struct Client {
+    program: &'static Program,
     socket: PathBuf,
 }
 
 impl Client {
-    pub fn new(worker_socket: &Path) -> Self {
+    pub fn new(program: &'static Program, worker_socket: &Path) -> Self {
         Self {
-            socket: control_socket(worker_socket),
+            program,
+            socket: program.control_socket(worker_socket),
         }
     }
 
@@ -208,8 +188,10 @@ impl Client {
             .await
             .map_err(|_| Refused {
                 code: "off".into(),
-                message: "VS Code needs Docker: turn it on in App Center (Docker), then try again"
-                    .into(),
+                message: format!(
+                    "{} needs Docker: turn it on in App Center (Docker), then try again",
+                    self.program.name
+                ),
             })?;
         let (read, mut write) = stream.into_split();
         let mut line = serde_json::to_vec(request).map_err(|e| Refused {
@@ -305,10 +287,13 @@ mod tests {
     #[test]
     fn paths_sit_next_to_the_workers_socket() {
         let worker = Path::new("/run/rast/worker.sock");
-        assert_eq!(control_socket(worker), Path::new("/run/rast/code.sock"));
-        assert_eq!(workspace_dir(worker, 7), Path::new("/run/rast/code/7"));
         assert_eq!(
-            workspace_socket(worker, 7),
+            CODE.control_socket(worker),
+            Path::new("/run/rast/code.sock")
+        );
+        assert_eq!(CODE.workspace_dir(worker, 7), Path::new("/run/rast/code/7"));
+        assert_eq!(
+            CODE.workspace_socket(worker, 7),
             Path::new("/run/rast/code/7/sock/code.sock")
         );
     }

@@ -11,6 +11,10 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Support for the Android Emulator package**: an Android phone in a window
+  for each administrator, run in a container with `/dev/kvm`. VS Code's
+  terminals reach it with `adb`, and RAST AI can work in its window. See
+  [docs/ANDROID.md](docs/ANDROID.md).
 - **VS Code: Keep running.** Administrators have a switch in VS Code's title
   bar that keeps their code-server, and what runs in its terminals, going
   while the window, the browser or the computer is closed, so a long build or

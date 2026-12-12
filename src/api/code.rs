@@ -23,7 +23,7 @@ use crate::{
     auth::{AdminUser, AuthUser, Role},
     codeserver::{
         workspaces::{installed_version, keeps_running, set_keeps_running},
-        Refused, URL_PREFIX,
+        Refused, CODE, URL_PREFIX,
     },
     error::{AppError, AppResult},
     state::AppState,
@@ -38,7 +38,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    let version = installed_version(&state);
+    let version = installed_version(&state, &CODE);
     Ok(Json(json!({
         "installed": version.is_some(),
         "version": version,
@@ -72,7 +72,7 @@ async fn keep(
 }
 
 async fn start(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    if installed_version(&state).is_none() {
+    if installed_version(&state, &CODE).is_none() {
         return Err(AppError::conflict(
             "VS Code (code-server) is not installed; install it from App Center",
         ));
@@ -113,7 +113,7 @@ async fn stop(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<V
     }
 }
 
-fn to_error(refused: Refused) -> AppError {
+pub(super) fn to_error(refused: Refused) -> AppError {
     match refused.code.as_str() {
         "invalid" | "busy" | "missing" => AppError::conflict(refused.message),
         _ => AppError::unavailable(refused.message),
