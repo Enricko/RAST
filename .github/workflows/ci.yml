@@ -68,6 +68,13 @@ jobs:
       - name: YAML lint
         run: python3 -m yamllint -c .github/yamllint.yml .github/workflows
 
+      - name: Workflow lint (actionlint)
+        # Checks expressions, job wiring and the shell in run steps
+        # (actionlint runs ShellCheck on them).
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color
+
       - name: Third-party license inventory is up to date
         run: scripts/generate-third-party-licenses.sh --check
 
@@ -255,5 +262,63 @@ jobs:
           echo "::warning title=cargo audit::Known advisory RUSTSEC-2023-0071 (rsa via mail-auth, DKIM signing) ignored pending a mail-auth release on rsa >= 0.10"
           cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2023-0071
 
+      - name: Rust licences, bans and sources (cargo deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: npm audit (frontend, including build tools)
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
       - name: Duplicate dependency survey (informational)
         run: cargo tree -d || true
+
+  # ---------------------------------------------------------------------------
+  # Pull requests: block new dependencies with known high-severity advisories
+  # ---------------------------------------------------------------------------
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+  # ---------------------------------------------------------------------------
+  # Static analysis (CodeQL) for Rust, TypeScript and the workflows. Results
+  # go to Security -> Code scanning and annotate pull requests.
+  # ---------------------------------------------------------------------------
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+          # Fork pull requests get a read-only token and cannot upload.
+          upload: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'always' || 'never' }}

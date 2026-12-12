@@ -6,6 +6,34 @@ the **Deploy** workflow ([`.github/workflows/deploy.yml`](../.github/workflows/d
 and installs the build. This is for a server that runs RAST from `main`. For
 releases, use the update paths in [OPERATIONS.md](OPERATIONS.md#updates).
 
+## The pipeline
+
+Every pull request and every push to `main` runs **CI**
+([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)). A merge deploys
+only when every job passed:
+
+| Stage | Job | Checks |
+| --- | --- | --- |
+| Lint and format | Installer, scripts and YAML | ShellCheck, `sh -n`/`dash -n`, yamllint, actionlint (workflows and their shell), installer assets in sync, licence inventory |
+| Lint and format | Rust lint and tests | `cargo fmt --check`, `cargo clippy -D warnings` |
+| Types and tests | Frontend build | `npm test`, `tsc --noEmit`, Vite build |
+| Tests | Rust lint and tests | `cargo test --all-targets` |
+| Licence | License and platform guard | AGPL-3.0 licence and Linux-only CI unchanged |
+| Security | Secrets and dependency audit | gitleaks, `cargo audit`, `cargo deny` (licence allow-list, crates.io only, no wildcards; [`deny.toml`](../deny.toml)), `npm audit --audit-level=high` |
+| Security | CodeQL | Static analysis of Rust, TypeScript and the workflows; findings in **Security → Code scanning** |
+| Security | Dependency review (pull requests only) | Fails a pull request that adds a dependency with a high-severity advisory |
+| Build | Release build | Release binaries for x86_64 and aarch64 with the frontend embedded, smoke-tested |
+| Deploy | **Deploy** workflow | After CI passes on `main`: backup, install, restart, health check, rollback |
+
+Dependabot ([`.github/dependabot.yml`](../.github/dependabot.yml)) opens one
+grouped pull request a week for each of Rust crates, frontend packages and
+GitHub Actions. They go through the same pipeline and deploy when you merge
+them.
+
+CodeQL reports findings without failing the job. To block merges on them,
+add a branch ruleset for `main` in **Settings → Rules** that requires the CI
+checks and code scanning results (CodeQL, severity High or higher).
+
 ## What happens on a merge
 
 1. **CI** runs for the push to `main`. Its release build job makes

@@ -1,6 +1,7 @@
 name: Deploy
 
-# Deploys main to the self-hosted server after CI passes. Setup and the
+# Deploys main to the self-hosted server after every CI job passes (lint,
+# tests, security audits, CodeQL, release builds). Setup and the
 # security model are in docs/DEPLOY.md.
 #
 # * Runs only after a successful CI run for a push to main in this repository

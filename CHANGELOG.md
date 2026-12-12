@@ -42,6 +42,11 @@ this file by `scripts/changelog-section.sh`.
   `rast-deploy` command backs up the database first, swaps the binary,
   restarts RAST, checks `/healthz` and puts the previous binary back when the
   new one does not answer. Setup: [docs/DEPLOY.md](docs/DEPLOY.md).
+- **More checks in CI.** `cargo deny` (licence allow-list, crates.io only,
+  no wildcard versions; `deny.toml`), `npm audit`, actionlint for the
+  workflows, CodeQL for Rust, TypeScript and the workflows, dependency review
+  on pull requests, and weekly grouped Dependabot updates. The pipeline is
+  described in [docs/DEPLOY.md](docs/DEPLOY.md#the-pipeline).
 - **A more detailed Resource Monitor with a new layout.** A page list on the
   left (Overview, CPU, Memory, Storage, Network, Processes, Containers, GPUs,
   Health) replaces the single long page. The Overview shows CPU, memory and
