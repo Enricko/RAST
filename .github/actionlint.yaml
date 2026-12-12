@@ -1,0 +1,5 @@
+# actionlint configuration (CI: "Workflow lint" step).
+self-hosted-runner:
+  # The deploy runner on the server (docs/DEPLOY.md).
+  labels:
+    - rast-deploy
