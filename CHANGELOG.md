@@ -9,6 +9,30 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.13.2] - 2026-12-12
+
+Every app now chooses files and folders in File Station, in a window over the
+app, as on Windows. No database change (schema v37).
+
+### Highlights
+
+- **One file dialog for every app**: File Station itself, with its folder
+  tree, address bar, search and New folder, to open files, choose a folder or
+  save under a name.
+- **Attachments and wallpapers from your RAST files**, as well as from the
+  computer you are using.
+
 ### Changed
 
 - Choosing a file or a folder works like on Windows in every app: File
@@ -22,16 +46,13 @@ this file by `scripts/changelog-section.sh`.
 - Window SDK: `ui.pickFiles` opens the new dialog; `ui.pickFolder`,
   `ui.pickSave` and `ui.pickUploads` are new.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. VS Code windows
+  that are open keep running through the update.
+- VS Code, Code Editor and RAST AI use the dialog from their next versions:
+  update them in App Center after RAST. Updating VS Code closes the VS Code
+  that is running, so let its work finish first.
 
 ## [0.13.1] - 2026-12-12
 
