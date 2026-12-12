@@ -27,8 +27,10 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
   to start the person's code-server (`POST /api/code/start`). RAST's Docker
   worker runs it in a container made like a
   [Terminal sandbox](TERMINAL.md#sandboxes-for-other-accounts), from the same
-  `rast-shell` image: the home folder at `/home/<name>` and nothing else of
-  the server, RAST's service account as the user (not root), no
+  `rast-shell` image: the home folder at `/home/<name>`, the shared folders
+  the person may use at `/shared/<name>` ([below](#shared-folders)), and
+  nothing else of the server (`/usr`, `/var`, `/boot` and the rest are the
+  image's own, read-only), RAST's service account as the user (not root), no
   capabilities, `no-new-privileges`, a read-only system, `/tmp` in memory
   (512 MB), 2 GB memory (administrators: 4 GB), 2 CPUs and 1024 processes. App Center's runtimes
   are on `PATH`, read-only, as in Terminal. The package's folder is mounted
@@ -85,7 +87,34 @@ run in VS Code's extension host, which may end with the window.
 Programs installed into `~/.local/bin` are on `PATH` in VS Code's terminals.
 
 Other apps open a folder in it with `ctx.openApp("vscode", { path })` (a
-folder in the person's home). Shared folders are not in the workspace yet.
+folder in the person's home, or a shared folder they may use).
+
+## Shared folders
+
+VS Code shows the person's home folder and every shared folder they may use
+side by side, as the roots of one workspace (**Home**, then each shared folder
+by its name), so files are copied or dragged between them in VS Code's
+Explorer. Each shared folder is at `/shared/<name>` in the container, the same
+path as in RAST, also for terminals and builds.
+
+- **The same access as File Station.** A shared folder the person may write in
+  (write or admin access) is writable; one they may only read is mounted
+  read-only, and VS Code shows its files read-only. Folders they have no
+  access to are not in the container at all. Administrators have every shared
+  folder, writable.
+- **Access taken away stops VS Code.** Within a minute of a shared folder being
+  deleted, or the person losing access to one or being moved to read-only,
+  their VS Code stops (its terminals too), and starts without that folder
+  the next time it is opened. Access given while VS Code runs shows when it next starts: the
+  window says so.
+- **Files are RAST's.** Files written in a shared folder belong to RAST's
+  service account, as files written through File Station do. Shared folders
+  have no quota, so nothing limits what is written there from VS Code. A
+  shared folder whose name cannot be a mount target (a comma, a quote, a
+  slash) is left out.
+- **Workspace file.** The workspace is `/rast/RAST.code-workspace`, made by
+  RAST each time VS Code starts and read-only: put settings in your user
+  settings, not the workspace's.
 
 ## Safety notes
 

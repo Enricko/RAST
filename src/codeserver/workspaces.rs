@@ -11,10 +11,10 @@ use std::{
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{Client, Listed, Refused, APP_ID, IDLE_STOP, PACKAGE_ID};
+use super::{still_allowed, Client, Listed, Refused, ShareMount, APP_ID, IDLE_STOP, PACKAGE_ID};
 use crate::{
     auth::{AuthUser, Role},
-    error::AppResult,
+    error::{AppError, AppResult},
     state::AppState,
 };
 
@@ -136,7 +136,14 @@ impl Workspaces {
         // a container on Docker's bridge reaches the server's own services
         // and its private networks, which an administrator already can.
         let network = user.role == Role::Admin;
-        let started = self.client.start(user.id, &name, &version, network).await?;
+        let shares = share_mounts(state, user).await.map_err(|e| Refused {
+            code: "unavailable".into(),
+            message: format!("cannot read the shared folders: {e}"),
+        })?;
+        let started = self
+            .client
+            .start(user.id, &name, &version, network, shares)
+            .await?;
         self.touch(user.id);
         Ok(started)
     }
@@ -146,6 +153,32 @@ impl Workspaces {
         self.forget(owner);
         Ok(())
     }
+}
+
+/// The shared folders an account may use now, as File Station gives them:
+/// written to only with write access (administrators have every one).
+pub async fn share_mounts(state: &AppState, user: &AuthUser) -> AppResult<Vec<ShareMount>> {
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT id, name, container_path FROM shares ORDER BY name COLLATE NOCASE")
+            .fetch_all(&state.db)
+            .await?;
+    let mut shares = Vec::with_capacity(rows.len());
+    for (id, name, container) in rows {
+        let access = match crate::access::folder_access_by_id(&state.db, user, &id).await {
+            Ok(access) => access,
+            // Deleted meanwhile.
+            Err(AppError::NotFound(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(level) = access.level {
+            shares.push(ShareMount {
+                name,
+                container,
+                write: level.allows_write(),
+            });
+        }
+    }
+    Ok(shares)
 }
 
 /// The installed code-server package's version, when App Center has it.
@@ -229,6 +262,9 @@ pub(super) async fn reason_to_stop(state: &AppState, workspace: &Listed) -> Opti
     if !may_use(state, owner).await.ok()? {
         return Some("no access anymore");
     }
+    if lost_a_share(state, workspace).await? {
+        return Some("lost access to a shared folder");
+    }
     if !workspace.running {
         return Some("not running anymore");
     }
@@ -236,6 +272,20 @@ pub(super) async fn reason_to_stop(state: &AppState, workspace: &Listed) -> Opti
         return Some("idle");
     }
     None
+}
+
+/// Whether the workspace has a shared folder mounted that its account lost,
+/// or may only read now: its files are not the account's to change anymore.
+/// `None` when that cannot be told.
+pub(super) async fn lost_a_share(state: &AppState, workspace: &Listed) -> Option<bool> {
+    if workspace.shares.is_empty() {
+        return Some(false);
+    }
+    let Some(user) = account(state, workspace.owner).await.ok()? else {
+        return Some(true);
+    };
+    let allowed = share_mounts(state, &user).await.ok()?;
+    Some(!still_allowed(&workspace.shares, &allowed))
 }
 
 /// Stop an account's workspace at once (deactivated, deleted, lost access).
@@ -257,13 +307,23 @@ pub async fn allowed(state: &AppState, user_id: i64) -> bool {
 }
 
 async fn may_use(state: &AppState, user_id: i64) -> AppResult<bool> {
-    let Some(record) = crate::users::find_by_id(&state.db, user_id).await? else {
+    let Some(user) = account(state, user_id).await? else {
         return Ok(false);
     };
+    Ok(crate::access::app_access(&state.db, &user, APP_ID)
+        .await?
+        .allowed)
+}
+
+/// The account as a signed-in one, while it is active.
+async fn account(state: &AppState, user_id: i64) -> AppResult<Option<AuthUser>> {
+    let Some(record) = crate::users::find_by_id(&state.db, user_id).await? else {
+        return Ok(None);
+    };
     if !record.active {
-        return Ok(false);
+        return Ok(None);
     }
-    let user = AuthUser {
+    Ok(Some(AuthUser {
         id: record.id,
         username: record.username,
         display_name: record.display_name,
@@ -271,10 +331,7 @@ async fn may_use(state: &AppState, user_id: i64) -> AppResult<bool> {
         session_id: String::new(),
         quota_bytes: record.quota_bytes,
         must_change_password: record.must_change_password,
-    };
-    Ok(crate::access::app_access(&state.db, &user, APP_ID)
-        .await?
-        .allowed)
+    }))
 }
 
 #[cfg(test)]
@@ -309,7 +366,7 @@ mod tests {
         let workspaces = Workspaces::new(std::path::Path::new("/nonexistent/worker.sock"));
         let refused = workspaces
             .client()
-            .start(1, "alice", "4.96.4", false)
+            .start(1, "alice", "4.96.4", false, Vec::new())
             .await
             .unwrap_err();
         assert_eq!(refused.code, "off");
