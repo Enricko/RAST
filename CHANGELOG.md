@@ -19,8 +19,8 @@ this file by `scripts/changelog-section.sh`.
   folder in Sandbox Studio, attachments in Mail and the wallpaper use it.
 - Mail attachments and wallpapers can come from RAST files as well as from
   the computer you are using (**From this computer**).
-- Window SDK: `ui.pickFiles` opens the new dialog; `ui.pickFolder` and
-  `ui.pickUploads` are new.
+- Window SDK: `ui.pickFiles` opens the new dialog; `ui.pickFolder`,
+  `ui.pickSave` and `ui.pickUploads` are new.
 
 ### Planned
 

@@ -304,6 +304,7 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
       // A folder is opened, not handed over.
       if (files.length === 0 && folder) return void station.show(folder.path);
       if (files.length === 0) return fail(multiple ? "Choose one or more files." : "Choose a file.");
+      if (files.some((entry) => !allowed(parentPath(entry.path)))) return fail("Choose a file in another folder.");
       const closedFile = files.find((entry) => entry.readable === false);
       if (closedFile) return fail(`Your account can only see that “${closedFile.name}” is here. Choose another file.`);
       finish({ entries: files, path: files[0]?.path ?? "", folder: parentPath(files[0]?.path ?? "/") });
@@ -360,7 +361,8 @@ export function openFileDialog(host: FileDialogHost, options: FileDialogOptions)
     }
     void station.start().then(() => {
       // The place it starts at may be gone, or no longer this account's.
-      if (!closed && station.failed && station.folder !== "/") return station.show("/");
+      const top = allowed("/") ? "/" : "/server";
+      if (!closed && station.failed && station.folder !== top) return station.show(top);
       return undefined;
     });
   });
@@ -416,7 +418,7 @@ export async function pickSaveTarget(ctx: AppContext, lifecycle: AppLifecycle, o
  */
 export async function chooseUploads(
   host: FileDialogHost,
-  options: { title: string; confirmLabel: string; accept?: string; multiple?: boolean; startPath?: string | undefined; signal?: AbortSignal },
+  options: { title: string; confirmLabel: string; accept?: string; multiple?: boolean; startPath?: string | undefined; allows?: ((path: string) => boolean) | undefined; signal?: AbortSignal },
 ): Promise<File[] | null> {
   const result = await openFileDialog(host, { kind: "files", computer: true, ...options });
   if (!result) return null;

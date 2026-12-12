@@ -703,6 +703,9 @@ Added after RAST 0.13.1 (an app for older versions checks for them first:
   is the same dialog for a folder. It resolves with the folder's path, or
   `null` when the person closes it. `writable` asks for a folder the account
   can change, and `allows(path)` says which folders the app can use.
+- `ui.pickSave(ctx, {name, title?, confirmLabel?, startPath?, allows?})` asks
+  where to save a file. It resolves with the whole path, after the person
+  agreed to replace a file that is there, or `null`.
 - `ui.pickUploads(ctx, {multiple?, accept?, title?, confirmLabel?, startPath?})`
   is for files the app uploads itself. The dialog also takes files of the
   computer the person is using ("From this computer", or dropped on it), and

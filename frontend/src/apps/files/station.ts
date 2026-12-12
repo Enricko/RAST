@@ -3074,6 +3074,8 @@ export class FileStation {
     const root = rootOf(this.path, this.roots);
     // A shared folder's top goes up to Home, like a drive in "This PC".
     const parent = root && root.path === this.path ? "/" : parentPath(this.path);
+    // The file dialog may offer some locations only.
+    if (this.pick && !this.roots.some((place) => isWithin(parent, place.path))) return;
     const from = this.path;
     await this.navigate(parent);
     const entry = this.entryByPath(from);

@@ -420,6 +420,18 @@ export interface PickFilesOptions {
   confirmLabel?: string;
   /** Where it starts; without one, where the app last chose something. */
   startPath?: string;
+  /** Which folders the app can use; the others are left out. */
+  allows?: (path: string) => boolean;
+}
+
+/** How an app asks where to save a file. */
+export interface PickSaveOptions {
+  /** The name it starts with. */
+  name: string;
+  title?: string;
+  confirmLabel?: string;
+  startPath?: string;
+  allows?: (path: string) => boolean;
 }
 
 /** How an app asks for a folder. */
@@ -456,6 +468,7 @@ function filesDialog(options: PickFilesOptions) {
     title: options.title ?? (options.multiple ? "Choose files" : "Choose a file"),
     confirmLabel: options.confirmLabel ?? "Choose",
     startPath: options.startPath,
+    allows: options.allows,
     accept: Array.isArray(options.accept) ? options.accept.join(",") : (options.accept ?? ""),
     multiple: options.multiple === true,
   };
@@ -476,6 +489,24 @@ export async function pickFolder(ctx: AppContext, options: PickFolderOptions = {
     allows: options.allows,
   });
   return result?.folder ?? null;
+}
+
+/**
+ * The file dialog as Save as: resolves with the whole path (the person agreed
+ * to replace a file that is there), or null when they close it.
+ */
+export async function pickSave(ctx: AppContext, options: PickSaveOptions): Promise<string | null> {
+  const { openFileDialog } = await import("../apps/files/picker");
+  const result = await openFileDialog(ctx, {
+    kind: "save",
+    title: options.title ?? "Save as",
+    confirmLabel: options.confirmLabel ?? "Save",
+    name: options.name,
+    startPath: options.startPath,
+    writes: true,
+    allows: options.allows,
+  });
+  return result?.path ?? null;
 }
 
 /**
