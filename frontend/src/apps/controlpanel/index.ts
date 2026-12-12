@@ -282,6 +282,9 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
         if (typeof result === "function") result();
         return;
       }
+      // A page that added its content beside the placeholder instead of
+      // replacing it would otherwise keep "Loading…" on top forever.
+      loading.remove();
       cleanup = result;
     } catch (error) {
       if (token !== renderToken) return;

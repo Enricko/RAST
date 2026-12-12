@@ -3,6 +3,7 @@
 // OWNER: teammate `frontend-apps`.
 
 import type { AppDefinition, AppContext } from "../../core/app";
+import { BACKUP_WIDGETS } from "./widgets";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, type LiveIndicator } from "../../components/live";
@@ -1861,6 +1862,7 @@ export const backupApp: AppDefinition = {
   singleton: true,
   defaultSize: { w: 1020, h: 680 },
   minSize: { w: 380, h: 320 },
+  widgets: BACKUP_WIDGETS,
   async mount(ctx: AppContext) {
     const app = new BackupCenterApp(ctx);
     await app.start();

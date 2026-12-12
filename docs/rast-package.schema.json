@@ -544,6 +544,38 @@
                 }
               }
             },
+            "widgets": {
+              "description": "Desktop widgets the app brings (a module window only, not .html). Each is mounted from the window module's default export: widgets[name].mount(ctx, sdk). Its id on the desktop is \"<app id>:<name>\".",
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "title"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "addOnInstall": {
+                    "description": "Put this widget on every desktop when the app is first installed.",
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
             "opens": {
               "description": "Files the window opens, offered in File Station's Open with: a kind (text, image, pdf) or an extension with its dot. The window is opened with the parameters {\"path\": \"<the file>\"}.",
               "type": "array",

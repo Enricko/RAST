@@ -11,6 +11,20 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Every app brings its own desktop widgets, as on a phone.** File
+  Station (My Storage), Mail (Inbox), Docker (Containers) and Backup Center
+  (Backups) now have widgets next to Resource Monitor's four. Installing
+  Docker or Backup Center in App Center puts its widget on every desktop,
+  and uninstalling an app takes its widgets away. The Widgets gallery lists
+  widgets by app, each card shows its app's icon and an Open button, and a
+  desktop holds up to 12 widgets (was 4). Widgets of apps an account may not
+  open stay hidden and come back with the app. No database migration: the
+  layout keeps its saved format and old widget ids.
+- **App Center packages can offer widgets.** A package lists them in
+  `app.window.widgets` (name, title, description, `addOnInstall`) and mounts
+  them from its window module (`widgets[name].mount(ctx, sdk)`);
+  `addOnInstall` widgets appear on every desktop when the package is first
+  installed. See docs/APP-PACKAGES.md.
 - **Automatic deployment of `main`.** A new **Deploy** workflow installs the
   build that CI made for each merge to `main` on your own server, through a
   self-hosted GitHub runner, after CI passes. A root-owned
@@ -109,6 +123,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Tidier desktop and taskbar styles.** The taskbar is now styled in one
+  stylesheet (`taskbar.css`) and the desktop icons in one (`desktop.css`);
+  `base.css`, `shell.css` and `theme.css` used to set the same parts up to
+  three times, and over half of those rules were overridden anyway. The look
+  stays the same, with two fixes: a pressed desktop icon shrinks slightly
+  again (the hover lift hid it), and an icon being dragged is no longer
+  painted as hovered or selected.
+
 - **Control Panel layout.** The Control Panel now opens on **All settings**,
   every page as a tile with one line on what it holds, grouped as Personal,
   Users & Files, Network & Security, Services and System (Storage moved to
@@ -120,6 +142,15 @@ this file by `scripts/changelog-section.sh`.
   page, tab, search result and link into the Control Panel works as before;
   administrator pages stay hidden from other accounts. A window opened with
   no page named now shows All settings instead of Profile.
+
+- **Start menu layout, like Windows.** The search box sits at the top, the
+  apps fill the middle as a grid of icons with their names (the description
+  shows on hover) and scroll on their own, and a footer that never scrolls
+  holds your account on the left (it opens Account settings) and
+  Personalize, Display settings, Keyboard shortcuts, About RAST and Sign out
+  on the right. Account settings and Sign out are always in view, on large
+  and small screens, however many apps the menu lists. The menu keeps one
+  height while you type, and search works as before.
 
 ### Fixed
 

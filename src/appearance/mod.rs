@@ -86,11 +86,21 @@ pub const POSITIONS: &[&str] = &[
     "bottom-right",
 ];
 
-/// Desktop widgets (ids are stable API values; content lives in the frontend
-/// and reuses the Resource Monitor data and permissions).
-pub const WIDGET_IDS: &[&str] = &["health", "cpu-memory", "storage", "network"];
-/// At most one of each widget.
-pub const MAX_WIDGETS: usize = 4;
+/// Resource Monitor's desktop widgets, from before apps brought their own.
+/// Their ids stay as they were so saved layouts keep working; every other
+/// widget is `<app id>:<name>` (see [`widget_app`]).
+pub const LEGACY_WIDGET_IDS: &[&str] = &["health", "cpu-memory", "storage", "network"];
+/// The app the legacy widgets belong to.
+pub const LEGACY_WIDGET_APP: &str = "monitor";
+/// Widgets shown to an account that never chose its own (also what an
+/// account's list starts from when an installed app adds a widget to it).
+pub const STARTER_WIDGETS: &[&str] = &["health", "cpu-memory"];
+/// Most widgets on one desktop (each at most once).
+pub const MAX_WIDGETS: usize = 12;
+/// Longest app id and widget name in a widget id (app ids are 1-40 lowercase
+/// letters, digits or dashes; see the package manifest).
+const MAX_WIDGET_APP_LEN: usize = 40;
+pub const MAX_WIDGET_NAME_LEN: usize = 32;
 /// Taskbar pins of an account that never changed them (also the column
 /// default in migration 0007).
 pub const DEFAULT_TASKBAR_PINS: &[&str] = &["files", "monitor", "controlpanel"];
@@ -428,7 +438,35 @@ fn round_fraction(value: f64) -> f64 {
     (value.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0
 }
 
-/// Validate a widget list from the client: known ids, no duplicates, at most
+fn is_widget_token(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !value.starts_with('-')
+}
+
+/// A widget name as an app declares it: 1-32 lowercase letters, digits or
+/// dashes, not starting with a dash.
+pub fn is_widget_name(name: &str) -> bool {
+    is_widget_token(name, MAX_WIDGET_NAME_LEN)
+}
+
+/// The app a widget id belongs to: `monitor` for the legacy Resource Monitor
+/// ids, the part before `:` for `<app id>:<name>`, `None` when the id is not
+/// a widget id at all. Whether the app is installed is not checked here: a
+/// layout keeps the widgets of an app the account cannot open right now, and
+/// the desktop hides them.
+pub fn widget_app(id: &str) -> Option<&str> {
+    if LEGACY_WIDGET_IDS.contains(&id) {
+        return Some(LEGACY_WIDGET_APP);
+    }
+    let (app, name) = id.split_once(':')?;
+    (is_widget_token(app, MAX_WIDGET_APP_LEN) && is_widget_name(name)).then_some(app)
+}
+
+/// Validate a widget list from the client: widget ids, no duplicates, at most
 /// [`MAX_WIDGETS`], finite placement fractions within [0, 1] (a hair of float
 /// tolerance is clamped).
 pub fn validate_widgets(widgets: Vec<WidgetDto>) -> AppResult<Vec<WidgetDto>> {
@@ -441,9 +479,9 @@ pub fn validate_widgets(widgets: Vec<WidgetDto>) -> AppResult<Vec<WidgetDto>> {
     let mut out = Vec::with_capacity(widgets.len());
     for widget in widgets {
         let id = widget.id.trim().to_ascii_lowercase();
-        if !WIDGET_IDS.contains(&id.as_str()) {
+        if widget_app(&id).is_none() {
             return Err(bad_request(
-                "unknown widget; expected health, cpu-memory, storage or network",
+                "unknown widget; expected health, cpu-memory, storage, network or <app>:<name>",
             ));
         }
         if seen.contains(&id) {
@@ -573,7 +611,7 @@ fn parse_stored_widgets(raw: &str) -> Vec<WidgetDto> {
             continue;
         };
         if out.len() >= MAX_WIDGETS
-            || !WIDGET_IDS.contains(&widget.id.as_str())
+            || widget_app(&widget.id).is_none()
             || out.iter().any(|existing| existing.id == widget.id)
             || !widget.x.is_finite()
             || !widget.y.is_finite()
@@ -1230,6 +1268,142 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
     Ok(())
 }
 
+/// Widgets of the built-in apps that App Center installs and uninstalls
+/// (Docker, Backup) that go on every desktop when the app is installed. Keep
+/// in step with `addOnInstall` in the frontend's app definitions.
+pub const BUILTIN_INSTALL_WIDGETS: &[&str] = &["applications:containers", "backup:status"];
+
+/// An app was installed (`installed`) or uninstalled: put its widgets on, or
+/// take them off, every desktop and tell the affected accounts' open pages.
+/// `widgets` are the app's widget ids that go on desktops when installed.
+/// Failures are logged: installing an app never fails because of widgets.
+pub async fn app_install_changed(
+    pool: &SqlitePool,
+    events: &crate::events::EventBus,
+    app_id: &str,
+    installed: bool,
+    widgets: &[String],
+) {
+    let result = if installed {
+        add_widgets_everywhere(pool, widgets).await
+    } else {
+        remove_app_widgets_everywhere(pool, app_id).await
+    };
+    match result {
+        Ok(users) if !users.is_empty() => {
+            // No layout in the event: each page reloads its own appearance.
+            events.publish_users(
+                "appearance.changed",
+                users,
+                serde_json::json!({ "reason": "widgets", "appId": app_id }),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(app = app_id, error = %e, "could not update desktop widgets"),
+    }
+}
+
+/// The widgets a built-in app puts on desktops when App Center installs it.
+pub fn builtin_install_widgets(app_id: &str) -> Vec<String> {
+    BUILTIN_INSTALL_WIDGETS
+        .iter()
+        .filter(|id| widget_app(id) == Some(app_id))
+        .map(|id| (*id).to_string())
+        .collect()
+}
+
+/// Add an installed app's widgets to every account's desktop, like a phone
+/// does: each account keeps what it has and gains the widgets it does not
+/// have yet (an account that never chose its own widgets first gets the
+/// starter ones it was seeing). Widgets over [`MAX_WIDGETS`] are left out;
+/// the account can still add them from the Widgets gallery. A widget shows
+/// only to accounts that may open its app, so adding it everywhere is safe.
+/// Returns the accounts whose layout changed.
+pub async fn add_widgets_everywhere(pool: &SqlitePool, ids: &[String]) -> AppResult<Vec<i64>> {
+    let ids: Vec<String> = ids
+        .iter()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .filter(|id| widget_app(id).is_some())
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _write = WRITE_LOCK.lock().await;
+    let users: Vec<i64> = sqlx::query_scalar("SELECT id FROM users ORDER BY id")
+        .fetch_all(pool)
+        .await?;
+    let mut changed = Vec::new();
+    for user_id in users {
+        let mut stored = load_stored(pool, user_id).await?;
+        let before = (stored.widgets.clone(), stored.widgets_customized);
+        if !stored.widgets_customized {
+            stored.widgets = STARTER_WIDGETS
+                .iter()
+                .zip([(1.0, 0.0), (1.0, 1.0)])
+                .map(|(id, (x, y))| WidgetDto {
+                    id: (*id).to_string(),
+                    x,
+                    y,
+                })
+                .collect();
+            stored.widgets_customized = true;
+        }
+        stored.widgets = with_widgets_added(stored.widgets, &ids);
+        if (stored.widgets.clone(), stored.widgets_customized) == before {
+            continue;
+        }
+        store(pool, user_id, &stored).await?;
+        changed.push(user_id);
+    }
+    Ok(changed)
+}
+
+/// `widgets` with `ids` added on top (top right; the desktop moves each to
+/// the nearest free spot), skipping ones already there and stopping at
+/// [`MAX_WIDGETS`].
+fn with_widgets_added(mut widgets: Vec<WidgetDto>, ids: &[String]) -> Vec<WidgetDto> {
+    for id in ids {
+        if widgets.len() >= MAX_WIDGETS {
+            break;
+        }
+        if widgets.iter().any(|widget| &widget.id == id) {
+            continue;
+        }
+        widgets.push(WidgetDto {
+            id: id.clone(),
+            x: 1.0,
+            y: 0.0,
+        });
+    }
+    widgets
+}
+
+/// Take an uninstalled app's widgets off every account's desktop. Returns the
+/// accounts whose layout changed.
+pub async fn remove_app_widgets_everywhere(pool: &SqlitePool, app_id: &str) -> AppResult<Vec<i64>> {
+    let _write = WRITE_LOCK.lock().await;
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT user_id, widgets FROM user_appearance")
+        .fetch_all(pool)
+        .await?;
+    let mut changed = Vec::new();
+    for (user_id, raw) in rows {
+        let widgets = parse_stored_widgets(&raw);
+        if !widgets
+            .iter()
+            .any(|widget| widget_app(&widget.id) == Some(app_id))
+        {
+            continue;
+        }
+        let mut stored = load_stored(pool, user_id).await?;
+        stored
+            .widgets
+            .retain(|widget| widget_app(&widget.id) != Some(app_id));
+        store(pool, user_id, &stored).await?;
+        changed.push(user_id);
+    }
+    Ok(changed)
+}
+
 /// Serialises appearance read-modify-write cycles. Updates are partial (the
 /// tray theme toggle sends only `theme`, an editor only what changed), so two
 /// concurrent requests from different tabs must not both start from the same
@@ -1815,6 +1989,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn app_widget_ids_are_validated() {
+        let valid = validate_widgets(vec![
+            widget("Files:Usage", 0.0, 0.0),
+            widget("my-app:clock-2", 1.0, 1.0),
+        ])
+        .unwrap();
+        assert_eq!(valid[0].id, "files:usage");
+        assert_eq!(widget_app("files:usage"), Some("files"));
+        assert_eq!(widget_app("health"), Some("monitor"));
+        assert_eq!(widget_app("my-app:clock-2"), Some("my-app"));
+        for bad in [
+            "files",
+            "files:",
+            ":usage",
+            "files:usage:more",
+            "files:-x",
+            "-files:x",
+            "fi les:x",
+            "files:ü",
+            &format!("files:{}", "x".repeat(33)),
+            &format!("{}:x", "a".repeat(41)),
+        ] {
+            assert_eq!(widget_app(bad), None, "{bad:?} accepted");
+            assert!(validate_widgets(vec![widget(bad, 0.0, 0.0)]).is_err());
+        }
+        // Stored layouts drop what is not a widget id and keep the rest.
+        let stored = parse_stored_widgets(
+            r#"[{"id":"files:usage","x":0,"y":0},{"id":"bad id","x":0,"y":0},{"id":"health","x":1,"y":0}]"#,
+        );
+        assert_eq!(
+            stored.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            ["files:usage", "health"]
+        );
+    }
+
+    #[test]
     fn widget_lists_are_validated() {
         let valid = validate_widgets(vec![
             widget("health", 1.0, 0.0),
@@ -1838,6 +2048,10 @@ pub(crate) mod tests {
             .map(|id| widget(id, 0.5, 0.5))
             .collect();
         assert!(validate_widgets(five).is_err());
+        let thirteen: Vec<WidgetDto> = (0..13)
+            .map(|n| widget(&format!("files:w{n}"), 0.5, 0.5))
+            .collect();
+        assert!(validate_widgets(thirteen).is_err());
         assert!(validate_widgets(vec![widget("network", 1.5, 0.0)]).is_err());
         assert!(validate_widgets(vec![widget("network", 0.0, -0.2)]).is_err());
         assert!(validate_widgets(vec![widget("network", f64::NAN, 0.0)]).is_err());
@@ -1947,6 +2161,76 @@ pub(crate) mod tests {
         // ...and is remembered as a choice, so no default set comes back.
         assert!(cleared.widgets_customized);
         assert!(get(&pool, 1).await.unwrap().widgets_customized);
+    }
+
+    #[tokio::test]
+    async fn installed_apps_add_their_widgets_and_uninstalled_ones_take_them_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool_with_users(dir.path()).await;
+        let alice = auth_user(1, "alice");
+        // Alice chose her own widgets and removed the starter ones; Bob never chose.
+        update(
+            &pool,
+            &alice,
+            UpdateAppearanceRequest {
+                widgets: Some(vec![widget("storage", 0.0, 0.0)]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let changed = add_widgets_everywhere(&pool, &["shop:orders".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(changed, vec![1, 2]);
+        let ids = |a: &AppearanceDto| a.widgets.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+        let a = get(&pool, 1).await.unwrap();
+        assert_eq!(ids(&a), ["storage", "shop:orders"]);
+        let b = get(&pool, 2).await.unwrap();
+        assert!(
+            b.widgets_customized,
+            "Bob keeps the starter widgets he was seeing"
+        );
+        assert_eq!(ids(&b), ["health", "cpu-memory", "shop:orders"]);
+
+        // Installing again (or an invalid id) changes nothing.
+        assert!(add_widgets_everywhere(&pool, &["shop:orders".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(add_widgets_everywhere(&pool, &["not a widget".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+
+        // A removed widget stays removed until the app is installed again.
+        update(
+            &pool,
+            &alice,
+            UpdateAppearanceRequest {
+                widgets: Some(vec![widget("storage", 0.0, 0.0)]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&get(&pool, 1).await.unwrap()), ["storage"]);
+
+        // Uninstalling takes the app's widgets off every desktop, nothing else.
+        let removed = remove_app_widgets_everywhere(&pool, "shop").await.unwrap();
+        assert_eq!(removed, vec![2]);
+        assert_eq!(ids(&get(&pool, 2).await.unwrap()), ["health", "cpu-memory"]);
+        assert_eq!(ids(&get(&pool, 1).await.unwrap()), ["storage"]);
+
+        // A full desktop gains nothing more.
+        let full: Vec<WidgetDto> = (0..MAX_WIDGETS)
+            .map(|n| widget(&format!("files:w{n}"), 0.5, 0.5))
+            .collect();
+        assert_eq!(
+            with_widgets_added(full.clone(), &["shop:orders".to_string()]),
+            full
+        );
     }
 
     #[tokio::test]

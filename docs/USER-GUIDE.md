@@ -40,14 +40,27 @@ settings that are yours. Server owners set RAST up with
   page or sign in from another browser and your windows come back, with
   their files, scroll position and typed text. Two tabs of the same account
   stay in step live.
-- **Applications** (the start button) lists every app your account may
-  open. Drag an app to the desktop or the taskbar to pin it. Its search box
+- **Applications** (the start button) opens the start menu: a search box
+  at the top, every app your account may open in the middle, and a footer
+  that stays in view with your account (click it for Account settings) and
+  buttons for Personalize, Display settings, Keyboard shortcuts, About RAST
+  and Sign out (the power button). Drag an app to the desktop or the
+  taskbar to pin it. The search box
   finds apps, Control Panel pages ("firewall", "2fa") and files and folders
   in your Home by name; up and down move through the results and Enter
   opens the first. A file opens File Station at its folder with the file
   selected.
 - **Notifications** (the bell in the taskbar) collects what RAST and your
   apps tell you: updates, finished jobs, expiring certificates and more.
+- **Widgets** are small cards on the desktop that each app brings, as on a
+  phone: Resource Monitor (System Health, CPU & Memory, Storage, Network),
+  File Station (My Storage), Mail (Inbox), Docker (Containers) and Backup
+  Center (Backups), and App Center apps that offer one. Installing an app in
+  App Center puts its main widget on your desktop by itself; uninstalling
+  it takes the app's widgets away. Right-click the desktop and choose
+  **Widgets…** to add or remove widgets (grouped by app), drag a widget by
+  its title to move it, or select it and press Delete. You only see widgets
+  of apps your account may open; a desktop holds up to 12.
 - **Personalize** (right-click the desktop) sets the wallpaper (also your own
   picture, cropped per screen), light or dark mode, the accent colour,
   widgets and each screen's scale.

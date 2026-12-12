@@ -937,10 +937,20 @@ Allowed values: theme `light|dark|system`, accent `ocean|forest|teal|sage|amber|
 fit `cover|contain|center`, position `center|top|bottom|left|right|top-left|top-right|bottom-left|bottom-right`,
 overlay `0..60` (percent), built-in ids `alpine-dawn|forest-mist|coastal-calm|desert-dusk`,
 colors `#RRGGBB`. Limits: 10 MiB per image, 20 images and 100 MiB total per user.
-Widgets: ids `health|cpu-memory|storage|network`, each at most once, at most 4;
+Widgets: ids are an app's widgets, `<appId>:<name>` (lowercase letters,
+digits and `-`; for example `files:usage`, `mail:inbox`,
+`applications:containers`, `backup:status`, or a package app's own), plus
+Resource Monitor's `health|cpu-memory|storage|network`; each at most once, at
+most 12;
 `x`/`y` are the card's preferred position as fractions (`0..1`) of the free
 desktop area, so the layout scales with the browser and cards stay on screen
-(rounded to 4 decimals; unknown ids or out-of-range values are `400`).
+(rounded to 4 decimals; malformed ids or out-of-range values are `400`).
+Widgets of apps the account cannot open now are kept but not shown.
+Installing an app adds its install widgets (built-in Docker and Backup
+Center, or a package's `addOnInstall` widgets) to every account's list, and
+uninstalling it removes the app's widgets; both publish `appearance.changed`
+(`{reason: "widgets", appId}`, without `appearance`) to the accounts whose
+list changed.
 `widgetsCustomized` is `false` until the account saves a widget list (any
 `widgets` value, including `[]`); until then the desktop shows System Health and
 CPU & Memory when the account may use Resource Monitor.
