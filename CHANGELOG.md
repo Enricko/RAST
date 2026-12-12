@@ -11,6 +11,12 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **VS Code: shared folders.** VS Code shows the shared folders a person may
+  use beside their home folder, at `/shared/<name>`, so files can be copied
+  between them. Access is File Station's: read-only shared folders are mounted
+  read-only, and losing access to one stops VS Code within a minute. See
+  [docs/VSCODE.md](docs/VSCODE.md#shared-folders).
+
 - **VS Code: Keep running.** Administrators have a switch in VS Code's title
   bar that keeps their code-server, and what runs in its terminals, going
   while the window, the browser or the computer is closed, so a long build or

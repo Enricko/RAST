@@ -3,8 +3,12 @@
 //!
 //! * `GET /api/code/status` → `{installed, version, network, canKeepRunning,
 //!   keepRunning}`
-//! * `POST /api/code/start` → `{state: "running", version, url}` once the
-//!   account's code-server answers, or `{state: "preparing", message}` while
+//! * `POST /api/code/start` → `{state: "running", version, url, home, shares,
+//!   workspace, restartForShares}` once the account's code-server answers
+//!   (`shares`: the shared folders it shows, `[{name, path, write}]`;
+//!   `workspace`: the workspace file that shows them beside the home folder,
+//!   when there are any; `restartForShares`: shared folders changed since it
+//!   started, and show once it starts again), or `{state: "preparing", message}` while
 //!   the server builds the container image (ask again in a few seconds)
 //! * `POST /api/code/stop` → `{}`: the account's workspace stops (its files
 //!   stay)
@@ -23,7 +27,7 @@ use crate::{
     auth::{AdminUser, AuthUser, Role},
     codeserver::{
         workspaces::{installed_version, keeps_running, set_keeps_running},
-        Refused, URL_PREFIX,
+        Refused, SHARED_MOUNT, URL_PREFIX, WORKSPACE_FILE, WORKSPACE_MOUNT,
     },
     error::{AppError, AppResult},
     state::AppState,
@@ -90,11 +94,34 @@ async fn start(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<
                 audit::record_with_events(&state.db, &state.events, entry.success()).await;
             }
             let name = user.username.to_ascii_lowercase();
+            let shares: Vec<Value> = started
+                .get("shares")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|share| {
+                    let name = share.get("name")?.as_str()?;
+                    Some(json!({
+                        "name": name,
+                        "path": format!("{SHARED_MOUNT}/{name}"),
+                        "write": share.get("write").and_then(Value::as_bool) == Some(true),
+                    }))
+                })
+                .collect();
+            let workspace =
+                (!shares.is_empty()).then(|| format!("{WORKSPACE_MOUNT}/{WORKSPACE_FILE}"));
+            let url = match &workspace {
+                Some(file) => format!("{URL_PREFIX}/?workspace={file}"),
+                None => format!("{URL_PREFIX}/?folder=/home/{name}"),
+            };
             Ok(Json(json!({
                 "state": "running",
                 "version": started.get("version").cloned().unwrap_or(Value::Null),
-                "url": format!("{URL_PREFIX}/?folder=/home/{name}"),
+                "url": url,
                 "home": format!("/home/{name}"),
+                "shares": shares,
+                "workspace": workspace,
+                "restartForShares": started.get("restartForShares").and_then(Value::as_bool) == Some(true),
             })))
         }
         Err(refused) if refused.code == "preparing" => Ok(Json(json!({

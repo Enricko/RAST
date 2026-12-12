@@ -13,8 +13,10 @@
 //! container from the Docker worker ([`crate::worker`]), made like a Terminal
 //! sandbox ([`crate::sandbox`]):
 //!
-//! * the account's home folder at `/home/<name>`, nothing else of RAST's
-//!   storage; App Center's runtimes and the code-server package read-only;
+//! * the account's home folder at `/home/<name>` and the shared folders it
+//!   may use at `/shared/<name>` (read-only unless it may write there),
+//!   nothing else of RAST's storage; App Center's runtimes and the
+//!   code-server package read-only;
 //! * a read-only system, a memory `/tmp`, no capabilities,
 //!   `no-new-privileges`, the account's uid (File Station sees the files as
 //!   usual), limits on memory, CPU and processes;
@@ -73,6 +75,16 @@ pub const LABEL: &str = "rast.code";
 pub const LABEL_USER: &str = "rast.code.user";
 /// Label: the code-server version the container runs.
 pub const LABEL_VERSION: &str = "rast.code.version";
+/// Label: the shared folders mounted in the container ([`encode_shares`]).
+pub const LABEL_SHARES: &str = "rast.code.shares";
+/// Where shared folders are inside a workspace container: `/shared/<name>`,
+/// the same path as in RAST.
+pub const SHARED_MOUNT: &str = "/shared";
+/// The folder with the workspace file that shows the home folder and the
+/// shared folders side by side (read-only in the container).
+pub const WORKSPACE_MOUNT: &str = "/rast";
+/// The workspace file in [`WORKSPACE_MOUNT`].
+pub const WORKSPACE_FILE: &str = "RAST.code-workspace";
 
 /// Memory (and memory + swap) of one workspace, in MiB: VS Code's server,
 /// its extension host and language servers.
@@ -140,6 +152,10 @@ pub enum Request {
         name: String,
         version: String,
         network: bool,
+        /// The shared folders the account may use now, with RAST's own
+        /// read/write decision for each.
+        #[serde(default)]
+        shares: Vec<ShareMount>,
     },
     /// Stop and remove the account's workspace container (its files stay).
     Stop { owner: i64 },
@@ -147,6 +163,90 @@ pub enum Request {
     List,
     /// The image: `{image: ready|building|failed|missing, imageError}`.
     Status,
+}
+
+/// A shared folder for a workspace: shown at `/shared/<name>`, from
+/// `<shared>/<container>`, writable only when `write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareMount {
+    pub name: String,
+    pub container: String,
+    pub write: bool,
+}
+
+/// A share name as it may name a mount target: one path component Docker's
+/// comma separated `--mount` list takes as it is.
+pub fn valid_share_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ',', '"', '\''])
+        && !name.chars().any(char::is_control)
+}
+
+/// The label value for the shared folders a container has mounted:
+/// `r|w:<hex container>:<hex name>`, joined by `.`.
+pub fn encode_shares(shares: &[ShareMount]) -> String {
+    let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    shares
+        .iter()
+        .map(|share| {
+            format!(
+                "{}:{}:{}",
+                if share.write { "w" } else { "r" },
+                hex(&share.container),
+                hex(&share.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// [`encode_shares`] read back; nothing for a value it did not write (a
+/// container from before shared folders were mounted has no label).
+pub fn decode_shares(value: &str) -> Vec<ShareMount> {
+    let unhex = |text: &str| -> Option<String> {
+        if !text.len().is_multiple_of(2) {
+            return None;
+        }
+        let bytes = (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
+    };
+    value
+        .trim()
+        .split('.')
+        .filter_map(|entry| {
+            let mut parts = entry.split(':');
+            let write = match parts.next()? {
+                "w" => true,
+                "r" => false,
+                _ => return None,
+            };
+            let container = unhex(parts.next()?)?;
+            let name = unhex(parts.next()?)?;
+            parts.next().is_none().then_some(ShareMount {
+                name,
+                container,
+                write,
+            })
+        })
+        .collect()
+}
+
+/// Whether a workspace with `mounted` shared folders may go on when the
+/// account may use `allowed` now: none it lost, none it may only read now
+/// that it could write.
+pub fn still_allowed(mounted: &[ShareMount], allowed: &[ShareMount]) -> bool {
+    mounted.iter().all(|share| {
+        allowed
+            .iter()
+            .any(|now| now.container == share.container && (now.write || !share.write))
+    })
 }
 
 /// What the worker answers: `{ok: true, …}` or `{ok: false, code, message}`.
@@ -173,6 +273,9 @@ pub struct Listed {
     /// versions were labelled).
     #[serde(default)]
     pub version: Option<String>,
+    /// The shared folders mounted in it.
+    #[serde(default)]
+    pub shares: Vec<ShareMount>,
 }
 
 /// The web server's client of the worker's workspace socket.
@@ -235,12 +338,14 @@ impl Client {
         name: &str,
         version: &str,
         network: bool,
+        shares: Vec<ShareMount>,
     ) -> Result<Value, Refused> {
         self.call(&Request::Start {
             owner,
             name: name.to_string(),
             version: version.to_string(),
             network,
+            shares,
         })
         .await
     }
@@ -300,6 +405,37 @@ fn parse_answer(line: &str) -> Result<Value, Refused> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mounted_shares_are_labelled_and_read_back() {
+        let shares = vec![
+            ShareMount {
+                name: "Team files".into(),
+                container: "Team files".into(),
+                write: true,
+            },
+            ShareMount {
+                name: "Résumés".into(),
+                container: "resumes-2".into(),
+                write: false,
+            },
+        ];
+        let label = encode_shares(&shares);
+        assert!(!label.contains([' ', ',', '\t']));
+        assert_eq!(decode_shares(&label), shares);
+        assert!(decode_shares("").is_empty());
+        assert!(decode_shares("<no value>").is_empty());
+        assert!(decode_shares("x:00:00").is_empty());
+    }
+
+    #[test]
+    fn share_names_that_cannot_be_a_mount_target_are_refused() {
+        assert!(valid_share_name("Team files"));
+        assert!(valid_share_name("Résumés 2026"));
+        for bad in ["", ".", "..", "a/b", "a,b", "a\"b", "a\nb", "a\\b"] {
+            assert!(!valid_share_name(bad), "{bad:?}");
+        }
+    }
     use serde_json::json;
 
     #[test]
@@ -339,11 +475,23 @@ mod tests {
             name: "alice".into(),
             version: "4.96.4".into(),
             network: false,
+            shares: vec![ShareMount {
+                name: "Team".into(),
+                container: "Team".into(),
+                write: false,
+            }],
         };
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
-            json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false})
+            json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false,
+                "shares": [{"name": "Team", "container": "Team", "write": false}]})
         );
+        // From a web server that sends no shared folders: none.
+        let older: Request = serde_json::from_value(
+            json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false}),
+        )
+        .unwrap();
+        assert!(matches!(older, Request::Start { shares, .. } if shares.is_empty()));
         assert_eq!(
             serde_json::from_value::<Request>(json!({"do": "list"})).unwrap(),
             Request::List

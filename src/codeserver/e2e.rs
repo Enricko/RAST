@@ -25,7 +25,7 @@ use super::{workspace_socket, APP_ID, PACKAGE_ID};
 use crate::{
     api,
     apphost::App,
-    auth::Role,
+    auth::{AuthUser, Role},
     config::{Config, FileConfig},
     state::AppState,
 };
@@ -401,6 +401,7 @@ async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
         owner: boss_id,
         running,
         version: Some(version.into()),
+        shares: Vec::new(),
     };
 
     // RAST just started and has not read the installed packages: the list of
@@ -429,6 +430,109 @@ async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
         reason_to_stop(&rig.state, &workspace(&version, true)).await,
         Some("the package was removed")
     );
+}
+
+#[tokio::test]
+async fn shared_folders_follow_rast_s_access_and_stop_a_workspace_that_lost_one() {
+    use super::{
+        workspaces::{lost_a_share, share_mounts},
+        Listed, ShareMount,
+    };
+    use crate::storage::shares::{self, CreateShareInput, MemberInput};
+    let rig = Rig::start().await;
+    rig.install();
+    let (_, boss_id) = rig.login("boss").await;
+    let (_, alice_id) = rig.login("alice").await;
+    let account = |id: i64, name: &str, role| AuthUser {
+        id,
+        username: name.into(),
+        display_name: name.into(),
+        role,
+        session_id: String::new(),
+        quota_bytes: 0,
+        must_change_password: false,
+    };
+    let boss = account(boss_id, "boss", Role::Admin);
+    let alice = account(alice_id, "alice", Role::User);
+    let make = |name: &str, members: Vec<MemberInput>| CreateShareInput {
+        name: name.into(),
+        description: None,
+        members: Some(members),
+    };
+    let team = shares::create(
+        &rig.state.db,
+        &rig.state.storage,
+        &boss,
+        make(
+            "Team",
+            vec![MemberInput {
+                user_id: alice_id,
+                perms: Some("read".into()),
+            }],
+        ),
+    )
+    .await
+    .unwrap();
+    let docs = shares::create(
+        &rig.state.db,
+        &rig.state.storage,
+        &boss,
+        make("Docs", vec![]),
+    )
+    .await
+    .unwrap();
+    let mount = |name: &str, write| ShareMount {
+        name: name.into(),
+        container: name.into(),
+        write,
+    };
+
+    // As File Station: she reads Team only; the administrator writes in all.
+    assert_eq!(
+        share_mounts(&rig.state, &alice).await.unwrap(),
+        [mount("Team", false)]
+    );
+    assert_eq!(
+        share_mounts(&rig.state, &boss).await.unwrap(),
+        [mount("Docs", true), mount("Team", true)]
+    );
+
+    let workspace = |owner, shares| Listed {
+        owner,
+        running: true,
+        version: None,
+        shares,
+    };
+    let both = || vec![mount("Docs", true), mount("Team", true)];
+    assert_eq!(
+        lost_a_share(&rig.state, &workspace(boss_id, both())).await,
+        Some(false)
+    );
+    assert_eq!(
+        lost_a_share(&rig.state, &workspace(alice_id, vec![mount("Team", false)])).await,
+        Some(false)
+    );
+    // She may only read Team: a workspace that writes in it stops, as one
+    // with a shared folder she was never given.
+    assert_eq!(
+        lost_a_share(&rig.state, &workspace(alice_id, vec![mount("Team", true)])).await,
+        Some(true)
+    );
+    assert_eq!(
+        lost_a_share(&rig.state, &workspace(alice_id, vec![mount("Docs", false)])).await,
+        Some(true)
+    );
+    // Docs is deleted: a workspace that has it stops.
+    shares::delete(&rig.state.db, &docs.id).await.unwrap();
+    assert_eq!(
+        lost_a_share(&rig.state, &workspace(boss_id, both())).await,
+        Some(true)
+    );
+    assert_eq!(
+        lost_a_share(&rig.state, &workspace(boss_id, vec![mount("Team", true)])).await,
+        Some(false)
+    );
+    let _ = team;
 }
 
 #[tokio::test]

@@ -8,11 +8,14 @@
 //! becomes a path or a Docker argument unchecked: the account name and the
 //! package version are validated, the home folder is checked as for
 //! Terminal, the package folder is `<packages>/runtimes/code-server/<version>`
-//! and must be a real folder with code-server in it, and every other argument
-//! is fixed.
+//! and must be a real folder with code-server in it, shared folders are
+//! `<shared>/<folder>` of a valid name and must be real folders, and every
+//! other argument is fixed.
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
+    os::unix::fs::MetadataExt,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,9 +35,11 @@ use super::{
 };
 use crate::{
     codeserver::{
-        control_socket, valid_version, workspace_dir, Request, ADMIN_MEMORY_MB, CONTAINER_PREFIX,
-        CPUS, LABEL, LABEL_USER, LABEL_VERSION, MAX_RUNNING, MEMORY_MB, PACKAGE_ID, PACKAGE_MOUNT,
-        PIDS, PROGRAM, RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, TMP_MB,
+        control_socket, decode_shares, encode_shares, still_allowed, valid_share_name,
+        valid_version, workspace_dir, Request, ShareMount, ADMIN_MEMORY_MB, CONTAINER_PREFIX, CPUS,
+        LABEL, LABEL_SHARES, LABEL_USER, LABEL_VERSION, MAX_RUNNING, MEMORY_MB, PACKAGE_ID,
+        PACKAGE_MOUNT, PIDS, PROGRAM, RECONNECT_GRACE_SECS, SHARED_MOUNT, SOCKET_MOUNT,
+        SOCKET_NAME, TMP_MB, WORKSPACE_FILE, WORKSPACE_MOUNT,
     },
     config::Config,
     sandbox::valid_name,
@@ -48,16 +53,20 @@ const READY: Duration = Duration::from_secs(25);
 
 pub(super) struct CodeLauncher {
     sandbox: Arc<SandboxLauncher>,
-    /// `<run dir>/code`: one folder per account (passwd, group, `sock/`).
+    /// `<run dir>/code`: one folder per account (passwd, group, `sock/`,
+    /// `workspace/`).
     run_dir: PathBuf,
+    /// RAST's shared folders (`<storage>/shared`).
+    shared_dir: PathBuf,
     /// One start or stop at a time.
     busy: tokio::sync::Mutex<()>,
 }
 
 impl CodeLauncher {
-    fn new(sandbox: Arc<SandboxLauncher>, worker_socket: &Path) -> Self {
+    fn new(sandbox: Arc<SandboxLauncher>, worker_socket: &Path, shared_dir: PathBuf) -> Self {
         Self {
             sandbox,
+            shared_dir,
             run_dir: workspace_dir(worker_socket, 0)
                 .parent()
                 .map(Path::to_path_buf)
@@ -98,11 +107,51 @@ impl CodeLauncher {
         Ok(dir)
     }
 
+    /// The shared folders of `shares` that can be mounted: a valid name and
+    /// folder, a real folder (not a link, not root's), each name once. RAST
+    /// decided which the account may use and how; the rest are left out.
+    fn mountable(&self, shares: Vec<ShareMount>) -> Vec<(ShareMount, PathBuf)> {
+        let Ok(root) = std::fs::canonicalize(&self.shared_dir) else {
+            return Vec::new();
+        };
+        if root.to_string_lossy().contains(',') {
+            tracing::warn!(dir = %root.display(), "shared folders are not mounted in VS Code: their path contains a comma");
+            return Vec::new();
+        }
+        let mut names = HashSet::new();
+        shares
+            .into_iter()
+            .filter_map(|share| {
+                if !valid_share_name(&share.name)
+                    || !valid_share_name(&share.container)
+                    || crate::storage::shares::validated_container(&share.container).is_err()
+                    || !names.insert(share.name.to_lowercase())
+                {
+                    tracing::warn!(share = %share.name, "a shared folder is not mounted in VS Code: its name cannot be used");
+                    return None;
+                }
+                let path = root.join(&share.container);
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                if !meta.file_type().is_dir() || meta.uid() == 0 || meta.gid() == 0 {
+                    tracing::warn!(share = %share.name, "a shared folder is not mounted in VS Code: it is not a folder of RAST's");
+                    return None;
+                }
+                Some((share, path))
+            })
+            .collect()
+    }
+
     /// passwd and group files, and the socket folder the account's
     /// code-server opens its socket in (its group may write there).
-    fn prepare_dir(&self, owner: i64, home: &Home) -> Result<PathBuf, Refusal> {
+    fn prepare_dir(
+        &self,
+        owner: i64,
+        home: &Home,
+        shares: &[(ShareMount, PathBuf)],
+    ) -> Result<PathBuf, Refusal> {
         let dir = self.dir(owner);
         let sock = dir.join("sock");
+        let workspace = dir.join("workspace");
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(&sock)?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
@@ -127,6 +176,15 @@ impl CodeLauncher {
             let _ = std::os::unix::fs::chown(&dir, None, Some(home.gid));
             let _ = std::os::unix::fs::chown(&sock, None, Some(home.gid));
             std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o770))?;
+            // The workspace file: read-only in the container, readable by
+            // the account's group.
+            std::fs::create_dir_all(&workspace)?;
+            let file = workspace.join(WORKSPACE_FILE);
+            std::fs::write(&file, workspace_file(home, shares))?;
+            let _ = std::os::unix::fs::chown(&workspace, None, Some(home.gid));
+            let _ = std::os::unix::fs::chown(&file, None, Some(home.gid));
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o750))?;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))?;
             Ok(())
         };
         write().map_err(|e| {
@@ -138,10 +196,11 @@ impl CodeLauncher {
         Ok(dir)
     }
 
-    async fn running(&self) -> Vec<(i64, bool, String)> {
+    async fn running(&self) -> Vec<Container> {
         let filter = format!("label={LABEL}=1");
+        // Tab separated: a label may be empty.
         let format = format!(
-            "{{{{.Label \"{LABEL_USER}\"}}}} {{{{.State}}}} {{{{.Label \"{LABEL_VERSION}\"}}}}"
+            "{{{{.Label \"{LABEL_USER}\"}}}}\t{{{{.State}}}}\t{{{{.Label \"{LABEL_VERSION}\"}}}}\t{{{{.Label \"{LABEL_SHARES}\"}}}}"
         );
         match self
             .sandbox
@@ -151,17 +210,9 @@ impl CodeLauncher {
             )
             .await
         {
-            Ok(output) if output.success => output
-                .stdout
-                .lines()
-                .filter_map(|line| {
-                    let mut parts = line.split_whitespace();
-                    let owner = parts.next()?.parse().ok()?;
-                    let state = parts.next()?;
-                    let version = parts.next().unwrap_or_default().to_string();
-                    Some((owner, state == "running", version))
-                })
-                .collect(),
+            Ok(output) if output.success => {
+                output.stdout.lines().filter_map(parse_listed).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -172,6 +223,7 @@ impl CodeLauncher {
         name: &str,
         version: &str,
         network: bool,
+        shares: Vec<ShareMount>,
     ) -> Result<Value, Refusal> {
         if !valid_name(name) {
             return Err(Refusal::new(
@@ -190,6 +242,7 @@ impl CodeLauncher {
             ));
         }
         let home = self.sandbox.home(name)?;
+        let shares = self.mountable(shares);
         let _one_at_a_time = self.busy.lock().await;
 
         let container = format!("{CONTAINER_PREFIX}{owner}");
@@ -205,7 +258,7 @@ impl CodeLauncher {
                     "inspect",
                     "--format",
                     &format!(
-                        "{{{{.State.Running}}}} {{{{.HostConfig.NetworkMode}}}} {{{{.Config.User}}}} {{{{index .Config.Labels \"{LABEL_VERSION}\"}}}}"
+                        "{{{{.State.Running}}}} {{{{.HostConfig.NetworkMode}}}} {{{{.Config.User}}}} {{{{index .Config.Labels \"{LABEL_VERSION}\"}}}}\t{{{{index .Config.Labels \"{LABEL_SHARES}\"}}}}"
                     ),
                     &container,
                 ]),
@@ -214,24 +267,44 @@ impl CodeLauncher {
             .await;
         // Whatever runs in it goes on: a workspace that runs is used as it
         // is, also when a new one would be made differently (other runtimes,
-        // a RAST update); that waits until it next starts. Only another
-        // code-server, network or user makes it start again at once.
+        // a RAST update, a shared folder the account was given since); that
+        // waits until it next starts. Only another code-server, network or
+        // user, or a shared folder the account may no longer use (or only
+        // read), makes it start again at once.
         let wanted = format!(
             "true {} {}:{} {version}",
             network_mode(network),
             home.uid,
             home.gid
         );
-        let same = matches!(&state, Ok(out) if out.success && out.stdout.trim() == wanted);
-        if same && socket.exists() {
-            return Ok(json!({"state": "running", "version": version}));
+        let (seen, mounted) = match &state {
+            Ok(out) if out.success => {
+                let text = out.stdout.trim_end_matches(['\n', '\r']);
+                let (seen, label) = text.split_once('\t').unwrap_or((text, ""));
+                (seen.trim() == wanted, decode_shares(label))
+            }
+            _ => (false, Vec::new()),
+        };
+        let wanted_shares: Vec<ShareMount> =
+            shares.iter().map(|(share, _)| share.clone()).collect();
+        let same = seen && still_allowed(&mounted, &wanted_shares);
+        if same {
+            let answer = json!({
+                "state": "running",
+                "version": version,
+                "shares": shown(&mounted),
+                "restartForShares": mounted != wanted_shares,
+            });
+            if socket.exists() {
+                return Ok(answer);
+            }
         }
         if !same {
             let others = self
                 .running()
                 .await
                 .into_iter()
-                .filter(|(other, running, _)| *running && *other != owner)
+                .filter(|other| other.running && other.owner != owner)
                 .count();
             if others >= MAX_RUNNING {
                 return Err(Refusal::new(
@@ -247,7 +320,7 @@ impl CodeLauncher {
                 .sandbox
                 .docker(args(&["rm", "-f", &container]), QUICK)
                 .await;
-            let dir = self.prepare_dir(owner, &home)?;
+            let dir = self.prepare_dir(owner, &home, &shares)?;
             let _ = std::fs::remove_file(&socket);
             let run = run_args(RunSpec {
                 container: &container,
@@ -260,6 +333,7 @@ impl CodeLauncher {
                     .as_ref()
                     .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
                 network,
+                shares: &shares,
                 image: &self.sandbox.image,
             });
             let output = self.sandbox.docker(run, RUN).await.map_err(|e| {
@@ -271,7 +345,14 @@ impl CodeLauncher {
                     format!("could not start VS Code: {}", stderr_summary(&output)),
                 ));
             }
-            tracing::info!(user = owner, %container, version, network, "started a VS Code workspace");
+            tracing::info!(
+                user = owner,
+                %container,
+                version,
+                network,
+                shares = shares.len(),
+                "started a VS Code workspace"
+            );
         }
         // code-server opens its socket once it is ready.
         let waited = tokio::time::Instant::now();
@@ -290,7 +371,21 @@ impl CodeLauncher {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Ok(json!({"state": "running", "version": version, "created": true}))
+        if same {
+            return Ok(json!({
+                "state": "running",
+                "version": version,
+                "shares": shown(&mounted),
+                "restartForShares": mounted != wanted_shares,
+            }));
+        }
+        Ok(json!({
+            "state": "running",
+            "version": version,
+            "created": true,
+            "shares": shown(&wanted_shares),
+            "restartForShares": false,
+        }))
     }
 
     async fn stop(&self, owner: i64) {
@@ -315,7 +410,8 @@ impl CodeLauncher {
                 name,
                 version,
                 network,
-            } => self.start(owner, &name, &version, network).await,
+                shares,
+            } => self.start(owner, &name, &version, network, shares).await,
             Request::Stop { owner } => {
                 self.stop(owner).await;
                 Ok(json!({}))
@@ -325,9 +421,14 @@ impl CodeLauncher {
                     .running()
                     .await
                     .into_iter()
-                    .map(|(owner, running, version)| {
-                        let version = valid_version(&version).then_some(version);
-                        json!({"owner": owner, "running": running, "version": version})
+                    .map(|listed| {
+                        let version = valid_version(&listed.version).then_some(listed.version);
+                        json!({
+                            "owner": listed.owner,
+                            "running": listed.running,
+                            "version": version,
+                            "shares": listed.shares,
+                        })
                     })
                     .collect();
                 Ok(json!({"workspaces": workspaces}))
@@ -338,6 +439,70 @@ impl CodeLauncher {
             }
         }
     }
+}
+
+/// A workspace container as `docker ps` lists it.
+struct Container {
+    owner: i64,
+    running: bool,
+    version: String,
+    shares: Vec<ShareMount>,
+}
+
+/// One line of [`CodeLauncher::running`]'s `docker ps`.
+fn parse_listed(line: &str) -> Option<Container> {
+    let mut parts = line.split('\t');
+    let owner = parts.next()?.trim().parse().ok()?;
+    let state = parts.next()?.trim();
+    let version = parts.next().unwrap_or_default().trim().to_string();
+    let shares = decode_shares(parts.next().unwrap_or_default());
+    Some(Container {
+        owner,
+        running: state == "running",
+        version,
+        shares,
+    })
+}
+
+/// The mounted shared folders as the window sees them.
+fn shown(shares: &[ShareMount]) -> Vec<Value> {
+    shares
+        .iter()
+        .map(|share| json!({"name": share.name, "write": share.write}))
+        .collect()
+}
+
+/// A glob that matches only this path (VS Code's globs), if one can be
+/// written for it.
+fn exact_glob(path: &str) -> Option<String> {
+    (!path.contains(['*', '?', '[', ']', '{', '}', '!'])).then(|| path.to_string())
+}
+
+/// The workspace file: the home folder and every mounted shared folder side
+/// by side, the read-only ones shown read-only (their mount enforces it).
+fn workspace_file(home: &Home, shares: &[(ShareMount, PathBuf)]) -> String {
+    let mut folders = vec![json!({"name": "Home", "path": format!("/home/{}", home.name)})];
+    let mut readonly = serde_json::Map::new();
+    for (share, _) in shares {
+        let path = format!("{SHARED_MOUNT}/{}", share.name);
+        folders.push(json!({"name": share.name, "path": path}));
+        if !share.write {
+            if let Some(glob) = exact_glob(&path) {
+                readonly.insert(format!("{glob}/**"), Value::Bool(true));
+            }
+        }
+    }
+    let mut settings = serde_json::Map::new();
+    if !readonly.is_empty() {
+        settings.insert("files.readonlyInclude".into(), Value::Object(readonly));
+    }
+    let mut text = serde_json::to_string_pretty(&json!({
+        "folders": folders,
+        "settings": settings,
+    }))
+    .unwrap_or_default();
+    text.push('\n');
+    text
 }
 
 /// Docker's network of a workspace.
@@ -369,6 +534,8 @@ struct RunSpec<'a> {
     package: &'a Path,
     runtimes: Option<(&'a Path, &'a Path)>,
     network: bool,
+    /// Shared folders and where they are on the server.
+    shares: &'a [(ShareMount, PathBuf)],
     image: &'a str,
 }
 
@@ -399,6 +566,17 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         &format!("{LABEL_USER}={}", spec.owner),
         "--label",
         &format!("{LABEL_VERSION}={}", spec.version),
+        "--label",
+        &format!(
+            "{LABEL_SHARES}={}",
+            encode_shares(
+                &spec
+                    .shares
+                    .iter()
+                    .map(|(share, _)| share.clone())
+                    .collect::<Vec<_>>()
+            )
+        ),
         "--hostname",
         "rast",
         "--user",
@@ -448,7 +626,18 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         mount(&spec.dir.join("group"), Path::new("/etc/group"), true),
         mount(spec.package, Path::new(PACKAGE_MOUNT), true),
         mount(&spec.dir.join("sock"), Path::new(SOCKET_MOUNT), false),
+        mount(
+            &spec.dir.join("workspace"),
+            Path::new(WORKSPACE_MOUNT),
+            true,
+        ),
     ];
+    // Shared folders at `/shared/<name>`, as RAST shows them: read-only
+    // unless the account may write in them.
+    for (share, source) in spec.shares {
+        let target = Path::new(SHARED_MOUNT).join(&share.name);
+        mounts.push(mount(source, &target, !share.write));
+    }
     // VS Code's terminals and tasks are not login shells, so the image's
     // profile script does not set PATH for them: App Center's runtimes come
     // first, the programs the person installed for themselves last.
@@ -510,7 +699,11 @@ pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> std::io::Resu
     let listener = UnixListener::bind(&socket)?;
     apply_socket_permissions(&socket)?;
     let sandbox = Arc::new(SandboxLauncher::new(cfg, options.clone()));
-    let launcher = Arc::new(CodeLauncher::new(sandbox, &options.socket_path));
+    let launcher = Arc::new(CodeLauncher::new(
+        sandbox,
+        &options.socket_path,
+        cfg.shared_dir(),
+    ));
     // SAFETY: geteuid never fails.
     let allowed_uid = options
         .allowed_peer_uid
@@ -587,7 +780,7 @@ mod tests {
         options.socket_path = dir.join("run/worker.sock");
         let options = Arc::new(options);
         let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
-        CodeLauncher::new(sandbox, &options.socket_path)
+        CodeLauncher::new(sandbox, &options.socket_path, cfg.shared_dir())
     }
 
     #[test]
@@ -622,7 +815,7 @@ mod tests {
             uid: 993,
             gid: 980,
         };
-        let made = code.prepare_dir(7, &home).unwrap();
+        let made = code.prepare_dir(7, &home, &[]).unwrap();
         let passwd = std::fs::read_to_string(made.join("passwd")).unwrap();
         assert!(passwd.contains("\nalice:x:993:980:alice:/home/alice:/bin/bash\n"));
         let sock_mode = std::fs::metadata(made.join("sock"))
@@ -641,6 +834,7 @@ mod tests {
                 package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
                 runtimes,
                 network,
+                shares: &[],
                 image: "rast-shell:123",
             })
             .into_iter()
@@ -708,6 +902,168 @@ mod tests {
             &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin"
                 .to_string()
         ));
+    }
+
+    fn share(name: &str, container: &str, write: bool) -> ShareMount {
+        ShareMount {
+            name: name.into(),
+            container: container.into(),
+            write,
+        }
+    }
+
+    #[test]
+    fn only_real_shared_folders_with_usable_names_are_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = launcher(dir.path());
+        let shared = code.shared_dir.clone();
+        std::fs::create_dir_all(shared.join("Team")).unwrap();
+        std::fs::create_dir_all(shared.join("Docs")).unwrap();
+        std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shared.join("Link")).unwrap();
+        std::fs::write(shared.join("File"), b"").unwrap();
+        // RAST's own folders (tests may run as root, whose are refused).
+        for folder in ["", "Team", "Docs"] {
+            std::os::unix::fs::chown(shared.join(folder), Some(990), Some(990)).ok();
+        }
+        let mounted = code.mountable(vec![
+            share("Team", "Team", true),
+            share("Docs", "Docs", false),
+            // Not a folder, a link, missing, outside, a name Docker's list
+            // would split, the same name twice.
+            share("File", "File", true),
+            share("Link", "Link", true),
+            share("Gone", "Gone", true),
+            share("Up", "..", true),
+            share("a,b", "Team", true),
+            share("TEAM", "Docs", true),
+        ]);
+        let names: Vec<_> = mounted.iter().map(|(s, _)| s.name.as_str()).collect();
+        assert_eq!(names, ["Team", "Docs"]);
+        let root = std::fs::canonicalize(&shared).unwrap();
+        assert_eq!(mounted[0].1, root.join("Team"));
+        assert!(!mounted[1].0.write);
+    }
+
+    #[test]
+    fn shared_folders_are_mounted_as_rast_shows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = launcher(dir.path());
+        let home = Home {
+            name: "alice".into(),
+            path: dir.path().join("homes/alice"),
+            uid: 993,
+            gid: 980,
+        };
+        let shares = vec![
+            (
+                share("Team files", "Team files", true),
+                PathBuf::from("/data/shared/Team files"),
+            ),
+            (
+                share("Docs", "docs-2", false),
+                PathBuf::from("/data/shared/docs-2"),
+            ),
+        ];
+        let made = code.prepare_dir(7, &home, &shares).unwrap();
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(made.join("workspace").join(WORKSPACE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            file,
+            json!({
+                "folders": [
+                    {"name": "Home", "path": "/home/alice"},
+                    {"name": "Team files", "path": "/shared/Team files"},
+                    {"name": "Docs", "path": "/shared/Docs"},
+                ],
+                "settings": {"files.readonlyInclude": {"/shared/Docs/**": true}},
+            })
+        );
+        let run: Vec<String> = run_args(RunSpec {
+            container: "rast-code-7",
+            owner: 7,
+            version: "4.96.4",
+            home: &home,
+            dir: &made,
+            package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
+            runtimes: None,
+            network: false,
+            shares: &shares,
+            image: "rast-shell:123",
+        })
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(run.contains(
+            &"type=bind,source=/data/shared/Team files,target=/shared/Team files".to_string()
+        ));
+        assert!(run.contains(
+            &"type=bind,source=/data/shared/docs-2,target=/shared/Docs,readonly".to_string()
+        ));
+        assert!(run.contains(&format!(
+            "type=bind,source={},target=/rast,readonly",
+            made.join("workspace").display()
+        )));
+        let label = run
+            .iter()
+            .find_map(|a| a.strip_prefix("rast.code.shares="))
+            .unwrap();
+        assert_eq!(
+            decode_shares(label),
+            shares.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
+        );
+        // Nothing else of the server: home, identity, package, socket,
+        // workspace file and the shared folders.
+        let sources: Vec<&String> = run
+            .iter()
+            .zip(run.iter().skip(1))
+            .filter(|(flag, _)| *flag == "--mount")
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(sources.len(), 8);
+    }
+
+    #[test]
+    fn listed_containers_keep_their_shared_folders() {
+        let label = encode_shares(&[share("Team", "Team", true)]);
+        let listed = parse_listed(&format!("7\trunning\t4.96.4\t{label}")).unwrap();
+        assert_eq!((listed.owner, listed.running), (7, true));
+        assert_eq!(listed.version, "4.96.4");
+        assert_eq!(listed.shares, [share("Team", "Team", true)]);
+        // Containers from before shared folders: no label.
+        let old = parse_listed("8\texited\t4.96.4\t").unwrap();
+        assert!(!old.running && old.shares.is_empty());
+        assert!(parse_listed("nobody\trunning").is_none());
+    }
+
+    #[test]
+    fn a_workspace_goes_on_only_with_the_shared_folders_it_may_use() {
+        let team_rw = share("Team", "Team", true);
+        let team_ro = share("Team", "Team", false);
+        let docs = share("Docs", "Docs", false);
+        assert!(still_allowed(&[], &[]));
+        // Given more, or the same: it goes on.
+        assert!(still_allowed(
+            std::slice::from_ref(&team_ro),
+            &[team_rw.clone(), docs.clone()]
+        ));
+        assert!(still_allowed(
+            std::slice::from_ref(&team_rw),
+            std::slice::from_ref(&team_rw)
+        ));
+        // Renamed: the same folder.
+        assert!(still_allowed(
+            std::slice::from_ref(&team_rw),
+            &[share("New name", "Team", true)]
+        ));
+        // Lost, or read-only now: it stops.
+        assert!(!still_allowed(
+            &[team_rw.clone(), docs.clone()],
+            std::slice::from_ref(&team_rw)
+        ));
+        assert!(!still_allowed(&[team_rw], &[team_ro]));
     }
 
     #[tokio::test]
