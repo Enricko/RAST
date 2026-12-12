@@ -207,7 +207,7 @@ pub fn microcode() -> Option<&'static str> {
 }
 
 /// The install that is running, by component (one at a time).
-static RUNNING: Mutex<Option<(String, String)>> = Mutex::new(None);
+pub(crate) static RUNNING: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +235,10 @@ pub struct ComponentView {
     pub can_install: bool,
     /// The running install's job, when there is one.
     pub job_id: Option<String>,
+    /// Who makes it, when not Ubuntu (App Center's page shows it).
+    pub publisher: Option<&'static str>,
+    /// Where Install gets it from, when not Ubuntu's archive.
+    pub from: Option<String>,
 }
 
 /// The components and what of them is installed.
@@ -279,6 +283,8 @@ pub async fn list(user: &AuthUser) -> Vec<ComponentView> {
                 .as_ref()
                 .filter(|(id, _)| id == component.id)
                 .map(|(_, job)| job.clone()),
+            publisher: None,
+            from: None,
         });
     }
     views

@@ -87,7 +87,9 @@ pub async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResul
     let overview = state.packages.overview(manage).await?;
     let mut body = serde_json::to_value(overview).map_err(|e| AppError::internal(e.to_string()))?;
     body["apps"] = json!(apps_state(&state).await);
-    body["components"] = json!(crate::packages::components::list(&user).await);
+    let mut components = vec![crate::packages::docker_engine::view(&state, &user).await];
+    components.extend(crate::packages::components::list(&user).await);
+    body["components"] = json!(components);
     Ok(Json(body))
 }
 
@@ -99,7 +101,11 @@ pub async fn install_component(
     PackageManager(user): PackageManager,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let job_id = crate::packages::components::install(&state, &user, &id).await?;
+    let job_id = if id == crate::packages::docker_engine::ID {
+        crate::packages::docker_engine::install(&state, &user).await?
+    } else {
+        crate::packages::components::install(&state, &user, &id).await?
+    };
     Ok(Json(json!({ "jobId": job_id })))
 }
 
@@ -129,13 +135,43 @@ pub async fn apps_state(state: &AppState) -> Vec<AppPackage> {
         .collect()
 }
 
-/// POST /api/packages/apps/{id}/install
+/// POST /api/packages/apps/{id}/install. Installing the Docker app also
+/// adds what Docker is missing on the server (administrators; a job, its id
+/// in `docker.jobId`), so the app works without manual steps.
 pub async fn install_app(
     State(state): State<AppState>,
     PackageManager(user): PackageManager,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    set_app(&state, &user, &id, true).await
+    let Json(mut body) = set_app(&state, &user, &id, true).await?;
+    if id == DOCKER_APP {
+        body["docker"] = docker_setup(&state, &user).await;
+    }
+    Ok(Json(body))
+}
+
+const DOCKER_APP: &str = "applications";
+
+/// What Install on the Docker app did about Docker on the server:
+/// `{ready}`, `{jobId}` (installing), or `{error}` (shown as a notice).
+async fn docker_setup(state: &AppState, user: &AuthUser) -> Value {
+    use crate::packages::docker_engine;
+    if docker_engine::ready(&state.config) {
+        return json!({ "ready": true });
+    }
+    if let Some(job_id) = docker_engine::running_job() {
+        return json!({ "ready": false, "jobId": job_id });
+    }
+    if !user.is_admin() {
+        return json!({
+            "ready": false,
+            "error": "Docker Engine is not installed on the server yet; an administrator installs it from App Center (Docker Engine)",
+        });
+    }
+    match docker_engine::install(state, user).await {
+        Ok(job_id) => json!({ "ready": false, "jobId": job_id }),
+        Err(error) => json!({ "ready": false, "error": error.public_message() }),
+    }
 }
 
 /// DELETE /api/packages/apps/{id}?confirm=<id> — hide the app and close its

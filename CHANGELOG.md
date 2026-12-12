@@ -11,6 +11,19 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **App Center installs Docker itself.** On a server without Docker, the
+  new Docker Engine server component (also on the Docker app's App Center
+  page, behind Install on the Docker app, and on the Docker app's
+  "not available" notice) adds Docker Engine with the Compose v2 plugin,
+  creates and starts `rast-worker.service` and turns `docker_enabled` on, so
+  the Docker app works without manual steps. It uses Ubuntu's `docker.io`
+  and `docker-compose-v2` where Ubuntu has them, and Docker's own signed
+  repository on Debian, Fedora and the RHEL family (openSUSE and Arch: their
+  own packages). Docker that is already installed is kept. Administrators
+  only, through the root terminal helper; the web server still never touches
+  the Docker socket. RAST restarts once afterwards when the Docker app was
+  off.
+
 - **Docker app catalog: install apps in one step.** Docker has a new App
   catalog page with Nextcloud, Jellyfin, WordPress, Gitea, Uptime Kuma,
   Syncthing, Navidrome, Paperless-ngx, Grafana and Stirling PDF. Each card

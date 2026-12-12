@@ -391,6 +391,19 @@ the socket (the worker verifies the peer uid with `SO_PEERCRED`). For a manual
 installation, add that drop-in yourself or set the variable in
 `/etc/rast/rast.env`.
 
+**From App Center (no terminal needed).** On a server without Docker, an
+administrator opens App Center → Docker Engine (or the Docker app's page there)
+and presses Install. RAST's root terminal helper (Terminal must be on) installs
+Docker Engine with the Compose v2 plugin (Ubuntu's `docker.io` and
+`docker-compose-v2`, or Docker's own signed repository on Debian, Fedora and the
+RHEL family; openSUSE and Arch use their own packages), keeps any Docker already
+there, sets up `rast-worker` and the drop-in above, sets `docker_enabled = true`
+and starts the worker. When the Docker app was off, RAST restarts once a few
+seconds after the install. The same happens when an administrator installs the
+Docker app itself in App Center.
+
+**From a terminal:**
+
 ```bash
 # 1. Docker Engine + Compose v2 plugin must be installed and running.
 sudo systemctl enable --now docker

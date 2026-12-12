@@ -277,6 +277,19 @@ export interface ServerComponent {
   canInstall: boolean;
   /** The running install's job. */
   jobId: string | null;
+  /** Who makes it, when not Ubuntu (Docker Engine: "Docker"). */
+  publisher?: string | null;
+  /** Where Install gets it from, when not Ubuntu's archive. */
+  from?: string | null;
+}
+
+/** What Install on the Docker app did about Docker on the server. */
+export interface DockerSetup {
+  ready: boolean;
+  /** The job adding Docker Engine, Compose and rast-worker. */
+  jobId?: string;
+  /** Why it was not started (shown as a notice). */
+  error?: string;
 }
 
 export interface Overview {
@@ -373,4 +386,6 @@ export interface JobEvent {
   total?: number;
   message?: string;
   error?: string;
+  /** A finished job's result (job.done). */
+  result?: { message?: unknown } | null;
 }

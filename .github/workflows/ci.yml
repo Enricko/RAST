@@ -44,7 +44,7 @@ jobs:
           done
 
       - name: ShellCheck (installers, POSIX sh)
-        run: shellcheck -s sh -x installer/install.sh installer/uninstall.sh
+        run: shellcheck -s sh -x installer/install.sh installer/uninstall.sh src/packages/docker_engine.sh
 
       - name: ShellCheck (maintenance scripts, bash)
         run: shellcheck -s bash -x scripts/*.sh
