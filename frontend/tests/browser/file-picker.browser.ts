@@ -1,9 +1,9 @@
-// The File Station file picker a web page window shows for its app's Open
-// (`pickFiles`), in a real browser: it lists folders and the files the app
-// opens (every file on request), chooses one or several, and resolves with
-// them, or with null when closed.
-import { pickFiles } from "../../src/apps/files/picker";
-import { pickFiles as sdkPickFiles } from "../../src/core/ui";
+// The file dialog (File Station in a window over the app that asks), in a
+// real browser: it lists folders and the files the app opens (every file on
+// request), chooses files, a folder or where to save, and resolves with that,
+// or with null when closed.
+import { pickDestination, pickFiles, pickSaveTarget } from "../../src/apps/files/picker";
+import { dialogOpen, pickFiles as sdkPickFiles, pickFolder } from "../../src/core/ui";
 import { AppLifecycle } from "../../src/components/lifecycle";
 import type { AppContext } from "../../src/core/app";
 import type { FileEntry } from "../../src/core/types";
@@ -26,100 +26,160 @@ const FOLDERS: Record<string, FileEntry[]> = {
 };
 const asked: string[] = [];
 
+const layer = document.createElement("div");
+layer.style.cssText = "position:relative;width:1200px;height:800px";
 const host = document.createElement("div");
 host.className = "window is-focused";
+host.style.cssText = "position:absolute;width:700px;height:500px";
 const root = document.createElement("div");
 host.append(root);
-document.body.append(host);
+layer.append(host);
+document.body.append(layer);
 const ctx = {
   root,
   api: {
-    get: async (_url: string, params: { path: string }) => {
+    get: async (url: string, params: { path: string }) => {
+      if (url === "/api/files/roots") return [{ name: "Home", path: "/", kind: "home" }];
+      if (url === "/api/files/stat") {
+        const found = params.path === "/" ? entry("/", "dir") : Object.values(FOLDERS).flat().find((item) => item.path === params.path);
+        if (!found) throw new Error("not found");
+        return found;
+      }
+      if (url !== "/api/files") return {};
       asked.push(params.path);
       const items = FOLDERS[params.path] ?? [];
       return { items, page: 1, perPage: 500, total: items.length, path: params.path, breadcrumbs: [], quota: {} };
     },
   },
+  store: { get: () => ({ user: { id: 1, role: "admin" }, permissions: null }), subscribe: () => () => {} },
+  events: new Proxy({}, { get: () => () => () => {} }),
+  toast: { error: () => {}, warning: () => {}, info: () => {}, success: () => {} },
+  desktop: { apps: () => [] },
+  openApp: () => {},
   onDispose: () => () => {},
-  window: { isClosed: () => false },
+  window: { isClosed: () => false, focus: () => {} },
 } as unknown as AppContext;
 const lifecycle = new AppLifecycle(ctx);
 
-const settle = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
-const rows = () => [...root.ownerDocument.querySelectorAll<HTMLButtonElement>(".modal .picker-row")];
-const labels = () => rows().map((row) => row.querySelector(".picker-row-label")?.textContent ?? "");
-const row = (label: string) => rows().find((r) => r.querySelector(".picker-row-label")?.textContent === label);
-const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>(".modal button")].find((b) => b.textContent === label);
-const status = () => document.querySelector(".modal .picker-status")?.textContent ?? "";
-const error = () => document.querySelector(".modal .form-error")?.textContent ?? "";
+const settle = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+const dialog = () => document.querySelector<HTMLElement>(".file-dialog:not(.closing)");
+const rows = () => [...(dialog()?.querySelectorAll<HTMLElement>(".fx-panel .fx-item") ?? [])];
+const nameOf = (el: HTMLElement) => el.querySelector(".fx-label")?.textContent ?? "";
+const labels = () => rows().map(nameOf).join(",");
+const row = (label: string) => rows().find((el) => nameOf(el) === label);
+const click = (label: string, init: MouseEventInit = {}) => row(label)?.dispatchEvent(new MouseEvent("click", { bubbles: true, ...init }));
+const twice = (label: string) => row(label)?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+const button = (label: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>(".fx-pick-foot button") ?? [])].find((b) => b.textContent === label);
+const box = () => dialog()?.querySelector<HTMLInputElement>(".fx-pick-name") ?? document.createElement("input");
+const type = (value: string) => {
+  box().value = value;
+  box().dispatchEvent(new Event("input", { bubbles: true }));
+};
+const key = (name: string, target: Element = document.activeElement ?? document.body) =>
+  target.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+const error = () => dialog()?.querySelector(".fx-pick-error")?.textContent ?? "";
+const answer = async <T>(promise: Promise<T>): Promise<T | "late"> => Promise.race([promise, settle(2000).then(() => "late" as const)]);
 
 async function run(): Promise<void> {
   // One file, of the kinds the app opens.
   const one = pickFiles(ctx, lifecycle, { title: "Open a file in WordCraft", confirmLabel: "Open", startPath: "/Docs", accept: ".md,.docx", multiple: false });
   await settle();
-  check("it starts in the given folder", asked.at(-1) === "/Docs", asked.join(","));
-  check("folders, then the files the app opens", JSON.stringify(labels()) === JSON.stringify(["..", "Sub", "Hello.md", "Report.docx", "Secret.md"]), labels().join(","));
-  check("a file the account cannot read is shown but not chosen", row("Secret.md")?.disabled === true);
-  check("it asks for a file", status() === "Choose a file", status());
+  check("it starts in the given folder", asked.includes("/Docs"), asked.join(","));
+  check("it is File Station over the app's window", dialog()?.querySelector(".fx-navpane") !== null && dialog()?.parentElement === layer && dialogOpen(root) && !dialogOpen(dialog()));
+  check("folders, then the files the app opens", labels() === "Sub,Hello.md,Report.docx,Secret.md", labels());
   button("Open")?.click();
   await settle();
-  check("Open without a file says what to do", error() === "Choose a file to open.", error());
-  row("Hello.md")?.click();
-  row("Report.docx")?.click();
-  check("one file at a time", row("Report.docx")?.getAttribute("aria-selected") === "true" && row("Hello.md")?.getAttribute("aria-selected") === "false");
-  check("the chosen file is named", status() === "Report.docx", status());
-  const every = document.querySelector<HTMLInputElement>(".modal .switch-input");
-  every?.click();
+  check("Open without a file says what to do", error() === "Choose a file.", error());
+  click("Secret.md");
+  button("Open")?.click();
   await settle();
-  check("every file on request", labels().includes("photo.png") && row("Report.docx")?.getAttribute("aria-selected") === "true", labels().join(","));
-  row("Hello.md")?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
-  const first = await Promise.race([one, settle(2000).then(() => "late")]);
+  check("a file the account cannot read is not handed over", error().includes("Secret.md") && dialog() !== null, error());
+  click("Hello.md");
+  click("Report.docx", { ctrlKey: true });
+  check("one file at a time", row("Report.docx")?.getAttribute("aria-selected") === "true" && row("Hello.md")?.getAttribute("aria-selected") === "false");
+  check("the chosen file is named", box().value === "Report.docx", box().value);
+  const kinds = dialog()?.querySelector<HTMLSelectElement>(".fx-pick-kinds");
+  if (kinds) {
+    kinds.value = "all";
+    kinds.dispatchEvent(new Event("change"));
+  }
+  await settle();
+  check("every file on request", labels().includes("photo.png") && row("Report.docx")?.getAttribute("aria-selected") === "true", labels());
+  twice("Hello.md");
+  const first = await answer(one);
   check("a double click opens that file", Array.isArray(first) && first.length === 1 && first[0]?.path === "/Docs/Hello.md", JSON.stringify(first));
   await settle(200);
+  check("the app's window is free again", !dialogOpen(root) && document.querySelector(".file-dialog") === null);
 
-  // Several files; a folder opened clears what was chosen.
+  // Several files; a folder is opened, not handed over.
   const many = pickFiles(ctx, lifecycle, { title: "Open files", confirmLabel: "Open", startPath: "/Docs", accept: "", multiple: true });
   await settle();
-  check("without accept every file shows", labels().includes("photo.png") && !document.querySelector(".modal .switch-input"), labels().join(","));
-  row("Hello.md")?.click();
-  row("photo.png")?.click();
-  check("several files are chosen", status() === "2 files chosen", status());
-  row("photo.png")?.click();
-  check("a second click leaves it out", status() === "Hello.md", status());
-  row("Sub")?.click();
-  await settle();
-  check("a folder opens and starts a new choice", asked.at(-1) === "/Docs/Sub" && status() === "Choose one or more files", `${asked.at(-1)} ${status()}`);
-  row("Notes.md")?.click();
+  check("without accept every file shows", labels().includes("photo.png") && !dialog()?.querySelector(".fx-pick-kinds"), labels());
+  click("Hello.md");
+  click("photo.png", { ctrlKey: true });
+  check("several files are named", box().value === '"Hello.md" "photo.png"', box().value);
+  click("Sub");
   button("Open")?.click();
-  const second = await Promise.race([many, settle(2000).then(() => "late")]);
-  check("Open hands over the chosen files", Array.isArray(second) && second.map((e) => e.path).join() === "/Docs/Sub/Notes.md", JSON.stringify(second));
+  await settle();
+  check("Open on a folder opens it", labels() === "Notes.md" && box().value === "", `${labels()} ${box().value}`);
+  type('"Notes.md" "/Docs/Hello.md"');
+  key("Enter", box());
+  const second = await answer(many);
+  check("names typed are taken", Array.isArray(second) && second.map((e) => e.path).join() === "/Docs/Sub/Notes.md,/Docs/Hello.md", JSON.stringify(second));
   await settle(200);
 
   // Closed without a choice.
-  const none = pickFiles(ctx, lifecycle, { title: "Open", confirmLabel: "Open", startPath: "/", accept: ".pdf", multiple: false });
+  const none = pickFiles(ctx, lifecycle, { title: "Open", confirmLabel: "Open", startPath: "/Docs/Sub", accept: ".pdf", multiple: false });
   await settle();
-  check("a folder with none of the kinds says so", (document.querySelector(".modal .picker-empty")?.textContent ?? "").includes("Files you put"), document.querySelector(".modal .picker-empty")?.textContent);
-  button("Cancel")?.click();
-  const third = await Promise.race([none, settle(2000).then(() => "late")]);
-  check("Cancel gives nothing", third === null, String(third));
+  check("a folder with none of the kinds says so", (dialog()?.querySelector(".fx-empty")?.textContent ?? "").includes("No files to choose here"));
+  key("Escape");
+  check("Escape gives nothing", (await answer(none)) === null);
+  await settle(200);
 
-  // The SDK's ui.pickFiles: the same picker over the app's window, answering {path, name, size}.
-  await settle(300);
-  const sdk = sdkPickFiles(ctx, { multiple: true, accept: [".md"] });
-  await settle(100);
-  check("ui.pickFiles opens File Station's picker", document.querySelectorAll(".modal .picker-row").length > 0 && asked.at(-1) === "/", asked.at(-1));
-  row("Docs")?.click();
-  await settle(300);
-  check("the chosen folder lists its files", labels().includes("Hello.md"), labels().join());
-  row("Hello.md")?.click();
+  // A folder: where File Station copies to, never inside what is copied.
+  const into = pickDestination(ctx, lifecycle, { title: "Copy to", confirmLabel: "Copy here", startPath: "/Docs", exclude: new Set(["/Docs/Sub"]) });
+  await settle();
+  check("only folders that can be chosen", labels() === "", labels());
+  check("the folder shown is named", box().value === "Docs", box().value);
+  button("Copy here")?.click();
+  check("it is the one chosen", (await answer(into)) === "/Docs");
+  await settle(200);
+  const typed = pickFolder(ctx, { startPath: "/Docs" });
+  await settle();
+  click("Sub");
+  button("Select folder")?.click();
+  check("ui.pickFolder answers the folder clicked", (await answer(typed)) === "/Docs/Sub");
+  await settle(200);
+
+  // Save as: a name, and a question before a file is replaced.
+  const save = pickSaveTarget(ctx, lifecycle, { title: "Save as", name: "New.md", startPath: "/Docs" });
+  await settle();
+  check("it starts with the name", box().value === "New.md", box().value);
+  click("Hello.md");
+  button("Save")?.click();
+  await settle();
+  const ask = dialog()?.querySelector(".modal");
+  check("replacing a file is asked about", (ask?.textContent ?? "").includes("Hello.md is already in Docs"), ask?.textContent);
+  [...(ask?.querySelectorAll("button") ?? [])].find((b) => b.textContent === "Cancel")?.click();
+  await settle(250);
+  type("Other.md");
+  button("Save")?.click();
+  check("the new name is taken", (await answer(save)) === "/Docs/Other.md");
+  await settle(200);
+
+  // The SDK's ui.pickFiles: the same dialog, answering {path, name, size}.
+  const sdk = sdkPickFiles(ctx, { multiple: true, accept: [".md"], startPath: "/Docs" });
+  await settle();
+  click("Hello.md");
   button("Choose")?.click();
-  const picked = await Promise.race([sdk, settle(2000).then(() => "late")]);
-  check("ui.pickFiles answers path, name and size", Array.isArray(picked) && JSON.stringify(picked) === JSON.stringify([{ path: "/Docs/Hello.md", name: "Hello.md", size: 1234 }]), JSON.stringify(picked));
-  await settle(300);
+  const picked = await answer(sdk);
+  check("ui.pickFiles answers path, name and size", JSON.stringify(picked) === JSON.stringify([{ path: "/Docs/Hello.md", name: "Hello.md", size: 1234 }]), JSON.stringify(picked));
+  await settle(200);
   const closed = sdkPickFiles(ctx);
-  await settle(100);
+  await settle();
+  check("it comes back to where the app last chose", asked.at(-1) === "/Docs" || labels().includes("Hello.md"), asked.at(-1));
   button("Cancel")?.click();
-  const nothing = await Promise.race([closed, settle(2000).then(() => "late")]);
+  const nothing = await answer(closed);
   check("closing ui.pickFiles answers an empty list", Array.isArray(nothing) && nothing.length === 0, JSON.stringify(nothing));
   finish();
 }

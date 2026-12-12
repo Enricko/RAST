@@ -684,16 +684,29 @@ Before importing the window module, the desktop sets
 `frontend/src/core/sdk-v1.json` pins what each exports; a test fails when
 one disappears.
 
-`ui.pickFiles(ctx, {multiple?, accept?, title?})` opens File Station's file
-picker over the app's window. The person browses their RAST files and chooses
-one file, or several with `multiple`. `accept` filters like a file input's
-(`.pdf`, `image/*`; a string or a list of strings), and `title` replaces the
-picker's heading ("Choose a file", "Choose files"). It resolves with `{path,
-name, size}` for each file chosen (size in bytes), or `[]` when the person
-closes the picker. It hands over no bytes: the app's server reads a chosen file
+`ui.pickFiles(ctx, {multiple?, accept?, title?, confirmLabel?, startPath?})`
+opens the file dialog: File Station in a window over the app's. The person
+browses their RAST files and chooses one file, or several with `multiple`.
+`accept` filters like a file input's (`.pdf`, `image/*`; a string or a list of
+strings; the dialog also offers every file), `title` replaces its heading
+("Choose a file", "Choose files") and `confirmLabel` its button ("Choose"). It
+starts at `startPath`, or where the app last chose something. It resolves with
+`{path, name, size}` for each file chosen (size in bytes), or `[]` when the
+person closes it. It hands over no bytes: the app's server reads a chosen file
 with the host API (`POST /v1/files/bytes`, with `offset` and `length` from
-`hostApi` 13 for large files). The picker module loads when `pickFiles` is
-first used.
+`hostApi` 13 for large files).
+
+Added after RAST 0.13.1 (an app for older versions checks for them first:
+`if (sdk.ui.pickFolder)`):
+
+- `ui.pickFolder(ctx, {title?, confirmLabel?, startPath?, writable?, allows?})`
+  is the same dialog for a folder. It resolves with the folder's path, or
+  `null` when the person closes it. `writable` asks for a folder the account
+  can change, and `allows(path)` says which folders the app can use.
+- `ui.pickUploads(ctx, {multiple?, accept?, title?, confirmLabel?, startPath?})`
+  is for files the app uploads itself. The dialog also takes files of the
+  computer the person is using ("From this computer", or dropped on it), and
+  it resolves with `File` objects, or `[]`.
 
 ### Widgets
 

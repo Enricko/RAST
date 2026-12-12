@@ -9,6 +9,19 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Changed
+
+- Choosing a file or a folder works like on Windows in every app: File
+  Station opens in a window over the app, with its folder tree, address bar,
+  search, views and New folder. The dialog can be moved and resized, names
+  can be typed, and it starts where the app last chose something. Copy to and
+  Move to in File Station, Open and Save as in the Craft apps, the project
+  folder in Sandbox Studio, attachments in Mail and the wallpaper use it.
+- Mail attachments and wallpapers can come from RAST files as well as from
+  the computer you are using (**From this computer**).
+- Window SDK: `ui.pickFiles` opens the new dialog; `ui.pickFolder` and
+  `ui.pickUploads` are new.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

@@ -24,7 +24,7 @@ import {
 } from "../../core/appearance-editor";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
-import { confirmDialog, errorMessage } from "../../core/ui";
+import { confirmDialog, errorMessage, pickUploads } from "../../core/ui";
 import type { TabRenderContext } from "./common";
 import { hint } from "./panel";
 
@@ -149,6 +149,7 @@ async function mountAppearance(tab: TabRenderContext, retry: () => void): Promis
     showTheme: true,
     showAccents: true,
     onLocalMutation: () => sync.markLocalSave(),
+    chooseFiles: (wanted) => pickUploads(ctx, wanted),
     dialogs: { dialog: (name, params) => ctx.dialog(name, params), onDialog: (name, reopen) => ctx.onDialog(name, reopen) },
     onChange: (draft) => {
       if (editor.isDirty()) enterPreview();

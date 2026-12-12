@@ -869,6 +869,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       events: deps.events,
       userId: me.user.id,
       toast,
+      chooseFiles: async (wanted) => {
+        const { chooseUploads } = await import("../apps/files/picker");
+        const shell = { api: deps.api, store: deps.store, events: deps.events, toast, desktop: desktopActions, openApp };
+        return (await chooseUploads(shell, wanted)) ?? [];
+      },
       restoreTheme: () => {
         if (appearance.isKnown) store.setThemePreference(appearance.value.theme);
       },

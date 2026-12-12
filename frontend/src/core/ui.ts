@@ -68,7 +68,10 @@ function desktopDialogs(): HTMLElement[] {
  * and only stop for dialogs over the whole desktop.
  */
 export function dialogOpen(el?: Element | null): boolean {
-  if (desktopDialogs().length > 0) return true;
+  const desktop = desktopDialogs();
+  const top = desktop[desktop.length - 1];
+  // A dialog window in front of the whole desktop does not block itself.
+  if (top && !(el && top.contains(el))) return true;
   const win = el?.closest(".window");
   return Boolean(win?.querySelector(":scope > .modal-backdrop:not(.modal-leaving)"));
 }
@@ -118,7 +121,8 @@ export function modal(options: ModalOptions): () => void {
     if (!backdrop.isConnected) return false;
     const desktop = desktopDialogs();
     if (!owner) return desktop[desktop.length - 1] === backdrop;
-    if (desktop.length > 0) return false;
+    const top = desktop[desktop.length - 1];
+    if (top && !top.contains(owner)) return false;
     // Only while its window is the one in front, and the keys are not for
     // something outside it (the start menu, another window's field).
     if (!owner.classList.contains("is-focused")) return false;
@@ -412,6 +416,21 @@ export interface PickFilesOptions {
   multiple?: boolean;
   accept?: string | string[];
   title?: string;
+  /** What the dialog's button says ("Choose"). */
+  confirmLabel?: string;
+  /** Where it starts; without one, where the app last chose something. */
+  startPath?: string;
+}
+
+/** How an app asks for a folder. */
+export interface PickFolderOptions {
+  title?: string;
+  confirmLabel?: string;
+  startPath?: string;
+  /** The account must be able to change things in it. */
+  writable?: boolean;
+  /** Which folders the app can use; the others are left out. */
+  allows?: (path: string) => boolean;
 }
 
 /** The answer's shape for the entries File Station's picker hands over. */
@@ -420,27 +439,53 @@ export function pickedFiles(entries: ReadonlyArray<{ path: string; name: string;
 }
 
 /**
- * File Station's own file picker, opened over the app's window: the person
+ * The file dialog (File Station in a window over the app's): the person
  * browses their RAST files and chooses one (or several with `multiple`).
  * Resolves with `{ path, name, size }` per file, or `[]` when they close it.
  * The app reads the bytes with its own host routes.
  */
 export async function pickFiles(ctx: AppContext, options: PickFilesOptions = {}): Promise<PickedFile[]> {
   // Loaded when first used: the picker itself builds on this module.
-  const [{ pickFiles: open }, { AppLifecycle }] = await Promise.all([import("../apps/files/picker"), import("../components/lifecycle")]);
-  const lifecycle = new AppLifecycle(ctx);
-  try {
-    const entries = await open(ctx, lifecycle, {
-      title: options.title ?? (options.multiple ? "Choose files" : "Choose a file"),
-      confirmLabel: "Choose",
-      startPath: "/",
-      accept: Array.isArray(options.accept) ? options.accept.join(",") : (options.accept ?? ""),
-      multiple: options.multiple === true,
-    });
-    return pickedFiles(entries);
-  } finally {
-    lifecycle.dispose();
-  }
+  const { openFileDialog } = await import("../apps/files/picker");
+  const result = await openFileDialog(ctx, { kind: "files", ...filesDialog(options) });
+  return pickedFiles(result?.entries ?? null);
+}
+
+function filesDialog(options: PickFilesOptions) {
+  return {
+    title: options.title ?? (options.multiple ? "Choose files" : "Choose a file"),
+    confirmLabel: options.confirmLabel ?? "Choose",
+    startPath: options.startPath,
+    accept: Array.isArray(options.accept) ? options.accept.join(",") : (options.accept ?? ""),
+    multiple: options.multiple === true,
+  };
+}
+
+/**
+ * The file dialog for a folder: resolves with its path, or null when the
+ * person closes it.
+ */
+export async function pickFolder(ctx: AppContext, options: PickFolderOptions = {}): Promise<string | null> {
+  const { openFileDialog } = await import("../apps/files/picker");
+  const result = await openFileDialog(ctx, {
+    kind: "folder",
+    title: options.title ?? "Choose a folder",
+    confirmLabel: options.confirmLabel ?? "Select folder",
+    startPath: options.startPath,
+    writes: options.writable === true,
+    allows: options.allows,
+  });
+  return result?.folder ?? null;
+}
+
+/**
+ * Files for the app to upload: the file dialog, which here also takes files
+ * of the computer the person is using. Resolves with the files and their
+ * bytes, or `[]` when the person closes it.
+ */
+export async function pickUploads(ctx: AppContext, options: PickFilesOptions = {}): Promise<File[]> {
+  const { chooseUploads } = await import("../apps/files/picker");
+  return (await chooseUploads(ctx, filesDialog(options))) ?? [];
 }
 
 export function errorMessage(error: unknown): string {

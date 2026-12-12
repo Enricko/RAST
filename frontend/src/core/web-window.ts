@@ -23,13 +23,13 @@
 // document it had open is back.
 
 import { baseName, joinPath, parentPath } from "../apps/files/types";
-import { pickDestination, pickFiles } from "../apps/files/picker";
+import { pickFiles, pickSaveTarget } from "../apps/files/picker";
 import { AppLifecycle } from "../components/lifecycle";
 import type { AppContext, AppInstance } from "./app";
 import { switchControl } from "./components";
 import { h } from "./dom";
 import { appIconSvg } from "./icons";
-import { confirmDialog, errorMessage } from "./ui";
+import { errorMessage } from "./ui";
 import {
   appFileUrl,
   appFolder,
@@ -516,29 +516,14 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     return files;
   }
 
-  /** Where a Save As or an export goes: a folder the person picks. */
+  /** Where a Save As or an export goes: the folder and name the person picks. */
   async function chooseTarget(name: string): Promise<string | null> {
-    const folder = await pickDestination(ctx, lifecycle, {
-      title: `Save “${name}”`,
-      confirmLabel: "Save here",
+    const target = await pickSaveTarget(ctx, lifecycle, {
+      title: `Save “${name}” as`,
+      name,
       startPath: pickFolder ?? (path ? parentPath(path) : "/"),
     });
-    if (folder === null) return null;
-    const target = joinPath(folder, name);
-    const exists = await ctx.api
-      .get("/api/files/stat", { path: target })
-      .then(() => true)
-      .catch(() => false);
-    if (exists) {
-      const replace = await confirmDialog({
-        title: "Replace the file?",
-        message: `${name} is already in ${folder === "/" ? "Home" : folder}. Replace it?`,
-        confirmLabel: "Replace",
-        danger: true,
-        within: ctx.root,
-      });
-      if (!replace) return null;
-    }
+    if (target !== null) pickFolder = parentPath(target);
     return target;
   }
 
