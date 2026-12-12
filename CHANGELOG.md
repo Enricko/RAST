@@ -24,6 +24,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **File Station looks and works like Windows File Explorer**: Back, Forward
+  and Up with an address bar you can type in, a command bar, a navigation
+  pane with Quick access pins and a folder tree, Details, List and icon views
+  with thumbnails, a details pane with previews, a status bar, cut, copy and
+  paste between folders and shared folders, drag and drop onto folders and
+  the tree, rename in place, box selection, Properties and Explorer's
+  keyboard shortcuts. Access to files and shared folders is unchanged; see
+  [docs/USER-GUIDE.md](docs/USER-GUIDE.md#file-station).
 - **VS Code comes back to the folder last open in it**, also when that folder
   was opened inside VS Code, after a reload, the next sign-in or on another
   device. A computer that slept for more than 3 hours reconnects too.
