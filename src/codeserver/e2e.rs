@@ -30,7 +30,11 @@ use crate::{
     state::AppState,
 };
 
-const PASSWORD: &str = "Test-Password-123!";
+/// The test accounts' password: made up for each run, never a fixed value.
+fn password() -> &'static str {
+    static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASSWORD.get_or_init(|| format!("Pw-{}-A1!", uuid::Uuid::new_v4().simple()))
+}
 
 struct Rig {
     state: AppState,
@@ -107,7 +111,7 @@ impl Rig {
         .unwrap();
         let state = AppState::new(cfg).await.unwrap();
         for (name, role) in [("boss", Role::Admin), ("alice", Role::User)] {
-            crate::users::create(&state.db, &state.config, name, PASSWORD, role, None, None)
+            crate::users::create(&state.db, &state.config, name, password(), role, None, None)
                 .await
                 .unwrap();
             std::fs::create_dir_all(state.storage.home_dir(name)).unwrap();
@@ -159,7 +163,7 @@ impl Rig {
             .uri("/api/auth/login")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({"username": username, "password": PASSWORD}).to_string(),
+                json!({"username": username, "password": password()}).to_string(),
             ))
             .unwrap();
         let response = api::router(self.state.clone())
