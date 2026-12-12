@@ -1,0 +1,81 @@
+id = "paperless-ngx"
+name = "Paperless-ngx"
+category = "Productivity"
+summary = "Scan, index and search all your paper documents."
+description = "Paperless-ngx turns scanned documents into a searchable archive. It reads the text with OCR, tags documents automatically and keeps the originals."
+website = "https://docs.paperless-ngx.com"
+color = "#17541f"
+monogram = "Px"
+images = ["paperlessngx/paperless-ngx:3.6", "redis:8-alpine"]
+notes = [
+  "The first start prepares the database and can take a few minutes.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8010"
+
+[[fields]]
+key = "ADMIN_USER"
+label = "Admin user name"
+kind = "username"
+default = "admin"
+
+[[fields]]
+key = "ADMIN_PASSWORD"
+label = "Admin password"
+kind = "password"
+help = "You sign in to Paperless-ngx with this. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[[fields]]
+key = "TIME_ZONE"
+label = "Time zone"
+kind = "timezone"
+prefill = "timezone"
+default = "UTC"
+
+[[fields]]
+key = "SECRET_KEY"
+label = "Session signing key"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  broker:
+    image: redis:8-alpine
+    restart: unless-stopped
+    volumes:
+      - redis:/data
+  webserver:
+    image: paperlessngx/paperless-ngx:3.6
+    restart: unless-stopped
+    depends_on:
+      - broker
+    ports:
+      - "${HTTP_PORT}:8000"
+    environment:
+      PAPERLESS_REDIS: redis://broker:6379
+      PAPERLESS_BIND_ADDR: 0.0.0.0
+      PAPERLESS_SECRET_KEY: ${SECRET_KEY}
+      PAPERLESS_ADMIN_USER: ${ADMIN_USER}
+      PAPERLESS_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      PAPERLESS_TIME_ZONE: ${TIME_ZONE}
+    volumes:
+      - data:/usr/src/paperless/data
+      - media:/usr/src/paperless/media
+      - consume:/usr/src/paperless/consume
+      - export:/usr/src/paperless/export
+volumes:
+  redis: {}
+  data: {}
+  media: {}
+  consume: {}
+  export: {}
+'''

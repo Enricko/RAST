@@ -11,6 +11,17 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Docker app catalog: install apps in one step.** Docker has a new App
+  catalog page with Nextcloud, Jellyfin, WordPress, Gitea, Uptime Kuma,
+  Syncthing, Navidrome, Paperless-ngx, Grafana and Stirling PDF. Each card
+  opens a short form (a free port is already picked, an admin password is
+  suggested and can be copied); Install downloads the images with their own
+  progress, generates database passwords and signing keys, keeps them
+  encrypted, and starts the app as a normal RAST app. New endpoints
+  `GET /api/apps/catalog` and `POST /api/apps/catalog/{id}/install`.
+  Templates live in `src/docker/catalog/templates/` and pass the same Compose
+  sandbox checks as any other app.
+
 - **The taskbar works like Windows.** Drag taskbar buttons to change their
   order (or press and hold on a touch screen, or use Alt+Arrow keys); pinned
   apps keep the new order in your account. The taskbar can also sit on the

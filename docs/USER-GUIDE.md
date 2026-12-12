@@ -209,7 +209,12 @@ See [Terminal](TERMINAL.md) for the details.
   rests can take up to 30 seconds to show.
 - **Docker**: run Docker Compose stacks; start and stop them and read
   their logs. Docker work goes through RAST's own worker, separate from the web
-  server.
+  server. **App catalog** installs well-known apps in one step: pick
+  Nextcloud, Jellyfin, WordPress, Gitea, Uptime Kuma, Syncthing, Navidrome,
+  Paperless-ngx, Grafana or Stirling PDF, check the port and the admin
+  password RAST suggests, and press Install. RAST downloads the images,
+  creates the app's database passwords itself and starts it; the app then
+  shows under Containers like any other.
 - **Backup Center**: back up RAST's database and configuration, and
   optionally the server itself for a full rollback; schedules and how long
   backups stay. See [Operations](OPERATIONS.md#backup).

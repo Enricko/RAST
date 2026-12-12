@@ -33,6 +33,7 @@ import {
 } from "../../components/states";
 import { mountContainerPage, type ContainerPage } from "./container-page";
 import { openRunDialog } from "./run-dialog";
+import { openInstallDialog, renderCatalogGrid, type CatalogTemplate } from "./catalog";
 import {
   containerStateLabel,
   containerTone,
@@ -167,7 +168,7 @@ interface PermissionsCarrier {
 type DetailTab = "overview" | "logs" | "history";
 type AppAction = "start" | "stop" | "restart" | "redeploy";
 
-type EngineView = "containers" | "images" | "volumes";
+type EngineView = "containers" | "catalog" | "images" | "volumes";
 
 const TAIL_OPTIONS = [200, 500, 1000];
 
@@ -230,6 +231,10 @@ class ApplicationsApp {
   private volumes: EngineVolume[] = [];
   private volumesLoaded = false;
   private volumesError: unknown = null;
+  private catalog: CatalogTemplate[] = [];
+  private catalogLoaded = false;
+  private catalogError: unknown = null;
+  private catalogCategory = "";
   private disposed = false;
 
   constructor(ctx: AppContext) {
@@ -508,7 +513,7 @@ class ApplicationsApp {
     // A reopened window (reload, another device) shows the list or the
     // container page it showed.
     const saved = (this.ctx.params ?? {}) as { view?: unknown; container?: unknown };
-    if (saved.view === "images" || saved.view === "volumes") this.view = saved.view;
+    if (saved.view === "images" || saved.view === "volumes" || saved.view === "catalog") this.view = saved.view;
     // Dialogs that were open (a reload, another device) open again.
     this.ctx.onDialog("image-pull", () => this.openPullDialog());
     // Confirmations open again only for what is still there (fresh lists).
@@ -555,6 +560,14 @@ class ApplicationsApp {
         });
       });
     });
+    this.ctx.onDialog("catalog-install", (params) => {
+      const id = wanted(params).id;
+      if (typeof id !== "string") return;
+      void Promise.all([this.loadCatalog(), this.loadContainers()]).then(() => {
+        const template = this.catalog.find((t) => t.id === id);
+        if (template && this.canChange()) this.openCatalogInstall(template);
+      });
+    });
     this.ctx.onDialog("app-deploy", (params) => {
       const rows = ((params ?? {}) as { envRows?: unknown }).envRows;
       void this.openDeployDialog(typeof rows === "number" ? rows : 0);
@@ -574,7 +587,8 @@ class ApplicationsApp {
     this.ctx.onPlace((params) => {
       if (this.disposed || this.denied) return;
       const place = (params ?? {}) as { view?: unknown; container?: unknown };
-      const view = place.view === "images" || place.view === "volumes" || place.view === "containers" ? place.view : null;
+      const view =
+        place.view === "images" || place.view === "volumes" || place.view === "containers" || place.view === "catalog" ? place.view : null;
       if (view && view !== this.view) this.switchView(view);
       if (typeof place.container === "string" && place.container) {
         if (place.container !== this.pageContainer) this.openPage(place.container);
@@ -622,6 +636,7 @@ class ApplicationsApp {
     const loads: Array<Promise<void>> = [this.loadContainers()];
     if (this.view === "images" || this.imagesLoaded) loads.push(this.loadImages());
     if (this.view === "volumes" || this.volumesLoaded) loads.push(this.loadVolumes());
+    if (this.view === "catalog" && !this.catalogLoaded) loads.push(this.loadCatalog());
     await Promise.all(loads);
   }
 
@@ -727,6 +742,26 @@ class ApplicationsApp {
       if (!this.disposed) {
         this.renderSidebar();
         if (this.view === "volumes") this.renderView();
+      }
+    }
+  }
+
+  /** The catalog is part of the binary, so it is read once per window. */
+  private async loadCatalog(): Promise<void> {
+    if (this.denied || !this.engineAccess() || this.catalogLoaded) return;
+    try {
+      const payload = await this.ctx.api.get<{ items?: CatalogTemplate[] }>("/api/apps/catalog");
+      if (this.disposed) return;
+      this.catalog = listOf<CatalogTemplate>(payload);
+      this.catalogError = null;
+      this.catalogLoaded = true;
+    } catch (error) {
+      if (isAbortError(error) || this.disposed) return;
+      this.catalogError = error;
+    } finally {
+      if (!this.disposed) {
+        this.renderSidebar();
+        if (this.view === "catalog") this.renderView();
       }
     }
   }
@@ -856,6 +891,7 @@ class ApplicationsApp {
     ];
     if (this.engineAccess()) {
       views.push(
+        { id: "catalog", label: "App catalog", icon: "apps", count: "", title: "Install apps like Nextcloud or Jellyfin in one step" },
         { id: "images", label: "Images", icon: "layers", count: this.imagesLoaded ? String(this.images.length) : "", title: "Images on this server" },
         { id: "volumes", label: "Volumes", icon: "database", count: this.volumesLoaded ? String(this.volumes.length) : "", title: "Volumes on this server" },
       );
@@ -889,6 +925,7 @@ class ApplicationsApp {
     this.render();
     if (view === "images" && !this.imagesLoaded) void this.loadImages();
     if (view === "volumes" && !this.volumesLoaded) void this.loadVolumes();
+    if (view === "catalog" && !this.catalogLoaded) void this.loadCatalog();
     if (view === "containers") void this.loadStats();
     this.main.scrollTop = 0;
   }
@@ -899,6 +936,7 @@ class ApplicationsApp {
     clear(this.viewHost);
     if (this.view === "images") this.renderImages();
     else if (this.view === "volumes") this.renderVolumes();
+    else if (this.view === "catalog") this.renderCatalog();
     else this.renderContainersView();
     this.main.scrollTop = scrollTop;
   }
@@ -973,9 +1011,18 @@ class ApplicationsApp {
     }
     const shown = filterGroups(groups, this.query, this.runningOnly);
     if (groups.length === 0) {
-      const deploy = h("button", { class: "btn btn-primary", type: "button", disabled: !this.canChange() }, "Deploy an app");
+      const deploy = h("button", { class: "btn btn-subtle", type: "button", disabled: !this.canChange() }, "Paste a Compose file");
       deploy.addEventListener("click", () => void this.openDeployDialog());
-      this.viewHost.append(emptyBlock("No containers yet", "Deploy a Compose app, or run one from an image.", this.readOnly ? undefined : deploy));
+      const browse = h("button", { class: "btn btn-primary", type: "button" }, iconSvg("apps", 14), h("span", {}, "Browse the app catalog"));
+      browse.addEventListener("click", () => this.switchView("catalog"));
+      const actions = h("div", { class: "dk-empty-actions" }, engine ? browse : null, deploy);
+      this.viewHost.append(
+        emptyBlock(
+          "No containers yet",
+          engine ? "Install an app like Nextcloud or Jellyfin from the catalog, deploy a Compose file, or run one from an image." : "Deploy a Compose app, or run one from an image.",
+          this.readOnly ? undefined : actions,
+        ),
+      );
       return;
     }
     if (shown.length === 0) {
@@ -1301,6 +1348,59 @@ class ApplicationsApp {
   }
 
   // ---------------------------------------------------------------- images
+
+  // --------------------------------------------------------------- catalog
+
+  private renderCatalog(): void {
+    this.viewHost.append(
+      this.viewHeader(
+        "App catalog",
+        [h("span", { class: "muted small" }, "Popular self-hosted apps, ready to install. Each one runs as a RAST app you can start, stop, redeploy and back up.")],
+      ),
+    );
+    if (this.catalogError && !this.catalogLoaded) {
+      const host = h("div", { class: "dk-body" });
+      renderLoadFailure(host, this.catalogError, { title: "Could not load the app catalog", retry: () => void this.loadCatalog() });
+      this.viewHost.append(host);
+      return;
+    }
+    if (!this.catalogLoaded) {
+      this.viewHost.append(h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading the catalog…"));
+      return;
+    }
+    this.viewHost.append(
+      renderCatalogGrid({
+        templates: this.catalog,
+        containers: this.containers,
+        query: this.query,
+        category: this.catalogCategory,
+        canInstall: this.canChange(),
+        onCategory: (category) => {
+          this.catalogCategory = category;
+          this.renderView();
+        },
+        onInstall: (template) => this.openCatalogInstall(template),
+      }),
+    );
+  }
+
+  private openCatalogInstall(template: CatalogTemplate): void {
+    if (!this.canChange()) {
+      this.ctx.toast.warning(this.readOnly ? "You have read-only access to Docker." : "Installing is unavailable: Docker worker is not ready.");
+      return;
+    }
+    openInstallDialog({
+      ctx: this.ctx,
+      lc: this.lc,
+      template,
+      containers: this.containers,
+      onInstalled: () => {
+        void Promise.all([this.loadApps(), this.loadContainers()]).then(() => {
+          if (this.view === "catalog") this.renderView();
+        });
+      },
+    });
+  }
 
   private renderImages(): void {
     const used = this.images.filter((i) => i.inUse).length;

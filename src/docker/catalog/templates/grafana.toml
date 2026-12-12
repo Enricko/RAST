@@ -1,0 +1,49 @@
+id = "grafana"
+name = "Grafana"
+category = "Monitoring"
+summary = "Dashboards and charts for your metrics and logs."
+description = "Grafana draws dashboards from Prometheus, InfluxDB, Loki, SQL databases and many other data sources, with alerts when a value crosses a limit."
+website = "https://grafana.com/oss/grafana/"
+color = "#f46800"
+monogram = "Gf"
+images = ["grafana/grafana:13.4"]
+notes = []
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "3002"
+
+[[fields]]
+key = "ADMIN_USER"
+label = "Admin user name"
+kind = "username"
+default = "admin"
+
+[[fields]]
+key = "ADMIN_PASSWORD"
+label = "Admin password"
+kind = "password"
+help = "You sign in to Grafana with this. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[compose]
+text = '''
+services:
+  grafana:
+    image: grafana/grafana:13.4
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    volumes:
+      - data:/var/lib/grafana
+volumes:
+  data: {}
+'''
