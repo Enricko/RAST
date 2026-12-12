@@ -314,10 +314,11 @@ impl CodeLauncher {
         let _one_at_a_time = self.busy.lock().await;
         let container = self.program.container(owner);
         if self.program.kvm {
-            // The phone writes its disk back before it goes off.
+            // Android shuts down first: what its apps saved in the last
+            // seconds is lost otherwise.
             let _ = self
                 .sandbox
-                .docker(args(&["stop", "--time", "10", &container]), QUICK)
+                .docker(args(&["stop", "-t", "18", &container]), QUICK)
                 .await;
         }
         if let Ok(output) = self
