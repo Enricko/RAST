@@ -15,6 +15,7 @@ pub mod authoring;
 pub mod catalog;
 pub mod catalog_cli;
 pub mod components;
+pub mod docker_engine;
 pub mod github;
 pub mod host;
 pub mod install;

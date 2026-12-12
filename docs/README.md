@@ -17,6 +17,7 @@ Everything about RAST, by what you want to do. New here? Start with the
 | [Compatibility](COMPATIBILITY.md) | Supported Linux distributions, CPU architectures and glibc versions |
 | [Configuration](CONFIGURATION.md) | Every `rast.toml` setting and its `RAST_*` environment variable |
 | [Operations](OPERATIONS.md) | Services and logs, monitoring, backup and restore, updates, rollback, accounts and sessions |
+| [Automatic deployment](DEPLOY.md) | Deploy every merge to `main` to your server through a self-hosted GitHub runner |
 | [Mail](MAIL.md) | Mail on your own domain: receiving, sending, DNS records |
 | [Terminal](TERMINAL.md) | Root shells for administrators, sandboxed shells for others, the root helper |
 | [VS Code](VSCODE.md) | VS Code (code-server) from App Center: who can use it, its sandbox, updates, safety notes |

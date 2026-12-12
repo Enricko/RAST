@@ -11,6 +11,19 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **App Center installs Docker itself.** On a server without Docker, the
+  new Docker Engine server component (also on the Docker app's App Center
+  page, behind Install on the Docker app, and on the Docker app's
+  "not available" notice) adds Docker Engine with the Compose v2 plugin,
+  creates and starts `rast-worker.service` and turns `docker_enabled` on, so
+  the Docker app works without manual steps. It uses Ubuntu's `docker.io`
+  and `docker-compose-v2` where Ubuntu has them, and Docker's own signed
+  repository on Debian, Fedora and the RHEL family (openSUSE and Arch: their
+  own packages). Docker that is already installed is kept. Administrators
+  only, through the root terminal helper; the web server still never touches
+  the Docker socket. RAST restarts once afterwards when the Docker app was
+  off.
+
 - **Docker app catalog: install apps in one step.** Docker has a new App
   catalog page with Nextcloud, Jellyfin, WordPress, Gitea, Uptime Kuma,
   Syncthing, Navidrome, Paperless-ngx, Grafana and Stirling PDF. Each card
@@ -47,6 +60,17 @@ this file by `scripts/changelog-section.sh`.
   them from its window module (`widgets[name].mount(ctx, sdk)`);
   `addOnInstall` widgets appear on every desktop when the package is first
   installed. See docs/APP-PACKAGES.md.
+- **Automatic deployment of `main`.** A new **Deploy** workflow installs the
+  build that CI made for each merge to `main` on your own server, through a
+  self-hosted GitHub runner, after CI passes. A root-owned
+  `rast-deploy` command backs up the database first, swaps the binary,
+  restarts RAST, checks `/healthz` and puts the previous binary back when the
+  new one does not answer. Setup: [docs/DEPLOY.md](docs/DEPLOY.md).
+- **More checks in CI.** `cargo deny` (licence allow-list, crates.io only,
+  no wildcard versions; `deny.toml`), `npm audit`, actionlint for the
+  workflows, CodeQL for Rust, TypeScript and the workflows, dependency review
+  on pull requests, and weekly grouped Dependabot updates. The pipeline is
+  described in [docs/DEPLOY.md](docs/DEPLOY.md#the-pipeline).
 - **A more detailed Resource Monitor with a new layout.** A page list on the
   left (Overview, CPU, Memory, Storage, Network, Processes, Containers, GPUs,
   Health) replaces the single long page. The Overview shows CPU, memory and
