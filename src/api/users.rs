@@ -257,6 +257,9 @@ pub async fn update_user(
     if role == Some(Role::User) && id == admin.0.id {
         return Err(AppError::bad_request("you cannot demote your own account"));
     }
+    let role_before = users::find_by_id(&state.db, id)
+        .await?
+        .map(|record| record.role);
     let updated = users::update(
         &state.db,
         id,
@@ -278,6 +281,11 @@ pub async fn update_user(
     if !updated.active || updated.role != Role::Admin {
         // Studio projects run only for active administrators.
         crate::studio::end_projects_of(&state, id).await;
+    }
+    if !updated.active || role_before != Some(updated.role) {
+        // VS Code: off for a deactivated account; a new role changes how
+        // its workspace is made (network), so it starts afresh.
+        crate::codeserver::workspaces::stop_for(&state, id).await;
     }
     state.events.publish_admin(
         "user.changed",
@@ -323,6 +331,7 @@ pub async fn deactivate_user(
     crate::terminal::end_shells_of(id).await;
     crate::sandbox::end_shells_of(&state.config, id).await;
     crate::studio::end_projects_of(&state, id).await;
+    crate::codeserver::workspaces::stop_for(&state, id).await;
     state.events.publish_admin(
         "user.changed",
         serde_json::json!({"userId": id, "event": "deactivated"}),

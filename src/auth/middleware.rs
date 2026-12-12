@@ -134,7 +134,14 @@ pub async fn require_auth(
         req.extensions_mut().insert(scope.clone());
     }
 
-    if !SAFE_METHODS.contains(req.method()) {
+    if crate::codeserver::proxy::is_code_path(req.uri().path()) {
+        // The account's code-server (`crate::codeserver::proxy`): its pages
+        // carry no CSRF token, so changes and WebSockets must come from
+        // RAST's own page (`Origin`).
+        if !crate::codeserver::proxy::request_allowed(req.method(), req.headers(), &state.config) {
+            return Err(AppError::Forbidden("cross-origin request rejected"));
+        }
+    } else if !SAFE_METHODS.contains(req.method()) {
         if !csrf::verify(req.headers(), &state.secrets, &record.session_id) {
             return Err(AppError::Forbidden("invalid or missing CSRF token"));
         }

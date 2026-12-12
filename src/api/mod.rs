@@ -13,6 +13,7 @@ pub mod appearance;
 pub mod apps;
 pub mod auth;
 pub mod backup;
+pub mod code;
 pub mod desktop;
 pub mod desktop_requests;
 pub mod docker;
@@ -67,6 +68,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(apps::routes())
         .merge(docker::routes())
         .merge(terminal::routes())
+        .merge(code::routes())
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
@@ -83,6 +85,19 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         )))
         .merge(extra)
         .route("/api/events", get(events::stream))
+        // VS Code: the account's own code-server (`crate::codeserver`).
+        .route(
+            crate::codeserver::URL_PREFIX,
+            axum::routing::any(crate::codeserver::proxy::redirect),
+        )
+        .route(
+            "/code/",
+            axum::routing::any(crate::codeserver::proxy::serve),
+        )
+        .route(
+            "/code/{*rest}",
+            axum::routing::any(crate::codeserver::proxy::serve),
+        )
         // Package Center apps: their windows, and their APIs (any
         // `/api/<segment>` RAST does not answer itself).
         .route("/api/appfiles", get(crate::apphost::proxy::windows))

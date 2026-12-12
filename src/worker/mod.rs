@@ -46,6 +46,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod code;
 mod events;
 pub(crate) mod sandbox;
 mod terminal;
@@ -189,9 +190,20 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
             None
         }
     };
+    // VS Code workspaces (the code-server package), one container each.
+    let workspaces = match code::start(&cfg, &options) {
+        Ok(workspaces) => Some(tokio::spawn(workspaces.serve(stopped(rx.clone())))),
+        Err(error) => {
+            tracing::warn!(error = %error, "VS Code workspaces are unavailable");
+            None
+        }
+    };
     let served = serve(Arc::unwrap_or_clone(options), stopped(rx.clone())).await;
     if let Some(shells) = shells {
         let _ = shells.await;
+    }
+    if let Some(workspaces) = workspaces {
+        let _ = workspaces.await;
     }
     served.map_err(|e| -> Box<dyn std::error::Error> {
         format!("docker worker failed: {e}").into()

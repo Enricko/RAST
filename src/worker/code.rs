@@ -1,0 +1,709 @@
+//! VS Code workspaces, the worker's side (see [`crate::codeserver`] for the
+//! design): one container per account running the installed code-server
+//! package, made like the account's Terminal sandbox
+//! ([`super::sandbox`]) and from the same image.
+//!
+//! The web server asks over [`crate::codeserver::control_socket`], one JSON
+//! line per connection ([`crate::codeserver::Request`]). Nothing it sends
+//! becomes a path or a Docker argument unchecked: the account name and the
+//! package version are validated, the home folder is checked as for
+//! Terminal, the package folder is `<packages>/runtimes/code-server/<version>`
+//! and must be a real folder with code-server in it, and every other argument
+//! is fixed.
+
+use std::{
+    ffi::OsString,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+use super::{
+    apply_socket_permissions, prepare_socket_path,
+    sandbox::{args, Home, SandboxLauncher},
+    stderr_summary, WorkerOptions,
+};
+use crate::{
+    codeserver::{
+        control_socket, valid_version, workspace_dir, Request, CONTAINER_PREFIX, CPUS, LABEL,
+        LABEL_SPEC, LABEL_USER, LABEL_VERSION, MAX_RUNNING, MEMORY_MB, PACKAGE_ID, PACKAGE_MOUNT,
+        PIDS, PROGRAM, SOCKET_MOUNT, SOCKET_NAME, TMP_MB,
+    },
+    config::Config,
+    sandbox::valid_name,
+    terminal::helper::Refusal,
+};
+
+const QUICK: Duration = Duration::from_secs(30);
+const RUN: Duration = Duration::from_secs(60);
+/// How long code-server gets to open its socket after the container starts.
+const READY: Duration = Duration::from_secs(25);
+
+pub(super) struct CodeLauncher {
+    sandbox: Arc<SandboxLauncher>,
+    /// `<run dir>/code`: one folder per account (passwd, group, `sock/`).
+    run_dir: PathBuf,
+    /// One start or stop at a time.
+    busy: tokio::sync::Mutex<()>,
+}
+
+impl CodeLauncher {
+    fn new(sandbox: Arc<SandboxLauncher>, worker_socket: &Path) -> Self {
+        Self {
+            sandbox,
+            run_dir: workspace_dir(worker_socket, 0)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/run/rast/code")),
+            busy: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn dir(&self, owner: i64) -> PathBuf {
+        self.run_dir.join(owner.to_string())
+    }
+
+    /// The installed package's version folder: real, with code-server in it.
+    fn package(&self, version: &str) -> Result<PathBuf, Refusal> {
+        if !valid_version(version) {
+            return Err(Refusal::new("invalid", "not a code-server version"));
+        }
+        let dir = self
+            .sandbox
+            .packages_dir
+            .join("runtimes")
+            .join(PACKAGE_ID)
+            .join(version);
+        let missing = || {
+            Refusal::new(
+                "unavailable",
+                format!("VS Code {version} is not installed; install or update it in App Center"),
+            )
+        };
+        let meta = std::fs::symlink_metadata(&dir).map_err(|_| missing())?;
+        if !meta.file_type().is_dir() || dir.to_string_lossy().contains(',') {
+            return Err(missing());
+        }
+        let program = std::fs::metadata(dir.join(PROGRAM)).map_err(|_| missing())?;
+        if !program.is_file() {
+            return Err(missing());
+        }
+        Ok(dir)
+    }
+
+    /// passwd and group files, and the socket folder the account's
+    /// code-server opens its socket in (its group may write there).
+    fn prepare_dir(&self, owner: i64, home: &Home) -> Result<PathBuf, Refusal> {
+        let dir = self.dir(owner);
+        let sock = dir.join("sock");
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&sock)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+            let (name, uid, gid) = (&home.name, home.uid, home.gid);
+            let passwd = format!(
+                "root:x:0:0:root:/root:/usr/sbin/nologin\n\
+                 nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
+                 {name}:x:{uid}:{gid}:{name}:/home/{name}:/bin/bash\n"
+            );
+            let mut group = "root:x:0:\nnogroup:x:65534:\n".to_string();
+            if gid != 65534 {
+                group.push_str(&format!("{name}:x:{gid}:\n"));
+            }
+            for (file, text) in [("passwd", passwd), ("group", group)] {
+                let path = dir.join(file);
+                std::fs::write(&path, text)?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+            }
+            // The worker's group is the web server's (`rast`), as is the
+            // account's: the account's code-server writes its socket here,
+            // the web server connects to it, nobody else gets in.
+            let _ = std::os::unix::fs::chown(&dir, None, Some(home.gid));
+            let _ = std::os::unix::fs::chown(&sock, None, Some(home.gid));
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o770))?;
+            Ok(())
+        };
+        write().map_err(|e| {
+            Refusal::new(
+                "unavailable",
+                format!("cannot prepare the VS Code container: {e}"),
+            )
+        })?;
+        Ok(dir)
+    }
+
+    async fn running(&self) -> Vec<(i64, bool, String)> {
+        let filter = format!("label={LABEL}=1");
+        let format = format!(
+            "{{{{.Label \"{LABEL_USER}\"}}}} {{{{.State}}}} {{{{.Label \"{LABEL_VERSION}\"}}}}"
+        );
+        match self
+            .sandbox
+            .docker(
+                args(&["ps", "-a", "--filter", &filter, "--format", &format]),
+                QUICK,
+            )
+            .await
+        {
+            Ok(output) if output.success => output
+                .stdout
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let owner = parts.next()?.parse().ok()?;
+                    let state = parts.next()?;
+                    let version = parts.next().unwrap_or_default().to_string();
+                    Some((owner, state == "running", version))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    async fn start(
+        &self,
+        owner: i64,
+        name: &str,
+        version: &str,
+        network: bool,
+    ) -> Result<Value, Refusal> {
+        if !valid_name(name) {
+            return Err(Refusal::new(
+                "invalid",
+                "VS Code cannot be used with this account name",
+            ));
+        }
+        let package = self.package(version)?;
+        if !self.sandbox.image_present().await {
+            if !self.sandbox.building() {
+                self.sandbox.start_build();
+            }
+            return Err(Refusal::new(
+                "preparing",
+                "VS Code is still being set up on this server; try again in a few minutes",
+            ));
+        }
+        let home = self.sandbox.home(name)?;
+        let _one_at_a_time = self.busy.lock().await;
+
+        let container = format!("{CONTAINER_PREFIX}{owner}");
+        let runtimes = self.sandbox.runtimes();
+        let mut spec = Sha256::new();
+        for part in [
+            self.sandbox.image.clone(),
+            home.path.display().to_string(),
+            format!("{}:{}:{}", home.name, home.uid, home.gid),
+            package.display().to_string(),
+            format!("{MEMORY_MB}/{CPUS}/{PIDS}/{TMP_MB}/network={network}"),
+            format!("{runtimes:?}"),
+        ] {
+            spec.update(part.as_bytes());
+            spec.update([0]);
+        }
+        let spec = hex::encode(spec.finalize())[..16].to_string();
+        let dir = self.dir(owner);
+        let socket = dir.join("sock").join(SOCKET_NAME);
+
+        let state = self
+            .sandbox
+            .docker(
+                args(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    &format!(
+                        "{{{{.State.Running}}}} {{{{index .Config.Labels \"{LABEL_SPEC}\"}}}}"
+                    ),
+                    &container,
+                ]),
+                QUICK,
+            )
+            .await;
+        let same =
+            matches!(&state, Ok(out) if out.success && out.stdout.trim() == format!("true {spec}"));
+        if same && socket.exists() {
+            return Ok(json!({"state": "running", "version": version}));
+        }
+        if !same {
+            let others = self
+                .running()
+                .await
+                .into_iter()
+                .filter(|(other, running, _)| *running && *other != owner)
+                .count();
+            if others >= MAX_RUNNING {
+                return Err(Refusal::new(
+                    "busy",
+                    format!(
+                        "{MAX_RUNNING} people already have VS Code open on this server; try again later"
+                    ),
+                ));
+            }
+            // Missing, stopped, or made differently (an update): start it
+            // afresh. The home folder (settings, extensions) is what stays.
+            let _ = self
+                .sandbox
+                .docker(args(&["rm", "-f", &container]), QUICK)
+                .await;
+            let dir = self.prepare_dir(owner, &home)?;
+            let _ = std::fs::remove_file(&socket);
+            let run = run_args(RunSpec {
+                container: &container,
+                owner,
+                spec: &spec,
+                version,
+                home: &home,
+                dir: &dir,
+                package: &package,
+                runtimes: runtimes
+                    .as_ref()
+                    .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
+                network,
+                image: &self.sandbox.image,
+            });
+            let output = self.sandbox.docker(run, RUN).await.map_err(|e| {
+                Refusal::new("unavailable", format!("could not start VS Code: {e}"))
+            })?;
+            if !output.success {
+                return Err(Refusal::new(
+                    "unavailable",
+                    format!("could not start VS Code: {}", stderr_summary(&output)),
+                ));
+            }
+            tracing::info!(user = owner, %container, version, network, "started a VS Code workspace");
+        }
+        // code-server opens its socket once it is ready.
+        let waited = tokio::time::Instant::now();
+        while !socket.exists() {
+            if waited.elapsed() >= READY {
+                let logs = self
+                    .sandbox
+                    .docker(args(&["logs", "--tail", "5", &container]), QUICK)
+                    .await
+                    .map(|out| stderr_summary(&out))
+                    .unwrap_or_default();
+                return Err(Refusal::new(
+                    "unavailable",
+                    format!("VS Code did not start: {logs}"),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(json!({"state": "running", "version": version, "created": true}))
+    }
+
+    async fn stop(&self, owner: i64) {
+        let _one_at_a_time = self.busy.lock().await;
+        let container = format!("{CONTAINER_PREFIX}{owner}");
+        if let Ok(output) = self
+            .sandbox
+            .docker(args(&["rm", "-f", &container]), QUICK)
+            .await
+        {
+            if output.success {
+                tracing::info!(user = owner, %container, "stopped a VS Code workspace");
+            }
+        }
+        let _ = std::fs::remove_dir_all(self.dir(owner));
+    }
+
+    async fn answer(&self, request: Request) -> Result<Value, Refusal> {
+        match request {
+            Request::Start {
+                owner,
+                name,
+                version,
+                network,
+            } => self.start(owner, &name, &version, network).await,
+            Request::Stop { owner } => {
+                self.stop(owner).await;
+                Ok(json!({}))
+            }
+            Request::List => {
+                let workspaces: Vec<Value> = self
+                    .running()
+                    .await
+                    .into_iter()
+                    .map(|(owner, running, version)| {
+                        let version = valid_version(&version).then_some(version);
+                        json!({"owner": owner, "running": running, "version": version})
+                    })
+                    .collect();
+                Ok(json!({"workspaces": workspaces}))
+            }
+            Request::Status => {
+                let (image, error) = self.sandbox.image_state().await;
+                Ok(json!({"image": image, "imageError": error}))
+            }
+        }
+    }
+}
+
+/// What makes one workspace container.
+struct RunSpec<'a> {
+    container: &'a str,
+    owner: i64,
+    spec: &'a str,
+    version: &'a str,
+    home: &'a Home,
+    /// The account's folder in the worker's run folder.
+    dir: &'a Path,
+    package: &'a Path,
+    runtimes: Option<(&'a Path, &'a Path)>,
+    network: bool,
+    image: &'a str,
+}
+
+/// `docker run …` for a workspace: the Terminal sandbox's confinement, the
+/// package read-only, code-server on a socket with its own sign-in off (RAST
+/// signs the account in, see `crate::codeserver::proxy`).
+fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
+    let mount = |source: &Path, target: &Path, readonly: bool| -> OsString {
+        let mut value = OsString::from("type=bind,source=");
+        value.push(source);
+        value.push(",target=");
+        value.push(target);
+        if readonly {
+            value.push(",readonly");
+        }
+        value
+    };
+    let home = spec.home;
+    let home_target = PathBuf::from(format!("/home/{}", home.name));
+    let mut run = args(&[
+        "run",
+        "--detach",
+        "--name",
+        spec.container,
+        "--label",
+        &format!("{LABEL}=1"),
+        "--label",
+        &format!("{LABEL_USER}={}", spec.owner),
+        "--label",
+        &format!("{LABEL_SPEC}={}", spec.spec),
+        "--label",
+        &format!("{LABEL_VERSION}={}", spec.version),
+        "--hostname",
+        "rast",
+        "--user",
+        &format!("{}:{}", home.uid, home.gid),
+        "--read-only",
+        "--tmpfs",
+        &format!("/tmp:rw,exec,nosuid,nodev,size={TMP_MB}m,mode=1777"),
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--network",
+        if spec.network { "bridge" } else { "none" },
+        "--memory",
+        &format!("{MEMORY_MB}m"),
+        "--memory-swap",
+        &format!("{MEMORY_MB}m"),
+        "--cpus",
+        CPUS,
+        "--pids-limit",
+        &PIDS.to_string(),
+        "--init",
+        "--restart",
+        "no",
+        "--log-driver",
+        "local",
+        "--log-opt",
+        "max-size=1m",
+        "--workdir",
+        &home_target.display().to_string(),
+        "-e",
+        &format!("HOME={}", home_target.display()),
+        "-e",
+        &format!("USER={}", home.name),
+        "-e",
+        &format!("LOGNAME={}", home.name),
+        "-e",
+        &format!("RAST_USER={}", home.name),
+        "-e",
+        "SHELL=/bin/bash",
+        "-e",
+        "LANG=C.UTF-8",
+    ]);
+    let mut mounts = vec![
+        mount(&home.path, &home_target, false),
+        mount(&spec.dir.join("passwd"), Path::new("/etc/passwd"), true),
+        mount(&spec.dir.join("group"), Path::new("/etc/group"), true),
+        mount(spec.package, Path::new(PACKAGE_MOUNT), true),
+        mount(&spec.dir.join("sock"), Path::new(SOCKET_MOUNT), false),
+    ];
+    if let Some((bin, runtimes)) = spec.runtimes {
+        mounts.push(mount(bin, bin, true));
+        mounts.push(mount(runtimes, runtimes, true));
+        let mut env = OsString::from("RAST_PACKAGES_BIN=");
+        env.push(bin);
+        run.push("-e".into());
+        run.push(env);
+        // VS Code's terminals and tasks are not login shells, so the image's
+        // profile script does not add the runtimes: put them first here.
+        if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
+            let mut path = OsString::from("PATH=");
+            path.push(bin);
+            path.push(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            run.push("-e".into());
+            run.push(path);
+        }
+    }
+    for value in mounts {
+        run.push("--mount".into());
+        run.push(value);
+    }
+    run.push(spec.image.into());
+    let program = Path::new(PACKAGE_MOUNT).join(PROGRAM);
+    run.push(program.into());
+    for arg in [
+        "--socket",
+        &format!("{SOCKET_MOUNT}/{SOCKET_NAME}"),
+        "--socket-mode",
+        "600",
+        "--auth",
+        "none",
+        "--disable-telemetry",
+        "--disable-update-check",
+        "--disable-getting-started-override",
+        &home_target.display().to_string(),
+    ] {
+        run.push(arg.into());
+    }
+    run
+}
+
+/// The worker's VS Code workspaces, ready to serve.
+pub(super) struct Workspaces {
+    launcher: Arc<CodeLauncher>,
+    listener: UnixListener,
+    socket: PathBuf,
+    allowed_uid: u32,
+}
+
+/// Bind the workspace socket next to the worker's.
+pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> std::io::Result<Workspaces> {
+    let socket = control_socket(&options.socket_path);
+    prepare_socket_path(&socket)?;
+    let listener = UnixListener::bind(&socket)?;
+    apply_socket_permissions(&socket)?;
+    let sandbox = Arc::new(SandboxLauncher::new(cfg, options.clone()));
+    let launcher = Arc::new(CodeLauncher::new(sandbox, &options.socket_path));
+    // SAFETY: geteuid never fails.
+    let allowed_uid = options
+        .allowed_peer_uid
+        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    tracing::info!(socket = %socket.display(), "VS Code workspaces listening");
+    Ok(Workspaces {
+        launcher,
+        listener,
+        socket,
+        allowed_uid,
+    })
+}
+
+impl Workspaces {
+    /// Serve until `shutdown`. Workspaces keep running; the web server
+    /// stops them when they are idle.
+    pub(super) async fn serve(self, shutdown: impl std::future::Future<Output = ()>) {
+        tokio::pin!(shutdown);
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = self.listener.accept() => accepted,
+            };
+            let Ok((stream, _)) = accepted else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == self.allowed_uid => {}
+                _ => {
+                    tracing::warn!("refused a VS Code request from another user");
+                    continue;
+                }
+            }
+            let launcher = self.launcher.clone();
+            tokio::spawn(async move { handle(launcher, stream).await });
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+async fn handle(launcher: Arc<CodeLauncher>, stream: UnixStream) {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read.take(64 * 1024));
+    let mut line = String::new();
+    let answer = match tokio::time::timeout(QUICK, reader.read_line(&mut line)).await {
+        Ok(Ok(_)) => match serde_json::from_str::<Request>(line.trim()) {
+            Ok(request) => launcher.answer(request).await,
+            Err(_) => Err(Refusal::new("invalid", "not a VS Code request")),
+        },
+        _ => Err(Refusal::new("invalid", "no request")),
+    };
+    let mut value = match answer {
+        Ok(Value::Object(mut map)) => {
+            map.insert("ok".into(), Value::Bool(true));
+            Value::Object(map)
+        }
+        Ok(_) => json!({"ok": true}),
+        Err(refusal) => json!({"ok": false, "code": refusal.code, "message": refusal.message}),
+    }
+    .to_string();
+    value.push('\n');
+    let _ = write.write_all(value.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launcher(dir: &Path) -> CodeLauncher {
+        let cfg = crate::storage::tests::test_config(dir);
+        std::fs::create_dir_all(cfg.homes_dir()).unwrap();
+        let mut options = WorkerOptions::from_config(&cfg);
+        options.socket_path = dir.join("run/worker.sock");
+        let options = Arc::new(options);
+        let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
+        CodeLauncher::new(sandbox, &options.socket_path)
+    }
+
+    #[test]
+    fn only_an_installed_package_folder_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = launcher(dir.path());
+        let versions = code.sandbox.packages_dir.join("runtimes").join(PACKAGE_ID);
+        let good = versions.join("4.96.4");
+        std::fs::create_dir_all(good.join("code-server/bin")).unwrap();
+        std::fs::write(good.join(PROGRAM), b"#!/bin/sh\n").unwrap();
+        assert_eq!(code.package("4.96.4").unwrap(), good);
+
+        // Not installed, no program, a symlink, a path: refused.
+        assert!(code.package("4.97.0").is_err());
+        std::fs::create_dir_all(versions.join("4.98.0")).unwrap();
+        assert!(code.package("4.98.0").is_err());
+        std::os::unix::fs::symlink(&good, versions.join("4.99.0")).unwrap();
+        assert!(code.package("4.99.0").is_err());
+        for bad in ["../code-editor/1.0.0", "", "4.96.4/..", "a,b"] {
+            assert!(code.package(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_container_is_confined_and_runs_code_server_on_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = launcher(dir.path());
+        assert!(code.dir(7).ends_with("run/code/7"));
+        let home = Home {
+            name: "alice".into(),
+            path: dir.path().join("homes/alice"),
+            uid: 993,
+            gid: 980,
+        };
+        let made = code.prepare_dir(7, &home).unwrap();
+        let passwd = std::fs::read_to_string(made.join("passwd")).unwrap();
+        assert!(passwd.contains("\nalice:x:993:980:alice:/home/alice:/bin/bash\n"));
+        let sock_mode = std::fs::metadata(made.join("sock"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(sock_mode & 0o777, 0o770);
+
+        let build = |network, runtimes| {
+            run_args(RunSpec {
+                container: "rast-code-7",
+                owner: 7,
+                spec: "abc",
+                version: "4.96.4",
+                home: &home,
+                dir: &made,
+                package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
+                runtimes,
+                network,
+                image: "rast-shell:123",
+            })
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        let run = build(false, None);
+        assert!(!run.iter().any(|a| a.starts_with("PATH=")));
+        let after = |flag: &str| {
+            run.iter()
+                .position(|a| a == flag)
+                .map(|i| run[i + 1].clone())
+                .unwrap()
+        };
+        assert_eq!(after("--network"), "none");
+        assert_eq!(after("--user"), "993:980");
+        assert_eq!(after("--cap-drop"), "ALL");
+        assert_eq!(after("--security-opt"), "no-new-privileges");
+        assert!(run.contains(&"--read-only".to_string()));
+        assert!(run.contains(&"rast.code.version=4.96.4".to_string()));
+        assert!(run.contains(
+            &"type=bind,source=/data/packages/runtimes/code-server/4.96.4,target=/opt/code-server,readonly"
+                .to_string()
+        ));
+        let image = run.iter().position(|a| a == "rast-shell:123").unwrap();
+        assert_eq!(
+            run[image + 1..],
+            [
+                "/opt/code-server/code-server/bin/code-server",
+                "--socket",
+                "/run/rast-code/code.sock",
+                "--socket-mode",
+                "600",
+                "--auth",
+                "none",
+                "--disable-telemetry",
+                "--disable-update-check",
+                "--disable-getting-started-override",
+                "/home/alice",
+            ]
+        );
+        // Administrators' workspaces reach the network (extensions).
+        let run = build(true, None);
+        let network = run.iter().position(|a| a == "--network").unwrap();
+        assert_eq!(run[network + 1], "bridge");
+        // App Center's runtimes come first on PATH (VS Code's terminals are
+        // not login shells).
+        let run = build(
+            false,
+            Some((
+                Path::new("/data/packages/bin"),
+                Path::new("/data/packages/runtimes"),
+            )),
+        );
+        assert!(run.contains(
+            &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                .to_string()
+        ));
+    }
+
+    #[tokio::test]
+    async fn requests_are_answered_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = Arc::new(launcher(dir.path()));
+        let (client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle(code, server));
+        let (read, mut write) = client.into_split();
+        write
+            .write_all(b"{\"do\":\"start\",\"owner\":1,\"name\":\"Bad Name\",\"version\":\"1\",\"network\":false}\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        BufReader::new(read).read_line(&mut answer).await.unwrap();
+        task.await.unwrap();
+        let value: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "invalid");
+    }
+}

@@ -43,6 +43,11 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
         Some("backup")
     } else if path == "/api/terminal" || path.starts_with("/api/terminal/") {
         Some("terminal")
+    } else if path == "/api/code"
+        || path.starts_with("/api/code/")
+        || crate::codeserver::proxy::is_code_path(path)
+    {
+        Some(crate::codeserver::APP_ID)
     } else if path == "/api/studio" || path.starts_with("/api/studio/") {
         Some("studio")
     } else if path == "/api/ai" || path.starts_with("/api/ai/") {
@@ -127,5 +132,10 @@ mod tests {
         assert_eq!(app_for_path("/api/events"), None);
         assert_eq!(app_for_path("/api/access/me"), None);
         assert_eq!(app_for_path("/healthz"), None);
+        // VS Code: its API and the account's code-server.
+        assert_eq!(app_for_path("/api/code/start"), Some("vscode"));
+        assert_eq!(app_for_path("/code/"), Some("vscode"));
+        assert_eq!(app_for_path("/code/stable-1/static/a.js"), Some("vscode"));
+        assert_eq!(app_for_path("/codex"), None);
     }
 }

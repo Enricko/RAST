@@ -308,6 +308,19 @@ detaches — the shell keeps running. A new shell is audited as `terminal.open`
 (detail `root` or `sandbox`). A new sandbox shell is refused while the image
 is not built yet or the home folder is over its quota.
 
+## VS Code (app id `vscode`)
+
+The App Center package `code-server` ([VSCODE.md](VSCODE.md)). Administrators
+once it is installed; others only when granted the `vscode` app (`403`
+otherwise).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/code/status` | `{installed, version, network}` (`network`: whether the caller's code-server reaches the network: administrators) |
+| POST | `/api/code/start` | start the caller's code-server, or find it running → `{state:"running", version, url:"/code/?folder=/home/<name>", home:"/home/<name>"}`, or `{state:"preparing", message}` while the sandbox image is being built (try again). 409 when the package is not installed, the account name cannot be used, the home folder is over its quota or too many run on the server; 503 without Docker. A new one is audited as `code.start` |
+| POST | `/api/code/stop` | stop the caller's code-server → `{}` |
+| any | `/code/…` | the caller's own code-server (`/code` redirects to `/code/`). 404 page when the package is not installed, 503 when the caller's code-server is not running. Requests other than GET/HEAD/OPTIONS, and WebSockets, must come from RAST's own origin (403). `rast_*` cookies, `Authorization`, `Forwarded`, `X-Forwarded-*` and `X-RAST-*` are not passed on; `rast_*` `Set-Cookie`, `Clear-Site-Data` and `Service-Worker-Allowed` are not passed back; answers carry `X-Frame-Options: SAMEORIGIN`. WebSockets are checked every minute (session, account, role, grant) |
+
 ## Hardware (admin)
 
 The server's CPU, memory, GPUs, accelerators, V4L2 devices and disks, and the

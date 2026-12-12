@@ -1,0 +1,501 @@
+//! `/code/…`: the signed-in account's own code-server, over its socket.
+//!
+//! RAST's sign-in and app access layers have run (the route is protected and
+//! `/code` belongs to the `vscode` app, see `crate::access::middleware`).
+//! code-server's own sign-in is off, so RAST is the only door:
+//!
+//! * the request goes to the account's own workspace only
+//!   ([`super::workspace_socket`] by account id), and only when the process
+//!   on the other end is the home folder's owner;
+//! * code-server's pages are not RAST's API, so they carry no CSRF token:
+//!   anything that is not a plain read, and every WebSocket, must come from
+//!   RAST's own page (`Origin`, checked in `require_auth` and here);
+//! * RAST's cookies never reach code-server, and code-server can set none of
+//!   them, clear site data, widen a service worker's scope, or be framed by
+//!   another site (`X-Frame-Options: SAMEORIGIN`).
+//!
+//! Requests and WebSockets pass through unchanged otherwise: code-server is
+//! served below `/code/` with the prefix removed, as it expects behind a
+//! reverse proxy.
+
+use std::os::unix::fs::MetadataExt;
+
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    response::{IntoResponse, Redirect, Response},
+};
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+
+use super::{workspace_socket, workspaces::installed_version, URL_PREFIX};
+use crate::{api::terminal::same_origin, auth::AuthUser, state::AppState};
+
+/// Headers that belong to one connection, never passed on (`host` is kept:
+/// code-server checks a WebSocket's `Origin` against it).
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Response headers code-server never sends to the browser through RAST.
+const DROPPED_FROM_CODE: &[&str] = &[
+    "clear-site-data",
+    "service-worker-allowed",
+    "x-frame-options",
+];
+
+/// RAST's own cookies (`rast_session`, `rast_session_id`, …).
+fn is_rast_cookie(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("rast_")
+}
+
+/// Whether `path` is served by the account's code-server.
+pub fn is_code_path(path: &str) -> bool {
+    path == URL_PREFIX || path.starts_with("/code/")
+}
+
+/// Whether the request asks for a WebSocket.
+fn is_websocket(headers: &HeaderMap) -> bool {
+    let has = |name: header::HeaderName, token: &str| {
+        headers.get_all(name).iter().any(|value| {
+            value.to_str().is_ok_and(|v| {
+                v.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        })
+    };
+    has(header::UPGRADE, "websocket") && has(header::CONNECTION, "upgrade")
+}
+
+/// Whether a request to `/code/…` comes from RAST's own page, as required for
+/// anything but a plain read (no CSRF token: these are code-server's
+/// requests). Browsers send `Origin` with every such request and WebSocket.
+pub fn request_allowed(method: &Method, headers: &HeaderMap, cfg: &crate::config::Config) -> bool {
+    let reads = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if reads && !is_websocket(headers) {
+        return true;
+    }
+    same_origin(headers, cfg)
+}
+
+/// `/code` → `/code/` (code-server's pages use relative addresses).
+pub async fn redirect(uri: Uri) -> Response {
+    let target = match uri.query() {
+        Some(query) => format!("{URL_PREFIX}/?{query}"),
+        None => format!("{URL_PREFIX}/"),
+    };
+    Redirect::permanent(&target).into_response()
+}
+
+/// `/code/{*rest}`, any method, WebSockets included.
+pub async fn serve(State(state): State<AppState>, user: AuthUser, request: Request) -> Response {
+    if installed_version(&state).is_none() {
+        return page(
+            StatusCode::NOT_FOUND,
+            "VS Code is not installed",
+            "Install VS Code (code-server) from App Center.",
+        );
+    }
+    if !request_allowed(request.method(), request.headers(), &state.config) {
+        return page(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request rejected",
+            "Open VS Code from the RAST desktop.",
+        );
+    }
+    let stream = match connect(&state, &user).await {
+        Ok(stream) => stream,
+        Err(()) => {
+            return page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "VS Code is not running",
+                "Open VS Code from the RAST desktop to start it.",
+            )
+        }
+    };
+    state.code.touch(user.id);
+    let result = if is_websocket(request.headers()) {
+        websocket(&state, &user, stream, request).await
+    } else {
+        http(stream, request).await
+    };
+    result.unwrap_or_else(|message| {
+        tracing::debug!(user = user.id, %message, "VS Code did not answer");
+        page(
+            StatusCode::BAD_GATEWAY,
+            "VS Code did not answer",
+            "Close the VS Code window and open it again.",
+        )
+    })
+}
+
+/// The account's code-server socket, when the process on the other end is
+/// the account's (the home folder's owner): nothing is written before then.
+async fn connect(state: &AppState, user: &AuthUser) -> Result<UnixStream, ()> {
+    let socket = workspace_socket(&state.config.worker_socket, user.id);
+    let home = state.storage.home_dir(&user.username);
+    let owner = std::fs::metadata(&home).map_err(|_| ())?.uid();
+    let stream = UnixStream::connect(&socket).await.map_err(|_| ())?;
+    match stream.peer_cred() {
+        Ok(peer) if peer.uid() == owner => Ok(stream),
+        _ => {
+            tracing::warn!(
+                user = user.id,
+                "the VS Code socket is not the account's; not used"
+            );
+            Err(())
+        }
+    }
+}
+
+/// `/code/x?y` → `/x?y`.
+fn target(uri: &Uri) -> String {
+    let path = uri.path();
+    let rest = path.strip_prefix(URL_PREFIX).unwrap_or(path);
+    let rest = if rest.is_empty() { "/" } else { rest };
+    match uri.query() {
+        Some(query) => format!("{rest}?{query}"),
+        None => rest.to_string(),
+    }
+}
+
+/// The request's headers as code-server gets them.
+fn to_code(from: &HeaderMap) -> HeaderMap {
+    let mut to = HeaderMap::new();
+    for (name, value) in from {
+        let lower = name.as_str();
+        if HOP_BY_HOP.contains(&lower)
+            || lower == "authorization"
+            || lower == "forwarded"
+            || lower.starts_with("x-forwarded-")
+            || lower.starts_with("x-rast-")
+        {
+            continue;
+        }
+        if lower == "cookie" {
+            let kept: Vec<&str> = value
+                .to_str()
+                .unwrap_or_default()
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| {
+                    !pair.is_empty()
+                        && !is_rast_cookie(pair.split_once('=').map_or(*pair, |(name, _)| name))
+                })
+                .collect();
+            if let Ok(value) = HeaderValue::from_str(&kept.join("; ")) {
+                if !kept.is_empty() {
+                    to.append(header::COOKIE, value);
+                }
+            }
+            continue;
+        }
+        to.append(name.clone(), value.clone());
+    }
+    to
+}
+
+/// code-server's response headers as the browser gets them.
+fn to_browser(from: &HeaderMap) -> HeaderMap {
+    let mut to = HeaderMap::new();
+    for (name, value) in from {
+        let lower = name.as_str();
+        if HOP_BY_HOP.contains(&lower) || DROPPED_FROM_CODE.contains(&lower) {
+            continue;
+        }
+        if lower == "set-cookie" {
+            let cookie = value.to_str().unwrap_or_default();
+            let name = cookie.split_once('=').map_or(cookie, |(name, _)| name);
+            if is_rast_cookie(name) {
+                continue;
+            }
+        }
+        to.append(name.clone(), value.clone());
+    }
+    to.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    to
+}
+
+async fn http(stream: UnixStream, request: Request) -> Result<Response, String> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let (parts, body) = request.into_parts();
+    let mut outgoing = hyper::Request::builder()
+        .method(parts.method)
+        .uri(target(&parts.uri))
+        .body(body)
+        .map_err(|e| e.to_string())?;
+    *outgoing.headers_mut() = to_code(&parts.headers);
+    if !outgoing.headers().contains_key(header::HOST) {
+        outgoing
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("localhost"));
+    }
+    let incoming = sender
+        .send_request(outgoing)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (parts, body) = incoming.into_parts();
+    let mut response = Response::new(Body::new(body));
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = to_browser(&parts.headers);
+    Ok(response)
+}
+
+/// Pass a WebSocket through: the upgrade goes to code-server; once it
+/// answers 101, the browser's connection and code-server's are joined.
+async fn websocket(
+    state: &AppState,
+    user: &AuthUser,
+    stream: UnixStream,
+    mut request: Request,
+) -> Result<Response, String> {
+    let Some(from_browser) = request
+        .extensions_mut()
+        .remove::<hyper::upgrade::OnUpgrade>()
+    else {
+        return Err("the connection cannot be upgraded".into());
+    };
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+    let (parts, _) = request.into_parts();
+    let mut headers = to_code(&parts.headers);
+    // RAST has checked `Origin` against this server; code-server checks it
+    // against `Host`, which a reverse proxy in front of RAST may change.
+    if let Some(authority) = parts
+        .headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|origin| origin.split_once("://").map(|(_, authority)| authority))
+        .and_then(|authority| HeaderValue::from_str(authority).ok())
+    {
+        headers.insert(header::HOST, authority);
+    }
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    let mut outgoing = hyper::Request::builder()
+        .method(Method::GET)
+        .uri(target(&parts.uri))
+        .body(Body::empty())
+        .map_err(|e| e.to_string())?;
+    *outgoing.headers_mut() = headers;
+    let mut incoming = sender
+        .send_request(outgoing)
+        .await
+        .map_err(|e| e.to_string())?;
+    if incoming.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let (parts, body) = incoming.into_parts();
+        let mut response = Response::new(Body::new(body));
+        *response.status_mut() = parts.status;
+        *response.headers_mut() = to_browser(&parts.headers);
+        return Ok(response);
+    }
+    let from_code = hyper::upgrade::on(&mut incoming);
+    let guard = state.code.socket_opened(user.id);
+    let (state, user) = (state.clone(), user.clone());
+    tokio::spawn(async move {
+        let _in_use = guard;
+        let (Ok(browser), Ok(code)) = tokio::join!(from_browser, from_code) else {
+            return;
+        };
+        let (mut browser, mut code) = (TokioIo::new(browser), TokioIo::new(code));
+        // Signing out, a revoked session, a new role or a lost grant ends
+        // the connection (the window shows code-server's reconnect prompt,
+        // whose retry then meets RAST's sign-in).
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut browser, &mut code) => {}
+            _ = watch_session(&state, &user) => {
+                tracing::info!(user = user.id, "closing a VS Code connection: signed out or no access");
+            }
+        }
+    });
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let mut headers = to_browser(incoming.headers());
+    headers.remove("x-frame-options");
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    *response.headers_mut() = headers;
+    Ok(response)
+}
+
+/// How often an open connection's session is checked.
+const SESSION_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Returns once the account's session or access to VS Code has ended.
+async fn watch_session(state: &AppState, user: &AuthUser) {
+    let mut ticker = tokio::time::interval(SESSION_CHECK);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let row = sqlx::query_as::<_, (String,)>(
+            "SELECT u.role FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+               AND u.active = 1",
+        )
+        .bind(&user.session_id)
+        .bind(user.id)
+        .bind(crate::db::now_ms())
+        .fetch_optional(&state.db)
+        .await;
+        match row {
+            // A database error ends nothing.
+            Err(_) => continue,
+            Ok(None) => return,
+            Ok(Some((role,))) if role != user.role.as_str() => return,
+            Ok(Some(_)) => {}
+        }
+        if !super::workspaces::allowed(state, user.id).await {
+            return;
+        }
+    }
+}
+
+/// A small page for the VS Code window when code-server cannot answer.
+fn page(status: StatusCode, title: &str, text: &str) -> Response {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><title>{t}</title>\
+         <body style=\"font:14px system-ui,sans-serif;padding:2em;color:#444\">\
+         <h1 style=\"font-size:18px\">{t}</h1><p>{x}</p>",
+        t = escape(title),
+        x = escape(text)
+    );
+    let mut response = (status, html).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn paths_lose_the_prefix() {
+        assert!(is_code_path("/code"));
+        assert!(is_code_path("/code/stable-x/static/a.js"));
+        assert!(!is_code_path("/codex"));
+        assert!(!is_code_path("/api/code/start"));
+        let uri: Uri = "/code/?folder=/home/alice".parse().unwrap();
+        assert_eq!(target(&uri), "/?folder=/home/alice");
+        let uri: Uri = "/code/stable-1/static/out/a.js".parse().unwrap();
+        assert_eq!(target(&uri), "/stable-1/static/out/a.js");
+    }
+
+    #[test]
+    fn rasts_cookies_and_credentials_stay_with_rast() {
+        let to = to_code(&headers(&[
+            (
+                "cookie",
+                "rast_session=secret; theme=dark; RAST_session_id=x",
+            ),
+            ("authorization", "Basic abc"),
+            ("x-rast-user", "{}"),
+            ("x-forwarded-host", "evil.example"),
+            ("host", "nas.local:8080"),
+            ("connection", "keep-alive"),
+            ("accept", "text/html"),
+        ]));
+        assert_eq!(to.get("cookie").unwrap(), "theme=dark");
+        for gone in [
+            "authorization",
+            "x-rast-user",
+            "x-forwarded-host",
+            "connection",
+        ] {
+            assert!(!to.contains_key(gone), "{gone}");
+        }
+        assert_eq!(to.get("host").unwrap(), "nas.local:8080");
+        let only_rast = to_code(&headers(&[("cookie", "rast_session=secret")]));
+        assert!(!only_rast.contains_key("cookie"));
+    }
+
+    #[test]
+    fn code_server_cannot_touch_rasts_session_or_be_framed_elsewhere() {
+        let to = to_browser(&headers(&[
+            ("set-cookie", "rast_session=forged; Path=/"),
+            ("set-cookie", "vscode-tkn=ok; Path=/code/"),
+            ("clear-site-data", "\"cookies\""),
+            ("service-worker-allowed", "/"),
+            ("x-frame-options", "ALLOWALL"),
+            ("content-type", "text/html"),
+        ]));
+        let cookies: Vec<_> = to.get_all("set-cookie").iter().collect();
+        assert_eq!(cookies, ["vscode-tkn=ok; Path=/code/"]);
+        assert!(!to.contains_key("clear-site-data"));
+        assert!(!to.contains_key("service-worker-allowed"));
+        assert_eq!(to.get("x-frame-options").unwrap(), "SAMEORIGIN");
+        assert_eq!(to.get("content-type").unwrap(), "text/html");
+    }
+
+    #[test]
+    fn changes_and_websockets_come_from_rasts_page_only() {
+        let cfg = crate::storage::tests::test_config(std::path::Path::new("/tmp/x"));
+        let ws = [("upgrade", "websocket"), ("connection", "Upgrade")];
+        // Plain reads: anyone signed in (a page load has no Origin).
+        assert!(request_allowed(&Method::GET, &headers(&[]), &cfg));
+        // A WebSocket or a POST without Origin, or from another site: no.
+        assert!(!request_allowed(&Method::GET, &headers(&ws), &cfg));
+        assert!(!request_allowed(
+            &Method::POST,
+            &headers(&[("host", "nas:8080")]),
+            &cfg
+        ));
+        let mut other = ws.to_vec();
+        other.extend([("host", "nas:8080"), ("origin", "http://evil.example")]);
+        assert!(!request_allowed(&Method::GET, &headers(&other), &cfg));
+        // From this server's page: yes.
+        let mut same = ws.to_vec();
+        same.extend([("host", "nas:8080"), ("origin", "http://nas:8080")]);
+        assert!(request_allowed(&Method::GET, &headers(&same), &cfg));
+        assert!(request_allowed(
+            &Method::POST,
+            &headers(&[("host", "nas:8080"), ("origin", "http://nas:8080")]),
+            &cfg
+        ));
+    }
+}
