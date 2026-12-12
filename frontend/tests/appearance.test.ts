@@ -12,6 +12,7 @@ import {
   DEFAULT_APPEARANCE,
   StaleAppearanceError,
   appearancePatch,
+  applyAppearancePatch,
   hasAppearanceChanges,
   normalizeAppearance,
   normalizeDesktopIcons,
@@ -327,4 +328,27 @@ test("desktop icons: null is the default layout, saves send only the layout, res
   reset.resolve({ ...saved(), desktopIcons: null });
   assert.equal(await resetting, true);
   assert.equal(service.value.desktopIcons, null);
+});
+
+test("a waiting edit stays on top of a change saved elsewhere, and only it is saved next", () => {
+  const saved = normalizeAppearance(DEFAULT_APPEARANCE);
+  // The editor moved the overlay; the change is waiting to be saved.
+  const draft = normalizeAppearance({ ...saved, wallpaper: { ...saved.wallpaper, overlay: 40 } });
+  const pending = appearancePatch(saved, draft);
+  // Meanwhile the tray toggle saved dark mode and the taskbar menu moved the bar.
+  const newer = normalizeAppearance({ ...saved, theme: "dark", taskbarPosition: "left" });
+  const rebased = applyAppearancePatch(newer, pending);
+  assert.equal(rebased.theme, "dark");
+  assert.equal(rebased.taskbarPosition, "left");
+  assert.equal(rebased.wallpaper.overlay, 40);
+  // The automatic save sends the overlay alone: it never undoes the others.
+  assert.deepEqual(appearancePatch(newer, rebased), { wallpaper: { overlay: 40 } });
+});
+
+test("the taskbar edge is an editor setting saved on its own", () => {
+  const saved = normalizeAppearance(DEFAULT_APPEARANCE);
+  assert.equal(saved.taskbarPosition, "bottom");
+  const moved = normalizeAppearance({ ...saved, taskbarPosition: "top" });
+  assert.deepEqual(appearancePatch(saved, moved), { taskbarPosition: "top" });
+  assert.equal(normalizeAppearance({ ...saved, taskbarPosition: "middle" as never }).taskbarPosition, "bottom");
 });
