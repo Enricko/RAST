@@ -25,9 +25,7 @@ export interface SnapLayout {
 }
 
 /** Where a drag would snap a window. */
-export type SnapTarget =
-  | { kind: "maximize" }
-  | { kind: "slot"; rect: SnapRect; layout: string | null };
+export type SnapTarget = { kind: "maximize" } | { kind: "slot"; rect: SnapRect; layout: string | null };
 
 /** A window of a snap group and its slot. */
 export interface SnapMember {
@@ -55,8 +53,16 @@ export const SNAP_LAYOUTS: SnapLayout[] = [
     label: "Four quarters",
     slots: [r(0, 0, 0.5, 0.5), r(0.5, 0, 0.5, 0.5), r(0, 0.5, 0.5, 0.5), r(0.5, 0.5, 0.5, 0.5)],
   },
-  { id: "thirds", label: "Three columns", slots: [r(0, 0, THIRD, 1), r(THIRD, 0, THIRD, 1), r(2 * THIRD, 0, THIRD, 1)] },
-  { id: "wide-middle", label: "Wide middle column", slots: [r(0, 0, 0.25, 1), r(0.25, 0, 0.5, 1), r(0.75, 0, 0.25, 1)] },
+  {
+    id: "thirds",
+    label: "Three columns",
+    slots: [r(0, 0, THIRD, 1), r(THIRD, 0, THIRD, 1), r(2 * THIRD, 0, THIRD, 1)],
+  },
+  {
+    id: "wide-middle",
+    label: "Wide middle column",
+    slots: [r(0, 0, 0.25, 1), r(0.25, 0, 0.5, 1), r(0.75, 0, 0.25, 1)],
+  },
 ];
 
 /** Layouts for a desktop taller than it is wide (a portrait screen, a side taskbar on a narrow one). */
@@ -67,7 +73,11 @@ export const PORTRAIT_LAYOUTS: SnapLayout[] = [
     label: "Top and two bottom quarters",
     slots: [r(0, 0, 1, 0.5), r(0, 0.5, 0.5, 0.5), r(0.5, 0.5, 0.5, 0.5)],
   },
-  { id: "three-rows", label: "Three rows", slots: [r(0, 0, 1, THIRD), r(0, THIRD, 1, THIRD), r(0, 2 * THIRD, 1, THIRD)] },
+  {
+    id: "three-rows",
+    label: "Three rows",
+    slots: [r(0, 0, 1, THIRD), r(0, THIRD, 1, THIRD), r(0, 2 * THIRD, 1, THIRD)],
+  },
   SNAP_LAYOUTS[3] as SnapLayout,
 ];
 
@@ -122,7 +132,10 @@ export function fillsScreen(rects: SnapRect[]): boolean {
 }
 
 /** A slot in pixels of a desktop `bounds` big; neighbouring slots share their edge exactly. */
-export function slotPixels(slot: SnapRect, bounds: { w: number; h: number }): { x: number; y: number; w: number; h: number } {
+export function slotPixels(
+  slot: SnapRect,
+  bounds: { w: number; h: number },
+): { x: number; y: number; w: number; h: number } {
   const x = Math.round(slot.x * bounds.w);
   const y = Math.round(slot.y * bounds.h);
   const right = Math.round(Math.min(1, slot.x + slot.w) * bounds.w);
@@ -284,10 +297,34 @@ export function fillGap(members: SnapMember[], gap: SnapRect): SnapMember[] {
   const xSpan = (m: SnapRect): [number, number] => [m.x, m.x + m.w];
   const ySpan = (m: SnapRect): [number, number] => [m.y, m.y + m.h];
   // Neighbours on the left grow right, on the right grow left, and so on.
-  consider((m) => near(m.x + m.w, gap.x), ySpan, gap.y, gap.y + gap.h, (m) => ({ ...m, w: m.w + gap.w }));
-  consider((m) => near(m.x, gap.x + gap.w), ySpan, gap.y, gap.y + gap.h, (m) => ({ ...m, x: gap.x, w: m.w + gap.w }));
-  consider((m) => near(m.y + m.h, gap.y), xSpan, gap.x, gap.x + gap.w, (m) => ({ ...m, h: m.h + gap.h }));
-  consider((m) => near(m.y, gap.y + gap.h), xSpan, gap.x, gap.x + gap.w, (m) => ({ ...m, y: gap.y, h: m.h + gap.h }));
+  consider(
+    (m) => near(m.x + m.w, gap.x),
+    ySpan,
+    gap.y,
+    gap.y + gap.h,
+    (m) => ({ ...m, w: m.w + gap.w }),
+  );
+  consider(
+    (m) => near(m.x, gap.x + gap.w),
+    ySpan,
+    gap.y,
+    gap.y + gap.h,
+    (m) => ({ ...m, x: gap.x, w: m.w + gap.w }),
+  );
+  consider(
+    (m) => near(m.y + m.h, gap.y),
+    xSpan,
+    gap.x,
+    gap.x + gap.w,
+    (m) => ({ ...m, h: m.h + gap.h }),
+  );
+  consider(
+    (m) => near(m.y, gap.y + gap.h),
+    xSpan,
+    gap.x,
+    gap.x + gap.w,
+    (m) => ({ ...m, y: gap.y, h: m.h + gap.h }),
+  );
   if (options.length === 0) return members;
   const best = options.reduce((a, b) => (b.ids.size < a.ids.size ? b : a));
   return members.map((m) => (best.ids.has(m.id) ? { id: m.id, rect: best.grow(m.rect) } : m));

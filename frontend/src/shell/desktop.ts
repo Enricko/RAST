@@ -47,6 +47,7 @@ import { openDisplaySettings } from "./display-settings";
 import { openPersonalizeDialog } from "./personalize";
 import { dropIndex, moveTo, taskbarSlots } from "./taskbar-order";
 import { createDesktopIcons } from "./desktop-icons";
+import { createDesktopFiles, type DesktopFiles } from "./desktop-files";
 import { createWidgetLayer, type WidgetLayer } from "./widgets";
 import {
   MAX_SESSION_WINDOWS,
@@ -91,6 +92,14 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     h("div", { class: "wallpaper-overlay" }),
   );
   const iconLayer = h("div", { class: "desktop-icons", role: "listbox", ariaLabel: "Desktop applications" });
+  // The Desktop folder of the account's Home, over the same area as the app
+  // icons (shell/desktop-files.ts).
+  const fileLayer = h("div", {
+    class: "desktop-icons desktop-files",
+    role: "listbox",
+    ariaLabel: "Desktop files",
+  });
+  fileLayer.setAttribute("aria-multiselectable", "true");
   // Resource widgets sit above the icons and below windows; nothing else is
   // shown on an empty desktop (wallpaper, icons, taskbar and widgets only).
   const widgetLayer = h("div", { class: "widget-layer", role: "region", ariaLabel: "Desktop widgets" });
@@ -98,7 +107,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   const taskbar = h("div", { class: "taskbar", role: "toolbar", ariaLabel: "Taskbar" });
   const toast = new ToastCenter(desktop);
   const notifications = new NotificationService(deps.api, deps.events, toast, (appId, params) => openApp(appId, params));
-  desktop.append(wallpaperLayer, iconLayer, widgetLayer, windowsLayer, taskbar);
+  desktop.append(wallpaperLayer, iconLayer, fileLayer, widgetLayer, windowsLayer, taskbar);
   if (options.solo) desktop.classList.add("desktop-solo");
   deps.root.appendChild(desktop);
 
@@ -166,6 +175,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // desktop's free space (shell/desktop-space.ts): icons keep their cells and
   // widgets make room; neither is ever dropped on the other.
   let widgetLayerRef: WidgetLayer | null = null;
+  let desktopFilesRef: DesktopFiles | null = null;
   const desktopIcons = createDesktopIcons({
     layer: iconLayer,
     desktop,
@@ -176,7 +186,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     menuItems: iconContextItems,
     dropOnTaskbar: (appId) => pinApp(appId),
     widgetRects: () => widgetLayerRef?.rects() ?? [],
-    onLayout: () => widgetLayerRef?.arrange(),
+    onLayout: () => {
+      widgetLayerRef?.arrange();
+      desktopFilesRef?.relayout();
+    },
   });
   disposers.push(() => desktopIcons.dispose());
   const widgets = createWidgetLayer({
@@ -187,10 +200,27 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     toast,
     apps: () => visibleApps(),
     openApp: (appId, params) => openApp(appId, params),
-    iconRects: () => desktopIcons.occupiedRects(),
+    iconRects: () => [...desktopIcons.occupiedRects(), ...(desktopFilesRef?.occupiedRects() ?? [])],
   });
   widgetLayerRef = widgets;
   disposers.push(() => widgets.dispose());
+  // Files on the desktop take the cells the app icons and widgets leave free.
+  const desktopFiles = createDesktopFiles({
+    layer: fileLayer,
+    desktop,
+    api: deps.api,
+    store,
+    events: deps.events,
+    realtime: getRealtime(deps.events),
+    toast,
+    enabled: () => !options.solo && visibleApps().some((app) => app.id === "files"),
+    apps: () => visibleApps(),
+    openApp: (appId, params) => openApp(appId, params),
+    blockedRects: () => [...desktopIcons.occupiedRects(), ...widgets.rects()],
+    onLayout: () => widgets.arrange(),
+  });
+  desktopFilesRef = desktopFiles;
+  disposers.push(() => desktopFiles.dispose());
   /** Show the pins being saved, else the account's saved pins. */
   function showSavedPins(): void {
     if (!appearance.isKnown) return;
@@ -216,6 +246,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         widgets.showSaved();
         showSavedPins();
         desktopIcons.refresh();
+        desktopFiles.relayout();
       }
       // An open editor owns the document while it previews a draft.
       if (isAppearancePreviewActive()) return;
@@ -925,7 +956,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     const target = event.target as HTMLElement;
     if (target.closest(".window, .taskbar, .menu-panel, .desktop-icon, .toast, .context-menu, .modal-backdrop")) return;
     event.preventDefault();
+    const fileItems = desktopFiles.menuItems(event.clientX, event.clientY);
     const items: ContextMenuEntry[] = [
+      ...fileItems,
+      ...(fileItems.length > 0 ? (["separator"] as ContextMenuEntry[]) : []),
       { label: "Applications", icon: "apps", onClick: () => openApp("launcher") },
       { label: "Reset icon layout", icon: "grid", onClick: () => desktopIcons.reset(), disabled: !desktopIcons.isCustomized() },
       "separator",
@@ -2099,6 +2133,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     accessSignature = signature;
     closePanel();
     desktopIcons.refresh();
+    desktopFiles.reload();
     for (const win of wm.list()) {
       if (isAppAllowed(win.appId, store.get().permissions, store.isAdmin())) continue;
       const app = findApp(win.appId);

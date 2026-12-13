@@ -73,6 +73,24 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Snap layouts like Windows.** Drag a window to the left or right edge for
+  half the screen, into a corner for a quarter, or to the top to maximize; a
+  bar of layouts drops down near the top middle, and hovering a window's
+  maximize button shows the same layouts (halves, thirds, quarters and more;
+  rows on a portrait screen). After a window snaps, Snap Assist offers your
+  other windows for the free places. Windows snapped together fill the whole
+  screen: dragging the line between two of them resizes both, and when one
+  is closed, maximized or dragged away, its neighbours grow over its place.
+  Snapped windows stay snapped after a reload and on other devices (the
+  desktop session gains the `snapped` state and a `snap` slot).
+- **A Desktop folder in Home.** The desktop shows the files and folders of
+  `/Desktop` in your Home (made for you the first time). Drag files between
+  File Station and the desktop, onto a folder on the desktop, or around the
+  desktop to arrange them; drop files from your computer to upload them.
+  Double-click opens a folder in File Station and a file with its app or a
+  preview; right-click has New folder, Paste, Upload files, Cut, Copy,
+  Rename and Delete. App shortcuts stay as they were, and file icons take
+  the cells around them. Where each file sits is remembered per browser.
 - **Choose VS Code's memory and processor cores** in Control Panel → Settings →
   VS Code, for administrators and for other users, or no limit. More applies to a running VS
   Code at once, and its terminals and builds go on; less memory applies the

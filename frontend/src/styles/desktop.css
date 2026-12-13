@@ -207,3 +207,61 @@
     transition: none;
   }
 }
+
+/* ---------------------------------------------------------- desktop files */
+
+/* Files of the Desktop folder (shell/desktop-files.ts): same cells as the app
+   icons, with File Station's file-type pictures in place of an app tile. */
+.desktop-file-glyph {
+  width: 46px;
+  height: 46px;
+  display: grid;
+  place-items: center;
+  filter: drop-shadow(0 2px 4px rgba(12, 18, 26, 0.35));
+  transition: transform 120ms ease;
+}
+
+.desktop-file-glyph .fx-type-icon {
+  width: 44px;
+  height: 44px;
+}
+
+.desktop-icon.desktop-file:hover .desktop-file-glyph {
+  transform: translateY(-1px);
+}
+
+.desktop-icon.desktop-file.is-drag-source {
+  opacity: 0.45;
+}
+
+/* A folder on the desktop that a drop would go into. */
+.desktop-icon.desktop-file.is-drop-target {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 80%, #fff);
+}
+
+.desktop-icon.desktop-file.is-renaming {
+  z-index: 2;
+  cursor: default;
+}
+
+.desktop-file-rename {
+  width: 100%;
+  max-width: 120px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--surface-solid);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  text-align: center;
+}
+
+/* Uploads dropped on the desktop: the tray sits above the taskbar. */
+.desktop-upload-tray {
+  right: calc(var(--desk-right, 0px) + 12px);
+  bottom: calc(var(--desk-bottom, var(--taskbar-total, var(--taskbar-h))) + 12px);
+  width: min(360px, calc(100% - 24px));
+  max-height: 40%;
+}

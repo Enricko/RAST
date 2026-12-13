@@ -40,6 +40,24 @@ settings that are yours. Server owners set RAST up with
   page or sign in from another browser and your windows come back, with
   their files, scroll position and typed text. Two tabs of the same account
   stay in step live.
+- **Snapping** works as on Windows: drag a window's title bar to the left
+  or right edge for half the screen, into a corner for a quarter, or to the
+  top to maximize. Drag it near the top middle and a bar of layouts drops
+  down: let go over a place in a layout. Hovering the maximize button (or
+  pressing the Down arrow on it) shows the same layouts. Once a window
+  snaps, Snap Assist shows your other windows in the free places: click one
+  to put it there, or press Escape. Windows snapped together fill the
+  screen; drag the line between two of them to resize both. Drag a snapped
+  window away and it gets its old size back.
+- **Desktop files** are the `Desktop` folder in your Home, as on Windows and
+  macOS. Drag files from File Station onto the desktop (or back), onto a
+  folder on the desktop, or around the desktop to arrange them; Ctrl or
+  Shift picks several. Within your Home they move; to or from a shared
+  folder they copy (hold Ctrl to copy, Shift to move). Drop files from your
+  computer onto the desktop to upload them. Right-click the desktop for New
+  folder, Paste and Upload files, or a file for Open, Cut, Copy, Rename and
+  Delete (to the recycle bin). F2 renames and Delete deletes. App shortcuts
+  keep their places; where each file sits is remembered in this browser.
 - **Applications** (the start button) opens the start menu: a search box
   at the top, every app your account may open in the middle, and a footer
   that stays in view with your account (click it for Account settings) and

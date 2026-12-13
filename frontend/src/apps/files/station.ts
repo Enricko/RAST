@@ -35,6 +35,7 @@ import {
   unavailableReason,
   type ProgressHandle,
 } from "../../components/states";
+import { activeFileDrag, FILES_DRAG_TYPE, hasDragType, setActiveFileDrag } from "./drag";
 import { openPreview } from "./preview";
 import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
@@ -108,8 +109,6 @@ const PER_PAGE_CHOICES = [50, 100, 200, 500];
 const SERVER_REFRESH_MS = 5000;
 /** The history entry for the recycle bin (paths always start with "/"). */
 const TRASH_PLACE = "trash:";
-/** Drag data type for items dragged between File Station windows. */
-const DRAG_TYPE = "application/x-rast-files";
 /** Image thumbnails load only for pictures up to this size. */
 const THUMB_MAX_BYTES = 12 * 1024 * 1024;
 /** How much of a text file the details pane shows. */
@@ -117,8 +116,6 @@ const TEXT_PEEK_BYTES = 4096;
 /** Folder tree: deepest level opened automatically to show where you are. */
 const TREE_REVEAL_DEPTH = 8;
 
-/** Items being dragged from a File Station window on this page. */
-let activeDrag: { paths: string[]; from: string } | null = null;
 
 const SPECIAL_LABELS: Record<string, string> = {
   socket: "socket",
@@ -834,7 +831,7 @@ export class FileStation {
     // --------------------------------------------------- drops everywhere
     this.ctx.root.addEventListener("dragenter", (event) => {
       if (this.section !== "files") return;
-      if (!activeDrag && hasDragType(event, "Files")) {
+      if (!activeFileDrag() && hasDragType(event, "Files")) {
         event.preventDefault();
         this.dragDepth += 1;
         this.dropOverlay.classList.remove("hidden");
@@ -847,7 +844,7 @@ export class FileStation {
     });
     this.ctx.root.addEventListener("dragleave", (event) => {
       if (this.section !== "files") return;
-      if (!activeDrag && hasDragType(event, "Files")) {
+      if (!activeFileDrag() && hasDragType(event, "Files")) {
         this.dragDepth = Math.max(0, this.dragDepth - 1);
         if (this.dragDepth === 0) {
           this.dropOverlay.classList.add("hidden");
@@ -3686,9 +3683,9 @@ export class FileStation {
       this.updateSelectionUi();
     }
     const paths = this.selectedEntries().map((item) => item.path);
-    activeDrag = { paths, from: this.path };
+    setActiveFileDrag({ paths, from: this.path });
     event.dataTransfer.effectAllowed = "copyMove";
-    event.dataTransfer.setData(DRAG_TYPE, JSON.stringify(paths));
+    event.dataTransfer.setData(FILES_DRAG_TYPE, JSON.stringify(paths));
     event.dataTransfer.setData("text/plain", paths.join("\n"));
     if (paths.length > 1) {
       const ghost = h("div", { class: "fx-drag-ghost" }, itemCount(paths.length));
@@ -3700,7 +3697,7 @@ export class FileStation {
   }
 
   private endItemDrag(): void {
-    activeDrag = null;
+    setActiveFileDrag(null);
     for (const el of this.itemEls.values()) el.classList.remove("is-dragging");
     this.setDropHighlight(null);
   }
@@ -3714,13 +3711,14 @@ export class FileStation {
   private onDragOver(event: DragEvent): void {
     const target = this.dropTarget(event.target);
     const dest = target?.dataset.drop;
-    if (activeDrag || hasDragType(event, DRAG_TYPE)) {
+    if (activeFileDrag() || hasDragType(event, FILES_DRAG_TYPE)) {
       if (this.pick || !dest || !event.dataTransfer) {
         this.setDropHighlight(null);
         return;
       }
-      const effect = activeDrag
-        ? dropEffect(activeDrag.paths, dest, this.roots, { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey })
+      const dragging = activeFileDrag();
+      const effect = dragging
+        ? dropEffect(dragging.paths, dest, this.roots, { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey })
         : "copy";
       if (!effect) {
         event.dataTransfer.dropEffect = "none";
@@ -3747,15 +3745,15 @@ export class FileStation {
     if (this.section !== "files") return;
     const target = this.dropTarget(event.target);
     const dest = target?.dataset.drop;
-    const internal = activeDrag !== null || hasDragType(event, DRAG_TYPE);
+    const internal = activeFileDrag() !== null || hasDragType(event, FILES_DRAG_TYPE);
     this.setDropHighlight(null);
     if (internal && this.pick) return;
     if (internal) {
       event.preventDefault();
-      let paths = activeDrag?.paths ?? [];
+      let paths = activeFileDrag()?.paths ?? [];
       if (paths.length === 0) {
         try {
-          const parsed: unknown = JSON.parse(event.dataTransfer?.getData(DRAG_TYPE) || "[]");
+          const parsed: unknown = JSON.parse(event.dataTransfer?.getData(FILES_DRAG_TYPE) || "[]");
           paths = Array.isArray(parsed) ? parsed.filter(isSafePath) : [];
         } catch {
           paths = [];
@@ -4248,14 +4246,6 @@ function isSafePath(value: unknown): value is string {
   return typeof value === "string" && value.startsWith("/") && value.length <= 2048;
 }
 
-function hasDragType(event: DragEvent, type: string): boolean {
-  const types = event.dataTransfer?.types;
-  if (!types) return false;
-  for (let i = 0; i < types.length; i += 1) {
-    if (types[i] === type) return true;
-  }
-  return false;
-}
 
 function prefersCoarsePointer(): boolean {
   try {
