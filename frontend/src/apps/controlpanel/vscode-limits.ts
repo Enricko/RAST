@@ -1,14 +1,21 @@
 // Control Panel → Settings → VS Code: how much memory and how many processor
 // cores each person's VS Code may use, for administrators and for everyone
-// else. The server gives the new limits to VS Codes that run at once; less
-// memory waits until they start again, so what runs in them goes on.
+// else, or no limit (the default, as on a desktop computer). The server gives
+// the new limits to VS Codes that run at once; less memory waits until they
+// start again, so what runs in them goes on.
 
 import { apiErrorMessage } from "../../core/api";
 import { h } from "../../core/dom";
 import type { TabRenderContext } from "./common";
-import { applyBar, hint, numberField, panelSection } from "./panel";
+import { applyBar, checkOption, hint, numberField, panelSection } from "./panel";
 
+/** `null`: no limit. */
 export interface Limits {
+  memoryMb: number | null;
+  cpus: number | null;
+}
+
+export interface Host {
   memoryMb: number;
   cpus: number;
 }
@@ -22,7 +29,7 @@ export interface VsCodeLimits extends LimitPair {
   installed: boolean;
   defaults: LimitPair;
   minMemoryMb: number;
-  host: Limits;
+  host: Host;
   applied?: { now: number; later: number; failed: number };
 }
 
@@ -33,17 +40,22 @@ export function toGb(memoryMb: number): number {
   return Math.max(1, Math.floor(memoryMb / 1024));
 }
 
-/** The limits a person typed; a value left as it was is sent back exactly. */
-export function typedLimits(saved: Limits, gb: number, cpus: number): Limits {
-  return { memoryMb: gb === toGb(saved.memoryMb) ? saved.memoryMb : gb * 1024, cpus };
+/** Gigabytes as the page shows them; `null`: no limit. */
+const shownGb = (memoryMb: number | null): number | null => (memoryMb === null ? null : toGb(memoryMb));
+
+/** The limits a person typed (`null`: no limit); a value left as it was is
+ * sent back exactly. */
+export function typedLimits(saved: Limits, gb: number | null, cpus: number | null): Limits {
+  if (gb === null) return { memoryMb: null, cpus };
+  return { memoryMb: saved.memoryMb !== null && gb === toGb(saved.memoryMb) ? saved.memoryMb : gb * 1024, cpus };
 }
 
-/** What is wrong with the typed numbers, or null. */
-export function limitsError(who: string, gb: number, cpus: number, host: Limits, minMemoryMb: number): string | null {
+/** What is wrong with the typed numbers, or null. No limit is always fine. */
+export function limitsError(who: string, gb: number | null, cpus: number | null, host: Host, minMemoryMb: number): string | null {
   const least = toGb(minMemoryMb);
   const most = toGb(host.memoryMb);
-  if (!Number.isInteger(gb) || gb < least || gb > most) return `${who}: memory is between ${least} and ${most} GB on this server.`;
-  if (!Number.isInteger(cpus) || cpus < 1 || cpus > host.cpus) return `${who}: choose between 1 and ${host.cpus} cores.`;
+  if (gb !== null && (!Number.isInteger(gb) || gb < least || gb > most)) return `${who}: memory is between ${least} and ${most} GB on this server, or no limit.`;
+  if (cpus !== null && (!Number.isInteger(cpus) || cpus < 1 || cpus > host.cpus)) return `${who}: choose between 1 and ${host.cpus} cores, or no limit.`;
   return null;
 }
 
@@ -56,7 +68,15 @@ export function appliedMessage(applied: VsCodeLimits["applied"]): string {
 }
 
 const coresText = (cpus: number): string => `${cpus} ${cpus === 1 ? "core" : "cores"}`;
-const limitsText = (limits: Limits): string => `${toGb(limits.memoryMb)} GB and ${coresText(limits.cpus)}`;
+const hostText = (host: Host): string => `${toGb(host.memoryMb)} GB and ${coresText(host.cpus)}`;
+
+/** Limits in a few words. */
+export function limitsText(limits: Limits): string {
+  if (limits.memoryMb === null && limits.cpus === null) return "no limit";
+  const memory = limits.memoryMb === null ? "no memory limit" : `${toGb(limits.memoryMb)} GB`;
+  const cpus = limits.cpus === null ? "all cores" : coresText(limits.cpus);
+  return `${memory} and ${cpus}`;
+}
 
 /** The page's body, and what reads the server's values again. */
 export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: HTMLElement; refresh: () => Promise<void> }> {
@@ -72,9 +92,12 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
   };
 
   const group = (who: string, limits: Limits) => {
+    // What the boxes show when a limit is turned on.
+    const startGb = (): number => Math.min(8, toGb(saved.host.memoryMb));
+    const startCpus = (): number => Math.min(2, saved.host.cpus);
     const memory = numberField({
       label: "Memory",
-      value: toGb(limits.memoryMb),
+      value: limits.memoryMb === null ? startGb() : toGb(limits.memoryMb),
       min: toGb(saved.minMemoryMb),
       max: toGb(saved.host.memoryMb),
       unit: "GB",
@@ -82,23 +105,47 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
     });
     const cpus = numberField({
       label: "Processor cores",
-      value: limits.cpus,
+      value: limits.cpus ?? startCpus(),
       min: 1,
       max: saved.host.cpus,
       unit: `of ${saved.host.cpus}`,
       onInput: () => sync(),
     });
+    const noMemoryLimit = checkOption({
+      label: "No memory limit",
+      checked: limits.memoryMb === null,
+      onChange: (on) => {
+        memory.setDisabled(on);
+        sync();
+      },
+    });
+    const noCpuLimit = checkOption({
+      label: "Use all cores",
+      checked: limits.cpus === null,
+      onChange: (on) => {
+        cpus.setDisabled(on);
+        sync();
+      },
+    });
+    memory.setDisabled(limits.memoryMb === null);
+    cpus.setDisabled(limits.cpus === null);
     memory.input.setAttribute("aria-label", `${who}: memory in GB`);
     cpus.input.setAttribute("aria-label", `${who}: processor cores`);
+    noMemoryLimit.input.setAttribute("aria-label", `${who}: no memory limit`);
+    noCpuLimit.input.setAttribute("aria-label", `${who}: use all cores`);
     // An empty box is not zero.
     const read = (input: HTMLInputElement): number => (input.value.trim() ? Number(input.value) : Number.NaN);
     return {
-      nodes: [memory.el, cpus.el],
-      gb: () => read(memory.input),
-      cpus: () => read(cpus.input),
+      nodes: [noMemoryLimit.el, memory.el, noCpuLimit.el, cpus.el],
+      gb: (): number | null => (noMemoryLimit.input.checked ? null : read(memory.input)),
+      cpus: (): number | null => (noCpuLimit.input.checked ? null : read(cpus.input)),
       set: (next: Limits) => {
-        memory.input.value = String(toGb(next.memoryMb));
-        cpus.input.value = String(next.cpus);
+        noMemoryLimit.input.checked = next.memoryMb === null;
+        noCpuLimit.input.checked = next.cpus === null;
+        memory.setDisabled(next.memoryMb === null);
+        cpus.setDisabled(next.cpus === null);
+        if (next.memoryMb !== null) memory.input.value = String(toGb(next.memoryMb));
+        if (next.cpus !== null) cpus.input.value = String(next.cpus);
       },
     };
   };
@@ -106,9 +153,9 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
   const user = group("Other users", saved.user);
 
   const isDirty = (): boolean =>
-    admin.gb() !== toGb(saved.admin.memoryMb) ||
+    admin.gb() !== shownGb(saved.admin.memoryMb) ||
     admin.cpus() !== saved.admin.cpus ||
-    user.gb() !== toGb(saved.user.memoryMb) ||
+    user.gb() !== shownGb(saved.user.memoryMb) ||
     user.cpus() !== saved.user.cpus;
   const show = (limits: LimitPair): void => {
     admin.set(limits.admin);
@@ -153,7 +200,7 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
         show(saved.defaults);
       },
     },
-    "Use recommended",
+    "Use defaults",
   );
 
   const el = h(
@@ -164,14 +211,14 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
     panelSection("Other users", user.nodes),
     panelSection("About these limits", [
       hint(
-        `The most one person's VS Code may use, with everything that runs in it: terminals, builds and extensions. This server has ${limitsText(saved.host)}; several people share them.`,
+        `The most one person's VS Code may use, with everything that runs in it: terminals, builds and extensions. This server has ${hostText(saved.host)}; several people share them. With no limit, VS Code uses what it needs, as on a desktop computer.`,
       ),
       hint("More memory and a change of cores apply at once, and running work goes on. Less memory applies the next time VS Code starts."),
       saved.installed ? null : hint("VS Code is in App Center. Once installed, it starts with these limits."),
       h(
         "div",
         { class: "syn-field" },
-        h("span", { class: "syn-field-value" }, `Recommended: ${limitsText(saved.defaults.admin)} for administrators, ${limitsText(saved.defaults.user)} for other users.`),
+        h("span", { class: "syn-field-value" }, `Defaults: ${limitsText(saved.defaults.admin)} for administrators, ${limitsText(saved.defaults.user)} for other users.`),
         useDefaults,
       ),
     ]),

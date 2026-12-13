@@ -18,18 +18,16 @@ pub const MIN_MEMORY_MB: u64 = 1024;
 /// Counted as the server's memory when it cannot be read: a choice is kept
 /// as it is.
 const UNKNOWN_MEMORY_MB: u64 = 64 * 1024;
-/// What a workspace gets until an administrator chooses, in MiB.
-pub const DEFAULT_MEMORY_MB: u64 = 8192;
-/// The same for cores: administrators' workspaces build and run agents.
-pub const DEFAULT_ADMIN_CPUS: u32 = 4;
-pub const DEFAULT_CPUS: u32 = 2;
 
-/// What one workspace may use.
+/// What one workspace may use; `None`: no limit, as on a desktop computer
+/// (all of the server's memory and cores).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
-    pub memory_mb: u64,
-    pub cpus: u32,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub cpus: Option<u32>,
 }
 
 /// The limits administrators chose.
@@ -67,46 +65,67 @@ impl Host {
 }
 
 impl Limits {
+    /// No limit on memory or cores: what a workspace has until an
+    /// administrator chooses.
+    pub const NONE: Self = Self {
+        memory_mb: None,
+        cpus: None,
+    };
+
     /// These limits on this server: Docker refuses more cores than there are,
     /// and more memory than there is would be no limit.
     pub fn on(self, host: Host) -> Self {
         Self {
-            memory_mb: self
-                .memory_mb
-                .min(host.memory_mb.max(MIN_MEMORY_MB))
-                .max(MIN_MEMORY_MB),
-            cpus: self.cpus.clamp(1, host.cpus.max(1)),
+            memory_mb: self.memory_mb.map(|memory| {
+                memory
+                    .min(host.memory_mb.max(MIN_MEMORY_MB))
+                    .max(MIN_MEMORY_MB)
+            }),
+            cpus: self.cpus.map(|cpus| cpus.clamp(1, host.cpus.max(1))),
         }
+    }
+
+    /// Memory and cores in a few words, for the audit log.
+    pub fn describe(self) -> String {
+        let memory = self
+            .memory_mb
+            .map_or_else(|| "no memory limit".to_string(), |mb| format!("{mb} MB"));
+        let cpus = self
+            .cpus
+            .map_or_else(|| "all cores".to_string(), |cpus| format!("{cpus} cores"));
+        format!("{memory}, {cpus}")
     }
 
     fn check(self, who: &str, host: Host) -> Result<(), String> {
         let most = host.memory_mb.max(MIN_MEMORY_MB);
-        if !(MIN_MEMORY_MB..=most).contains(&self.memory_mb) {
-            return Err(format!(
-                "memory for {who} must be between {} and {} GB",
-                MIN_MEMORY_MB / 1024,
-                most / 1024
-            ));
+        if let Some(memory) = self.memory_mb {
+            if !(MIN_MEMORY_MB..=most).contains(&memory) {
+                return Err(format!(
+                    "memory for {who} must be between {} and {} GB, or no limit",
+                    MIN_MEMORY_MB / 1024,
+                    most / 1024
+                ));
+            }
         }
-        if !(1..=host.cpus.max(1)).contains(&self.cpus) {
-            return Err(format!(
-                "cores for {who} must be between 1 and {}",
-                host.cpus.max(1)
-            ));
+        if let Some(cpus) = self.cpus {
+            if !(1..=host.cpus.max(1)).contains(&cpus) {
+                return Err(format!(
+                    "cores for {who} must be between 1 and {}, or no limit",
+                    host.cpus.max(1)
+                ));
+            }
         }
         Ok(())
     }
 }
 
 impl Settings {
-    /// What applies until someone chooses: [`DEFAULT_MEMORY_MB`], on a small
-    /// server three quarters of its memory.
-    pub fn defaults(host: Host) -> Self {
-        let memory_mb = DEFAULT_MEMORY_MB.min(host.memory_mb / 4 * 3);
-        let limits = |cpus| Limits { memory_mb, cpus }.on(host);
+    /// What applies until someone chooses: no limit, as on a desktop
+    /// computer. Administrators set one where a server is shared.
+    pub fn defaults(_host: Host) -> Self {
         Self {
-            admin: limits(DEFAULT_ADMIN_CPUS),
-            user: limits(DEFAULT_CPUS),
+            admin: Limits::NONE,
+            user: Limits::NONE,
         }
     }
 
@@ -160,41 +179,59 @@ mod tests {
         }
     }
 
+    fn limits(memory_mb: u64, cpus: u32) -> Limits {
+        Limits {
+            memory_mb: Some(memory_mb),
+            cpus: Some(cpus),
+        }
+    }
+
     #[test]
-    fn defaults_fit_the_server() {
-        let big = Settings::defaults(host(30, 12));
-        assert_eq!((big.admin.memory_mb, big.admin.cpus), (8 * GB, 4));
-        assert_eq!((big.user.memory_mb, big.user.cpus), (8 * GB, 2));
-        // A small server keeps some memory for itself.
-        let small = Settings::defaults(host(4, 1));
-        assert_eq!((small.admin.memory_mb, small.admin.cpus), (3 * GB, 1));
-        assert!(small.check(host(4, 1)).is_ok());
-        let tiny = Settings::defaults(host(1, 1));
-        assert_eq!(tiny.user.memory_mb, MIN_MEMORY_MB);
-        assert!(tiny.check(host(1, 1)).is_ok());
+    fn by_default_there_is_no_limit() {
+        for server in [host(30, 12), host(1, 1)] {
+            let defaults = Settings::defaults(server);
+            assert_eq!(defaults.admin, Limits::NONE);
+            assert_eq!(defaults.user, Limits::NONE);
+            assert!(defaults.check(server).is_ok());
+        }
+        assert_eq!(Limits::NONE.on(host(8, 4)), Limits::NONE);
+        assert_eq!(Limits::NONE.describe(), "no memory limit, all cores");
+        assert_eq!(limits(8 * GB, 2).describe(), "8192 MB, 2 cores");
     }
 
     #[test]
     fn only_what_the_server_has_can_be_chosen() {
         let server = host(30, 12);
-        let with = |memory_mb, cpus| Settings {
-            user: Limits { memory_mb, cpus },
+        let with = |user| Settings {
+            user,
             ..Settings::defaults(server)
         };
-        assert!(with(30 * GB, 12).check(server).is_ok());
-        assert!(with(MIN_MEMORY_MB, 1).check(server).is_ok());
+        assert!(with(limits(30 * GB, 12)).check(server).is_ok());
+        assert!(with(limits(MIN_MEMORY_MB, 1)).check(server).is_ok());
+        // No limit on one and a limit on the other.
+        let memory_only = Limits {
+            memory_mb: Some(4 * GB),
+            cpus: None,
+        };
+        assert!(with(memory_only).check(server).is_ok());
         for (memory, cpus) in [(31 * GB, 2), (512, 2), (0, 2), (8 * GB, 0), (8 * GB, 13)] {
-            let error = with(memory, cpus).check(server).unwrap_err();
+            let error = with(limits(memory, cpus)).check(server).unwrap_err();
             assert!(error.contains("other users"), "{error}");
         }
         // Moved to a smaller server: what was chosen is brought down to it.
-        assert_eq!(
-            with(30 * GB, 12).user.on(host(8, 4)),
-            Limits {
-                memory_mb: 8 * GB,
-                cpus: 4
-            }
-        );
+        assert_eq!(limits(30 * GB, 12).on(host(8, 4)), limits(8 * GB, 4));
+    }
+
+    #[test]
+    fn limits_chosen_before_no_limit_existed_are_read() {
+        let saved: Settings = serde_json::from_str(
+            r#"{"admin":{"memoryMb":8192,"cpus":4},"user":{"memoryMb":null,"cpus":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(saved.admin, limits(8 * GB, 4));
+        assert_eq!(saved.user, Limits::NONE);
+        let json = serde_json::json!(Limits::NONE);
+        assert_eq!(json, serde_json::json!({"memoryMb": null, "cpus": null}));
     }
 
     #[test]

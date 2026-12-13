@@ -19,7 +19,9 @@
 //!   code-server package read-only;
 //! * a read-only system, a memory `/tmp`, no capabilities,
 //!   `no-new-privileges`, the account's uid (File Station sees the files as
-//!   usual), limits on memory, CPU and processes;
+//!   usual); no limit on processes for VS Code, whose terminals run builds
+//!   and coding agents, and on memory and cores only what administrators
+//!   chose ([`limits`], none by default); a phone has its own ([`PHONE`]);
 //! * no network for accounts that are not administrators, as in a Terminal
 //!   sandbox (Docker's bridge reaches the server's services and its private
 //!   networks); Docker's bridge for administrators, who have a root shell on
@@ -27,10 +29,12 @@
 //!
 //! code-server listens on a Unix socket the worker shares with the web
 //! server ([`Program::workspace_socket`]); RAST serves it at [`URL_PREFIX`] to the
-//! signed-in account ([`proxy`]), with code-server's own sign-in off. A
-//! workspace stops after [`IDLE_STOP`] without an open window, unless an
-//! administrator keeps theirs running ([`workspaces::keeps_running`]), and
-//! when the account loses the app.
+//! signed-in account ([`proxy`]), with code-server's own sign-in off. VS Code
+//! goes on while its window is open on the account's desktop, also when no
+//! browser shows the desktop (signed out, the tab closed), and stops
+//! [`WINDOW_CLOSED_STOP`] after the window was closed, unless an administrator
+//! keeps theirs running ([`workspaces::keeps_running`]); it also stops when
+//! the account loses the app.
 //!
 //! Accounts that are not administrators need an administrator's grant
 //! (Control Panel → Groups or Users, like Terminal): VS Code runs their code.
@@ -83,14 +87,13 @@ pub const WORKSPACE_MOUNT: &str = "/rast";
 /// The workspace file in [`WORKSPACE_MOUNT`].
 pub const WORKSPACE_FILE: &str = "RAST.code-workspace";
 
-/// Processes (and threads) in one workspace.
-pub const PIDS: u32 = 1024;
-/// Size of `/tmp` (memory-backed, counts towards its memory), in MiB.
-pub const TMP_MB: u64 = 512;
 /// Workspaces running at once on the server.
 pub const MAX_RUNNING: usize = 8;
-/// A workspace without an open window for this long stops.
+/// An Android phone without an open window for this long stops.
 pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+/// VS Code stops once its window has been closed (and no browser tab shows
+/// it) for this long: a reload or a window opened again at once keeps it.
+pub const WINDOW_CLOSED_STOP: Duration = Duration::from_secs(2 * 60);
 /// How long code-server waits for a window that lost its connection (a
 /// laptop asleep) before it lets go of it and of terminals detached from it,
 /// in seconds; its own default is 3 hours. RAST decides when a workspace
@@ -475,15 +478,15 @@ mod tests {
                 write: false,
             }],
             limits: Some(Limits {
-                memory_mb: 8192,
-                cpus: 2,
+                memory_mb: Some(8192),
+                cpus: None,
             }),
         };
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
             json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false,
                 "shares": [{"name": "Team", "container": "Team", "write": false}],
-                "limits": {"memoryMb": 8192, "cpus": 2}})
+                "limits": {"memoryMb": 8192, "cpus": null}})
         );
         // From a web server that sends no shared folders or limits: none.
         let older: Request = serde_json::from_value(

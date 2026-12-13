@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { appliedMessage, limitsError, toGb, typedLimits } from "../src/apps/controlpanel/vscode-limits";
+import { appliedMessage, limitsError, limitsText, toGb, typedLimits } from "../src/apps/controlpanel/vscode-limits";
 import { findPages } from "../src/apps/controlpanel/pages";
 
 const host = { memoryMb: 31424, cpus: 12 };
@@ -12,6 +12,16 @@ test("memory is shown and taken in whole gigabytes", () => {
   assert.deepEqual(typedLimits({ memoryMb: 8192, cpus: 4 }, 12, 6), { memoryMb: 12288, cpus: 6 });
   // Three quarters of a small server: left alone, it is sent back exactly.
   assert.deepEqual(typedLimits({ memoryMb: 2900, cpus: 1 }, 2, 2), { memoryMb: 2900, cpus: 2 });
+});
+
+test("no limit can be chosen for memory and cores", () => {
+  assert.deepEqual(typedLimits({ memoryMb: 8192, cpus: 4 }, null, null), { memoryMb: null, cpus: null });
+  assert.deepEqual(typedLimits({ memoryMb: null, cpus: null }, 12, null), { memoryMb: 12288, cpus: null });
+  assert.equal(limitsError("Other users", null, null, host, 1024), null);
+  assert.equal(limitsError("Other users", null, 4, host, 1024), null);
+  assert.equal(limitsText({ memoryMb: null, cpus: null }), "no limit");
+  assert.equal(limitsText({ memoryMb: 8192, cpus: null }), "8 GB and all cores");
+  assert.equal(limitsText({ memoryMb: null, cpus: 1 }), "no memory limit and 1 core");
 });
 
 test("only what the server has can be typed", () => {

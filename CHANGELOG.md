@@ -9,6 +9,27 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Changed
+
+- VS Code has no limit on processes anymore, and its `/tmp` has the kernel's
+  usual size: builds and coding agents in its terminals no longer stop VS
+  Code's terminals and previews after a while. Its memory and cores stay as
+  chosen in Control Panel. A VS Code started before this version keeps its
+  process limit until its window is closed and opened again.
+- VS Code runs as long as its window is open on the desktop, also when the
+  browser tab is closed or you signed out, and stops 2 minutes after the
+  window is closed (no more stop after 30 minutes without a window).
+
+### Fixed
+
+- VS Code's connections are no longer cut while RAST cannot tell for a moment
+  whether the account may use VS Code.
+- VS Code's layout, trusted folders, disabled extensions, profiles and recent
+  folders, which VS Code keeps in the browser, are saved for the account and
+  come back after signing out and in, in another browser or on another
+  device (needs the code-server package's window that saves them). Database
+  change: `code_browser_state` (schema v38).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
@@ -23,15 +44,15 @@ this file by `scripts/changelog-section.sh`.
 ### Added
 
 - **Choose VS Code's memory and processor cores** in Control Panel → Settings →
-  VS Code, for administrators and for other users. More applies to a running VS
+  VS Code, for administrators and for other users, or no limit. More applies to a running VS
   Code at once, and its terminals and builds go on; less memory applies the
   next time it starts.
 
 ### Changed
 
-- VS Code may use 8 GB of memory (before: 4 GB for administrators, 2 GB for
-  other users), and administrators' 4 processor cores (before: 2). Servers with
-  little memory give it three quarters of theirs.
+- VS Code has no limit on memory or processor cores until an administrator
+  chooses one (before: 4 GB for administrators, 2 GB for other users, and 2
+  cores), as on a desktop computer.
 
 ### Fixed
 

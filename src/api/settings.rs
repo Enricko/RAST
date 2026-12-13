@@ -232,8 +232,9 @@ pub async fn set_vscode_limits(
         .events
         .publish_admin("settings.changed", json!({"keys": ["vscodeLimits"]}));
     let detail = format!(
-        "administrators {} MB, {} cores; others {} MB, {} cores",
-        body.admin.memory_mb, body.admin.cpus, body.user.memory_mb, body.user.cpus
+        "administrators {}; others {}",
+        body.admin.describe(),
+        body.user.describe()
     );
     audit::record_with_events(
         &state.db,

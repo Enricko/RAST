@@ -271,7 +271,8 @@ impl CodeLauncher {
         }
         let home = self.sandbox.home(name)?;
         let shares = self.mountable(shares);
-        let limits = limits.unwrap_or(self.program.limits).on(Host::read());
+        let host = Host::read();
+        let limits = limits.unwrap_or(self.program.limits).on(host);
         let _one_at_a_time = self.busy.lock().await;
 
         let container = self.program.container(owner);
@@ -322,7 +323,7 @@ impl CodeLauncher {
         if same {
             // Its work matters more than its limits: they are tried again
             // the next time.
-            if let Err(error) = self.resize(&container, limits).await {
+            if let Err(error) = self.resize(&container, limits, host).await {
                 tracing::warn!(%container, error = %error.message, "could not change a workspace's limits");
             }
             let answer = json!({
@@ -385,7 +386,7 @@ impl CodeLauncher {
                     format!("could not start {label}: {}", stderr_summary(&output)),
                 ));
             }
-            tracing::info!(user = owner, %container, version, network, shares = shares.len(), memory_mb = limits.memory_mb, cpus = limits.cpus, "started a workspace");
+            tracing::info!(user = owner, %container, version, network, shares = shares.len(), limits = %limits.describe(), "started a workspace");
         }
         // code-server opens its socket once it is ready.
         let waited = tokio::time::Instant::now();
@@ -423,8 +424,10 @@ impl CodeLauncher {
 
     /// Give a running container other limits while its programs go on. Less
     /// memory than it has is left for its next start: the kernel would end
-    /// programs at once where more is in use.
-    async fn resize(&self, container: &str, limits: Limits) -> Result<Value, Refusal> {
+    /// programs at once where more is in use. Docker cannot take a limit
+    /// away from a running container, so no limit is all of the server's
+    /// memory and cores until it starts again without one.
+    async fn resize(&self, container: &str, limits: Limits, host: Host) -> Result<Value, Refusal> {
         let failed = |what: String| {
             Refusal::new(
                 "unavailable",
@@ -448,16 +451,34 @@ impl CodeLauncher {
         let (Some(memory), Some(cpus)) = (number(), number()) else {
             return Err(failed("Docker's answer cannot be read".into()));
         };
-        let wanted = limits.memory_mb * 1024 * 1024;
-        // 0: Docker has no limit on it, which is more than any.
-        let less = memory == 0 || wanted < memory;
         let mut update = args(&["update"]);
-        if !less && wanted != memory {
-            let size = format!("{}m", limits.memory_mb);
-            update.extend(args(&["--memory", &size, "--memory-swap", &size]));
-        }
-        if cpus != u64::from(limits.cpus) * 1_000_000_000 {
-            update.extend(args(&["--cpus", &limits.cpus.to_string()]));
+        // 0: Docker has no limit on it, which is more than any.
+        let less = match limits.memory_mb {
+            Some(mb) => {
+                let wanted = mb * 1024 * 1024;
+                let less = memory == 0 || wanted < memory;
+                if !less && wanted != memory {
+                    let size = format!("{mb}m");
+                    update.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+                less
+            }
+            None => {
+                let wanted = host.memory_mb * 1024 * 1024;
+                if memory != 0 && memory < wanted {
+                    // Memory and swap together: with cgroup v1 the kernel
+                    // refuses more memory than the swap limit allows.
+                    let size = format!("{}m", host.memory_mb);
+                    update.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+                false
+            }
+        };
+        let wanted_cpus = limits.cpus.unwrap_or(host.cpus.max(1));
+        // 0: no limit on cores, which no limit already is.
+        let unlimited = limits.cpus.is_none() && cpus == 0;
+        if !unlimited && cpus != u64::from(wanted_cpus) * 1_000_000_000 {
+            update.extend(args(&["--cpus", &wanted_cpus.to_string()]));
         }
         if update.len() > 1 {
             update.push(container.into());
@@ -469,7 +490,7 @@ impl CodeLauncher {
             if !output.success {
                 return Err(failed(stderr_summary(&output)));
             }
-            tracing::info!(%container, memory_mb = limits.memory_mb, cpus = limits.cpus, memory_later = less, "changed a workspace's limits");
+            tracing::info!(%container, limits = %limits.describe(), memory_later = less, "changed a workspace's limits");
         }
         Ok(json!({
             "running": true,
@@ -515,8 +536,9 @@ impl CodeLauncher {
             }
             Request::Resize { owner, limits } => {
                 let _one_at_a_time = self.busy.lock().await;
-                let limits = limits.on(Host::read());
-                self.resize(&self.program.container(owner), limits).await
+                let host = Host::read();
+                self.resize(&self.program.container(owner), limits.on(host), host)
+                    .await
             }
             Request::Stop { owner } => {
                 self.stop(owner).await;
@@ -681,24 +703,16 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         &format!("{}:{}", home.uid, home.gid),
         "--read-only",
         "--tmpfs",
-        &format!(
-            "/tmp:rw,exec,nosuid,nodev,size={}m,mode=1777",
-            program.tmp_mb
-        ),
+        &match program.tmp_mb {
+            Some(size) => format!("/tmp:rw,exec,nosuid,nodev,size={size}m,mode=1777"),
+            None => "/tmp:rw,exec,nosuid,nodev,mode=1777".to_string(),
+        },
         "--cap-drop",
         "ALL",
         "--security-opt",
         "no-new-privileges",
         "--network",
         network_mode(spec.network),
-        "--memory",
-        &format!("{}m", spec.limits.memory_mb),
-        "--memory-swap",
-        &format!("{}m", spec.limits.memory_mb),
-        "--cpus",
-        &spec.limits.cpus.to_string(),
-        "--pids-limit",
-        &program.pids.to_string(),
         "--init",
         "--restart",
         "no",
@@ -731,6 +745,16 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
             home_target.display()
         ),
     ]);
+    if let Some(memory) = spec.limits.memory_mb {
+        let size = format!("{memory}m");
+        run.extend(args(&["--memory", &size, "--memory-swap", &size]));
+    }
+    if let Some(cpus) = spec.limits.cpus {
+        run.extend(args(&["--cpus", &cpus.to_string()]));
+    }
+    if let Some(pids) = program.pids {
+        run.extend(args(&["--pids-limit", &pids.to_string()]));
+    }
     if let Some(group) = spec.kvm_group {
         run.extend(args(&[
             "--device",
@@ -969,7 +993,11 @@ mod tests {
             .mode();
         assert_eq!(sock_mode & 0o777, 0o770);
 
-        let build = |network, runtimes| {
+        let chosen = Limits {
+            memory_mb: Some(3072),
+            cpus: Some(2),
+        };
+        let build = |network, runtimes, limits| {
             run_args(RunSpec {
                 program: &CODE,
                 kvm_group: None,
@@ -981,10 +1009,7 @@ mod tests {
                 package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
                 runtimes,
                 network,
-                limits: Limits {
-                    memory_mb: 3072,
-                    cpus: 2,
-                },
+                limits,
                 shares: &[],
                 image: "rast-shell:123",
             })
@@ -992,7 +1017,7 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
         };
-        let run = build(false, None);
+        let run = build(false, None, chosen);
         // Programs the person installed for themselves are on PATH, last.
         assert!(run.contains(
             &"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
@@ -1008,6 +1033,10 @@ mod tests {
         assert_eq!(after("--memory"), "3072m");
         assert_eq!(after("--memory-swap"), "3072m");
         assert_eq!(after("--cpus"), "2");
+        // Builds and coding agents start thousands of threads and write to
+        // /tmp: no limit on processes, nor a size for /tmp.
+        assert!(!run.iter().any(|a| a == "--pids-limit"), "{run:?}");
+        assert_eq!(after("--tmpfs"), "/tmp:rw,exec,nosuid,nodev,mode=1777");
         assert_eq!(after("--user"), "993:980");
         assert_eq!(after("--cap-drop"), "ALL");
         assert_eq!(after("--security-opt"), "no-new-privileges");
@@ -1036,8 +1065,13 @@ mod tests {
                 "/home/alice",
             ]
         );
+        // No limit chosen: none on memory or cores either.
+        let run = build(false, None, Limits::NONE);
+        for flag in ["--memory", "--memory-swap", "--cpus", "--pids-limit"] {
+            assert!(!run.iter().any(|a| a == flag), "{flag}: {run:?}");
+        }
         // Administrators' workspaces reach the network (extensions).
-        let run = build(true, None);
+        let run = build(true, None, chosen);
         let network = run.iter().position(|a| a == "--network").unwrap();
         assert_eq!(run[network + 1], "bridge");
         // App Center's runtimes come first on PATH (VS Code's terminals are
@@ -1048,6 +1082,7 @@ mod tests {
                 Path::new("/data/packages/bin"),
                 Path::new("/data/packages/runtimes"),
             )),
+            chosen,
         );
         assert!(run.contains(
             &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
@@ -1057,7 +1092,7 @@ mod tests {
 
     /// A container with 4 GB and 2 cores, as Docker says it, and what
     /// `docker update` was asked for.
-    async fn resized(state: &str, memory_mb: u64, cpus: u32) -> (Value, String) {
+    async fn resized(state: &str, memory_mb: Option<u64>, cpus: Option<u32>) -> (Value, String) {
         let dir = tempfile::tempdir().unwrap();
         let docker = dir.path().join("docker");
         let log = dir.path().join("log");
@@ -1079,7 +1114,14 @@ mod tests {
         let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
         let code = CodeLauncher::new(&CODE, sandbox, &options.socket_path, cfg.shared_dir());
         let answer = code
-            .resize("rast-code-7", Limits { memory_mb, cpus })
+            .resize(
+                "rast-code-7",
+                Limits { memory_mb, cpus },
+                Host {
+                    memory_mb: 32768,
+                    cpus: 12,
+                },
+            )
             .await
             .unwrap_or_else(|refusal| panic!("{}", refusal.message));
         let asked = std::fs::read_to_string(log).unwrap_or_default();
@@ -1089,25 +1131,44 @@ mod tests {
     #[tokio::test]
     async fn a_running_workspace_gets_more_at_once_and_less_memory_later() {
         let running = "true 4294967296 2000000000";
-        let (answer, asked) = resized(running, 8192, 4).await;
+        let (answer, asked) = resized(running, Some(8192), Some(4)).await;
         assert_eq!(answer["memory"], "now");
         assert_eq!(
             asked,
             "update --memory 8192m --memory-swap 8192m --cpus 4 rast-code-7"
         );
         // The same: nothing to do.
-        let (answer, asked) = resized(running, 4096, 2).await;
+        let (answer, asked) = resized(running, Some(4096), Some(2)).await;
         assert_eq!((&answer["memory"], asked.as_str()), (&json!("now"), ""));
         // Less memory could end what runs: only the cores change.
-        let (answer, asked) = resized(running, 2048, 1).await;
+        let (answer, asked) = resized(running, Some(2048), Some(1)).await;
         assert_eq!(answer["memory"], "next-start");
         assert_eq!(asked, "update --cpus 1 rast-code-7");
         // Nothing runs: the next start has them.
-        let (answer, asked) = resized("false 4294967296 2000000000", 8192, 4).await;
+        let (answer, asked) = resized("false 4294967296 2000000000", Some(8192), Some(4)).await;
         assert_eq!(
             (&answer["running"], &answer["memory"], asked.as_str()),
             (&json!(false), &json!("now"), "")
         );
+    }
+
+    #[tokio::test]
+    async fn no_limit_gives_a_running_workspace_the_whole_server() {
+        // Docker cannot take a limit away: all of the server's memory and
+        // cores, at once.
+        let (answer, asked) = resized("true 4294967296 2000000000", None, None).await;
+        assert_eq!(answer["memory"], "now");
+        assert_eq!(
+            asked,
+            "update --memory 32768m --memory-swap 32768m --cpus 12 rast-code-7"
+        );
+        // Started without limits: nothing to do.
+        let (_, asked) = resized("true 0 0", None, None).await;
+        assert_eq!(asked, "");
+        // A limit again: more than "none" is never less, so memory waits.
+        let (answer, asked) = resized("true 0 0", Some(8192), Some(4)).await;
+        assert_eq!(answer["memory"], "next-start");
+        assert_eq!(asked, "update --cpus 4 rast-code-7");
     }
 
     fn share(name: &str, container: &str, write: bool) -> ShareMount {
@@ -1199,8 +1260,8 @@ mod tests {
             runtimes: None,
             network: false,
             limits: Limits {
-                memory_mb: 3072,
-                cpus: 2,
+                memory_mb: Some(3072),
+                cpus: Some(2),
             },
             shares: &shares,
             image: "rast-shell:123",
@@ -1316,6 +1377,14 @@ mod tests {
         assert_eq!(after("--cap-drop"), "ALL");
         assert_eq!(after("--security-opt"), "no-new-privileges");
         assert_eq!(after("--user"), "993:980");
+        // A phone keeps its limits.
+        assert_eq!(after("--memory"), "5120m");
+        assert_eq!(after("--cpus"), "6");
+        assert_eq!(after("--pids-limit"), "2048");
+        assert_eq!(
+            after("--tmpfs"),
+            "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777"
+        );
         assert!(run.contains(&"--read-only".to_string()));
         assert!(!run
             .iter()

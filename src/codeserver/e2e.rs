@@ -166,6 +166,12 @@ impl Rig {
     }
 
     async fn login(&self, username: &str) -> (String, i64) {
+        let (cookie, _, id) = self.login_with_csrf(username).await;
+        (cookie, id)
+    }
+
+    /// Sign in: the session cookie, its CSRF token and the account's id.
+    async fn login_with_csrf(&self, username: &str) -> (String, String, i64) {
         let request = HttpRequest::builder()
             .method("POST")
             .uri("/api/auth/login")
@@ -191,7 +197,11 @@ impl Rig {
             .to_string();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        (cookie, body["user"]["id"].as_i64().unwrap())
+        (
+            cookie,
+            body["csrfToken"].as_str().unwrap().to_string(),
+            body["user"]["id"].as_i64().unwrap(),
+        )
     }
 
     async fn send(
@@ -417,6 +427,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     assert_eq!(seen["installed"], json!(false));
     assert_eq!(seen["admin"], seen["defaults"]["admin"]);
     assert_eq!(seen["admin"], json!(Settings::defaults(host).admin));
+    // Until someone chooses: no limit, as on a desktop computer.
+    assert_eq!(seen["user"], json!({"memoryMb": null, "cpus": null}));
 
     let (_, _, me) = rig.send("GET", "/api/auth/me", Some(&boss), &[], "").await;
     let me: serde_json::Value = serde_json::from_str(&me).unwrap();
@@ -427,8 +439,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     ];
     let chosen = Settings {
         admin: Limits {
-            memory_mb: limits::MIN_MEMORY_MB,
-            cpus: 1,
+            memory_mb: Some(limits::MIN_MEMORY_MB),
+            cpus: Some(1),
         },
         ..Settings::defaults(host)
     };
@@ -451,8 +463,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     // More than the server has is refused and changes nothing.
     let too_much = Settings {
         user: Limits {
-            memory_mb: host.memory_mb + 1024,
-            cpus: 1,
+            memory_mb: Some(host.memory_mb + 1024),
+            cpus: Some(1),
         },
         ..chosen
     };
@@ -467,6 +479,17 @@ async fn administrators_choose_what_vs_code_may_use() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(limits::load(&rig.state, host).await.unwrap(), chosen);
+
+    // No limit can be chosen again, for memory and cores alike.
+    let none = Settings {
+        admin: Limits::NONE,
+        ..chosen
+    };
+    let (status, _, body) = rig
+        .send("PUT", path, Some(&boss), &headers, &json!(none).to_string())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(limits::load(&rig.state, host).await.unwrap(), none);
 }
 
 #[tokio::test]
@@ -687,4 +710,248 @@ async fn a_phone_is_its_administrators_only() {
     assert_eq!(text.as_str(), "echo hi");
     assert_eq!(rig.state.phones.open_sockets(boss_id), 1);
     assert_eq!(rig.state.code.open_sockets(boss_id), 0);
+}
+
+/// The account as a signed-in one, for calling a handler directly.
+fn signed_in(id: i64, name: &str, role: Role) -> AuthUser {
+    AuthUser {
+        id,
+        username: name.into(),
+        display_name: name.into(),
+        role,
+        session_id: String::new(),
+        quota_bytes: 0,
+        must_change_password: false,
+    }
+}
+
+/// Save the account's desktop session as its page does, with windows of
+/// these apps.
+async fn save_desktop(rig: &Rig, user: &AuthUser, apps: &[&str]) {
+    let windows: Vec<_> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, app)| json!({"key": format!("w{i}"), "appId": app, "state": "normal", "minimized": i > 0}))
+        .collect();
+    let session = serde_json::from_value(json!({"version": 1, "windows": windows})).unwrap();
+    let _saved = api::desktop::put_session(
+        axum::extract::State(rig.state.clone()),
+        user.clone(),
+        HeaderMap::new(),
+        axum::Json(session),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn vs_code_runs_while_its_window_is_open_and_stops_once_it_is_closed() {
+    use super::{program::StopWhen, workspaces::unused, WINDOW_CLOSED_STOP};
+    use tokio::time::Instant;
+    let rig = Rig::start().await;
+    let (_, alice_id) = rig.login("alice").await;
+    let alice = signed_in(alice_id, "alice", Role::User);
+    let code = &rig.state.code;
+    assert_eq!(CODE.stop, StopWhen::WindowClosed(WINDOW_CLOSED_STOP));
+    let start = Instant::now();
+    let at = |minutes: u64| start + std::time::Duration::from_secs(minutes * 60);
+
+    // The window is open (here minimized, beside File Station): VS Code goes
+    // on for days, with no browser showing the desktop (the tab closed, the
+    // account signed out) and no connection to it.
+    save_desktop(&rig, &alice, &["files", APP_ID]).await;
+    assert_eq!(code.open_sockets(alice_id), 0);
+    for minutes in [0, 31, 24 * 60, 7 * 24 * 60] {
+        assert_eq!(unused(&rig.state, code, alice_id, at(minutes)).await, None);
+    }
+
+    // The window was closed: it stops a moment later, not at once (a reload,
+    // or the window opened again, keeps it).
+    let closed = 7 * 24 * 60 + 1;
+    save_desktop(&rig, &alice, &["files"]).await;
+    assert_eq!(unused(&rig.state, code, alice_id, at(closed)).await, None);
+    assert_eq!(
+        unused(&rig.state, code, alice_id, at(closed + 2)).await,
+        Some("its window was closed")
+    );
+
+    // VS Code open in a tab of its own (no window): it goes on while that
+    // tab is connected, and stops once it is closed too.
+    let tab = code.socket_opened(alice_id);
+    assert_eq!(
+        unused(
+            &rig.state,
+            code,
+            alice_id,
+            Instant::now() + WINDOW_CLOSED_STOP * 30
+        )
+        .await,
+        None
+    );
+    drop(tab);
+    assert_eq!(
+        unused(
+            &rig.state,
+            code,
+            alice_id,
+            Instant::now() + WINDOW_CLOSED_STOP
+        )
+        .await,
+        Some("its window was closed")
+    );
+
+    // A phone still stops after half an hour without a window.
+    assert!(matches!(PHONE.stop, StopWhen::Idle(_)));
+}
+
+#[tokio::test]
+async fn an_administrator_s_kept_vs_code_goes_on_without_a_window() {
+    use super::workspaces::{set_keeps_running, unused};
+    use tokio::time::Instant;
+    let rig = Rig::start().await;
+    let (_, boss_id) = rig.login("boss").await;
+    set_keeps_running(&rig.state, boss_id, true).await.unwrap();
+    let later = Instant::now() + std::time::Duration::from_secs(24 * 3600);
+    assert_eq!(
+        unused(&rig.state, &rig.state.code, boss_id, later).await,
+        None
+    );
+    set_keeps_running(&rig.state, boss_id, false).await.unwrap();
+    assert_eq!(
+        unused(&rig.state, &rig.state.code, boss_id, later).await,
+        Some("its window was closed")
+    );
+}
+
+/// An account's access that cannot be told for a moment (App Center has not
+/// listed its apps, as in this rig) does not cut VS Code's connections: they
+/// last past the looks RAST takes; signing out still ends them.
+#[tokio::test]
+async fn a_vs_code_connection_outlasts_a_check_that_cannot_tell() {
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    rig.install();
+    rig.code_server(boss_id);
+    let mut socket = rig
+        .websocket("/code/ws", &boss, "https://rast.test")
+        .await
+        .unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(Msg::Text(_)))));
+    tokio::time::sleep(super::proxy::SESSION_CHECK * 3 + std::time::Duration::from_millis(500))
+        .await;
+    socket.send(Msg::Text("still here".into())).await.unwrap();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await {
+        Ok(Some(Ok(Msg::Text(text)))) => assert_eq!(text.as_str(), "echo still here"),
+        other => panic!("the connection was cut: {other:?}"),
+    }
+
+    // Signed out (the session revoked): the next look ends it.
+    sqlx::query("UPDATE sessions SET revoked_at = ? WHERE user_id = ?")
+        .bind(crate::db::now_ms())
+        .bind(boss_id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(super::proxy::SESSION_CHECK * 3, async {
+        while let Some(Ok(Msg::Text(_))) = socket.next().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "still connected after signing out");
+}
+
+#[tokio::test]
+async fn vs_code_s_browser_state_is_the_account_s_own_across_sign_ins() {
+    let rig = Rig::start().await;
+    rig.install();
+    let (boss, csrf, boss_id) = rig.login_with_csrf("boss").await;
+    let get = |cookie: String| {
+        let rig = &rig;
+        async move {
+            let (status, _, body) = rig
+                .send("GET", "/api/code/browser-state", Some(&cookie), &[], "")
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let put = |cookie: String, csrf: String, body: serde_json::Value| {
+        let rig = &rig;
+        async move {
+            rig.send(
+                "PUT",
+                "/api/code/browser-state",
+                Some(&cookie),
+                &[
+                    ("content-type", "application/json"),
+                    ("x-csrf-token", &csrf),
+                ],
+                &body.to_string(),
+            )
+            .await
+        }
+    };
+
+    // Nothing saved yet.
+    let seen = get(boss.clone()).await;
+    assert_eq!(seen["account"], json!(boss_id));
+    assert!(seen["state"].is_null() && seen["updatedAt"].is_null());
+
+    let state = json!({
+        "version": 1,
+        "databases": {
+            "vscode-web-state-db-global": {"workbench.sideBar.position": "1", "colorThemeData": "{}"},
+            "vscode-web-state-db-global-shared": {"content.trust.model.key": "{\"uriTrustInfo\":[]}"},
+            "vscode-web-state-db--47c722c7--385e76d": {"workbench.panel.hidden": "false"}
+        },
+        "local": {"userDataProfiles": "[]"}
+    });
+    let (status, _, body) = put(boss.clone(), csrf.clone(), json!({"state": state})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    // Signed out and in again (another session, as on another device): the
+    // same state.
+    let (again, again_csrf, _) = rig.login_with_csrf("boss").await;
+    assert_ne!(again, boss);
+    let seen = get(again.clone()).await;
+    assert_eq!(seen["state"], state);
+    assert_eq!(seen["updatedAt"], first["updatedAt"]);
+    // A later save is newer, even within the same millisecond.
+    let (status, _, body) = put(again.clone(), again_csrf.clone(), json!({"state": state})).await;
+    assert_eq!(status, StatusCode::OK);
+    let second: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(second["updatedAt"].as_i64() > first["updatedAt"].as_i64());
+
+    // It belongs to VS Code: closed without a grant (403, or 400 in this
+    // rig, which does not register the package's app with the policy).
+    let (alice, _) = rig.login("alice").await;
+    let (status, _, _) = rig
+        .send("GET", "/api/code/browser-state", Some(&alice), &[], "")
+        .await;
+    assert!(matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+    ));
+
+    // Only VS Code's own databases and keys: never RAST's storage.
+    for bad in [
+        json!({"version": 1, "databases": {"rast-cache": {}}}),
+        json!({"version": 1, "databases": {}, "local": {"rast.appearance.1": "x"}}),
+        json!({"version": 2, "databases": {}}),
+    ] {
+        let (status, _, _) = put(again.clone(), again_csrf.clone(), json!({"state": bad})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    // Without RAST's CSRF token nothing changes.
+    let (status, _, _) = rig
+        .send(
+            "PUT",
+            "/api/code/browser-state",
+            Some(&again),
+            &[("content-type", "application/json")],
+            &json!({"state": {"version": 1, "databases": {}}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(get(again).await["state"], state);
 }

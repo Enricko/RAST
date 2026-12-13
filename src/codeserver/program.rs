@@ -10,9 +10,8 @@ use std::{
 };
 
 use super::{
-    limits::{Limits, DEFAULT_CPUS, DEFAULT_MEMORY_MB},
-    APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PIDS, PROGRAM, RECONNECT_GRACE_SECS,
-    SOCKET_MOUNT, SOCKET_NAME, TMP_MB, URL_PREFIX,
+    limits::Limits, APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PROGRAM,
+    RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, URL_PREFIX, WINDOW_CLOSED_STOP,
 };
 
 /// One kind of workspace program.
@@ -37,10 +36,14 @@ pub struct Program {
     pub limits: Limits,
     /// Administrators choose its limits ([`super::limits`]).
     pub adjustable: bool,
-    pub pids: u32,
-    pub tmp_mb: u64,
+    /// Processes and threads in one container; `None`: no limit.
+    pub pids: Option<u32>,
+    /// Size of its `/tmp` (memory-backed), in MiB; `None`: the kernel's
+    /// default for a tmpfs (half of the server's memory), and it only takes
+    /// memory for what is written to it.
+    pub tmp_mb: Option<u64>,
     pub max_running: usize,
-    pub idle_stop: Duration,
+    pub stop: StopWhen,
     /// It runs a virtual machine: the container gets `/dev/kvm` (and nothing
     /// else of the server's devices).
     pub kvm: bool,
@@ -49,7 +52,22 @@ pub struct Program {
     pub shares: bool,
 }
 
-/// VS Code (the `code-server` package).
+/// When a workspace stops by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWhen {
+    /// After this long without an open connection.
+    Idle(Duration),
+    /// When its window is closed: no window of the app in the account's
+    /// desktop session (a window there keeps it, also while no browser shows
+    /// it) and no open connection, for this long (a reload, or the moment
+    /// between closing a window and opening it again).
+    WindowClosed(Duration),
+}
+
+/// VS Code (the `code-server` package): no limit on memory or cores unless
+/// administrators chose one, none on processes or `/tmp` (builds and coding
+/// agents start thousands of threads), and it goes on as long as its window
+/// is open in RAST.
 pub static CODE: Program = Program {
     name: "VS Code",
     id: "code",
@@ -60,15 +78,14 @@ pub static CODE: Program = Program {
     socket_mount: SOCKET_MOUNT,
     socket_name: SOCKET_NAME,
     url_prefix: URL_PREFIX,
-    limits: Limits {
-        memory_mb: DEFAULT_MEMORY_MB,
-        cpus: DEFAULT_CPUS,
-    },
+    limits: Limits::NONE,
     adjustable: true,
-    pids: PIDS,
-    tmp_mb: TMP_MB,
+    // Builds and coding agents start thousands of threads, and a full /tmp
+    // or process table breaks VS Code's terminals and previews.
+    pids: None,
+    tmp_mb: None,
     max_running: MAX_RUNNING,
-    idle_stop: IDLE_STOP,
+    stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
     kvm: false,
     shares: true,
 };
@@ -89,14 +106,14 @@ pub static PHONE: Program = Program {
     url_prefix: "/api/android/phone",
     // 2 GB of phone, the emulator around it, and its disk's page cache.
     limits: Limits {
-        memory_mb: 5120,
-        cpus: 6,
+        memory_mb: Some(5120),
+        cpus: Some(6),
     },
     adjustable: false,
-    pids: 2048,
-    tmp_mb: 512,
+    pids: Some(2048),
+    tmp_mb: Some(512),
     max_running: 2,
-    idle_stop: IDLE_STOP,
+    stop: StopWhen::Idle(IDLE_STOP),
     kvm: true,
     shares: false,
 };
