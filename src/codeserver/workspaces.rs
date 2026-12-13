@@ -11,7 +11,7 @@ use std::{
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{still_allowed, Client, Listed, Program, Refused, ShareMount, CODE};
+use super::{program::StopWhen, still_allowed, Client, Listed, Program, Refused, ShareMount, CODE};
 use crate::{
     auth::{AuthUser, Role},
     error::{AppError, AppResult},
@@ -75,7 +75,10 @@ impl Workspaces {
 
     /// A request reached the account's workspace.
     pub fn touch(&self, owner: i64) {
-        let now = Instant::now();
+        self.touch_at(owner, Instant::now());
+    }
+
+    fn touch_at(&self, owner: i64, now: Instant) {
         self.lock()
             .entry(owner)
             .and_modify(|entry| entry.last = now)
@@ -104,11 +107,8 @@ impl Workspaces {
     }
 
     /// Whether the workspace has been unused for `idle` (no open WebSocket,
-    /// no request). An account seen for the first time starts its count now.
-    fn idle(&self, owner: i64, idle: Duration) -> bool {
-        self.idle_at(owner, idle, Instant::now())
-    }
-
+    /// no request) at `now`. An account seen for the first time starts its
+    /// count then.
     fn idle_at(&self, owner: i64, idle: Duration, now: Instant) -> bool {
         let mut uses = self.lock();
         let entry = uses.entry(owner).or_insert(Use {
@@ -236,8 +236,10 @@ pub async fn set_keeps_running(state: &AppState, owner: i64, on: bool) -> AppRes
     Ok(())
 }
 
-/// Every minute, stop workspaces that are idle (and not kept running),
-/// whose account may no longer use VS Code (deactivated, lost the app), or when the package is gone.
+/// Every minute, stop workspaces that are no longer used (VS Code: its
+/// window was closed; a phone: idle) and not kept running, whose account may
+/// no longer use the app (deactivated, lost the app), or when the package is
+/// gone.
 pub fn spawn_reapers(state: &AppState) {
     for workspaces in [&state.code, &state.phones] {
         spawn_reaper(state.clone(), workspaces.clone());
@@ -295,11 +297,51 @@ pub(super) async fn reason_to_stop(
     if !workspace.running {
         return Some("not running anymore");
     }
-    let kept = program.id == CODE.id && keeps_running(state, owner).await.ok()?;
-    if workspaces.idle(owner, program.idle_stop) && !kept {
-        return Some("idle");
+    unused(state, workspaces, owner, Instant::now()).await
+}
+
+/// Why a workspace the account may still use stops now, if it does: no one
+/// uses it anymore (VS Code: its window was closed; a phone: idle), and its
+/// administrator does not keep it running. `None` when that cannot be told.
+pub(super) async fn unused(
+    state: &AppState,
+    workspaces: &Workspaces,
+    owner: i64,
+    now: Instant,
+) -> Option<&'static str> {
+    let program = workspaces.program();
+    if program.id == CODE.id && keeps_running(state, owner).await.ok()? {
+        return None;
     }
-    None
+    match program.stop {
+        StopWhen::Idle(idle) => workspaces.idle_at(owner, idle, now).then_some("idle"),
+        StopWhen::WindowClosed(grace) => {
+            if window_open(state, owner, program.app_id).await.ok()? {
+                // The time without a window counts from the last look that
+                // saw one.
+                workspaces.touch_at(owner, now);
+                return None;
+            }
+            workspaces
+                .idle_at(owner, grace, now)
+                .then_some("its window was closed")
+        }
+    }
+}
+
+/// Whether the account's desktop session has a window of the app, open or
+/// minimized: it stays there while the account is signed out or no browser
+/// shows the desktop, until the window is closed.
+pub(super) async fn window_open(state: &AppState, owner: i64, app_id: &str) -> AppResult<bool> {
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desktop_sessions, json_each(desktop_sessions.state, '$.windows') AS w
+                        WHERE desktop_sessions.user_id = ? AND json_extract(w.value, '$.appId') = ?)",
+    )
+    .bind(owner)
+    .bind(app_id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(open)
 }
 
 /// Whether the workspace has a shared folder mounted that its account lost,
@@ -331,13 +373,9 @@ pub async fn stop_for(state: &AppState, owner: i64) {
     }
 }
 
-/// Whether an account may use the program now (active, granted the app); no when
-/// that cannot be told.
-pub async fn allowed(state: &AppState, program: &Program, user_id: i64) -> bool {
-    may_use(state, program, user_id).await.unwrap_or(false)
-}
-
-async fn may_use(state: &AppState, program: &Program, user_id: i64) -> AppResult<bool> {
+/// Whether an account may use the program now (active, granted the app); an
+/// error when that cannot be told.
+pub(super) async fn may_use(state: &AppState, program: &Program, user_id: i64) -> AppResult<bool> {
     let Some(user) = account(state, user_id).await? else {
         return Ok(false);
     };

@@ -374,7 +374,8 @@ async fn websocket(
 }
 
 /// How often an open connection's session is checked.
-const SESSION_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const SESSION_CHECK: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 /// Returns once the account's session or access to the program has ended.
 async fn watch_session(state: &AppState, program: &Program, user: &AuthUser) {
@@ -399,7 +400,12 @@ async fn watch_session(state: &AppState, program: &Program, user: &AuthUser) {
             Ok(Some((role,))) if role != user.role.as_str() => return,
             Ok(Some(_)) => {}
         }
-        if !super::workspaces::allowed(state, program, user.id).await {
+        // Like the reaper: access that cannot be told now (RAST is starting,
+        // App Center has not listed its apps yet) ends nothing.
+        if matches!(
+            super::workspaces::may_use(state, program, user.id).await,
+            Ok(false)
+        ) {
             return;
         }
     }

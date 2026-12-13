@@ -10,8 +10,8 @@ use std::{
 };
 
 use super::{
-    ADMIN_MEMORY_MB, APP_ID, CPUS, IDLE_STOP, MAX_RUNNING, MEMORY_MB, PACKAGE_ID, PACKAGE_MOUNT,
-    PIDS, PROGRAM, RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, TMP_MB, URL_PREFIX,
+    APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PROGRAM, RECONNECT_GRACE_SECS,
+    SOCKET_MOUNT, SOCKET_NAME, URL_PREFIX, WINDOW_CLOSED_STOP,
 };
 
 /// One kind of workspace program.
@@ -31,14 +31,14 @@ pub struct Program {
     pub socket_name: &'static str,
     /// Where RAST serves it (no trailing slash).
     pub url_prefix: &'static str,
-    /// Memory for accounts that are not administrators, and for those.
-    pub memory_mb: u64,
-    pub admin_memory_mb: u64,
-    pub cpus: &'static str,
-    pub pids: u32,
-    pub tmp_mb: u64,
+    /// What one container may use; `None`: as much as the server has.
+    pub limits: Option<Limits>,
+    /// Size of its `/tmp` (memory-backed), in MiB; `None`: the kernel's
+    /// default for a tmpfs (half of the server's memory), and it only takes
+    /// memory for what is written to it.
+    pub tmp_mb: Option<u64>,
     pub max_running: usize,
-    pub idle_stop: Duration,
+    pub stop: StopWhen,
     /// It runs a virtual machine: the container gets `/dev/kvm` (and nothing
     /// else of the server's devices).
     pub kvm: bool,
@@ -47,7 +47,33 @@ pub struct Program {
     pub shares: bool,
 }
 
-/// VS Code (the `code-server` package).
+/// Memory, CPUs and processes of one container.
+#[derive(Debug)]
+pub struct Limits {
+    /// Memory (and memory + swap) for accounts that are not administrators,
+    /// and for those, in MiB.
+    pub memory_mb: u64,
+    pub admin_memory_mb: u64,
+    pub cpus: &'static str,
+    /// Processes and threads.
+    pub pids: u32,
+}
+
+/// When a workspace stops by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWhen {
+    /// After this long without an open connection.
+    Idle(Duration),
+    /// When its window is closed: no window of the app in the account's
+    /// desktop session (a window there keeps it, also while no browser shows
+    /// it) and no open connection, for this long (a reload, or the moment
+    /// between closing a window and opening it again).
+    WindowClosed(Duration),
+}
+
+/// VS Code (the `code-server` package): what runs in it (builds, coding
+/// agents, their terminals) may use the server as it needs, and it goes on
+/// as long as its window is open in RAST.
 pub static CODE: Program = Program {
     name: "VS Code",
     id: "code",
@@ -58,13 +84,10 @@ pub static CODE: Program = Program {
     socket_mount: SOCKET_MOUNT,
     socket_name: SOCKET_NAME,
     url_prefix: URL_PREFIX,
-    memory_mb: MEMORY_MB,
-    admin_memory_mb: ADMIN_MEMORY_MB,
-    cpus: CPUS,
-    pids: PIDS,
-    tmp_mb: TMP_MB,
+    limits: None,
+    tmp_mb: None,
     max_running: MAX_RUNNING,
-    idle_stop: IDLE_STOP,
+    stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
     kvm: false,
     shares: true,
 };
@@ -84,13 +107,15 @@ pub static PHONE: Program = Program {
     socket_name: "phone.sock",
     url_prefix: "/api/android/phone",
     // 2 GB of phone, the emulator around it, and its disk's page cache.
-    memory_mb: 5120,
-    admin_memory_mb: 5120,
-    cpus: "6",
-    pids: 2048,
-    tmp_mb: 512,
+    limits: Some(Limits {
+        memory_mb: 5120,
+        admin_memory_mb: 5120,
+        cpus: "6",
+        pids: 2048,
+    }),
+    tmp_mb: Some(512),
     max_running: 2,
-    idle_stop: IDLE_STOP,
+    stop: StopWhen::Idle(IDLE_STOP),
     kvm: true,
     shares: false,
 };
@@ -145,13 +170,15 @@ impl Program {
             .join(self.socket_name)
     }
 
-    /// Memory of one container: only administrators' have a network.
-    pub fn memory(&self, network: bool) -> u64 {
-        if network {
-            self.admin_memory_mb
+    /// Memory of one container, if it has a limit: only administrators'
+    /// have a network.
+    pub fn memory(&self, network: bool) -> Option<u64> {
+        let limits = self.limits.as_ref()?;
+        Some(if network {
+            limits.admin_memory_mb
         } else {
-            self.memory_mb
-        }
+            limits.memory_mb
+        })
     }
 
     /// The program's arguments; `home` is the home folder in the container.

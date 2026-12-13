@@ -31,8 +31,11 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
   the person may use at `/shared/<name>` ([below](#shared-folders)), and
   nothing else of the server (`/usr`, `/var`, `/boot` and the rest are the
   image's own, read-only), RAST's service account as the user (not root), no
-  capabilities, `no-new-privileges`, a read-only system, `/tmp` in memory
-  (512 MB), 2 GB memory (administrators: 4 GB), 2 CPUs and 1024 processes. App Center's runtimes
+  capabilities, `no-new-privileges` and a read-only system. It has **no
+  limit** on memory, CPUs or processes, and `/tmp` (in memory) has the
+  kernel's usual size: builds and coding agents in its terminals use the
+  server as they need, so nothing in it is killed or refused for hitting a
+  limit. App Center's runtimes
   are on `PATH`, read-only, as in Terminal. The package's folder is mounted
   read-only at `/opt/code-server`. At most 8 run on the server at once.
 - **No ports, no password.** code-server listens only on a Unix socket in
@@ -48,7 +51,8 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
   code-server cannot set RAST cookies, clear site data or register a service
   worker scope beyond `/code/`. Its WebSockets are checked again every
   minute: signing out, being turned off, a role change or losing the grant
-  ends them.
+  ends them. A check that cannot tell (RAST starting, App Center not ready)
+  ends nothing.
 - **Network.** Administrators' code-servers are on Docker's network, so they
   can install extensions from [Open VSX](https://open-vsx.org/) and use
   `git` remotes. Everyone else's has **no network**, like Terminal sandboxes
@@ -58,20 +62,30 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
 - **Coming back.** The window stays in the person's desktop session: after a
   reload, the next sign-in or on another device it opens again on the folder
   that was open in VS Code, and VS Code shows its terminals again, with what
-  still runs in them. VS Code keeps its own layout in each browser, so on a
-  new device the terminal panel may be closed: Ctrl+` opens it.
-- **Stopping.** A code-server stops 30 minutes after its last window
-  closes (unless it is [kept running](#keep-running)), when the person loses the grant, is turned off or changes role,
-  and when the package is removed or updated (the next window starts the new
-  version). Settings and extensions stay in the home folder
-  (`~/.local/share/code-server`, `~/.config/code-server`).
+  still runs in them.
+- **The person's setup.** Settings, keybindings, snippets and extensions are
+  in the home folder (`~/.local/share/code-server`,
+  `~/.config/code-server`). What VS Code keeps in the browser instead (its
+  layout, trusted folders, disabled extensions, profiles, recently opened
+  folders, terminal history) the window saves to RAST for the account
+  (`/api/code/browser-state`) and puts back before VS Code loads when the
+  browser has another account's, none, or an older one: signing out and in,
+  another browser or another device shows the same VS Code, and two accounts
+  that use one browser each see their own.
+- **Running and stopping.** A code-server runs **as long as its window is
+  open** on the person's desktop, minimized too, also when no browser shows
+  the desktop (the tab or the browser closed, the person signed out): the
+  window stays in their desktop session. It stops 2 minutes after the window
+  is closed and no tab shows VS Code (unless it is
+  [kept running](#keep-running)), when the person loses the grant, is turned
+  off or changes role, and when the package is removed or updated (the next
+  window starts the new version).
 
 ## Keep running
 
 Administrators have a **Keep running** switch in the window's title bar. With
 it on, their code-server and everything that runs in its terminals (a build, a
-coding agent) go on when the window, the browser or the computer is closed,
-until they turn it off. The switch is the account's own, on every device.
+coding agent) go on also when the window is closed, until they turn it off. The switch is the account's own, on every device.
 
 What still ends it:
 
@@ -82,7 +96,8 @@ What still ends it:
 
 A restart or an update of RAST does not: a code-server that runs stays as it
 is, and what changed for new ones (limits, runtimes) applies when it next
-starts. Start long jobs in VS Code's **terminal**: extensions
+starts: one started before this version keeps its old limits until its
+window is closed and opened again. Start long jobs in VS Code's **terminal**: extensions
 run in VS Code's extension host, which may end with the window.
 
 Programs installed into `~/.local/bin` are on `PATH` in VS Code's terminals.

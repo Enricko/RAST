@@ -19,7 +19,8 @@
 //!   code-server package read-only;
 //! * a read-only system, a memory `/tmp`, no capabilities,
 //!   `no-new-privileges`, the account's uid (File Station sees the files as
-//!   usual), limits on memory, CPU and processes;
+//!   usual); no limits on memory, CPU or processes for VS Code, whose
+//!   terminals run builds and coding agents (a phone has them, [`PHONE`]);
 //! * no network for accounts that are not administrators, as in a Terminal
 //!   sandbox (Docker's bridge reaches the server's services and its private
 //!   networks); Docker's bridge for administrators, who have a root shell on
@@ -27,10 +28,12 @@
 //!
 //! code-server listens on a Unix socket the worker shares with the web
 //! server ([`Program::workspace_socket`]); RAST serves it at [`URL_PREFIX`] to the
-//! signed-in account ([`proxy`]), with code-server's own sign-in off. A
-//! workspace stops after [`IDLE_STOP`] without an open window, unless an
-//! administrator keeps theirs running ([`workspaces::keeps_running`]), and
-//! when the account loses the app.
+//! signed-in account ([`proxy`]), with code-server's own sign-in off. VS Code
+//! goes on while its window is open on the account's desktop, also when no
+//! browser shows the desktop (signed out, the tab closed), and stops
+//! [`WINDOW_CLOSED_STOP`] after the window was closed, unless an administrator
+//! keeps theirs running ([`workspaces::keeps_running`]); it also stops when
+//! the account loses the app.
 //!
 //! Accounts that are not administrators need an administrator's grant
 //! (Control Panel → Groups or Users, like Terminal): VS Code runs their code.
@@ -81,22 +84,13 @@ pub const WORKSPACE_MOUNT: &str = "/rast";
 /// The workspace file in [`WORKSPACE_MOUNT`].
 pub const WORKSPACE_FILE: &str = "RAST.code-workspace";
 
-/// Memory (and memory + swap) of one workspace, in MiB: VS Code's server,
-/// its extension host and language servers.
-pub const MEMORY_MB: u64 = 2048;
-/// The same for an administrator's workspace, which may be left working
-/// alone for hours (builds, coding agents).
-pub const ADMIN_MEMORY_MB: u64 = 4096;
-/// CPUs one workspace may use.
-pub const CPUS: &str = "2";
-/// Processes (and threads) in one workspace.
-pub const PIDS: u32 = 1024;
-/// Size of `/tmp` (memory-backed, counts towards [`MEMORY_MB`]), in MiB.
-pub const TMP_MB: u64 = 512;
 /// Workspaces running at once on the server.
 pub const MAX_RUNNING: usize = 8;
-/// A workspace without an open window for this long stops.
+/// An Android phone without an open window for this long stops.
 pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+/// VS Code stops once its window has been closed (and no browser tab shows
+/// it) for this long: a reload or a window opened again at once keeps it.
+pub const WINDOW_CLOSED_STOP: Duration = Duration::from_secs(2 * 60);
 /// How long code-server waits for a window that lost its connection (a
 /// laptop asleep) before it lets go of it and of terminals detached from it,
 /// in seconds; its own default is 3 hours. RAST decides when a workspace

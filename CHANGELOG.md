@@ -9,6 +9,27 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Changed
+
+- VS Code has no limit on memory, CPUs or processes anymore, and its `/tmp`
+  has the kernel's usual size: builds and coding agents in its terminals no
+  longer stop VS Code's terminals or kill it after a while. A VS Code started
+  before this version keeps its old limits until its window is closed and
+  opened again.
+- VS Code runs as long as its window is open on the desktop, also when the
+  browser tab is closed or you signed out, and stops 2 minutes after the
+  window is closed (no more stop after 30 minutes without a window).
+
+### Fixed
+
+- VS Code's connections are no longer cut while RAST cannot tell for a moment
+  whether the account may use VS Code.
+- VS Code's layout, trusted folders, disabled extensions, profiles and recent
+  folders, which VS Code keeps in the browser, are saved for the account and
+  come back after signing out and in, in another browser or on another
+  device (needs the code-server package's window that saves them). Database
+  change: `code_browser_state` (schema v38).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

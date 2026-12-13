@@ -606,24 +606,16 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         &format!("{}:{}", home.uid, home.gid),
         "--read-only",
         "--tmpfs",
-        &format!(
-            "/tmp:rw,exec,nosuid,nodev,size={}m,mode=1777",
-            program.tmp_mb
-        ),
+        &match program.tmp_mb {
+            Some(size) => format!("/tmp:rw,exec,nosuid,nodev,size={size}m,mode=1777"),
+            None => "/tmp:rw,exec,nosuid,nodev,mode=1777".to_string(),
+        },
         "--cap-drop",
         "ALL",
         "--security-opt",
         "no-new-privileges",
         "--network",
         network_mode(spec.network),
-        "--memory",
-        &format!("{}m", program.memory(spec.network)),
-        "--memory-swap",
-        &format!("{}m", program.memory(spec.network)),
-        "--cpus",
-        program.cpus,
-        "--pids-limit",
-        &program.pids.to_string(),
         "--init",
         "--restart",
         "no",
@@ -656,6 +648,18 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
             home_target.display()
         ),
     ]);
+    if let (Some(limits), Some(memory)) = (&program.limits, program.memory(spec.network)) {
+        run.extend(args(&[
+            "--memory",
+            &format!("{memory}m"),
+            "--memory-swap",
+            &format!("{memory}m"),
+            "--cpus",
+            limits.cpus,
+            "--pids-limit",
+            &limits.pids.to_string(),
+        ]));
+    }
     if let Some(group) = spec.kvm_group {
         run.extend(args(&[
             "--device",
@@ -926,7 +930,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(after("--network"), "none");
-        assert_eq!(after("--memory"), "2048m");
+        // What runs in VS Code (builds, coding agents) may use the server as
+        // it needs: no limit on memory, CPUs or processes, nor on /tmp.
+        for flag in ["--memory", "--memory-swap", "--cpus", "--pids-limit"] {
+            assert!(!run.iter().any(|a| a == flag), "{flag}: {run:?}");
+        }
+        assert_eq!(after("--tmpfs"), "/tmp:rw,exec,nosuid,nodev,mode=1777");
         assert_eq!(after("--user"), "993:980");
         assert_eq!(after("--cap-drop"), "ALL");
         assert_eq!(after("--security-opt"), "no-new-privileges");
@@ -959,8 +968,7 @@ mod tests {
         let run = build(true, None);
         let network = run.iter().position(|a| a == "--network").unwrap();
         assert_eq!(run[network + 1], "bridge");
-        let memory = run.iter().position(|a| a == "--memory").unwrap();
-        assert_eq!(run[memory + 1], "4096m");
+        assert!(!run.iter().any(|a| a == "--memory"));
         // App Center's runtimes come first on PATH (VS Code's terminals are
         // not login shells).
         let run = build(
@@ -1175,6 +1183,14 @@ mod tests {
         assert_eq!(after("--cap-drop"), "ALL");
         assert_eq!(after("--security-opt"), "no-new-privileges");
         assert_eq!(after("--user"), "993:980");
+        // A phone keeps its limits.
+        assert_eq!(after("--memory"), "5120m");
+        assert_eq!(after("--cpus"), "6");
+        assert_eq!(after("--pids-limit"), "2048");
+        assert_eq!(
+            after("--tmpfs"),
+            "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777"
+        );
         assert!(run.contains(&"--read-only".to_string()));
         assert!(!run
             .iter()

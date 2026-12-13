@@ -70,7 +70,7 @@ export function attachCodeWindow(ctx: AppContext): void {
     onChange: (on) => void set(on),
   });
   keep.el.title =
-    "VS Code and what runs in its terminals go on when this window, the browser or your computer is closed. Off: they stop after 30 minutes without a window.";
+    "VS Code and what runs in its terminals go on also when this window is closed. Off: they go on while this window is open (also when the browser is closed) and stop once it is closed.";
 
   async function set(on: boolean): Promise<void> {
     keep.input.disabled = true;
@@ -80,7 +80,7 @@ export function attachCodeWindow(ctx: AppContext): void {
       ctx.toast.success(
         on
           ? "VS Code keeps running when you close it"
-          : "VS Code stops 30 minutes after its last window closes",
+          : "VS Code stops once its window is closed",
       );
     } catch (error) {
       if (closed) return;
