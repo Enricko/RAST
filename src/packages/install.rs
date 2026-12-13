@@ -932,13 +932,35 @@ pub fn run_checks(
                 // Java finds its home folder in the account database, not in
                 // HOME, so Gradle would write to the service account's home,
                 // which the sandbox does not allow.
-                .env("GRADLE_USER_HOME", home.join("gradle")),
+                .env("GRADLE_USER_HOME", home.join("gradle"))
+                // The sandbox keeps /etc/gitconfig unreadable, and git stops
+                // when the file is there and cannot be read. Flutter asks git
+                // for its own version.
+                .env("GIT_CONFIG_NOSYSTEM", "1"),
             &confinement,
             home,
             CHECK_TIMEOUT,
             CHECK_OUTPUT_LIMIT,
-        )
-        .map_err(|e| format!("{label} check ({command}) failed: {e}"))?;
+        );
+        let output = match output {
+            Ok(output) => output,
+            Err(e) if excused_without_jit(untrusted, sandbox::jit_refused(), &e) => {
+                tracing::info!(
+                    package = %manifest.id,
+                    %command,
+                    "check left out: the service may not run programs that compile as they run"
+                );
+                results.push(CheckResult {
+                    label,
+                    command,
+                    output: "left out: it compiles code as it runs, which RAST's own service \
+                             may not do; the files match the official release"
+                        .to_string(),
+                });
+                continue;
+            }
+            Err(e) => return Err(format!("{label} check ({command}) failed: {e}")),
+        };
         if !output.contains(&check.expect) {
             return Err(format!(
                 "{label} check ({command}) printed {:?}, expected it to contain {:?}",
@@ -953,6 +975,16 @@ pub fn run_checks(
         });
     }
     Ok(results)
+}
+
+/// Whether a failed check says nothing about the package: Java and Dart
+/// compile code as they run, and RAST's service refuses that to itself and
+/// everything it starts (`MemoryDenyWriteExecute`). The same programs run
+/// normally in shells, apps and other services. Official packages only: the
+/// catalog's workflow ran these checks on the same files (SHA-256), which
+/// nobody did for an imported one.
+fn excused_without_jit(untrusted: bool, jit_refused: bool, error: &str) -> bool {
+    !untrusted && jit_refused && sandbox::stopped_without_jit(error)
 }
 
 fn first_line(text: &str) -> String {
@@ -1692,6 +1724,44 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let checks = run_checks(&m, &root, &home, false, None).unwrap();
         assert_eq!(checks[0].output, format!("demo 1.0.0 {}", root.display()));
+    }
+
+    /// Git (Flutter asks it for its own version) stops when the server has an
+    /// `/etc/gitconfig`, which the sandbox does not let it read: the checks
+    /// leave the server's git settings out.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "package checks run only on Linux")]
+    fn checks_leave_the_servers_git_settings_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let demo = root.join("bin/demo");
+        fs::write(
+            &demo,
+            "#!/bin/sh\necho \"demo 1.0.0 nosystem=$GIT_CONFIG_NOSYSTEM\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&demo, fs::Permissions::from_mode(0o755)).unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let manifest = manifest_for("1.0.0", "demo 1.0.0");
+        let checks = run_checks(&manifest, &root, &home, false, None).unwrap();
+        assert_eq!(checks[0].output, "demo 1.0.0 nosystem=1");
+    }
+
+    #[test]
+    fn a_check_stopped_for_want_of_jit_is_excused_for_official_packages_only() {
+        let java = "exited with exit status: 1: Error occurred during initialization of VM / \
+                    Failed to mark memory page as executable";
+        assert!(excused_without_jit(false, true, java));
+        assert!(!excused_without_jit(true, true, java));
+        // Where the service allows it, the same words are a real failure.
+        assert!(!excused_without_jit(false, false, java));
+        assert!(!excused_without_jit(
+            false,
+            true,
+            "exited with exit status: 128: fatal"
+        ));
     }
 
     /// A tool that runs on another runtime (Composer on PHP) is checked with

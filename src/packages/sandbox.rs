@@ -56,6 +56,54 @@ pub fn imported_unsupported_reason() -> Option<String> {
     })
 }
 
+/// What runtimes that compile code as they run print when the service they run
+/// under refuses executable memory (`MemoryDenyWriteExecute` in
+/// `rast.service`): the Java VM (Java, Kotlin, Gradle, Maven) and the Dart VM
+/// (Flutter). Every part of one entry has to be there.
+const NO_JIT_MESSAGES: &[&[&str]] = &[
+    &["Failed to mark memory page as executable"],
+    &["virtual_memory_posix.cc", "mmap failed: 13"],
+    &["virtual_memory_posix.cc", "mmap failed: 1 "],
+];
+
+/// Whether a check failed with one of [`NO_JIT_MESSAGES`].
+pub fn stopped_without_jit(error: &str) -> bool {
+    NO_JIT_MESSAGES
+        .iter()
+        .any(|parts| parts.iter().all(|part| error.contains(part)))
+}
+
+/// Whether this process, and so every check it starts, is refused memory that
+/// is writable and executable. Asked of the kernel once: systemd sets the
+/// limit up in different ways, and all of them refuse this mapping.
+pub fn jit_refused() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static REFUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *REFUSED.get_or_init(|| {
+            const LEN: usize = 4096;
+            // SAFETY: a new private mapping that nothing uses, removed at once.
+            unsafe {
+                let page = libc::mmap(
+                    std::ptr::null_mut(),
+                    LEN,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if page == libc::MAP_FAILED {
+                    return true;
+                }
+                libc::munmap(page, LEN);
+                false
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
@@ -715,6 +763,27 @@ mod tests {
         );
         assert_eq!(failure_excerpt(&"x\n".repeat(50)), "x / x / x / x / x / x");
         assert!(failure_excerpt(&"y".repeat(2000)).ends_with('…'));
+    }
+
+    #[test]
+    fn only_the_jit_messages_count_as_stopped_without_jit() {
+        assert!(stopped_without_jit(
+            "exited with exit status: 1: Error occurred during initialization of VM / \
+             Failed to mark memory page as executable - check if grsecurity/PaX is enabled"
+        ));
+        assert!(stopped_without_jit(
+            "exited with signal: 6 (SIGABRT) (core dumped): \
+             ../../runtime/vm/virtual_memory_posix.cc: 86: error: mmap failed: 13 (Permission denied)"
+        ));
+        for other in [
+            "exited with signal: 6 (SIGABRT) (core dumped): ",
+            "exited with exit status: 1: mmap failed: 13 (Permission denied)",
+            // Out of memory is a problem of its own.
+            "../../runtime/vm/virtual_memory_posix.cc: 86: error: mmap failed: 12 (Cannot allocate memory)",
+            "exited with exit status: 127: error while loading shared libraries: libz.so.1",
+        ] {
+            assert!(!stopped_without_jit(other), "{other}");
+        }
     }
 
     #[test]
