@@ -50,6 +50,13 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
         Some(crate::codeserver::APP_ID)
     } else if path == "/api/android" || path.starts_with("/api/android/") {
         Some(crate::codeserver::PHONE.app_id)
+    } else if path == "/api/mysql" || path.starts_with("/api/mysql/") {
+        Some(crate::codeserver::MYSQL.app_id)
+    } else if path == "/api/phpmyadmin"
+        || path.starts_with("/api/phpmyadmin/")
+        || crate::codeserver::proxy::is_phpmyadmin_path(path)
+    {
+        Some(crate::codeserver::PHPMYADMIN.app_id)
     } else if path == "/api/studio" || path.starts_with("/api/studio/") {
         Some("studio")
     } else if path == "/api/ai" || path.starts_with("/api/ai/") {

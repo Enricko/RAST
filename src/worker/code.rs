@@ -432,12 +432,16 @@ impl CodeLauncher {
     async fn stop(&self, owner: i64) {
         let _one_at_a_time = self.busy.lock().await;
         let container = self.program.container(owner);
-        if self.program.kvm {
-            // Android shuts down first: what its apps saved in the last
-            // seconds is lost otherwise.
+        if let Some(grace) = self.program.stop_grace {
+            // Android and MySQL shut down first: what Android's apps saved in
+            // the last seconds is lost otherwise, and MySQL writes out what
+            // it holds.
             let _ = self
                 .sandbox
-                .docker(args(&["stop", "-t", "18", &container]), QUICK)
+                .docker(
+                    args(&["stop", "-t", &grace.to_string(), &container]),
+                    QUICK.max(Duration::from_secs(u64::from(grace) + 10)),
+                )
                 .await;
         }
         if let Ok(output) = self

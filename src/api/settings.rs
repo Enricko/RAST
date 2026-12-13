@@ -250,10 +250,12 @@ pub async fn set_app_resources(
     )
     .await;
     let mut applied = state.code.apply_limits(&state).await.unwrap_or_default();
-    let phones = state.phones.apply_limits(&state).await.unwrap_or_default();
-    applied.now += phones.now;
-    applied.later += phones.later;
-    applied.failed += phones.failed;
+    for others in [&state.phones, &state.mysql, &state.phpmyadmin] {
+        let more = others.apply_limits(&state).await.unwrap_or_default();
+        applied.now += more.now;
+        applied.later += more.later;
+        applied.failed += more.failed;
+    }
     let mut view = resources_view(host, body);
     view["applied"] = json!(applied);
     Ok(Json(view))

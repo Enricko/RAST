@@ -1,8 +1,9 @@
 //! The programs RAST runs for one account in a container of its own, next to
-//! its Terminal sandbox: VS Code ([`CODE`]) and an Android phone ([`PHONE`]).
-//! Both come from App Center, work on the account's home folder, listen on a
-//! Unix socket only and are served by RAST to the signed-in account. What
-//! differs is written down here; everything else is shared.
+//! its Terminal sandbox: VS Code ([`CODE`]), an Android phone ([`PHONE`]), a
+//! MySQL server ([`MYSQL`]) and phpMyAdmin ([`PHPMYADMIN`]). All come from
+//! App Center, work on the account's home folder, listen on a Unix socket
+//! only and are served by RAST to the signed-in account. What differs is
+//! written down here; everything else is shared.
 
 use std::{
     path::{Path, PathBuf},
@@ -51,6 +52,26 @@ pub struct Program {
     /// It shows the shared folders the account may use, beside its home
     /// folder.
     pub shares: bool,
+    /// How the program is started ([`Program::args`]).
+    pub launch: Launch,
+    /// RAST passes its requests on with [`Self::url_prefix`] kept in the
+    /// path: the program's pages live below the same path as in the browser
+    /// (phpMyAdmin's links and cookies name it).
+    pub keep_prefix: bool,
+    /// Seconds it may take to shut down cleanly once asked (a phone saving
+    /// its apps' data, a database writing out what it holds) before it is
+    /// stopped hard; `None`: stopped at once.
+    pub stop_grace: Option<u32>,
+}
+
+/// How a program is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    /// code-server's own options, on [`Program::socket_name`].
+    CodeServer,
+    /// `<program> serve <socket>`: RAST's own programs in App Center
+    /// packages (they answer on the socket once ready).
+    Serve,
 }
 
 /// When a workspace stops by itself.
@@ -63,6 +84,10 @@ pub enum StopWhen {
     /// it) and no open connection, for this long (a reload, or the moment
     /// between closing a window and opening it again).
     WindowClosed(Duration),
+    /// Only when the account turns it off: it is switched on and off, and
+    /// what is switched on starts again by itself (after the server
+    /// restarted, the package was updated). A database other programs use.
+    Manual,
 }
 
 /// VS Code (the `code-server` package): no limit on memory or cores unless
@@ -89,6 +114,9 @@ pub static CODE: Program = Program {
     stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
     kvm: false,
     shares: true,
+    launch: Launch::CodeServer,
+    keep_prefix: false,
+    stop_grace: None,
 };
 
 /// An Android phone (the `android-emulator` package): the package's program
@@ -115,7 +143,77 @@ pub static PHONE: Program = Program {
     stop: StopWhen::Idle(IDLE_STOP),
     kvm: true,
     shares: false,
+    launch: Launch::Serve,
+    keep_prefix: false,
+    stop_grace: Some(18),
 };
+
+/// A MySQL server of the account's own (the `mysql` package): its databases
+/// are files in the account's home folder ([`MYSQL_DIR`]), and it listens on
+/// a socket there ([`MYSQL_SOCKET`]) and on no port, so the account's
+/// programs reach it from Terminal, VS Code and phpMyAdmin, and no one
+/// else's do. It runs while the account has it switched on.
+pub static MYSQL: Program = Program {
+    name: "MySQL",
+    id: "mysql",
+    app_id: "mysql",
+    package_id: "mysql",
+    program: "bin/rast-mysql",
+    package_mount: "/opt/rast-mysql",
+    socket_mount: "/run/rast-mysql",
+    socket_name: "mysql.sock",
+    url_prefix: "/api/mysql/server",
+    // As administrators choose in Control Panel → Settings → App resources.
+    limits: Limits::NONE,
+    adjustable: true,
+    pids: None,
+    tmp_mb: None,
+    max_running: 64,
+    stop: StopWhen::Manual,
+    kvm: false,
+    shares: false,
+    launch: Launch::Serve,
+    keep_prefix: false,
+    // InnoDB writes out what it holds; a hard stop costs a recovery at the
+    // next start, never data that was committed.
+    stop_grace: Some(25),
+};
+
+/// phpMyAdmin (the `phpmyadmin` package) for the account's own MySQL server:
+/// signed in as the server's `root` through its socket in the home folder,
+/// served at `/phpmyadmin/` while its window is open.
+pub static PHPMYADMIN: Program = Program {
+    name: "phpMyAdmin",
+    id: "phpmyadmin",
+    app_id: "phpmyadmin",
+    package_id: "phpmyadmin",
+    program: "bin/rast-phpmyadmin",
+    package_mount: "/opt/rast-phpmyadmin",
+    socket_mount: "/run/rast-phpmyadmin",
+    socket_name: "http.sock",
+    url_prefix: "/phpmyadmin",
+    limits: Limits::NONE,
+    adjustable: true,
+    pids: None,
+    tmp_mb: None,
+    max_running: MAX_RUNNING,
+    stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
+    kvm: false,
+    shares: false,
+    launch: Launch::Serve,
+    keep_prefix: true,
+    stop_grace: None,
+};
+
+/// The account's MySQL server keeps its files here, below the home folder:
+/// `data/`, its log, and the password of its `root`
+/// ([`MYSQL_CLIENT_FILE`]).
+pub const MYSQL_DIR: &str = ".local/share/rast-mysql";
+/// The account's MySQL server listens here, below the home folder.
+pub const MYSQL_SOCKET: &str = ".local/share/rast-mysql/mysqld.sock";
+/// `[client]` options for the account's MySQL server (socket, user `root`
+/// and its password), below the home folder: `mysql --defaults-file=…`.
+pub const MYSQL_CLIENT_FILE: &str = ".local/share/rast-mysql/client.cnf";
 
 /// The adb server of the person's phone, below their home folder: the phone's
 /// container and their VS Code share that folder and nothing else.
@@ -170,7 +268,7 @@ impl Program {
     /// The program's arguments; `home` is the home folder in the container.
     pub fn args(&self, home: &str) -> Vec<String> {
         let socket = format!("{}/{}", self.socket_mount, self.socket_name);
-        if self.kvm {
+        if self.launch == Launch::Serve {
             return vec!["serve".into(), socket];
         }
         let grace = RECONNECT_GRACE_SECS.to_string();
@@ -199,9 +297,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_two_programs_share_nothing_by_name() {
+    fn the_programs_share_nothing_by_name() {
         let worker = Path::new("/run/rast/worker.sock");
-        for (program, id) in [(&CODE, "code"), (&PHONE, "android")] {
+        for (program, id) in [
+            (&CODE, "code"),
+            (&PHONE, "android"),
+            (&MYSQL, "mysql"),
+            (&PHPMYADMIN, "phpmyadmin"),
+        ] {
             assert_eq!(program.container(7), format!("rast-{id}-7"));
             assert_eq!(program.label_user(), format!("rast.{id}.user"));
             assert_eq!(
@@ -221,5 +324,30 @@ mod tests {
             ["serve", "/run/rast-android/phone.sock"]
         );
         assert!(crate::access::app_admin_only(PHONE.app_id));
+    }
+
+    #[test]
+    fn mysql_and_phpmyadmin_are_rasts_own_programs() {
+        assert_eq!(
+            MYSQL.args("/home/alice"),
+            ["serve", "/run/rast-mysql/mysql.sock"]
+        );
+        assert_eq!(
+            PHPMYADMIN.args("/home/alice"),
+            ["serve", "/run/rast-phpmyadmin/http.sock"]
+        );
+        assert_eq!(MYSQL.stop, StopWhen::Manual);
+        assert!(matches!(PHPMYADMIN.stop, StopWhen::WindowClosed(_)));
+        assert!(PHPMYADMIN.keep_prefix && !MYSQL.keep_prefix && !CODE.keep_prefix);
+        assert!(MYSQL.stop_grace.is_some() && CODE.stop_grace.is_none());
+        assert!(MYSQL.adjustable && PHPMYADMIN.adjustable);
+        assert!(!MYSQL.kvm && !PHPMYADMIN.kvm && !MYSQL.shares && !PHPMYADMIN.shares);
+        assert!(MYSQL_SOCKET.starts_with(MYSQL_DIR) && MYSQL_CLIENT_FILE.starts_with(MYSQL_DIR));
+        // Neither is anyone's by default: they run the account's code and
+        // keep its data, like Terminal.
+        for app in [MYSQL.app_id, PHPMYADMIN.app_id] {
+            assert!(!crate::access::app_default_allowed(app));
+            assert!(!crate::access::app_admin_only(app));
+        }
     }
 }

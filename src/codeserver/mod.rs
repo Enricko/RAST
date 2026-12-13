@@ -39,8 +39,10 @@
 //! Accounts that are not administrators need an administrator's grant
 //! (Control Panel → Groups or Users, like Terminal): VS Code runs their code.
 //!
-//! An Android phone ([`PHONE`], the `android-emulator` package) runs the same
-//! way; [`program`] says what differs.
+//! An Android phone ([`PHONE`], the `android-emulator` package), a MySQL
+//! server ([`MYSQL`], the `mysql` package) and phpMyAdmin ([`PHPMYADMIN`],
+//! the `phpmyadmin` package) run the same way; [`program`] says what
+//! differs.
 
 pub mod limits;
 pub mod program;
@@ -60,7 +62,7 @@ use tokio::{
 };
 
 pub use limits::Limits;
-pub use program::{Program, CODE, PHONE};
+pub use program::{Program, CODE, MYSQL, PHONE, PHPMYADMIN};
 pub use workspaces::Workspaces;
 
 /// The App Center package that brings code-server.

@@ -277,14 +277,17 @@ pub fn app_always_allowed(app_id: &str) -> bool {
 }
 
 /// Applications allowed to every authenticated user by default.
-fn app_default_allowed(app_id: &str) -> bool {
+pub(crate) fn app_default_allowed(app_id: &str) -> bool {
     matches!(
         app_id,
         "files" | "monitor" | "logs" | "controlpanel" | "mail"
     ) || (package_app(app_id).is_some_and(|app| app.window_only)
         // VS Code's window opens code-server, which runs the account's code
-        // (its terminal, tasks, extensions): granted like Terminal.
-        && app_id != crate::codeserver::APP_ID)
+        // (its terminal, tasks, extensions), and MySQL and phpMyAdmin run a
+        // database server of the account's own: granted like Terminal.
+        && app_id != crate::codeserver::APP_ID
+        && app_id != crate::codeserver::MYSQL.app_id
+        && app_id != crate::codeserver::PHPMYADMIN.app_id)
 }
 
 fn app_default_read_only(_app_id: &str) -> bool {
