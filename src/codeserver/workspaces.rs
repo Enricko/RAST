@@ -12,8 +12,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{
-    limits, program::StopWhen, still_allowed, Client, Limits, Listed, Program, Refused, ShareMount,
-    CODE,
+    program::StopWhen, still_allowed, Client, Limits, Listed, Program, Refused, ShareMount, CODE,
 };
 use crate::{
     auth::{AuthUser, Role},
@@ -162,26 +161,19 @@ impl Workspaces {
     }
 
     /// The limits an account's workspace starts with: what administrators
-    /// chose, where the program takes a choice.
+    /// chose for its role in Control Panel → Settings → App resources (none
+    /// by default).
     async fn limits_of(&self, state: &AppState, role: Role) -> Option<Limits> {
         if !self.program.adjustable {
             return None;
         }
-        let host = limits::Host::read();
-        let settings = limits::load(state, host).await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot read VS Code's limits; using the defaults");
-            limits::Settings::defaults(host)
-        });
-        Some(settings.of(role))
+        Some(crate::resources::for_role(&state.db, role).await)
     }
 
     /// Give every running workspace the limits its account has now. `None`
     /// when the worker does not say which run (no Docker, or restarting).
     pub async fn apply_limits(&self, state: &AppState) -> Option<Applied> {
         let mut applied = Applied::default();
-        if !self.program.adjustable {
-            return Some(applied);
-        }
         let listed = self.client.list().await.ok()?;
         for workspace in listed.into_iter().filter(|listed| listed.running) {
             let owner = workspace.owner;

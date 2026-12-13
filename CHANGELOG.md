@@ -11,6 +11,18 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- Control Panel → Settings → **VS Code** is now **App resources**: its
+  memory and cores, for administrators and for everyone else, hold for every
+  app. VS Code, the Android phone, Terminal sandboxes and App Center apps'
+  browser sessions get their account's choice; an App Center app's own
+  server gets the larger of the two. Until someone chooses there is no limit,
+  as on a desktop computer. This takes away the fixed limits they had: 1 GB,
+  2 CPUs, 512 processes and a 512 MB `/tmp` for Terminal sandboxes; 5 GB, 6
+  cores, 2048 processes and a 512 MB `/tmp` for the Android phone; 1 GB and
+  256 tasks for App Center apps; 2 GB and 1024 or 512 tasks for browser
+  sessions. `/api/settings/vscode` is now `/api/settings/app-resources` (the
+  old address still answers).
+
 - VS Code has no limit on processes anymore, and its `/tmp` has the kernel's
   usual size: builds and coding agents in its terminals no longer stop VS
   Code's terminals and previews after a while. Its memory and cores stay as

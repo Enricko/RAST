@@ -411,12 +411,12 @@ async fn an_administrator_keeps_their_own_workspace_running() {
 }
 
 #[tokio::test]
-async fn administrators_choose_what_vs_code_may_use() {
+async fn administrators_choose_what_apps_may_use() {
     use super::limits::{self, Host, Limits, Settings};
     let rig = Rig::start().await;
-    let (boss, _) = rig.login("boss").await;
+    let (boss, boss_id) = rig.login("boss").await;
     let (alice, _) = rig.login("alice").await;
-    let path = "/api/settings/vscode";
+    let path = "/api/settings/app-resources";
     let (status, _, _) = rig.send("GET", path, Some(&alice), &[], "").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
@@ -424,9 +424,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     let (status, _, body) = rig.send("GET", path, Some(&boss), &[], "").await;
     assert_eq!(status, StatusCode::OK);
     let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(seen["installed"], json!(false));
     assert_eq!(seen["admin"], seen["defaults"]["admin"]);
-    assert_eq!(seen["admin"], json!(Settings::defaults(host).admin));
+    assert_eq!(seen["admin"], json!(Settings::NONE.admin));
     // Until someone chooses: no limit, as on a desktop computer.
     assert_eq!(seen["user"], json!({"memoryMb": null, "cpus": null}));
 
@@ -442,7 +441,7 @@ async fn administrators_choose_what_vs_code_may_use() {
             memory_mb: Some(limits::MIN_MEMORY_MB),
             cpus: Some(1),
         },
-        ..Settings::defaults(host)
+        ..Settings::NONE
     };
     let (status, _, body) = rig
         .send(
@@ -459,6 +458,20 @@ async fn administrators_choose_what_vs_code_may_use() {
     // Nothing runs here.
     assert_eq!(seen["applied"], json!({"now": 0, "later": 0, "failed": 0}));
     assert_eq!(limits::load(&rig.state, host).await.unwrap(), chosen);
+    // Every app follows them: an account's own apps by its role, and an
+    // app's shared server the larger of the two (none where one has none).
+    assert_eq!(
+        crate::resources::for_account(&rig.state.db, boss_id).await,
+        chosen.admin
+    );
+    assert_eq!(crate::resources::shared(&rig.state.db).await, Limits::NONE);
+    // The old address answers the same.
+    let (status, _, old) = rig
+        .send("GET", "/api/settings/vscode", Some(&boss), &[], "")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let old: serde_json::Value = serde_json::from_str(&old).unwrap();
+    assert_eq!(old["admin"], json!(chosen.admin));
 
     // More than the server has is refused and changes nothing.
     let too_much = Settings {

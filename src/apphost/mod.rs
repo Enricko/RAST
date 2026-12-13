@@ -725,7 +725,11 @@ fn client_env(vars: impl Iterator<Item = (String, String)>) -> crate::terminal::
 }
 
 /// The helper's `start` request for the app, from checked pieces.
-fn start_action(app: &App, server: &AppServer) -> Result<AppAction, String> {
+fn start_action(
+    app: &App,
+    server: &AppServer,
+    limits: crate::resources::Limits,
+) -> Result<AppAction, String> {
     use crate::terminal as t;
     let bad = |what: &str, why: String| format!("cannot start {}: {what} {why}", app.app_id);
     Ok(AppAction::Start {
@@ -742,6 +746,7 @@ fn start_action(app: &App, server: &AppServer) -> Result<AppAction, String> {
             .and_then(|filter| t::RustLog::new(filter).ok()),
         env: client_env(std::env::vars()),
         sessions: server.sessions.is_some(),
+        limits,
     })
 }
 
@@ -781,7 +786,8 @@ async fn begin(
                 .map_err(|e| format!("cannot open the host API socket: {e}"))?,
         );
     }
-    let action = start_action(app, server)?;
+    let limits = crate::resources::shared(&state.db).await;
+    let action = start_action(app, server, limits)?;
     let started = app
         .helper
         .app(action)

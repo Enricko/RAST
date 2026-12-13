@@ -7,13 +7,9 @@ use serde_json::{json, Value};
 use crate::{
     audit::{self, AuditLog},
     auth::AdminUser,
-    codeserver::{
-        limits::{self, Host},
-        workspaces::installed_version,
-        CODE,
-    },
     db,
     error::{AppError, AppResult},
+    resources::{self, Host, Settings},
     state::AppState,
 };
 
@@ -26,8 +22,13 @@ pub fn routes() -> Router<AppState> {
         .route("/api/settings", get(get_settings).patch(update_settings))
         .route("/api/settings/storage", get(storage_settings))
         .route(
+            "/api/settings/app-resources",
+            get(app_resources).put(set_app_resources),
+        )
+        // Its name while VS Code was the only app it held.
+        .route(
             "/api/settings/vscode",
-            get(vscode_limits).put(set_vscode_limits),
+            get(app_resources).put(set_app_resources),
         )
 }
 
@@ -196,41 +197,43 @@ pub async fn update_settings(
     get_settings(State(state), admin).await
 }
 
-/// GET /api/settings/vscode — the memory and cores VS Code may use, the
-/// defaults, what the server has, and whether VS Code is installed.
-pub async fn vscode_limits(
+/// GET /api/settings/app-resources — the memory and cores apps may use,
+/// for administrators and for everyone else ([`crate::resources`]), the
+/// defaults, and what the server has.
+pub async fn app_resources(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> AppResult<Json<Value>> {
     let host = Host::read();
-    let settings = limits::load(&state, host).await?;
-    Ok(Json(vscode_view(&state, host, settings)))
+    let settings = resources::load(&state.db, host).await?;
+    Ok(Json(resources_view(host, settings)))
 }
 
-fn vscode_view(state: &AppState, host: Host, settings: limits::Settings) -> Value {
+fn resources_view(host: Host, settings: Settings) -> Value {
     json!({
-        "installed": installed_version(state, &CODE).is_some(),
         "admin": settings.admin,
         "user": settings.user,
-        "defaults": limits::Settings::defaults(host),
-        "minMemoryMb": limits::MIN_MEMORY_MB,
+        "defaults": Settings::NONE,
+        "minMemoryMb": resources::MIN_MEMORY_MB,
         "host": host,
     })
 }
 
-/// PUT /api/settings/vscode `{admin: {memoryMb, cpus}, user: {…}}` — choose
-/// them; VS Codes that run get them at once, except less memory.
-pub async fn set_vscode_limits(
+/// PUT /api/settings/app-resources `{admin: {memoryMb, cpus}, user: {…}}` —
+/// choose them. VS Code and Android phones that run get them at once
+/// (except less memory), Terminal sandboxes with their next shell, and App
+/// Center apps and browser sessions when they start again.
+pub async fn set_app_resources(
     State(state): State<AppState>,
     admin: AdminUser,
-    Json(body): Json<limits::Settings>,
+    Json(body): Json<Settings>,
 ) -> AppResult<Json<Value>> {
     let host = Host::read();
     body.check(host).map_err(AppError::bad_request)?;
-    limits::save(&state, body).await?;
+    resources::save(&state.db, body).await?;
     state
         .events
-        .publish_admin("settings.changed", json!({"keys": ["vscodeLimits"]}));
+        .publish_admin("settings.changed", json!({"keys": ["appResources"]}));
     let detail = format!(
         "administrators {}; others {}",
         body.admin.describe(),
@@ -241,13 +244,17 @@ pub async fn set_vscode_limits(
         &state.events,
         AuditLog::new("settings.update")
             .actor(&admin.0)
-            .object("settings", "vscodeLimits")
+            .object("settings", "appResources")
             .detail(detail)
             .success(),
     )
     .await;
-    let applied = state.code.apply_limits(&state).await.unwrap_or_default();
-    let mut view = vscode_view(&state, host, body);
+    let mut applied = state.code.apply_limits(&state).await.unwrap_or_default();
+    let phones = state.phones.apply_limits(&state).await.unwrap_or_default();
+    applied.now += phones.now;
+    applied.later += phones.later;
+    applied.failed += phones.failed;
+    let mut view = resources_view(host, body);
     view["applied"] = json!(applied);
     Ok(Json(view))
 }

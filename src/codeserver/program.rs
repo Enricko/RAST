@@ -34,7 +34,8 @@ pub struct Program {
     /// Memory and cores of one container, unless RAST's settings say
     /// otherwise.
     pub limits: Limits,
-    /// Administrators choose its limits ([`super::limits`]).
+    /// Administrators choose its limits in Control Panel → Settings → App
+    /// resources, for themselves and for everyone else ([`super::limits`]).
     pub adjustable: bool,
     /// Processes and threads in one container; `None`: no limit.
     pub pids: Option<u32>,
@@ -104,14 +105,12 @@ pub static PHONE: Program = Program {
     socket_mount: "/run/rast-android",
     socket_name: "phone.sock",
     url_prefix: "/api/android/phone",
-    // 2 GB of phone, the emulator around it, and its disk's page cache.
-    limits: Limits {
-        memory_mb: Some(5120),
-        cpus: Some(6),
-    },
-    adjustable: false,
-    pids: Some(2048),
-    tmp_mb: Some(512),
+    // As administrators choose in Control Panel → Apps: none by default, as
+    // Android Studio's emulator on a desktop computer.
+    limits: Limits::NONE,
+    adjustable: true,
+    pids: None,
+    tmp_mb: None,
     max_running: 2,
     stop: StopWhen::Idle(IDLE_STOP),
     kvm: true,
@@ -216,7 +215,7 @@ mod tests {
         );
         assert!(!CODE.kvm && PHONE.kvm);
         assert!(CODE.shares && !PHONE.shares);
-        assert!(CODE.adjustable && !PHONE.adjustable);
+        assert!(CODE.adjustable && PHONE.adjustable);
         assert_eq!(
             PHONE.args("/home/alice"),
             ["serve", "/run/rast-android/phone.sock"]

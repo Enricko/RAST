@@ -156,6 +156,11 @@ pub trait Launcher: Send + Sync + 'static {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Command, Refusal>;
+    /// The memory and cores `owner`'s shells get from now on, sent with
+    /// each shell and command; the root helper's shells have none.
+    async fn set_limits(&self, owner: i64, limits: crate::resources::Limits) {
+        let _ = (owner, limits);
+    }
     /// Whether the shell's foreground program can be read from `/proc`
     /// (not for shells inside containers).
     fn shows_program(&self) -> bool {
@@ -1223,7 +1228,9 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             timeout_secs,
             run_id,
             env,
+            limits,
         } => {
+            helper.launcher.set_limits(user, limits).await;
             if !valid_env(&env) {
                 refuse(
                     &mut writer,
@@ -1343,7 +1350,9 @@ pub async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
             user_name,
             cols,
             rows,
+            limits,
         } => {
+            helper.launcher.set_limits(user, limits).await;
             let name = clean_name(&user_name);
             let (cols, rows) = clamp_size(Some(cols), Some(rows));
             match helper.spawn(user, &name, cols, rows).await {
@@ -2124,6 +2133,7 @@ mod tests {
             timeout_secs: 5,
             run_id: None,
             env: BTreeMap::new(),
+            limits: crate::resources::Limits::NONE,
         })
         .unwrap();
         assert_eq!(
@@ -2916,6 +2926,7 @@ mod tests {
                 rust_log: None,
                 env: AppEnv::default(),
                 sessions: false,
+                limits: crate::resources::Limits::NONE,
             })
             .await
             .unwrap();

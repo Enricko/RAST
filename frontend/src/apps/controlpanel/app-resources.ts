@@ -1,8 +1,9 @@
-// Control Panel → Settings → VS Code: how much memory and how many processor
-// cores each person's VS Code may use, for administrators and for everyone
-// else, or no limit (the default, as on a desktop computer). The server gives
-// the new limits to VS Codes that run at once; less memory waits until they
-// start again, so what runs in them goes on.
+// Control Panel → Settings → App resources: how much memory and how many
+// processor cores each person's apps may use (VS Code, the Android phone,
+// Terminal, App Center apps and their browser sessions), for administrators
+// and for everyone else, or no limit (the default, as on a desktop computer).
+// The server gives the new limits to VS Codes and phones that run at once;
+// less memory waits until they start again, so what runs in them goes on.
 
 import { apiErrorMessage } from "../../core/api";
 import { h } from "../../core/dom";
@@ -25,15 +26,14 @@ export interface LimitPair {
   user: Limits;
 }
 
-export interface VsCodeLimits extends LimitPair {
-  installed: boolean;
+export interface AppResources extends LimitPair {
   defaults: LimitPair;
   minMemoryMb: number;
   host: Host;
   applied?: { now: number; later: number; failed: number };
 }
 
-const PATH = "/api/settings/vscode";
+const PATH = "/api/settings/app-resources";
 
 /** Whole gigabytes, as the page shows and takes them. */
 export function toGb(memoryMb: number): number {
@@ -60,11 +60,11 @@ export function limitsError(who: string, gb: number | null, cpus: number | null,
 }
 
 /** What saving did, in one line. */
-export function appliedMessage(applied: VsCodeLimits["applied"]): string {
-  if (!applied || applied.now + applied.later + applied.failed === 0) return "Saved. VS Code starts with these limits.";
-  if (applied.failed) return "Saved. A VS Code that is running gets these limits the next time it starts.";
-  if (applied.later) return "Saved. The lower memory limit applies the next time VS Code starts.";
-  return "Saved. Running VS Codes use these limits now.";
+export function appliedMessage(applied: AppResources["applied"]): string {
+  if (!applied || applied.now + applied.later + applied.failed === 0) return "Saved. Apps start with these limits.";
+  if (applied.failed) return "Saved. Some running apps get these limits the next time they start.";
+  if (applied.later) return "Saved. The lower memory limit applies the next time each app starts.";
+  return "Saved. Running apps use these limits now.";
 }
 
 const coresText = (cpus: number): string => `${cpus} ${cpus === 1 ? "core" : "cores"}`;
@@ -79,9 +79,9 @@ export function limitsText(limits: Limits): string {
 }
 
 /** The page's body, and what reads the server's values again. */
-export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: HTMLElement; refresh: () => Promise<void> }> {
+export async function renderAppResources(tab: TabRenderContext): Promise<{ el: HTMLElement; refresh: () => Promise<void> }> {
   const { ctx } = tab;
-  let saved = await ctx.api.get<VsCodeLimits>(PATH);
+  let saved = await ctx.api.get<AppResources>(PATH);
   let saving = false;
 
   const alert = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
@@ -174,7 +174,7 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
       if (error) return;
       saving = true;
       try {
-        saved = await ctx.api.put<VsCodeLimits>(PATH, {
+        saved = await ctx.api.put<AppResources>(PATH, {
           admin: typedLimits(saved.admin, admin.gb(), admin.cpus()),
           user: typedLimits(saved.user, user.gb(), user.cpus()),
         });
@@ -211,10 +211,9 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
     panelSection("Other users", user.nodes),
     panelSection("About these limits", [
       hint(
-        `The most one person's VS Code may use, with everything that runs in it: terminals, builds and extensions. This server has ${hostText(saved.host)}; several people share them. With no limit, VS Code uses what it needs, as on a desktop computer.`,
+        `The most each of one person's apps may use, with everything that runs in it: VS Code with its terminals and builds, the Android phone, Terminal, and App Center apps with their browser sessions. An app's own server is shared by everyone, so it gets the larger of the two. This server has ${hostText(saved.host)}; several people share them. With no limit, apps use what they need, as on a desktop computer.`,
       ),
-      hint("More memory and a change of cores apply at once, and running work goes on. Less memory applies the next time VS Code starts."),
-      saved.installed ? null : hint("VS Code is in App Center. Once installed, it starts with these limits."),
+      hint("VS Code and the Android phone get more memory and a change of cores at once, and running work goes on; less memory applies the next time they start. Terminal gets them with its next window, and other apps the next time they start."),
       h(
         "div",
         { class: "syn-field" },
@@ -229,7 +228,7 @@ export async function renderVsCodeLimits(tab: TabRenderContext): Promise<{ el: H
     el,
     refresh: async () => {
       if (saving) return;
-      const fresh = await ctx.api.get<VsCodeLimits>(PATH);
+      const fresh = await ctx.api.get<AppResources>(PATH);
       if (saving) return;
       const edited = isDirty();
       saved = fresh;

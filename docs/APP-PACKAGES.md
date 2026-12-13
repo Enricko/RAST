@@ -610,9 +610,9 @@ What runs, and what each program sees:
   package's group; `uploads` belongs to the package's user and the browser
   reads it only. RAST removes both folders, the sockets and the network
   namespace when the session ends; the profile and the users stay.
-- Limits per session: the browser unit and the stream unit each have
-  `MemoryHigh=1536M`, `MemoryMax=2G` and `TasksMax` 1024 and 512; the net unit
-  has `MemoryMax=256M`. A start needs 3 GiB of available memory, and 2 starts
+- Limits per session: the browser unit and the stream unit each get the
+  account's memory and cores from Control Panel → Settings → App resources
+  (none by default) and no limit on tasks; the net unit has `MemoryMax=256M`. A start needs 3 GiB of available memory, and 2 starts
   run at once.
 
 A session's lease ends with it (reason `session-ended`), and a lease that ends

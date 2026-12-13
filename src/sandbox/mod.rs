@@ -7,10 +7,12 @@
 //!
 //! * the account's home folder is the only RAST storage inside it, at
 //!   `/home/<name>`; App Center's runtimes are there read-only;
-//! * the root filesystem is read-only, `/tmp` is a small memory-backed
-//!   folder, and the shell runs as the account that owns the home folders
-//!   (so File Station sees the files as usual) with no capabilities,
-//!   `no-new-privileges`, and limits on memory, CPU and processes;
+//! * the root filesystem is read-only, `/tmp` is a memory-backed folder,
+//!   and the shell runs as the account that owns the home folders (so File
+//!   Station sees the files as usual) with no capabilities and
+//!   `no-new-privileges`; memory and cores are what administrators chose in
+//!   Control Panel → Settings → App resources ([`crate::resources`]), none
+//!   by default, and there is no limit on processes;
 //! * there is **no network**: a container on Docker's bridge could reach
 //!   services on the server and on its private networks (LAN, VPN).
 //!
@@ -53,14 +55,6 @@ pub const LABEL_SPEC: &str = "rast.shell.spec";
 /// The app id that grants sandboxes to non-administrators.
 pub const APP_ID: &str = "terminal";
 
-/// Memory (and memory + swap) of one account's container, in MiB.
-pub const MEMORY_MB: u64 = 1024;
-/// CPUs one account's container may use.
-pub const CPUS: &str = "2";
-/// Processes (and threads) in one account's container.
-pub const PIDS: u32 = 512;
-/// Size of `/tmp` (memory-backed, counts towards [`MEMORY_MB`]), in MiB.
-pub const TMP_MB: u64 = 512;
 /// Shells open at once: on the server, and per account.
 pub const LIMITS: Limits = Limits {
     total: 16,
