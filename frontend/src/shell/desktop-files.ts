@@ -12,15 +12,19 @@
 //     (or a preview); the context menus have New folder, Paste, Upload,
 //     Cut, Copy, Rename and Delete.
 //
-// The app shortcuts (shell/desktop-icons.ts) keep their own saved layout:
-// file icons take the free cells around them and the widgets. Where each
-// file sits is remembered on this device, per account
-// (shell/desktop-file-layout.ts).
+// The apps on the desktop are shortcut files in the same folder
+// (`Terminal.desktop`, see apps/files/shortcuts.ts): they show the app's icon
+// and open the app, and File Station shows them too. Accounts from before
+// that still have their app icons (shell/desktop-icons.ts) until the desktop
+// turns them into shortcuts (shell/desktop.ts); until then file icons take the
+// free cells around them. Where each file sits is remembered on this device,
+// per account (shell/desktop-file-layout.ts).
 
 import { ApiError, type ApiClient } from "../core/api";
-import type { AppContext, AppDefinition } from "../core/app";
+import { APP_DRAG_TYPE, type AppContext, type AppDefinition } from "../core/app";
 import { displayFactor } from "../core/display";
 import { h } from "../core/dom";
+import { appIconSvg } from "../core/icons";
 import type { RealtimeStore } from "../core/realtime";
 import type { EventStream } from "../core/sse";
 import type { Store } from "../core/store";
@@ -40,6 +44,14 @@ import {
 import { fileTypeIcon } from "../apps/files/explorer-icons";
 import { openPreview } from "../apps/files/preview";
 import { revealParams } from "../apps/files/reveal";
+import {
+  isShortcutEntry,
+  shortcutFileName,
+  shortcutLabel,
+  shortcutText,
+  ShortcutResolver,
+  SHORTCUT_EXTENSION,
+} from "../apps/files/shortcuts";
 import {
   baseName,
   friendlyFileError,
@@ -93,6 +105,10 @@ export interface DesktopFilesOptions {
   blockedRects(): Rect[];
   /** The file icons were laid out again (widgets make room). */
   onLayout?(): void;
+  /** True once the apps on the desktop are shortcut files here (drops of apps then make shortcuts). */
+  shortcuts?(): boolean;
+  /** Extra menu items for a shortcut to `app` (pin to the taskbar…). */
+  appMenuItems?(app: AppDefinition): ContextMenuEntry[];
 }
 
 export interface DesktopFiles {
@@ -104,6 +120,19 @@ export interface DesktopFiles {
   occupiedRects(): Rect[];
   /** Items for the desktop's own context menu at a point on screen. */
   menuItems(clientX: number, clientY: number): ContextMenuEntry[];
+  /** True when a shortcut to the app is on the desktop. */
+  hasShortcut(appId: string): boolean;
+  /** Put a shortcut to `app` on the desktop (at `at`, else the first free cell); false when it failed. */
+  addShortcut(app: AppDefinition, at?: Cell | null): Promise<boolean>;
+  /** Move the desktop's shortcuts to the app to the recycle bin. */
+  removeShortcuts(appId: string): Promise<void>;
+  /**
+   * Write a shortcut for each app at its cell (apps that already have one are
+   * skipped). Resolves true when every app has a shortcut. Nothing is drawn
+   * from then until the next `reload()`, so the icons appear in their places
+   * at once (after the app icons made way).
+   */
+  seed(items: Array<{ app: AppDefinition; cell: Cell }>): Promise<boolean>;
   dispose(): void;
 }
 
@@ -132,6 +161,12 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
   let reloadTimer: number | undefined;
   let renaming: string | null = null;
   let roots: FileRoot[] | null = null;
+  /** True while shortcuts are being written (the icons appear when it is done). */
+  let holding = false;
+  const resolver = new ShortcutResolver(api);
+  /** The app each shortcut on the desktop opens, by path. */
+  let appOf = new Map<string, string>();
+  const findApp = (id: string): AppDefinition | undefined => options.apps().find((app) => app.id === id);
   /** Cells for names that are about to appear (a drop, a new folder). */
   const pending: FileCells = {};
   let folderReady = false;
@@ -248,7 +283,7 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
   }
 
   function render(force = false): void {
-    if (disposed || renaming) return;
+    if (disposed || renaming || holding) return;
     // Keep the dragged icons in the page until the drag ends.
     if (!force && layer.classList.contains("is-arranging")) return;
     if (!options.enabled()) {
@@ -283,7 +318,8 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
       return entry ? [{ entry, cell: { col: icon.col, row: icon.row } }] : [];
     });
     const nextSignature = JSON.stringify([
-      shown.map((item) => [item.entry.path, item.entry.kind, item.cell]),
+      shown.map((item) => [item.entry.path, item.entry.kind, item.cell, appOf.get(item.entry.path) ?? null]),
+      options.apps().map((app) => app.id),
       grid,
       cell,
     ]);
@@ -361,7 +397,19 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
         }
       }
       if (disposed) return;
-      entries = (listing?.items ?? []).filter((entry) => !entry.name.startsWith("."));
+      const items = (listing?.items ?? []).filter((entry) => !entry.name.startsWith("."));
+      // Which app each shortcut opens (read once per version of the file).
+      const apps = new Map<string, string>();
+      await Promise.all(
+        items.filter(isShortcutEntry).map(async (entry) => {
+          const appId = await resolver.resolve(entry);
+          if (appId) apps.set(entry.path, appId);
+        }),
+      );
+      if (disposed) return;
+      entries = items;
+      appOf = apps;
+      resolver.retain(items.map((entry) => entry.path));
       // Forget the places of files that are gone.
       const names = new Set(entries.map((entry) => entry.name));
       const kept: FileCells = {};
@@ -449,20 +497,42 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
   // ---------------------------------------------------------------- icons
   function iconButton(entry: FileEntry): HTMLButtonElement {
     const isDir = entry.kind === "dir";
-    const button = h(
-      "button",
-      {
-        class: `desktop-icon desktop-file${isDir ? " is-folder" : ""}`,
-        type: "button",
-        role: "option",
-        ariaLabel: `${entry.name}${isDir ? ", folder" : ""}`,
-        title: entry.name,
-        tabIndex: -1,
-        dataset: { path: entry.path, kind: entry.kind },
-      },
-      h("span", { class: "desktop-file-glyph" }, fileTypeIcon(fileCategory(entry), 44)),
-      h("span", { class: "desktop-icon-label" }, entry.name),
-    );
+    const appId = appOf.get(entry.path);
+    const app = appId ? findApp(appId) : undefined;
+    let button: HTMLButtonElement;
+    if (appId) {
+      // A shortcut: the app's own icon and name, like the app icons.
+      const label = shortcutLabel(entry.name);
+      button = h(
+        "button",
+        {
+          class: `desktop-icon desktop-file is-shortcut${app ? "" : " is-unavailable"}`,
+          type: "button",
+          role: "option",
+          ariaLabel: app ? `${label}, shortcut to ${app.name}` : `${label}, shortcut to an app you can't open`,
+          title: app ? `${label}\n${app.description}` : `${label} (not available to your account)`,
+          tabIndex: -1,
+          dataset: { path: entry.path, kind: entry.kind, shortcut: appId },
+        },
+        h("span", { class: "desktop-icon-glyph" }, appIconSvg(appId, app?.icon ?? "apps", 30)),
+        h("span", { class: "desktop-icon-label" }, label),
+      );
+    } else {
+      button = h(
+        "button",
+        {
+          class: `desktop-icon desktop-file${isDir ? " is-folder" : ""}`,
+          type: "button",
+          role: "option",
+          ariaLabel: `${entry.name}${isDir ? ", folder" : ""}`,
+          title: entry.name,
+          tabIndex: -1,
+          dataset: { path: entry.path, kind: entry.kind },
+        },
+        h("span", { class: "desktop-file-glyph" }, fileTypeIcon(fileCategory(entry), 44)),
+        h("span", { class: "desktop-icon-label" }, entry.name),
+      );
+    }
     button.draggable = true;
     button.addEventListener("click", (event) => clickSelect(event, entry));
     button.addEventListener("dblclick", () => openEntry(entry));
@@ -567,6 +637,12 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
       options.openApp("files", { path: entry.path });
       return;
     }
+    const appId = appOf.get(entry.path);
+    if (appId) {
+      if (findApp(appId)) options.openApp(appId);
+      else toast.info(`${shortcutLabel(entry.name)} opens an app that isn't available to your account.`);
+      return;
+    }
     const app = openersFor(options.apps(), entry)[0];
     if (app) {
       options.openApp(app.id, { path: entry.path });
@@ -590,7 +666,9 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     const items: ContextMenuEntry[] = [
       { label: "Open", icon: first.kind === "dir" ? "folder" : "file", onClick: () => list.forEach(openEntry) },
     ];
-    if (single && first.kind === "file") {
+    const shortcutApp = single ? findApp(appOf.get(first.path) ?? "") : undefined;
+    if (shortcutApp) items.push(...(options.appMenuItems?.(shortcutApp) ?? []));
+    if (single && first.kind === "file" && !appOf.has(first.path)) {
       for (const app of openersFor(options.apps(), first)) {
         items.push({
           label: `Open with ${app.name}`,
@@ -899,6 +977,111 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     return false;
   }
 
+  // ------------------------------------------------------------ shortcuts
+  /** `Name.desktop`, or `Name (2).desktop` when that name is taken. */
+  function freeName(base: string, taken: Set<string>): string {
+    if (!taken.has(base.toLowerCase())) return base;
+    const stem = shortcutLabel(base);
+    for (let n = 2; n < 1000; n += 1) {
+      const candidate = `${stem} (${n})${SHORTCUT_EXTENSION}`;
+      if (!taken.has(candidate.toLowerCase())) return candidate;
+    }
+    return `${stem} (${Date.now()})${SHORTCUT_EXTENSION}`;
+  }
+
+  /** Write a shortcut to `app` into the Desktop folder; resolves with its name. */
+  async function writeShortcut(app: AppDefinition, taken: Set<string>): Promise<string> {
+    const name = freeName(shortcutFileName(app), taken);
+    taken.add(name.toLowerCase());
+    const file = new File([shortcutText(app)], name, { type: "text/plain" });
+    const entry = await api.upload(DESKTOP_FOLDER, file, { name });
+    if (entry && typeof entry.path === "string") resolver.remember(entry, app.id);
+    return name;
+  }
+
+  const hasShortcut = (appId: string): boolean => [...appOf.values()].includes(appId);
+
+  async function addShortcut(app: AppDefinition, at: Cell | null = null): Promise<boolean> {
+    if (!options.enabled()) return false;
+    if (hasShortcut(app.id)) {
+      toast.info(`${app.name} is already on the desktop.`);
+      return true;
+    }
+    if (!(await ensureFolder())) {
+      toast.error("Could not open the Desktop folder in your Home.");
+      return false;
+    }
+    try {
+      const taken = new Set(entries.map((entry) => entry.name.toLowerCase()));
+      const name = await writeShortcut(app, taken);
+      if (at) Object.assign(pending, cellsFrom(icons(), [name], at, grid, blockedCells(), order));
+      toast.success(`Added ${app.name} to the desktop`);
+      return true;
+    } catch (error) {
+      toast.error(`Could not add ${app.name} to the desktop: ${friendlyFileError(error)}`);
+      return false;
+    } finally {
+      await load();
+    }
+  }
+
+  async function removeShortcuts(appId: string): Promise<void> {
+    const paths = entries.filter((entry) => appOf.get(entry.path) === appId).map((entry) => entry.path);
+    if (paths.length === 0) return;
+    const app = findApp(appId);
+    const at = shown.find((item) => item.entry.path === paths[0])?.cell ?? null;
+    try {
+      const response = await api.post<{ jobId?: string } | null>("/api/files/delete", { paths });
+      forgetClipboardPaths(paths);
+      for (const path of paths) selected.delete(path);
+      if (response?.jobId && !(await waitForJob(response.jobId, "Delete"))) return;
+      if (app) {
+        toast.info(`${app.name} was removed from the desktop`, {
+          action: { label: "Undo", onClick: () => void addShortcut(app, at) },
+        });
+      }
+    } catch (error) {
+      toast.error(`Could not remove the shortcut: ${friendlyFileError(error)}`);
+    } finally {
+      await load();
+    }
+  }
+
+  async function seed(items: Array<{ app: AppDefinition; cell: Cell }>): Promise<boolean> {
+    if (!options.enabled()) return false;
+    holding = true;
+    try {
+      if (!(await ensureFolder())) return false;
+      const listing = await api.get<FileListing>("/api/files", { path: DESKTOP_FOLDER, perPage: MAX_ITEMS });
+      const existing = listing?.items ?? [];
+      const have = new Set<string>();
+      await Promise.all(
+        existing.filter(isShortcutEntry).map(async (entry) => {
+          const appId = await resolver.resolve(entry);
+          if (appId) have.add(appId);
+        }),
+      );
+      const taken = new Set(existing.map((entry) => entry.name.toLowerCase()));
+      const placed: FileCells = {};
+      let ok = true;
+      for (const { app, cell: at } of items) {
+        if (disposed) return false;
+        if (have.has(app.id)) continue;
+        try {
+          placed[await writeShortcut(app, taken)] = at;
+          have.add(app.id);
+        } catch (error) {
+          // 409: the name is taken now (another tab is doing the same); that tab writes it.
+          if (!(error instanceof ApiError && error.status === 409)) ok = false;
+        }
+      }
+      saveCells(placed);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   // ---------------------------------------------------------- drag and drop
   let grabbed: string | null = null;
 
@@ -945,10 +1128,15 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     | { kind: "arrange"; at: Cell }
     | { kind: "transfer"; effect: "copy" | "move"; dest: string; at: Cell | null; folder: HTMLElement | null }
     | { kind: "upload"; dest: string; at: Cell | null; folder: HTMLElement | null }
+    | { kind: "app"; at: Cell }
     | null {
     if (!options.enabled()) return null;
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest(NOT_DROPPABLE)) return null;
+    // An app from the Applications folder: a new shortcut where it is dropped.
+    if (options.shortcuts?.() && hasDragType(event, APP_DRAG_TYPE)) {
+      return { kind: "app", at: cellAt(event.clientX, event.clientY) };
+    }
     const folder = target?.closest<HTMLElement>(".desktop-file.is-folder") ?? null;
     const folderPath = folder?.dataset.path ?? null;
     const at = folder ? null : cellAt(event.clientX, event.clientY);
@@ -973,7 +1161,7 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
   }
 
   function showDropTarget(plan: NonNullable<ReturnType<typeof dropPlan>>): void {
-    const folder = plan.kind === "arrange" ? null : plan.folder;
+    const folder = plan.kind === "arrange" || plan.kind === "app" ? null : plan.folder;
     if (folder !== dropFolder) {
       dropFolder?.classList.remove("is-drop-target");
       dropFolder = folder;
@@ -994,7 +1182,8 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
       return;
     }
     event.preventDefault();
-    event.dataTransfer.dropEffect = plan.kind === "arrange" ? "move" : plan.kind === "upload" ? "copy" : plan.effect;
+    event.dataTransfer.dropEffect =
+      plan.kind === "arrange" ? "move" : plan.kind === "upload" || plan.kind === "app" ? "copy" : plan.effect;
     showDropTarget(plan);
   };
 
@@ -1010,6 +1199,11 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
       if (grab) saveCells(moveFiles(icons(), names, grab, plan.at, grid, blockedCells()));
       endDrag();
       render(true);
+      return;
+    }
+    if (plan.kind === "app") {
+      const app = findApp(event.dataTransfer?.getData(APP_DRAG_TYPE) ?? "");
+      if (app) void addShortcut(app, plan.at);
       return;
     }
     if (plan.kind === "upload") {
@@ -1089,11 +1283,16 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
   return {
     relayout: () => render(),
     reload: () => {
+      holding = false;
       cells = readCells();
       void load();
     },
     occupiedRects,
     menuItems,
+    hasShortcut,
+    addShortcut: (app, at) => addShortcut(app, at ?? null),
+    removeShortcuts,
+    seed,
     dispose() {
       disposed = true;
       window.clearTimeout(reloadTimer);

@@ -56,8 +56,14 @@ settings that are yours. Server owners set RAST up with
   folder they copy (hold Ctrl to copy, Shift to move). Drop files from your
   computer onto the desktop to upload them. Right-click the desktop for New
   folder, Paste and Upload files, or a file for Open, Cut, Copy, Rename and
-  Delete (to the recycle bin). F2 renames and Delete deletes. App shortcuts
-  keep their places; where each file sits is remembered in this browser.
+  Delete (to the recycle bin). F2 renames and Delete deletes. Where each
+  file sits is remembered in this browser.
+- **App shortcuts** live in the same `Desktop` folder: each app on the
+  desktop is a small `.desktop` file, so File Station shows them too. They
+  show the app's icon and open the app; rename, move, copy or delete them
+  like any file. Drag an app out of Applications onto the desktop, or pick
+  "Add to desktop", to make one. The apps that were on your desktop before
+  become shortcuts by themselves, in the places they had.
 - **Applications** (the start button) opens the start menu: a search box
   at the top, every app your account may open in the middle, and a footer
   that stays in view with your account (click it for Account settings) and

@@ -65,6 +65,11 @@ export interface DesktopIconsOptions {
   widgetRects?(): Rect[];
   /** The icons were laid out again (other desktop items make room for them). */
   onLayout?(): void;
+  /**
+   * True while the desktop shows the apps as shortcut files in the Desktop
+   * folder instead (shell/desktop-files.ts): this layer then shows nothing.
+   */
+  hidden?(): boolean;
 }
 
 export interface DesktopIcons {
@@ -80,6 +85,8 @@ export interface DesktopIcons {
   isCustomized(): boolean;
   /** The cells icons use now, in the desktop's pixels. */
   occupiedRects(): Rect[];
+  /** The apps and cells this layer shows, or would show when hidden. */
+  layout(): DesktopIcon[];
   dispose(): void;
 }
 
@@ -93,6 +100,8 @@ export function createDesktopIcons(options: DesktopIconsOptions): DesktopIcons {
   const buttons = new Map<string, HTMLButtonElement>();
   const disposers: Array<() => void> = [];
   let shown: DesktopIcon[] = [];
+  /** The layout this layer shows, or would show while it is hidden. */
+  let laidOut: DesktopIcon[] = [];
   let grid: Grid = { cols: 1, rows: 1 };
   let cell = { ...DEFAULT_CELL };
   let order: FillOrder = "columns";
@@ -210,14 +219,15 @@ export function createDesktopIcons(options: DesktopIconsOptions): DesktopIcons {
     if (disposed || arranging) return;
     measure();
     const apps = options.visibleApps();
-    shown = displayLayout(
+    laidOut = displayLayout(
       savedLayout(),
       apps.map((app) => app.id),
       grid,
       order,
-      shown,
+      laidOut,
       blockedCells(),
     );
+    shown = options.hidden?.() ? [] : laidOut;
     const nextSignature = JSON.stringify([shown, grid, cell]);
     if (!force && nextSignature === signature) return;
     signature = nextSignature;
@@ -525,7 +535,7 @@ export function createDesktopIcons(options: DesktopIconsOptions): DesktopIcons {
   const droppable = (event: DragEvent): boolean =>
     !(event.target instanceof Element && event.target.closest(NOT_DROPPABLE));
   const onDragOver = (event: DragEvent): void => {
-    if (!carriesApp(event)) return;
+    if (!carriesApp(event) || options.hidden?.()) return;
     if (!droppable(event)) {
       hideMarker();
       return;
@@ -540,7 +550,7 @@ export function createDesktopIcons(options: DesktopIconsOptions): DesktopIcons {
     else hideMarker();
   };
   const onDrop = (event: DragEvent): void => {
-    if (!carriesApp(event) || !droppable(event)) return;
+    if (!carriesApp(event) || !droppable(event) || options.hidden?.()) return;
     event.preventDefault();
     hideMarker();
     const id = event.dataTransfer?.getData(APP_DRAG_TYPE) ?? "";
@@ -591,6 +601,7 @@ export function createDesktopIcons(options: DesktopIconsOptions): DesktopIcons {
     reset,
     isCustomized: () => savedLayout() !== null,
     occupiedRects,
+    layout: () => laidOut.map((icon) => ({ ...icon })),
     dispose() {
       disposed = true;
       press?.end(false);

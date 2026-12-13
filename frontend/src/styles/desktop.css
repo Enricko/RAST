@@ -265,3 +265,9 @@
   width: min(360px, calc(100% - 24px));
   max-height: 40%;
 }
+
+/* A shortcut to an app the account can't open (it stays a file in the Desktop folder). */
+.desktop-file.is-shortcut.is-unavailable .desktop-icon-glyph {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
