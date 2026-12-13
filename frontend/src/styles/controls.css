@@ -927,8 +927,6 @@ input[type="radio"]:disabled {
 .stat-card,
 .backup-schedule-card,
 .backup-command,
-.appmgmt-panel,
-.appmgmt-detail,
 .appmgmt-compose,
 .mon-card,
 .setup-card {
@@ -942,8 +940,7 @@ input[type="radio"]:disabled {
 .stat-card,
 .mon-card,
 .backup-schedule-card,
-.backup-command,
-.appmgmt-panel {
+.backup-command {
   background: var(--surface-2);
 }
 
@@ -1336,8 +1333,7 @@ input[type="radio"]:disabled {
 .fs-toolbar,
 .logs-toolbar,
 .mon-toolbar,
-.backup-toolbar,
-.appmgmt-toolbar {
+.backup-toolbar {
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
   color: var(--text);
@@ -1350,14 +1346,12 @@ input[type="radio"]:disabled {
 }
 
 .fs-table th,
-.appmgmt-mini-table th,
 .backup-table th {
   background: var(--surface-2);
   color: var(--text-dim);
 }
 
 .fs-detail,
-.appmgmt-content,
 .mon-content,
 .backup-content,
 .logs-content {
@@ -1365,7 +1359,6 @@ input[type="radio"]:disabled {
   color: var(--text);
 }
 
-.appmgmt-logs,
 .logs-pre,
 .log-viewer {
   background: #161c23;
@@ -1373,19 +1366,16 @@ input[type="radio"]:disabled {
   border-radius: var(--radius);
 }
 
-.appmgmt-logs,
 .logs-pre {
   border: 1px solid var(--border);
 }
 
 .fs-entry.is-selected,
-.appmgmt-row.is-selected,
 .backup-row.is-selected {
   background: var(--selection);
 }
 
 .fs-entry:hover,
-.appmgmt-row:hover,
 .backup-row:hover {
   background: var(--surface-hover);
 }

@@ -6,7 +6,7 @@
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { copyText, errorMessage } from "../../core/ui";
-import { TERMINAL_THEME } from "../applications/terminal";
+import { shortcutFor, themeColors, type TerminalPrefs, type TerminalShortcut } from "./prefs";
 
 export interface ShellInfo {
   id: string;
@@ -110,6 +110,18 @@ export interface ShellView {
   setVisible(visible: boolean): void;
   focus(): void;
   copySelection(): Promise<void>;
+  /** Paste the clipboard into the shell (asks the browser for it). */
+  pasteFromClipboard(): Promise<void>;
+  /** Paste text into the shell (bracketed when the program asks for it). */
+  paste(text: string): void;
+  selectAll(): void;
+  /** Clear the scrollback and the screen (the shell keeps running). */
+  clear(): void;
+  hasSelection(): boolean;
+  /** Screen size in characters (0 × 0 until it is shown). */
+  size(): { cols: number; rows: number };
+  /** Font size, colours and cursor from the Terminal's settings. */
+  applyPrefs(prefs: TerminalPrefs, theme: "dark" | "light"): void;
   /** The selected text, else the latest lines of output (up to the cursor). */
   textForAi(): string;
   /** Show the shell here again (after it was opened in another window). */
@@ -127,7 +139,14 @@ export interface ShellOptions {
   /** Show `session` as open elsewhere until it is chosen (a shell another
    * window or device opened: taking it over would move it here). */
   detached?: boolean;
+  prefs: TerminalPrefs;
+  /** Colours in use: the settings' choice, with "auto" resolved. */
+  theme: "dark" | "light";
   onChange(view: ShellView): void;
+  /** A Terminal shortcut was pressed in this shell (zoom and the like). */
+  onShortcut?(shortcut: TerminalShortcut): void;
+  /** Right click on the screen, at page coordinates. */
+  onContextMenu?(x: number, y: number): void;
 }
 
 export function mountShell(options: ShellOptions): ShellView {
@@ -146,6 +165,8 @@ export function mountShell(options: ShellOptions): ShellView {
   /** The shell is gone: nothing to reattach to. */
   let finished = false;
   let visible = true;
+  let prefs = options.prefs;
+  let theme = options.theme;
   const encoder = new TextEncoder();
 
   const screen = h("div", { class: "term-screen", ariaLabel: "Terminal" });
@@ -173,6 +194,32 @@ export function mountShell(options: ShellOptions): ShellView {
       term?.focus();
     },
     copySelection,
+    pasteFromClipboard,
+    paste(text) {
+      if (text && phase === "ready") term?.paste(text);
+    },
+    selectAll() {
+      term?.selectAll();
+    },
+    clear() {
+      term?.clear();
+      term?.focus();
+    },
+    hasSelection() {
+      return Boolean(term?.hasSelection());
+    },
+    size() {
+      return term ? { cols: term.cols, rows: term.rows } : { cols: 0, rows: 0 };
+    },
+    applyPrefs(next, nextTheme) {
+      prefs = next;
+      theme = nextTheme;
+      if (!term) return;
+      term.options.fontSize = prefs.fontSize;
+      term.options.cursorStyle = prefs.cursor;
+      term.options.theme = themeColors(theme);
+      fitSoon();
+    },
     textForAi() {
       if (!term) return "";
       const selected = term.getSelection();
@@ -230,6 +277,21 @@ export function mountShell(options: ShellOptions): ShellView {
     else ctx.toast.error("Could not copy");
   }
 
+  async function pasteFromClipboard(): Promise<void> {
+    if (phase !== "ready") return;
+    let text = "";
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      // The browser keeps the clipboard to itself (no permission, or no
+      // secure page): its own paste key still works.
+      ctx.toast.info("Press Ctrl+Shift+V to paste here");
+      return;
+    }
+    if (text) term?.paste(text);
+    term?.focus();
+  }
+
   function send(data: Uint8Array | string): void {
     if (socket?.readyState === WebSocket.OPEN && phase === "ready") socket.send(data);
   }
@@ -255,10 +317,13 @@ export function mountShell(options: ShellOptions): ShellView {
       term = new xterm.Terminal({
         cursorBlink: true,
         fontFamily: mono || "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-        fontSize: 13,
+        fontSize: prefs.fontSize,
         lineHeight: 1.15,
         scrollback: 10000,
-        theme: TERMINAL_THEME,
+        cursorStyle: prefs.cursor,
+        theme: themeColors(theme),
+        // Option+click moves the cursor and Option is a Meta key on a Mac.
+        macOptionIsMeta: true,
       });
       fit = new xterm.FitAddon();
       term.loadAddon(fit);
@@ -266,14 +331,32 @@ export function mountShell(options: ShellOptions): ShellView {
       fitSoon();
       term.onData((data) => send(encoder.encode(data)));
       term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
-      term.onResize(({ cols, rows }) => send(JSON.stringify({ type: "resize", cols, rows })));
+      term.onResize(({ cols, rows }) => {
+        send(JSON.stringify({ type: "resize", cols, rows }));
+        options.onChange(view);
+      });
+      term.onSelectionChange(() => {
+        if (!prefs.copyOnSelect || !term) return;
+        const text = term.getSelection();
+        if (text.trim()) void copyText(text);
+      });
       term.attachCustomKeyEventHandler((event) => {
-        // Ctrl+Shift+C copies; plain Ctrl+C stays an interrupt for the shell.
-        if (event.type === "keydown" && event.ctrlKey && event.shiftKey && event.code === "KeyC") {
-          void copySelection();
-          return false;
-        }
-        return true;
+        const shortcut = shortcutFor(event);
+        if (!shortcut) return true;
+        // Ctrl+Shift+V: the browser's own paste lands in the terminal (no
+        // clipboard permission needed); xterm must not see the key itself.
+        if (shortcut === "paste") return false;
+        // Ctrl+Shift+C would open the browser's inspector.
+        event.preventDefault();
+        if (shortcut === "copy") void copySelection();
+        else if (shortcut === "selectAll") term?.selectAll();
+        else options.onShortcut?.(shortcut);
+        return false;
+      });
+      screen.addEventListener("contextmenu", (event) => {
+        if (!options.onContextMenu) return;
+        event.preventDefault();
+        options.onContextMenu(event.clientX, event.clientY);
       });
       observer = new ResizeObserver(() => fitSoon());
       observer.observe(screen);

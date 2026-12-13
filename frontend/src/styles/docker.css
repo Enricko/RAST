@@ -1,0 +1,206 @@
+/* ==========================================================================
+   Docker (app id `applications`), tidied to match App Center and Control
+   Panel: a quiet sidebar with an accent bar on the current view and the
+   engine's state as a small card at its foot, and an app's own page
+   (apps/applications/app-page.ts) built from the container page's parts.
+   Loaded after apps.css, which keeps the shared dk-* rules.
+   ========================================================================== */
+
+/* ---------------------------------------------------------------- sidebar */
+
+/* Wide windows only: narrow ones turn the sidebar into a row of tabs
+   (apps.css), which these rules must not fight. */
+@container win (min-width: 821px) {
+  .docker-app .dk-sidebar {
+    padding: 12px 10px;
+  }
+
+  .docker-app .dk-nav-item {
+    position: relative;
+    gap: 11px;
+    min-height: 36px;
+  }
+
+  .docker-app .dk-nav-item.is-active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--accent);
+  }
+
+  .docker-app .dk-nav-count {
+    min-width: 20px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-hover);
+    font-weight: 600;
+    text-align: center;
+  }
+
+  .docker-app .dk-engine {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+}
+
+/* ------------------------------------------------------------- list rows */
+
+.docker-app .dk-row-group .dk-glyph.is-app {
+  color: var(--accent);
+}
+
+/* ------------------------------------------------------------- app page */
+
+.dk-app-stats {
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.dk-app-stats .dk-stat {
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border-color: var(--border-subtle, var(--border));
+}
+
+.dk-app-stats .dk-stat-value {
+  font-size: 17px;
+}
+
+.dk-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dk-app-container {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+.dk-app-container:first-child {
+  border-top: 0;
+}
+
+.dk-app-container.is-link {
+  cursor: pointer;
+}
+
+.dk-app-container.is-link:hover {
+  background: var(--surface-hover);
+}
+
+.dk-app-container.is-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.dk-app-container > svg {
+  color: var(--text-faint);
+}
+
+.dk-app-container-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dk-app-container-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-app-container-usage {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Logs: "paused" is the one state the shared live badge lacks. */
+.dk-log-status[data-state="paused"] .live-dot {
+  background: var(--text-faint);
+}
+
+/* History: one line per deployment, newest first. */
+.dk-history {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.dk-history-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.dk-history-item:first-child {
+  border-top: 0;
+}
+
+.dk-history-item > .dk-dot {
+  margin-top: 6px;
+}
+
+.dk-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dk-history-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dk-history-action {
+  font-weight: 600;
+}
+
+.dk-history-time {
+  margin-left: auto;
+}
+
+.dk-history-detail {
+  overflow-wrap: anywhere;
+}
+
+.dk-empty.dk-history {
+  padding: 24px;
+  text-align: center;
+}
+
+@container win (max-width: 620px) {
+  .dk-app-container {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .dk-app-container-state,
+  .dk-app-container-usage {
+    display: none;
+  }
+}

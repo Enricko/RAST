@@ -1,0 +1,543 @@
+/* ==========================================================================
+   Terminal (apps/terminal): a tab strip with the tools on its right, the
+   screen, and a thin status bar (connection, account, size). Dark by
+   default; the settings switch the screen and its frame to light, or to
+   follow the desktop. The settings open in a small panel under the gear.
+   ========================================================================== */
+
+.app-terminal {
+  --term-bg: #0f1419;
+  --term-fg: #d5dde6;
+  --term-chrome: #161d25;
+  --term-border: #222c37;
+  --term-dim: #93a1b0;
+  --term-hover: rgba(255, 255, 255, 0.07);
+  --term-active: rgba(255, 255, 255, 0.12);
+  position: relative;
+  background: var(--term-bg);
+  color: var(--term-fg);
+}
+
+.app-terminal[data-term-theme="light"] {
+  --term-bg: #fbfcfd;
+  --term-fg: #1f2933;
+  --term-chrome: #eef1f4;
+  --term-border: #d9dee4;
+  --term-dim: #5b6672;
+  --term-hover: rgba(16, 24, 34, 0.06);
+  --term-active: rgba(16, 24, 34, 0.1);
+}
+
+/* ----------------------------------------------------------- tab strip */
+
+.term-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 8px 0;
+  background: var(--term-chrome);
+  border-bottom: 1px solid var(--term-border);
+  flex: none;
+}
+
+.term-tabstrip {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.term-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.term-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.term-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 33px;
+  min-width: 96px;
+  max-width: 200px;
+  margin-bottom: -1px;
+  padding: 0 6px 0 12px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--term-dim);
+  font: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.term-tab:hover {
+  background: var(--term-hover);
+  color: var(--term-fg);
+}
+
+.term-tab.is-active {
+  background: var(--term-bg);
+  border-color: var(--term-border);
+  color: var(--term-fg);
+  font-weight: 600;
+}
+
+.term-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.term-tab-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.term-tab-dot,
+.term-status-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #5c6773;
+}
+
+.term-tab[data-phase="ready"] .term-tab-dot,
+.term-status[data-phase="ready"] .term-status-dot {
+  background: #3fbf6f;
+}
+
+.term-tab[data-phase="connecting"] .term-tab-dot,
+.term-tab[data-phase="reconnecting"] .term-tab-dot,
+.term-tab[data-phase="loading"] .term-tab-dot,
+.term-status[data-phase="connecting"] .term-status-dot,
+.term-status[data-phase="reconnecting"] .term-status-dot,
+.term-status[data-phase="loading"] .term-status-dot {
+  background: #e0b050;
+}
+
+.term-tab[data-phase="failed"] .term-tab-dot,
+.term-status[data-phase="failed"] .term-status-dot {
+  background: #e5555f;
+}
+
+.term-tab[data-phase="ended"] .term-tab-label {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+.term-tab-close {
+  display: inline-flex;
+  flex: none;
+  padding: 3px;
+  border-radius: 5px;
+  opacity: 0;
+}
+
+.term-tab:hover .term-tab-close,
+.term-tab.is-active .term-tab-close,
+.term-tab:focus-visible .term-tab-close {
+  opacity: 0.6;
+}
+
+.term-tab-close:hover {
+  background: var(--term-active);
+  opacity: 1 !important;
+}
+
+@media (hover: none) {
+  .term-tab-close {
+    opacity: 0.6;
+  }
+}
+
+/* --------------------------------------------------------------- tools */
+
+.term-iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--term-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.term-iconbtn:hover:not(:disabled),
+.term-iconbtn.is-on {
+  background: var(--term-hover);
+  color: var(--term-fg);
+}
+
+.term-iconbtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.term-iconbtn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.term-new {
+  align-self: center;
+  margin-bottom: 1px;
+}
+
+.term-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  align-self: center;
+  margin-bottom: 2px;
+  flex: none;
+}
+
+.term-tools-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--term-border);
+}
+
+/* -------------------------------------------------------------- screen */
+
+.term-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.term-shell {
+  position: absolute;
+  inset: 0;
+  padding: 8px 4px 4px 12px;
+}
+
+.term-screen,
+.term-screen .xterm {
+  height: 100%;
+}
+
+.term-screen .xterm-viewport {
+  background: var(--term-bg) !important;
+}
+
+.term-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  background: color-mix(in srgb, var(--term-bg) 84%, transparent);
+  text-align: center;
+}
+
+.term-overlay-title {
+  margin: 0;
+  font-weight: 650;
+  color: var(--term-fg);
+}
+
+.term-overlay-text {
+  margin: 0 0 8px;
+  max-width: 420px;
+  color: var(--term-dim);
+}
+
+/* ---------------------------------------------------------- status bar */
+
+.term-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 26px;
+  padding: 0 6px 0 12px;
+  border-top: 1px solid var(--term-border);
+  background: var(--term-chrome);
+  color: var(--term-dim);
+  font-size: 11.5px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.term-status-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.term-status-size {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.term-status-btn {
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.term-status-btn:hover {
+  background: var(--term-hover);
+  color: var(--term-fg);
+}
+
+.term-user {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--term-hover);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.term-user.is-root {
+  background: rgba(229, 85, 95, 0.16);
+  color: #e5555f;
+}
+
+/* ------------------------------------------------------ settings panel */
+
+.term-pop {
+  position: absolute;
+  top: 46px;
+  right: 10px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(320px, calc(100% - 20px));
+  padding: 14px 16px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-popover);
+  font-size: var(--font-size-sm);
+}
+
+.term-pop-title {
+  margin: 0;
+  font-weight: 650;
+  font-size: 14px;
+}
+
+.term-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.term-pop-label {
+  color: var(--text-dim);
+}
+
+.term-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.term-stepper .term-iconbtn {
+  width: 28px;
+  height: 26px;
+  color: var(--text);
+}
+
+.term-stepper .term-iconbtn:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.term-stepper-value {
+  min-width: 46px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.term-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.term-seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.term-seg-btn:hover {
+  color: var(--text);
+}
+
+.term-seg-btn.is-active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+}
+
+.term-seg-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.term-pop-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.term-pop-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle, var(--border));
+  color: var(--text-dim);
+}
+
+.term-pop-keys kbd {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.term-pop-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ------------------------------------------ empty, off and setup screens */
+
+.term-empty,
+.term-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+}
+
+.term-empty-text {
+  margin: 0 0 6px;
+  color: var(--term-dim);
+  font-size: var(--font-size-sm);
+}
+
+.term-panel {
+  flex: 1;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.term-empty-title,
+.term-panel-title {
+  margin: 0;
+  font-weight: 650;
+  font-size: 15px;
+}
+
+.term-panel p {
+  margin: 0;
+  max-width: 440px;
+}
+
+.term-panel-icon {
+  display: inline-flex;
+  color: var(--text-faint);
+}
+
+.term-empty .term-panel-icon {
+  color: var(--term-dim);
+  opacity: 0.7;
+}
+
+.term-command {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 6px 6px 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.term-setup-spin {
+  animation: term-spin 1.4s linear infinite;
+}
+
+@keyframes term-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .term-setup-spin {
+    animation: none;
+  }
+}
+
+/* Narrow windows: the tools keep their place, the tabs scroll. */
+@container win (max-width: 520px) {
+  .term-status-size,
+  .term-user {
+    display: none;
+  }
+}

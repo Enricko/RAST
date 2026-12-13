@@ -10,8 +10,22 @@ import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { askAi, canAskAi, fenced, tailOf } from "../../core/ask-ai";
-import { confirmDialog, copyText, errorMessage } from "../../core/ui";
-import { isBusy, mountShell, parseShellList, sandboxSummary, tabLabel, type ShellInfo, type ShellView } from "./shell";
+import { confirmDialog, contextMenu, copyText, errorMessage, type ContextMenuEntry } from "../../core/ui";
+import { isBusy, mountShell, parseShellList, sandboxSummary, tabLabel, type ShellInfo, type ShellPhase, type ShellView } from "./shell";
+import {
+  clampFontSize,
+  DEFAULT_PREFS,
+  loadPrefs,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+  resolveTerminalTheme,
+  savePrefs,
+  sizeLabel,
+  type CursorStyle,
+  type TerminalPrefs,
+  type TerminalShortcut,
+  type TerminalThemeChoice,
+} from "./prefs";
 
 interface Overview {
   available: boolean;
@@ -32,7 +46,24 @@ const POLL_MS = 10_000;
 /** How often the setup screen asks whether the image is ready. */
 const SETUP_POLL_MS = 4_000;
 
+/** What the status bar says about the shell in view. */
+const PHASE_LABELS: Record<ShellPhase, string> = {
+  loading: "Starting…",
+  connecting: "Connecting…",
+  ready: "Connected",
+  reconnecting: "Reconnecting…",
+  detached: "Open in another window",
+  ended: "Ended",
+  failed: "Not connected",
+};
 
+function storage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 export const terminalApp: AppDefinition = {
   id: "terminal",
@@ -69,30 +100,218 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
   /** Foreground program per shell, from the last poll. */
   const programs = new Map<string, string>();
 
+  let prefs = loadPrefs(storage());
+  const desktopTheme = (): "dark" | "light" => (ctx.store.get().theme === "light" ? "light" : "dark");
+  let theme = resolveTerminalTheme(prefs.theme, desktopTheme());
+  let closeSettings: (() => void) | null = null;
+
   const tabsEl = h("div", { class: "term-tabs", role: "tablist", ariaLabel: "Shells" });
-  const newButton = h("button", { class: "btn btn-ghost btn-icon btn-sm term-new", type: "button", title: "New shell", ariaLabel: "New shell" }, iconSvg("plus", 15));
-  const userBadge = h("span", { class: "term-user hidden", title: "Shells run as this account on the server" });
-  const copyButton = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Copy selection (Ctrl+Shift+C)", ariaLabel: "Copy selection" }, iconSvg("copy", 14));
-  const askButton = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Ask AI about the selection (or the latest output)", ariaLabel: "Ask AI" }, iconSvg("sparkle", 14));
+  const newButton = h("button", { class: "term-iconbtn term-new", type: "button", title: "New shell", ariaLabel: "New shell" }, iconSvg("plus", 15));
+  const tool = (icon: string, label: string, onClick: () => void): HTMLButtonElement => {
+    const button = h("button", { class: "term-iconbtn", type: "button", title: label, ariaLabel: label }, iconSvg(icon, 15));
+    button.addEventListener("click", onClick);
+    return button;
+  };
+  const pasteButton = tool("paste", "Paste (Ctrl+Shift+V)", () => void active?.view?.pasteFromClipboard());
+  const copyButton = tool("copy", "Copy selection (Ctrl+Shift+C)", () => void active?.view?.copySelection());
+  const askButton = tool("sparkle", "Ask AI about the selection (or the latest output)", () => askAboutScreen());
   if (!canAskAi(ctx)) askButton.classList.add("hidden");
-  const bar = h("div", { class: "term-bar hidden" }, tabsEl, newButton, h("div", { class: "app-toolbar-spacer" }), userBadge, askButton, copyButton);
+  const settingsButton = tool("settings", "Terminal settings", () => toggleSettings());
+  settingsButton.setAttribute("aria-haspopup", "dialog");
+  const bar = h(
+    "div",
+    { class: "term-bar hidden" },
+    h("div", { class: "term-tabstrip" }, tabsEl, newButton),
+    h("div", { class: "term-tools", role: "toolbar", ariaLabel: "Terminal" }, pasteButton, copyButton, askButton, h("span", { class: "term-tools-sep", ariaHidden: true }), settingsButton),
+  );
   const stage = h("div", { class: "term-stage hidden" });
   const empty = h(
     "div",
     { class: "term-empty hidden" },
+    h("span", { class: "term-panel-icon" }, iconSvg("terminal", 30)),
     h("p", { class: "term-empty-title" }, "No shells open"),
+    h("p", { class: "term-empty-text" }, "Shells keep running on the server when this window closes."),
     h("button", { class: "btn btn-primary btn-sm", type: "button", onClick: () => newShell() }, iconSvg("plus", 14), h("span", {}, "New shell")),
   );
+  const statusDot = h("span", { class: "term-status-dot", ariaHidden: true });
+  const statusText = h("span", { class: "term-status-text" });
+  const userBadge = h("span", { class: "term-user hidden", title: "Shells run as this account on the server" });
+  const sizeText = h("span", { class: "term-status-size", title: "Columns × rows" });
+  const fontText = h("button", { class: "term-status-btn", type: "button", title: "Text size (Ctrl+= and Ctrl+−)" });
+  fontText.addEventListener("click", () => toggleSettings());
+  const statusBar = h(
+    "div",
+    { class: "term-status hidden", role: "status", ariaLive: "polite" },
+    h("span", { class: "term-status-phase" }, statusDot, statusText),
+    userBadge,
+    h("span", { class: "app-toolbar-spacer" }),
+    sizeText,
+    fontText,
+  );
   const panel = h("div", { class: "term-panel hidden" });
-  ctx.root.append(bar, stage, panel);
+  ctx.root.append(bar, stage, statusBar, panel);
   stage.append(empty);
+  ctx.root.dataset.termTheme = theme;
 
   newButton.addEventListener("click", () => newShell());
-  copyButton.addEventListener("click", () => void active?.view?.copySelection());
-  askButton.addEventListener("click", () => {
+  // Double-clicking the empty part of the tab strip opens a shell, as in
+  // desktop terminals.
+  bar.addEventListener("dblclick", (event) => {
+    const target = event.target as HTMLElement;
+    if (target === bar || target === tabsEl || target.classList.contains("term-tabstrip")) newShell();
+  });
+  // A mouse wheel scrolls the tab strip sideways when the tabs overflow.
+  tabsEl.addEventListener(
+    "wheel",
+    (event) => {
+      if (tabsEl.scrollWidth <= tabsEl.clientWidth || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      tabsEl.scrollLeft += event.deltaY;
+      event.preventDefault();
+    },
+    { passive: false },
+  );
+
+  function askAboutScreen(): void {
     const text = active?.view?.textForAi() ?? "";
     askAi(ctx, text ? `About this from my terminal:\n${fenced(tailOf(text, 12_000))}\n\n` : "About my terminal: ");
-  });
+  }
+
+  // ------------------------------------------------------------ settings
+
+  function setPrefs(next: TerminalPrefs): void {
+    prefs = { ...next, fontSize: clampFontSize(next.fontSize) };
+    savePrefs(storage(), prefs);
+    applyPrefs();
+  }
+
+  function applyPrefs(): void {
+    theme = resolveTerminalTheme(prefs.theme, desktopTheme());
+    ctx.root.dataset.termTheme = theme;
+    for (const tab of tabs) tab.view?.applyPrefs(prefs, theme);
+    renderStatus();
+  }
+
+  function onShortcut(shortcut: TerminalShortcut): void {
+    if (shortcut === "zoomIn") setPrefs({ ...prefs, fontSize: prefs.fontSize + 1 });
+    else if (shortcut === "zoomOut") setPrefs({ ...prefs, fontSize: prefs.fontSize - 1 });
+    else if (shortcut === "zoomReset") setPrefs({ ...prefs, fontSize: DEFAULT_PREFS.fontSize });
+  }
+
+  function segmented<T extends string>(label: string, value: T, options: Array<[T, string]>, onPick: (next: T) => void): HTMLElement {
+    const group = h("div", { class: "term-seg", role: "radiogroup", ariaLabel: label });
+    for (const [id, text] of options) {
+      const button = h("button", { class: `term-seg-btn${id === value ? " is-active" : ""}`, type: "button", role: "radio", ariaChecked: id === value }, text);
+      button.addEventListener("click", () => onPick(id));
+      group.append(button);
+    }
+    return h("div", { class: "term-pop-row" }, h("span", { class: "term-pop-label" }, label), group);
+  }
+
+  function renderSettings(pop: HTMLElement): void {
+    const minus = h("button", { class: "term-iconbtn", type: "button", title: "Smaller text", ariaLabel: "Smaller text", disabled: prefs.fontSize <= MIN_FONT_SIZE }, "A−");
+    const plus = h("button", { class: "term-iconbtn", type: "button", title: "Larger text", ariaLabel: "Larger text", disabled: prefs.fontSize >= MAX_FONT_SIZE }, "A+");
+    minus.addEventListener("click", () => update({ ...prefs, fontSize: prefs.fontSize - 1 }));
+    plus.addEventListener("click", () => update({ ...prefs, fontSize: prefs.fontSize + 1 }));
+    const copyOnSelect = h("input", { type: "checkbox", checked: prefs.copyOnSelect }) as HTMLInputElement;
+    copyOnSelect.addEventListener("change", () => update({ ...prefs, copyOnSelect: copyOnSelect.checked }));
+    const reset = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Reset to defaults");
+    reset.addEventListener("click", () => update({ ...DEFAULT_PREFS }));
+    pop.replaceChildren(
+      h("p", { class: "term-pop-title" }, "Terminal settings"),
+      h(
+        "div",
+        { class: "term-pop-row" },
+        h("span", { class: "term-pop-label" }, "Text size"),
+        h("div", { class: "term-stepper" }, minus, h("span", { class: "term-stepper-value" }, `${prefs.fontSize} px`), plus),
+      ),
+      segmented<TerminalThemeChoice>("Colours", prefs.theme, [["dark", "Dark"], ["light", "Light"], ["auto", "Desktop"]], (theme) => update({ ...prefs, theme })),
+      segmented<CursorStyle>("Cursor", prefs.cursor, [["block", "Block"], ["bar", "Bar"], ["underline", "Line"]], (cursor) => update({ ...prefs, cursor })),
+      h("label", { class: "term-pop-check" }, copyOnSelect, h("span", {}, "Copy text as soon as it is selected")),
+      h(
+        "div",
+        { class: "term-pop-keys small" },
+        h("span", {}, h("kbd", {}, "Ctrl+Shift+C"), " copy"),
+        h("span", {}, h("kbd", {}, "Ctrl+Shift+V"), " paste"),
+        h("span", {}, h("kbd", {}, "Ctrl+="), " ", h("kbd", {}, "Ctrl+−"), " text size"),
+        h("span", {}, "Right click for more"),
+      ),
+      h("div", { class: "term-pop-foot" }, reset),
+    );
+    function update(next: TerminalPrefs): void {
+      setPrefs(next);
+      renderSettings(pop);
+    }
+  }
+
+  function toggleSettings(): void {
+    if (closeSettings) {
+      closeSettings();
+      return;
+    }
+    const pop = h("div", { class: "term-pop", role: "dialog", ariaLabel: "Terminal settings" });
+    renderSettings(pop);
+    ctx.root.append(pop);
+    settingsButton.classList.add("is-on");
+    settingsButton.setAttribute("aria-expanded", "true");
+    const outside = (event: PointerEvent): void => {
+      const target = event.target as Node;
+      if (!pop.contains(target) && !settingsButton.contains(target) && !fontText.contains(target)) close();
+    };
+    const keys = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        close();
+        active?.view?.focus();
+      }
+    };
+    function close(): void {
+      pop.remove();
+      document.removeEventListener("pointerdown", outside, true);
+      pop.removeEventListener("keydown", keys);
+      settingsButton.classList.remove("is-on");
+      settingsButton.setAttribute("aria-expanded", "false");
+      closeSettings = null;
+    }
+    document.addEventListener("pointerdown", outside, true);
+    pop.addEventListener("keydown", keys);
+    closeSettings = close;
+    pop.querySelector<HTMLElement>("button")?.focus();
+  }
+
+  // --------------------------------------------------------- status bar
+
+  function renderStatus(): void {
+    const view = active?.view ?? null;
+    const phase = view?.phase ?? "loading";
+    statusBar.dataset.phase = view ? phase : "none";
+    statusText.textContent = view ? PHASE_LABELS[phase] : "No shell";
+    const size = view?.size() ?? { cols: 0, rows: 0 };
+    sizeText.textContent = phase === "ready" ? sizeLabel(size.cols, size.rows) : "";
+    fontText.textContent = `${prefs.fontSize} px`;
+    pasteButton.disabled = phase !== "ready";
+    copyButton.disabled = !view;
+  }
+
+  function contextMenuAt(x: number, y: number): void {
+    const view = active?.view;
+    if (!view) return;
+    const ready = view.phase === "ready";
+    const items: ContextMenuEntry[] = [
+      { label: "Copy", icon: "copy", shortcut: "Ctrl+Shift+C", disabled: !view.hasSelection(), onClick: () => void view.copySelection() },
+      { label: "Paste", icon: "paste", shortcut: "Ctrl+Shift+V", disabled: !ready, onClick: () => void view.pasteFromClipboard() },
+      { label: "Select all", icon: "selectAll", shortcut: "Ctrl+Shift+A", onClick: () => view.selectAll() },
+      { label: "Clear screen", icon: "refresh", onClick: () => view.clear() },
+    ];
+    if (canAskAi(ctx)) items.push("separator", { label: "Ask AI about this", icon: "sparkle", onClick: () => askAboutScreen() });
+    items.push(
+      "separator",
+      { label: "New shell", icon: "plus", disabled: tabs.length >= max, onClick: () => newShell() },
+      { label: "Close shell", icon: "close", onClick: () => active && void closeTab(active) },
+      "separator",
+      { label: "Settings…", icon: "settings", onClick: () => toggleSettings() },
+    );
+    contextMenu(x, y, items, { ariaLabel: "Terminal" });
+  }
 
   function updateTab(tab: Tab): void {
     const view = tab.view;
@@ -102,6 +321,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     tab.button.dataset.phase = view?.phase ?? "loading";
     tab.button.title = info ? `Shell ${info.number}${isBusy(program) ? ` — ${program} running` : ""}` : "New shell";
     newButton.disabled = tabs.length >= max;
+    if (tab === active) renderStatus();
   }
 
   function select(tab: Tab | null): void {
@@ -114,7 +334,9 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
       t.button.tabIndex = on ? 0 : -1;
     }
     empty.classList.toggle("hidden", tabs.length > 0);
+    tab?.button.scrollIntoView({ block: "nearest", inline: "nearest" });
     tab?.view?.focus();
+    renderStatus();
   }
 
   function addTab(session?: ShellInfo, detached = false): Tab {
@@ -146,7 +368,18 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     });
     tabs.push(tab);
     tabsEl.append(button);
-    tab.view = mountShell({ ctx, ...(session ? { session, detached } : {}), onChange: () => updateTab(tab) });
+    tab.view = mountShell({
+      ctx,
+      ...(session ? { session, detached } : {}),
+      prefs,
+      theme,
+      onChange: () => updateTab(tab),
+      onShortcut,
+      onContextMenu: (x, y) => {
+        if (active !== tab) select(tab);
+        contextMenuAt(x, y);
+      },
+    });
     stage.append(tab.view.el);
     updateTab(tab);
     return tab;
@@ -192,8 +425,10 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
   }
 
   function showPanel(overview: Overview | null, error?: string): void {
+    closeSettings?.();
     bar.classList.add("hidden");
     stage.classList.add("hidden");
+    statusBar.classList.add("hidden");
     panel.classList.remove("hidden");
     panel.replaceChildren();
     const command = overview?.enableCommand ?? "sudo rast terminal enable";
@@ -268,8 +503,10 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
 
   /** Sandboxes, the first time: the image is built on the server. */
   function showSetup(overview: Overview): void {
+    closeSettings?.();
     bar.classList.add("hidden");
     stage.classList.add("hidden");
+    statusBar.classList.add("hidden");
     panel.classList.remove("hidden");
     panel.replaceChildren();
     if (overview.image === "failed") {
@@ -326,6 +563,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     panel.classList.add("hidden");
     bar.classList.remove("hidden");
     stage.classList.remove("hidden");
+    statusBar.classList.remove("hidden");
     if (overview.shellUser) {
       const sandboxed = overview.mode === "sandbox";
       userBadge.textContent = sandboxed ? `${overview.shellUser} · sandbox` : overview.shellUser;
@@ -344,6 +582,9 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
       }
     }
     placed = true;
+    renderStatus();
+    // load() runs again after the setup screen or a lost helper: one poll loop.
+    window.clearTimeout(pollTimer);
     pollTimer = window.setTimeout(() => void poll(), POLL_MS);
   }
 
@@ -356,7 +597,14 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
     if (placed) void poll();
     else if (!panel.classList.contains("hidden")) void load();
   }, 250);
-  const stopRealtime = [realtime.on("terminal.changed", () => relist.run()), realtime.onResync(() => relist.run())];
+  const stopRealtime = [
+    realtime.on("terminal.changed", () => relist.run()),
+    realtime.onResync(() => relist.run()),
+    // "Desktop" colours follow the desktop's light or dark theme.
+    ctx.store.subscribe(() => {
+      if (prefs.theme === "auto" && resolveTerminalTheme("auto", desktopTheme()) !== theme) applyPrefs();
+    }),
+  ];
 
   ctx.setTitle("Terminal");
   void load();
@@ -384,6 +632,7 @@ function mountTerminalApp(ctx: AppContext): AppInstance {
   return {
     destroy() {
       disposed = true;
+      closeSettings?.();
       relist.cancel();
       for (const stop of stopRealtime) stop();
       window.clearTimeout(pollTimer);

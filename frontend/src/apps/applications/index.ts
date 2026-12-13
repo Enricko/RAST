@@ -6,12 +6,11 @@
 
 import type { AppDefinition, AppContext } from "../../core/app";
 import { APPLICATIONS_WIDGETS } from "./widgets";
-import type { ConnectionState } from "../../core/sse";
 import { displayFactor } from "../../core/display";
 import { h, clear, field } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, type LiveIndicator } from "../../components/live";
-import { formatBytes, formatPercent, formatDateTime, relativeTime, formatTime } from "../../core/format";
+import { formatBytes, formatPercent } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import type {
   AppEnvVar,
@@ -31,7 +30,9 @@ import {
   renderLoadFailure,
   unavailableReason,
 } from "../../components/states";
-import { mountContainerPage, type ContainerPage } from "./container-page";
+import { mountContainerPage } from "./container-page";
+import { mountAppPage, type AppAction, type AppChange, type AppPage, type AppSummary } from "./app-page";
+import { listOf, normalizeContainers, normalizeStatus } from "./app-model";
 import { openRunDialog } from "./run-dialog";
 import { openInstallDialog, renderCatalogGrid, type CatalogTemplate } from "./catalog";
 import {
@@ -62,56 +63,12 @@ import {
 // API payload shapes (docs/API.md).
 // ---------------------------------------------------------------------------
 
-interface ContainerResourceStat {
-  name?: string;
-  cpuPercent?: number;
-  memoryBytes?: number;
-  memoryLimitBytes?: number;
-}
-
-interface PortMappingLike {
-  hostPort?: number;
-  containerPort?: number;
-  protocol?: string;
-  hostIp?: string | null;
-}
-
 /** Read-only viewers receive metadata only: env values/compose/logs are admin-only. */
-interface ManagedAppView extends ManagedApp {
-  envCount?: number;
-  secretCount?: number;
-}
-
-interface AppDetail extends ManagedAppView {
-  description?: string;
-  /** The backend returns one resource sample per container. */
-  resources?: ContainerResourceStat[];
-  compose?: string;
-}
+type ManagedAppView = AppSummary;
 
 interface DeployResponse {
   app?: ManagedApp;
   jobId?: string;
-}
-
-interface LogLine {
-  ts: number;
-  stream: string;
-  message: string;
-}
-
-interface DeploymentRecord {
-  id?: number | string;
-  action: string;
-  status: string;
-  detail: string;
-  createdAt: number;
-  finishedAt?: number | null;
-}
-
-interface HistoryResponse {
-  items?: DeploymentRecord[];
-  history?: DeploymentRecord[];
 }
 
 interface ActionResponse {
@@ -120,11 +77,7 @@ interface ActionResponse {
 }
 
 /** `app.changed` payload (docs/REALTIME.md). */
-interface AppChangedEvent {
-  appId?: string;
-  status?: string;
-  containers?: unknown[];
-}
+type AppChangedEvent = AppChange;
 
 /** `docker.changed` payload (docs/REALTIME.md). */
 interface DockerChangedEvent {
@@ -144,19 +97,6 @@ interface AppJobEvent {
   error?: string;
 }
 
-/** `app.logs` SSE event payload. */
-interface AppLogsEvent {
-  appId?: string;
-  lines?: LogLine[];
-  reset?: boolean;
-}
-
-interface LogStreamUi {
-  pre: HTMLElement;
-  status: HTMLElement;
-  reconnect: HTMLButtonElement;
-}
-
 /** Local aliases for the shell-carried access policy (docs/GROUPS.md). */
 type PermissionsState = Permissions;
 
@@ -165,12 +105,14 @@ interface PermissionsCarrier {
   user?: { id?: number; role?: string } | null;
 }
 
-type DetailTab = "overview" | "logs" | "history";
-type AppAction = "start" | "stop" | "restart" | "redeploy";
-
 type EngineView = "containers" | "catalog" | "images" | "volumes";
 
-const TAIL_OPTIONS = [200, 500, 1000];
+/** What fills the main area in place of the lists. */
+interface PageView {
+  el: HTMLElement;
+  refresh(): void;
+  dispose(): void;
+}
 
 // ---------------------------------------------------------------------------
 // Application wrapper
@@ -194,15 +136,12 @@ class ApplicationsApp {
   private readonly syncContainers: { run: () => void; cancel: () => void };
   private readonly syncInventory: { run: () => void; cancel: () => void };
   private readonly syncPage: { run: () => void; cancel: () => void };
-  private detailChangedHook: ((data: AppChangedEvent) => void) | null = null;
   private readonly accessCheck: { run: () => void; cancel: () => void };
   private localPermissions: PermissionsState | null = null;
   private readOnly = false;
   private denied = false;
   private lastAccessSignature = "";
   private lastPermissionsRef: unknown = undefined;
-  private activeModalClose: (() => void) | null = null;
-  private detailAccessHandler: ((readOnly: boolean) => void) | null = null;
 
   private view: EngineView = "containers";
   private query = "";
@@ -210,9 +149,13 @@ class ApplicationsApp {
   private imageFilter: UsageFilter = "all";
   private volumeFilter: UsageFilter = "all";
   private readonly expanded = new Set<string>();
-  private page: ContainerPage | null = null;
+  /** A container's or an app's page, shown in place of the lists. */
+  private page: PageView | null = null;
   /** Container the page shows. */
   private pageContainer: string | null = null;
+  /** RAST app the page shows (its page also takes live updates). */
+  private pageApp: string | null = null;
+  private appPage: AppPage | null = null;
   private busy = new Set<string>();
 
   private docker: DockerStatus | null = null;
@@ -294,9 +237,9 @@ class ApplicationsApp {
 
     this.lc.add(() => {
       this.disposed = true;
-      this.detailChangedHook = null;
       this.page?.dispose();
       this.page = null;
+      this.appPage = null;
     });
     this.subscribeRealtime();
     this.accessCheck = debounceTask(() => void this.onAccessChanged(), 150);
@@ -382,14 +325,13 @@ class ApplicationsApp {
     this.denied = !grant.allowed;
     this.readOnly = grant.allowed && grant.readOnly;
     if (this.denied) {
-      this.activeModalClose?.();
       this.closePage();
       this.deployButton.disabled = true;
       this.renderDenied();
       return;
     }
     if (!this.engineAccess() && this.view !== "containers") this.view = "containers";
-    this.detailAccessHandler?.(this.readOnly);
+    this.appPage?.accessChanged();
     if (wasDenied) void this.refreshAll();
     this.render();
   }
@@ -444,7 +386,6 @@ class ApplicationsApp {
     this.lc.add(
       this.realtime.onResync(() => {
         void this.refreshAll(true);
-        this.detailChangedHook?.({});
       }),
     );
   }
@@ -469,7 +410,7 @@ class ApplicationsApp {
     };
     this.syncContainers.run();
     this.renderView();
-    this.detailChangedHook?.(data);
+    this.appPage?.update(data);
   }
 
   private onDockerChanged(data: DockerChangedEvent | null): void {
@@ -512,7 +453,7 @@ class ApplicationsApp {
     this.ctx.setTitle("Docker");
     // A reopened window (reload, another device) shows the list or the
     // container page it showed.
-    const saved = (this.ctx.params ?? {}) as { view?: unknown; container?: unknown };
+    const saved = (this.ctx.params ?? {}) as { view?: unknown; container?: unknown; app?: unknown };
     if (saved.view === "images" || saved.view === "volumes" || saved.view === "catalog") this.view = saved.view;
     // Dialogs that were open (a reload, another device) open again.
     this.ctx.onDialog("image-pull", () => this.openPullDialog());
@@ -592,12 +533,14 @@ class ApplicationsApp {
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
       if (this.disposed || this.denied) return;
-      const place = (params ?? {}) as { view?: unknown; container?: unknown };
+      const place = (params ?? {}) as { view?: unknown; container?: unknown; app?: unknown };
       const view =
         place.view === "images" || place.view === "volumes" || place.view === "containers" || place.view === "catalog" ? place.view : null;
       if (view && view !== this.view) this.switchView(view);
       if (typeof place.container === "string" && place.container) {
         if (place.container !== this.pageContainer) this.openPage(place.container);
+      } else if (typeof place.app === "string" && place.app) {
+        if (place.app !== this.pageApp) this.openDetail(place.app);
       } else if (this.page) {
         this.closePage(true);
       }
@@ -608,12 +551,14 @@ class ApplicationsApp {
     await this.refreshAll();
     if (typeof saved.container === "string" && saved.container && !this.page && this.engineAccess()) {
       this.openPage(saved.container);
+    } else if (typeof saved.app === "string" && saved.app && !this.page) {
+      this.openDetail(saved.app);
     }
   }
 
-  /** Where Docker is, saved with its window. */
-  private savePlace(container?: string): void {
-    this.ctx.saveState(container ? { view: this.view, container } : { view: this.view });
+  /** Where Docker is (view, and the container or app page), saved with its window. */
+  private savePlace(place: { container?: string; app?: string } = {}): void {
+    this.ctx.saveState({ view: this.view, ...(place.container ? { container: place.container } : place.app ? { app: place.app } : {}) });
   }
 
   /** Older shells may not copy `permissions` into the store yet. */
@@ -1159,7 +1104,7 @@ class ApplicationsApp {
             : this.iconButton("play", `Start ${group.name}`, () => void this.performAction(app, "start")),
           this.iconButton("restart", `Restart ${group.name}`, () => void this.performAction(app, "restart"), { disabled: !anyRunning }),
           this.menuButton(group.name, () => [
-            { label: "Details and logs", icon: "logs", onClick: () => void this.openDetail(app.id) },
+            { label: "Open app", icon: "logs", hint: "Status, logs and deployments", onClick: () => this.openDetail(app.id) },
             { label: "Redeploy", icon: "refresh", onClick: () => void this.performAction(app, "redeploy") },
             "separator",
             { label: "Delete app…", icon: "trash", danger: true, onClick: () => void this.openDeleteDialog(app) },
@@ -1178,7 +1123,7 @@ class ApplicationsApp {
         );
       }
     } else if (app) {
-      actions.append(this.iconButton("logs", `Details of ${group.name}`, () => void this.openDetail(app.id)));
+      actions.append(this.iconButton("logs", `Details of ${group.name}`, () => this.openDetail(app.id)));
     }
     const row = h(
       "div",
@@ -1191,7 +1136,7 @@ class ApplicationsApp {
     );
     if (app?.lastError) row.title = `Last error: ${app.lastError}`;
     const activate = (): void => {
-      if (app) void this.openDetail(app.id);
+      if (app) this.openDetail(app.id);
       else toggle.click();
     };
     row.addEventListener("click", activate);
@@ -1258,7 +1203,7 @@ class ApplicationsApp {
     }
     if (container.managed) {
       const app = this.apps.find((a) => a.slug === container.slug);
-      if (app) items.push("separator", { label: "Open app", icon: "docker", onClick: () => void this.openDetail(app.id) });
+      if (app) items.push("separator", { label: "Open app", icon: "docker", onClick: () => this.openDetail(app.id) });
     } else {
       items.push(
         "separator",
@@ -1331,8 +1276,10 @@ class ApplicationsApp {
 
   private openPage(id: string): void {
     if (!this.engineAccess()) return;
-    this.savePlace(id);
+    this.savePlace({ container: id });
     this.pageContainer = id;
+    this.pageApp = null;
+    this.appPage = null;
     this.page?.dispose();
     clear(this.viewHost);
     this.page = mountContainerPage({
@@ -1342,7 +1289,7 @@ class ApplicationsApp {
       canChange: () => this.canChange(),
       onBack: () => this.closePage(true),
       onChanged: () => void this.loadContainers(),
-      openApp: (appId) => void this.openDetail(appId),
+      openApp: (appId) => this.openDetail(appId),
       importContainers: (ids, label) => this.importContainers(ids, label),
     });
     this.viewHost.append(this.page.el);
@@ -1355,6 +1302,8 @@ class ApplicationsApp {
     this.page.dispose();
     this.page = null;
     this.pageContainer = null;
+    this.pageApp = null;
+    this.appPage = null;
     this.savePlace();
     if (rerender) {
       this.render();
@@ -1820,6 +1769,7 @@ class ApplicationsApp {
     const key = `app:${app.id}`;
     this.busy.add(key);
     this.renderView();
+    this.appPage?.repaint();
     try {
       const response = await this.ctx.api.post<ActionResponse>(`/api/apps/${encodeURIComponent(app.id)}/${action}`);
       if (response?.jobId) {
@@ -1836,7 +1786,9 @@ class ApplicationsApp {
     } finally {
       this.busy.delete(key);
     }
+    this.appPage?.repaint();
     await Promise.all([this.loadApps(), this.loadDockerStatus(), this.loadContainers()]);
+    if (this.pageApp === app.id) this.appPage?.refresh();
   }
 
   // ---------------------------------------------------------------- deploy
@@ -2017,597 +1969,38 @@ class ApplicationsApp {
 
   // --------------------------------------------------------------- details
 
-  private async openDetail(appId: string): Promise<void> {
+  /** A RAST app's page (in place of the lists), like a container's page. */
+  private openDetail(appId: string): void {
     const summary = this.findApp(appId);
     if (!summary) return;
-    const localCleanups: Array<() => void> = [];
-    let closed = false;
-    let tab: DetailTab = "overview";
-    let logsTail = 200;
-    let detail: AppDetail = { ...summary };
-    let detailController: AbortController | null = null;
-    let historyLoaded = false;
-
-    const statusLine = h("div", { class: "appmgmt-detail-status row wrap" });
-    const overviewHost = h("div", { class: "appmgmt-tab-body" });
-    const logsHost = h("div", { class: "appmgmt-tab-body" });
-    const historyHost = h("div", { class: "appmgmt-tab-body" });
-    const tabBar = h("div", { class: "tabs appmgmt-detail-tabs" });
-    const actionRow = h("div", { class: "appmgmt-detail-actions" });
-    const actionButton = (icon: string, label: string, variant: "ghost" | "danger", onClick: () => void) => {
-      const btn = h("button", { class: `btn btn-${variant} btn-sm`, type: "button" }, iconSvg(icon, 13), document.createTextNode(label));
-      btn.addEventListener("click", onClick);
-      return btn;
-    };
-    if (!this.readOnly) {
-      actionRow.append(
-        actionButton("play", "Start", "ghost", () => void this.performAction(detail, "start")),
-        actionButton("stop", "Stop", "ghost", () => void this.performAction(detail, "stop")),
-        actionButton("restart", "Restart", "ghost", () => void this.performAction(detail, "restart")),
-        actionButton("refresh", "Redeploy", "ghost", () => void this.performAction(detail, "redeploy")),
-        actionButton("trash", "Delete", "danger", () => {
-          close();
-          void this.openDeleteDialog(detail);
-        }),
-      );
-    }
-    const body = h(
-      "div",
-      { class: "appmgmt-detail" },
-      statusLine,
-      actionRow,
-      tabBar,
-      overviewHost,
-      logsHost,
-      historyHost,
-    );
-
-    // Connection badge for this window (same semantics as the toolbar badge).
-    const detailLiveDot = h("span", { class: "live-dot" });
-    const detailLiveLabel = h("span", { class: "live-label" });
-    const detailLive = h(
-      "span",
-      { class: "live-badge", role: "status", ariaLive: "polite", title: "Realtime update status" },
-      detailLiveDot,
-      detailLiveLabel,
-    );
-    const renderDetailLive = (state: ConnectionState): void => {
-      detailLive.dataset.state = state;
-      detailLiveLabel.textContent =
-        state === "connected" ? "Live" : state === "offline" ? "Offline" : state === "connecting" ? "Connecting…" : "Reconnecting…";
-    };
-    localCleanups.push(this.realtime.onStatus(renderDetailLive));
-    renderDetailLive(this.realtime.status);
-
-    const detailSync = debounceTask(() => void refreshDetail(), 350);
-    localCleanups.push(() => detailSync.cancel());
-
-    // ------------------------------------------------------- logs streaming
-    const LOG_BUFFER_MAX_LINES = 500;
-    const LOG_BUFFER_MAX_CHARS = 500_000;
-    const logBuffer: LogLine[] = [];
-    let logBufferChars = 0;
-    let logStream: EventSource | null = null;
-    let logAttempts = 0;
-    let logRetryTimer = 0;
-    let logWatchdog = 0;
-    let logUi: LogStreamUi | null = null;
-    let logState: "idle" | "connecting" | "live" | "reconnecting" | "unavailable" = "idle";
-    let logsVisible = false;
-
-    const formatLine = (line: LogLine): string =>
-      `${formatTime(line.ts)} ${String(line.stream || "out").slice(0, 5).padEnd(5)} ${line.message}`;
-
-    const renderLogStatus = (): void => {
-      if (!logUi) return;
-      const labels: Record<typeof logState, string> = {
-        idle: "Idle",
-        connecting: "Connecting…",
-        live: "Live",
-        reconnecting: "Reconnecting…",
-        unavailable: "Unavailable",
-      };
-      logUi.status.dataset.state = logState;
-      logUi.status.textContent = labels[logState];
-      logUi.reconnect.classList.toggle("hidden", logState === "live" || logState === "connecting");
-    };
-
-    const renderLogs = (): void => {
-      if (!logUi) return;
-      const pre = logUi.pre;
-      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 6;
-      pre.textContent = logBuffer.length > 0 ? logBuffer.map(formatLine).join("\n") : "(no log output yet)";
-      if (atBottom) pre.scrollTop = pre.scrollHeight;
-      renderLogStatus();
-    };
-
-    const appendLogs = (lines: LogLine[], reset: boolean): void => {
-      if (reset) {
-        logBuffer.length = 0;
-        logBufferChars = 0;
-      }
-      for (const line of lines) {
-        if (!line || typeof line !== "object") continue;
-        const message = typeof line.message === "string" ? line.message : "";
-        logBuffer.push({
-          ts: typeof line.ts === "number" ? line.ts : 0,
-          stream: typeof line.stream === "string" ? line.stream : "stdout",
-          message,
-        });
-        logBufferChars += message.length + 24;
-      }
-      while (logBuffer.length > LOG_BUFFER_MAX_LINES) {
-        const dropped = logBuffer.shift();
-        logBufferChars -= (dropped?.message.length ?? 0) + 24;
-      }
-      while (logBufferChars > LOG_BUFFER_MAX_CHARS && logBuffer.length > 1) {
-        const dropped = logBuffer.shift();
-        logBufferChars -= (dropped?.message.length ?? 0) + 24;
-      }
-      if (logBufferChars < 0) logBufferChars = 0;
-      renderLogs();
-    };
-
-    const stopLogStream = (): void => {
-      if (logStream) {
-        logStream.close();
-        logStream = null;
-      }
-      if (logRetryTimer) {
-        this.lc.clearTimeout(logRetryTimer);
-        logRetryTimer = 0;
-      }
-      if (logWatchdog) {
-        this.lc.clearTimeout(logWatchdog);
-        logWatchdog = 0;
-      }
-    };
-
-    const scheduleLogRetry = (): void => {
-      logAttempts += 1;
-      if (logAttempts > 3) {
-        logState = "unavailable";
-        renderLogStatus();
-        return;
-      }
-      logState = "reconnecting";
-      renderLogStatus();
-      const delay = Math.min(8000, 800 * 2 ** (logAttempts - 1));
-      logRetryTimer = this.lc.setTimeout(() => {
-        logRetryTimer = 0;
-        connectLogStream();
-      }, delay);
-    };
-
-    const connectLogStream = (): void => {
-      if (closed || this.disposed || !logsVisible) return;
-      stopLogStream();
-      logState = "connecting";
-      renderLogStatus();
-      const url = `/api/apps/${encodeURIComponent(detail.id)}/logs/stream?tail=${logsTail}`;
-      let source: EventSource;
-      try {
-        source = new EventSource(url, { withCredentials: true });
-      } catch {
-        logState = "unavailable";
-        renderLogStatus();
-        return;
-      }
-      logStream = source;
-      let opened = false;
-      source.addEventListener("open", () => {
-        if (logStream !== source) return;
-        opened = true;
-        logAttempts = 0;
-        logState = "live";
-        renderLogStatus();
-      });
-      source.addEventListener("app.logs", ((event: MessageEvent<string>) => {
-        if (logStream !== source) return;
-        let payload: AppLogsEvent | null = null;
-        try {
-          payload = JSON.parse(event.data) as AppLogsEvent;
-        } catch {
-          payload = null;
-        }
-        if (!payload || typeof payload !== "object") return;
-        if (typeof payload.appId === "string" && payload.appId !== detail.id) return;
-        logAttempts = 0;
-        logState = "live";
-        const lines = Array.isArray(payload.lines) ? payload.lines : [];
-        appendLogs(lines, payload.reset === true);
-      }) as EventListener);
-      source.addEventListener("error", () => {
-        if (logStream !== source) return;
-        if (source.readyState === EventSource.CLOSED) {
-          stopLogStream();
-          scheduleLogRetry();
-        } else {
-          logState = "reconnecting";
-          renderLogStatus();
-        }
-      });
-      logWatchdog = this.lc.setTimeout(() => {
-        logWatchdog = 0;
-        if (!opened && logStream === source) {
-          stopLogStream();
-          scheduleLogRetry();
-        }
-      }, 6000);
-    };
-
-    const buildLogsUi = (): void => {
-      clear(logsHost);
-      const controls = h("div", { class: "appmgmt-log-controls row wrap" });
-      const tailSelect = h("select", { class: "select appmgmt-tail-select", ariaLabel: "Log tail length" });
-      for (const size of TAIL_OPTIONS) {
-        const option = h("option", { value: String(size) }, `${size} lines`);
-        if (size === logsTail) option.selected = true;
-        tailSelect.appendChild(option);
-      }
-      tailSelect.addEventListener("change", () => {
-        logsTail = Number(tailSelect.value) || 200;
-        logAttempts = 0;
-        if (logsVisible) connectLogStream();
-      });
-      const status = h("span", { class: "live-badge app-log-live", role: "status", ariaLive: "polite" }, h("span", { class: "live-dot" }), h("span", { class: "live-label" }, "Connecting…"));
-      const reconnect = h("button", { class: "btn btn-ghost btn-sm hidden", type: "button" }, "Reconnect");
-      reconnect.addEventListener("click", () => {
-        logAttempts = 0;
-        connectLogStream();
-      });
-      const download = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, iconSvg("download", 13), document.createTextNode("Download logs"));
-      const pre = h("pre", { class: "appmgmt-logs mono", ariaLabel: "Application log stream" });
-      download.addEventListener("click", () => {
-        const blob = new Blob([pre.textContent ?? ""], { type: "text/plain;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = `${detail.slug || "application"}-logs.txt`;
-        anchor.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      });
-      const bufferHint = h("span", { class: "small muted app-log-buffer" }, "Live stream · last 500 lines kept");
-      controls.append(tailSelect, status, reconnect, download, bufferHint);
-      logsHost.append(controls, pre);
-      logUi = { pre, status, reconnect };
-      renderLogs();
-    };
-
-    // --------------------------------------------------------------- tabs
-    const setTab = (next: DetailTab): void => {
-      tab = next;
-      for (const button of Array.from(tabBar.children)) {
-        const el = button as HTMLElement;
-        el.classList.toggle("is-active", el.dataset.tab === next);
-      }
-      overviewHost.classList.toggle("hidden", next !== "overview");
-      logsHost.classList.toggle("hidden", next !== "logs");
-      historyHost.classList.toggle("hidden", next !== "history");
-      logsVisible = next === "logs";
-      if (next === "logs") {
-        if (this.readOnly) {
-          this.ctx.toast.warning("Container logs require an administrator.");
-          return;
-        }
-        if (!logUi) buildLogsUi();
-        connectLogStream();
-      } else {
-        stopLogStream();
-      }
-      if (next === "history") void loadHistory();
-    };
-    const tabs: Array<{ id: DetailTab; label: string }> = this.readOnly
-      ? [
-          { id: "overview", label: "Overview" },
-          { id: "history", label: "History" },
-        ]
-      : [
-          { id: "overview", label: "Overview" },
-          { id: "logs", label: "Logs" },
-          { id: "history", label: "History" },
-        ];
-    for (const entry of tabs) {
-      const btn = h("button", { class: `tab${entry.id === tab ? " is-active" : ""}`, type: "button", dataset: { tab: entry.id } }, entry.label);
-      btn.addEventListener("click", () => setTab(entry.id));
-      tabBar.appendChild(btn);
-    }
-
-    const renderStatus = (): void => {
-      clear(statusLine);
-      statusLine.append(
-        h("span", { class: `badge ${statusClass(detail.status)}` }, statusLabel(detail.status)),
-        h("span", { class: "mono small muted" }, detail.slug),
-        h("span", { class: "small muted" }, `Updated ${relativeTime(detail.updatedAt)}`),
-        detailLive,
-      );
-      if (detail.lastError) statusLine.appendChild(h("span", { class: "badge error" }, "last error"));
-    };
-
-    const renderOverview = (): void => {
-      clear(overviewHost);
-      if (detail.lastError) {
-        overviewHost.appendChild(banner("error", "Last deployment error", detail.lastError));
-      }
-      const kv = h("dl", { class: "kv appmgmt-kv" });
-      kv.append(
-        h("dt", {}, "Status"),
-        h("dd", {}, statusLabel(detail.status)),
-        h("dt", {}, "Created"),
-        h("dd", {}, formatDateTime(detail.createdAt)),
-        h("dt", {}, "Updated"),
-        h("dd", {}, formatDateTime(detail.updatedAt)),
-      );
-      overviewHost.appendChild(h("div", { class: "appmgmt-panel" }, kv));
-
-      const resources = Array.isArray(detail.resources) ? detail.resources : [];
-      if (resources.length > 0) {
-        overviewHost.appendChild(h("h4", { class: "appmgmt-subhead" }, "Resource usage"));
-        const resourceRows = resources.map((resource) =>
-          h(
-            "tr",
-            {},
-            h("td", { class: "mono small" }, resource.name ?? "—"),
-            h("td", { class: "num" }, formatPercent(resource.cpuPercent, 1)),
-            h("td", { class: "num" }, formatBytes(resource.memoryBytes)),
-            h("td", { class: "num small muted" }, formatBytes(resource.memoryLimitBytes)),
-          ),
-        );
-        overviewHost.appendChild(
-          h(
-            "div",
-            { class: "table-wrap appmgmt-mini-table" },
-            h(
-              "table",
-              { class: "table" },
-              h("thead", {}, h("tr", {}, h("th", {}, "Container"), h("th", { class: "num" }, "CPU"), h("th", { class: "num" }, "Memory"), h("th", { class: "num" }, "Limit"))),
-              h("tbody", {}, ...resourceRows),
-            ),
-          ),
-        );
-      }
-
-      const containers = detail.containers ?? [];
-      overviewHost.appendChild(h("h4", { class: "appmgmt-subhead" }, `Containers (${containers.length})`));
-      if (containers.length === 0) {
-        overviewHost.appendChild(h("div", { class: "small muted" }, "No containers reported. The application may not be deployed yet."));
-      } else {
-        const rows = containers.map((container) =>
-          h(
-            "tr",
-            {},
-            h("td", {}, container.name),
-            h("td", { class: "mono small" }, container.image),
-            h("td", {}, h("span", { class: `badge ${container.state === "running" ? "ok" : ""}` }, container.state)),
-            h("td", { class: "small muted" }, portLabels(container.ports).join(", ") || "—"),
-          ),
-        );
-        overviewHost.appendChild(
-          h(
-            "div",
-            { class: "table-wrap appmgmt-mini-table" },
-            h(
-              "table",
-              { class: "table" },
-              h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Image"), h("th", {}, "State"), h("th", {}, "Ports"))),
-              h("tbody", {}, ...rows),
-            ),
-          ),
-        );
-      }
-
-      const ports = publishedPorts(detail);
-      overviewHost.appendChild(h("h4", { class: "appmgmt-subhead" }, "Published ports"));
-      overviewHost.appendChild(
-        ports.length > 0
-          ? h("div", { class: "appmgmt-chips" }, ...ports.map((port) => h("span", { class: "badge" }, port)))
-          : h("div", { class: "small muted" }, "No published ports."),
-      );
-
-      const volumes = detail.volumes ?? [];
-      overviewHost.appendChild(h("h4", { class: "appmgmt-subhead" }, "Volumes"));
-      overviewHost.appendChild(
-        volumes.length > 0
-          ? h(
-              "ul",
-              { class: "appmgmt-plain-list small" },
-              ...volumes.slice(0, 50).map((volume) => h("li", { class: "mono" }, volume)),
-            )
-          : h("div", { class: "small muted" }, "No volumes declared."),
-      );
-
-      const env = detail.env ?? [];
-      if (this.readOnly) {
-        overviewHost.appendChild(h("h4", { class: "appmgmt-subhead" }, "Environment"));
-        const total = typeof detail.envCount === "number" ? detail.envCount : env.length;
-        const secrets = typeof detail.secretCount === "number" ? detail.secretCount : 0;
-        overviewHost.appendChild(
-          h(
-            "div",
-            { class: "appmgmt-restricted-note small muted" },
-            total > 0
-              ? `${total} environment variable(s) defined (${secrets} secret). Values are visible to administrators only.`
-              : "No environment variables are defined for this application.",
-          ),
-        );
-      } else if (env.length > 0) {
-        overviewHost.appendChild(h("h4", { class: "appmgmt-subhead" }, "Environment"));
-        const envRowsEl = h("div", { class: "appmgmt-env-view" });
-        for (const row of env.slice(0, 100)) {
-          envRowsEl.appendChild(
-            h(
-              "div",
-              { class: "appmgmt-env-view-row" },
-              h("span", { class: "mono" }, row.key),
-              h("span", { class: "mono muted" }, row.secret ? "•••••• (secret)" : row.value),
-            ),
-          );
-        }
-        overviewHost.appendChild(envRowsEl);
-      }
-    };
-
-    const loadHistory = async (): Promise<void> => {
-      clear(historyHost);
-      historyHost.appendChild(h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading deployment history…"));
-      try {
-        const payload = await this.ctx.api.get<HistoryResponse | DeploymentRecord[]>(
-          `/api/apps/${encodeURIComponent(detail.id)}/history`,
-        );
-        if (closed) return;
-        const records = listOf<DeploymentRecord>(payload, "history");
-        historyLoaded = true;
-        clear(historyHost);
-        if (records.length === 0) {
-          historyHost.appendChild(h("div", { class: "small muted" }, "No deployments recorded yet."));
-          return;
-        }
-        const timeline = h("ol", { class: "appmgmt-timeline" });
-        for (const record of records.slice(0, 100)) {
-          timeline.appendChild(
-            h(
-              "li",
-              { class: `appmgmt-timeline-item is-${recordStatusClass(record.status)}` },
-              h("div", { class: "appmgmt-timeline-dot" }),
-              h(
-                "div",
-                { class: "appmgmt-timeline-body" },
-                h(
-                  "div",
-                  { class: "appmgmt-timeline-head" },
-                  h("span", { class: "appmgmt-timeline-action" }, record.action || "deployment"),
-                  h("span", { class: `badge ${statusClass(record.status)}` }, record.status),
-                  h("span", { class: "small muted" }, formatDateTime(record.createdAt)),
-                ),
-                record.detail ? h("div", { class: "small muted" }, record.detail) : null,
-              ),
-            ),
-          );
-        }
-        if (this.readOnly) {
-          historyHost.appendChild(
-            h("div", { class: "appmgmt-restricted-note small muted" }, "Deployment error details are visible to administrators only."),
-          );
-        }
-        historyHost.appendChild(timeline);
-      } catch (error) {
-        if (closed) return;
-        clear(historyHost);
-        renderLoadFailure(historyHost, error, {
-          title: "Could not load deployment history",
-          retry: () => void loadHistory(),
-        });
-      }
-    };
-
-    const refreshDetail = async (): Promise<void> => {
-      detailController?.abort();
-      detailController = this.lc.trackController(new AbortController());
-      const request = detailController;
-      try {
-        const fresh = await this.ctx.api.get<AppDetail>(`/api/apps/${encodeURIComponent(appId)}`, undefined, {
-          signal: request.signal,
-        });
-        if (request.signal.aborted || closed) return;
-        detail = { ...detail, ...fresh };
-      } catch (error) {
-        if (isAbortError(error) || request.signal.aborted || closed) return;
-        if (isUnavailableError(error)) {
-          statusLine.appendChild(h("span", { class: "badge warn" }, unavailableReason(error)));
-        }
-        return;
-      } finally {
-        this.lc.releaseController(request);
-      }
-      renderStatus();
-      if (tab === "overview") renderOverview();
-    };
-
-    // Live updates while the modal is open.
-    const offChanged = this.realtime.on<AppChangedEvent>("app.changed", (data) => {
-      if (!data || (data.appId && data.appId !== appId)) return;
-      if (typeof data.status === "string") detail.status = normalizeStatus(data.status, detail.status);
-      const containers = normalizeContainers(data.containers);
-      if (containers) detail.containers = containers;
-      detail.updatedAt = Date.now();
-      renderStatus();
-      if (tab === "overview") renderOverview();
-      if (tab === "history") {
-        historyLoaded = false;
-        void loadHistory();
-      }
-      detailSync.run();
-    });
-    localCleanups.push(offChanged);
-    const offResync = this.realtime.onResync(() => {
-      detailSync.run();
-      if (tab === "history") {
-        historyLoaded = false;
-        void loadHistory();
-      }
-      if (tab === "logs") {
-        logAttempts = 0;
-        connectLogStream();
-      }
-    });
-    localCleanups.push(offResync);
-
-    renderStatus();
-    renderOverview();
-
-    const close = modal({
-      within: this.ctx.root,
-      title: `Application — ${detail.name || detail.slug}`,
-      body,
-      wide: true,
-      onClose: () => {
-        closed = true;
-        for (const cleanup of localCleanups) {
-          try {
-            cleanup();
-          } catch {
-            /* ignore */
-          }
-        }
-        localCleanups.length = 0;
-        stopLogStream();
-        detailController?.abort();
-        this.activeModalClose = null;
-        this.detailAccessHandler = null;
-        if (this.detailChangedHook) this.detailChangedHook = null;
+    this.savePlace({ app: appId });
+    this.pageContainer = null;
+    this.pageApp = appId;
+    this.page?.dispose();
+    clear(this.viewHost);
+    const appPage = mountAppPage({
+      ctx: this.ctx,
+      lc: this.lc,
+      appId,
+      summary,
+      readOnly: () => this.readOnly,
+      canChange: () => this.canChange(),
+      busy: () => this.busy.has(`app:${appId}`),
+      canOpenContainers: () => this.engineAccess(),
+      onBack: () => this.closePage(true),
+      perform: (app, action) => void this.performAction(app, action),
+      remove: (app) => void this.openDeleteDialog(app),
+      openContainer: (name) => {
+        const container = this.containers.find((c) => c.name === name || c.name === `/${name}`);
+        if (container) this.openPage(container.id);
+        else this.ctx.toast.info(`${name} is not on the server right now`);
       },
     });
-    this.lc.add(close);
-    this.activeModalClose = close;
-    this.detailAccessHandler = (readOnly) => {
-      if (readOnly) {
-        if (tab === "logs") setTab("overview");
-        const logsTab = tabBar.querySelector<HTMLElement>('[data-tab="logs"]');
-        logsTab?.classList.add("hidden");
-        stopLogStream();
-        if (tab === "overview") {
-          renderStatus();
-          renderOverview();
-        }
-      }
-    };
-
-    // Expose partial updates to the list subscriber (single active modal).
-    this.detailChangedHook = (data) => {
-      if (data.appId && data.appId !== appId) return;
-      if (typeof data.status === "string") detail.status = normalizeStatus(data.status, detail.status);
-      const containers = normalizeContainers(data.containers);
-      if (containers) detail.containers = containers;
-      detail.updatedAt = Date.now();
-      renderStatus();
-      if (tab === "overview") renderOverview();
-      detailSync.run();
-    };
-
-    // Load history lazily when the user opens the tab, but preload quietly so
-    // a deployment event can refresh it in the background.
-    void historyLoaded;
-    setTab("overview");
+    this.page = appPage;
+    this.appPage = appPage;
+    this.viewHost.append(appPage.el);
+    this.render();
+    this.main.scrollTop = 0;
   }
 
   // ----------------------------------------------------------------- delete
@@ -2685,6 +2078,7 @@ class ApplicationsApp {
               });
               this.ctx.toast.success(`Application “${app.name}” deleted${removeVolumes ? " (volumes removed)" : " (volumes kept)"}`);
               closeDialog();
+              if (this.pageApp === app.id) this.closePage(true);
               await Promise.all([this.loadApps(), this.loadContainers()]);
             } catch (error) {
               validation.textContent = errorMessage(error);
@@ -2741,127 +2135,6 @@ function normalizeEngineContainer(value: EngineContainer): EngineContainer {
     slug: value.slug ?? null,
     managed: Boolean(value.managed),
   };
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function listOf<T>(payload: unknown, key = "items"): T[] {
-  if (Array.isArray(payload)) return payload as T[];
-  if (payload && typeof payload === "object") {
-    const record = payload as Record<string, unknown>;
-    const candidate = record[key] ?? record.items ?? record.containers;
-    if (Array.isArray(candidate)) return candidate as T[];
-  }
-  return [];
-}
-
-function portLabel(value: unknown): string | null {
-  if (typeof value === "string") return value;
-  if (value && typeof value === "object") {
-    const mapping = value as PortMappingLike;
-    if (typeof mapping.containerPort !== "number") return null;
-    const protocol = mapping.protocol && mapping.protocol !== "tcp" ? `/${mapping.protocol}` : "";
-    if (typeof mapping.hostPort === "number") return `${mapping.hostPort}:${mapping.containerPort}${protocol}`;
-    return `${mapping.containerPort}${protocol}`;
-  }
-  return null;
-}
-
-function portLabels(values: unknown): string[] {
-  if (!Array.isArray(values)) return [];
-  const out: string[] = [];
-  for (const value of values) {
-    const label = portLabel(value);
-    if (label && !out.includes(label)) out.push(label);
-  }
-  return out;
-}
-
-/** Published ports for an app: top-level list when present, else container mappings. */
-function publishedPorts(app: { ports?: unknown; containers?: Array<{ ports?: unknown }> }): string[] {
-  const direct = portLabels(app.ports);
-  if (direct.length > 0) return direct;
-  const out: string[] = [];
-  for (const container of app.containers ?? []) {
-    for (const label of portLabels(container.ports)) {
-      if (!out.includes(label)) out.push(label);
-    }
-  }
-  return out;
-}
-
-function normalizeContainers(value: unknown): ManagedApp["containers"] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const out: NonNullable<ManagedApp["containers"]> = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
-    if (typeof record.name !== "string") continue;
-    out.push({
-      name: record.name,
-      state: typeof record.state === "string" ? record.state : "",
-      image: typeof record.image === "string" ? record.image : "",
-      ports: Array.isArray(record.ports) ? portLabels(record.ports) : undefined,
-    });
-  }
-  return out;
-}
-
-function normalizeStatus(value: unknown, fallback: ManagedApp["status"]): ManagedApp["status"] {
-  switch (value) {
-    case "running":
-    case "stopped":
-    case "partial":
-    case "error":
-    case "deploying":
-    case "unknown":
-      return value;
-    default:
-      return fallback;
-  }
-}
-
-function statusLabel(status: string): string {
-  switch (status) {
-    case "running":
-      return "running";
-    case "stopped":
-      return "stopped";
-    case "partial":
-      return "partially running";
-    case "deploying":
-      return "deploying";
-    case "error":
-      return "error";
-    default:
-      return status || "unknown";
-  }
-}
-
-function statusClass(status: string): string {
-  switch (status) {
-    case "running":
-    case "done":
-      return "ok";
-    case "partial":
-    case "deploying":
-    case "pending":
-    case "running_deployment":
-      return "warn";
-    case "error":
-    case "failed":
-      return "error";
-    case "stopped":
-      return "";
-    default:
-      return "";
-  }
-}
-
-function recordStatusClass(status: string): string {
-  return status === "failed" || status === "error" ? "error" : status === "running" ? "warn" : "ok";
 }
 
 function validateAppName(name: string): string | null {
