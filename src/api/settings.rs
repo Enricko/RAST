@@ -7,6 +7,11 @@ use serde_json::{json, Value};
 use crate::{
     audit::{self, AuditLog},
     auth::AdminUser,
+    codeserver::{
+        limits::{self, Host},
+        workspaces::installed_version,
+        CODE,
+    },
     db,
     error::{AppError, AppResult},
     state::AppState,
@@ -20,6 +25,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/settings", get(get_settings).patch(update_settings))
         .route("/api/settings/storage", get(storage_settings))
+        .route(
+            "/api/settings/vscode",
+            get(vscode_limits).put(set_vscode_limits),
+        )
 }
 
 #[derive(Debug, Serialize)]
@@ -185,6 +194,61 @@ pub async fn update_settings(
     )
     .await;
     get_settings(State(state), admin).await
+}
+
+/// GET /api/settings/vscode — the memory and cores VS Code may use, the
+/// defaults, what the server has, and whether VS Code is installed.
+pub async fn vscode_limits(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<Value>> {
+    let host = Host::read();
+    let settings = limits::load(&state, host).await?;
+    Ok(Json(vscode_view(&state, host, settings)))
+}
+
+fn vscode_view(state: &AppState, host: Host, settings: limits::Settings) -> Value {
+    json!({
+        "installed": installed_version(state, &CODE).is_some(),
+        "admin": settings.admin,
+        "user": settings.user,
+        "defaults": limits::Settings::defaults(host),
+        "minMemoryMb": limits::MIN_MEMORY_MB,
+        "host": host,
+    })
+}
+
+/// PUT /api/settings/vscode `{admin: {memoryMb, cpus}, user: {…}}` — choose
+/// them; VS Codes that run get them at once, except less memory.
+pub async fn set_vscode_limits(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(body): Json<limits::Settings>,
+) -> AppResult<Json<Value>> {
+    let host = Host::read();
+    body.check(host).map_err(AppError::bad_request)?;
+    limits::save(&state, body).await?;
+    state
+        .events
+        .publish_admin("settings.changed", json!({"keys": ["vscodeLimits"]}));
+    let detail = format!(
+        "administrators {} MB, {} cores; others {} MB, {} cores",
+        body.admin.memory_mb, body.admin.cpus, body.user.memory_mb, body.user.cpus
+    );
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("settings.update")
+            .actor(&admin.0)
+            .object("settings", "vscodeLimits")
+            .detail(detail)
+            .success(),
+    )
+    .await;
+    let applied = state.code.apply_limits(&state).await;
+    let mut view = vscode_view(&state, host, body);
+    view["applied"] = json!(applied);
+    Ok(Json(view))
 }
 
 /// GET /api/settings/storage — storage locations and filesystem capacity.

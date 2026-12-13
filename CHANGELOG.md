@@ -20,6 +20,19 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+### Added
+
+- **Choose VS Code's memory and processor cores** in Control Panel → Settings →
+  VS Code, for administrators and for other users. More applies to a running VS
+  Code at once, and its terminals and builds go on; less memory applies the
+  next time it starts.
+
+### Changed
+
+- VS Code may use 8 GB of memory (before: 4 GB for administrators, 2 GB for
+  other users), and administrators' 4 processor cores (before: 2). Servers with
+  little memory give it three quarters of theirs.
+
 ### Fixed
 
 - **Flutter, Java, Kotlin, Gradle and Maven install from App Center again.**

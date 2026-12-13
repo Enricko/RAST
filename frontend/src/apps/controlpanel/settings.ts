@@ -19,9 +19,11 @@ import { iconSvg } from "../../core/icons";
 import type { Settings } from "../../core/types";
 import { scrollToSection, type TabRenderContext } from "./common";
 import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
+import { renderVsCodeLimits } from "./vscode-limits";
 
 const SETTINGS_TABS = [
   { id: "preferences", label: "Preferences" },
+  { id: "vscode", label: "VS Code" },
   { id: "configuration", label: "Server configuration" },
 ];
 
@@ -323,18 +325,40 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     hint("Fields managed by the server configuration file are read-only here."),
   ]);
 
+  let disposed = false;
+  let vscode: Awaited<ReturnType<typeof renderVsCodeLimits>> | null = null;
+  const showSection = (id: string): void => {
+    if (id !== "vscode") {
+      body.replaceChildren(id === "configuration" ? readOnlyCard : formCard);
+      return;
+    }
+    if (vscode) {
+      body.replaceChildren(vscode.el);
+      return;
+    }
+    body.replaceChildren(h("p", { class: "muted" }, "Loading…"));
+    void renderVsCodeLimits(tab)
+      .then((page) => {
+        vscode = page;
+        if (!disposed && current === "vscode") body.replaceChildren(page.el);
+      })
+      .catch((error: unknown) => {
+        if (!disposed && current === "vscode") body.replaceChildren(banner({ kind: "error", message: apiErrorMessage(error) }));
+      });
+  };
+
   let current = "preferences";
   const body = h("div", { class: "syn-body" }, formCard);
   const strip = tabStrip(SETTINGS_TABS, current, (id) => {
     current = id;
     strip.set(id);
     ctx.saveState({ tab: "settings", section: id });
-    body.replaceChildren(id === "configuration" ? readOnlyCard : formCard);
+    showSection(id);
   });
-  if (tab.section === "configuration") {
-    current = "configuration";
+  if (tab.section === "configuration" || tab.section === "vscode") {
+    current = tab.section;
     strip.set(current);
-    body.replaceChildren(readOnlyCard);
+    showSection(current);
   }
   host.append(h("div", { class: "syn-page" }, strip.el, body));
   scrollToSection(host, tab.section);
@@ -342,6 +366,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   const unsubscribe = realtime.on<{ keys?: string[] }>("settings.changed", (data) => {
     if (saving) return;
     const keys = Array.isArray(data?.keys) ? data.keys : [];
+    if (keys.includes("vscodeLimits")) void vscode?.refresh().catch(() => undefined);
     const relevant = ["siteName", "loginMessage", "auditRetentionDays", "trashRetentionDays", "defaultQuotaBytes", "requireTwoFactor"];
     if (keys.length > 0 && !keys.some((key) => relevant.includes(key))) return;
     void (async () => {
@@ -357,8 +382,10 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   });
   const unsubscribeResync = realtime.onResync(() => {
     if (!isDirty()) void reloadFromServer();
+    void vscode?.refresh().catch(() => undefined);
   });
   return () => {
+    disposed = true;
     unsubscribe();
     unsubscribeResync();
   };

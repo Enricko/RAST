@@ -10,8 +10,9 @@ use std::{
 };
 
 use super::{
-    ADMIN_MEMORY_MB, APP_ID, CPUS, IDLE_STOP, MAX_RUNNING, MEMORY_MB, PACKAGE_ID, PACKAGE_MOUNT,
-    PIDS, PROGRAM, RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, TMP_MB, URL_PREFIX,
+    limits::{Limits, DEFAULT_CPUS, DEFAULT_MEMORY_MB},
+    APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PIDS, PROGRAM, RECONNECT_GRACE_SECS,
+    SOCKET_MOUNT, SOCKET_NAME, TMP_MB, URL_PREFIX,
 };
 
 /// One kind of workspace program.
@@ -31,10 +32,11 @@ pub struct Program {
     pub socket_name: &'static str,
     /// Where RAST serves it (no trailing slash).
     pub url_prefix: &'static str,
-    /// Memory for accounts that are not administrators, and for those.
-    pub memory_mb: u64,
-    pub admin_memory_mb: u64,
-    pub cpus: &'static str,
+    /// Memory and cores of one container, unless RAST's settings say
+    /// otherwise.
+    pub limits: Limits,
+    /// Administrators choose its limits ([`super::limits`]).
+    pub adjustable: bool,
     pub pids: u32,
     pub tmp_mb: u64,
     pub max_running: usize,
@@ -58,9 +60,11 @@ pub static CODE: Program = Program {
     socket_mount: SOCKET_MOUNT,
     socket_name: SOCKET_NAME,
     url_prefix: URL_PREFIX,
-    memory_mb: MEMORY_MB,
-    admin_memory_mb: ADMIN_MEMORY_MB,
-    cpus: CPUS,
+    limits: Limits {
+        memory_mb: DEFAULT_MEMORY_MB,
+        cpus: DEFAULT_CPUS,
+    },
+    adjustable: true,
     pids: PIDS,
     tmp_mb: TMP_MB,
     max_running: MAX_RUNNING,
@@ -84,9 +88,11 @@ pub static PHONE: Program = Program {
     socket_name: "phone.sock",
     url_prefix: "/api/android/phone",
     // 2 GB of phone, the emulator around it, and its disk's page cache.
-    memory_mb: 5120,
-    admin_memory_mb: 5120,
-    cpus: "6",
+    limits: Limits {
+        memory_mb: 5120,
+        cpus: 6,
+    },
+    adjustable: false,
     pids: 2048,
     tmp_mb: 512,
     max_running: 2,
@@ -145,15 +151,6 @@ impl Program {
             .join(self.socket_name)
     }
 
-    /// Memory of one container: only administrators' have a network.
-    pub fn memory(&self, network: bool) -> u64 {
-        if network {
-            self.admin_memory_mb
-        } else {
-            self.memory_mb
-        }
-    }
-
     /// The program's arguments; `home` is the home folder in the container.
     pub fn args(&self, home: &str) -> Vec<String> {
         let socket = format!("{}/{}", self.socket_mount, self.socket_name);
@@ -202,6 +199,7 @@ mod tests {
         );
         assert!(!CODE.kvm && PHONE.kvm);
         assert!(CODE.shares && !PHONE.shares);
+        assert!(CODE.adjustable && !PHONE.adjustable);
         assert_eq!(
             PHONE.args("/home/alice"),
             ["serve", "/run/rast-android/phone.sock"]
