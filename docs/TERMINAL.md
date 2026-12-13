@@ -48,6 +48,18 @@ back. A shell ends when:
 
 At most 8 shells can be open on the server at once.
 
+## Using the window
+
+- **New shell**: the **+** button, or double-click the empty part of the tab
+  bar. The status bar at the bottom shows the shell's state, the screen size
+  (columns × rows) and the text size.
+- **Copy and paste**: select text and use **Copy** in the toolbar,
+  Ctrl+Shift+C, or right-click → Copy. Paste with **Paste**, Ctrl+Shift+V or
+  right-click → Paste. Plain Ctrl+C stays the shell's interrupt.
+- **Text size**: Ctrl+= and Ctrl+- (Ctrl+0 goes back to 13 px), or the gear.
+- **Settings** (gear): text size, colours (dark, light or the desktop's),
+  cursor shape and copy on select. They are kept per browser.
+
 Updating RAST does not restart the helper, so open shells survive updates.
 To run a newer helper after an update, `sudo systemctl restart
 rast-terminal.service` (this ends the open shells).

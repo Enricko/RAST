@@ -233,10 +233,6 @@ pre {
   padding: 12px;
 }
 
-
-
-
-
 .menu-search {
   height: 32px;
   border-radius: var(--radius-sm);
@@ -1204,26 +1200,10 @@ pre.code {
 
 .backup-schedule-card,
 .backup-command,
-.appmgmt-panel,
-.appmgmt-detail,
 .appmgmt-compose {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-}
-
-.appmgmt-logs {
-  background: #171d24;
-  color: #d7dee6;
-  border-radius: var(--radius);
-}
-
-:root[data-theme="light"] .appmgmt-logs {
-  background: #1e252d;
-}
-
-.appmgmt-timeline-dot {
-  background: var(--accent);
 }
 
 .log-action-badge,

@@ -221,7 +221,9 @@ from App Center.
 
 ## Terminal
 
-Shells in the browser, in tabs that survive a reload.
+Shells in the browser, in tabs that survive a reload, with copy and paste
+(Ctrl+Shift+C / Ctrl+Shift+V or right-click) and settings for text size,
+colours and cursor under the gear.
 
 - **Administrators** get root shells once the root helper is on
   (`sudo rast terminal enable` on the server).
@@ -246,7 +248,8 @@ See [Terminal](TERMINAL.md) for the details.
   asleep shows "Asleep", and an idle one "Idle"; load that starts while a GPU
   rests can take up to 30 seconds to show.
 - **Docker**: run Docker Compose stacks; start and stop them and read
-  their logs. Docker work goes through RAST's own worker, separate from the web
+  their logs. A RAST app opens as its own page with **Overview**, **Logs**
+  and **History**. Docker work goes through RAST's own worker, separate from the web
   server. **App catalog** installs well-known apps in one step: pick
   Nextcloud, Jellyfin, WordPress, Gitea, Uptime Kuma, Syncthing, Navidrome,
   Paperless-ngx, Grafana or Stirling PDF, check the port and the admin

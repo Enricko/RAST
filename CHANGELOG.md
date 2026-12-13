@@ -40,9 +40,28 @@ this file by `scripts/changelog-section.sh`.
   **Updates** has **Update all** and lists releases the catalog has not
   verified yet apart, and the Home page links to the Docker app's catalog of
   one-click apps.
+- Terminal has a tidier window: tabs with a **+** button (or double-click the
+  empty tab bar), a toolbar with **Paste**, **Copy** and **Ask AI**, and a
+  status bar with the shell's state, the screen size and the text size. The
+  new **Settings** button (gear) sets the text size, light or dark colours
+  (or follow the desktop), the cursor shape and copy on select; they are kept
+  per browser. Right-click the screen for Copy, Paste, Select all, Clear
+  screen and more, and Ctrl+= / Ctrl+- / Ctrl+0 change the text size.
+- A RAST app in Docker opens as its own page in the window, like a
+  container, instead of a dialog: Overview (status, CPU, memory, containers,
+  ports, storage and settings), **Logs** with search, pause and download,
+  and **History** of its deployments. Its buttons follow its state (Start
+  when stopped, Stop and Restart when running, "Working…" while busy), and
+  the page comes back after a reload. Docker's sidebar marks the current view
+  like App Center's.
 
 ### Fixed
 
+- Ctrl+Shift+V now pastes into Terminal, and Ctrl+Shift+C copies the
+  selection without opening the browser's developer tools.
+- Terminal no longer checks the server twice as often after reconnecting.
+- A RAST app's page in Docker shows its memory, CPU and settings as soon as
+  it opens (before, they showed only after the app next changed).
 - App Center no longer jumps back to the top of the list every minute or
   when a package changes.
 - App Center keeps showing the progress of a server component's install

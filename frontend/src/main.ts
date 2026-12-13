@@ -17,6 +17,8 @@ import "./styles/start-menu.css";
 import "./styles/taskbar-edges.css";
 import "./styles/files-explorer.css";
 import "./styles/app-center.css";
+import "./styles/terminal.css";
+import "./styles/docker.css";
 import { startDisplay } from "./core/display";
 import { boot } from "./shell";
 import { shareTokenFromPath } from "./apps/files/share-links";
