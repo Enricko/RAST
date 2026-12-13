@@ -427,6 +427,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     assert_eq!(seen["installed"], json!(false));
     assert_eq!(seen["admin"], seen["defaults"]["admin"]);
     assert_eq!(seen["admin"], json!(Settings::defaults(host).admin));
+    // Until someone chooses: no limit, as on a desktop computer.
+    assert_eq!(seen["user"], json!({"memoryMb": null, "cpus": null}));
 
     let (_, _, me) = rig.send("GET", "/api/auth/me", Some(&boss), &[], "").await;
     let me: serde_json::Value = serde_json::from_str(&me).unwrap();
@@ -437,8 +439,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     ];
     let chosen = Settings {
         admin: Limits {
-            memory_mb: limits::MIN_MEMORY_MB,
-            cpus: 1,
+            memory_mb: Some(limits::MIN_MEMORY_MB),
+            cpus: Some(1),
         },
         ..Settings::defaults(host)
     };
@@ -461,8 +463,8 @@ async fn administrators_choose_what_vs_code_may_use() {
     // More than the server has is refused and changes nothing.
     let too_much = Settings {
         user: Limits {
-            memory_mb: host.memory_mb + 1024,
-            cpus: 1,
+            memory_mb: Some(host.memory_mb + 1024),
+            cpus: Some(1),
         },
         ..chosen
     };
@@ -477,6 +479,17 @@ async fn administrators_choose_what_vs_code_may_use() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(limits::load(&rig.state, host).await.unwrap(), chosen);
+
+    // No limit can be chosen again, for memory and cores alike.
+    let none = Settings {
+        admin: Limits::NONE,
+        ..chosen
+    };
+    let (status, _, body) = rig
+        .send("PUT", path, Some(&boss), &headers, &json!(none).to_string())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(limits::load(&rig.state, host).await.unwrap(), none);
 }
 
 #[tokio::test]

@@ -110,15 +110,18 @@ folder in the person's home, or a shared folder they may use).
 
 Control Panel → Settings → **VS Code** sets the most one person's VS Code may
 use, with everything that runs in it (terminals, builds, extensions): one
-choice for administrators, one for everyone else. Until someone chooses, it is
-8 GB for everyone, with 4 cores for administrators and 2 for other users; a
-server with little memory gives three quarters of it. From 1 GB up to what the
-server has can be chosen.
+choice for administrators, one for everyone else. Until someone chooses there
+is **no limit**, as on a desktop computer: VS Code uses the server's memory and
+cores as it needs. **No memory limit** and **Use all cores** can be chosen
+again at any time; otherwise from 1 GB and 1 core up to what the server has.
 
 - More memory and any change of cores apply to running VS Codes at once; what
   runs in them goes on.
 - Less memory applies the next time a VS Code starts: Linux would end programs
   in one that uses more than it may have.
+- No limit for a VS Code that runs gives it all of the server's memory and
+  cores at once (Docker cannot take a limit away); it has none at all from its
+  next start.
 - They are limits, not reservations: several people share the server's memory.
 
 A program that reaches the memory limit is ended by Linux (a Gradle build says

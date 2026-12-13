@@ -19,8 +19,9 @@
 //!   code-server package read-only;
 //! * a read-only system, a memory `/tmp`, no capabilities,
 //!   `no-new-privileges`, the account's uid (File Station sees the files as
-//!   usual); no limits on memory, CPU or processes for VS Code, whose
-//!   terminals run builds and coding agents (a phone has them, [`PHONE`]);
+//!   usual); no limit on processes for VS Code, whose terminals run builds
+//!   and coding agents, and on memory and cores only what administrators
+//!   chose ([`limits`], none by default); a phone has its own ([`PHONE`]);
 //! * no network for accounts that are not administrators, as in a Terminal
 //!   sandbox (Docker's bridge reaches the server's services and its private
 //!   networks); Docker's bridge for administrators, who have a root shell on
@@ -477,15 +478,15 @@ mod tests {
                 write: false,
             }],
             limits: Some(Limits {
-                memory_mb: 8192,
-                cpus: 2,
+                memory_mb: Some(8192),
+                cpus: None,
             }),
         };
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
             json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false,
                 "shares": [{"name": "Team", "container": "Team", "write": false}],
-                "limits": {"memoryMb": 8192, "cpus": 2}})
+                "limits": {"memoryMb": 8192, "cpus": null}})
         );
         // From a web server that sends no shared folders or limits: none.
         let older: Request = serde_json::from_value(

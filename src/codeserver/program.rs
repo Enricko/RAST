@@ -10,9 +10,8 @@ use std::{
 };
 
 use super::{
-    limits::{Limits, DEFAULT_CPUS, DEFAULT_MEMORY_MB},
-    APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PROGRAM, RECONNECT_GRACE_SECS,
-    SOCKET_MOUNT, SOCKET_NAME, URL_PREFIX, WINDOW_CLOSED_STOP,
+    limits::Limits, APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PROGRAM,
+    RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, URL_PREFIX, WINDOW_CLOSED_STOP,
 };
 
 /// One kind of workspace program.
@@ -65,10 +64,10 @@ pub enum StopWhen {
     WindowClosed(Duration),
 }
 
-/// VS Code (the `code-server` package): memory and cores as administrators
-/// chose them, no limit on processes or `/tmp` (builds and coding agents
-/// start thousands of threads), and it goes on as long as its window is open
-/// in RAST.
+/// VS Code (the `code-server` package): no limit on memory or cores unless
+/// administrators chose one, none on processes or `/tmp` (builds and coding
+/// agents start thousands of threads), and it goes on as long as its window
+/// is open in RAST.
 pub static CODE: Program = Program {
     name: "VS Code",
     id: "code",
@@ -79,10 +78,7 @@ pub static CODE: Program = Program {
     socket_mount: SOCKET_MOUNT,
     socket_name: SOCKET_NAME,
     url_prefix: URL_PREFIX,
-    limits: Limits {
-        memory_mb: DEFAULT_MEMORY_MB,
-        cpus: DEFAULT_CPUS,
-    },
+    limits: Limits::NONE,
     adjustable: true,
     // Builds and coding agents start thousands of threads, and a full /tmp
     // or process table breaks VS Code's terminals and previews.
@@ -110,8 +106,8 @@ pub static PHONE: Program = Program {
     url_prefix: "/api/android/phone",
     // 2 GB of phone, the emulator around it, and its disk's page cache.
     limits: Limits {
-        memory_mb: 5120,
-        cpus: 6,
+        memory_mb: Some(5120),
+        cpus: Some(6),
     },
     adjustable: false,
     pids: Some(2048),

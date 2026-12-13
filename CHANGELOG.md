@@ -44,15 +44,15 @@ this file by `scripts/changelog-section.sh`.
 ### Added
 
 - **Choose VS Code's memory and processor cores** in Control Panel → Settings →
-  VS Code, for administrators and for other users. More applies to a running VS
+  VS Code, for administrators and for other users, or no limit. More applies to a running VS
   Code at once, and its terminals and builds go on; less memory applies the
   next time it starts.
 
 ### Changed
 
-- VS Code may use 8 GB of memory (before: 4 GB for administrators, 2 GB for
-  other users), and administrators' 4 processor cores (before: 2). Servers with
-  little memory give it three quarters of theirs.
+- VS Code has no limit on memory or processor cores until an administrator
+  chooses one (before: 4 GB for administrators, 2 GB for other users, and 2
+  cores), as on a desktop computer.
 
 ### Fixed
 
