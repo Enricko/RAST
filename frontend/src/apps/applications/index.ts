@@ -583,6 +583,12 @@ class ApplicationsApp {
         ...(env !== undefined ? { env } : {}),
       });
     });
+    // App Center's "Browse Docker apps" opens this window on the catalog.
+    this.ctx.onReopen((params) => {
+      if (this.disposed || this.denied) return;
+      const view = ((params ?? {}) as { view?: unknown }).view;
+      if (view === "images" || view === "volumes" || view === "containers" || view === "catalog") this.switchView(view);
+    });
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
       if (this.disposed || this.denied) return;

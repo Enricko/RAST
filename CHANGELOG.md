@@ -32,8 +32,26 @@ this file by `scripts/changelog-section.sh`.
   browser tab is closed or you signed out, and stops 2 minutes after the
   window is closed (no more stop after 30 minutes without a window).
 
+- App Center looks like an app store: one search over everything, a sidebar
+  with **Home**, **Apps**, **Developer tools**, **Server**, **Installed** and
+  **Updates**, cards with icons and a short description, a featured app on
+  Home, Developer tools grouped into languages and build tools, and package
+  pages with a facts strip (version, size, category, developer, licence).
+  **Updates** has **Update all** and lists releases the catalog has not
+  verified yet apart, and the Home page links to the Docker app's catalog of
+  one-click apps.
+
 ### Fixed
 
+- App Center no longer jumps back to the top of the list every minute or
+  when a package changes.
+- App Center keeps showing the progress of a server component's install
+  (Docker Engine, LibreOffice) after it refreshes, and no longer reloads
+  everything on each progress step of a package that is not on screen.
+- The Updates count in App Center counts only updates that can be installed,
+  not newer releases the catalog has not verified yet.
+- Server components in App Center have their own icons (Docker's whale, a
+  shield for the firewall, a chip for microcode) instead of one document icon.
 - VS Code's connections are no longer cut while RAST cannot tell for a moment
   whether the account may use VS Code.
 - VS Code's layout, trusted folders, disabled extensions, profiles and recent
