@@ -1,8 +1,10 @@
-// App Center: verified runtimes (Python, PHP CLI, Go, Node.js, imports
-// from GitHub) installed side by side. The list is a calm grid of tiles with
-// one action each (Install, Update or Installed); a package's page has the
-// details, with paths, checks, consumers and history folded away. Catalog,
-// server and terminal information live in Settings.
+// App Center: a store for RAST's apps, catalog apps (VS Code, Android
+// Emulator, RAST AI…), developer tools (Python, Node.js, Go…) and server
+// components (Docker Engine, LibreOffice…). Home shows what is new and what
+// needs an update; each kind has its own page; Installed and Updates are the
+// library. A package's page has the details, with paths, checks, consumers and
+// history folded away. Catalog, server and terminal information live in
+// Settings.
 
 import type { AppContext, AppDefinition } from "../../core/app";
 import { clear, h } from "../../core/dom";
@@ -18,7 +20,6 @@ import { banner, emptyBlock, renderLoadFailure } from "../../components/states";
 import { openGithubImport } from "./github";
 import {
   appTileLine,
-  filterApps,
   groupByChannel,
   isAppPackage,
   jobActionLabel,
@@ -30,7 +31,6 @@ import {
   packageIconDataUrl,
   packageOfApp,
   shortSha,
-  splitPackages,
   stateLabel,
   statusLine,
   suggestedVersion,
@@ -39,9 +39,31 @@ import {
   tileState,
   updateSummary,
   versionOptionLabel,
-  type PackageFilter,
   type TileState,
 } from "./format";
+import {
+  componentIcon,
+  featuredPackage,
+  installedSections,
+  isInstalled,
+  installedSize,
+  LIBRARY_VIEWS,
+  parseView,
+  publisherText,
+  readyUpdates,
+  sectionsEmpty,
+  shortDescription,
+  STORE_VIEWS,
+  storeSections,
+  TOOL_CATEGORIES,
+  toolCategory,
+  toolCategoryLabel,
+  viewLabel,
+  waitingUpdates,
+  type StoreSections,
+  type StoreView,
+  type ToolCategory,
+} from "./store";
 import type {
   AppPackage,
   AppServerStatus,
@@ -73,11 +95,8 @@ interface LiveJob {
   message: string;
 }
 
-const VIEWS: Array<{ id: PackageFilter; label: string; icon: string }> = [
-  { id: "installed", label: "Installed", icon: "check" },
-  { id: "all", label: "All Packages", icon: "package" },
-  { id: "updates", label: "Updates", icon: "refresh" },
-];
+/** How many cards a Home shelf shows before "See all". */
+const SHELF_SIZE = 6;
 
 class PackageCenterApp {
   private readonly ctx: AppContext;
@@ -96,15 +115,12 @@ class PackageCenterApp {
 
   private overview: Overview | null = null;
   private loadError: unknown = null;
-  /** Null until the first load: Installed when something is installed, else All Packages. */
-  private view: PackageFilter | null = null;
+  private view: StoreView = "home";
+  /** The chip picked on Developer tools ("all" shows every group). */
+  private toolFilter: ToolCategory | "all" = "all";
   private query = "";
-  private grid: HTMLElement | null = null;
-  private appGrid: HTMLElement | null = null;
-  private appSection: HTMLElement | null = null;
-  private runtimeSection: HTMLElement | null = null;
-  private componentGrid: HTMLElement | null = null;
-  private componentSection: HTMLElement | null = null;
+  /** The page the main area shows; its scroll position stays across live refreshes. */
+  private pageKey = "";
   private selectedId: string | null = null;
   /** Package app servers' status by app id (administrators; kept live by `app.server`). */
   private readonly servers = new Map<string, AppServerStatus>();
@@ -142,48 +158,59 @@ class PackageCenterApp {
       this.sync.cancel();
     });
 
-    this.backButton = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Back", ariaLabel: "Back" }, iconSvg("arrowLeft", 16));
+    this.backButton = h("button", { class: "ac-iconbtn", type: "button", title: "Back", ariaLabel: "Back" }, iconSvg("arrowLeft", 16));
     this.backButton.addEventListener("click", () => this.closeDetail());
     this.checkButton = h(
       "button",
-      { class: "btn btn-ghost btn-icon btn-sm pkg-check-btn", type: "button", title: "Check for updates", ariaLabel: "Check for updates" },
+      { class: "ac-iconbtn ac-check-btn", type: "button", title: "Check for updates", ariaLabel: "Check for updates" },
       iconSvg("refresh", 16),
     );
     this.checkButton.addEventListener("click", () => void this.checkNow());
-    this.search = h("input", { class: "input input-search pkg-search", type: "search", placeholder: "Search", ariaLabel: "Search packages" });
+    this.search = h("input", {
+      class: "ac-search-input",
+      type: "search",
+      placeholder: "Search apps, developer tools and server components",
+      ariaLabel: "Search App Center",
+      autocomplete: "off",
+      spellcheck: false,
+    });
     this.search.addEventListener("input", () => {
       this.query = this.search.value;
-      if (this.selectedId || this.selectedApp) this.closeDetail();
-      else this.paintGrid();
+      this.selectedId = null;
+      this.selectedApp = null;
+      this.detail = null;
+      this.render();
+    });
+    this.search.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && this.search.value) {
+        event.preventDefault();
+        this.clearSearch();
+      }
     });
     this.githubButton = h(
       "button",
-      { class: "btn btn-ghost btn-sm", type: "button", title: "Install a package from a GitHub release" },
-      iconSvg("github", 14),
-      h("span", { class: "pkg-btn-label" }, "Install from GitHub"),
+      { class: "ac-toolbtn", type: "button", title: "Install a package from a GitHub release" },
+      iconSvg("github", 15),
+      h("span", { class: "ac-toolbtn-label" }, "From GitHub"),
     );
     this.githubButton.addEventListener("click", () => this.openImport());
     this.settingsButton = h(
       "button",
-      { class: "btn btn-ghost btn-sm", type: "button", title: "Catalog, server and terminal settings" },
-      iconSvg("settings", 14),
-      h("span", { class: "pkg-btn-label" }, "Settings"),
+      { class: "ac-iconbtn", type: "button", title: "Catalog, server and terminal settings", ariaLabel: "App Center settings" },
+      iconSvg("settings", 16),
     );
     this.settingsButton.addEventListener("click", () => this.openSettings());
     const toolbar = h(
       "div",
-      { class: "app-toolbar pkg-toolbar", role: "toolbar", ariaLabel: "App Center" },
+      { class: "ac-toolbar", role: "toolbar", ariaLabel: "App Center" },
       this.backButton,
-      this.checkButton,
-      this.search,
-      this.githubButton,
-      this.settingsButton,
-      this.live.el,
+      h("label", { class: "ac-search" }, iconSvg("search", 15), this.search),
+      h("div", { class: "ac-toolbar-actions" }, this.checkButton, this.githubButton, this.settingsButton, this.live.el),
     );
-    this.sidebar = h("nav", { class: "app-sidebar pkg-sidebar", ariaLabel: "Package views" });
-    this.main = h("div", { class: "app-main pkg-main" });
-    ctx.root.classList.add("packages-app");
-    ctx.root.append(toolbar, this.notice.el, h("div", { class: "app-split pkg-split" }, this.sidebar, this.main));
+    this.sidebar = h("nav", { class: "ac-sidebar", ariaLabel: "App Center pages" });
+    this.main = h("div", { class: "ac-main" });
+    ctx.root.classList.add("packages-app", "ac-app");
+    ctx.root.append(toolbar, this.notice.el, h("div", { class: "ac-split" }, this.sidebar, this.main));
 
     this.subscribe();
     // Keep relative times and the stale indicator honest without a reload.
@@ -267,7 +294,8 @@ class PackageCenterApp {
   }
 
   /**
-   * `{ view }` opens a list, `{ app }` an app's page (Applications, the
+   * `{ view }` opens a page (home, apps, tools, server, installed, updates;
+   * the older "all" is Home), `{ app }` an app's page (Applications, the
    * launcher), `{ package }` a package's page (a reopened window),
    * `{ component }` a server component's page (RAST AI's "install it").
    * A component's page is kept as the app `component:<id>`.
@@ -277,8 +305,9 @@ class PackageCenterApp {
     if (typeof wanted.component === "string" && /^[a-z0-9-]+$/.test(wanted.component)) {
       wanted.app = `component:${wanted.component}`;
     }
-    if (wanted.view === "installed" || wanted.view === "all" || wanted.view === "updates") {
-      this.view = wanted.view;
+    const view = parseView(wanted.view);
+    if (view) {
+      this.view = view;
       this.selectedId = null;
       this.selectedApp = null;
       this.detail = null;
@@ -334,12 +363,13 @@ class PackageCenterApp {
         ),
       );
       for (const b of [this.checkButton, this.githubButton, this.settingsButton, this.backButton]) b.classList.add("hidden");
-      this.search.classList.add("hidden");
+      this.search.closest(".ac-search")?.classList.add("hidden");
       return;
     }
     this.checkButton.classList.toggle("hidden", this.readOnly);
     this.githubButton.classList.toggle("hidden", this.readOnly);
-    for (const el of [this.settingsButton, this.backButton, this.search]) el.classList.remove("hidden");
+    for (const el of [this.settingsButton, this.backButton]) el.classList.remove("hidden");
+    this.search.closest(".ac-search")?.classList.remove("hidden");
     if (wasDenied) void this.reload();
   }
 
@@ -454,10 +484,9 @@ class PackageCenterApp {
     const job = [...this.jobs.values()].find((j) => j.packageId === packageId);
     const id = CSS.escape(packageId);
     const hosts = this.main.querySelectorAll<HTMLElement>(`[data-progress-for="${id}"]`);
-    if (hosts.length === 0) {
-      this.sync.run();
-      return;
-    }
+    // Not on screen: the page shows the job when it is drawn. (This used to
+    // reload the whole overview on every progress event of such a job.)
+    if (hosts.length === 0) return;
     // A running job replaces the package's action button.
     for (const action of this.main.querySelectorAll<HTMLElement>(`[data-action-for="${id}"]`)) {
       action.classList.toggle("hidden", Boolean(job));
@@ -531,8 +560,12 @@ class PackageCenterApp {
       await this.loadServers();
       this.loadError = null;
       this.checking = this.overview.catalog.checking;
-      // Forget live jobs the server no longer reports as active.
-      const active = new Set(this.overview.packages.map((p) => p.activeJob?.jobId).filter(Boolean) as string[]);
+      // Forget live jobs the server no longer reports as active. Server
+      // components (Docker Engine, LibreOffice) report theirs as jobId: without
+      // them, every refresh dropped a running component install's progress.
+      const active = new Set(
+        [...this.overview.packages.map((p) => p.activeJob?.jobId), ...(this.overview.components ?? []).map((c) => c.jobId)].filter(Boolean) as string[],
+      );
       for (const id of [...this.jobs.keys()]) {
         if (!active.has(id) && !this.busy.has(id)) this.jobs.delete(id);
       }
@@ -561,9 +594,9 @@ class PackageCenterApp {
     }
   }
 
-  private currentView(): PackageFilter {
-    if (this.view) return this.view;
-    return (this.overview?.counts.installed ?? 0) > 0 ? "installed" : "all";
+  private sections(): StoreSections {
+    const o = this.overview;
+    return storeSections(o?.apps ?? [], o?.packages ?? [], o?.components ?? [], this.query);
   }
 
   // ----------------------------------------------------------------- render
@@ -572,20 +605,33 @@ class PackageCenterApp {
     if (this.disposed || this.denied) return;
     // Reopened windows (reload, another device) come back to this page.
     this.ctx.saveState({
-      ...(this.view ? { view: this.view } : {}),
+      view: this.view,
       ...(this.selectedApp ? { app: this.selectedApp } : this.selectedId ? { package: this.selectedId } : {}),
     });
+    // A live refresh of the same page keeps its scroll position (it used to
+    // jump back to the top every minute and on every install event).
+    const key = this.selectedApp
+      ? `app:${this.selectedApp}`
+      : this.selectedId
+        ? `package:${this.selectedId}`
+        : this.query.trim()
+          ? "search"
+          : `view:${this.view}:${this.toolFilter}`;
+    const scroll = key === this.pageKey ? this.main.scrollTop : 0;
+    this.pageKey = key;
+    if (this.search.value !== this.query) this.search.value = this.query;
     this.renderChrome();
     this.renderSidebar();
     if (this.selectedApp?.startsWith("component:")) this.renderComponentDetail(this.selectedApp.slice("component:".length));
     else if (this.selectedApp) this.renderAppDetail();
     else if (this.selectedId) this.renderDetail();
-    else this.renderList();
+    else this.renderPage();
+    this.main.scrollTop = scroll;
   }
 
-  /** Toolbar state: back only on a package page, refresh spins while checking. */
+  /** Toolbar state: back on a page or in search results, refresh spins while checking. */
   private renderChrome(): void {
-    this.backButton.disabled = !this.selectedId && !this.selectedApp;
+    this.backButton.disabled = !this.selectedId && !this.selectedApp && !this.query.trim();
     const checking = this.checking || Boolean(this.overview?.catalog.checking);
     this.checkButton.disabled = checking;
     this.checkButton.classList.toggle("is-checking", checking);
@@ -596,28 +642,47 @@ class PackageCenterApp {
 
   private renderSidebar(): void {
     clear(this.sidebar);
-    const updates = this.overview?.counts.updates ?? 0;
-    const list = h("div", { class: "pkg-nav" });
-    for (const v of VIEWS) {
-      const active = !this.selectedId && !this.selectedApp && this.currentView() === v.id;
-      const count = v.id === "updates" && updates > 0 ? updates : 0;
+    const ready = this.overview ? readyUpdates(this.overview.packages).length : 0;
+    const onList = !this.selectedId && !this.selectedApp && !this.query.trim();
+    const item = (v: { id: StoreView; label: string; icon: string }): HTMLElement => {
+      const active = this.view === v.id && !this.query.trim();
+      const count = v.id === "updates" && ready > 0 ? ready : 0;
       const button = h(
         "button",
-        { class: `nav-item pkg-nav-item${active ? " is-active" : ""}`, type: "button", ariaPressed: active },
-        iconSvg(v.icon, 16),
-        h("span", { class: "pkg-nav-label" }, v.label),
-        count > 0 ? h("span", { class: "pkg-count", title: `${count} with a newer version` }, String(count)) : null,
+        {
+          class: `ac-nav-item${active ? (onList ? " is-active" : " is-current") : ""}`,
+          type: "button",
+          ariaPressed: active && onList,
+        },
+        iconSvg(v.icon, 17),
+        h("span", { class: "ac-nav-label" }, v.label),
+        count > 0 ? h("span", { class: "ac-count", title: `${count} update${count === 1 ? "" : "s"} ready to install` }, String(count)) : null,
       );
-      button.addEventListener("click", () => {
-        this.view = v.id;
-        this.selectedId = null;
-        this.selectedApp = null;
-        this.detail = null;
-        this.render();
-      });
-      list.appendChild(button);
-    }
-    this.sidebar.append(list, this.catalogStatus());
+      button.addEventListener("click", () => this.showView(v.id));
+      return button;
+    };
+    this.sidebar.append(
+      h("div", { class: "ac-nav" }, ...STORE_VIEWS.map(item)),
+      h("div", { class: "ac-nav-title" }, "Library"),
+      h("div", { class: "ac-nav" }, ...LIBRARY_VIEWS.map(item)),
+      this.catalogStatus(),
+    );
+  }
+
+  private showView(view: StoreView): void {
+    this.view = view;
+    this.selectedId = null;
+    this.selectedApp = null;
+    this.detail = null;
+    this.query = "";
+    this.render();
+    this.main.scrollTop = 0;
+  }
+
+  private clearSearch(): void {
+    this.query = "";
+    this.search.value = "";
+    this.render();
   }
 
   /** One line at the bottom of the sidebar; Settings has the details. */
@@ -657,54 +722,522 @@ class PackageCenterApp {
     return button;
   }
 
-  private renderList(): void {
+  // ------------------------------------------------------------------ pages
+
+  private renderPage(): void {
     clear(this.main);
-    this.grid = null;
-    this.appGrid = null;
-    this.appSection = null;
-    this.runtimeSection = null;
     if (this.loadError && !this.overview) {
       renderLoadFailure(this.main, this.loadError, { title: "App Center could not load", retry: () => void this.reload() });
       return;
     }
     if (!this.overview) {
-      this.main.appendChild(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), "Loading packages…"));
+      this.main.appendChild(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), "Loading App Center…"));
       return;
     }
-    const content = h("div", { class: "app-content pkg-content" });
+    const content = h("div", { class: "ac-content" });
     for (const note of this.listNotices()) content.appendChild(note);
-    const view = this.currentView();
-    const title = VIEWS.find((v) => v.id === view)?.label ?? "Packages";
-    content.appendChild(h("h2", { class: "pkg-heading" }, title));
-    // The Updates view lists packages only (an app's package shows there as a tile).
-    const hasApps = Boolean(this.overview.apps?.length) || this.overview.packages.some(isAppPackage);
-    if (view !== "updates" && hasApps) {
-      this.appGrid = h("div", { class: "pkg-grid" });
-      this.appSection = h("section", { class: "pkg-group", ariaLabel: "Apps" }, h("h3", { class: "pkg-group-title" }, "Apps"), this.appGrid);
-      content.appendChild(this.appSection);
-    }
-    this.grid = h("div", { class: "pkg-grid" });
-    this.runtimeSection = h(
-      "section",
-      { class: "pkg-group", ariaLabel: "Runtimes" },
-      this.appSection ? h("h3", { class: "pkg-group-title" }, "Runtimes") : null,
-      this.grid,
-    );
-    content.appendChild(this.runtimeSection);
-    this.componentSection = null;
-    this.componentGrid = null;
-    if (view !== "updates" && this.overview.components?.length) {
-      this.componentGrid = h("div", { class: "pkg-grid" });
-      this.componentSection = h(
-        "section",
-        { class: "pkg-group", ariaLabel: "Server components" },
-        h("h3", { class: "pkg-group-title" }, "Server components"),
-        this.componentGrid,
-      );
-      content.appendChild(this.componentSection);
-    }
-    this.paintGrid();
+    if (this.query.trim()) this.renderResults(content);
+    else if (this.view === "apps") this.renderApps(content);
+    else if (this.view === "tools") this.renderTools(content);
+    else if (this.view === "server") this.renderServer(content);
+    else if (this.view === "installed") this.renderInstalled(content);
+    else if (this.view === "updates") this.renderUpdates(content);
+    else this.renderHome(content);
     this.main.appendChild(content);
+  }
+
+  private pageHead(title: string, subtitle: string | null, ...actions: Array<HTMLElement | null>): HTMLElement {
+    return h(
+      "header",
+      { class: "ac-page-head" },
+      h("div", { class: "ac-page-titles" }, h("h2", { class: "ac-page-title" }, title), subtitle ? h("p", { class: "ac-page-sub" }, subtitle) : null),
+      ...actions,
+    );
+  }
+
+  /** A titled row of cards; "See all" opens the page with the rest. */
+  private shelf(title: string, view: StoreView | null, cards: HTMLElement[], limit = SHELF_SIZE): HTMLElement | null {
+    if (cards.length === 0) return null;
+    let more: HTMLElement | null = null;
+    if (view && cards.length > limit) {
+      more = h("button", { class: "ac-link", type: "button" }, `See all ${cards.length}`, iconSvg("chevronRight", 14));
+      more.addEventListener("click", () => this.showView(view));
+    }
+    return h(
+      "section",
+      { class: "ac-shelf", ariaLabel: title },
+      h("div", { class: "ac-shelf-head" }, h("h3", { class: "ac-shelf-title" }, title), more),
+      h("div", { class: "ac-grid" }, ...cards.slice(0, view ? limit : cards.length)),
+    );
+  }
+
+  private appCards(s: StoreSections): HTMLElement[] {
+    return [...s.appPackages.map((p) => this.packageCard(p)), ...s.apps.map((app) => this.appCard(app))];
+  }
+
+  private renderHome(content: HTMLElement): void {
+    const overview = this.overview!;
+    const s = this.sections();
+    const featured = featuredPackage(overview.packages);
+    if (featured) content.appendChild(this.featureBanner(featured));
+    const ready = readyUpdates(overview.packages);
+    if (ready.length > 0) content.appendChild(this.updatesCallout(ready));
+    for (const part of [
+      this.shelf("Apps", "apps", this.appCards(s).filter((card) => card.dataset.packageId !== featured?.id)),
+      this.dockerPromo(),
+      this.shelf("Developer tools", "tools", s.tools.map((p) => this.packageCard(p)), 9),
+      this.shelf("Server components", "server", s.components.map((c) => this.componentCard(c)), 3),
+    ]) {
+      if (part) content.appendChild(part);
+    }
+    if (sectionsEmpty(s, false)) {
+      content.appendChild(emptyBlock("Nothing to show yet", "Check for updates to load the verified catalog."));
+    }
+  }
+
+  private renderApps(content: HTMLElement): void {
+    const s = this.sections();
+    content.appendChild(this.pageHead("Apps", "Apps for the RAST desktop. Catalog apps are verified and update from the official catalog."));
+    const cards = this.appCards(s);
+    content.appendChild(cards.length ? h("div", { class: "ac-grid" }, ...cards) : emptyBlock("No apps yet", "Check for updates to load the catalog."));
+    const promo = this.dockerPromo();
+    if (promo) content.appendChild(promo);
+    if (s.builtIn.length) {
+      content.appendChild(
+        h(
+          "section",
+          { class: "ac-shelf", ariaLabel: "Built into RAST" },
+          h(
+            "div",
+            { class: "ac-shelf-head" },
+            h("h3", { class: "ac-shelf-title" }, "Built into RAST"),
+            h("span", { class: "ac-shelf-note" }, "Always installed, updated with RAST"),
+          ),
+          h("div", { class: "ac-grid is-compact" }, ...s.builtIn.map((app) => this.appCard(app, true))),
+        ),
+      );
+    }
+  }
+
+  private renderTools(content: HTMLElement): void {
+    const s = this.sections();
+    content.appendChild(
+      this.pageHead(
+        "Developer tools",
+        "Languages, SDKs and build tools from the verified catalog. Versions install side by side; terminals run the default one.",
+      ),
+    );
+    const groups = TOOL_CATEGORIES.map((c) => ({ ...c, items: s.tools.filter((p) => toolCategory(p) === c.id) })).filter((g) => g.items.length > 0);
+    if (groups.length > 1) {
+      const chips = h("div", { class: "ac-chips", role: "group", ariaLabel: "Filter developer tools" });
+      const chip = (id: ToolCategory | "all", label: string, count: number): HTMLElement => {
+        const active = this.toolFilter === id;
+        const button = h("button", { class: `ac-chip${active ? " is-active" : ""}`, type: "button", ariaPressed: active }, label, h("span", { class: "ac-chip-count" }, String(count)));
+        button.addEventListener("click", () => {
+          this.toolFilter = id;
+          this.render();
+        });
+        return button;
+      };
+      chips.append(chip("all", "All", s.tools.length), ...groups.map((g) => chip(g.id, g.label, g.items.length)));
+      content.appendChild(chips);
+    }
+    const shown = groups.filter((g) => this.toolFilter === "all" || g.id === this.toolFilter);
+    if (shown.length === 0) {
+      content.appendChild(emptyBlock("No developer tools yet", "Check for updates to load the catalog."));
+      return;
+    }
+    for (const g of shown) {
+      content.appendChild(
+        h(
+          "section",
+          { class: "ac-shelf", ariaLabel: g.label },
+          groups.length > 1 ? h("div", { class: "ac-shelf-head" }, h("h3", { class: "ac-shelf-title" }, g.label)) : null,
+          h("div", { class: "ac-grid" }, ...g.items.map((p) => this.packageCard(p))),
+        ),
+      );
+    }
+  }
+
+  private renderServer(content: HTMLElement): void {
+    const s = this.sections();
+    content.appendChild(
+      this.pageHead("Server", "Parts of the operating system that RAST's apps use. Administrators install them with the server's own package manager."),
+    );
+    content.appendChild(
+      s.components.length
+        ? h("div", { class: "ac-grid" }, ...s.components.map((c) => this.componentCard(c)))
+        : emptyBlock("No server components", "This version of RAST lists none."),
+    );
+  }
+
+  private renderInstalled(content: HTMLElement): void {
+    const s = installedSections(this.sections());
+    const total = s.apps.length + s.appPackages.length + s.tools.length + s.components.length;
+    content.appendChild(this.pageHead("Installed", total ? `${total} installed from App Center, plus RAST's built-in apps.` : null));
+    if (total === 0) {
+      const browse = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Browse App Center");
+      browse.addEventListener("click", () => this.showView("home"));
+      content.appendChild(emptyBlock("Nothing installed yet", "Apps and developer tools you install show here.", browse));
+    }
+    const list = (title: string, rows: HTMLElement[]): void => {
+      if (rows.length === 0) return;
+      content.appendChild(h("section", { class: "ac-shelf", ariaLabel: title }, h("div", { class: "ac-shelf-head" }, h("h3", { class: "ac-shelf-title" }, title)), h("div", { class: "ac-list" }, ...rows)));
+    };
+    list("Apps", [...s.appPackages.map((p) => this.packageRow(p)), ...s.apps.map((app) => this.appRow(app))]);
+    list("Developer tools", s.tools.map((p) => this.packageRow(p)));
+    list("Server components", s.components.map((c) => this.componentRow(c)));
+    if (s.builtIn.length) {
+      const fold = h(
+        "details",
+        { class: "ac-fold" },
+        h("summary", {}, `Built into RAST (${s.builtIn.length})`),
+        h("div", { class: "ac-list" }, ...s.builtIn.map((app) => this.appRow(app))),
+      );
+      fold.open = this.openSections.has("installed-builtin");
+      fold.addEventListener("toggle", () => {
+        if (fold.open) this.openSections.add("installed-builtin");
+        else this.openSections.delete("installed-builtin");
+      });
+      content.appendChild(fold);
+    }
+  }
+
+  private renderUpdates(content: HTMLElement): void {
+    const overview = this.overview!;
+    const ready = readyUpdates(overview.packages);
+    const waiting = waitingUpdates(overview.packages);
+    let updateAll: HTMLElement | null = null;
+    if (ready.length > 1 && !this.readOnly) {
+      updateAll = this.actionButton(`Update all (${ready.length})`, "primary", () => this.updateAll(ready));
+    }
+    content.appendChild(
+      this.pageHead(
+        "Updates",
+        ready.length ? `${ready.length} verified update${ready.length === 1 ? "" : "s"} ready to install.` : null,
+        updateAll,
+      ),
+    );
+    if (ready.length) {
+      content.appendChild(h("div", { class: "ac-list" }, ...ready.map((p) => this.packageRow(p, "update"))));
+    }
+    if (waiting.length) {
+      content.appendChild(
+        h(
+          "section",
+          { class: "ac-shelf", ariaLabel: "Waiting for the catalog" },
+          h(
+            "div",
+            { class: "ac-shelf-head" },
+            h("h3", { class: "ac-shelf-title" }, "Waiting for the catalog"),
+            h("span", { class: "ac-shelf-note" }, "A newer release exists, but it can be installed only once the catalog has verified it"),
+          ),
+          h("div", { class: "ac-list" }, ...waiting.map((p) => this.packageRow(p, "waiting"))),
+        ),
+      );
+    }
+    if (!ready.length && !waiting.length) {
+      const c = overview.catalog;
+      const check = this.readOnly ? undefined : this.actionButton("Check for updates", "secondary", () => this.checkNow());
+      content.appendChild(
+        emptyBlock("Everything is up to date", c.checkedAt ? `The catalog was checked ${relativeTime(c.checkedAt)}.` : "The catalog has not been checked yet.", check),
+      );
+    }
+  }
+
+  private renderResults(content: HTMLElement): void {
+    const s = this.sections();
+    const query = this.query.trim();
+    content.appendChild(this.pageHead(`Results for “${query}”`, null));
+    if (sectionsEmpty(s)) {
+      content.appendChild(emptyBlock("Nothing matches your search", "Try another name, like Python, VS Code or Docker."));
+      return;
+    }
+    for (const part of [
+      this.shelf("Apps", null, [...this.appCards(s), ...s.builtIn.map((app) => this.appCard(app, true))]),
+      this.shelf("Developer tools", null, s.tools.map((p) => this.packageCard(p))),
+      this.shelf("Server components", null, s.components.map((c) => this.componentCard(c))),
+    ]) {
+      if (part) content.appendChild(part);
+    }
+  }
+
+  // ------------------------------------------------------------ home parts
+
+  private featureBanner(p: PackageView): HTMLElement {
+    const state = tileState(p);
+    const details = h("button", { class: "ac-feature-more", type: "button" }, "See details");
+    details.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.openDetail(p.id);
+    });
+    const kicker = state.action === "update" ? "Update ready" : isInstalled(p) ? "Installed" : "Featured app";
+    const banner = h(
+      "section",
+      { class: "ac-feature", dataset: { packageId: p.id }, ariaLabel: `${kicker}: ${p.name}` },
+      h(
+        "div",
+        { class: "ac-feature-text" },
+        h("div", { class: "ac-feature-kicker" }, kicker),
+        h("h2", { class: "ac-feature-name" }, p.name),
+        h("p", { class: "ac-feature-desc" }, shortDescription(p.description, 170)),
+        h("div", { class: "ac-feature-actions" }, this.tileAction(p, state), details),
+        this.progressEl(p, "hero"),
+      ),
+      h("div", { class: "ac-feature-art", ariaHidden: true }, this.iconEl(p, "hero")),
+    );
+    banner.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button, a")) return;
+      this.openDetail(p.id);
+    });
+    return banner;
+  }
+
+  private updatesCallout(ready: PackageView[]): HTMLElement {
+    const names = ready.slice(0, 3).map((p) => p.name).join(", ") + (ready.length > 3 ? ` and ${ready.length - 3} more` : "");
+    const see = h("button", { class: "btn btn-secondary btn-sm", type: "button" }, "See updates");
+    see.addEventListener("click", () => this.showView("updates"));
+    const all = this.readOnly ? null : this.actionButton(ready.length > 1 ? "Update all" : "Update", "primary", () => this.updateAll(ready));
+    return h(
+      "section",
+      { class: "ac-callout", role: "status" },
+      h("span", { class: "ac-callout-icon", ariaHidden: true }, iconSvg("refresh", 18)),
+      h("div", { class: "ac-callout-text" }, h("strong", {}, `${ready.length} update${ready.length === 1 ? "" : "s"} ready`), h("span", {}, names)),
+      h("div", { class: "ac-callout-actions" }, see, all),
+    );
+  }
+
+  /** The Docker app's one-click catalog (Nextcloud, Jellyfin…) lives in the Docker app. */
+  private dockerPromo(): HTMLElement | null {
+    const docker = this.overview?.apps?.find((app) => app.id === DOCKER_APP);
+    if (!docker) return null;
+    let action: HTMLElement | null = null;
+    if (docker.installed && this.canOpen(DOCKER_APP)) {
+      action = this.pill("Browse Docker apps", "is-accent", "Open the Docker app's catalog", () => this.ctx.openApp(DOCKER_APP, { view: "catalog" }));
+    } else if (!docker.installed && !this.readOnly) {
+      action = this.pill("Install Docker", "is-accent", "Install the Docker app and Docker Engine", () => this.setAppInstalled(docker, true));
+    }
+    return h(
+      "section",
+      { class: "ac-promo" },
+      h("span", { class: "ac-promo-icon", ariaHidden: true }, iconSvg("docker", 26)),
+      h(
+        "div",
+        { class: "ac-promo-text" },
+        h("strong", {}, "One-click Docker apps"),
+        h("span", {}, "Nextcloud, Jellyfin, WordPress, Gitea and more, set up as containers in one step in the Docker app."),
+      ),
+      action,
+    );
+  }
+
+  private async updateAll(ready: PackageView[]): Promise<void> {
+    const ok = await confirmDialog({
+      title: ready.length === 1 ? `Update ${ready[0]!.name}?` : `Update ${ready.length} packages?`,
+      message: `${ready.map((p) => `${p.name} ${p.updates[0]!.from} → ${p.updates[0]!.to}`).join(", ")}. Each one is verified before it replaces the installed version.`,
+      confirmLabel: ready.length === 1 ? "Update" : "Update all",
+    });
+    if (!ok) return;
+    // Each package has its own lock on the server, so they install side by side.
+    await Promise.all(
+      ready.filter((p) => !this.liveJobFor(p)).map((p) => {
+        const u = p.updates[0]!;
+        return this.installVersion(p, u.to, "update", u.replacesDefault);
+      }),
+    );
+  }
+
+  // ------------------------------------------------------------------ cards
+
+  private cardShell(o: {
+    dataset: Record<string, string>;
+    icon: HTMLElement;
+    name: string;
+    publisher: string;
+    verified: boolean;
+    description: string;
+    meta: string;
+    metaTitle?: string;
+    metaKind?: string;
+    action: HTMLElement | null;
+    progress: HTMLElement | null;
+    open: () => void;
+    compact?: boolean;
+  }): HTMLElement {
+    const name = h("button", { class: "ac-card-name", type: "button", title: `About ${o.name}` }, o.name);
+    name.addEventListener("click", (event) => {
+      event.stopPropagation();
+      o.open();
+    });
+    const card = h(
+      "article",
+      { class: `ac-card${o.compact ? " is-compact" : ""}`, dataset: o.dataset },
+      h(
+        "div",
+        { class: "ac-card-head" },
+        o.icon,
+        h(
+          "div",
+          { class: "ac-card-titles" },
+          name,
+          h("div", { class: "ac-card-pub" }, o.verified ? iconSvg("shield", 12) : null, h("span", {}, o.publisher)),
+        ),
+      ),
+      o.description && !o.compact ? h("p", { class: "ac-card-desc", title: o.description }, o.description) : null,
+      h(
+        "div",
+        { class: "ac-card-foot" },
+        h("span", { class: `ac-card-meta${o.metaKind ? ` is-${o.metaKind}` : ""}`, title: o.metaTitle ?? o.meta }, o.meta),
+        o.action,
+      ),
+      o.progress,
+    );
+    card.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button, a, input, select, summary")) return;
+      o.open();
+    });
+    return card;
+  }
+
+  private packageCard(p: PackageView): HTMLElement {
+    const state = tileState(p);
+    return this.cardShell({
+      dataset: { packageId: p.id },
+      icon: this.iconEl(p, "tile"),
+      name: p.name,
+      publisher: publisherText(p),
+      verified: p.official,
+      description: shortDescription(p.description),
+      meta: state.action === "update" ? `Update ${state.subtitle}` : state.action === "install" ? `Version ${state.subtitle}` : state.subtitle,
+      metaTitle: tileTitle(p, state),
+      metaKind: state.action,
+      action: this.tileAction(p, state),
+      progress: this.progressEl(p),
+      open: () => this.openDetail(p.id),
+    });
+  }
+
+  private appCard(app: AppPackage, compact = false): HTMLElement {
+    // An app with a catalog package opens the package's page (versions, updates).
+    const pkg = packageOfApp(app, this.overview?.packages ?? []);
+    const state = pkg ? tileState(pkg) : null;
+    return this.cardShell({
+      dataset: pkg ? { appId: app.id, packageId: pkg.id } : { appId: app.id },
+      icon: this.appIconEl(app, "tile"),
+      name: app.name,
+      publisher: "RAST",
+      verified: true,
+      description: shortDescription(app.description || pkg?.description || ""),
+      meta: appTileLine(app, pkg),
+      metaKind: state?.action === "update" ? "update" : app.installed ? "installed" : "install",
+      action: this.appTileAction(app, pkg),
+      progress: pkg ? this.progressEl(pkg) : null,
+      open: () => (pkg ? this.openDetail(pkg.id) : this.openAppPage(app.id)),
+      compact,
+    });
+  }
+
+  private componentCard(c: ServerComponent): HTMLElement {
+    return this.cardShell({
+      dataset: { componentId: c.id },
+      icon: this.componentIconEl(c, "tile"),
+      name: c.name,
+      publisher: c.publisher ?? "Ubuntu",
+      verified: true,
+      description: shortDescription(c.summary),
+      meta: componentState(c),
+      metaKind: c.installed === "all" ? "installed" : "install",
+      action: this.componentAction(c, "tile"),
+      progress: this.componentProgress(c, "tile"),
+      open: () => this.openAppPage(`component:${c.id}`),
+    });
+  }
+
+  // ------------------------------------------------------------------- rows
+
+  private rowShell(o: {
+    dataset: Record<string, string>;
+    icon: HTMLElement;
+    name: string;
+    sub: string;
+    meta: string;
+    metaTitle?: string;
+    action: HTMLElement | null;
+    progress: HTMLElement | null;
+    open: () => void;
+  }): HTMLElement {
+    const name = h("button", { class: "ac-row-name", type: "button", title: `About ${o.name}` }, o.name);
+    name.addEventListener("click", (event) => {
+      event.stopPropagation();
+      o.open();
+    });
+    const row = h(
+      "div",
+      { class: "ac-row", dataset: o.dataset },
+      o.icon,
+      h("div", { class: "ac-row-main" }, name, h("div", { class: "ac-row-sub" }, o.sub), o.progress),
+      h("div", { class: "ac-row-meta", title: o.metaTitle ?? o.meta }, o.meta),
+      h("div", { class: "ac-row-actions" }, o.action),
+    );
+    row.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button, a")) return;
+      o.open();
+    });
+    return row;
+  }
+
+  private packageRow(p: PackageView, mode: "installed" | "update" | "waiting" = "installed"): HTMLElement {
+    const state = tileState(p);
+    const kind = isAppPackage(p) ? "App" : toolCategoryLabel(toolCategory(p));
+    const size = installedSize(p);
+    let meta = state.subtitle;
+    let metaTitle = tileTitle(p, state);
+    let action: HTMLElement | null = this.tileAction(p, state);
+    if (mode === "installed" && size > 0) meta = `${state.subtitle} · ${formatBytes(size)}`;
+    if (mode === "waiting") {
+      const d = p.detected[0]!;
+      meta = `${p.defaultVersion ?? p.installed[0]?.version ?? p.system?.version ?? "?"} → ${d.version}`;
+      metaTitle = `${d.detail}${d.detectedAt ? ` Detected ${d.detectedAt.replace("T", " ").replace("Z", " UTC")}.` : ""}`;
+      action = h("span", { class: "pkg-pill is-static", title: metaTitle }, d.source === "github" ? "Review first" : capitalize(stateLabel(d.state)));
+    }
+    return this.rowShell({
+      dataset: { packageId: p.id },
+      icon: this.iconEl(p, "tile"),
+      name: p.name,
+      sub: `${publisherText(p)} · ${kind}`,
+      meta,
+      metaTitle,
+      action,
+      progress: this.progressEl(p),
+      open: () => this.openDetail(p.id),
+    });
+  }
+
+  private appRow(app: AppPackage): HTMLElement {
+    const pkg = packageOfApp(app, this.overview?.packages ?? []);
+    return this.rowShell({
+      dataset: pkg ? { appId: app.id, packageId: pkg.id } : { appId: app.id },
+      icon: this.appIconEl(app, "tile"),
+      name: app.name,
+      sub: `RAST · ${app.removable ? "Optional app" : "Built-in app"}`,
+      meta: pkg ? appTileLine(app, pkg) : this.ctx.store.get().version ? `RAST ${this.ctx.store.get().version}` : "",
+      action: this.appTileAction(app, pkg),
+      progress: pkg ? this.progressEl(pkg) : null,
+      open: () => (pkg ? this.openDetail(pkg.id) : this.openAppPage(app.id)),
+    });
+  }
+
+  private componentRow(c: ServerComponent): HTMLElement {
+    return this.rowShell({
+      dataset: { componentId: c.id },
+      icon: this.componentIconEl(c, "tile"),
+      name: c.name,
+      sub: `${c.publisher ?? "Ubuntu"} · Server component`,
+      meta: componentState(c),
+      action: this.componentAction(c, "tile"),
+      progress: this.componentProgress(c, "tile"),
+      open: () => this.openAppPage(`component:${c.id}`),
+    });
   }
 
   /** Only what needs attention: access, and a catalog that cannot offer anything. */
@@ -746,105 +1279,7 @@ class PackageCenterApp {
     return notes;
   }
 
-  private paintGrid(): void {
-    const grid = this.grid;
-    if (!grid) return;
-    clear(grid);
-    const view = this.currentView();
-    if (this.componentGrid && this.componentSection) {
-      const query = this.query.trim().toLowerCase();
-      const components = (this.overview?.components ?? []).filter(
-        (c) =>
-          (view !== "installed" || c.installed !== "none") &&
-          (!query || `${c.name} ${c.summary} ${c.usedBy}`.toLowerCase().includes(query)),
-      );
-      clear(this.componentGrid);
-      for (const component of components) this.componentGrid.appendChild(this.componentTile(component));
-      this.componentSection.hidden = components.length === 0;
-    }
-    const apps = this.appGrid ? filterApps(this.overview?.apps ?? [], view, this.query) : [];
-    const { appPackages, runtimes } = splitPackages(apps, this.overview?.packages ?? [], view, this.query);
-    if (this.appGrid && this.appSection) {
-      clear(this.appGrid);
-      for (const app of apps) this.appGrid.appendChild(this.appTile(app));
-      for (const p of appPackages) this.appGrid.appendChild(this.tile(p));
-      this.appSection.hidden = apps.length === 0 && appPackages.length === 0;
-    }
-    const hasShownApps = apps.length > 0 || appPackages.length > 0;
-    const hasShownComponents = Boolean(this.componentSection && !this.componentSection.hidden);
-    if (this.runtimeSection) {
-      this.runtimeSection.hidden = runtimes.length === 0 && (hasShownApps || hasShownComponents) && Boolean(this.query);
-    }
-    if (runtimes.length === 0) {
-      grid.appendChild(
-        this.query
-          ? emptyBlock("No matching packages", "Try another search.")
-          : view === "installed"
-            ? emptyBlock(this.appSection ? "No runtimes installed yet" : "Nothing installed yet", "Install a runtime from All Packages.")
-            : view === "updates"
-              ? emptyBlock("Everything is up to date")
-              : emptyBlock("No packages", "Check for updates to load the catalog."),
-      );
-      return;
-    }
-    for (const p of runtimes) grid.appendChild(this.tile(p));
-  }
-
-  private tile(p: PackageView): HTMLElement {
-    const state = tileState(p);
-    const open = h("button", { class: "pkg-tile-name", type: "button", title: `Open ${p.name}` }, p.name);
-    open.addEventListener("click", (event) => {
-      event.stopPropagation();
-      this.openDetail(p.id);
-    });
-    const tile = h(
-      "article",
-      { class: `pkg-tile is-${state.action}`, dataset: { packageId: p.id } },
-      this.iconEl(p, "tile"),
-      h(
-        "div",
-        { class: "pkg-tile-body" },
-        open,
-        h("div", { class: "pkg-tile-sub", title: tileTitle(p, state) }, state.subtitle),
-        h("div", { class: "pkg-tile-foot" }, this.tileAction(p, state), this.progressEl(p)),
-      ),
-    );
-    tile.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest("button, a")) return;
-      this.openDetail(p.id);
-    });
-    return tile;
-  }
-
   // ------------------------------------------------------------------ apps
-
-  private appTile(app: AppPackage): HTMLElement {
-    // An app with a catalog package opens the package's page (versions, updates).
-    const pkg = packageOfApp(app, this.overview?.packages ?? []);
-    const openPage = () => (pkg ? this.openDetail(pkg.id) : this.openAppPage(app.id));
-    const open = h("button", { class: "pkg-tile-name", type: "button", title: `About ${app.name}` }, app.name);
-    open.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openPage();
-    });
-    const tile = h(
-      "article",
-      { class: `pkg-tile is-app is-${app.installed ? "installed" : "install"}`, dataset: pkg ? { appId: app.id, packageId: pkg.id } : { appId: app.id } },
-      this.appIconEl(app, "tile"),
-      h(
-        "div",
-        { class: "pkg-tile-body" },
-        open,
-        h("div", { class: "pkg-tile-sub" }, appTileLine(app, pkg)),
-        h("div", { class: "pkg-tile-foot" }, this.appTileAction(app, pkg), pkg ? this.progressEl(pkg) : null),
-      ),
-    );
-    tile.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest("button, a")) return;
-      openPage();
-    });
-    return tile;
-  }
 
   /**
    * Install or Update when the app's package offers one (to administrators),
@@ -866,32 +1301,6 @@ class PackageCenterApp {
   }
 
   // --------------------------------------------------- server components
-
-  private componentTile(c: ServerComponent): HTMLElement {
-    const openPage = () => this.openAppPage(`component:${c.id}`);
-    const open = h("button", { class: "pkg-tile-name", type: "button", title: `About ${c.name}` }, c.name);
-    open.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openPage();
-    });
-    const tile = h(
-      "article",
-      { class: `pkg-tile is-component is-${c.installed === "all" ? "installed" : "install"}`, dataset: { componentId: c.id } },
-      this.componentIconEl("tile"),
-      h(
-        "div",
-        { class: "pkg-tile-body" },
-        open,
-        h("div", { class: "pkg-tile-sub", title: c.summary }, componentLine(c)),
-        h("div", { class: "pkg-tile-foot" }, this.componentAction(c, "tile"), this.componentProgress(c, "tile")),
-      ),
-    );
-    tile.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest("button, a")) return;
-      openPage();
-    });
-    return tile;
-  }
 
   /** Install (administrators) while a part is missing, else Installed. */
   private componentAction(c: ServerComponent, size: "tile" | "hero"): HTMLElement | null {
@@ -940,16 +1349,18 @@ class PackageCenterApp {
     }
   }
 
-  private componentIconEl(size: "tile" | "hero"): HTMLElement {
-    return h("div", { class: `pkg-icon pkg-icon-${size} is-component`, ariaHidden: true }, iconSvg("file", size === "hero" ? 46 : 28));
+  /** A component's mark: Docker's whale, a shield for the firewall, a chip for microcode. */
+  private componentIconEl(c: ServerComponent, size: "tile" | "hero"): HTMLElement {
+    return h(
+      "div",
+      { class: `pkg-icon pkg-icon-${size} is-component`, ariaHidden: true, dataset: { component: c.id } },
+      iconSvg(componentIcon(c.id), size === "hero" ? 46 : 28),
+    );
   }
 
   private renderComponentDetail(id: string): void {
     clear(this.main);
-    this.grid = null;
-    this.appGrid = null;
-    this.componentGrid = null;
-    const content = h("div", { class: "app-content pkg-content pkg-detail" });
+    const content = h("div", { class: "ac-content pkg-detail" }, this.crumbs());
     this.main.appendChild(content);
     if (!this.overview) {
       content.appendChild(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), "Loading…"));
@@ -965,7 +1376,7 @@ class PackageCenterApp {
       h(
         "section",
         { class: "pkg-hero" },
-        this.componentIconEl("hero"),
+        this.componentIconEl(c, "hero"),
         h(
           "div",
           { class: "pkg-hero-body" },
@@ -976,7 +1387,13 @@ class PackageCenterApp {
           this.componentProgress(c, "hero"),
         ),
       ),
-      h("p", { class: "pkg-about" }, c.about),
+      this.facts([
+        ["Status", c.installed === "all" ? "Installed" : c.installed === "some" ? "Partly installed" : "Not installed"],
+        ["Version", c.version ?? "—"],
+        ["From", c.publisher ?? "Ubuntu"],
+        ["Kind", "Server component"],
+      ]),
+      aboutSection(c.about),
       h(
         "section",
         { class: "pkg-section" },
@@ -1053,9 +1470,7 @@ class PackageCenterApp {
 
   private renderAppDetail(): void {
     clear(this.main);
-    this.grid = null;
-    this.appGrid = null;
-    const content = h("div", { class: "app-content pkg-content pkg-detail" });
+    const content = h("div", { class: "ac-content pkg-detail" }, this.crumbs());
     this.main.appendChild(content);
     if (!this.overview) {
       content.appendChild(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), "Loading…"));
@@ -1081,7 +1496,13 @@ class PackageCenterApp {
           this.appActions(app),
         ),
       ),
-      h("p", { class: "pkg-about" }, app.description),
+      this.facts([
+        ["Status", app.installed ? "Installed" : "Not installed"],
+        ["Version", this.ctx.store.get().version ? `RAST ${this.ctx.store.get().version}` : "—"],
+        ["Developer", "RAST"],
+        ["Kind", app.removable ? "Optional app" : "Built-in app"],
+      ]),
+      aboutSection(app.description),
     );
     if (app.id === DOCKER_APP) {
       const engine = this.overview.components?.find((c) => c.id === DOCKER_COMPONENT);
@@ -1268,8 +1689,12 @@ class PackageCenterApp {
     });
   }
 
+  /** Back: from a page to the list it came from, from search results to the page. */
   private closeDetail(): void {
-    if (!this.selectedId && !this.selectedApp) return;
+    if (!this.selectedId && !this.selectedApp) {
+      if (this.query) this.clearSearch();
+      return;
+    }
     this.selectedId = null;
     this.selectedApp = null;
     this.detail = null;
@@ -1278,13 +1703,46 @@ class PackageCenterApp {
 
   // ---------------------------------------------------------------- details
 
+  /** "App Center › Apps" above a page: back to the page it was opened from. */
+  private crumbs(): HTMLElement {
+    const home = h("button", { class: "ac-crumb", type: "button" }, "App Center");
+    home.addEventListener("click", () => this.showView("home"));
+    const page = h("button", { class: "ac-crumb", type: "button" }, this.query.trim() ? "Search results" : viewLabel(this.view));
+    page.addEventListener("click", () => this.closeDetail());
+    return h(
+      "nav",
+      { class: "ac-crumbs", ariaLabel: "Breadcrumb" },
+      home,
+      this.view === "home" && !this.query.trim() ? null : iconSvg("chevronRight", 13),
+      this.view === "home" && !this.query.trim() ? null : page,
+    );
+  }
+
+  /** The strip of key facts under a page's header, as app stores show them. */
+  private facts(items: Array<[string, string]>): HTMLElement {
+    return h(
+      "dl",
+      { class: "ac-facts" },
+      ...items.map(([label, value]) => h("div", { class: "ac-fact" }, h("dt", {}, label), h("dd", { title: value }, value))),
+    );
+  }
+
+  private packageFacts(p: PackageView): HTMLElement {
+    const size = installedSize(p);
+    const version = p.defaultVersion ?? p.installed[0]?.version ?? p.system?.version ?? p.latest?.version ?? "—";
+    return this.facts([
+      [p.installed.length || p.system ? "Installed" : "Newest", version],
+      ["Size", size > 0 ? formatBytes(size) : p.latest?.artifact ? `${formatBytes(p.latest.artifact.size)} download` : "—"],
+      ["Category", isAppPackage(p) ? "App" : toolCategoryLabel(toolCategory(p))],
+      ["Developer", p.publisher.name],
+      ["License", p.license ?? "—"],
+    ]);
+  }
+
   private renderDetail(): void {
     const scroll = this.main.scrollTop;
     clear(this.main);
-    this.grid = null;
-    this.appGrid = null;
-    this.componentGrid = null;
-    const content = h("div", { class: "app-content pkg-content pkg-detail" });
+    const content = h("div", { class: "ac-content pkg-detail" }, this.crumbs());
     this.main.appendChild(content);
     if (this.detailError) {
       const host = h("div", {});
@@ -1301,7 +1759,8 @@ class PackageCenterApp {
     const sections: Array<HTMLElement | null> = [
       this.hero(p),
       p.appId && p.installed.length > 0 ? this.serverNotice(p.appId) : null,
-      p.description ? h("p", { class: "pkg-about" }, p.description) : null,
+      this.packageFacts(p),
+      p.description ? aboutSection(p.description) : null,
       this.infoSection(p),
       this.versionsSection(p),
       this.technicalSection(p),
@@ -2125,6 +2584,11 @@ function tileTitle(p: PackageView, state: TileState): string {
   return p.unavailableReason ?? "";
 }
 
+/** A page's "About" text. */
+function aboutSection(text: string): HTMLElement {
+  return h("section", { class: "pkg-section ac-about" }, h("h3", { class: "pkg-section-title" }, "About"), h("p", { class: "pkg-about" }, text));
+}
+
 function installedText(p: PackageView): string {
   const def = p.installed.find((v) => v.isDefault);
   const others = p.installed.filter((v) => v !== def).map((v) => v.version);
@@ -2249,12 +2713,16 @@ export const packagesApp: AppDefinition = {
   },
 };
 
-/** A server component's tile line: what it does, or what of it is there. */
-function componentLine(c: ServerComponent): string {
+/** A server component's state, as a card's or row's short line. */
+function componentState(c: ServerComponent): string {
   if (c.installed === "all") return c.version ? `Installed · ${c.version}` : "Installed";
   if (c.installed === "some") {
     const missing = c.parts.filter((part) => !part.installed).map((part) => part.label.split(":")[0]);
     return `${missing.join(" and ")} to add`;
   }
-  return c.summary;
+  return "Not installed";
+}
+
+function capitalize(text: string): string {
+  return text ? text[0]!.toUpperCase() + text.slice(1) : text;
 }

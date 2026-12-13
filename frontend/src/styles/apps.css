@@ -2607,7 +2607,7 @@ button.pkg-pill {
   text-shadow: none;
 }
 
-/* Server components (apt): an office-document mark in the system's colour. */
+/* Server components (apt): their own mark (whale, shield, chip) in the system colour. */
 .pkg-icon.is-component {
   background: linear-gradient(150deg, #1f9d6b, #157a52);
   color: #fff;

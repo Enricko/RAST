@@ -139,15 +139,24 @@ explains every way to receive and send.
 
 ## App Center
 
-App Center installs and updates what RAST can run:
+App Center installs and updates what RAST can run. It works like an app
+store: search at the top looks through everything, and the sidebar has
+these pages:
 
-- **Apps** such as **RAST AI**, **WordCraft** and **PdfCraft**.
-- **Runtimes**: Python, PHP, Go, Node.js, Rust, Java, Kotlin, C/C++, Zig,
-  .NET, Bun, Deno, Flutter/Dart and build tools, each in several versions,
-  ready in Terminal shells.
-- **Server components** such as LibreOffice.
+- **Home**: a featured app, updates waiting for you and a few of each kind.
+- **Apps** such as **VS Code**, **Android Emulator**, **RAST AI**,
+  **WordCraft** and **PdfCraft**, and RAST's optional apps (Docker, Backup
+  Center). **Browse Docker apps** opens the Docker app's one-click catalog.
+- **Developer tools**: Python, PHP, Go, Node.js, Rust, Java, Kotlin, C/C++,
+  Zig, .NET, Bun, Deno, Flutter/Dart and build tools, each in several
+  versions, ready in Terminal shells. Filter by languages or build tools.
+- **Server**: server components such as Docker Engine, LibreOffice and the
+  firewall.
+- **Installed**: everything on this server, with its version and size.
+- **Updates**: updates ready to install (**Update all** installs them
+  together), and newer releases the catalog has not checked yet.
 
-Click a tile for its page: **Install**, **Update**, other versions (**Make
+Click a card for its page: **Install**, **Update**, other versions (**Make
 default**, **Remove**) and details. Every package comes from a signed
 catalog and is checked before it runs. Administrators, and groups an
 administrator allows, manage packages; everyone else sees what is there.
