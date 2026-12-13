@@ -20,6 +20,17 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+### Fixed
+
+- **Flutter, Java, Kotlin, Gradle and Maven install from App Center again.**
+  RAST checks a runtime after downloading it, and that check stopped Java and
+  Flutter for a limit of RAST's own service (it may not run programs that
+  compile code as they run). For official packages, whose files match the
+  signed catalog, that stop is now recognised and the install goes on. Any
+  other failure still refuses the install.
+- **Flutter installs on servers with an `/etc/gitconfig`** (Git LFS creates
+  one): the check leaves the server's git settings out.
+
 ## [0.13.3] - 2026-12-12
 
 VS Code shows your shared folders beside your home folder. No database change
