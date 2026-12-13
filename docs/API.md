@@ -1037,7 +1037,12 @@ The session's own `dialogs` (optional, same shape and limits) are dialogs of
 the desktop itself, outside any window; today only `{"name": "sign-out"}`.
 `rect` is the position and size when the window is neither maximized nor
 snapped, in desktop pixels
-(`null`: the default place). `state` is `normal|maximized|left|right`. Unknown
+(`null`: the default place). `state` is `normal|maximized|left|right|snapped`;
+a `snapped` window has `snap: {x, y, w, h, group?}`: its place in a snap
+layout as shares (`0..1`) of the desktop without the taskbar, and the snap
+group (1–64 letters, digits, `-` or `_`) of the windows that share the screen
+with it. `snap` is only allowed with `snapped` (`left`/`right` from older
+sessions are halves without a group). Unknown
 fields, invalid values and a `focused` key that is not in `windows` are `400`.
 
 

@@ -563,7 +563,7 @@ export function createDesktopIcons(options: DesktopIconsOptions): DesktopIcons {
 
   // Clicking anywhere else drops the selection highlight (focus order stays).
   const onDesktopPointerDown = (event: PointerEvent): void => {
-    if (event.target instanceof Element && event.target.closest(".desktop-icon, .context-menu")) return;
+    if (event.target instanceof Element && event.target.closest(".desktop-icon[data-app], .context-menu")) return;
     if (!highlighted) return;
     highlighted = false;
     updateSelection();

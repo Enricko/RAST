@@ -15,7 +15,7 @@
 
 import type { ApiClient } from "../core/api";
 import { PAGE_ID } from "../core/page-id";
-import type { WindowPlacement, WindowRect, WindowState } from "../core/wm";
+import type { SnapPlace, WindowPlacement, WindowRect, WindowState } from "../core/wm";
 import type { SavedDialog } from "./window-dialogs";
 import type { WindowView } from "./window-view";
 
@@ -37,6 +37,8 @@ export interface SavedWindow {
   rect: WindowRect | null;
   state: WindowState;
   minimized: boolean;
+  /** The snap layout slot when `state` is "snapped". */
+  snap?: SnapPlace;
   /** Scroll positions and typed text inside the window. */
   view?: WindowView;
   /** Dialogs open in the window, with what was typed in them. */
@@ -63,7 +65,9 @@ export interface SessionUpdate {
 }
 
 export function placementOf(window: SavedWindow): WindowPlacement {
-  return { rect: window.rect, state: window.state, minimized: window.minimized };
+  const placement: WindowPlacement = { rect: window.rect, state: window.state, minimized: window.minimized };
+  if (window.state === "snapped" && window.snap) placement.snap = { ...window.snap };
+  return placement;
 }
 
 function readableSession(value: unknown): SavedSession | null {

@@ -89,6 +89,9 @@ pub struct SavedWindow {
     #[serde(default)]
     pub rect: Option<Rect>,
     pub state: WindowState,
+    /// Where a snapped window sits (`state` is `snapped`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap: Option<SnapSlot>,
     #[serde(default)]
     pub minimized: bool,
     /// Scroll positions and typed text inside the window.
@@ -202,7 +205,40 @@ pub enum WindowState {
     Maximized,
     Left,
     Right,
+    /// In a snap layout slot (`SavedWindow::snap`).
+    Snapped,
 }
+
+/// A snap layout slot as shares of the desktop (0 to 1 from the top left),
+/// and the snap group the window shares the screen with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapSlot {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+impl SnapSlot {
+    fn is_valid(&self) -> bool {
+        let share = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        share(self.x)
+            && share(self.y)
+            && share(self.w)
+            && share(self.h)
+            && self.w > 0.0
+            && self.h > 0.0
+            && self.x + self.w <= 1.0 + SNAP_SLACK
+            && self.y + self.h <= 1.0 + SNAP_SLACK
+            && self.group.as_deref().is_none_or(|g| plain_id(g, 64))
+    }
+}
+
+/// Rounding room for slots that end at the screen's edge (thirds).
+const SNAP_SLACK: f64 = 0.001;
 
 fn plain_id(value: &str, max: usize) -> bool {
     !value.is_empty()
@@ -293,6 +329,13 @@ impl DesktopSession {
                         "the position of {} is not on a screen",
                         window.app_id
                     ));
+                }
+            }
+            match (&window.snap, window.state) {
+                (Some(slot), WindowState::Snapped) if slot.is_valid() => {}
+                (None, state) if state != WindowState::Snapped => {}
+                _ => {
+                    return Err(format!("the snap place of {} is not valid", window.app_id));
                 }
             }
         }
@@ -395,6 +438,7 @@ impl LiveWindow {
             params: Some(json!({"source": self.source, "app": self.app, "key": self.key})),
             rect: None,
             state: WindowState::Normal,
+            snap: None,
             minimized: false,
             view: None,
             dialogs: Vec::new(),
@@ -554,6 +598,7 @@ mod tests {
                 h: 500.0,
             }),
             state: WindowState::Normal,
+            snap: None,
             minimized: false,
             view: None,
             dialogs: Vec::new(),
@@ -571,6 +616,50 @@ mod tests {
             }),
             dialogs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn snapped_windows_keep_their_slot_and_group() {
+        let snapped = |slot: SnapSlot| {
+            let mut w = window("a");
+            w.state = WindowState::Snapped;
+            w.snap = Some(slot);
+            w
+        };
+        let third = SnapSlot {
+            x: 2.0 / 3.0,
+            y: 0.0,
+            w: 1.0 / 3.0,
+            h: 1.0,
+            group: Some("g-1a2b".into()),
+        };
+        let ok = session(vec![snapped(third.clone())]);
+        assert!(ok.validate().is_ok());
+        let text = serde_json::to_string(&ok).unwrap();
+        assert!(text.contains(r#""state":"snapped""#), "{text}");
+        let back: DesktopSession = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.windows[0].snap.as_ref(), Some(&third));
+
+        // A slot past the screen, a bad group or a state without its slot.
+        let mut wide = third.clone();
+        wide.w = 0.5;
+        assert!(session(vec![snapped(wide)]).validate().is_err());
+        let mut odd = third.clone();
+        odd.group = Some("../x".into());
+        assert!(session(vec![snapped(odd)]).validate().is_err());
+        let mut lone = window("a");
+        lone.state = WindowState::Snapped;
+        assert!(session(vec![lone]).validate().is_err());
+        let mut stray = window("a");
+        stray.snap = Some(third);
+        assert!(session(vec![stray]).validate().is_err());
+        // Older sessions (no slot) read as before.
+        let old: SavedWindow = serde_json::from_value(json!({
+            "key": "w-a", "appId": "files", "rect": null, "state": "left", "minimized": false
+        }))
+        .unwrap();
+        assert!(old.snap.is_none());
+        assert!(session(vec![old]).validate().is_ok());
     }
 
     #[test]
