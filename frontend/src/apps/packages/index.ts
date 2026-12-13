@@ -1036,6 +1036,7 @@ class PackageCenterApp {
       title: ready.length === 1 ? `Update ${ready[0]!.name}?` : `Update ${ready.length} packages?`,
       message: `${ready.map((p) => `${p.name} ${p.updates[0]!.from} → ${p.updates[0]!.to}`).join(", ")}. Each one is verified before it replaces the installed version.`,
       confirmLabel: ready.length === 1 ? "Update" : "Update all",
+      within: this.ctx.root,
     });
     if (!ok) return;
     // Each package has its own lock on the server, so they install side by side.
