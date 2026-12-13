@@ -168,6 +168,7 @@ export const SEARCH: SearchEntry[] = [
   { tab: "alerts", words: "alerts alarm notify notification email webhook slack discord disk full cpu memory container down stopped docker threshold cooldown" },
   { tab: "update", words: "update upgrade version release helper whats new" },
   { tab: "settings", words: "settings preferences site name login message retention quota server" },
+  { tab: "settings", section: "vscode", label: "VS Code", words: "vscode vs code code-server memory ram limit cpu cores processor raise" },
   { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
 ];
 

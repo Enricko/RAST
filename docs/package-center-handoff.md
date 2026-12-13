@@ -121,6 +121,15 @@ systemd unit with the same setting: plain `node` aborts, while `node --jitless`,
 npm, Python (ssl, sqlite3, re) and Go run normally. Services that run Node.js
 under their own units are unaffected.
 
+Java (so Kotlin, Gradle and Maven too) and Dart (Flutter's tool) have no such
+switch: under `rast.service` they stop at once ("Failed to mark memory page as
+executable", "mmap failed: 13"). `run_checks` accepts exactly that stop, for
+official packages only and only when the service really refuses such memory
+(`sandbox::jit_refused`), and records the check as left out. The catalog
+workflow ran the same checks on the same files. The checks also run with
+`GIT_CONFIG_NOSYSTEM=1`: Flutter asks git for its version, and git stops on an
+`/etc/gitconfig` the sandbox keeps unreadable.
+
 ## Artifact sources and verification
 
 Nothing is rebuilt that upstream already ships. Every artifact is pinned in the

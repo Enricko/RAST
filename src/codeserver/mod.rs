@@ -41,6 +41,7 @@
 //! An Android phone ([`PHONE`], the `android-emulator` package) runs the same
 //! way; [`program`] says what differs.
 
+pub mod limits;
 pub mod program;
 pub mod proxy;
 pub mod workspaces;
@@ -57,6 +58,7 @@ use tokio::{
     net::UnixStream,
 };
 
+pub use limits::Limits;
 pub use program::{Program, CODE, PHONE};
 pub use workspaces::Workspaces;
 
@@ -127,7 +129,14 @@ pub enum Request {
         /// read/write decision for each.
         #[serde(default)]
         shares: Vec<ShareMount>,
+        /// Its memory and cores ([`limits`]); the program's own without.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<Limits>,
     },
+    /// Give the account's running workspace these limits:
+    /// `{running, memory: now|next-start}`. Less memory than it has waits
+    /// until it starts again.
+    Resize { owner: i64, limits: Limits },
     /// Stop and remove the account's workspace container (its files stay).
     Stop { owner: i64 },
     /// Every workspace container: `{workspaces: [{owner, running}]}`.
@@ -314,6 +323,7 @@ impl Client {
         version: &str,
         network: bool,
         shares: Vec<ShareMount>,
+        limits: Option<Limits>,
     ) -> Result<Value, Refused> {
         self.call(&Request::Start {
             owner,
@@ -321,8 +331,16 @@ impl Client {
             version: version.to_string(),
             network,
             shares,
+            limits,
         })
         .await
+    }
+
+    /// Give a running workspace other limits; whether all of them are in use
+    /// now (nothing runs: yes, the next one starts with them).
+    pub async fn resize(&self, owner: i64, limits: Limits) -> Result<bool, Refused> {
+        let answer = self.call(&Request::Resize { owner, limits }).await?;
+        Ok(answer.get("memory").and_then(Value::as_str) != Some("next-start"))
     }
 
     pub async fn stop(&self, owner: i64) -> Result<(), Refused> {
@@ -458,18 +476,23 @@ mod tests {
                 container: "Team".into(),
                 write: false,
             }],
+            limits: Some(Limits {
+                memory_mb: 8192,
+                cpus: 2,
+            }),
         };
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
             json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false,
-                "shares": [{"name": "Team", "container": "Team", "write": false}]})
+                "shares": [{"name": "Team", "container": "Team", "write": false}],
+                "limits": {"memoryMb": 8192, "cpus": 2}})
         );
-        // From a web server that sends no shared folders: none.
+        // From a web server that sends no shared folders or limits: none.
         let older: Request = serde_json::from_value(
             json!({"do": "start", "owner": 7, "name": "alice", "version": "4.96.4", "network": false}),
         )
         .unwrap();
-        assert!(matches!(older, Request::Start { shares, .. } if shares.is_empty()));
+        assert!(matches!(older, Request::Start { shares, limits: None, .. } if shares.is_empty()));
         assert_eq!(
             serde_json::from_value::<Request>(json!({"do": "list"})).unwrap(),
             Request::List

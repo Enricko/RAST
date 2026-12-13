@@ -31,11 +31,12 @@ It needs Docker (App Center → Docker, or `docker_enabled = true` with
   the person may use at `/shared/<name>` ([below](#shared-folders)), and
   nothing else of the server (`/usr`, `/var`, `/boot` and the rest are the
   image's own, read-only), RAST's service account as the user (not root), no
-  capabilities, `no-new-privileges` and a read-only system. It has **no
-  limit** on memory, CPUs or processes, and `/tmp` (in memory) has the
-  kernel's usual size: builds and coding agents in its terminals use the
-  server as they need, so nothing in it is killed or refused for hitting a
-  limit. App Center's runtimes
+  capabilities, `no-new-privileges`, a read-only system and the memory and
+  processor cores administrators chose ([below](#memory-and-cores)). It has
+  **no limit** on processes, and `/tmp` (in memory) has the kernel's usual
+  size: builds and coding agents in its terminals start thousands of threads
+  and write large logs there, and a full process table or `/tmp` breaks its
+  terminals and previews. App Center's runtimes
   are on `PATH`, read-only, as in Terminal. The package's folder is mounted
   read-only at `/opt/code-server`. At most 8 run on the server at once.
 - **No ports, no password.** code-server listens only on a Unix socket in
@@ -104,6 +105,24 @@ Programs installed into `~/.local/bin` are on `PATH` in VS Code's terminals.
 
 Other apps open a folder in it with `ctx.openApp("vscode", { path })` (a
 folder in the person's home, or a shared folder they may use).
+
+## Memory and cores
+
+Control Panel → Settings → **VS Code** sets the most one person's VS Code may
+use, with everything that runs in it (terminals, builds, extensions): one
+choice for administrators, one for everyone else. Until someone chooses, it is
+8 GB for everyone, with 4 cores for administrators and 2 for other users; a
+server with little memory gives three quarters of it. From 1 GB up to what the
+server has can be chosen.
+
+- More memory and any change of cores apply to running VS Codes at once; what
+  runs in them goes on.
+- Less memory applies the next time a VS Code starts: Linux would end programs
+  in one that uses more than it may have.
+- They are limits, not reservations: several people share the server's memory.
+
+A program that reaches the memory limit is ended by Linux (a Gradle build says
+"daemon disappeared").
 
 ## Shared folders
 

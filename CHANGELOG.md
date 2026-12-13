@@ -11,11 +11,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
-- VS Code has no limit on memory, CPUs or processes anymore, and its `/tmp`
-  has the kernel's usual size: builds and coding agents in its terminals no
-  longer stop VS Code's terminals or kill it after a while. A VS Code started
-  before this version keeps its old limits until its window is closed and
-  opened again.
+- VS Code has no limit on processes anymore, and its `/tmp` has the kernel's
+  usual size: builds and coding agents in its terminals no longer stop VS
+  Code's terminals and previews after a while. Its memory and cores stay as
+  chosen in Control Panel. A VS Code started before this version keeps its
+  process limit until its window is closed and opened again.
 - VS Code runs as long as its window is open on the desktop, also when the
   browser tab is closed or you signed out, and stops 2 minutes after the
   window is closed (no more stop after 30 minutes without a window).
@@ -40,6 +40,30 @@ this file by `scripts/changelog-section.sh`.
 - Automated restore drills and a documented JSON schema for backup manifests.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+### Added
+
+- **Choose VS Code's memory and processor cores** in Control Panel → Settings →
+  VS Code, for administrators and for other users. More applies to a running VS
+  Code at once, and its terminals and builds go on; less memory applies the
+  next time it starts.
+
+### Changed
+
+- VS Code may use 8 GB of memory (before: 4 GB for administrators, 2 GB for
+  other users), and administrators' 4 processor cores (before: 2). Servers with
+  little memory give it three quarters of theirs.
+
+### Fixed
+
+- **Flutter, Java, Kotlin, Gradle and Maven install from App Center again.**
+  RAST checks a runtime after downloading it, and that check stopped Java and
+  Flutter for a limit of RAST's own service (it may not run programs that
+  compile code as they run). For official packages, whose files match the
+  signed catalog, that stop is now recognised and the install goes on. Any
+  other failure still refuses the install.
+- **Flutter installs on servers with an `/etc/gitconfig`** (Git LFS creates
+  one): the check leaves the server's git settings out.
 
 ## [0.13.3] - 2026-12-12
 

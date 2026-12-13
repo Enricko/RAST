@@ -10,6 +10,7 @@ use std::{
 };
 
 use super::{
+    limits::{Limits, DEFAULT_CPUS, DEFAULT_MEMORY_MB},
     APP_ID, IDLE_STOP, MAX_RUNNING, PACKAGE_ID, PACKAGE_MOUNT, PROGRAM, RECONNECT_GRACE_SECS,
     SOCKET_MOUNT, SOCKET_NAME, URL_PREFIX, WINDOW_CLOSED_STOP,
 };
@@ -31,8 +32,13 @@ pub struct Program {
     pub socket_name: &'static str,
     /// Where RAST serves it (no trailing slash).
     pub url_prefix: &'static str,
-    /// What one container may use; `None`: as much as the server has.
-    pub limits: Option<Limits>,
+    /// Memory and cores of one container, unless RAST's settings say
+    /// otherwise.
+    pub limits: Limits,
+    /// Administrators choose its limits ([`super::limits`]).
+    pub adjustable: bool,
+    /// Processes and threads in one container; `None`: no limit.
+    pub pids: Option<u32>,
     /// Size of its `/tmp` (memory-backed), in MiB; `None`: the kernel's
     /// default for a tmpfs (half of the server's memory), and it only takes
     /// memory for what is written to it.
@@ -47,18 +53,6 @@ pub struct Program {
     pub shares: bool,
 }
 
-/// Memory, CPUs and processes of one container.
-#[derive(Debug)]
-pub struct Limits {
-    /// Memory (and memory + swap) for accounts that are not administrators,
-    /// and for those, in MiB.
-    pub memory_mb: u64,
-    pub admin_memory_mb: u64,
-    pub cpus: &'static str,
-    /// Processes and threads.
-    pub pids: u32,
-}
-
 /// When a workspace stops by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopWhen {
@@ -71,9 +65,10 @@ pub enum StopWhen {
     WindowClosed(Duration),
 }
 
-/// VS Code (the `code-server` package): what runs in it (builds, coding
-/// agents, their terminals) may use the server as it needs, and it goes on
-/// as long as its window is open in RAST.
+/// VS Code (the `code-server` package): memory and cores as administrators
+/// chose them, no limit on processes or `/tmp` (builds and coding agents
+/// start thousands of threads), and it goes on as long as its window is open
+/// in RAST.
 pub static CODE: Program = Program {
     name: "VS Code",
     id: "code",
@@ -84,7 +79,14 @@ pub static CODE: Program = Program {
     socket_mount: SOCKET_MOUNT,
     socket_name: SOCKET_NAME,
     url_prefix: URL_PREFIX,
-    limits: None,
+    limits: Limits {
+        memory_mb: DEFAULT_MEMORY_MB,
+        cpus: DEFAULT_CPUS,
+    },
+    adjustable: true,
+    // Builds and coding agents start thousands of threads, and a full /tmp
+    // or process table breaks VS Code's terminals and previews.
+    pids: None,
     tmp_mb: None,
     max_running: MAX_RUNNING,
     stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
@@ -107,12 +109,12 @@ pub static PHONE: Program = Program {
     socket_name: "phone.sock",
     url_prefix: "/api/android/phone",
     // 2 GB of phone, the emulator around it, and its disk's page cache.
-    limits: Some(Limits {
+    limits: Limits {
         memory_mb: 5120,
-        admin_memory_mb: 5120,
-        cpus: "6",
-        pids: 2048,
-    }),
+        cpus: 6,
+    },
+    adjustable: false,
+    pids: Some(2048),
     tmp_mb: Some(512),
     max_running: 2,
     stop: StopWhen::Idle(IDLE_STOP),
@@ -170,17 +172,6 @@ impl Program {
             .join(self.socket_name)
     }
 
-    /// Memory of one container, if it has a limit: only administrators'
-    /// have a network.
-    pub fn memory(&self, network: bool) -> Option<u64> {
-        let limits = self.limits.as_ref()?;
-        Some(if network {
-            limits.admin_memory_mb
-        } else {
-            limits.memory_mb
-        })
-    }
-
     /// The program's arguments; `home` is the home folder in the container.
     pub fn args(&self, home: &str) -> Vec<String> {
         let socket = format!("{}/{}", self.socket_mount, self.socket_name);
@@ -229,6 +220,7 @@ mod tests {
         );
         assert!(!CODE.kvm && PHONE.kvm);
         assert!(CODE.shares && !PHONE.shares);
+        assert!(CODE.adjustable && !PHONE.adjustable);
         assert_eq!(
             PHONE.args("/home/alice"),
             ["serve", "/run/rast-android/phone.sock"]
