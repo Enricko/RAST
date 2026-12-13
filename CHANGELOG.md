@@ -108,8 +108,15 @@ this file by `scripts/changelog-section.sh`.
   desktop to arrange them; drop files from your computer to upload them.
   Double-click opens a folder in File Station and a file with its app or a
   preview; right-click has New folder, Paste, Upload files, Cut, Copy,
-  Rename and Delete. App shortcuts stay as they were, and file icons take
-  the cells around them. Where each file sits is remembered per browser.
+  Rename and Delete. Where each file sits is remembered per browser.
+- **Apps are shortcuts in the Desktop folder.** The apps on the desktop
+  become shortcut files in `/Desktop` (`Terminal.desktop`, a freedesktop.org
+  desktop entry with an `X-RAST-App` key), once per account and in the
+  places they had, so File Station shows the same things as the desktop.
+  Shortcuts show the app's icon and open the app, on the desktop and in File
+  Station; rename, move, copy or delete them like any file. Dragging an app
+  out of Applications, or "Add to desktop", makes a new shortcut. The
+  appearance settings gain `desktopShortcuts` (schema v39).
 - **Choose VS Code's memory and processor cores** in Control Panel → Settings →
   VS Code, for administrators and for other users, or no limit. More applies to a running VS
   Code at once, and its terminals and builds go on; less memory applies the

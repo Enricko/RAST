@@ -123,6 +123,11 @@ export interface Appearance {
    * its desktop (every app it may open, in the default order).
    */
   desktopIcons: DesktopIcon[] | null;
+  /**
+   * True once the desktop's app icons became shortcut files in the account's
+   * Desktop folder: the desktop then shows that folder (false on older servers).
+   */
+  desktopShortcuts: boolean;
   uploads: AppearanceUpload[];
   limits?: { maxBytes: number; maxUploads: number };
 }
@@ -253,6 +258,7 @@ export const DEFAULT_APPEARANCE: Appearance = {
   taskbarPins: [...DEFAULT_TASKBAR_PINS],
   taskbarPosition: "bottom",
   desktopIcons: null,
+  desktopShortcuts: false,
   uploads: [],
   limits: { maxBytes: 10 * 1024 * 1024, maxUploads: 20 },
 };
@@ -583,6 +589,7 @@ export function normalizeAppearance(input: Partial<Appearance> | null | undefine
     taskbarPins: normalizeTaskbarPins(input?.taskbarPins),
     taskbarPosition: isTaskbarPosition(input?.taskbarPosition) ? input!.taskbarPosition : "bottom",
     desktopIcons: normalizeDesktopIcons(input?.desktopIcons),
+    desktopShortcuts: input?.desktopShortcuts === true,
     uploads: Array.isArray(input?.uploads) ? input!.uploads! : [],
     limits: input?.limits ?? DEFAULT_APPEARANCE.limits,
   };
@@ -695,6 +702,8 @@ export interface AppearancePatch {
   taskbarPosition?: TaskbarPosition;
   /** The complete desktop layout (replaces the saved one); null restores the default. */
   desktopIcons?: DesktopIcon[] | null;
+  /** Mark the desktop's apps as moved into the Desktop folder as shortcuts. */
+  desktopShortcuts?: boolean;
 }
 
 /**
@@ -750,7 +759,8 @@ function isEmptyPatch(patch: AppearancePatch): boolean {
     patch.widgets === undefined &&
     patch.taskbarPins === undefined &&
     patch.taskbarPosition === undefined &&
-    patch.desktopIcons === undefined
+    patch.desktopIcons === undefined &&
+    patch.desktopShortcuts === undefined
   );
 }
 
@@ -959,6 +969,7 @@ export class AppearanceService {
     if (patch.taskbarPins !== undefined) payload.taskbarPins = normalizeTaskbarPins(patch.taskbarPins);
     if (patch.taskbarPosition !== undefined) payload.taskbarPosition = patch.taskbarPosition;
     if (patch.desktopIcons !== undefined) payload.desktopIcons = patch.desktopIcons === null ? null : normalizeDesktopIcons(patch.desktopIcons);
+    if (patch.desktopShortcuts !== undefined) payload.desktopShortcuts = patch.desktopShortcuts;
     const updated = normalizeAppearance(await this.api.put<Appearance>("/api/appearance", payload));
     return this.commit(generation, updated, options);
   }

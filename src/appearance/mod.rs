@@ -197,6 +197,9 @@ pub struct AppearanceDto {
     /// The apps on the desktop and their cells; `null` until the account
     /// arranges its desktop (every app it may open, in the default order).
     pub desktop_icons: Option<Vec<DesktopIconDto>>,
+    /// True once the desktop's app icons became shortcut files in the
+    /// account's Desktop folder (the desktop then shows that folder).
+    pub desktop_shortcuts: bool,
     pub uploads: Vec<AppearanceUploadDto>,
     pub limits: LimitsDto,
 }
@@ -248,6 +251,9 @@ pub struct UpdateAppearanceRequest {
     /// `null` goes back to the default layout.
     #[serde(default, deserialize_with = "present")]
     pub desktop_icons: Option<Option<Vec<DesktopIconDto>>>,
+    /// Set once the desktop's app icons are shortcut files in the Desktop folder.
+    #[serde(default)]
+    pub desktop_shortcuts: Option<bool>,
 }
 
 /// Tell an absent field (`None`) from an explicit `null` (`Some(None)`).
@@ -287,6 +293,7 @@ impl Default for AppearanceDto {
             taskbar_pins: default_taskbar_pins(),
             taskbar_position: DEFAULT_TASKBAR_POSITION.to_string(),
             desktop_icons: None,
+            desktop_shortcuts: false,
             uploads: Vec::new(),
             limits: LimitsDto {
                 max_bytes: MAX_UPLOAD_BYTES,
@@ -1040,6 +1047,7 @@ struct StoredWallpaper {
     taskbar_pins: Vec<String>,
     taskbar_position: String,
     desktop_icons: Option<Vec<DesktopIconDto>>,
+    desktop_shortcuts: bool,
 }
 
 impl StoredWallpaper {
@@ -1062,6 +1070,7 @@ impl StoredWallpaper {
             taskbar_pins: default_taskbar_pins(),
             taskbar_position: DEFAULT_TASKBAR_POSITION.to_string(),
             desktop_icons: None,
+            desktop_shortcuts: false,
         }
     }
 
@@ -1122,7 +1131,8 @@ async fn load_stored(pool: &SqlitePool, user_id: i64) -> AppResult<StoredWallpap
     let row = sqlx::query(
         "SELECT theme, accent, wallpaper_kind, builtin_id, upload_id, color, fit, position, overlay,
                 crop_x, crop_y, crop_zoom,
-                widgets, widgets_customized, taskbar_pins, taskbar_position, desktop_icons
+                widgets, widgets_customized, taskbar_pins, taskbar_position, desktop_icons,
+                desktop_shortcuts
          FROM user_appearance WHERE user_id = ?",
     )
     .bind(user_id)
@@ -1149,6 +1159,7 @@ async fn load_stored(pool: &SqlitePool, user_id: i64) -> AppResult<StoredWallpap
             desktop_icons: parse_stored_desktop_icons(
                 row.get::<Option<String>, _>("desktop_icons").as_deref(),
             ),
+            desktop_shortcuts: row.get::<i64, _>("desktop_shortcuts") != 0,
         }
         .sanitized(),
         None => StoredWallpaper::defaults(),
@@ -1212,6 +1223,7 @@ fn build_appearance(stored: StoredWallpaper, uploads: Vec<AppearanceUploadDto>) 
         taskbar_pins: stored.taskbar_pins,
         taskbar_position: stored.taskbar_position,
         desktop_icons: stored.desktop_icons,
+        desktop_shortcuts: stored.desktop_shortcuts,
         uploads,
         limits: LimitsDto {
             max_bytes: MAX_UPLOAD_BYTES,
@@ -1246,8 +1258,9 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
         "INSERT INTO user_appearance
             (user_id, theme, accent, wallpaper_kind, builtin_id, upload_id, color, fit, position, overlay,
              crop_x, crop_y, crop_zoom,
-             widgets, widgets_customized, taskbar_pins, taskbar_position, desktop_icons, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             widgets, widgets_customized, taskbar_pins, taskbar_position, desktop_icons,
+             desktop_shortcuts, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET
             theme = excluded.theme,
             accent = excluded.accent,
@@ -1266,6 +1279,7 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
             taskbar_pins = excluded.taskbar_pins,
             taskbar_position = excluded.taskbar_position,
             desktop_icons = excluded.desktop_icons,
+            desktop_shortcuts = excluded.desktop_shortcuts,
             updated_at = excluded.updated_at",
     )
     .bind(user_id)
@@ -1291,6 +1305,7 @@ async fn store(pool: &SqlitePool, user_id: i64, stored: &StoredWallpaper) -> App
             .as_ref()
             .map(|icons| serde_json::to_string(icons).unwrap_or_else(|_| "[]".to_string())),
     )
+    .bind(i64::from(stored.desktop_shortcuts))
     .bind(now)
     .execute(pool)
     .await?;
@@ -1500,6 +1515,9 @@ pub async fn update(
     if let Some(layout) = patch.desktop_icons {
         stored.desktop_icons = layout.map(validate_desktop_icons).transpose()?;
     }
+    if let Some(shortcuts) = patch.desktop_shortcuts {
+        stored.desktop_shortcuts = shortcuts;
+    }
     match stored.kind.as_str() {
         "upload" => {
             let upload_id = stored
@@ -1537,6 +1555,7 @@ pub async fn reset(pool: &SqlitePool, user: &AuthUser) -> AppResult<AppearanceDt
         taskbar_pins: stored.taskbar_pins,
         taskbar_position: stored.taskbar_position,
         desktop_icons: stored.desktop_icons,
+        desktop_shortcuts: stored.desktop_shortcuts,
         ..defaults
     };
     store(pool, user.id, &stored).await?;
@@ -2388,6 +2407,41 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_shortcuts_start_off_persist_and_survive_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool_with_users(dir.path()).await;
+        let alice = auth_user(1, "alice");
+        assert!(!get(&pool, 1).await.unwrap().desktop_shortcuts);
+        let saved = update(
+            &pool,
+            &alice,
+            UpdateAppearanceRequest {
+                desktop_shortcuts: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(saved.desktop_shortcuts);
+        // Other changes and a wallpaper reset keep it.
+        update(
+            &pool,
+            &alice,
+            UpdateAppearanceRequest {
+                theme: Some("light".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reset(&pool, &alice).await.unwrap().desktop_shortcuts);
+        assert!(
+            !get(&pool, 2).await.unwrap().desktop_shortcuts,
+            "per account"
+        );
+    }
+
+    #[tokio::test]
     async fn desktop_icons_default_persist_reset_and_validate() {
         let dir = tempfile::tempdir().unwrap();
         let pool = pool_with_users(dir.path()).await;
@@ -2511,6 +2565,7 @@ pub(crate) mod tests {
                 taskbar_pins: None,
                 taskbar_position: None,
                 desktop_icons: None,
+                desktop_shortcuts: None,
                 accent: None,
                 theme: Some("dark".into()),
                 wallpaper: Some(WallpaperPatch {
@@ -2579,6 +2634,7 @@ pub(crate) mod tests {
                     taskbar_pins: None,
                     taskbar_position: None,
                     desktop_icons: None,
+                    desktop_shortcuts: None,
                     accent: None,
                     theme: None,
                     wallpaper: Some(patch)
@@ -2595,6 +2651,7 @@ pub(crate) mod tests {
                 taskbar_pins: None,
                 taskbar_position: None,
                 desktop_icons: None,
+                desktop_shortcuts: None,
                 accent: None,
                 theme: Some("sepia".into()),
                 wallpaper: None
@@ -2677,6 +2734,7 @@ pub(crate) mod tests {
                 taskbar_pins: None,
                 taskbar_position: None,
                 desktop_icons: None,
+                desktop_shortcuts: None,
                 accent: None,
                 theme: None,
                 wallpaper: Some(WallpaperPatch {
@@ -2799,6 +2857,7 @@ pub(crate) mod tests {
                 taskbar_pins: None,
                 taskbar_position: None,
                 desktop_icons: None,
+                desktop_shortcuts: None,
                 accent: None,
                 theme: None,
                 wallpaper: Some(WallpaperPatch {

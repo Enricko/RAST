@@ -8,13 +8,13 @@
 //
 // All user data is rendered with textContent through h() — never innerHTML.
 
-import type { AppContext } from "../../core/app";
+import type { AppContext, AppDefinition } from "../../core/app";
 import { ApiError } from "../../core/api";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, quotedPath, type LiveIndicator } from "../../components/live";
 import { formatBytes, formatBytesShort, formatDateTime, relativeTime } from "../../core/format";
-import { iconSvg } from "../../core/icons";
+import { appIconSvg, iconSvg } from "../../core/icons";
 import {
   confirmDialog,
   contextMenu,
@@ -92,6 +92,7 @@ import {
   type ExplorerView,
 } from "./explorer";
 import { fileTypeIcon } from "./explorer-icons";
+import { isShortcutEntry, ShortcutResolver } from "./shortcuts";
 import { openProperties } from "./properties";
 
 type Section = "files" | "trash";
@@ -264,6 +265,8 @@ export class FileStation {
   private anchorPath: string | null = null;
   private focusPath: string | null = null;
   private itemEls = new Map<string, HTMLElement>();
+  /** Which app each shortcut file (`Name.desktop`) opens. */
+  private shortcuts: ShortcutResolver | null = null;
   private selectAllBox: HTMLInputElement | null = null;
   private pins: string[] = [];
   private treeOpen = new Set<string>();
@@ -2396,7 +2399,7 @@ export class FileStation {
         img.src = this.ctx.api.previewUrl(entry.path);
         thumb.appendChild(img);
       } else {
-        thumb.appendChild(fileTypeIcon(category, size));
+        thumb.appendChild(this.entryIcon(entry, size));
       }
       if (this.pins.includes(entry.path)) {
         thumb.appendChild(h("span", { class: "fx-tile-badge", title: "Pinned to Quick access" }, iconSvg("pin", 11)));
@@ -2433,7 +2436,7 @@ export class FileStation {
     const name = h(
       "span",
       { class: "fx-name", title: entry.name },
-      h("span", { class: "fx-icon" }, fileTypeIcon(fileCategory(entry), iconSize)),
+      h("span", { class: "fx-icon" }, this.entryIcon(entry, iconSize)),
       h("span", { class: "fx-label" }, entry.name),
     );
     const extras = h("span", { class: "fx-extras" });
@@ -3525,10 +3528,61 @@ export class FileStation {
     contextMenu(x, y, items, { ariaLabel: "Folder menu" });
   }
 
+  private shortcutResolver(): ShortcutResolver {
+    this.shortcuts ??= new ShortcutResolver(this.ctx.api);
+    return this.shortcuts;
+  }
+
+  /** The app a shortcut opens, when the account may open it. */
+  private shortcutApp(appId: string | null | undefined): AppDefinition | undefined {
+    return appId ? this.ctx.desktop.apps().find((app) => app.id === appId) : undefined;
+  }
+
+  /**
+   * An entry's icon: its file type, or for a shortcut to an app the app's own
+   * icon (the file is read once; the icon changes when it is known).
+   */
+  private entryIcon(entry: FileEntry, size: number): Element {
+    const fallback = fileTypeIcon(fileCategory(entry), size);
+    if (!isShortcutEntry(entry)) return fallback;
+    const resolver = this.shortcutResolver();
+    const appIcon = (appId: string | null | undefined): Element | null => {
+      const app = this.shortcutApp(appId);
+      return app ? appIconSvg(app.id, app.icon, size) : null;
+    };
+    const known = resolver.peek(entry);
+    if (known !== undefined) return appIcon(known) ?? fallback;
+    void resolver.resolve(entry).then((appId) => {
+      const icon = appIcon(appId);
+      if (icon && fallback.isConnected) fallback.replaceWith(icon);
+    });
+    return fallback;
+  }
+
   private openEntry(entry: FileEntry): void {
     if (entry.kind === "dir") {
       void this.navigate(entry.path);
-    } else if (this.pick) {
+    } else if (!this.pick && isShortcutEntry(entry)) {
+      void this.openShortcut(entry);
+    } else {
+      this.openFile(entry);
+    }
+  }
+
+  /** A shortcut opens its app; a file that only looks like one opens as a file. */
+  private async openShortcut(entry: FileEntry): Promise<void> {
+    const appId = await this.shortcutResolver().resolve(entry);
+    if (this.ctx.window.isClosed()) return;
+    if (!appId) {
+      this.openFile(entry);
+      return;
+    }
+    if (this.shortcutApp(appId)) this.ctx.openApp(appId);
+    else this.ctx.toast.info("This shortcut opens an app that isn't available to your account.");
+  }
+
+  private openFile(entry: FileEntry): void {
+    if (this.pick) {
       if (!this.selection.has(entry.path)) {
         this.selectSingle(entry);
         this.updateSelectionUi();

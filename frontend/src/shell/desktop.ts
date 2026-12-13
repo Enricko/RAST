@@ -176,6 +176,14 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // widgets make room; neither is ever dropped on the other.
   let widgetLayerRef: WidgetLayer | null = null;
   let desktopFilesRef: DesktopFiles | null = null;
+  /** Whether the desktop shows files from the Desktop folder of the account's Home. */
+  const filesOnDesktop = (): boolean => !options.solo && visibleApps().some((app) => app.id === "files");
+  /**
+   * True once the account's desktop apps are shortcut files in the Desktop
+   * folder: the desktop shows that folder alone, like Windows and macOS.
+   */
+  const shortcutsOnDesktop = (): boolean =>
+    appearance.isKnown && appearance.value.desktopShortcuts && filesOnDesktop();
   const desktopIcons = createDesktopIcons({
     layer: iconLayer,
     desktop,
@@ -190,6 +198,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       widgetLayerRef?.arrange();
       desktopFilesRef?.relayout();
     },
+    hidden: shortcutsOnDesktop,
   });
   disposers.push(() => desktopIcons.dispose());
   const widgets = createWidgetLayer({
@@ -213,14 +222,58 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     events: deps.events,
     realtime: getRealtime(deps.events),
     toast,
-    enabled: () => !options.solo && visibleApps().some((app) => app.id === "files"),
+    enabled: filesOnDesktop,
     apps: () => visibleApps(),
     openApp: (appId, params) => openApp(appId, params),
     blockedRects: () => [...desktopIcons.occupiedRects(), ...widgets.rects()],
     onLayout: () => widgets.arrange(),
+    shortcuts: shortcutsOnDesktop,
+    appMenuItems: (app) => [
+      isPinned(app.id)
+        ? { label: "Unpin from taskbar", icon: "unpin", onClick: () => unpinApp(app.id) }
+        : { label: "Pin to taskbar", icon: "pin", onClick: () => pinApp(app.id) },
+    ],
   });
   desktopFilesRef = desktopFiles;
   disposers.push(() => desktopFiles.dispose());
+
+  // The app icons become shortcut files in the Desktop folder, once per
+  // account, in the cells they had: from then on the desktop and File Station
+  // show the same things. Only after the server confirmed the account's
+  // appearance (a cached copy could be from before another page did this).
+  let turningIntoShortcuts = false;
+  let layoutWaits = 0;
+  async function turnAppsIntoShortcuts(): Promise<void> {
+    if (turningIntoShortcuts || disposed) return;
+    if (appearance.status !== "ready" || appearance.value.desktopShortcuts || !filesOnDesktop()) return;
+    if (iconLayer.clientWidth === 0 || iconLayer.clientHeight === 0) {
+      // Not laid out yet: the icons' cells are not known. Try again shortly.
+      if (layoutWaits < 30) {
+        layoutWaits += 1;
+        window.setTimeout(() => void turnAppsIntoShortcuts(), 1000);
+      }
+      return;
+    }
+    turningIntoShortcuts = true;
+    try {
+      desktopIcons.refresh();
+      const items = desktopIcons.layout().flatMap((icon) => {
+        const app = findApp(icon.id);
+        return app ? [{ app, cell: { col: icon.col, row: icon.row } }] : [];
+      });
+      if (!(await desktopFiles.seed(items)) || disposed) return;
+      await appearance.save({ desktopShortcuts: true });
+    } catch {
+      /* try again with the next appearance update or reload */
+    } finally {
+      turningIntoShortcuts = false;
+      if (!disposed) {
+        desktopIcons.refresh();
+        desktopFiles.reload();
+      }
+    }
+  }
+  void turnAppsIntoShortcuts();
   /** Show the pins being saved, else the account's saved pins. */
   function showSavedPins(): void {
     if (!appearance.isKnown) return;
@@ -247,6 +300,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         showSavedPins();
         desktopIcons.refresh();
         desktopFiles.relayout();
+        void turnAppsIntoShortcuts();
       }
       // An open editor owns the document while it previews a draft.
       if (isAppearancePreviewActive()) return;
@@ -716,20 +770,30 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       isPinned(app.id)
         ? { label: "Unpin from taskbar", icon: "unpin", onClick: () => unpinApp(app.id) }
         : { label: "Pin to taskbar", icon: "pin", onClick: () => pinApp(app.id) },
-      { label: "Remove from desktop", icon: "close", onClick: () => desktopIcons.remove(app.id) },
+      { label: "Remove from desktop", icon: "close", onClick: () => removeFromDesktop(app.id) },
       "separator",
       { label: "Personalize…", icon: "wallpaper", onClick: () => showPersonalize() },
     ];
   }
 
+  function removeFromDesktop(appId: string): void {
+    if (shortcutsOnDesktop()) void desktopFiles.removeShortcuts(appId);
+    else desktopIcons.remove(appId);
+  }
+
   /** What apps (the Applications folder) may change on the desktop and taskbar. */
   const desktopActions: DesktopActions = {
     apps: visibleApps,
-    isOnDesktop: (appId) => desktopIcons.has(appId),
+    isOnDesktop: (appId) => (shortcutsOnDesktop() ? desktopFiles.hasShortcut(appId) : desktopIcons.has(appId)),
     addToDesktop: (appId) => {
-      if (desktopIcons.add(appId)) toast.success(`Added ${findApp(appId)?.name ?? appId} to the desktop`);
+      const app = findApp(appId);
+      if (shortcutsOnDesktop()) {
+        if (app) void desktopFiles.addShortcut(app);
+        return;
+      }
+      if (desktopIcons.add(appId)) toast.success(`Added ${app?.name ?? appId} to the desktop`);
     },
-    removeFromDesktop: (appId) => desktopIcons.remove(appId),
+    removeFromDesktop: (appId) => removeFromDesktop(appId),
     isPinned,
     pin: pinApp,
     unpin: unpinApp,
@@ -961,7 +1025,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       ...fileItems,
       ...(fileItems.length > 0 ? (["separator"] as ContextMenuEntry[]) : []),
       { label: "Applications", icon: "apps", onClick: () => openApp("launcher") },
-      { label: "Reset icon layout", icon: "grid", onClick: () => desktopIcons.reset(), disabled: !desktopIcons.isCustomized() },
+      ...(shortcutsOnDesktop()
+        ? []
+        : [
+            {
+              label: "Reset icon layout",
+              icon: "grid",
+              onClick: () => desktopIcons.reset(),
+              disabled: !desktopIcons.isCustomized(),
+            } as ContextMenuEntry,
+          ]),
       "separator",
       { label: "Personalize…", icon: "wallpaper", onClick: () => showPersonalize() },
       { label: "Display settings…", icon: "monitor", onClick: () => openDisplaySettings() },
@@ -2134,6 +2207,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     closePanel();
     desktopIcons.refresh();
     desktopFiles.reload();
+    void turnAppsIntoShortcuts();
     for (const win of wm.list()) {
       if (isAppAllowed(win.appId, store.get().permissions, store.isAdmin())) continue;
       const app = findApp(win.appId);
