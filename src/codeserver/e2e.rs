@@ -401,6 +401,75 @@ async fn an_administrator_keeps_their_own_workspace_running() {
 }
 
 #[tokio::test]
+async fn administrators_choose_what_vs_code_may_use() {
+    use super::limits::{self, Host, Limits, Settings};
+    let rig = Rig::start().await;
+    let (boss, _) = rig.login("boss").await;
+    let (alice, _) = rig.login("alice").await;
+    let path = "/api/settings/vscode";
+    let (status, _, _) = rig.send("GET", path, Some(&alice), &[], "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let host = Host::read();
+    let (status, _, body) = rig.send("GET", path, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["installed"], json!(false));
+    assert_eq!(seen["admin"], seen["defaults"]["admin"]);
+    assert_eq!(seen["admin"], json!(Settings::defaults(host).admin));
+
+    let (_, _, me) = rig.send("GET", "/api/auth/me", Some(&boss), &[], "").await;
+    let me: serde_json::Value = serde_json::from_str(&me).unwrap();
+    let token = me["csrfToken"].as_str().unwrap().to_string();
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-csrf-token", token.as_str()),
+    ];
+    let chosen = Settings {
+        admin: Limits {
+            memory_mb: limits::MIN_MEMORY_MB,
+            cpus: 1,
+        },
+        ..Settings::defaults(host)
+    };
+    let (status, _, body) = rig
+        .send(
+            "PUT",
+            path,
+            Some(&boss),
+            &headers,
+            &json!(chosen).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["admin"], json!(chosen.admin));
+    // Nothing runs here.
+    assert_eq!(seen["applied"], json!({"now": 0, "later": 0, "failed": 0}));
+    assert_eq!(limits::load(&rig.state, host).await.unwrap(), chosen);
+
+    // More than the server has is refused and changes nothing.
+    let too_much = Settings {
+        user: Limits {
+            memory_mb: host.memory_mb + 1024,
+            cpus: 1,
+        },
+        ..chosen
+    };
+    let (status, _, body) = rig
+        .send(
+            "PUT",
+            path,
+            Some(&boss),
+            &headers,
+            &json!(too_much).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(limits::load(&rig.state, host).await.unwrap(), chosen);
+}
+
+#[tokio::test]
 async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
     use super::{workspaces::reason_to_stop, Listed};
     let rig = Rig::start().await;

@@ -11,7 +11,7 @@ use std::{
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{still_allowed, Client, Listed, Program, Refused, ShareMount, CODE};
+use super::{limits, still_allowed, Client, Limits, Listed, Program, Refused, ShareMount, CODE};
 use crate::{
     auth::{AuthUser, Role},
     error::{AppError, AppResult},
@@ -149,12 +149,57 @@ impl Workspaces {
         } else {
             Vec::new()
         };
+        let limits = self.limits_of(state, user.role).await;
         let started = self
             .client
-            .start(user.id, &name, &version, network, shares)
+            .start(user.id, &name, &version, network, shares, limits)
             .await?;
         self.touch(user.id);
         Ok(started)
+    }
+
+    /// The limits an account's workspace starts with: what administrators
+    /// chose, where the program takes a choice.
+    async fn limits_of(&self, state: &AppState, role: Role) -> Option<Limits> {
+        if !self.program.adjustable {
+            return None;
+        }
+        let host = limits::Host::read();
+        let settings = limits::load(state, host).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot read VS Code's limits; using the defaults");
+            limits::Settings::defaults(host)
+        });
+        Some(settings.of(role))
+    }
+
+    /// Give every running workspace the limits its account has now. `None`
+    /// when the worker does not say which run (no Docker, or restarting).
+    pub async fn apply_limits(&self, state: &AppState) -> Option<Applied> {
+        let mut applied = Applied::default();
+        if !self.program.adjustable {
+            return Some(applied);
+        }
+        let listed = self.client.list().await.ok()?;
+        for workspace in listed.into_iter().filter(|listed| listed.running) {
+            let owner = workspace.owner;
+            // An account that is gone or turned off: the workspace stops.
+            let Ok(Some(user)) = account(state, owner).await else {
+                continue;
+            };
+            let Some(limits) = self.limits_of(state, user.role).await else {
+                continue;
+            };
+            match self.client.resize(owner, limits).await {
+                Ok(true) => applied.now += 1,
+                Ok(false) => applied.later += 1,
+                Err(error) => {
+                    applied.failed += 1;
+                    let program = self.program.name;
+                    tracing::warn!(user = owner, program, %error, "could not change a workspace's limits");
+                }
+            }
+        }
+        Some(applied)
     }
 
     pub async fn stop(&self, owner: i64) -> Result<(), Refused> {
@@ -162,6 +207,16 @@ impl Workspaces {
         self.forget(owner);
         Ok(())
     }
+}
+
+/// What [`Workspaces::apply_limits`] did with the running workspaces.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Applied {
+    /// They use the new limits.
+    pub now: usize,
+    /// They keep the memory they have until they start again (it got less).
+    pub later: usize,
+    pub failed: usize,
 }
 
 /// The shared folders an account may use now, as File Station gives them:
@@ -248,11 +303,21 @@ fn spawn_reaper(state: AppState, workspaces: Arc<Workspaces>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(REAP_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut limits_applied = false;
         loop {
             ticker.tick().await;
             let Ok(listed) = workspaces.client().list().await else {
                 continue;
             };
+            // Workspaces outlive RAST: after an update they get the limits
+            // this version gives them. The worker restarts a moment after
+            // RAST, so the first try may still meet the old one.
+            if !limits_applied {
+                limits_applied = workspaces
+                    .apply_limits(&state)
+                    .await
+                    .is_some_and(|applied| applied.failed == 0);
+            }
             for workspace in listed {
                 let owner = workspace.owner;
                 let why = reason_to_stop(&state, &workspaces, &workspace).await;
@@ -398,7 +463,7 @@ mod tests {
         let workspaces = Workspaces::new(&CODE, std::path::Path::new("/nonexistent/worker.sock"));
         let refused = workspaces
             .client()
-            .start(1, "alice", "4.96.4", false, Vec::new())
+            .start(1, "alice", "4.96.4", false, Vec::new(), None)
             .await
             .unwrap_err();
         assert_eq!(refused.code, "off");
