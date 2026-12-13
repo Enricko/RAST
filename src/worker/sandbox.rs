@@ -30,9 +30,10 @@ use super::{
 };
 use crate::{
     config::Config,
+    resources::{Host, Limits},
     sandbox::{
-        image_ref, socket_path, valid_name, BUILD_TIMEOUT, CONTAINER_PREFIX, CPUS, DOCKERFILE,
-        IDLE_REMOVE, IMAGE_REPO, LABEL, LABEL_SPEC, LABEL_USER, LIMITS, MEMORY_MB, PIDS, TMP_MB,
+        image_ref, socket_path, valid_name, BUILD_TIMEOUT, CONTAINER_PREFIX, DOCKERFILE,
+        IDLE_REMOVE, IMAGE_REPO, LABEL, LABEL_SPEC, LABEL_USER, LIMITS,
     },
     terminal::helper::{self, Helper, Launcher, Refusal},
 };
@@ -61,6 +62,10 @@ pub(super) struct SandboxLauncher {
     builds: Arc<Builds>,
     /// One container start at a time.
     starting: tokio::sync::Mutex<()>,
+    /// Memory and cores each account's shells should have
+    /// ([`Launcher::set_limits`]), and what its container has.
+    limits: Mutex<HashMap<i64, Limits>>,
+    applied: Mutex<HashMap<i64, Limits>>,
 }
 
 /// A home folder that may go into a container.
@@ -86,6 +91,8 @@ impl SandboxLauncher {
             image: image_ref(),
             builds: Arc::new(Builds::default()),
             starting: tokio::sync::Mutex::new(()),
+            limits: Mutex::new(HashMap::new()),
+            applied: Mutex::new(HashMap::new()),
         }
     }
 
@@ -272,7 +279,9 @@ impl SandboxLauncher {
             self.image.clone(),
             home.path.display().to_string(),
             format!("{}:{}:{}", home.name, home.uid, home.gid),
-            format!("{MEMORY_MB}/{CPUS}/{PIDS}/{TMP_MB}/tmp-exec"),
+            // Memory and cores change while it runs, so they are not part
+            // of it; no limit on processes or on /tmp's size.
+            "tmp-exec/no-pids".to_string(),
             identity.display().to_string(),
             format!("{runtimes:?}/{imported:?}"),
         ] {
@@ -295,7 +304,17 @@ impl SandboxLauncher {
                 QUICK,
             )
             .await;
+        let limits = self.wanted(owner);
         if matches!(&state, Ok(out) if out.success && out.stdout.trim() == format!("true {spec}")) {
+            if self.applied_to(owner) != Some(limits) {
+                // Chosen in Control Panel while it ran: its shells go on.
+                match self.resize(&name, "Terminal", limits, Host::read()).await {
+                    Ok(_) => self.set_applied(owner, Some(limits)),
+                    Err(refusal) => {
+                        tracing::warn!(user = owner, error = %refusal.message, "could not change a Terminal sandbox's limits")
+                    }
+                }
+            }
             return Ok(name);
         }
         // Missing, stopped, or made differently: start it afresh (the home
@@ -332,21 +351,15 @@ impl SandboxLauncher {
             "--tmpfs",
             // exec: tools build into /tmp and run from there (`go run`, pip
             // builds); the account can already run files from its home.
-            &format!("/tmp:rw,exec,nosuid,nodev,size={TMP_MB}m,mode=1777"),
+            // No size: a full /tmp breaks builds; it counts towards the
+            // container's memory when there is a limit.
+            "/tmp:rw,exec,nosuid,nodev,mode=1777",
             "--cap-drop",
             "ALL",
             "--security-opt",
             "no-new-privileges",
             "--network",
             "none",
-            "--memory",
-            &format!("{MEMORY_MB}m"),
-            "--memory-swap",
-            &format!("{MEMORY_MB}m"),
-            "--cpus",
-            CPUS,
-            "--pids-limit",
-            &PIDS.to_string(),
             "--init",
             "--restart",
             "no",
@@ -371,6 +384,7 @@ impl SandboxLauncher {
             run.push("--mount".into());
             run.push(spec);
         }
+        run.extend(limits.docker_args().into_iter().map(OsString::from));
         run.push(self.image.clone().into());
         let output = self.docker(run, START).await.map_err(|e| {
             Refusal::new("unavailable", format!("could not start your terminal: {e}"))
@@ -381,12 +395,32 @@ impl SandboxLauncher {
                 format!("could not start your terminal: {}", stderr_summary(&output)),
             ));
         }
-        tracing::info!(user = owner, container = %name, "started a Terminal sandbox");
+        self.set_applied(owner, Some(limits));
+        tracing::info!(user = owner, container = %name, limits = %limits.describe(), "started a Terminal sandbox");
         Ok(name)
+    }
+
+    fn wanted(&self, owner: i64) -> Limits {
+        let limits = self.limits.lock().unwrap_or_else(|p| p.into_inner());
+        limits.get(&owner).copied().unwrap_or(Limits::NONE)
+    }
+
+    fn applied_to(&self, owner: i64) -> Option<Limits> {
+        let applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
+        applied.get(&owner).copied()
+    }
+
+    fn set_applied(&self, owner: i64, limits: Option<Limits>) {
+        let mut applied = self.applied.lock().unwrap_or_else(|p| p.into_inner());
+        match limits {
+            Some(limits) => applied.insert(owner, limits),
+            None => applied.remove(&owner),
+        };
     }
 
     async fn remove(&self, owner: i64) {
         let name = format!("{CONTAINER_PREFIX}{owner}");
+        self.set_applied(owner, None);
         if let Ok(output) = self.docker(args(&["rm", "-f", &name]), QUICK).await {
             if output.success {
                 tracing::info!(user = owner, container = %name, "removed a Terminal sandbox");
@@ -455,6 +489,86 @@ impl SandboxLauncher {
         Ok((command, container))
     }
 
+    /// Give a running container other limits while its programs go on. Less
+    /// memory than it has is left for its next start: the kernel would end
+    /// programs at once where more is in use. Docker cannot take a limit
+    /// away from a running container, so no limit is all of the server's
+    /// memory and cores until it starts again without one.
+    pub(super) async fn resize(
+        &self,
+        container: &str,
+        what: &str,
+        limits: Limits,
+        host: Host,
+    ) -> Result<Value, Refusal> {
+        let failed = |why: String| {
+            Refusal::new(
+                "unavailable",
+                format!("could not change {what}'s limits: {why}"),
+            )
+        };
+        let format = "{{.State.Running}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}";
+        let seen = self
+            .docker(
+                args(&["container", "inspect", "--format", format, container]),
+                QUICK,
+            )
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let mut parts = seen.stdout.split_whitespace();
+        if !seen.success || parts.next() != Some("true") {
+            return Ok(json!({"running": false, "memory": "now"}));
+        }
+        let mut number = || parts.next().and_then(|text| text.parse::<u64>().ok());
+        let (Some(memory), Some(cpus)) = (number(), number()) else {
+            return Err(failed("Docker's answer cannot be read".into()));
+        };
+        let mut update = args(&["update"]);
+        // 0: Docker has no limit on it, which is more than any.
+        let less = match limits.memory_mb {
+            Some(mb) => {
+                let wanted = mb * 1024 * 1024;
+                let less = memory == 0 || wanted < memory;
+                if !less && wanted != memory {
+                    let size = format!("{mb}m");
+                    update.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+                less
+            }
+            None => {
+                let wanted = host.memory_mb * 1024 * 1024;
+                if memory != 0 && memory < wanted {
+                    // Memory and swap together: with cgroup v1 the kernel
+                    // refuses more memory than the swap limit allows.
+                    let size = format!("{}m", host.memory_mb);
+                    update.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+                false
+            }
+        };
+        let wanted_cpus = limits.cpus.unwrap_or(host.cpus.max(1));
+        // 0: no limit on cores, which no limit already is.
+        let unlimited = limits.cpus.is_none() && cpus == 0;
+        if !unlimited && cpus != u64::from(wanted_cpus) * 1_000_000_000 {
+            update.extend(args(&["--cpus", &wanted_cpus.to_string()]));
+        }
+        if update.len() > 1 {
+            update.push(container.into());
+            let output = self
+                .docker(update, QUICK)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            if !output.success {
+                return Err(failed(stderr_summary(&output)));
+            }
+            tracing::info!(%container, limits = %limits.describe(), memory_later = less, "changed a container's limits");
+        }
+        Ok(json!({
+            "running": true,
+            "memory": if less { "next-start" } else { "now" },
+        }))
+    }
+
     /// Accounts that have a sandbox container (running or not).
     async fn containers(&self) -> Vec<i64> {
         let filter = format!("label={LABEL}=1");
@@ -484,10 +598,13 @@ impl Launcher for SandboxLauncher {
             "user": "sandbox",
             "image": image,
             "imageError": error,
-            "memoryMb": MEMORY_MB,
-            "cpus": CPUS,
             "network": false,
         })
+    }
+
+    async fn set_limits(&self, owner: i64, limits: Limits) {
+        let mut wanted = self.limits.lock().unwrap_or_else(|p| p.into_inner());
+        wanted.insert(owner, limits);
     }
 
     async fn prepare(&self, _owner: i64, owner_name: &str) -> Result<Value, Refusal> {

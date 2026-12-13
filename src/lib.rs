@@ -28,6 +28,7 @@ pub mod notifications;
 pub mod packages;
 pub mod pty;
 pub mod realtime;
+pub mod resources;
 pub mod sandbox;
 pub mod secrets;
 pub mod security;

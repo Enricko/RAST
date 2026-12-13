@@ -430,6 +430,8 @@ pub struct BrowserUnit<'a> {
     pub storage_dir: &'a Path,
     /// RAST's own program, `<it> session browser`.
     pub rast: &'a Path,
+    /// What administrators chose for the app ([`crate::resources`]).
+    pub limits: crate::resources::Limits,
 }
 
 fn shown(path: &Path) -> String {
@@ -472,7 +474,7 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
         fonts.push(' ');
     }
     fonts.push_str("-/var/cache/fontconfig");
-    let properties = vec![
+    let mut properties = vec![
         format!("Description=RAST browser session {session}"),
         format!("BindsTo={}", unit_name(session, Role::Net)),
         format!("After={}", unit_name(session, Role::Net)),
@@ -546,9 +548,6 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
         inaccessible(unit.data_dir, unit.storage_dir, BROWSER_INACCESSIBLE),
         "UMask=0027".into(),
         "LimitCORE=0".into(),
-        "MemoryHigh=1536M".into(),
-        "MemoryMax=2G".into(),
-        "TasksMax=1024".into(),
         "CPUWeight=50".into(),
         format!(
             "Environment=HOME={}/home LANG=C.UTF-8 TZ={} XDG_RUNTIME_DIR=/run/session/private",
@@ -558,6 +557,9 @@ pub fn browser_unit_argv(unit: &BrowserUnit<'_>) -> Vec<String> {
         "StandardOutput=null".into(),
         "StandardError=journal".into(),
     ];
+    // Memory and cores as administrators chose them (Control Panel → Apps),
+    // none by default, like a program on a desktop computer.
+    properties.extend(crate::resources::systemd_properties(unit.limits));
     let mut argv = with_properties(run_head(session, Role::Browser), properties);
     argv.push("--".into());
     argv.push(shown(unit.rast));
@@ -593,6 +595,8 @@ pub struct StreamUnit<'a> {
     pub plugin_dir: Option<&'a str>,
     pub data_dir: &'a Path,
     pub storage_dir: &'a Path,
+    /// What administrators chose for the app ([`crate::resources`]).
+    pub limits: crate::resources::Limits,
 }
 
 /// The stream unit of §18.7: the package's own stream program, in the host's
@@ -674,17 +678,7 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
         properties.push(format!("BindReadOnlyPaths={dir}"));
     }
     properties.push(inaccessible(unit.data_dir, unit.storage_dir, ""));
-    properties.extend(
-        [
-            "UMask=0007",
-            "LimitCORE=0",
-            "MemoryHigh=1536M",
-            "MemoryMax=2G",
-            "TasksMax=512",
-            "CPUWeight=100",
-        ]
-        .map(String::from),
-    );
+    properties.extend(["UMask=0007", "LimitCORE=0", "CPUWeight=100"].map(String::from));
     let mut gst = String::from("Environment=");
     if let Some(dir) = unit.plugin_dir {
         gst.push_str(&format!("GST_PLUGIN_SYSTEM_PATH_1_0={dir} "));
@@ -698,6 +692,7 @@ pub fn stream_unit_argv(unit: &StreamUnit<'_>) -> Vec<String> {
     properties.push("StandardError=journal".into());
     // Its lines carry this name, not `env`'s.
     properties.push("SyslogIdentifier=rast-session-stream".into());
+    properties.extend(crate::resources::systemd_properties(unit.limits));
     let mut argv = with_properties(run_head(session, Role::Stream), properties);
     argv.push("--".into());
     argv.push(unit.env.to_string());
@@ -1114,6 +1109,7 @@ struct StartArgs<'a> {
     timezone: &'a str,
     stream: &'a super::Executable,
     encoder: &'a SessionEncoder,
+    limits: crate::resources::Limits,
 }
 
 /// The devices of the lease, found in the helper's own read.
@@ -1294,6 +1290,7 @@ impl Sessions {
                 timezone,
                 stream,
                 encoder,
+                limits,
             } => self.start(&StartArgs {
                 app: app.as_str(),
                 package: &package,
@@ -1309,6 +1306,7 @@ impl Sessions {
                 timezone: timezone.as_str(),
                 stream: &stream,
                 encoder: &encoder,
+                limits,
             }),
             SessionAction::Stop { app, session } => self.stop(app.as_str(), session.as_str()),
             SessionAction::Status {} => self.status(),
@@ -2168,6 +2166,7 @@ impl Sessions {
                 data_dir: &self.settings.data_dir,
                 storage_dir: &self.settings.storage_dir,
                 rast: &rast,
+                limits: a.limits,
             }),
             Role::Browser,
             clock,
@@ -2204,6 +2203,7 @@ impl Sessions {
                 plugin_dir: leased.plugin_dir.as_deref(),
                 data_dir: &self.settings.data_dir,
                 storage_dir: &self.settings.storage_dir,
+                limits: a.limits,
             }),
             Role::Stream,
             clock,
@@ -4415,6 +4415,7 @@ pub(crate) mod tests {
                 api: p.api,
                 element: p.element,
             },
+            limits: crate::resources::Limits::NONE,
         }
     }
 
@@ -4670,6 +4671,7 @@ pub(crate) mod tests {
             data_dir: Path::new("/var/lib/rast"),
             storage_dir: Path::new("/srv/rast"),
             rast: Path::new("/usr/local/bin/rast"),
+            limits: crate::resources::Limits::NONE,
         });
         let expected = props(
             &[
@@ -4726,13 +4728,11 @@ pub(crate) mod tests {
                 "InaccessiblePaths=-/var/lib/rast -/srv/rast -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard -/boot -/etc/systemd -/etc/cron.d -/etc/crontab -/etc/sudoers.d -/etc/ssl/private -/usr/bin/xdg-open -/usr/bin/sudo -/usr/bin/pkexec",
                 "UMask=0027",
                 "LimitCORE=0",
-                "MemoryHigh=1536M",
-                "MemoryMax=2G",
-                "TasksMax=1024",
                 "CPUWeight=50",
                 "Environment=HOME=/run/session/profile/home LANG=C.UTF-8 TZ=Europe/Berlin XDG_RUNTIME_DIR=/run/session/private",
                 "StandardOutput=null",
                 "StandardError=journal",
+                "TasksMax=infinity",
             ],
             &["--", "/usr/local/bin/rast", "session", "browser"],
         );
@@ -4758,6 +4758,7 @@ pub(crate) mod tests {
                 data_dir: Path::new("/var/lib/rast"),
                 storage_dir: Path::new("/srv/rast"),
                 rast: Path::new("/usr/local/bin/rast"),
+                limits: crate::resources::Limits::NONE,
             }
         });
         assert!(argv.contains(&"TemporaryFileSystem=/etc/chromium:ro".to_string()));
@@ -4765,6 +4766,45 @@ pub(crate) mod tests {
         assert!(argv
             .iter()
             .any(|a| a.ends_with(":/etc/chromium/policies/managed")));
+    }
+
+    #[test]
+    fn a_session_gets_the_limits_administrators_chose() {
+        let paths = sample_paths();
+        let browser = chrome_browser();
+        let limits = crate::resources::Limits {
+            memory_mb: Some(4096),
+            cpus: Some(2),
+        };
+        let argv = browser_unit_argv(&BrowserUnit {
+            app: "browser",
+            session: SESSION,
+            user: "rast-ses-browser-u7",
+            paths: &paths,
+            deny: "10.0.0.0/8",
+            browser: &browser,
+            timezone: "Europe/Berlin",
+            data_dir: Path::new("/var/lib/rast"),
+            storage_dir: Path::new("/srv/rast"),
+            rast: Path::new("/usr/local/bin/rast"),
+            limits,
+        });
+        for p in [
+            "MemoryHigh=3686M",
+            "MemoryMax=4096M",
+            "CPUQuota=200%",
+            "TasksMax=infinity",
+        ] {
+            assert!(argv.contains(&p.to_string()), "{p}");
+        }
+        let nodes: Vec<String> = Vec::new();
+        let argv = stream_unit_argv(&StreamUnit {
+            limits,
+            ..stream_unit(&paths, &nodes, None, None, "127.0.0.0/8")
+        });
+        assert!(argv.contains(&"MemoryMax=4096M".to_string()));
+        assert!(argv.contains(&"CPUQuota=200%".to_string()));
+        assert_systemd_run_takes(&argv);
     }
 
     fn stream_unit<'a>(
@@ -4789,6 +4829,7 @@ pub(crate) mod tests {
             plugin_dir: Some("/usr/lib/x86_64-linux-gnu/gstreamer-1.0"),
             data_dir: Path::new("/var/lib/rast"),
             storage_dir: Path::new("/srv/rast"),
+            limits: crate::resources::Limits::NONE,
         }
     }
 
@@ -4871,15 +4912,13 @@ pub(crate) mod tests {
                 "InaccessiblePaths=-/var/lib/rast -/srv/rast -/etc/rast -/etc/cloudflared -/etc/ssh -/etc/netplan -/etc/NetworkManager -/etc/wireguard",
                 "UMask=0007",
                 "LimitCORE=0",
-                "MemoryHigh=1536M",
-                "MemoryMax=2G",
-                "TasksMax=512",
                 "CPUWeight=100",
                 "Environment=GST_PLUGIN_SYSTEM_PATH_1_0=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_PLUGIN_PATH_1_0= GST_REGISTRY_1_0=/tmp/gst-registry.bin",
                 "Environment=LD_LIBRARY_PATH=/var/lib/rast/hardware/nvidia/595.112.07",
                 "StandardOutput=null",
                 "StandardError=journal",
                 "SyslogIdentifier=rast-session-stream",
+                "TasksMax=infinity",
             ],
             &[
                 "--",
@@ -5133,6 +5172,7 @@ pub(crate) mod tests {
             data_dir: &fx.dir.path().join("data"),
             storage_dir: &storage,
             rast: Path::new("/usr/local/bin/rast"),
+            limits: crate::resources::Limits::NONE,
         });
         let _ = data_dir;
         assert!(log.iter().any(|l| *l == browser_argv.join(" ")));

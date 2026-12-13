@@ -434,8 +434,8 @@ they stop when it does. None restarts.
 | Unit | Runs | As | Limits |
 | --- | --- | --- | --- |
 | `rast-session-<id>-net` | pasta, the uplink | the slot's net user, with ambient `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`; pasta keeps `CAP_SYS_ADMIN` while it runs | `MemoryMax=256M`, `TasksMax=16`, `CPUWeight=50` |
-| `rast-session-<id>-browser` | RAST's own `rast session browser`: Xvfb, PulseAudio, Chrome, the DevTools relay | the account's browser user | `MemoryHigh=1536M`, `MemoryMax=2G`, `TasksMax=1024`, `CPUWeight=50` |
-| `rast-session-<id>-stream` | the package's stream program | a stream slot user | `MemoryHigh=1536M`, `MemoryMax=2G`, `TasksMax=512`, `CPUWeight=100` |
+| `rast-session-<id>-browser` | RAST's own `rast session browser`: Xvfb, PulseAudio, Chrome, the DevTools relay | the account's browser user | the account's App resources (`MemoryHigh` 90 % of `MemoryMax`, `CPUQuota`; none by default), `TasksMax=infinity`, `CPUWeight=50` |
+| `rast-session-<id>-stream` | the package's stream program | a stream slot user | the same App resources, `TasksMax=infinity`, `CPUWeight=100` |
 
 The browser unit joins the session's network namespace, without capabilities,
 with `NoNewPrivileges`, a read-only system, private `/tmp`, `/dev` and IPC,
@@ -581,8 +581,8 @@ Docker container**, and every shell it opens runs inside it.
 | Files | only the account's home folder, at `/home/<name>` (what it creates there shows up in File Station). No shared folders, nothing else of the server |
 | Tools | Ubuntu 24.04 with bash, git, curl, python3 (venv, pip), the C toolchain (gcc, make, pkg-config, libc headers), nano, vim, tmux, htop, jq, sqlite3, zip and more; App Center's runtimes (Python, Node.js, Go, PHP, Rust, Java, Clang, Flutter, …) read-only and first on `PATH` |
 | Network | **none.** A container on Docker's network could reach services on the server and on its private networks (LAN, VPN), so sandboxes have no network at all |
-| Privileges | runs as the account that owns the home folders (not root), no capabilities, `no-new-privileges`, read-only system files, `/tmp` in memory (512 MB; programs may run from it, as from the home folder) |
-| Limits | 1 GB memory, 2 CPUs, 512 processes per account; 4 shells per account, 16 on the server |
+| Privileges | runs as the account that owns the home folders (not root), no capabilities, `no-new-privileges`, read-only system files, `/tmp` in memory (programs may run from it, as from the home folder) |
+| Limits | memory and cores as chosen for other users in Control Panel → Settings → App resources (none by default; a change reaches a running sandbox with its next window), no limit on processes; 4 shells per account, 16 on the server |
 
 It needs Docker (`docker_enabled = true` and `rast-worker.service` running):
 the Docker worker builds the image, starts the containers and runs the shells

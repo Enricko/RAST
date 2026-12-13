@@ -902,6 +902,7 @@ impl Sessions {
                 api: encoder_api,
                 element: encoder_element,
             },
+            limits: crate::resources::for_account(&self.db, i64::from(account)).await,
         };
         let answer = match self.client().browser_session(action).await {
             Ok(answer) => answer,

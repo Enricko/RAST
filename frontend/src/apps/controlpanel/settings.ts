@@ -19,11 +19,11 @@ import { iconSvg } from "../../core/icons";
 import type { Settings } from "../../core/types";
 import { scrollToSection, type TabRenderContext } from "./common";
 import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
-import { renderVsCodeLimits } from "./vscode-limits";
+import { renderAppResources } from "./app-resources";
 
 const SETTINGS_TABS = [
   { id: "preferences", label: "Preferences" },
-  { id: "vscode", label: "VS Code" },
+  { id: "resources", label: "App resources" },
   { id: "configuration", label: "Server configuration" },
 ];
 
@@ -326,24 +326,24 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   ]);
 
   let disposed = false;
-  let vscode: Awaited<ReturnType<typeof renderVsCodeLimits>> | null = null;
+  let resources: Awaited<ReturnType<typeof renderAppResources>> | null = null;
   const showSection = (id: string): void => {
-    if (id !== "vscode") {
+    if (id !== "resources") {
       body.replaceChildren(id === "configuration" ? readOnlyCard : formCard);
       return;
     }
-    if (vscode) {
-      body.replaceChildren(vscode.el);
+    if (resources) {
+      body.replaceChildren(resources.el);
       return;
     }
     body.replaceChildren(h("p", { class: "muted" }, "Loading…"));
-    void renderVsCodeLimits(tab)
+    void renderAppResources(tab)
       .then((page) => {
-        vscode = page;
-        if (!disposed && current === "vscode") body.replaceChildren(page.el);
+        resources = page;
+        if (!disposed && current === "resources") body.replaceChildren(page.el);
       })
       .catch((error: unknown) => {
-        if (!disposed && current === "vscode") body.replaceChildren(banner({ kind: "error", message: apiErrorMessage(error) }));
+        if (!disposed && current === "resources") body.replaceChildren(banner({ kind: "error", message: apiErrorMessage(error) }));
       });
   };
 
@@ -355,8 +355,10 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     ctx.saveState({ tab: "settings", section: id });
     showSection(id);
   });
-  if (tab.section === "configuration" || tab.section === "vscode") {
-    current = tab.section;
+  // "vscode": its name while VS Code was the only app it held.
+  const section = tab.section === "vscode" ? "resources" : tab.section;
+  if (section === "configuration" || section === "resources") {
+    current = section;
     strip.set(current);
     showSection(current);
   }
@@ -366,7 +368,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   const unsubscribe = realtime.on<{ keys?: string[] }>("settings.changed", (data) => {
     if (saving) return;
     const keys = Array.isArray(data?.keys) ? data.keys : [];
-    if (keys.includes("vscodeLimits")) void vscode?.refresh().catch(() => undefined);
+    if (keys.includes("appResources")) void resources?.refresh().catch(() => undefined);
     const relevant = ["siteName", "loginMessage", "auditRetentionDays", "trashRetentionDays", "defaultQuotaBytes", "requireTwoFactor"];
     if (keys.length > 0 && !keys.some((key) => relevant.includes(key))) return;
     void (async () => {
@@ -382,7 +384,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   });
   const unsubscribeResync = realtime.onResync(() => {
     if (!isDirty()) void reloadFromServer();
-    void vscode?.refresh().catch(() => undefined);
+    void resources?.refresh().catch(() => undefined);
   });
   return () => {
     disposed = true;

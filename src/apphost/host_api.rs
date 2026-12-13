@@ -1120,6 +1120,7 @@ async fn sandbox_run(State(state): State<AppState>, Json(body): Json<RunBody>) -
     }
     let name = user.username.to_ascii_lowercase();
     match crate::sandbox::client(&state.config)
+        .with_limits(crate::resources::for_role(&state.db, user.role).await)
         .run_kept(user.id, &name, &body.command, secs, body.run_id.as_deref())
         .await
     {

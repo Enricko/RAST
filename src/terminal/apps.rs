@@ -1072,6 +1072,7 @@ impl Apps {
                 rust_log,
                 env,
                 sessions,
+                limits,
             } => self.start(&Start {
                 app: &app,
                 package: &package,
@@ -1083,6 +1084,7 @@ impl Apps {
                 rust_log: rust_log.as_ref(),
                 env: &env,
                 sessions,
+                limits,
             }),
             AppAction::Stop { app } => self.stop(app.as_str()),
             AppAction::Status {} => self.status(),
@@ -1399,9 +1401,6 @@ impl Apps {
             "RemoveIPC=yes".into(),
             "UMask=0007".into(),
             "LimitCORE=0".into(),
-            "MemoryHigh=768M".into(),
-            "MemoryMax=1G".into(),
-            "TasksMax=256".into(),
             "CPUWeight=100".into(),
             "StandardOutput=journal".into(),
             "StandardError=journal".into(),
@@ -1417,6 +1416,8 @@ impl Apps {
             // `-`: a missing folder is skipped; `start` makes it first.
             properties.push(format!("BindPaths=-{}", shown(&app_dir.join("sessions"))));
         }
+        // None by default, as a program on a desktop computer.
+        properties.extend(crate::resources::systemd_properties(start.limits));
         for property in properties {
             argv.push("-p".into());
             argv.push(property);
@@ -1698,6 +1699,8 @@ pub struct Start<'a> {
     pub env: &'a AppEnv,
     /// The app declares sessions: bind its `sessions/` folder.
     pub sessions: bool,
+    /// What administrators chose for it ([`crate::resources`]).
+    pub limits: crate::resources::Limits,
 }
 
 /// What [`Apps::unit_argv`] needs besides the request.
@@ -2466,6 +2469,7 @@ pub(crate) mod tests {
                 .unwrap(),
             ),
             sessions: false,
+            limits: crate::resources::Limits::NONE,
         }
     }
 
@@ -2548,9 +2552,6 @@ pub(crate) mod tests {
             "RemoveIPC=yes",
             "UMask=0007",
             "LimitCORE=0",
-            "MemoryHigh=768M",
-            "MemoryMax=1G",
-            "TasksMax=256",
             "CPUWeight=100",
             "StandardOutput=journal",
             "StandardError=journal",
@@ -2558,6 +2559,8 @@ pub(crate) mod tests {
             "LogExtraFields=RAST_APP=agent",
             "EnvironmentFile=/run/rast-apps/agent/env",
             "LoadCredential=rast-app-token:/run/rast-apps/agent/token",
+            // No limit until administrators choose one.
+            "TasksMax=infinity",
         ] {
             expected.push("-p".into());
             expected.push(property.into());
@@ -2590,6 +2593,31 @@ pub(crate) mod tests {
             "RAST_APP_TOKEN",
         ] {
             assert!(!joined.contains(secret), "{secret}");
+        }
+    }
+
+    #[test]
+    fn an_app_gets_the_limits_administrators_chose() {
+        let root = Root::new("limits");
+        let (apps, _host) = apps_in(&root);
+        let mut start = start_action("agent");
+        start.limits = crate::resources::Limits {
+            memory_mb: Some(2048),
+            cpus: Some(2),
+        };
+        let argv = apps.unit_argv(&UnitSpec {
+            start: &start,
+            user: "rast-app-agent",
+            version_dir: Path::new("/var/lib/rast/packages/runtimes/ai-agent/1.20.0"),
+            exe: Path::new("/var/lib/rast/packages/runtimes/ai-agent/1.20.0/bin/x"),
+        });
+        for property in [
+            "MemoryHigh=1843M",
+            "MemoryMax=2048M",
+            "CPUQuota=200%",
+            "TasksMax=infinity",
+        ] {
+            assert!(argv.iter().any(|a| a == property), "{property}: {argv:?}");
         }
     }
 
@@ -2797,6 +2825,7 @@ pub(crate) mod tests {
             rust_log: s.rust_log.cloned(),
             env: s.env.clone(),
             sessions: s.sessions,
+            limits: s.limits,
         };
         // Not prepared: refused before anything runs.
         let error = apps.serve(to_action(&start)).unwrap_err();
@@ -3365,6 +3394,7 @@ while True:
             )]))
             .unwrap(),
             sessions: false,
+            limits: crate::resources::Limits::NONE,
         };
         let started = apps.serve(action(&token)).unwrap();
         assert_eq!(started["unit"], "rast-app-hwtest.service");
@@ -3487,7 +3517,7 @@ while True:
             "--property=Environment,ExecStart,EnvironmentFiles,LoadCredential,User,BindsTo,Restart,MemoryMax",
         ]);
         assert!(
-            shown.contains("User=rast-app-hwtest") && shown.contains("MemoryMax=1073741824"),
+            shown.contains("User=rast-app-hwtest") && shown.contains("MemoryMax=infinity"),
             "{shown}"
         );
         for secret in [&token[..], "client-secret-value"] {

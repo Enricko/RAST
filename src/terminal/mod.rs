@@ -109,6 +109,11 @@ pub enum Request {
         user_name: String,
         cols: u16,
         rows: u16,
+        /// Memory and cores for the account's sandbox, as administrators
+        /// chose them for Terminal (Control Panel → Apps); absent means no
+        /// limit. Sandboxes only: the root helper's shells have none.
+        #[serde(default, skip_serializing_if = "crate::resources::Limits::is_none")]
+        limits: crate::resources::Limits,
     },
     /// Attach to one of the account's shells (its recent output first).
     Attach {
@@ -151,6 +156,11 @@ pub enum Request {
         /// command's text, which `ps` shows everyone. Host shells only.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// Memory and cores for the account's sandbox, as administrators
+        /// chose them for Terminal (Control Panel → Apps); absent means no
+        /// limit. Sandboxes only: the root helper's shells have none.
+        #[serde(default, skip_serializing_if = "crate::resources::Limits::is_none")]
+        limits: crate::resources::Limits,
     },
     /// The answer of the account's command started with `runId`, once it
     /// ended (waiting up to `waitSecs`): `{state: "done", …RunOutput}`, or
@@ -656,6 +666,10 @@ pub enum AppAction {
         /// (`docs/BROWSER-DESIGN.md` §18.5). Absent means no.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sessions: bool,
+        /// Memory and cores administrators chose for the app (Control Panel
+        /// → Apps); absent means no limit.
+        #[serde(default, skip_serializing_if = "crate::resources::Limits::is_none")]
+        limits: crate::resources::Limits,
     },
     /// Stop the app's unit and remove its secret files: `{was}`.
     Stop { app: AppId },
@@ -914,6 +928,11 @@ pub enum SessionAction {
         /// The stream program, relative to the package's version folder.
         stream: Executable,
         encoder: SessionEncoder,
+        /// Memory and cores administrators chose for the app (Control Panel
+        /// → Apps), for each of the browser and stream units; absent means
+        /// no limit.
+        #[serde(default, skip_serializing_if = "crate::resources::Limits::is_none")]
+        limits: crate::resources::Limits,
     },
     /// Stop a session's units, delete its network namespace and its two
     /// folders; the profile and the users stay: `{stopped}`.
@@ -1109,6 +1128,8 @@ pub struct TerminalClient {
     socket: PathBuf,
     /// How long `open` may take to answer (starting a sandbox container).
     open_timeout: Duration,
+    /// Sent with each shell and command ([`Request::Open`]).
+    limits: crate::resources::Limits,
 }
 
 impl Default for TerminalClient {
@@ -1122,12 +1143,19 @@ impl TerminalClient {
         Self {
             socket: socket.into(),
             open_timeout: RESPONSE_TIMEOUT,
+            limits: crate::resources::Limits::NONE,
         }
     }
 
     /// Wait up to `timeout` for `open` to answer.
     pub fn with_open_timeout(mut self, timeout: Duration) -> Self {
         self.open_timeout = timeout;
+        self
+    }
+
+    /// The memory and cores a sandbox gets ([`Request::Open`]).
+    pub fn with_limits(mut self, limits: crate::resources::Limits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -1447,6 +1475,7 @@ impl TerminalClient {
                 timeout_secs: timeout_secs.clamp(1, MAX_RUN_SECS),
                 run_id: run_id.map(str::to_string),
                 env: vars.clone(),
+                limits: self.limits,
             };
             match self.request(&ask).await {
                 Err(TerminalError::Refused { code, message })
@@ -1499,6 +1528,7 @@ impl TerminalClient {
             user_name: user_name.to_string(),
             cols,
             rows,
+            limits: self.limits,
         })
         .await
     }
@@ -1562,9 +1592,27 @@ mod tests {
                 user: 1,
                 user_name: "admin".into(),
                 cols: 80,
-                rows: 24
+                rows: 24,
+                limits: crate::resources::Limits::NONE,
             }
         );
+        // A sandbox's limits go with its shell; none is no field.
+        let limited = Request::Open {
+            user: 2,
+            user_name: "bob".into(),
+            cols: 80,
+            rows: 24,
+            limits: crate::resources::Limits {
+                memory_mb: Some(2048),
+                cpus: None,
+            },
+        };
+        let text = serde_json::to_string(&limited).unwrap();
+        assert!(
+            text.contains(r#""limits":{"memoryMb":2048,"cpus":null}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), limited);
         let kill: Request = serde_json::from_str(r#"{"op":"kill-user","user":7}"#).unwrap();
         assert_eq!(kill, Request::KillUser { user: 7 });
         let probe: Request =

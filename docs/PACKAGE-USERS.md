@@ -256,7 +256,7 @@ variables, then `-- <executable>`. A golden-argv test pins it.
 | `RestrictAddressFamilies` | `AF_UNIX AF_INET AF_INET6` | as `rast.service`, where both run today |
 | `SystemCallArchitectures`, `SystemCallFilter`, `SystemCallErrorNumber` | `native`, `@system-service`, `EPERM` | both are tokio Rust programs; a test proves they start |
 | `RemoveIPC`, `UMask`, `LimitCORE` | `yes`, `0007`, `0` | `0007` keeps a socket group-reachable (the group of `data/` files is the package's own) |
-| `MemoryHigh`, `MemoryMax`, `TasksMax`, `CPUWeight` | `768M`, `1G`, `256`, `100` | own limits; `rast.service`'s 1 G no longer covers packages. Operators tune with a drop-in in `/etc/systemd/system/rast-app-<id>.service.d/` |
+| `MemoryHigh`, `MemoryMax`, `CPUQuota`, `TasksMax`, `CPUWeight` | from Control Panel → Settings → App resources (the larger of the administrators' and other users' choice; none by default), `infinity`, `100` | own limits; `rast.service`'s 1 G does not cover packages. They apply when the app starts |
 | `StandardOutput`, `StandardError`, `SyslogIdentifier`, `LogExtraFields` | `journal`, `journal`, `rast-app-<id>`, `RAST_APP=<id>` | §4.8 |
 | `EnvironmentFile` | `/run/rast-apps/<id>/env` | secrets, §4.6 |
 | `LoadCredential` | `rast-app-token:/run/rast-apps/<id>/token` | §4.6 |

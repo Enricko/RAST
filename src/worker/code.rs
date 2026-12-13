@@ -422,80 +422,11 @@ impl CodeLauncher {
         }))
     }
 
-    /// Give a running container other limits while its programs go on. Less
-    /// memory than it has is left for its next start: the kernel would end
-    /// programs at once where more is in use. Docker cannot take a limit
-    /// away from a running container, so no limit is all of the server's
-    /// memory and cores until it starts again without one.
+    /// [`SandboxLauncher::resize`] for this program's container.
     async fn resize(&self, container: &str, limits: Limits, host: Host) -> Result<Value, Refusal> {
-        let failed = |what: String| {
-            Refusal::new(
-                "unavailable",
-                format!("could not change {}'s limits: {what}", self.program.name),
-            )
-        };
-        let format = "{{.State.Running}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}";
-        let seen = self
-            .sandbox
-            .docker(
-                args(&["container", "inspect", "--format", format, container]),
-                QUICK,
-            )
+        self.sandbox
+            .resize(container, self.program.name, limits, host)
             .await
-            .map_err(|e| failed(e.to_string()))?;
-        let mut parts = seen.stdout.split_whitespace();
-        if !seen.success || parts.next() != Some("true") {
-            return Ok(json!({"running": false, "memory": "now"}));
-        }
-        let mut number = || parts.next().and_then(|text| text.parse::<u64>().ok());
-        let (Some(memory), Some(cpus)) = (number(), number()) else {
-            return Err(failed("Docker's answer cannot be read".into()));
-        };
-        let mut update = args(&["update"]);
-        // 0: Docker has no limit on it, which is more than any.
-        let less = match limits.memory_mb {
-            Some(mb) => {
-                let wanted = mb * 1024 * 1024;
-                let less = memory == 0 || wanted < memory;
-                if !less && wanted != memory {
-                    let size = format!("{mb}m");
-                    update.extend(args(&["--memory", &size, "--memory-swap", &size]));
-                }
-                less
-            }
-            None => {
-                let wanted = host.memory_mb * 1024 * 1024;
-                if memory != 0 && memory < wanted {
-                    // Memory and swap together: with cgroup v1 the kernel
-                    // refuses more memory than the swap limit allows.
-                    let size = format!("{}m", host.memory_mb);
-                    update.extend(args(&["--memory", &size, "--memory-swap", &size]));
-                }
-                false
-            }
-        };
-        let wanted_cpus = limits.cpus.unwrap_or(host.cpus.max(1));
-        // 0: no limit on cores, which no limit already is.
-        let unlimited = limits.cpus.is_none() && cpus == 0;
-        if !unlimited && cpus != u64::from(wanted_cpus) * 1_000_000_000 {
-            update.extend(args(&["--cpus", &wanted_cpus.to_string()]));
-        }
-        if update.len() > 1 {
-            update.push(container.into());
-            let output = self
-                .sandbox
-                .docker(update, QUICK)
-                .await
-                .map_err(|e| failed(e.to_string()))?;
-            if !output.success {
-                return Err(failed(stderr_summary(&output)));
-            }
-            tracing::info!(%container, limits = %limits.describe(), memory_later = less, "changed a workspace's limits");
-        }
-        Ok(json!({
-            "running": true,
-            "memory": if less { "next-start" } else { "now" },
-        }))
     }
 
     async fn stop(&self, owner: i64) {
@@ -1358,7 +1289,10 @@ mod tests {
             package: Path::new("/data/packages/runtimes/android-emulator/0.1.0"),
             runtimes: None,
             network: true,
-            limits: PHONE.limits,
+            limits: Limits {
+                memory_mb: Some(5120),
+                cpus: Some(6),
+            },
             shares: &[],
             image: "rast-shell:123",
         })
@@ -1372,19 +1306,16 @@ mod tests {
         assert_eq!(after("--device"), "/dev/kvm");
         assert_eq!(run.iter().filter(|a| *a == "--device").count(), 1);
         assert_eq!(after("--group-add"), "992");
+        // What administrators chose for it in Control Panel → Apps.
         assert_eq!(after("--memory"), "5120m");
         assert_eq!(after("--cpus"), "6");
         assert_eq!(after("--cap-drop"), "ALL");
         assert_eq!(after("--security-opt"), "no-new-privileges");
         assert_eq!(after("--user"), "993:980");
-        // A phone keeps its limits.
-        assert_eq!(after("--memory"), "5120m");
-        assert_eq!(after("--cpus"), "6");
-        assert_eq!(after("--pids-limit"), "2048");
-        assert_eq!(
-            after("--tmpfs"),
-            "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777"
-        );
+        // No limit on processes, nor a size for /tmp, as for VS Code.
+        assert!(!run.iter().any(|a| a == "--pids-limit"), "{run:?}");
+        assert_eq!(after("--tmpfs"), "/tmp:rw,exec,nosuid,nodev,mode=1777");
+        assert_eq!(PHONE.limits, Limits::NONE);
         assert!(run.contains(&"--read-only".to_string()));
         assert!(!run
             .iter()

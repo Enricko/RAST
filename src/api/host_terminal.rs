@@ -214,6 +214,7 @@ async fn sandbox_overview(state: &AppState, user: &AuthUser) -> AppResult<Json<V
         .list(user.id)
         .await
         .map_err(|e| helper_error(Mode::Sandbox, e))?;
+    let limits = crate::resources::for_role(&state.db, user.role).await;
     Ok(Json(json!({
         "available": true,
         "mode": "sandbox",
@@ -221,8 +222,9 @@ async fn sandbox_overview(state: &AppState, user: &AuthUser) -> AppResult<Json<V
         "image": status["image"],
         "imageError": status["imageError"],
         "limits": {
-            "memoryMb": status["memoryMb"],
-            "cpus": status["cpus"],
+            // `null`: no limit (App resources in Control Panel).
+            "memoryMb": limits.memory_mb,
+            "cpus": limits.cpus.map(|cpus| cpus.to_string()),
             "network": status["network"],
         },
         "max": status["perUser"],
@@ -352,7 +354,11 @@ async fn run(mut socket: WebSocket, state: AppState, user: AuthUser, mode: Mode)
             return;
         }
     }
-    let client = mode.client(&state);
+    let mut client = mode.client(&state);
+    if mode == Mode::Sandbox {
+        // Memory and cores as administrators chose them (App resources).
+        client = client.with_limits(crate::resources::for_role(&state.db, user.role).await);
+    }
     let opened = match session.as_deref() {
         Some(id) if !valid_session_id(id) => {
             refuse(&mut socket, "This terminal is no longer open.").await;

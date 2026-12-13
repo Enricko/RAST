@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { appliedMessage, limitsError, limitsText, toGb, typedLimits } from "../src/apps/controlpanel/vscode-limits";
+import { appliedMessage, limitsError, limitsText, toGb, typedLimits } from "../src/apps/controlpanel/app-resources";
 import { findPages } from "../src/apps/controlpanel/pages";
 
 const host = { memoryMb: 31424, cpus: 12 };
@@ -35,19 +35,19 @@ test("only what the server has can be typed", () => {
   }
 });
 
-test("saving says when running VS Codes get the limits", () => {
-  assert.match(appliedMessage({ now: 0, later: 0, failed: 0 }), /starts with these limits/);
+test("saving says when running apps get the limits", () => {
+  assert.match(appliedMessage({ now: 0, later: 0, failed: 0 }), /start with these limits/);
   assert.match(appliedMessage({ now: 1, later: 0, failed: 0 }), /now/);
-  assert.match(appliedMessage({ now: 1, later: 1, failed: 0 }), /next time VS Code starts/);
-  assert.match(appliedMessage({ now: 1, later: 0, failed: 1 }), /next time it starts/);
+  assert.match(appliedMessage({ now: 1, later: 1, failed: 0 }), /next time each app starts/);
+  assert.match(appliedMessage({ now: 1, later: 0, failed: 1 }), /next time they start/);
 });
 
 test("the search finds the page by what people look for", () => {
-  for (const query of ["ram", "vs code", "memory limit", "cores"]) {
+  for (const query of ["ram", "vs code", "android", "app resources", "memory limit", "cores"]) {
     assert.ok(
-      findPages(query, true).some((hit) => hit.tab === "settings" && hit.section === "vscode"),
+      findPages(query, true).some((hit) => hit.tab === "settings" && hit.section === "resources"),
       query,
     );
-    assert.ok(!findPages(query, false).some((hit) => hit.section === "vscode"), query);
+    assert.ok(!findPages(query, false).some((hit) => hit.section === "resources"), query);
   }
 });

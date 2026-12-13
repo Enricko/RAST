@@ -108,15 +108,19 @@ folder in the person's home, or a shared folder they may use).
 
 ## Memory and cores
 
-Control Panel → Settings → **VS Code** sets the most one person's VS Code may
-use, with everything that runs in it (terminals, builds, extensions): one
-choice for administrators, one for everyone else. Until someone chooses there
+Control Panel → Settings → **App resources** sets the most each of one
+person's apps may use: VS Code with everything that runs in it (terminals,
+builds, extensions), the Android phone, Terminal, and App Center apps with
+their browser sessions. It has one choice for administrators and one for
+everyone else; an App Center app's own server, which everyone uses, gets the
+larger of the two (no limit where either has none). Until someone chooses there
 is **no limit**, as on a desktop computer: VS Code uses the server's memory and
 cores as it needs. **No memory limit** and **Use all cores** can be chosen
 again at any time; otherwise from 1 GB and 1 core up to what the server has.
 
-- More memory and any change of cores apply to running VS Codes at once; what
-  runs in them goes on.
+- More memory and any change of cores apply to running VS Codes and Android
+  phones at once; what runs in them goes on. Terminal gets them with its next
+  window, other apps and browser sessions the next time they start.
 - Less memory applies the next time a VS Code starts: Linux would end programs
   in one that uses more than it may have.
 - No limit for a VS Code that runs gives it all of the server's memory and
