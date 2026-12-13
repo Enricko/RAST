@@ -174,11 +174,9 @@ export function applyAttrs(el: HTMLElement, attrs: ElementAttrs): void {
 export function appendChildren(el: HTMLElement, children: Child[]): void {
   for (const child of children) {
     if (child === null || child === undefined || child === false) continue;
-    if (typeof child === "string" || typeof child === "number") {
-      el.appendChild(document.createTextNode(String(child)));
-    } else {
-      el.appendChild(child);
-    }
+    // Anything that is not already a DOM node becomes a text node, so data
+    // can never be parsed as markup here.
+    el.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
   }
 }
 
