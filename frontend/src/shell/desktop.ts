@@ -29,7 +29,8 @@ import { NotificationService } from "../core/notifications";
 import { confirmDialog, contextMenu, dialogOpen, errorMessage, type ContextMenuEntry } from "../core/ui";
 import { getRealtime } from "../core/realtime";
 import { runningEntryScript, servesNewVersion } from "./new-version";
-import { WindowManager, type WindowInfo, type WindowPlacement } from "../core/wm";
+import { WindowManager, type SnapPlace, type WindowInfo, type WindowPlacement } from "../core/wm";
+import { sameRect } from "../core/snap";
 import { setFavicon } from "./brand";
 import { forcePasswordChange, forceTwoFactorSetup, showAboutDialog, showShortcutsDialog } from "./dialogs";
 import {
@@ -404,6 +405,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // ------------------------------------------------------- desktop session
   function samePlace(a: WindowPlacement, b: WindowPlacement): boolean {
     if (a.state !== b.state || a.minimized !== b.minimized) return false;
+    if (!sameSnap(a.snap, b.snap)) return false;
     if (!a.rect || !b.rect) return a.rect === b.rect;
     return (
       Math.round(a.rect.x) === Math.round(b.rect.x) &&
@@ -411,6 +413,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       Math.round(a.rect.w) === Math.round(b.rect.w) &&
       Math.round(a.rect.h) === Math.round(b.rect.h)
     );
+  }
+
+  function sameSnap(a: SnapPlace | null | undefined, b: SnapPlace | null | undefined): boolean {
+    if (!a || !b) return !a === !b;
+    return sameRect(a, b) && (a.group ?? null) === (b.group ?? null);
   }
 
   function rememberPlace(id: string, saved: WindowPlacement): void {
@@ -447,6 +454,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       state: placement.state,
       minimized: placement.minimized,
     };
+    if (placement.state === "snapped" && placement.snap) {
+      const { x, y, w, h: height, group } = placement.snap;
+      entry.snap = group ? { x, y, w, h: height, group } : { x, y, w, h: height };
+    }
     const params = windowParams.get(id);
     if (params !== undefined) entry.params = params;
     const view = windowViews.get(id)?.capture();

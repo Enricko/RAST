@@ -2,12 +2,40 @@
 //
 // Windows are positioned absolutely inside the desktop layer. On small screens
 // they fill the available space (the shell behaves like a mobile app switcher).
-// Dragging a titlebar near the top/left/right edge previews a snap zone; the
-// drop tiles the window or maximizes it.
+//
+// Snapping works like Windows (see core/snap.ts for the layouts):
+//   * drag a title bar to the left or right edge for a half, into a corner
+//     for a quarter, to the top to maximize; near the top middle a bar of
+//     layouts drops down and the slot under the pointer is where it goes;
+//   * hover (or focus) the maximize button for the same layouts;
+//   * after a window snaps, Snap Assist offers the other windows for the free
+//     slots; windows snapped together are a snap group that fills the screen:
+//     dragging the line between two of them resizes both, and a window that
+//     leaves (dragged away, maximized or closed) gives its place to its
+//     neighbours;
+//   * dragging a snapped or maximized window away brings back its old size.
+// The taskbar may sit on any edge: slots are shares of the window layer,
+// which is the desktop without the taskbar.
 
 import { displayFactor, onDisplayChange, stageSize } from "./display";
 import { h } from "./dom";
 import { appIconSvg, iconSvg } from "./icons";
+import {
+  edgeTarget,
+  fillGap,
+  fillsScreen,
+  layoutsFor,
+  moveEdge,
+  newGroupId,
+  otherSlots,
+  overlapArea,
+  sameRect,
+  slotPixels,
+  validSlot,
+  type SnapLayout,
+  type SnapRect,
+  type SnapTarget,
+} from "./snap";
 import { WINDOW_CLOSING } from "./ui";
 
 export interface WindowRect {
@@ -17,8 +45,13 @@ export interface WindowRect {
   h: number;
 }
 
-/** How a window is shown when it is not minimized. */
-export type WindowState = "normal" | "maximized" | "left" | "right";
+/** How a window is shown when it is not minimized ("left"/"right": older sessions' halves). */
+export type WindowState = "normal" | "maximized" | "left" | "right" | "snapped";
+
+/** A snapped window's slot (shares of the desktop) and its snap group. */
+export interface SnapPlace extends SnapRect {
+  group?: string | null;
+}
 
 /**
  * Where a window is, independent of the screen it is shown on: its position
@@ -29,6 +62,8 @@ export interface WindowPlacement {
   rect: WindowRect | null;
   state: WindowState;
   minimized: boolean;
+  /** The slot when `state` is "snapped". */
+  snap?: SnapPlace | null;
 }
 
 export interface WindowInfo {
@@ -39,6 +74,10 @@ export interface WindowInfo {
   minimized: boolean;
   maximized: boolean;
   tiled: "left" | "right" | null;
+  /** In a snap layout slot. */
+  snapped: boolean;
+  /** The snap group it shares the screen with. */
+  snapGroup: string | null;
   focused: boolean;
 }
 
@@ -76,8 +115,11 @@ interface WindowRecord {
   contentEl: HTMLElement;
   minimized: boolean;
   maximized: boolean;
-  tiled: "left" | "right" | null;
+  /** The slot it is snapped to, and its snap group. */
+  snap: { rect: SnapRect; group: string | null } | null;
+  /** Position and size before it was maximized or snapped (dragging it away brings them back). */
   prevRect: WindowRect | null;
+  maximizeButton: HTMLElement;
   /**
    * The placement on a desktop-sized screen while the window is shown full
    * screen on a phone (restored when the screen is large again, and saved
@@ -99,7 +141,12 @@ export interface WindowManagerOptions {
 const MOBILE_BREAKPOINT = 820;
 const DEFAULT_SIZE = { w: 940, h: 620 };
 const MIN_SIZE = { w: 360, h: 260 };
-const SNAP_THRESHOLD = 18;
+/** Hovering the maximize button this long opens its layout menu. */
+const FLYOUT_DELAY_MS = 450;
+/** The menu stays this long after the pointer leaves it. */
+const FLYOUT_HIDE_MS = 300;
+/** Width of a layout's thumbnail (menu and bar). */
+const THUMB_WIDTH = 84;
 
 let windowSeq = 0;
 
@@ -116,7 +163,14 @@ export class WindowManager {
   private resizeFrame: number | undefined;
   private cascade = 0;
   private snapPreview: HTMLElement | null = null;
-  private snapZone: "left" | "right" | "top" | null = null;
+  private snapTarget: SnapTarget | null = null;
+  /** The layout bar shown while a window is dragged near the top. */
+  private snapBar: HTMLElement | null = null;
+  /** The maximize button's layout menu. */
+  private flyout: { el: HTMLElement; id: string; hide: number | undefined } | null = null;
+  private flyoutTimer: number | undefined;
+  /** Snap Assist: the free slots of a group being filled. */
+  private assist: { el: HTMLElement; group: string; slots: SnapRect[]; cleanup: () => void } | null = null;
 
   constructor(host: HTMLElement, options: WindowManagerOptions = {}) {
     this.host = host;
@@ -177,6 +231,8 @@ export class WindowManager {
     iconEl.appendChild(appIconSvg(app.id, app.icon, 16));
     const titleEl = h("span", { class: "win-title" }, app.name);
     const toolsEl = h("div", { class: "win-tools", hidden: true });
+    const maximizeButton = this.controlButton("maximize", "Maximize", () => this.toggleMaximize(id));
+    maximizeButton.setAttribute("aria-haspopup", "menu");
     const titlebar = h(
       "header",
       { class: "win-titlebar" },
@@ -187,7 +243,7 @@ export class WindowManager {
         "div",
         { class: "win-controls" },
         this.controlButton("minimize", "Minimize", () => this.minimize(id)),
-        this.controlButton("maximize", "Maximize", () => this.toggleMaximize(id)),
+        maximizeButton,
         this.controlButton("close", "Close", () => this.close(id)),
       ),
     );
@@ -211,8 +267,9 @@ export class WindowManager {
       contentEl,
       minimized: false,
       maximized: false,
-      tiled: null,
+      snap: null,
       prevRect: null,
+      maximizeButton,
       desktopPlacement: null,
       defaultSize: app.defaultSize ?? DEFAULT_SIZE,
       resizeCallbacks: new Set(),
@@ -227,7 +284,11 @@ export class WindowManager {
       // Full screen here; a desktop-sized screen shows it as it was saved
       // (or in the default place, not at a phone's size).
       this.applyDefaultRect(record, size);
-      record.desktopPlacement = { rect: placement?.rect ?? null, state: placement?.state ?? "normal" };
+      record.desktopPlacement = {
+        rect: placement?.rect ?? null,
+        state: placement?.state ?? "normal",
+        snap: placement?.snap ? { ...placement.snap } : null,
+      };
     } else if (placement) {
       this.applyPlacement(record, placement, size);
     } else {
@@ -241,6 +302,7 @@ export class WindowManager {
     // Drag and resize.
     record.cleanup.push(this.attachDrag(record));
     record.cleanup.push(this.attachResize(record, app));
+    record.cleanup.push(this.attachLayoutMenu(record));
     titlebar.addEventListener("dblclick", (event) => {
       if ((event.target as HTMLElement).closest(".win-control, .win-tools")) return;
       this.toggleMaximize(id);
@@ -318,6 +380,9 @@ export class WindowManager {
     this.records.clear();
     this.snapPreview?.remove();
     this.snapPreview = null;
+    this.hideSnapBar();
+    this.hideFlyout(true);
+    this.closeAssist();
     window.removeEventListener("resize", this.resizeHandler);
     this.hostObserver?.disconnect();
     this.stopDisplayWatch();
@@ -467,29 +532,35 @@ export class WindowManager {
       this.minimize(id);
       return;
     }
+    this.hideFlyout(true);
     if (record.maximized) {
       record.maximized = false;
       record.el.classList.remove("is-maximized");
-      record.tiled = null;
-      record.el.classList.remove("is-tiled");
       if (record.prevRect) this.setRect(record, record.prevRect);
       record.prevRect = null;
     } else {
-      record.prevRect = this.rectOf(record);
-      record.maximized = true;
-      record.tiled = null;
-      record.el.classList.remove("is-tiled");
-      record.el.classList.add("is-maximized");
-      const bounds = this.bounds();
-      this.setRect(record, { x: 0, y: 0, w: bounds.w, h: bounds.h });
+      this.maximizeRecord(record);
     }
     record.resizeCallbacks.forEach((cb) => cb());
     this.emitChange();
   }
 
+  /** Fill the desktop (a snapped window leaves its slot and group first). */
+  private maximizeRecord(record: WindowRecord): void {
+    if (record.snap) this.unsnap(record);
+    else if (!record.maximized) record.prevRect = this.rectOf(record);
+    record.maximized = true;
+    record.el.classList.add("is-maximized");
+    const bounds = this.bounds();
+    this.setRect(record, { x: 0, y: 0, w: bounds.w, h: bounds.h });
+  }
+
   close(id: string): void {
     const record = this.records.get(id);
     if (!record) return;
+    // Its snap group closes the gap (the others grow over its slot).
+    if (record.snap) this.leaveGroup(record, true);
+    if (this.flyout?.id === id) this.hideFlyout(true);
     for (const cb of record.closeCallbacks) {
       try {
         cb();
@@ -505,6 +576,7 @@ export class WindowManager {
       }
     }
     this.records.delete(id);
+    if (this.assist) this.refreshAssist();
     // Dialogs opened over this window close with it.
     record.el.dispatchEvent(new CustomEvent(WINDOW_CLOSING));
     record.el.classList.add("closing");
@@ -538,7 +610,9 @@ export class WindowManager {
       icon: record.appIcon,
       minimized: record.minimized,
       maximized: record.maximized,
-      tiled: record.tiled,
+      tiled: this.halfOf(record),
+      snapped: record.snap !== null,
+      snapGroup: record.snap?.group ?? null,
       focused: this.focusedId === record.id,
     }));
   }
@@ -557,7 +631,9 @@ export class WindowManager {
     const base = record.el.classList.contains("is-mobile")
       ? (record.desktopPlacement ?? { rect: null, state: "normal" as WindowState })
       : this.desktopPlacementOf(record);
-    return { rect: base.rect ? { ...base.rect } : null, state: base.state, minimized: record.minimized };
+    const placement: WindowPlacement = { rect: base.rect ? { ...base.rect } : null, state: base.state, minimized: record.minimized };
+    if (base.state === "snapped" && base.snap) placement.snap = { ...base.snap };
+    return placement;
   }
 
   /** Move an open window to a placement (another page of the account moved it). */
@@ -565,7 +641,11 @@ export class WindowManager {
     const record = this.records.get(id);
     if (!record) return;
     if (record.el.classList.contains("is-mobile")) {
-      record.desktopPlacement = { rect: placement.rect ? { ...placement.rect } : null, state: placement.state };
+      record.desktopPlacement = {
+        rect: placement.rect ? { ...placement.rect } : null,
+        state: placement.state,
+        snap: placement.snap ? { ...placement.snap } : null,
+      };
     } else {
       this.applyPlacement(record, placement, record.defaultSize);
       this.layout(record);
@@ -606,7 +686,13 @@ export class WindowManager {
 
   private desktopPlacementOf(record: WindowRecord): Omit<WindowPlacement, "minimized"> {
     if (record.maximized) return { rect: record.prevRect ? { ...record.prevRect } : null, state: "maximized" };
-    if (record.tiled) return { rect: this.rectOf(record), state: record.tiled };
+    if (record.snap) {
+      return {
+        rect: record.prevRect ? { ...record.prevRect } : this.rectOf(record),
+        state: "snapped",
+        snap: { ...record.snap.rect, group: record.snap.group },
+      };
+    }
     return { rect: this.rectOf(record), state: "normal" };
   }
 
@@ -617,9 +703,9 @@ export class WindowManager {
     size: { w: number; h: number },
   ): void {
     record.maximized = false;
-    record.tiled = null;
+    record.snap = null;
     record.prevRect = null;
-    record.el.classList.remove("is-maximized", "is-tiled");
+    record.el.classList.remove("is-maximized", "is-tiled", "is-snapped");
     if (placement.rect) this.setRect(record, placement.rect);
     else this.applyDefaultRect(record, size);
     if (placement.state === "maximized") {
@@ -629,25 +715,27 @@ export class WindowManager {
       const bounds = this.bounds();
       this.setRect(record, { x: 0, y: 0, w: bounds.w, h: bounds.h });
     } else if (placement.state === "left" || placement.state === "right") {
-      record.tiled = placement.state;
-      record.el.classList.add("is-tiled");
-      this.setRect(record, this.tileRect(placement.state));
+      // Older sessions: a half without a group.
+      record.prevRect = this.rectOf(record);
+      record.snap = { rect: { x: placement.state === "left" ? 0 : 0.5, y: 0, w: 0.5, h: 1 }, group: null };
+      this.placeSnapped(record);
+    } else if (placement.state === "snapped" && validSlot(placement.snap)) {
+      const { x, y, w, h: height, group } = placement.snap;
+      record.prevRect = this.rectOf(record);
+      record.snap = { rect: { x, y, w, h: height }, group: typeof group === "string" && group ? group : null };
+      this.placeSnapped(record);
     }
-  }
-
-  private tileRect(side: "left" | "right"): WindowRect {
-    const bounds = this.bounds();
-    return {
-      x: side === "left" ? 0 : Math.round(bounds.w / 2),
-      y: 0,
-      w: Math.round(bounds.w / 2),
-      h: bounds.h,
-    };
   }
 
   /** Bring all windows back into the viewport after a viewport change. */
   layoutAll(): void {
     for (const record of this.records.values()) this.layout(record);
+    if (this.isMobile) {
+      this.closeAssist();
+      this.hideFlyout(true);
+    } else if (this.assist) {
+      this.renderAssist();
+    }
   }
 
   private layout(record: WindowRecord): void {
@@ -656,8 +744,8 @@ export class WindowManager {
         // Remember how it is shown on the desktop, then go full screen.
         record.desktopPlacement ??= this.desktopPlacementOf(record);
         record.maximized = true;
-        record.tiled = null;
-        record.el.classList.remove("is-tiled");
+        record.snap = null;
+        record.el.classList.remove("is-tiled", "is-snapped");
       }
       const bounds = this.bounds();
       record.el.classList.add("is-mobile", "is-maximized");
@@ -671,8 +759,8 @@ export class WindowManager {
       this.applyPlacement(record, placement, record.defaultSize);
       record.resizeCallbacks.forEach((cb) => cb());
     }
-    if (record.tiled) {
-      this.setRect(record, this.tileRect(record.tiled));
+    if (record.snap) {
+      this.placeSnapped(record);
       return;
     }
     if (record.maximized) {
@@ -733,7 +821,173 @@ export class WindowManager {
     record.el.style.height = `${Math.round(rect.h)}px`;
   }
 
+  /** A point on screen (client pixels) in the window layer's own pixels. */
+  private localPoint(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.host.getBoundingClientRect();
+    const f = displayFactor();
+    return { x: (clientX - rect.left) / f, y: (clientY - rect.top) / f };
+  }
+
+  /** A z-index above every window (overlays shown over the desktop). */
+  private overlayZ(): string {
+    return String(this.zCounter + 1000);
+  }
+
   // --------------------------------------------------------------- snapping
+
+  /** The old "left"/"right" halves, for listeners that still read `tiled`. */
+  private halfOf(record: WindowRecord): "left" | "right" | null {
+    if (!record.snap) return null;
+    if (sameRect(record.snap.rect, { x: 0, y: 0, w: 0.5, h: 1 })) return "left";
+    if (sameRect(record.snap.rect, { x: 0.5, y: 0, w: 0.5, h: 1 })) return "right";
+    return null;
+  }
+
+  private placeSnapped(record: WindowRecord): void {
+    if (!record.snap) return;
+    record.el.classList.add("is-snapped", "is-tiled");
+    record.el.classList.remove("is-maximized");
+    record.el.dataset.snap = slotName(record.snap.rect);
+    this.setRect(record, slotPixels(record.snap.rect, this.bounds()));
+  }
+
+  private groupRecords(group: string): WindowRecord[] {
+    return Array.from(this.records.values()).filter((record) => record.snap?.group === group);
+  }
+
+  /** Visible snapped windows other than `except`, topmost first. */
+  private snappedOthers(except: WindowRecord): WindowRecord[] {
+    return Array.from(this.records.values())
+      .filter((record) => record !== except && record.snap && !record.minimized)
+      .sort((a, b) => Number(b.el.style.zIndex || 0) - Number(a.el.style.zIndex || 0));
+  }
+
+  /**
+   * Snap a window into a slot. Windows that already fill the rest of the
+   * screen become its snap group; otherwise Snap Assist offers the other
+   * windows for the free slots of the layout (`assist: false` skips that).
+   * `group`: join this group (a pick in Snap Assist).
+   */
+  snapTo(
+    id: string,
+    rect: SnapRect,
+    options: { layout?: string | null; group?: string | null; assist?: boolean } = {},
+  ): void {
+    const record = this.records.get(id);
+    if (record) this.snapRecord(record, rect, options);
+  }
+
+  private snapRecord(
+    record: WindowRecord,
+    rect: SnapRect,
+    options: { layout?: string | null; group?: string | null; assist?: boolean } = {},
+  ): void {
+    if (this.isMobile || !validSlot(rect)) return;
+    const slot = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+    let group = options.group ?? null;
+    if (record.maximized) {
+      record.maximized = false;
+      record.el.classList.remove("is-maximized");
+    } else if (record.snap) {
+      if (record.snap.group && record.snap.group !== group) this.leaveGroup(record, !sameRect(record.snap.rect, slot));
+    } else {
+      record.prevRect = this.rectOf(record);
+    }
+    // Snapped windows under the new slot leave their groups; one in exactly
+    // this slot hands its place in its group over.
+    for (const other of this.snappedOthers(record)) {
+      if (!other.snap || overlapArea(other.snap.rect, slot) === 0) continue;
+      if (!group && other.snap.group && sameRect(other.snap.rect, slot)) group = other.snap.group;
+      const left = other.snap.group;
+      other.snap.group = null;
+      if (left && left !== group) this.tidyGroup(left);
+    }
+    record.snap = { rect: slot, group };
+    this.placeSnapped(record);
+    const assistSlots: SnapRect[] = [];
+    if (!group) {
+      const others = this.snappedOthers(record).filter((other) => other.snap && overlapArea(other.snap.rect, slot) === 0);
+      const fresh = newGroupId();
+      if (others.length > 0 && fillsScreen([slot, ...others.map((other) => (other.snap as { rect: SnapRect }).rect)])) {
+        // Together they fill the screen: one group.
+        for (const other of others) {
+          const old = other.snap?.group;
+          if (other.snap) other.snap.group = fresh;
+          if (old) this.tidyGroup(old);
+        }
+        record.snap.group = fresh;
+      } else {
+        record.snap.group = fresh;
+        for (const free of otherSlots(slot, options.layout ?? null)) {
+          const match = others.find((other) => other.snap && !other.snap.group && sameRect(other.snap.rect, free));
+          if (match?.snap) match.snap.group = fresh;
+          else if (!others.some((other) => other.snap && overlapArea(other.snap.rect, free) > 0)) assistSlots.push(free);
+        }
+      }
+      group = fresh;
+    }
+    record.resizeCallbacks.forEach((cb) => cb());
+    for (const member of this.groupRecords(group)) {
+      if (member !== record) member.resizeCallbacks.forEach((cb) => cb());
+    }
+    if (options.assist !== false && assistSlots.length > 0) this.openAssist(group, assistSlots);
+    else if (!options.group) this.tidyGroup(group);
+    this.emitChange();
+  }
+
+  /**
+   * Take a window out of its snap group; with `fill` its neighbours grow
+   * over its slot so the group still fills the screen.
+   */
+  private leaveGroup(record: WindowRecord, fill: boolean): void {
+    const group = record.snap?.group;
+    if (!record.snap || !group) return;
+    record.snap.group = null;
+    const members = this.groupRecords(group);
+    if (fill && members.length > 0) {
+      const filled = fillGap(
+        members.map((member) => ({ id: member.id, rect: (member.snap as { rect: SnapRect }).rect })),
+        record.snap.rect,
+      );
+      for (const next of filled) {
+        const member = this.records.get(next.id);
+        if (!member?.snap || sameRect(member.snap.rect, next.rect)) continue;
+        member.snap.rect = next.rect;
+        this.placeSnapped(member);
+        member.resizeCallbacks.forEach((cb) => cb());
+      }
+    }
+    this.tidyGroup(group);
+  }
+
+  /** A group of one is no group; a lone window that fills the screen is maximized. */
+  private tidyGroup(group: string): void {
+    if (this.assist?.group === group) return;
+    const members = this.groupRecords(group);
+    if (members.length !== 1) return;
+    const only = members[0] as WindowRecord;
+    if (!only.snap) return;
+    only.snap.group = null;
+    if (sameRect(only.snap.rect, { x: 0, y: 0, w: 1, h: 1 })) {
+      only.snap = null;
+      only.el.classList.remove("is-snapped", "is-tiled");
+      delete only.el.dataset.snap;
+      only.maximized = true;
+      only.el.classList.add("is-maximized");
+      const bounds = this.bounds();
+      this.setRect(only, { x: 0, y: 0, w: bounds.w, h: bounds.h });
+      only.resizeCallbacks.forEach((cb) => cb());
+    }
+  }
+
+  /** Back to a normal window (its group closes the gap). */
+  private unsnap(record: WindowRecord): void {
+    if (!record.snap) return;
+    this.leaveGroup(record, true);
+    record.snap = null;
+    record.el.classList.remove("is-snapped", "is-tiled");
+    delete record.el.dataset.snap;
+  }
 
   private ensureSnapPreview(): HTMLElement {
     if (!this.snapPreview) {
@@ -744,68 +998,346 @@ export class WindowManager {
     return this.snapPreview;
   }
 
-  private updateSnap(clientX: number, clientY: number): void {
-    const hostRect = this.host.getBoundingClientRect();
-    let zone: "left" | "right" | "top" | null = null;
-    if (clientY <= hostRect.top + SNAP_THRESHOLD) {
-      zone = "top";
-    } else if (clientX <= hostRect.left + SNAP_THRESHOLD) {
-      zone = "left";
-    } else if (clientX >= hostRect.right - SNAP_THRESHOLD) {
-      zone = "right";
-    }
-    this.snapZone = zone;
+  /** Show where a window would go (null hides the preview). */
+  private showPreview(target: SnapTarget | null, z?: string): void {
     const preview = this.ensureSnapPreview();
-    if (!zone) {
+    if (!target) {
       preview.hidden = true;
       return;
     }
     const bounds = this.bounds();
-    const rect: WindowRect =
-      zone === "top"
-        ? { x: 0, y: 0, w: bounds.w, h: bounds.h }
-        : { x: zone === "left" ? 0 : Math.round(bounds.w / 2), y: 0, w: Math.round(bounds.w / 2), h: bounds.h };
+    const rect = target.kind === "maximize" ? { x: 0, y: 0, w: bounds.w, h: bounds.h } : slotPixels(target.rect, bounds);
     preview.hidden = false;
-    preview.dataset.zone = zone;
+    preview.dataset.zone = target.kind === "maximize" ? "top" : slotName(target.rect);
+    if (z) preview.style.zIndex = z;
     preview.style.left = `${rect.x + 6}px`;
     preview.style.top = `${rect.y + 6}px`;
-    preview.style.width = `${Math.max(80, rect.w - 12)}px`;
-    preview.style.height = `${Math.max(80, rect.h - 12)}px`;
+    preview.style.width = `${Math.max(60, rect.w - 12)}px`;
+    preview.style.height = `${Math.max(60, rect.h - 12)}px`;
+  }
+
+  /** While dragging: the snap target under the pointer (layout bar first, then the edges). */
+  private updateSnap(clientX: number, clientY: number): void {
+    const point = this.localPoint(clientX, clientY);
+    const bounds = this.bounds();
+    const fromBar = this.updateSnapBar(point, bounds, clientX, clientY);
+    this.snapTarget = fromBar ?? edgeTarget(point.x, point.y, bounds.w, bounds.h);
+    this.showPreview(this.snapTarget);
   }
 
   private hideSnapPreview(): void {
-    this.snapZone = null;
+    this.snapTarget = null;
     if (this.snapPreview) this.snapPreview.hidden = true;
+    this.hideSnapBar();
   }
 
+  /** Snap (or maximize) the dropped window where the preview showed. */
   private applySnap(record: WindowRecord): void {
-    const zone = this.snapZone;
+    const target = this.snapTarget;
     this.hideSnapPreview();
-    if (!zone) return;
-    const bounds = this.bounds();
-    if (zone === "top") {
-      if (!record.maximized) {
-        record.prevRect = this.rectOf(record);
-        record.maximized = true;
-      }
-      record.tiled = null;
-      record.el.classList.remove("is-tiled");
-      record.el.classList.add("is-maximized");
-      this.setRect(record, { x: 0, y: 0, w: bounds.w, h: bounds.h });
-    } else {
-      record.maximized = false;
-      record.el.classList.remove("is-maximized");
-      record.tiled = zone;
-      record.el.classList.add("is-tiled");
-      record.prevRect = null;
-      this.setRect(record, {
-        x: zone === "left" ? 0 : Math.round(bounds.w / 2),
-        y: 0,
-        w: Math.round(bounds.w / 2),
-        h: bounds.h,
-      });
+    if (!target) return;
+    if (target.kind === "maximize") {
+      this.maximizeRecord(record);
+      record.resizeCallbacks.forEach((cb) => cb());
+      this.emitChange();
+      return;
     }
-    record.resizeCallbacks.forEach((cb) => cb());
+    this.snapRecord(record, target.rect, { layout: target.layout });
+  }
+
+  // ------------------------------------------------- layout bar (dragging)
+
+  /**
+   * The bar of layouts that drops down while a window is dragged near the
+   * top middle; returns the slot under the pointer, if any.
+   */
+  private updateSnapBar(
+    point: { x: number; y: number },
+    bounds: { w: number; h: number },
+    clientX: number,
+    clientY: number,
+  ): SnapTarget | null {
+    const reach = Math.max(180, Math.min(420, bounds.w * 0.22));
+    const near = point.y <= (this.snapBar ? 150 : 64) && Math.abs(point.x - bounds.w / 2) <= (this.snapBar ? reach + 60 : reach);
+    if (!near) {
+      this.hideSnapBar();
+      return null;
+    }
+    if (!this.snapBar) {
+      const bar = h("div", { class: "snap-bar", ariaHidden: true });
+      for (const layout of layoutsFor(bounds.w, bounds.h)) {
+        bar.appendChild(layoutThumb(layout, bounds, (slot, index) => {
+          const cell = h("div", { class: "snap-slot", dataset: { layout: layout.id, slot: String(index) } });
+          void slot;
+          return cell;
+        }));
+      }
+      bar.style.zIndex = this.overlayZ();
+      this.host.appendChild(bar);
+      bar.style.left = `${Math.round(bounds.w / 2 - bar.offsetWidth / 2)}px`;
+      this.snapBar = bar;
+      requestAnimationFrame(() => bar.classList.add("is-open"));
+    }
+    const bar = this.snapBar;
+    let hit: SnapTarget | null = null;
+    const under = document.elementFromPoint(clientX, clientY);
+    const cell = under instanceof Element ? under.closest<HTMLElement>(".snap-slot") : null;
+    for (const slotEl of bar.querySelectorAll<HTMLElement>(".snap-slot")) slotEl.classList.toggle("is-hot", slotEl === cell);
+    if (cell && bar.contains(cell)) {
+      const layout = layoutsFor(bounds.w, bounds.h).find((candidate) => candidate.id === cell.dataset.layout);
+      const slot = layout?.slots[Number(cell.dataset.slot)];
+      if (layout && slot) hit = { kind: "slot", rect: { ...slot }, layout: layout.id };
+    }
+    return hit;
+  }
+
+  private hideSnapBar(): void {
+    this.snapBar?.remove();
+    this.snapBar = null;
+  }
+
+  // ------------------------------------------- layout menu (maximize button)
+
+  private attachLayoutMenu(record: WindowRecord): () => void {
+    const button = record.maximizeButton;
+    const onEnter = (event: PointerEvent): void => {
+      if (event.pointerType === "touch" || this.isMobile) return;
+      if (this.flyout?.id === record.id) {
+        this.keepFlyout();
+        return;
+      }
+      window.clearTimeout(this.flyoutTimer);
+      this.flyoutTimer = window.setTimeout(() => this.showFlyout(record, false), FLYOUT_DELAY_MS);
+    };
+    const onLeave = (): void => {
+      window.clearTimeout(this.flyoutTimer);
+      if (this.flyout?.id === record.id) this.scheduleFlyoutHide();
+    };
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === "ArrowDown" || (event.altKey && event.key.toLowerCase() === "z")) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.showFlyout(record, true);
+      }
+    };
+    button.addEventListener("pointerenter", onEnter);
+    button.addEventListener("pointerleave", onLeave);
+    button.addEventListener("keydown", onKey);
+    return () => {
+      button.removeEventListener("pointerenter", onEnter);
+      button.removeEventListener("pointerleave", onLeave);
+      button.removeEventListener("keydown", onKey);
+    };
+  }
+
+  /** Open the layout menu of a window (the maximize button's; `focus`: from the keyboard). */
+  showLayouts(id: string, focus = true): void {
+    const record = this.records.get(id);
+    if (record) this.showFlyout(record, focus);
+  }
+
+  private showFlyout(record: WindowRecord, focus: boolean): void {
+    this.hideFlyout(true);
+    if (this.isMobile || record.minimized || !this.records.has(record.id)) return;
+    const bounds = this.bounds();
+    const el = h("div", { class: "snap-flyout", role: "menu", ariaLabel: "Snap layouts" });
+    const grid = h("div", { class: "snap-flyout-grid" });
+    const slots: HTMLButtonElement[] = [];
+    for (const layout of layoutsFor(bounds.w, bounds.h)) {
+      grid.appendChild(
+        layoutThumb(layout, bounds, (slot) => {
+          const button = h("button", {
+            class: "snap-slot",
+            type: "button",
+            role: "menuitem",
+            ariaLabel: `${layout.label}: ${slotName(slot)}`,
+            title: slotName(slot),
+            tabIndex: -1,
+          });
+          const preview = (): void => this.showPreview({ kind: "slot", rect: slot, layout: layout.id }, this.overlayZ());
+          button.addEventListener("pointerenter", preview);
+          button.addEventListener("focus", preview);
+          button.addEventListener("pointerleave", () => this.showPreview(null));
+          button.addEventListener("blur", () => this.showPreview(null));
+          button.addEventListener("click", (event) => {
+            event.stopPropagation();
+            this.hideFlyout(true);
+            this.snapRecord(record, slot, { layout: layout.id });
+            this.focus(record.id);
+          });
+          slots.push(button);
+          return button;
+        }),
+      );
+    }
+    el.append(h("div", { class: "snap-flyout-title" }, "Snap layouts"), grid);
+    el.style.zIndex = this.overlayZ();
+    el.addEventListener("pointerenter", () => this.keepFlyout());
+    el.addEventListener("pointerleave", () => this.scheduleFlyoutHide());
+    el.addEventListener("pointerdown", (event) => event.stopPropagation());
+    el.addEventListener("keydown", (event) => {
+      const index = slots.indexOf(document.activeElement as HTMLButtonElement);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.hideFlyout(true);
+        record.maximizeButton.focus();
+      } else if (["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+        slots[(index + step + slots.length) % slots.length]?.focus();
+      } else if (event.key === "Tab") {
+        this.hideFlyout(true);
+      }
+    });
+    this.host.appendChild(el);
+    // Under the maximize button, kept on the desktop.
+    const anchor = record.maximizeButton.getBoundingClientRect();
+    const corner = this.localPoint(anchor.right, anchor.bottom);
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    el.style.left = `${Math.round(Math.min(Math.max(8, corner.x - width + 16), bounds.w - width - 8))}px`;
+    el.style.top = `${Math.round(Math.min(Math.max(8, corner.y + 4), bounds.h - height - 8))}px`;
+    const onOutside = (event: PointerEvent): void => {
+      if (event.target instanceof Node && (el.contains(event.target) || record.maximizeButton.contains(event.target))) return;
+      this.hideFlyout(true);
+    };
+    document.addEventListener("pointerdown", onOutside, true);
+    this.flyout = { el, id: record.id, hide: undefined };
+    el.addEventListener("rast-flyout-close", () => document.removeEventListener("pointerdown", onOutside, true), { once: true });
+    if (focus) {
+      slots[0]?.setAttribute("tabindex", "0");
+      slots[0]?.focus();
+    }
+  }
+
+  private keepFlyout(): void {
+    if (!this.flyout) return;
+    window.clearTimeout(this.flyout.hide);
+    this.flyout.hide = undefined;
+  }
+
+  private scheduleFlyoutHide(): void {
+    if (!this.flyout) return;
+    window.clearTimeout(this.flyout.hide);
+    this.flyout.hide = window.setTimeout(() => this.hideFlyout(true), FLYOUT_HIDE_MS);
+  }
+
+  private hideFlyout(now: boolean): void {
+    window.clearTimeout(this.flyoutTimer);
+    const flyout = this.flyout;
+    if (!flyout) return;
+    if (!now) {
+      this.scheduleFlyoutHide();
+      return;
+    }
+    window.clearTimeout(flyout.hide);
+    this.flyout = null;
+    flyout.el.dispatchEvent(new CustomEvent("rast-flyout-close"));
+    flyout.el.remove();
+    this.showPreview(null);
+  }
+
+  // ------------------------------------------------------------ snap assist
+
+  private openAssist(group: string, slots: SnapRect[]): void {
+    this.closeAssist();
+    const el = h("div", { class: "snap-assist", role: "dialog", ariaLabel: "Snap Assist: choose a window for the free space" });
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeAssist();
+    };
+    el.addEventListener("pointerdown", (event) => {
+      if (event.target === el) this.closeAssist();
+    });
+    document.addEventListener("keydown", onKey, true);
+    this.assist = { el, group, slots: slots.map((slot) => ({ ...slot })), cleanup: () => document.removeEventListener("keydown", onKey, true) };
+    this.host.appendChild(el);
+    this.renderAssist();
+  }
+
+  /** Show the free slots and, in the first, the windows that can go there. */
+  private renderAssist(): void {
+    const assist = this.assist;
+    if (!assist) return;
+    const candidates = Array.from(this.records.values())
+      .filter((record) => record.snap?.group !== assist.group)
+      .sort((a, b) => Number(b.el.style.zIndex || 0) - Number(a.el.style.zIndex || 0));
+    if (this.isMobile || candidates.length === 0 || assist.slots.length === 0 || this.groupRecords(assist.group).length === 0) {
+      this.closeAssist();
+      return;
+    }
+    const bounds = this.bounds();
+    assist.el.style.zIndex = this.overlayZ();
+    assist.el.replaceChildren();
+    let first: HTMLButtonElement | null = null;
+    assist.slots.forEach((slot, index) => {
+      const px = slotPixels(slot, bounds);
+      const box = h("div", { class: index === 0 ? "snap-assist-slot is-active" : "snap-assist-slot" });
+      box.style.left = `${px.x + 6}px`;
+      box.style.top = `${px.y + 6}px`;
+      box.style.width = `${Math.max(60, px.w - 12)}px`;
+      box.style.height = `${Math.max(60, px.h - 12)}px`;
+      if (index === 0) {
+        const list = h("div", { class: "snap-assist-list", role: "list" });
+        for (const candidate of candidates) {
+          const icon = h("span", { class: "snap-assist-icon" });
+          icon.appendChild(appIconSvg(candidate.appId, candidate.appIcon, 22));
+          const item = h(
+            "button",
+            { class: "snap-assist-item", type: "button", role: "listitem", title: candidate.titleEl.textContent ?? "" },
+            icon,
+            h("span", { class: "snap-assist-name" }, candidate.titleEl.textContent ?? candidate.appId),
+          );
+          item.addEventListener("click", () => this.assistPick(candidate, slot));
+          first ??= item;
+          list.appendChild(item);
+        }
+        box.append(h("div", { class: "snap-assist-hint" }, "Choose a window for this space"), list);
+      } else {
+        box.setAttribute("role", "button");
+        box.setAttribute("aria-label", `Fill the ${slotName(slot)} space next`);
+        box.tabIndex = 0;
+        const activate = (): void => {
+          assist.slots = [slot, ...assist.slots.filter((other) => other !== slot)];
+          this.renderAssist();
+        };
+        box.addEventListener("click", activate);
+        box.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            activate();
+          }
+        });
+      }
+      assist.el.appendChild(box);
+    });
+    (first as HTMLButtonElement | null)?.focus({ preventScroll: true });
+  }
+
+  private assistPick(record: WindowRecord, slot: SnapRect): void {
+    const assist = this.assist;
+    if (!assist || !this.records.has(record.id)) return;
+    assist.slots = assist.slots.filter((other) => other !== slot);
+    if (record.minimized) this.restore(record.id);
+    this.snapRecord(record, slot, { group: assist.group, assist: false });
+    this.focus(record.id);
+    this.renderAssist();
+  }
+
+  private refreshAssist(): void {
+    if (this.assist) this.renderAssist();
+  }
+
+  private closeAssist(): void {
+    const assist = this.assist;
+    if (!assist) return;
+    this.assist = null;
+    assist.cleanup();
+    assist.el.remove();
+    this.tidyGroup(assist.group);
     this.emitChange();
   }
 
@@ -820,7 +1352,7 @@ export class WindowManager {
     let originY = 0;
 
     const onPointerDown = (event: PointerEvent) => {
-      if (this.isMobile || record.maximized) return;
+      if (this.isMobile) return;
       if ((event.target as HTMLElement).closest(".win-control, .win-tools")) return;
       if (event.button !== 0) return;
       dragging = true;
@@ -830,19 +1362,53 @@ export class WindowManager {
       const rect = this.rectOf(record);
       originX = rect.x;
       originY = rect.y;
-      record.tiled = null;
-      record.el.classList.remove("is-tiled");
       record.titlebar.setPointerCapture(event.pointerId);
-      record.el.classList.add("is-dragging");
       event.preventDefault();
-        };
+    };
+
+    /** A maximized or snapped window dragged away gets its old size back, under the pointer. */
+    const tearOff = (event: PointerEvent): void => {
+      const rect = this.rectOf(record);
+      const grab = this.localPoint(startX, startY);
+      const point = this.localPoint(event.clientX, event.clientY);
+      const ratio = rect.w > 0 ? Math.min(1, Math.max(0, (grab.x - rect.x) / rect.w)) : 0.5;
+      const restore = record.prevRect ?? { x: 0, y: 0, ...record.defaultSize };
+      if (record.maximized) {
+        record.maximized = false;
+        record.el.classList.remove("is-maximized");
+      } else {
+        this.unsnap(record);
+      }
+      record.prevRect = null;
+      const bounds = this.bounds();
+      const w = Math.min(restore.w, Math.max(MIN_SIZE.w, bounds.w - 16));
+      const h = Math.min(restore.h, Math.max(MIN_SIZE.h, bounds.h - 16));
+      const x = point.x - ratio * w;
+      const y = Math.max(0, point.y - (grab.y - rect.y));
+      this.setRect(record, { x, y, w, h });
+      originX = x;
+      originY = y;
+      startX = event.clientX;
+      startY = event.clientY;
+      record.resizeCallbacks.forEach((cb) => cb());
+      this.emitChange();
+    };
 
     const onPointerMove = (event: PointerEvent) => {
       if (!dragging) return;
       if (!moved && Math.abs(event.clientX - startX) + Math.abs(event.clientY - startY) < 4) return;
-      moved = true;
+      if (!moved) {
+        moved = true;
+        record.el.classList.add("is-dragging");
+        this.closeAssist();
+        this.hideFlyout(true);
+        // The preview shows over the other windows, under this one.
+        this.zCounter += 1;
+        this.ensureSnapPreview().style.zIndex = String(this.zCounter);
+        this.focus(record.id);
+        if (record.maximized || record.snap) tearOff(event);
+      }
       this.updateSnap(event.clientX, event.clientY);
-      if (this.snapZone) return;
       const bounds = this.bounds();
       const rect = this.rectOf(record);
       const maxX = bounds.w - 80;
@@ -861,8 +1427,10 @@ export class WindowManager {
       if (record.titlebar.hasPointerCapture(event.pointerId)) {
         record.titlebar.releasePointerCapture(event.pointerId);
       }
-      if (moved) {
+      if (moved && event.type === "pointerup") {
         this.applySnap(record);
+        this.emitChange();
+      } else if (moved) {
         this.emitChange();
       }
       this.hideSnapPreview();
@@ -875,6 +1443,7 @@ export class WindowManager {
         moved = false;
         this.hideSnapPreview();
         record.el.classList.remove("is-dragging");
+        this.emitChange();
       }
     };
 
@@ -897,6 +1466,8 @@ export class WindowManager {
     let startX = 0;
     let startY = 0;
     let origin: WindowRect | null = null;
+    /** Resizing a snap group member moves the line it shares with its neighbours. */
+    let divider: { id: string; rect: SnapRect }[] | null = null;
     const minW = app.minSize?.w ?? MIN_SIZE.w;
     const minH = app.minSize?.h ?? MIN_SIZE.h;
 
@@ -909,8 +1480,18 @@ export class WindowManager {
       startX = event.clientX;
       startY = event.clientY;
       origin = this.rectOf(record);
-      record.tiled = null;
-      record.el.classList.remove("is-tiled");
+      divider = null;
+      if (record.snap) {
+        const members = record.snap.group ? this.groupRecords(record.snap.group).filter((member) => !member.minimized) : [];
+        if (members.length > 1 && members.includes(record)) {
+          divider = members.map((member) => ({ id: member.id, rect: { ...(member.snap as { rect: SnapRect }).rect } }));
+        } else {
+          // A window snapped on its own becomes a normal window.
+          this.unsnap(record);
+          record.prevRect = null;
+        }
+      }
+      this.closeAssist();
       target.setPointerCapture(event.pointerId);
       record.el.classList.add("is-resizing");
       event.preventDefault();
@@ -921,6 +1502,25 @@ export class WindowManager {
       const f = displayFactor();
       const dx = (event.clientX - startX) / f;
       const dy = (event.clientY - startY) / f;
+      if (divider) {
+        const bounds = this.bounds();
+        let members = divider;
+        for (const side of ["n", "s", "e", "w"] as const) {
+          if (!active.includes(side)) continue;
+          const horizontal = side === "e" || side === "w";
+          const edge =
+            side === "e" ? origin.x + origin.w : side === "w" ? origin.x : side === "s" ? origin.y + origin.h : origin.y;
+          const to = (edge + (horizontal ? dx : dy)) / (horizontal ? bounds.w : bounds.h);
+          members = moveEdge(members, record.id, side, to, { w: minW / bounds.w, h: minH / bounds.h }) ?? members;
+        }
+        for (const next of members) {
+          const member = this.records.get(next.id);
+          if (!member?.snap) continue;
+          member.snap.rect = next.rect;
+          this.placeSnapped(member);
+        }
+        return;
+      }
       let { x, y, w, h } = origin;
       if (active.includes("e")) w = Math.max(minW, origin.w + dx);
       if (active.includes("s")) h = Math.max(minH, origin.h + dy);
@@ -941,6 +1541,13 @@ export class WindowManager {
       active = null;
       origin = null;
       record.el.classList.remove("is-resizing");
+      if (divider) {
+        for (const member of divider) {
+          const other = this.records.get(member.id);
+          if (other && other !== record) other.resizeCallbacks.forEach((cb) => cb());
+        }
+        divider = null;
+      }
       record.resizeCallbacks.forEach((cb) => cb());
       this.emitChange();
     };
@@ -960,4 +1567,37 @@ export class WindowManager {
   private emitChange(): void {
     this.options.onChange?.(this.list());
   }
+}
+
+/** A layout's thumbnail: its slots drawn at the desktop's proportions, made by `slotEl`. */
+function layoutThumb(
+  layout: SnapLayout,
+  bounds: { w: number; h: number },
+  slotEl: (slot: SnapRect, index: number) => HTMLElement,
+): HTMLElement {
+  const width = THUMB_WIDTH;
+  const height = Math.round(Math.min(THUMB_WIDTH, Math.max(40, (THUMB_WIDTH * bounds.h) / Math.max(1, bounds.w))));
+  const thumb = h("div", { class: "snap-layout", title: layout.label, dataset: { layout: layout.id } });
+  thumb.style.width = `${width}px`;
+  thumb.style.height = `${height}px`;
+  layout.slots.forEach((slot, index) => {
+    const el = slotEl(slot, index);
+    el.style.left = `calc(${(slot.x * 100).toFixed(3)}% + 2px)`;
+    el.style.top = `calc(${(slot.y * 100).toFixed(3)}% + 2px)`;
+    el.style.width = `calc(${(slot.w * 100).toFixed(3)}% - 4px)`;
+    el.style.height = `calc(${(slot.h * 100).toFixed(3)}% - 4px)`;
+    thumb.appendChild(el);
+  });
+  return thumb;
+}
+
+/** A slot in words ("left", "top right", "middle") for labels. */
+export function slotName(slot: SnapRect): string {
+  const cx = slot.x + slot.w / 2;
+  const cy = slot.y + slot.h / 2;
+  const across = slot.w > 0.99 ? "" : cx < 0.4 ? "left" : cx > 0.6 ? "right" : "middle";
+  const down = slot.h > 0.99 ? "" : cy < 0.4 ? "top" : cy > 0.6 ? "bottom" : "middle";
+  const words = [down, across].filter(Boolean);
+  if (words.length === 2 && words[0] === "middle" && words[1] === "middle") return "middle";
+  return words.join(" ") || "whole screen";
 }
