@@ -11,6 +11,16 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- The **Applications** window (the desktop's Applications icon) is laid out
+  like App Center: a wide search, a sidebar with **All apps**, **On the
+  taskbar**, **On the desktop** and the groups **Everyday**, **Developer
+  tools**, **System** and **More apps**, and the apps as cards with their
+  description or as large icons (the switch next to **Get more apps**). Each
+  app has a … button with Open, the desktop shortcut, the taskbar pin and
+  Show in App Center, and small marks show which apps are on the taskbar or
+  the desktop. When no app matches a search, **Search App Center** looks
+  there.
+
 - Control Panel → Settings → **VS Code** is now **App resources**: its
   memory and cores, for administrators and for everyone else, hold for every
   app. VS Code, the Android phone, Terminal sandboxes and App Center apps'

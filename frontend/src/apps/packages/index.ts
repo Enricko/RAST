@@ -297,11 +297,12 @@ class PackageCenterApp {
    * `{ view }` opens a page (home, apps, tools, server, installed, updates;
    * the older "all" is Home), `{ app }` an app's page (Applications, the
    * launcher), `{ package }` a package's page (a reopened window),
-   * `{ component }` a server component's page (RAST AI's "install it").
+   * `{ component }` a server component's page (RAST AI's "install it"),
+   * `{ query }` a search (Applications' "Search App Center").
    * A component's page is kept as the app `component:<id>`.
    */
   private applyParams(params: unknown): void {
-    const wanted = (params ?? {}) as { view?: unknown; app?: unknown; package?: unknown; component?: unknown };
+    const wanted = (params ?? {}) as { view?: unknown; app?: unknown; package?: unknown; component?: unknown; query?: unknown };
     if (typeof wanted.component === "string" && /^[a-z0-9-]+$/.test(wanted.component)) {
       wanted.app = `component:${wanted.component}`;
     }
@@ -318,6 +319,13 @@ class PackageCenterApp {
       this.detail = null;
     } else if (typeof wanted.package === "string" && wanted.package) {
       this.selectedId = wanted.package;
+      this.selectedApp = null;
+      this.detail = null;
+    }
+    // `{ query }`: search the store (Applications' "Search App Center").
+    if (typeof wanted.query === "string" && wanted.query.trim()) {
+      this.query = wanted.query.trim().slice(0, 100);
+      this.selectedId = null;
       this.selectedApp = null;
       this.detail = null;
     }
