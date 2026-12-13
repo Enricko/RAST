@@ -172,15 +172,14 @@ impl Workspaces {
         Some(settings.of(role))
     }
 
-    /// Give every running workspace the limits its account has now.
-    pub async fn apply_limits(&self, state: &AppState) -> Applied {
+    /// Give every running workspace the limits its account has now. `None`
+    /// when the worker does not say which run (no Docker, or restarting).
+    pub async fn apply_limits(&self, state: &AppState) -> Option<Applied> {
         let mut applied = Applied::default();
         if !self.program.adjustable {
-            return applied;
+            return Some(applied);
         }
-        let Ok(listed) = self.client.list().await else {
-            return applied;
-        };
+        let listed = self.client.list().await.ok()?;
         for workspace in listed.into_iter().filter(|listed| listed.running) {
             let owner = workspace.owner;
             // An account that is gone or turned off: the workspace stops.
@@ -200,7 +199,7 @@ impl Workspaces {
                 }
             }
         }
-        applied
+        Some(applied)
     }
 
     pub async fn stop(&self, owner: i64) -> Result<(), Refused> {
@@ -311,10 +310,13 @@ fn spawn_reaper(state: AppState, workspaces: Arc<Workspaces>) {
                 continue;
             };
             // Workspaces outlive RAST: after an update they get the limits
-            // this version gives them.
+            // this version gives them. The worker restarts a moment after
+            // RAST, so the first try may still meet the old one.
             if !limits_applied {
-                workspaces.apply_limits(&state).await;
-                limits_applied = true;
+                limits_applied = workspaces
+                    .apply_limits(&state)
+                    .await
+                    .is_some_and(|applied| applied.failed == 0);
             }
             for workspace in listed {
                 let owner = workspace.owner;

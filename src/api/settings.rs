@@ -245,7 +245,7 @@ pub async fn set_vscode_limits(
             .success(),
     )
     .await;
-    let applied = state.code.apply_limits(&state).await;
+    let applied = state.code.apply_limits(&state).await.unwrap_or_default();
     let mut view = vscode_view(&state, host, body);
     view["applied"] = json!(applied);
     Ok(Json(view))
