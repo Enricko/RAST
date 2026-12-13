@@ -21,7 +21,7 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 
-use super::{Program, APP_ID, CODE, PACKAGE_ID, PHONE};
+use super::{Program, APP_ID, CODE, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
 use crate::{
     api,
     apphost::App,
@@ -159,6 +159,7 @@ impl Rig {
         let stand_in = Router::new()
             .route("/echo", any(echo))
             .route("/", any(echo))
+            .route("/phpmyadmin/{*rest}", any(echo))
             .route("/ws", get(ws));
         tokio::spawn(async move {
             let _ = axum::serve(listener, stand_in).await;
@@ -967,4 +968,161 @@ async fn vs_code_s_browser_state_is_the_account_s_own_across_sign_ins() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(get(again).await["state"], state);
+}
+
+#[tokio::test]
+async fn phpmyadmin_is_the_account_s_own_below_its_own_prefix() {
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    let (alice, alice_id) = rig.login("alice").await;
+    let page = "/phpmyadmin/echo?route=/sql";
+
+    let (status, _, _) = rig.send("GET", page, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    rig.install_package(PHPMYADMIN.app_id, PHPMYADMIN.package_id);
+    rig.stand_in(&PHPMYADMIN, boss_id);
+    rig.stand_in(&PHPMYADMIN, alice_id);
+
+    // phpMyAdmin sees the path as the browser does, and none of RAST's
+    // cookies; it can set none of them and be framed by RAST only.
+    let (status, headers, body) = rig.send("GET", page, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], page);
+    assert_eq!(seen["cookie"], "theme=dark");
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(headers.get(header::SET_COOKIE).is_none());
+
+    let (status, headers, _) = rig
+        .send("GET", "/phpmyadmin?db=shop", Some(&boss), &[], "")
+        .await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(headers[header::LOCATION], "/phpmyadmin/?db=shop");
+
+    // Its forms carry no CSRF token of RAST's: a change comes from RAST's
+    // own page or not at all.
+    let post = "/phpmyadmin/echo";
+    let (status, _, _) = rig
+        .send(
+            "POST",
+            post,
+            Some(&boss),
+            &[("origin", "http://evil.example")],
+            "sql=DROP",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = rig
+        .send(
+            "POST",
+            post,
+            Some(&boss),
+            &[("origin", "https://rast.test")],
+            "sql=SELECT",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("sql=SELECT"));
+
+    // Others need a grant, and never reach someone else's.
+    for path in [page, "/api/phpmyadmin/status", "/api/mysql/status"] {
+        let (status, _, body) = rig.send("GET", path, Some(&alice), &[], "").await;
+        // 403, or 400 here: see `others_need_a_grant_…`.
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+            "{path}: {status} {body}"
+        );
+    }
+    let (status, _, _) = rig.send("GET", page, None, &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(rig.state.code.open_sockets(boss_id), 0);
+}
+
+#[tokio::test]
+async fn mysql_runs_while_it_is_switched_on() {
+    use super::{
+        program::StopWhen,
+        workspaces::{switch, switched_on, unused},
+    };
+    use tokio::time::Instant;
+    let rig = Rig::start().await;
+    let (_, boss_id) = rig.login("boss").await;
+    let (_, alice_id) = rig.login("alice").await;
+    let mysql = &rig.state.mysql;
+    assert_eq!(MYSQL.stop, StopWhen::Manual);
+    let later = Instant::now() + std::time::Duration::from_secs(30 * 24 * 3600);
+
+    // Never switched on: a server that runs anyway stops.
+    assert!(!switched_on(&rig.state, &MYSQL, boss_id).await.unwrap());
+    assert_eq!(
+        unused(&rig.state, mysql, boss_id, Instant::now()).await,
+        Some("switched off")
+    );
+    // Switched on: it goes on without a window or a connection, for as long
+    // as it is on; one account's switch is not another's.
+    switch(&rig.state, &MYSQL, boss_id, true).await.unwrap();
+    assert_eq!(unused(&rig.state, mysql, boss_id, later).await, None);
+    assert_eq!(
+        unused(&rig.state, mysql, alice_id, later).await,
+        Some("switched off")
+    );
+    switch(&rig.state, &MYSQL, boss_id, false).await.unwrap();
+    assert_eq!(
+        unused(&rig.state, mysql, boss_id, Instant::now()).await,
+        Some("switched off")
+    );
+    // phpMyAdmin goes with its window, as VS Code does.
+    assert!(matches!(PHPMYADMIN.stop, StopWhen::WindowClosed(_)));
+}
+
+#[tokio::test]
+async fn phpmyadmin_needs_mysql_which_stays_switched_on() {
+    use super::workspaces::switched_on;
+    let rig = Rig::start().await;
+    let (boss, token, boss_id) = rig.login_with_csrf("boss").await;
+    let headers = [
+        ("x-csrf-token", token.as_str()),
+        ("origin", "https://rast.test"),
+    ];
+    rig.install_package(PHPMYADMIN.app_id, PHPMYADMIN.package_id);
+
+    let (status, _, body) = rig
+        .send("POST", "/api/phpmyadmin/start", Some(&boss), &headers, "")
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("install MySQL"), "{body}");
+    assert!(!switched_on(&rig.state, &MYSQL, boss_id).await.unwrap());
+
+    // Starting MySQL switches it on first; with no Docker here, starting
+    // it is refused, and it stays on for the next look.
+    rig.install_package(MYSQL.app_id, MYSQL.package_id);
+    let (status, _, body) = rig
+        .send("POST", "/api/mysql/start", Some(&boss), &headers, "")
+        .await;
+    assert!(
+        status.is_server_error() || status.is_success(),
+        "{status} {body}"
+    );
+    assert!(switched_on(&rig.state, &MYSQL, boss_id).await.unwrap());
+
+    let (status, _, body) = rig
+        .send("GET", "/api/mysql/status", Some(&boss), &[], "")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["on"], true);
+    assert_eq!(
+        seen["socket"],
+        "/home/boss/.local/share/rast-mysql/mysqld.sock"
+    );
+
+    // Switched off: phpMyAdmin goes with it.
+    let (status, _, body) = rig
+        .send("POST", "/api/mysql/stop", Some(&boss), &headers, "")
+        .await;
+    assert!(
+        status.is_success() || status.is_server_error(),
+        "{status} {body}"
+    );
+    assert!(!switched_on(&rig.state, &MYSQL, boss_id).await.unwrap());
 }

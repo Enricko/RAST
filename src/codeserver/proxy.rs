@@ -19,7 +19,9 @@
 //! reverse proxy.
 //!
 //! `/api/android/phone/…` is the account's Android phone
-//! ([`super::PHONE`]), passed through the same way.
+//! ([`super::PHONE`]), and `/phpmyadmin/…` the account's phpMyAdmin
+//! ([`super::PHPMYADMIN`]), passed through the same way; phpMyAdmin keeps the
+//! prefix (its links and cookies name `/phpmyadmin/`).
 
 use std::{os::unix::fs::MetadataExt, sync::Arc};
 
@@ -34,7 +36,7 @@ use tokio::net::UnixStream;
 
 use super::{
     workspaces::{installed_version, not_installed, Workspaces},
-    Program, URL_PREFIX,
+    Program, PHPMYADMIN, URL_PREFIX,
 };
 use crate::{
     api::terminal::same_origin,
@@ -72,6 +74,20 @@ pub fn is_code_path(path: &str) -> bool {
     path == URL_PREFIX || path.starts_with("/code/")
 }
 
+/// Whether `path` is served by the account's phpMyAdmin.
+pub fn is_phpmyadmin_path(path: &str) -> bool {
+    path == PHPMYADMIN.url_prefix
+        || path
+            .strip_prefix(PHPMYADMIN.url_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `path` is served by a program of the account's own, not by RAST:
+/// its requests carry no CSRF token (see [`request_allowed`]).
+pub fn is_program_path(path: &str) -> bool {
+    is_code_path(path) || is_phpmyadmin_path(path)
+}
+
 /// Whether the request asks for a WebSocket.
 fn is_websocket(headers: &HeaderMap) -> bool {
     let has = |name: header::HeaderName, token: &str| {
@@ -103,6 +119,26 @@ pub async fn redirect(uri: Uri) -> Response {
         None => format!("{URL_PREFIX}/"),
     };
     Redirect::permanent(&target).into_response()
+}
+
+/// `/phpmyadmin` → `/phpmyadmin/`.
+pub async fn redirect_phpmyadmin(uri: Uri) -> Response {
+    let prefix = PHPMYADMIN.url_prefix;
+    let target = match uri.query() {
+        Some(query) => format!("{prefix}/?{query}"),
+        None => format!("{prefix}/"),
+    };
+    Redirect::permanent(&target).into_response()
+}
+
+/// `/phpmyadmin/{*rest}`, any method.
+pub async fn serve_phpmyadmin(
+    State(state): State<AppState>,
+    user: AuthUser,
+    request: Request,
+) -> Response {
+    let phpmyadmin = state.phpmyadmin.clone();
+    serve_from(state, phpmyadmin, user, request).await
 }
 
 /// `/code/{*rest}`, any method, WebSockets included.
@@ -189,10 +225,13 @@ async fn connect(state: &AppState, program: &Program, user: &AuthUser) -> Result
     }
 }
 
-/// `/code/x?y` → `/x?y`.
+/// `/code/x?y` → `/x?y`; unchanged for a program that keeps the prefix.
 fn target(program: &Program, uri: &Uri) -> String {
     let path = uri.path();
-    let rest = path.strip_prefix(program.url_prefix).unwrap_or(path);
+    let rest = match program.keep_prefix {
+        true => path,
+        false => path.strip_prefix(program.url_prefix).unwrap_or(path),
+    };
     let rest = if rest.is_empty() { "/" } else { rest };
     match uri.query() {
         Some(query) => format!("{rest}?{query}"),
@@ -471,6 +510,22 @@ mod tests {
         let uri: Uri = "/api/android/phone/screen?w=1".parse().unwrap();
         assert_eq!(target(&super::super::PHONE, &uri), "/screen?w=1");
         assert!(!is_code_path("/api/android/phone/screen"));
+    }
+
+    #[test]
+    fn phpmyadmin_keeps_its_prefix() {
+        for path in ["/phpmyadmin", "/phpmyadmin/", "/phpmyadmin/index.php"] {
+            assert!(is_phpmyadmin_path(path) && is_program_path(path), "{path}");
+        }
+        for path in ["/phpmyadminx", "/api/phpmyadmin/start", "/php"] {
+            assert!(!is_phpmyadmin_path(path), "{path}");
+        }
+        assert!(is_program_path("/code/") && !is_program_path("/api/files"));
+        let uri: Uri = "/phpmyadmin/index.php?route=/sql&db=shop".parse().unwrap();
+        assert_eq!(
+            target(&PHPMYADMIN, &uri),
+            "/phpmyadmin/index.php?route=/sql&db=shop"
+        );
     }
 
     #[test]

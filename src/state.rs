@@ -53,6 +53,10 @@ pub struct AppState {
     pub code: Arc<crate::codeserver::Workspaces>,
     /// Android phones (the android-emulator package), run the same way.
     pub phones: Arc<crate::codeserver::Workspaces>,
+    /// The accounts' MySQL servers (the mysql package), run the same way.
+    pub mysql: Arc<crate::codeserver::Workspaces>,
+    /// phpMyAdmin for them (the phpmyadmin package), run the same way.
+    pub phpmyadmin: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -147,6 +151,14 @@ impl AppState {
             ),
             phones: crate::codeserver::Workspaces::new(
                 &crate::codeserver::PHONE,
+                &config_worker_socket,
+            ),
+            mysql: crate::codeserver::Workspaces::new(
+                &crate::codeserver::MYSQL,
+                &config_worker_socket,
+            ),
+            phpmyadmin: crate::codeserver::Workspaces::new(
+                &crate::codeserver::PHPMYADMIN,
                 &config_worker_socket,
             ),
         };

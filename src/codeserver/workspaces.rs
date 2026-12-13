@@ -286,12 +286,94 @@ pub async fn set_keeps_running(state: &AppState, owner: i64, on: bool) -> AppRes
     Ok(())
 }
 
+/// The setting that keeps an account's program switched on
+/// ([`StopWhen::Manual`]): `mysql.on.<account>`.
+fn on_key(program: &Program, owner: i64) -> String {
+    format!("{}.on.{owner}", program.id)
+}
+
+/// Whether the account has the program switched on ([`StopWhen::Manual`]).
+pub async fn switched_on(state: &AppState, program: &Program, owner: i64) -> AppResult<bool> {
+    let on: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(on_key(program, owner))
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(on.as_deref() == Some("1"))
+}
+
+/// Switch it on or off: what is on starts again by itself
+/// ([`start_switched_on`]); what is off stops at the next look.
+pub async fn switch(state: &AppState, program: &Program, owner: i64, on: bool) -> AppResult<()> {
+    crate::db::set_setting(
+        &state.db,
+        &on_key(program, owner),
+        if on { "1" } else { "0" },
+    )
+    .await
+}
+
+/// The accounts that have the program switched on.
+async fn switched_on_accounts(state: &AppState, program: &Program) -> AppResult<Vec<i64>> {
+    let prefix = format!("{}.on.", program.id);
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM settings WHERE substr(key, 1, ?) = ? AND value = '1'")
+            .bind(i64::try_from(prefix.len()).unwrap_or(i64::MAX))
+            .bind(&prefix)
+            .fetch_all(&state.db)
+            .await?;
+    Ok(keys
+        .iter()
+        .filter_map(|key| key.strip_prefix(&prefix)?.parse().ok())
+        .collect())
+}
+
+/// Start what accounts have switched on and is not running (the server
+/// restarted, the package was updated or the program stopped): as the
+/// account would, while it may still use the app.
+async fn start_switched_on(state: &AppState, workspaces: &Workspaces, listed: &[Listed]) {
+    let program = workspaces.program();
+    if !state.apps.known() || installed_version(state, program).is_none() {
+        return;
+    }
+    let Ok(owners) = switched_on_accounts(state, program).await else {
+        return;
+    };
+    for owner in owners {
+        if listed.iter().any(|workspace| workspace.owner == owner) {
+            continue;
+        }
+        let Ok(Some(user)) = account(state, owner).await else {
+            continue;
+        };
+        if !may_use(state, program, owner).await.unwrap_or(false) {
+            continue;
+        }
+        if let Err(error) = crate::sandbox::ready_home(&state.db, &state.storage, &user).await {
+            tracing::warn!(user = owner, program = program.name, %error, "cannot start a program that is switched on");
+            continue;
+        }
+        match workspaces.start(state, &user).await {
+            Ok(_) => tracing::info!(
+                user = owner,
+                program = program.name,
+                "started a program that is switched on"
+            ),
+            // The image is being built, or Docker is off: the next look.
+            Err(refused) if matches!(refused.code.as_str(), "preparing" | "off") => {}
+            Err(refused) => {
+                tracing::warn!(user = owner, program = program.name, error = %refused, "could not start a program that is switched on")
+            }
+        }
+    }
+}
+
 /// Every minute, stop workspaces that are no longer used (VS Code: its
-/// window was closed; a phone: idle) and not kept running, whose account may
-/// no longer use the app (deactivated, lost the app), or when the package is
-/// gone.
+/// window was closed; a phone: idle; MySQL: switched off) and not kept
+/// running, whose account may no longer use the app (deactivated, lost the
+/// app), or when the package is gone; and start what accounts have switched
+/// on ([`StopWhen::Manual`]).
 pub fn spawn_reapers(state: &AppState) {
-    for workspaces in [&state.code, &state.phones] {
+    for workspaces in [&state.code, &state.phones, &state.mysql, &state.phpmyadmin] {
         spawn_reaper(state.clone(), workspaces.clone());
     }
 }
@@ -315,14 +397,17 @@ fn spawn_reaper(state: AppState, workspaces: Arc<Workspaces>) {
                     .await
                     .is_some_and(|applied| applied.failed == 0);
             }
-            for workspace in listed {
+            for workspace in &listed {
                 let owner = workspace.owner;
-                let why = reason_to_stop(&state, &workspaces, &workspace).await;
+                let why = reason_to_stop(&state, &workspaces, workspace).await;
                 if let Some(why) = why {
                     let program = workspaces.program().name;
                     tracing::info!(user = owner, why, program, "stopping a workspace");
                     let _ = workspaces.stop(owner).await;
                 }
+            }
+            if workspaces.program().stop == StopWhen::Manual {
+                start_switched_on(&state, &workspaces, &listed).await;
             }
         }
     });
@@ -375,6 +460,9 @@ pub(super) async fn unused(
     }
     match program.stop {
         StopWhen::Idle(idle) => workspaces.idle_at(owner, idle, now).then_some("idle"),
+        StopWhen::Manual => {
+            (!switched_on(state, program, owner).await.ok()?).then_some("switched off")
+        }
         StopWhen::WindowClosed(grace) => {
             if window_open(state, owner, program.app_id).await.ok()? {
                 // The time without a window counts from the last look that
@@ -421,7 +509,7 @@ pub(super) async fn lost_a_share(state: &AppState, workspace: &Listed) -> Option
 /// Stop an account's workspace at once (deactivated, deleted, lost access).
 /// Best effort: nothing to do without Docker.
 pub async fn stop_for(state: &AppState, owner: i64) {
-    for workspaces in [&state.code, &state.phones] {
+    for workspaces in [&state.code, &state.phones, &state.mysql, &state.phpmyadmin] {
         match workspaces.stop(owner).await {
             Ok(()) => {}
             Err(refused) if refused.code == "off" => {}

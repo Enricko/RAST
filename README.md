@@ -57,6 +57,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 | **App Center** | Install, update, switch and roll back runtimes and apps from a signed catalog, server components (such as LibreOffice), and packages from GitHub Releases. |
 | **Terminal** | Tabbed browser shells that survive reloads: root shells for administrators (after `sudo rast terminal enable`) and sandboxed shells for accounts they allow. See [Terminal](docs/TERMINAL.md). |
 | **VS Code** *(App Center)* | Visual Studio Code (code-server) in a window, per person in a sandbox with their home folder; new code-server releases arrive as App Center updates. See [VS Code](docs/VSCODE.md). |
+| **MySQL and phpMyAdmin** *(App Center)* | Each account's own MySQL server, in a sandbox with its databases in the home folder, and phpMyAdmin for it, signed in. See [MySQL and phpMyAdmin](docs/MYSQL.md). |
 | **Resource Monitor** | Live and 30-day CPU, memory, swap, disk, network, process and container metrics, per core, per disk and per interface. |
 | **Docker** *(optional)* | Deploy and manage Docker Compose stacks through an isolated worker. |
 | **Backup Center** *(optional)* | Database and configuration backups, optional full-server rollback snapshots, schedules, retention and restore. |

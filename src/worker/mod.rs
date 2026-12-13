@@ -193,7 +193,12 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
     // VS Code workspaces and Android phones (App Center packages), one
     // container each.
     let mut workspaces = Vec::new();
-    for program in [&crate::codeserver::CODE, &crate::codeserver::PHONE] {
+    for program in [
+        &crate::codeserver::CODE,
+        &crate::codeserver::PHONE,
+        &crate::codeserver::MYSQL,
+        &crate::codeserver::PHPMYADMIN,
+    ] {
         match code::start(program, &cfg, &options) {
             Ok(served) => workspaces.push(tokio::spawn(served.serve(stopped(rx.clone())))),
             Err(error) => {

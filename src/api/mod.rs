@@ -29,6 +29,7 @@ pub mod links;
 pub mod logs;
 pub mod mail;
 pub mod monitor;
+pub mod mysql;
 pub mod network;
 pub mod notifications;
 pub mod packages;
@@ -71,6 +72,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(terminal::routes())
         .merge(code::routes())
         .merge(android::routes())
+        .merge(mysql::routes())
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
@@ -104,6 +106,19 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route(
             "/api/android/phone/{*rest}",
             axum::routing::any(crate::codeserver::proxy::serve_phone),
+        )
+        // The account's own phpMyAdmin (`crate::codeserver::PHPMYADMIN`).
+        .route(
+            "/phpmyadmin",
+            axum::routing::any(crate::codeserver::proxy::redirect_phpmyadmin),
+        )
+        .route(
+            "/phpmyadmin/",
+            axum::routing::any(crate::codeserver::proxy::serve_phpmyadmin),
+        )
+        .route(
+            "/phpmyadmin/{*rest}",
+            axum::routing::any(crate::codeserver::proxy::serve_phpmyadmin),
         )
         // Package Center apps: their windows, and their APIs (any
         // `/api/<segment>` RAST does not answer itself).

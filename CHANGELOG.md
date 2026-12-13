@@ -102,6 +102,15 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **MySQL and phpMyAdmin from App Center.** Two new App Center packages: each
+  account's own MySQL server, which RAST runs in a container of the
+  account's while it is switched on (its databases, socket and password in
+  the home folder, no TCP port), and phpMyAdmin for it, served at
+  `/phpmyadmin/` behind RAST's sign-in and signed in to that account's server.
+  Like Terminal and VS Code, other accounts than administrators use them once
+  an administrator allows them; App resources hold for both. See
+  [MySQL and phpMyAdmin](docs/MYSQL.md).
+
 - **Snap layouts like Windows.** Drag a window to the left or right edge for
   half the screen, into a corner for a quarter, or to the top to maximize; a
   bar of layouts drops down near the top middle, and hovering a window's
