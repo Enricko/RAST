@@ -68,6 +68,12 @@ settings that are yours. Server owners set RAST up with
   in your Home by name; up and down move through the results and Enter
   opens the first. A file opens File Station at its folder with the file
   selected.
+- **Applications** (the icon on the desktop) is a window with every app
+  you may open, laid out like App Center: search at the top, **All apps**,
+  the apps on the taskbar or on the desktop, and the groups Everyday,
+  Developer tools, System and More apps in the sidebar. Switch between cards
+  and large icons next to **Get more apps**. Right-click an app, or use its
+  … button, to add it to the desktop or pin it to the taskbar.
 - **Notifications** (the bell in the taskbar) collects what RAST and your
   apps tell you: updates, finished jobs, expiring certificates and more.
 - **Widgets** are small cards on the desktop that each app brings, as on a
