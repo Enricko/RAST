@@ -32,6 +32,10 @@ this file by `scripts/changelog-section.sh`.
   read-only deploy key that RAST makes for it. Each deployment shows its
   commit, and RAST can look for new commits every few minutes and deploy
   them through the same checks. Git runs in a container of the app.
+- **Deploys on a push or a change**: an app from a repository has a webhook
+  address and secret for GitHub, Gitea and GitLab, and deploys right after a
+  push to its branch; unsigned calls are refused. An app from a folder can be
+  deployed again by itself when the folder changes, through the same checks.
 - **A web app's own rast.toml and the data it keeps**: a `rast.toml` in the
   project's folder can set its build, start, pages folder, tests, health
   check, a command before it goes live and the paths kept between deploys;

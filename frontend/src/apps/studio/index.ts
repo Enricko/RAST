@@ -737,6 +737,64 @@ export function mountStudio(ctx: AppContext): AppInstance {
           h("div", { class: "row" }, copy, renew),
         ),
         field("Deploy new commits by themselves", poll, "RAST looks at the branch every this many minutes and deploys a new commit, through the same checks. 0: only when you deploy."),
+        ...webhookSection(),
+      ];
+    };
+    const webhookSection = (): HTMLElement[] => {
+      const address = `${window.location.origin}/api/studio/hooks/${p.id}`;
+      const secret = p.hookSecret ?? "";
+      const copyOf = (label: string, value: string, done: string): HTMLButtonElement => {
+        const button = h("button", { class: "btn btn-sm", type: "button" }, label) as HTMLButtonElement;
+        button.addEventListener("click", () => {
+          void copyText(value).then((ok) => ok && ctx.toast.success(done));
+        });
+        return button;
+      };
+      const renew = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "New secret") as HTMLButtonElement;
+      renew.addEventListener("click", () =>
+        act(renew, async () => {
+          const ok = await confirmDialog({
+            within: ctx.root,
+            title: "Make a new webhook secret?",
+            message: "The repository's webhook stops working until you give it the new secret.",
+            confirmLabel: "Make a new secret",
+          });
+          if (!ok) return;
+          const res = await ctx.api.post<{ project: ProjectView }>(`${path(p.id)}/hook-secret`, {});
+          replaceProject(res.project);
+          render();
+        }),
+      );
+      const shown = (value: string): HTMLInputElement => h("input", { class: "input", value, readOnly: true, spellcheck: false }) as HTMLInputElement;
+      return [
+        h(
+          "label",
+          { class: "st-field" },
+          h("span", {}, "Webhook (deploys right after a push)"),
+          shown(address),
+          h("div", { class: "row" }, copyOf("Copy address", address, "Copied the webhook address.")),
+        ),
+        h(
+          "label",
+          { class: "st-field" },
+          h("span", {}, "Webhook secret"),
+          shown(secret),
+          h("span", { class: "small muted" }, "GitHub and Gitea: Settings → Webhooks, content type application/json, this secret, push events. GitLab: the secret goes in Secret token. The server has to be reachable from the internet."),
+          h("div", { class: "row" }, copyOf("Copy secret", secret, "Copied the webhook secret."), renew),
+        ),
+      ];
+    };
+    const watch = h("input", { type: "checkbox", checked: p.watchFolder }) as HTMLInputElement;
+    const watchSection = (): HTMLElement[] => {
+      if (fromGit || p.onServer) return [];
+      return [
+        h("h4", {}, "Source"),
+        h(
+          "label",
+          { class: "st-field" },
+          h("span", { class: "row" }, watch, h("span", {}, "Deploy when the folder changes")),
+          h("span", { class: "small muted" }, "Once the app is deployed, RAST looks at the folder every 15 seconds and deploys it again, through the same checks, after 20 seconds without changes."),
+        ),
       ];
     };
     const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
@@ -755,6 +813,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           beforeLive: beforeLive.value.trim(),
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
           ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim(), pollMinutes: Number(poll.value) || 0 } : {}),
+          ...(!fromGit && !p.onServer ? { watchFolder: watch.checked } : {}),
         });
         dirty = false;
         replaceProject(res.project);
@@ -771,6 +830,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
         field("Address", slug, `${window.location.origin}/app/…`),
         field("Who can open it", visibility),
         ...sourceSection(),
+        ...watchSection(),
         h("h4", {}, "Build and run"),
         h("p", { class: "muted" }, `${found ? `RAST found: ${found.kind}. ` : ""}Empty fields use what RAST finds in the folder. Changes here hold from the next deploy.`),
         field("Type", mode),

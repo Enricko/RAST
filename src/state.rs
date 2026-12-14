@@ -175,6 +175,8 @@ impl AppState {
         }
         // Web Apps from Git: new commits of the branch, where asked for.
         crate::studio::deploy::spawn_poller(&state);
+        // Web Apps from a folder: deployed again when the folder changed.
+        crate::studio::hooks::spawn_folder_watcher(&state);
         Ok(state)
     }
 

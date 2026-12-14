@@ -40,6 +40,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/logs", get(logs))
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
         .route("/api/studio/projects/{id}/deploy-key", post(new_deploy_key))
+        .route(
+            "/api/studio/projects/{id}/hook-secret",
+            post(new_hook_secret),
+        )
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
         .route("/api/studio/projects/{id}/env", get(env).put(set_env))
         .route(
@@ -78,6 +82,8 @@ pub fn routes() -> Router<AppState> {
 
 pub fn public_routes() -> Router<AppState> {
     Router::new()
+        // A repository's webhook: signed with the app's secret, no session.
+        .route("/api/studio/hooks/{id}", axum::routing::post(webhook))
         .route("/app/{slug}", any(deployed_redirect))
         .route("/app/{slug}/", any(deployed_root))
         .route("/app/{slug}/{*path}", any(deployed_sub))
@@ -129,6 +135,7 @@ struct UpdateInput {
     git_url: Option<String>,
     git_branch: Option<String>,
     poll_minutes: Option<i64>,
+    watch_folder: Option<bool>,
     visibility: Option<String>,
 }
 
@@ -207,6 +214,15 @@ async fn update(
         }
         project.poll_minutes = minutes;
     }
+    if let Some(watch) = input.watch_folder {
+        let on_server = crate::storage::server::server_path(&project.folder).is_some();
+        if watch && (project.from_git() || on_server) {
+            return Err(AppError::bad_request(
+                "only an app from a folder in Home or a shared folder can be deployed when it changes",
+            ));
+        }
+        project.watch_folder = watch;
+    }
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
@@ -215,7 +231,8 @@ async fn update(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
-             git_url = ?, git_branch = ?, poll_minutes = ?, visibility = ?, updated_at = ?
+             git_url = ?, git_branch = ?, poll_minutes = ?, watch_folder = ?, visibility = ?,
+             updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -231,6 +248,7 @@ async fn update(
     .bind(&project.git_url)
     .bind(&project.git_branch)
     .bind(project.poll_minutes)
+    .bind(project.watch_folder)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
@@ -536,6 +554,56 @@ async fn new_deploy_key(
     studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
+}
+
+/// A new webhook secret for an app from Git; the repository's webhook then
+/// needs it.
+async fn new_hook_secret(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    if !project.from_git() {
+        return Err(AppError::bad_request(
+            "only an app from a Git repository has a webhook",
+        ));
+    }
+    let secret = state
+        .secrets
+        .encrypt_str(&studio::hooks::new_secret())
+        .map_err(|_| AppError::internal("cannot keep the webhook secret"))?;
+    sqlx::query("UPDATE sandbox_projects SET hook_secret = ?, updated_at = ? WHERE id = ?")
+        .bind(&secret)
+        .bind(now_ms())
+        .bind(&project.id)
+        .execute(&state.db)
+        .await?;
+    record(
+        &state,
+        &user,
+        "webapp.hook_secret",
+        &project.name,
+        "new webhook secret",
+    );
+    let project = owned_project(&state.db, &user, &id).await?;
+    studio::changed(&state, &project, "updated");
+    let view = build_view(&state, project).await?;
+    Ok(Json(json!({ "project": view })))
+}
+
+/// A repository's webhook call (`studio::hooks`).
+async fn webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let deploying = studio::hooks::answer(&state, &id, &headers, &body).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "deploying": deploying })),
+    ))
 }
 
 async fn undeploy(
