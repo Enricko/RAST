@@ -1628,6 +1628,162 @@ async fn effective_access_precedence_and_legacy_fallback() {
     assert_eq!(applications["allowed"], false);
 }
 
+/// A database at `<dir>/rast.db` with the migrations up to `last` only.
+async fn database_at_schema(dir: &std::path::Path, last: u32) -> sqlx::SqlitePool {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.join("rast.db"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.expect("db");
+    let old_dir = dir.join("old-migrations");
+    std::fs::create_dir_all(&old_dir).expect("old migrations dir");
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name[..4].parse::<u32>().unwrap() <= last {
+            std::fs::copy(&path, old_dir.join(&name)).unwrap();
+        }
+    }
+    sqlx::migrate::Migrator::new(old_dir)
+        .await
+        .expect("load old migrator")
+        .run(&pool)
+        .await
+        .expect("run old migrations");
+    pool
+}
+
+/// 0051: an app that has a database keeps it, its MySQL user and the password
+/// RAST holds, and its deployments know it; one that had none gets none.
+#[tokio::test]
+async fn migration_0051_keeps_the_databases_web_apps_have() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pool = database_at_schema(dir.path(), 50).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash, role, active,
+             quota_bytes, must_change_password, created_at, updated_at)
+         VALUES (1, 'owner', 'owner', 'x', 'admin', 1, 0, 0, 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("user");
+    let shop = "0AB2c3d4-9a44-4c55-8f0e-0a1b2c3d4e5f";
+    for (id, slug, mysql, database, password) in [
+        (shop, "shop", 1, "web_shop", "sealed"),
+        // Switched off again: the database stays its own, for later.
+        ("b", "blog", 0, "web_blog", "sealed-b"),
+        // Switched on, not deployed since.
+        ("c", "new", 1, "", ""),
+        ("d", "plain", 0, "", ""),
+    ] {
+        sqlx::query(
+            "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mysql,
+                 mysql_database, mysql_password, created_at, updated_at)
+             VALUES (?, 1, ?, ?, '/x', ?, ?, ?, 1, 2)",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(slug)
+        .bind(mysql)
+        .bind(database)
+        .bind(password)
+        .execute(&pool)
+        .await
+        .expect("app");
+    }
+    for (id, number, mode) in [
+        (shop, 1, "static"),
+        (shop, 2, "server"),
+        ("b", 1, "server"),
+        ("c", 1, "server"),
+        ("d", 1, "server"),
+    ] {
+        sqlx::query(
+            "INSERT INTO web_app_releases (project_id, number, state, mode, created_by, created_at)
+             VALUES (?, ?, 'ready', ?, 'owner', 1)",
+        )
+        .bind(id)
+        .bind(number)
+        .bind(mode)
+        .execute(&pool)
+        .await
+        .expect("release");
+    }
+
+    rast::db::MIGRATOR.run(&pool).await.expect("upgrade");
+    let kept: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT project_id, server, name, user_name, password FROM web_app_databases ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |id: &str, name: &str, user: &str, password: &str| {
+        let text = |one: &str| one.to_string();
+        (
+            text(id),
+            text("account"),
+            text(name),
+            text(user),
+            text(password),
+        )
+    };
+    assert_eq!(
+        kept,
+        [
+            row("b", "web_blog", "web_b", "sealed-b"),
+            row(shop, "web_shop", "web_0ab2c3d49a44", "sealed"),
+        ]
+    );
+    let releases: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT r.project_id, r.number, d.name FROM web_app_releases r
+         LEFT JOIN web_app_databases d ON d.id = r.database_id ORDER BY 1, 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let release =
+        |id: &str, number, name: Option<&str>| (id.to_string(), number, name.map(str::to_string));
+    assert_eq!(
+        releases,
+        [
+            release(shop, 1, None),
+            release(shop, 2, Some("web_shop")),
+            release("b", 1, None),
+            release("c", 1, None),
+            release("d", 1, None),
+        ]
+    );
+    let servers: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT mysql_server FROM sandbox_projects")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(servers, [("account".to_string(),)]);
+
+    // An app's databases go with it; a release outlives a database row.
+    sqlx::query("DELETE FROM web_app_databases WHERE name = 'web_shop'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let left: Option<i64> = sqlx::query_scalar(
+        "SELECT database_id FROM web_app_releases WHERE project_id = ? AND number = 2",
+    )
+    .bind(shop)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, None);
+    sqlx::query("DELETE FROM sandbox_projects")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM web_app_databases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
 /// 0021: sign-ins to one plan (same kind, address and owner) become
 /// accounts of the oldest; chats, agents, limits and usage that named an
 /// account name its provider, and usage keeps which account it was.
@@ -6129,12 +6285,18 @@ async fn a_web_apps_mysql_database_needs_mysql_and_a_server() {
     let id = body["project"]["id"].as_str().unwrap().to_string();
     let base = format!("/api/studio/projects/{id}");
     assert_eq!(body["project"]["mysql"], false);
-    assert!(body["project"]["mysqlUser"].is_null());
+    assert!(body["project"]["nextDatabase"].is_null());
     let (status, body) = call("PATCH", base.clone(), Some(json!({"mysql": true}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["project"]["mysql"], true);
-    let user = body["project"]["mysqlUser"].as_str().unwrap_or_default();
-    assert!(user.starts_with("web_") && user.len() <= 32, "{body}");
+    // On the owner's own server unless they choose the whole server's, and
+    // named after the app.
+    assert_eq!(
+        body["project"]["nextDatabase"],
+        json!({"server": "account", "name": "web_stored"}),
+        "{body}"
+    );
+    assert!(body["project"]["database"].is_null(), "{body}");
     assert_eq!(body["project"]["mysqlDatabase"], "", "{body}");
 
     // Pages have nothing to use it with.
@@ -6165,6 +6327,7 @@ async fn a_web_apps_mysql_database_needs_mysql_and_a_server() {
     let (status, body) = call("PATCH", base.clone(), Some(json!({"mysql": false}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["project"]["mysql"], false);
+    assert!(body["project"]["nextDatabase"].is_null(), "{body}");
 }
 
 #[tokio::test]

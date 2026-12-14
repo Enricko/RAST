@@ -53,6 +53,8 @@ pub struct AppState {
     pub code: Arc<crate::codeserver::Workspaces>,
     /// Android phones (the android-emulator package), run the same way.
     pub phones: Arc<crate::codeserver::Workspaces>,
+    /// The administrators whose phpMyAdmin is open on the server's own MySQL.
+    pub doors: Arc<crate::server_mysql::phpmyadmin::Doors>,
     /// The accounts' MySQL servers (the mysql package), run the same way.
     pub mysql: Arc<crate::codeserver::Workspaces>,
     /// phpMyAdmin for them (the phpmyadmin package), run the same way.
@@ -153,6 +155,7 @@ impl AppState {
                 &crate::codeserver::PHONE,
                 &config_worker_socket,
             ),
+            doors: Arc::default(),
             mysql: crate::codeserver::Workspaces::new(
                 &crate::codeserver::MYSQL,
                 &config_worker_socket,
@@ -176,6 +179,12 @@ impl AppState {
         // Web Apps from a folder: deployed again when the folder changed.
         crate::studio::watch::spawn_folder_watcher(&state);
         crate::studio::mysql::spawn_sockets(&state);
+        // phpMyAdmin goes on while RAST restarts: so does its way to the
+        // server's own MySQL.
+        {
+            let state = state.clone();
+            tokio::spawn(async move { state.doors.restore(&state).await });
+        }
         Ok(state)
     }
 

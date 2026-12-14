@@ -21,7 +21,9 @@
 //! `/api/android/phone/…` is the account's Android phone
 //! ([`super::PHONE`]), and `/phpmyadmin/…` the account's phpMyAdmin
 //! ([`super::PHPMYADMIN`]), passed through the same way; phpMyAdmin keeps the
-//! prefix (its links and cookies name `/phpmyadmin/`).
+//! prefix (its links and cookies name `/phpmyadmin/`). To an administrator's,
+//! opened on the server's own MySQL, RAST adds the way in
+//! ([`crate::server_mysql::phpmyadmin`]).
 
 use std::{os::unix::fs::MetadataExt, sync::Arc};
 
@@ -193,7 +195,11 @@ async fn serve_from(
     let result = if is_websocket(request.headers()) {
         websocket(&state, &workspaces, &user, stream, request).await
     } else {
-        http(program, stream, request).await
+        let way_in = match program.id == PHPMYADMIN.id {
+            true => state.doors.header(&user),
+            false => None,
+        };
+        http(program, stream, request, way_in).await
     };
     result.unwrap_or_else(|message| {
         tracing::debug!(user = user.id, %message, name, "a workspace did not answer");
@@ -299,7 +305,13 @@ fn to_browser(from: &HeaderMap) -> HeaderMap {
     to
 }
 
-async fn http(program: &Program, stream: UnixStream, request: Request) -> Result<Response, String> {
+/// `way_in`: phpMyAdmin's, to the server's own MySQL.
+async fn http(
+    program: &Program,
+    stream: UnixStream,
+    request: Request,
+    way_in: Option<HeaderValue>,
+) -> Result<Response, String> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| e.to_string())?;
@@ -313,6 +325,10 @@ async fn http(program: &Program, stream: UnixStream, request: Request) -> Result
         .body(body)
         .map_err(|e| e.to_string())?;
     *outgoing.headers_mut() = to_code(&parts.headers);
+    if let Some(way_in) = way_in {
+        let name = HeaderName::from_static(crate::server_mysql::phpmyadmin::HEADER);
+        outgoing.headers_mut().insert(name, way_in);
+    }
     if !outgoing.headers().contains_key(header::HOST) {
         outgoing
             .headers_mut()

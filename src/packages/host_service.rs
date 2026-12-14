@@ -73,7 +73,7 @@ const KINDS: &[Kind] = &[Kind {
             },
         ),
     ],
-    sockets: &["/run/mysqld/mysqld.sock", "/var/lib/mysql/mysql.sock"],
+    sockets: crate::server_mysql::SOCKETS,
     user: "mysql",
     port: 3306,
     // MySQL's X Protocol.
@@ -236,6 +236,18 @@ pub fn states() -> HashMap<&'static str, (bool, Option<u16>)> {
         .iter()
         .map(|kind| (kind.package, state(kind, &places)))
         .collect()
+}
+
+/// The socket `package`'s service listens on right now.
+pub fn listening_socket(package: &str) -> Option<&'static str> {
+    let unix = fs::read_to_string(Places::default().proc_net.join("unix")).unwrap_or_default();
+    KINDS
+        .iter()
+        .find(|kind| kind.package == package)?
+        .sockets
+        .iter()
+        .find(|path| socket_listens(&unix, path))
+        .copied()
 }
 
 fn detect_with(

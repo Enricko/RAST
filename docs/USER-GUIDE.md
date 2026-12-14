@@ -360,18 +360,21 @@ Dockerfile is not used either.
 - **Logs**: what the app prints.
 - **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
   else in the app's folder is new with each one. **Delete** removes them too.
-- **Database**: Settings → **A MySQL database** gives the app a database on
-  your own MySQL server from App Center (install MySQL there first). The next
-  deploy switches your MySQL on, makes a database named after the app
-  (`web_<name>`) and a user that can use only it, and gives the app
+- **Database**: Settings → **Database** gives the app a MySQL database, on
+  the server's MySQL (the one `sudo mysql` opens) or on your own from App
+  Center. Choose a database that is there, or let the next deployment make
+  one named after the app (`web_<name>`). It gets a user that can use only
+  that one, and the app gets
   `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_SOCKET`, `DB_DATABASE`,
   `DB_USERNAME`, `DB_PASSWORD` and `DATABASE_URL`; your own Variables with
   these names go first. The app reaches MySQL at the socket
   `/run/mysqld/mysqld.sock` (Laravel reads `DB_SOCKET`; elsewhere use the
   socket, not a host and port), never your home folder or root's password.
-  The command before it goes live can run migrations. phpMyAdmin shows the
-  database. Turning it off, or deleting the app, keeps the database: drop it
-  in phpMyAdmin when you no longer need it.
+  The command before it goes live can run migrations. Each deployment keeps
+  its database, also when you go back to it. phpMyAdmin shows the database.
+  Turning it off, or deleting the app, keeps the database: drop it in
+  phpMyAdmin when you no longer need it. More in
+  [MySQL and phpMyAdmin](MYSQL.md#web-apps-and-phpmyadmin-on-either-mysql).
 
 ### Apps from a public Git repository
 

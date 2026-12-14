@@ -20,9 +20,22 @@ this file by `scripts/changelog-section.sh`.
   checks that every database is there. The MySQL app, which gives an account a
   server of its own, has its own part on the page
   ([docs/MYSQL.md](docs/MYSQL.md#the-servers-own-mysql)).
+- **Web Apps and phpMyAdmin work with the server's MySQL too**, not only with
+  an account's own. An app's **Settings → Database** has the choice, and takes
+  a database that is there already or makes a new one; the app gets a MySQL
+  user that can use only that database. Each deployment keeps the database it
+  was made with, so rolling back brings it back. Administrators' phpMyAdmin
+  (package 5.2.3.1 or newer) switches between both servers in its window, and
+  signs in to the server's without a password to type
+  ([docs/MYSQL.md](docs/MYSQL.md#web-apps-and-phpmyadmin-on-either-mysql)).
+  Database schema v50 → v51.
 
 ### Changed
 
+- An app's **Variables** hold only what you put there: the database's, which
+  RAST gives the app, are shown apart from them.
+- phpMyAdmin goes on when an account switches its own MySQL off while
+  phpMyAdmin is open on the server's.
 - What apt installs, updates or removes shows in App Center within a minute
   (a runtime the server updated by itself, for one), instead of at the next
   catalog check. App Center's **Check for updates** also lets apt look.
