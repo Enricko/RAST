@@ -123,6 +123,8 @@ struct UpdateInput {
     public_dir: Option<String>,
     test_command: Option<String>,
     health_path: Option<String>,
+    before_live: Option<String>,
+    persist: Option<Vec<String>>,
     visibility: Option<String>,
 }
 
@@ -171,6 +173,15 @@ async fn update(
     if let Some(path) = input.health_path {
         project.health_path = clean_health_path(&path)?;
     }
+    if let Some(command) = input.before_live {
+        project.before_live = clean_command(&command)?;
+    }
+    if let Some(paths) = input.persist {
+        let paths: Vec<String> = paths.iter().map(|p| p.trim().to_string()).collect();
+        project.persist = studio::project_file::clean_persist(&paths)
+            .map_err(AppError::bad_request)?
+            .join("\n");
+    }
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
@@ -178,7 +189,8 @@ async fn update(
     sqlx::query(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
-             test_command = ?, health_path = ?, visibility = ?, updated_at = ?
+             test_command = ?, health_path = ?, before_live = ?, persist = ?,
+             visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -189,6 +201,8 @@ async fn update(
     .bind(&project.public_dir)
     .bind(&project.test_command)
     .bind(&project.health_path)
+    .bind(&project.before_live)
+    .bind(&project.persist)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)

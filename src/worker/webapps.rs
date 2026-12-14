@@ -35,7 +35,7 @@ use crate::{
     resources::{Host, Limits},
     studio::containers::{
         app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
-        APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, MAX_COMMAND,
+        APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
     },
     terminal::helper::Refusal,
 };
@@ -575,6 +575,44 @@ impl WebApps {
                     }
                 }
                 Ok(json!({}))
+            }
+            Request::Exec {
+                app,
+                release,
+                command,
+            } => {
+                if !valid_app(&app) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                if command.trim().is_empty()
+                    || command.len() > MAX_COMMAND
+                    || command.contains('\0')
+                {
+                    return Err(Refusal::new("invalid", "not a command"));
+                }
+                let name = container(&app, release);
+                let script = format!("exec 2>&1\n{command}");
+                let output = self
+                    .sandbox
+                    .docker(
+                        args(&[
+                            "exec",
+                            "--workdir",
+                            APP_MOUNT,
+                            &name,
+                            "/bin/bash",
+                            "-c",
+                            &script,
+                        ]),
+                        EXEC_TIMEOUT,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let mut text = output.stdout;
+                if !output.stderr.trim().is_empty() {
+                    text.push_str(&output.stderr);
+                }
+                Ok(json!({"success": output.success, "output": text}))
             }
             Request::Logs {
                 app,

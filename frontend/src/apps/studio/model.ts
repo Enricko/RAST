@@ -1,7 +1,7 @@
 export type AppStatus = "new" | "deploying" | "running" | "stopped" | "down" | "failed";
 
 /** Where a deploy is, or where it stopped; empty for older deployments. */
-export type Stage = "" | "copy" | "build" | "test" | "start" | "check" | "watch" | "live";
+export type Stage = "" | "copy" | "build" | "test" | "start" | "check" | "before" | "watch" | "live";
 
 export interface Release {
   number: number;
@@ -57,6 +57,10 @@ export interface ProjectView {
   testCommand: string;
   /** Empty: any answer at / means the app works. */
   healthPath: string;
+  /** Run in the new release before it goes live; empty: rast.toml's. */
+  beforeLive: string;
+  /** Paths kept in /data between deploys, one per line; empty: rast.toml's, else the framework's. */
+  persist: string;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -134,6 +138,7 @@ const AT: Record<Stage, string> = {
   test: "the tests",
   start: "the start",
   check: "the check that it answers",
+  before: "the command before it goes live",
   watch: "its first minutes live",
   live: "",
 };
@@ -145,6 +150,7 @@ const NOW: Record<Stage, string> = {
   test: "Running the tests…",
   start: "Starting…",
   check: "Checking that it answers…",
+  before: "Running the command before it goes live…",
   watch: "Building…",
   live: "Building…",
 };
