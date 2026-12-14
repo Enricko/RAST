@@ -18,7 +18,7 @@ use std::{
 };
 
 use sqlx::{
-    mysql::{MySqlConnectOptions, MySqlConnection},
+    mysql::{MySqlConnectOptions, MySqlConnection, MySqlSslMode},
     ConnectOptions, Connection,
 };
 use tokio::net::{UnixListener, UnixStream};
@@ -161,7 +161,13 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
     crate::sandbox::ready_home(&state.db, &state.storage, &user)
         .await
         .map_err(|e| e.to_string())?;
-    if let Err(refused) = state.mysql.start(state, &user).await {
+    let mut started = state.mysql.start(state, &user).await;
+    if started.as_ref().is_err_and(|e| e.code == "unavailable") {
+        // The first start makes the data directory and can outlast one wait
+        // on a slow disk; it goes on meanwhile.
+        started = state.mysql.start(state, &user).await;
+    }
+    if let Err(refused) = started {
         return Err(if refused.code == "preparing" {
             "MySQL is still being set up on this server; deploy again in a few minutes".into()
         } else {
@@ -180,11 +186,17 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
 }
 
 /// Root on the owner's server, waiting a little for one that just started.
+/// Over TLS although it is a socket: without it sqlx asks for the server's
+/// RSA key, which MySQL does not give on a socket, and the first sign-in
+/// after root's password was set is refused. MySQL made the certificate
+/// itself, so it is not checked; the socket in the owner's home folder is
+/// what says whose server it is.
 async fn connect(socket: &Path, password: &str) -> Result<MySqlConnection, String> {
     let options = MySqlConnectOptions::new()
         .socket(socket)
         .username("root")
         .password(password)
+        .ssl_mode(MySqlSslMode::Required)
         .disable_statement_logging();
     let mut last = String::new();
     for _ in 0..30 {

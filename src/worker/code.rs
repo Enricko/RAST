@@ -49,8 +49,6 @@ use crate::{
 
 const QUICK: Duration = Duration::from_secs(30);
 const RUN: Duration = Duration::from_secs(60);
-/// How long code-server gets to open its socket after the container starts.
-const READY: Duration = Duration::from_secs(25);
 
 pub(super) struct CodeLauncher {
     program: &'static Program,
@@ -391,7 +389,7 @@ impl CodeLauncher {
         // code-server opens its socket once it is ready.
         let waited = tokio::time::Instant::now();
         while !socket.exists() {
-            if waited.elapsed() >= READY {
+            if waited.elapsed() >= self.program.ready {
                 let logs = self
                     .sandbox
                     .docker(args(&["logs", "--tail", "5", &container]), QUICK)
