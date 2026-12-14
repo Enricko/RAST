@@ -583,6 +583,11 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     let own_image = plan.image == plan::DOCKERFILE;
     if own_image {
         // The Dockerfile builds it; a build command has nothing to build in.
+        let files = app.clone();
+        tokio::task::spawn_blocking(move || open_to_image(&files))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("cannot prepare the project's files: {e}"))?;
         let request = Request::Image {
             app: project.id.clone(),
             release: number,
@@ -894,6 +899,11 @@ fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
             Some(_) if !kept => std::fs::rename(&in_release, &in_data)?,
             Some(meta) if meta.is_dir() => std::fs::remove_dir_all(&in_release)?,
             Some(_) => std::fs::remove_file(&in_release)?,
+            // Not there yet. A folder is made now: an app cannot make one
+            // through a link that leads nowhere. A file is the app's to make.
+            None if !kept && Path::new(path).extension().is_none() => {
+                std::fs::create_dir(&in_data)?
+            }
             None => {}
         }
         if let Some(parent) = in_release.parent() {
@@ -1725,6 +1735,28 @@ fn drop_rebuilt(root: &Path) -> io::Result<()> {
     gone.iter().try_for_each(std::fs::remove_dir_all)
 }
 
+/// Let everyone in the image read the project's files. `COPY` makes them
+/// root's there and keeps their modes, and the app runs as another user; on
+/// this server the release's own folder still keeps others out.
+fn open_to_image(app: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in walkdir::WalkDir::new(app).follow_links(false) {
+        let entry = entry?;
+        let kind = entry.file_type();
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        let mode = entry.metadata()?.permissions().mode();
+        let open = if kind.is_dir() || mode & 0o100 != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(open))?;
+    }
+    Ok(())
+}
+
 /// Copy a project: files and folders, and links that stay inside it.
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::create_dir(to)?;
@@ -1849,6 +1881,42 @@ mod tests {
             Path::new("/data/db.sqlite3")
         );
         assert!(std::fs::read_link(second.join("storage")).is_ok());
+    }
+
+    #[test]
+    fn a_kept_folder_is_there_before_the_app_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+        std::fs::create_dir_all(&app).unwrap();
+        let paths = ["var/uploads".to_string(), "app.db".to_string()];
+        keep_in_data(&app, &data, &paths).unwrap();
+        assert!(data.join("var/uploads").is_dir());
+        // The app makes its own file; an empty one could be taken for data.
+        assert!(!data.join("app.db").exists());
+        assert!(std::fs::read_link(app.join("app.db")).is_ok());
+    }
+
+    #[test]
+    fn an_images_files_can_be_read_by_its_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir_all(from.join("bin")).unwrap();
+        std::fs::write(from.join("s.js"), "x").unwrap();
+        std::fs::write(from.join("bin/run"), "x").unwrap();
+        let run = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(from.join("bin/run"), run).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        copy_tree(&from, &to).unwrap();
+        std::os::unix::fs::symlink(&outside, to.join("link")).unwrap();
+        open_to_image(&to).unwrap();
+        let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(to.join("s.js")), 0o644);
+        assert_eq!(mode(to.join("bin")), 0o755);
+        assert_eq!(mode(to.join("bin/run")), 0o755);
+        assert_eq!(mode(outside), 0o600);
     }
 
     #[test]

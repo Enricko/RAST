@@ -142,12 +142,12 @@ pub fn clean_persist(paths: &[String]) -> Result<Vec<String>, String> {
 
 /// What a framework keeps in its folder that has to outlive a deploy, when
 /// neither Settings nor `rast.toml` say: Laravel's `storage` and SQLite
-/// database, Django's SQLite database. A database file is kept whether or
+/// database (Laravel for Rust too), Django's SQLite database. A database file is kept whether or
 /// not it is there yet, since the app makes it; `storage` when the project
 /// or `data` (the app's `/data`) has it.
 pub fn usual_persist(dir: &Path, data: &Path) -> Vec<String> {
     let mut paths = Vec::new();
-    if dir.join("artisan").is_file() {
+    if dir.join("artisan").is_file() || super::plan::is_laravel_rust(dir) {
         let storage = [dir, data].iter().any(|root| {
             std::fs::symlink_metadata(root.join("storage")).is_ok_and(|meta| meta.is_dir())
         });
@@ -220,6 +220,20 @@ dockerfile = false
                 "storage".to_string(),
                 "database/database.sqlite".to_string()
             ]
+        );
+        // Laravel for Rust has no artisan: its crate says what it is.
+        let rust = tempfile::tempdir().unwrap();
+        let manifest = |krate: &str| {
+            let text = format!("[package]\nname = \"x\"\n[dependencies]\n{krate} = \"0.2\"");
+            std::fs::write(rust.path().join("Cargo.toml"), text).unwrap();
+        };
+        std::fs::create_dir_all(rust.path().join("storage/app")).unwrap();
+        manifest("axum");
+        assert!(usual_persist(rust.path(), data.path()).is_empty());
+        manifest("laravel-rust");
+        assert_eq!(
+            usual_persist(rust.path(), data.path()),
+            ["storage", "database/database.sqlite"]
         );
         // Django makes its database when it first runs.
         let django = tempfile::tempdir().unwrap();
