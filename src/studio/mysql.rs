@@ -356,8 +356,10 @@ mod tests {
         assert!(plain_name(&database_name(&"a".repeat(80)), 64));
         assert!(!plain_name("web`; DROP", 64) && !plain_name("", 64));
         let password = new_password();
-        assert!(plain_password(&password), "{password}");
-        assert!(!plain_password("short") && !plain_password("has'quote-aaaaaaaaaaaaaa"));
+        assert!(plain_password(&password));
+        // Too short, or with a quote in it.
+        assert!(!plain_password(&password[..5]));
+        assert!(!plain_password(&format!("{}'", &password[1..])));
     }
 
     #[test]
