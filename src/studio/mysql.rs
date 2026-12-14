@@ -258,14 +258,14 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
     }
     let user = account(state, owner)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.public_message())?
         .ok_or("the app's owner can no longer sign in, so their MySQL cannot start")?;
     switch(state, &MYSQL, owner, true)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message())?;
     crate::sandbox::ready_home(&state.db, &state.storage, &user)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message())?;
     let mut started = state.mysql.start(state, &user).await;
     if started.as_ref().is_err_and(|e| e.code == "unavailable") {
         // The first start makes the data directory and can outlast one wait

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use super::{clean_command, clean_health_path, clean_rel_dir};
 
 pub const NAME: &str = "rast.toml";
-const MAX_BYTES: u64 = 64 * 1024;
+pub const MAX_BYTES: u64 = 64 * 1024;
 /// The most paths kept in `/data`.
 pub const MAX_PERSIST: usize = 20;
 

@@ -46,6 +46,8 @@ impl TestServer {
         )
         .expect("config");
         let state = AppState::new(cfg).await.expect("state");
+        // Not the Cloudflare Tunnel of the machine the tests run on.
+        state.studio.tunnel.only(&[]);
         let app = api::router(state.clone());
         Self {
             _dir: dir,
@@ -9110,6 +9112,204 @@ async fn a_web_app_answers_at_its_own_domain() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A page that answers as `cloudflared`'s status page does.
+async fn tunnel_page(diag: &'static str, config: &'static str) -> u16 {
+    use axum::routing::get;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new()
+        .route("/diag/tunnel", get(move || async move { diag }))
+        .route("/quicktunnel", get(|| async { r#"{"hostname":""}"# }))
+        .route("/config", get(move || async move { config }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+#[tokio::test]
+async fn a_web_apps_domains_lead_to_the_tunnel_rast_finds() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>shop</p>").unwrap();
+    let call = |method: &'static str, path: String, body: Option<Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let setup = || "/api/studio/domains".to_string();
+    let (_, body) = call("GET", setup(), None).await;
+    assert!(
+        body["target"].is_null() && body["tunnel"].is_null(),
+        "{body}"
+    );
+
+    const ID: &str = "1b2c3d4e-0000-4000-8000-123456789abc";
+    let port = tunnel_page(
+        r#"{"tunnelID":"1b2c3d4e-0000-4000-8000-123456789abc","connections":[{"isConnected":true}]}"#,
+        r#"{"version":-1,"config":{"ingress":[
+            {"hostname":"drive.example.invalid","path":null,"service":"http://127.0.0.1:8090"},
+            {"hostname":"","path":null,"service":"http_status:404"}]}}"#,
+    )
+    .await;
+    server.state.studio.tunnel.only(&[port]);
+    let (_, body) = call("GET", setup(), None).await;
+    let tunnel = json!({"kind": "tunnel", "value": ID});
+    assert_eq!(body["target"], tunnel, "{body}");
+    assert_eq!(body["chosen"], false);
+    assert_eq!(
+        body["tunnel"],
+        json!({"id": ID, "connected": true, "others": "http_status:404", "passes": false, "dashboard": false})
+    );
+
+    // Nobody had to say it: a domain's record leads there.
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Shop", "folder": "/site"})),
+    )
+    .await;
+    let base = format!(
+        "/api/studio/projects/{}",
+        body["project"]["id"].as_str().unwrap()
+    );
+    let (status, body) = call(
+        "POST",
+        format!("{base}/domains"),
+        Some(json!({"domain": "drive.example.invalid", "record": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No token, so no record was made.
+    assert!(body["record"].is_null(), "{body}");
+    let domain = &body["project"]["domains"][0];
+    assert_eq!(domain["record"]["kind"], "CNAME");
+    assert_eq!(domain["record"]["value"], format!("{ID}.cfargotunnel.com"));
+
+    // Another way in is chosen, and given back to what RAST finds.
+    let address = json!({"kind": "address", "value": "203.0.113.9"});
+    let (_, body) = call("PUT", setup(), Some(address.clone())).await;
+    assert_eq!(body["target"], address, "{body}");
+    assert_eq!(body["chosen"], true);
+    let (status, _) = call("PUT", setup(), Some(json!({"kind": "carrier pigeon"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call("PUT", setup(), Some(json!({"kind": "found"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["target"], &body["chosen"]),
+        (&tunnel, &json!(false)),
+        "{body}"
+    );
+    // Its client is away for a while: the way in stays known.
+    server.state.studio.tunnel.only(&[]);
+    let (_, body) = call("GET", setup(), None).await;
+    assert!(body["tunnel"].is_null(), "{body}");
+    assert_eq!(body["target"], tunnel, "{body}");
+
+    let (status, body) = call("GET", format!("{}/names", setup()), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["zones"].is_array() && body["names"] == json!([]),
+        "{body}"
+    );
+    let (status, _) = call("GET", format!("{}/names?project=nobodys", setup()), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_web_app_shows_the_env_files_of_its_folder() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/shop");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>shop</p>").unwrap();
+    std::fs::write(site.join(".env"), "APP_ENV=local\nAPP_DEBUG=true\n").unwrap();
+    std::fs::write(site.join(".env.example"), "APP_ENV=\nMAIL_HOST=\n").unwrap();
+    let call = |method: &'static str, path: String, body: Option<Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+            body
+        }
+    };
+
+    // Before it is an app too.
+    let body = call("GET", "/api/studio/folder?folder=/shop".into(), None).await;
+    assert_eq!(body["env"][0]["name"], ".env", "{body}");
+    assert_eq!(body["env"][0]["text"], "APP_ENV=local\nAPP_DEBUG=true\n");
+    assert_eq!(body["env"][1]["name"], ".env.example");
+
+    let body = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Shop", "folder": "/shop"})),
+    )
+    .await;
+    let base = format!(
+        "/api/studio/projects/{}",
+        body["project"]["id"].as_str().unwrap()
+    );
+    let env = || call("GET", format!("{base}/env"), None);
+    let body = env().await;
+    assert_eq!(body["env"], json!({}));
+    assert_eq!(body["files"]["from"], "folder", "{body}");
+    assert_eq!(body["files"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(body["files"]["newer"], false);
+    let body = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["live"]["number"], 1, "{body}");
+    assert_eq!(body["project"]["pending"], false, "{body}");
+    assert_eq!(env().await["files"]["newer"], false);
+    // It is the app's, not its visitors'.
+    let (status, _, _) = server
+        .request("GET", "/app/shop/.env", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Changed in the folder: the live one has the older copy until a deploy.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    std::fs::write(site.join(".env"), "APP_ENV=production\n").unwrap();
+    let body = env().await;
+    assert_eq!(body["files"]["newer"], true, "{body}");
+    assert_eq!(body["files"]["items"][0]["text"], "APP_ENV=production\n");
+    call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(env().await["files"]["newer"], false);
+
+    // Saved here: not live before the next deployment, and said so.
+    let body = call(
+        "PUT",
+        format!("{base}/env"),
+        Some(json!({"env": {"APP_DEBUG": "false"}})),
+    )
+    .await;
+    assert_eq!(body["project"]["pending"], true, "{body}");
+    let body = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["pending"], false, "{body}");
+    let body = call("PATCH", base.clone(), Some(json!({"publicDir": "www"}))).await;
+    assert_eq!(body["project"]["pending"], true, "{body}");
+    let body = call("PATCH", base.clone(), Some(json!({"publicDir": ""}))).await;
+    assert_eq!(body["project"]["pending"], false, "{body}");
+
+    // The folder is gone: the app's own variables are still there.
+    std::fs::rename(&site, site.with_file_name("elsewhere")).unwrap();
+    let body = env().await;
+    assert_eq!(body["env"]["APP_DEBUG"], "false");
+    assert_eq!(body["files"]["items"], json!([]));
+    assert!(body["files"]["problem"].is_string(), "{body}");
+}
+
 #[tokio::test]
 async fn a_web_app_waits_for_promote_at_its_staging_address() {
     let server = TestServer::start().await;
@@ -9198,16 +9398,44 @@ async fn a_web_app_waits_for_promote_at_its_staging_address() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["baseDomain"], "apps.example.invalid");
+    assert_eq!(body["base"]["state"], "waiting", "{body}");
+    // Its name is known; it is no address of the app before it leads here.
     let (_, body) = call("GET", base.clone(), None).await;
     assert_eq!(
-        body["project"]["baseUrl"],
-        "https://shop.apps.example.invalid/"
+        body["project"]["base"],
+        json!({"domain": "shop.apps.example.invalid", "state": "waiting", "taken": null})
     );
+    assert!(body["project"]["baseUrl"].is_null(), "{body}");
     assert_eq!(
         body["project"]["stagingUrl"],
-        "https://shop--staging.apps.example.invalid/"
+        format!("/api/studio/projects/{id}/staging/")
     );
     let ask = |name: &str| format!("/.well-known/rast-web-app-domain?domain={name}");
+    // The name a check asks for is answered, for that check only.
+    let check = "rast-check.apps.example.invalid".to_string();
+    let probe = || "/.well-known/rast-web-app".to_string();
+    let (status, answer) = visit(check.clone(), probe()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, server.state.studio.probe_answer);
+    assert_eq!(
+        visit(check.clone(), "/".into()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        visit("127.0.0.1:8722".into(), ask(&check)).await.0,
+        StatusCode::OK
+    );
+    for other in [
+        "other.apps.example.invalid",
+        "rast-check.example.invalid",
+        "a.rast-check.apps.example.invalid",
+    ] {
+        assert_eq!(
+            visit(other.into(), probe()).await.0,
+            StatusCode::NOT_FOUND,
+            "{other}"
+        );
+    }
     let at = || "127.0.0.1:8722".to_string();
     let staging = "shop--staging.apps.example.invalid".to_string();
     let live = "shop.apps.example.invalid".to_string();

@@ -323,6 +323,19 @@ fn breadcrumbs(server: &str) -> Vec<BreadcrumbDto> {
     out
 }
 
+/// What is in a server folder.
+async fn entries(user: &AuthUser, folder: &str) -> AppResult<Vec<FileStat>> {
+    let answer = ask(
+        user,
+        FileAction::List {
+            path: folder.to_string(),
+        },
+    )
+    .await?;
+    serde_json::from_value(answer.get("entries").cloned().unwrap_or(Value::Null))
+        .map_err(|e| AppError::internal(format!("root helper answer: {e}")))
+}
+
 /// A server folder as a File Station listing.
 #[allow(clippy::too_many_arguments)]
 pub async fn list(
@@ -335,16 +348,7 @@ pub async fn list(
     page: i64,
     per_page: i64,
 ) -> AppResult<ListingDto> {
-    let answer = ask(
-        user,
-        FileAction::List {
-            path: server.to_string(),
-        },
-    )
-    .await?;
-    let stats: Vec<FileStat> =
-        serde_json::from_value(answer.get("entries").cloned().unwrap_or(Value::Null))
-            .map_err(|e| AppError::internal(format!("root helper answer: {e}")))?;
+    let stats = entries(user, server).await?;
     let mut entries: Vec<EntryDto> = stats.into_iter().map(|stat| entry(server, stat)).collect();
     if let Some(query) = q.map(str::trim).filter(|query| !query.is_empty()) {
         let needle = query.to_lowercase();
@@ -487,6 +491,63 @@ pub async fn copy_for_rast(user: &AuthUser, from: &str, to: &Path) -> AppResult<
     )
     .await
     .map(|_| ())
+}
+
+/// A small file's text, or why it is not read.
+pub struct SmallFile {
+    pub name: String,
+    /// Unix milliseconds.
+    pub modified: i64,
+    pub text: Result<String, String>,
+}
+
+/// The files of a server folder that `wanted` names: at most `most` of
+/// them, with at most `limit` bytes each. What a link leads to is not one
+/// of the folder's files.
+pub async fn small_files(
+    user: &AuthUser,
+    folder: &str,
+    wanted: impl Fn(&str) -> bool,
+    most: usize,
+    limit: u64,
+) -> AppResult<Vec<SmallFile>> {
+    let mut stats = entries(user, folder).await?;
+    stats.retain(|stat| stat.kind != "dir" && wanted(&stat.name));
+    stats.sort_by(|a, b| a.name.cmp(&b.name));
+    stats.truncate(most);
+    let mut files = Vec::with_capacity(stats.len());
+    for stat in stats {
+        let name = stat.name;
+        let text = if stat.link.is_some() || stat.special.is_some() {
+            Err(format!("{name} has to be a file of the project"))
+        } else if stat.size > limit {
+            Err(format!("{name} is larger than {} KB", limit / 1024))
+        } else {
+            let bytes = read_small(user, &child(folder, &name)?, limit).await?;
+            String::from_utf8(bytes).map_err(|_| format!("{name} is not text"))
+        };
+        files.push(SmallFile {
+            name,
+            modified: stat.modified,
+            text,
+        });
+    }
+    Ok(files)
+}
+
+async fn read_small(user: &AuthUser, path: &str, limit: u64) -> AppResult<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let (answer, reader) = client()
+        .read_file(user.id, path, 0, limit)
+        .await
+        .map_err(error)?;
+    let length = answer.get("length").and_then(Value::as_u64).unwrap_or(0);
+    let mut bytes = Vec::new();
+    reader
+        .take(length.min(limit))
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok(bytes)
 }
 
 /// Whether a copy or move touches Server folders.

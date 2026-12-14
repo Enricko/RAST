@@ -6,13 +6,16 @@
 //! * [`deploy`]: releases, the switch to a new one, rollback, start and stop;
 //! * [`containers`]: what the Docker worker does for them;
 //! * [`domains`]: domains of their own, and the listener that answers them;
+//! * [`tunnel`]: the Cloudflare Tunnel on this server that leads there;
 //! * [`found`]: what RAST sees in a folder, before it is an app too;
+//! * [`dotenv`]: the `.env` files a project brings along;
 //! * [`serve`]: the pages and the way to an app's server.
 
 pub mod cloudflare;
 pub mod containers;
 pub mod deploy;
 pub mod domains;
+pub mod dotenv;
 pub mod found;
 pub mod git;
 pub mod mysql;
@@ -20,6 +23,7 @@ pub mod package;
 pub mod plan;
 pub mod project_file;
 pub mod serve;
+pub mod tunnel;
 pub mod watch;
 
 use std::{collections::BTreeMap, path::PathBuf};
@@ -133,8 +137,12 @@ pub struct ProjectView {
     pub staged: Option<deploy::Release>,
     /// Its address: under the base domain, else RAST's own (owner only).
     pub staging_url: Option<String>,
-    /// `https://<name>.<base domain>/`, once a base domain is chosen.
+    /// Its name under the base domain, once one is chosen.
+    pub base: Option<domains::BaseName>,
+    /// `https://<name>.<base domain>/`, when that opens it.
     pub base_url: Option<String>,
+    /// Something was saved that the live deployment does not have.
+    pub pending: bool,
     /// The database of the live deployment.
     pub database: Option<mysql::Shown>,
     /// The one its next deployment gets.
@@ -520,10 +528,13 @@ async fn project_folder(state: &AppState, user: &AuthUser, folder: &str) -> AppR
 pub async fn look_at(state: &AppState, user: &AuthUser, folder: &str) -> AppResult<found::Found> {
     let folder = project_folder(state, user, folder.trim()).await?;
     // Only the root helper reads Server folders; a deploy copies them first.
-    if crate::storage::server::server_path(&folder).is_some() {
+    if let Some(server) = crate::storage::server::server_path(&folder) {
+        let env = dotenv::on_server(user, &server).await?;
         return Ok(found::Found {
             folder,
             ready: true,
+            mysql: found::mysql_wanted(&env),
+            env,
             ..Default::default()
         });
     }
@@ -639,7 +650,7 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
                     .map_err(|e| AppError::internal(e.to_string()))?;
                 (Some(detected), None)
             }
-            Err(error) => (None, Some(error.to_string())),
+            Err(error) => (None, Some(error.public_message())),
         }
     };
     let latest = deploy::releases(&state.db, &project.id)
@@ -651,12 +662,13 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         None => None,
     };
     let staged = deploy::staged(&state.db, &project.id).await?;
-    let base = domains::base_domain(&state.db)
-        .await
-        .map(|base| domains::base_urls(&base, &project.slug));
-    let staging_url = staged.as_ref().map(|_| match &base {
-        Some((_, staging)) => staging.clone(),
-        None => format!("/api/studio/projects/{}/staging/", project.id),
+    let base = domains::base_name(state, &project.slug).await;
+    let opens = base.as_ref().filter(|base| base.opens());
+    let base_url = opens.map(|base| format!("https://{}/", base.domain));
+    let staging_url = staged.as_ref().map(|_| {
+        opens
+            .and_then(domains::BaseName::staging_url)
+            .unwrap_or_else(|| format!("/api/studio/projects/{}/staging/", project.id))
     });
     // Also while the release before it is being ended: the next deploy can
     // start after that.
@@ -682,6 +694,10 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
             Some(_) => "running",
             None => "down",
         }
+    };
+    let pending = match &live {
+        Some(one) if project.deployed => deploy::pending(state, &project, one.number),
+        _ => false,
     };
     let env = deploy::own_env(state, &project).unwrap_or_default();
     let env_names = env.keys().cloned().collect();
@@ -720,7 +736,9 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         on_server,
         staged,
         staging_url,
-        base_url: base.map(|(live, _)| live),
+        base,
+        base_url,
+        pending,
         database: database.as_ref().map(mysql::Shown::from),
         next_database,
         shows_errors,

@@ -5,14 +5,19 @@
 //! That listener answers for the domains in `web_app_domains` and nothing
 //! else: RAST's desktop and API are not behind it.
 //!
+//! Where they have to lead is the Cloudflare Tunnel RAST finds on this server
+//! ([`super::tunnel`]), or what an administrator chose instead.
+//!
 //! A domain is checked the way visitors reach it: RAST asks the domain's own
 //! nameservers where it leads and fetches [`PROBE_PATH`] from there. Only
-//! this server knows the answer ([`StudioManager::probe_answer`]).
+//! this server knows the answer ([`StudioManager::probe_answer`]). When that
+//! fails, [`judge`] says where the way to the app stops.
 
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -38,7 +43,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{changed, get_project, owner_may_run, serve, SandboxProject};
+use super::{changed, get_project, owner_may_run, serve, tunnel::Tunnel, SandboxProject};
 use crate::{
     config::Config,
     db::{get_setting, now_ms, set_setting},
@@ -52,18 +57,34 @@ pub const PROBE_PATH: &str = "/.well-known/rast-web-app";
 /// `ask`): `?domain=` is an app's (200) or not (404).
 pub const ASK_PATH: &str = "/.well-known/rast-web-app-domain";
 const TARGET: &str = "webapps.domainTarget";
+/// The tunnel RAST found last: it stays known while its client restarts.
+const FOUND: &str = "webapps.foundTunnel";
 const BASE: &str = "webapps.baseDomain";
+/// What the last check of the base domain found.
+const BASE_CHECK: &str = "webapps.baseDomainCheck";
+/// The name under the base domain that a check asks for.
+const CHECK: &str = "rast-check";
 /// After an app's name, the address of its staged deployment.
 pub const STAGING: &str = "--staging";
 const MAX_DOMAINS: i64 = 20;
+const MAX_PROBE: usize = 4096;
 const STEP: Duration = Duration::from_secs(8);
+const CONNECT: Duration = Duration::from_secs(4);
 /// How often the background looks for domains to check.
 const ROUND: Duration = Duration::from_secs(30);
+/// The pauses between the checks after a domain or a record was added.
+const SOON: [Duration; 5] = [
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+];
 const MINUTE: i64 = 60_000;
 
 // ---------------------------------------------------------------- target
 
-/// Where domains have to lead, chosen once for the server.
+/// Where domains have to lead, one way for the whole server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "lowercase")]
 pub enum Target {
@@ -124,13 +145,43 @@ impl Target {
     }
 }
 
-pub async fn target(pool: &SqlitePool) -> Option<Target> {
+/// The way in an administrator chose.
+pub async fn chosen(pool: &SqlitePool) -> Option<Target> {
     serde_json::from_str(&get_setting(pool, TARGET).await?).ok()
 }
 
-pub async fn set_target(pool: &SqlitePool, target: Target) -> AppResult<Target> {
-    let target = target.checked()?;
-    let text = serde_json::to_string(&target).map_err(|e| AppError::internal(e.to_string()))?;
+/// Where domains have to lead: what was chosen, else the tunnel RAST found.
+pub async fn target(pool: &SqlitePool) -> Option<Target> {
+    if let Some(chosen) = chosen(pool).await {
+        return Some(chosen);
+    }
+    Target::Tunnel(get_setting(pool, FOUND).await?)
+        .checked()
+        .ok()
+}
+
+/// The Cloudflare Tunnel that runs on this server now.
+pub async fn tunnel(state: &AppState) -> Option<Tunnel> {
+    let found = state.studio.tunnel.now(state.config.apps_bind).await;
+    if let Some(Tunnel { id, .. }) = &found {
+        if get_setting(&state.db, FOUND).await.as_ref() != Some(id) {
+            if let Err(error) = set_setting(&state.db, FOUND, id).await {
+                tracing::warn!(%error, "cannot keep the tunnel that was found");
+            }
+        }
+    }
+    found
+}
+
+/// Choose the way in, or leave it to what RAST finds.
+pub async fn set_target(pool: &SqlitePool, target: Option<Target>) -> AppResult<Option<Target>> {
+    let target = target.map(Target::checked).transpose()?;
+    let text = match &target {
+        Some(target) => {
+            serde_json::to_string(target).map_err(|e| AppError::internal(e.to_string()))?
+        }
+        None => String::new(),
+    };
     set_setting(pool, TARGET, &text).await?;
     Ok(target)
 }
@@ -144,28 +195,145 @@ pub async fn base_domain(pool: &SqlitePool) -> Option<String> {
 
 /// Choose the base domain, or none with an empty name.
 pub async fn set_base_domain(state: &AppState, raw: &str) -> AppResult<Option<String>> {
-    if raw.trim().is_empty() {
-        set_setting(&state.db, BASE, "").await?;
-        return Ok(None);
+    let base = match raw.trim() {
+        "" => None,
+        name => Some(clean_domain(name)?),
+    };
+    if base.is_some() && base == rast_host(&state.config) {
+        return Err(AppError::conflict(
+            "this is RAST's own address; choose a domain whose names are free for the apps",
+        ));
     }
-    let base = clean_domain(raw)?;
-    if let Some(rast) = rast_host(&state.config) {
-        if rast == base {
-            return Err(AppError::conflict(
-                "this is RAST's own address; choose a domain for the apps only, such as apps.example.com",
-            ));
-        }
+    if base != base_domain(&state.db).await {
+        // What was found about the one before says nothing about this one.
+        set_setting(&state.db, BASE_CHECK, "").await?;
+        set_setting(&state.db, BASE, base.as_deref().unwrap_or_default()).await?;
     }
-    set_setting(&state.db, BASE, &base).await?;
-    Ok(Some(base))
+    Ok(base)
 }
 
-/// The app's own name under the base domain, and its staging name.
-pub fn base_urls(base: &str, slug: &str) -> (String, String) {
-    (
-        format!("https://{slug}.{base}/"),
-        format!("https://{slug}{STAGING}.{base}/"),
-    )
+/// What the last check of the base domain found.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct BaseCheck {
+    state: String,
+    detail: String,
+    dns: Dns,
+    changed_at: i64,
+    checked_at: i64,
+}
+
+/// The base domain with what a check found, as a domain of an app is shown:
+/// its record is the one for every name under it.
+pub async fn base_view(pool: &SqlitePool) -> Option<Domain> {
+    let base = base_domain(pool).await?;
+    let check: BaseCheck = get_setting(pool, BASE_CHECK)
+        .await
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let record = target(pool)
+        .await
+        .map(|target| target.record(&format!("*.{base}"), check.dns.zone.as_deref()));
+    Some(Domain {
+        domain: base,
+        project_id: String::new(),
+        state: match check.state.as_str() {
+            "" => "waiting".into(),
+            _ => check.state,
+        },
+        detail: check.detail,
+        dns: check.dns,
+        record,
+        created_at: check.changed_at,
+        changed_at: check.changed_at,
+        checked_at: (check.checked_at > 0).then_some(check.checked_at),
+    })
+}
+
+/// Look where the names under the base domain lead now.
+pub async fn check_base(state: &AppState) -> AppResult<()> {
+    let Some(before) = base_view(&state.db).await else {
+        return Ok(());
+    };
+    let name = format!("{CHECK}.{}", before.domain);
+    let found = look(state, &name, &format!("*.{}", before.domain), &before).await;
+    let detail = match found.state.as_str() {
+        "live" => format!("Every app opens at its own name under {}.", before.domain),
+        _ => found.detail,
+    };
+    let now = now_ms();
+    let moved = before.state != found.state || before.checked_at.is_none();
+    let said = moved || before.detail != detail || before.dns != found.dns;
+    let check = BaseCheck {
+        state: found.state,
+        detail,
+        dns: found.dns,
+        changed_at: if moved { now } else { before.changed_at },
+        checked_at: now,
+    };
+    if base_domain(&state.db).await.as_ref() != Some(&before.domain) {
+        // Another one was chosen meanwhile.
+        return Ok(());
+    }
+    let text = serde_json::to_string(&check).map_err(|e| AppError::internal(e.to_string()))?;
+    set_setting(&state.db, BASE_CHECK, &text).await?;
+    if said {
+        setup_changed(state);
+    }
+    Ok(())
+}
+
+/// Tell administrators that the way to the apps' domains changed.
+pub fn setup_changed(state: &AppState) {
+    state
+        .events
+        .publish_admin("studio.changed", serde_json::json!({ "reason": "domains" }));
+}
+
+/// Whether `host` is the name under the base domain that a check asks for.
+async fn is_check_name(pool: &SqlitePool, host: &str) -> bool {
+    match host.strip_prefix(CHECK).and_then(|it| it.strip_prefix('.')) {
+        Some(rest) => base_domain(pool).await.as_deref() == Some(rest),
+        None => false,
+    }
+}
+
+/// An app's name under the base domain.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseName {
+    pub domain: String,
+    /// The base domain's own state.
+    pub state: String,
+    /// Where a rule of the tunnel's own sends this name, instead of here.
+    pub taken: Option<String>,
+}
+
+impl BaseName {
+    /// It opens the app now.
+    pub fn opens(&self) -> bool {
+        self.state == "live" && self.taken.is_none()
+    }
+
+    /// Where the deployment that waits for Promote is, under the same base.
+    pub fn staging_url(&self) -> Option<String> {
+        let (slug, base) = self.domain.split_once('.')?;
+        Some(format!("https://{slug}{STAGING}.{base}/"))
+    }
+}
+
+pub async fn base_name(state: &AppState, slug: &str) -> Option<BaseName> {
+    let base = base_view(&state.db).await?;
+    let domain = format!("{slug}.{}", base.domain);
+    let tunnel = match target(&state.db).await {
+        Some(Target::Tunnel(id)) => tunnel(state).await.filter(|it| it.id == id),
+        _ => None,
+    };
+    Some(BaseName {
+        taken: tunnel.and_then(|tunnel| tunnel.elsewhere(&domain)),
+        state: base.state,
+        domain,
+    })
 }
 
 /// The app a name under the base domain is for, and whether it is the
@@ -205,7 +373,7 @@ async fn answers(state: &AppState, project: &SandboxProject, staged: bool) -> Ap
 
 // ---------------------------------------------------------------- domains
 
-/// What DNS said about a domain.
+/// What a check found about a domain: what DNS said, and what is in the way.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Dns {
@@ -217,6 +385,33 @@ pub struct Dns {
     pub cloudflare: bool,
     pub cname: Option<String>,
     pub addresses: Vec<IpAddr>,
+    /// Where a rule of the tunnel's own sends this name, instead of to RAST.
+    pub rule: Option<String>,
+    /// Where the way to the app stops.
+    pub stop: Stop,
+}
+
+/// The first thing that keeps a domain from its app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stop {
+    /// Nothing, or it was not checked yet.
+    #[default]
+    None,
+    /// DNS does not know the name.
+    Name,
+    /// The tunnel needs the domain's DNS at Cloudflare.
+    Nameservers,
+    /// It has no record, or one that leads elsewhere.
+    Record,
+    /// The tunnel has a rule of its own for it.
+    Rule,
+    /// The tunnel is not connected, or hands other names to something else.
+    Tunnel,
+    /// It leads to this server, where RAST is not the one that answers.
+    Server,
+    /// Its certificate for HTTPS is missing.
+    Certificate,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -229,7 +424,7 @@ pub struct Domain {
     pub state: String,
     pub detail: String,
     pub dns: Dns,
-    /// What to make at the DNS provider, once [`target`] is chosen.
+    /// What to make at the DNS provider, once [`target`] is known.
     pub record: Option<Record>,
     pub created_at: i64,
     #[serde(skip)]
@@ -365,17 +560,16 @@ pub async fn check(state: &AppState, project: &SandboxProject, domain: &str) -> 
         .await?
         .filter(|one| one.project_id == project.id)
         .ok_or(AppError::NotFound("this app has no such domain"))?;
-    let dns = look_up(domain).await;
-    let (now_state, detail) = judge(domain, &dns, &state.studio.probe_answer).await;
+    let found = look(state, domain, domain, &before).await;
     let now = now_ms();
-    let moved = before.state != now_state;
+    let moved = before.state != found.state;
     sqlx::query(
         "UPDATE web_app_domains SET state = ?, detail = ?, dns = ?, checked_at = ?, changed_at = ?
          WHERE domain = ? AND project_id = ?",
     )
-    .bind(now_state)
-    .bind(&detail)
-    .bind(serde_json::to_string(&dns).unwrap_or_else(|_| "{}".into()))
+    .bind(&found.state)
+    .bind(&found.detail)
+    .bind(serde_json::to_string(&found.dns).unwrap_or_else(|_| "{}".into()))
     .bind(now)
     .bind(if moved { now } else { before.changed_at })
     .bind(domain)
@@ -383,12 +577,49 @@ pub async fn check(state: &AppState, project: &SandboxProject, domain: &str) -> 
     .execute(&state.db)
     .await?;
     if moved {
-        tracing::info!(domain, state = now_state, "a web app's domain changed");
+        tracing::info!(domain, state = found.state, "a web app's domain changed");
     }
-    if moved || detail != before.detail || dns != before.dns {
+    if moved || found.detail != before.detail || found.dns != before.dns {
         changed(state, project, "domains");
     }
     Ok(())
+}
+
+/// Look again soon and a few times more: a record made just now is there
+/// within seconds, and nobody should have to ask for that.
+pub fn check_soon(state: &AppState, project: &SandboxProject, domain: &str) {
+    let (state, project, domain) = (state.clone(), project.clone(), domain.to_string());
+    tokio::spawn(async move {
+        for wait in SOON {
+            tokio::time::sleep(wait).await;
+            let there = find(&state.db, &domain).await;
+            if !matches!(there, Ok(Some(one)) if one.project_id == project.id && one.state != "live")
+            {
+                return;
+            }
+            if check(&state, &project, &domain).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// The same for the base domain, beginning now.
+pub fn check_base_soon(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        for wait in std::iter::once(Duration::ZERO).chain(SOON) {
+            tokio::time::sleep(wait).await;
+            if let Err(error) = check_base(&state).await {
+                tracing::debug!(%error, "the base domain's check failed");
+                return;
+            }
+            let found = base_view(&state.db).await;
+            if found.is_none_or(|base| base.state == "live") {
+                return;
+            }
+        }
+    });
 }
 
 /// Check domains that wait every minute for a day after something changed,
@@ -409,117 +640,396 @@ fn due(domain: &Domain, now: i64) -> bool {
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
+        let mut before = None;
         loop {
-            tokio::time::sleep(ROUND).await;
-            let rows = match sqlx::query("SELECT * FROM web_app_domains")
-                .fetch_all(&state.db)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot read the web apps' domains");
-                    continue;
-                }
-            };
-            for row in &rows {
-                let domain = row_to_domain(row, None);
-                if !due(&domain, now_ms()) {
-                    continue;
-                }
-                let Ok(Some(project)) = get_project(&state.db, &domain.project_id).await else {
-                    continue;
-                };
-                if let Err(error) = check(&state, &project, &domain.domain).await {
-                    tracing::debug!(domain = domain.domain, %error, "a domain's check failed");
-                }
+            let found = tunnel(&state).await;
+            // Its client started, stopped or got other rules: what waits may
+            // be there now, and the window shows the tunnel.
+            let other = before.as_ref().is_some_and(|before| *before != found);
+            if other {
+                setup_changed(&state);
             }
+            before = Some(found);
+            if let Err(error) = round(&state, other).await {
+                tracing::warn!(%error, "cannot read the web apps' domains");
+            }
+            tokio::time::sleep(ROUND).await;
         }
     });
 }
 
-/// What a check means for people who open the domain.
-async fn judge(domain: &str, dns: &Dns, answer: &str) -> (&'static str, String) {
-    if dns.addresses.is_empty() {
-        let why = match &dns.cname {
-            Some(to) if to.ends_with(".cfargotunnel.com") => format!(
-                "{domain} leads to a tunnel, which works once its DNS is at Cloudflare, in the tunnel's account, with the record's proxy on."
-            ),
-            Some(to) => format!("{domain} leads to {to}, which has no address."),
-            None => format!("DNS has no record for {domain} yet."),
+/// Check what is due; with `all`, everything that waits.
+async fn round(state: &AppState, all: bool) -> AppResult<()> {
+    let rows = sqlx::query("SELECT * FROM web_app_domains")
+        .fetch_all(&state.db)
+        .await?;
+    for row in &rows {
+        let domain = row_to_domain(row, None);
+        if !due(&domain, now_ms()) && !(all && domain.state != "live") {
+            continue;
+        }
+        let Ok(Some(project)) = get_project(&state.db, &domain.project_id).await else {
+            continue;
         };
-        return ("waiting", why);
+        if let Err(error) = check(state, &project, &domain.domain).await {
+            tracing::debug!(domain = domain.domain, %error, "a domain's check failed");
+        }
     }
-    let secure = probe(domain, &dns.addresses, 443, true).await;
-    if secure.as_ref().is_ok_and(|found| found.is(answer)) {
-        return ("live", format!("https://{domain} opens this app."));
+    if let Some(base) = base_view(&state.db).await {
+        if due(&base, now_ms()) || (all && base.state != "live") {
+            check_base(state).await?;
+        }
     }
-    let plain = probe(domain, &dns.addresses, 80, false).await;
-    if plain.as_ref().is_ok_and(|found| found.is(answer)) {
-        return (
-            "insecure",
-            format!("{domain} leads here. Its certificate for HTTPS is still missing."),
-        );
-    }
-    let why = match secure.or(plain) {
-        Ok(Found { status, .. }) => format!(
-            "{domain} leads to a server that answers with HTTP {status} instead of this app. Check the record's value, and that the tunnel or proxy hands this name to RAST."
-        ),
-        Err(why) => format!("{domain} has an address, but nothing answers there yet ({why})."),
-    };
-    ("waiting", why)
+    Ok(())
 }
 
-struct Found {
-    status: u16,
-    text: String,
+// ---------------------------------------------------------------- the way
+
+/// What a check found.
+struct Look {
+    state: String,
+    detail: String,
+    dns: Dns,
+}
+
+/// The way visitors are meant to take, as RAST knows it.
+struct Way {
+    target: Option<Target>,
+    /// The tunnel they come through, when it runs here.
+    tunnel: Option<Tunnel>,
+    /// RAST's listener for apps runs.
+    listening: bool,
+}
+
+/// What a visitor of a name meets.
+#[derive(Debug)]
+enum Met {
+    /// This server's listener, with HTTPS.
+    Here,
+    /// The same, with plain HTTP only.
+    Plain,
+    /// A server, but no certificate that a browser takes.
+    NoCertificate,
+    /// No address to go to.
+    Nowhere,
+    /// Somebody else.
+    Other(Found),
+    /// No answer, and why.
+    Silent(String),
+}
+
+/// Follow a name the way its visitors do. `shown` is what people call it:
+/// itself, or `*.<base>` for the base domain's check.
+async fn look(state: &AppState, name: &str, shown: &str, before: &Domain) -> Look {
+    let found = tunnel(state).await;
+    let target = target(&state.db).await;
+    let way = Way {
+        // Another tunnel than the chosen one says nothing about the way.
+        tunnel: found.filter(|it| target == Some(Target::Tunnel(it.id.clone()))),
+        target,
+        listening: state
+            .studio
+            .domains_listen
+            .load(std::sync::atomic::Ordering::Relaxed),
+    };
+    let Some(mut dns) = look_up(name).await else {
+        // This server's own DNS is away: what was found before still stands.
+        return Look {
+            state: before.state.clone(),
+            detail: match before.checked_at {
+                Some(_) => before.detail.clone(),
+                None => "This server cannot ask DNS now; RAST tries again by itself.".into(),
+            },
+            dns: before.dns.clone(),
+        };
+    };
+    let met = visit(name, &dns.addresses, &state.studio.probe_answer).await;
+    let (state, stop, detail) = judge(name, shown, &dns, &met, &way);
+    dns.stop = stop;
+    dns.rule = match stop {
+        Stop::None => None,
+        _ => way.tunnel.and_then(|tunnel| tunnel.elsewhere(name)),
+    };
+    Look {
+        state: state.into(),
+        detail,
+        dns,
+    }
+}
+
+/// What a check means for people who open the name: its state, where the way
+/// to the app stops, and that in a sentence.
+fn judge(name: &str, shown: &str, dns: &Dns, met: &Met, way: &Way) -> (&'static str, Stop, String) {
+    let waiting = |stop: Stop, why: String| ("waiting", stop, why);
+    let zone = dns.zone.as_deref().unwrap_or_default();
+    let certificate = match levels_below(name, zone) {
+        Some(levels) if dns.cloudflare && levels > 1 => format!(
+            "Cloudflare's free certificate is for {zone} and one level below it, not for {shown}."
+        ),
+        _ => format!("The certificate for {shown} is not there yet."),
+    };
+    match met {
+        Met::Here => {
+            return (
+                "live",
+                Stop::None,
+                format!("https://{shown} opens this app."),
+            )
+        }
+        Met::Plain => {
+            return (
+                "insecure",
+                Stop::Certificate,
+                format!("{shown} leads here. {certificate}"),
+            )
+        }
+        Met::NoCertificate => return waiting(Stop::Certificate, certificate),
+        Met::Nowhere | Met::Other(_) | Met::Silent(_) => {}
+    }
+    if zone.is_empty() || (matches!(met, Met::Nowhere) && is_registry(zone)) {
+        return waiting(
+            Stop::Name,
+            format!("DNS does not know {shown}. Is it spelled right, and registered?"),
+        );
+    }
+    let to_tunnel = matches!(way.target, Some(Target::Tunnel(_)));
+    if to_tunnel && !dns.cloudflare {
+        return waiting(
+            Stop::Nameservers,
+            format!("The DNS of {zone} is not at Cloudflare, and the tunnel needs it there."),
+        );
+    }
+    let wanted = way.target.as_ref().map(|target| target.record(name, None));
+    let said = match met {
+        Met::Other(found) => match found.elsewhere(name) {
+            Some(host) => format!("sends visitors to {host}"),
+            None => format!("answers with HTTP {}", found.status),
+        },
+        Met::Silent(why) => format!("does not answer ({why})"),
+        // No address. A tunnel's name has none of its own: only
+        // Cloudflare's proxy leads there.
+        _ => {
+            let why = match &dns.cname {
+                None => format!("DNS has no record for {shown} yet."),
+                Some(to) if wanted.as_ref().is_some_and(|it| it.value == *to) && to_tunnel => {
+                    format!("{shown} leads to the tunnel, but the record's proxy is off, or it is in another Cloudflare account than the tunnel.")
+                }
+                Some(to) if to.ends_with(".cfargotunnel.com") => {
+                    format!("{shown} leads to another tunnel, {to}.")
+                }
+                Some(to) => format!("{shown} leads to {to}, which has no address."),
+            };
+            return waiting(Stop::Record, why);
+        }
+    };
+    // It leads somewhere. Is that here?
+    let here = wanted.as_ref().and_then(|it| dns.follows(it, name == zone));
+    if here == Some(false) && !to_tunnel {
+        let to = match (&dns.cname, dns.addresses.first()) {
+            (Some(to), _) => to.clone(),
+            (None, Some(ip)) => ip.to_string(),
+            (None, None) => "another server".into(),
+        };
+        return waiting(
+            Stop::Record,
+            format!("{shown} leads to {to}, not to this server."),
+        );
+    }
+    if let Some(tunnel) = &way.tunnel {
+        if let Some(service) = tunnel.elsewhere(name) {
+            return waiting(
+                Stop::Rule,
+                format!("The tunnel has a rule of its own for {shown}: it goes to {service}."),
+            );
+        }
+        if !tunnel.connected {
+            return waiting(
+                Stop::Tunnel,
+                "The tunnel on this server is not connected to Cloudflare now.".into(),
+            );
+        }
+    }
+    if !way.listening {
+        return waiting(
+            Stop::Server,
+            "RAST does not listen for the apps' domains on this server.".into(),
+        );
+    }
+    match &way.tunnel {
+        Some(tunnel) if !tunnel.passes => waiting(
+            Stop::Tunnel,
+            match tunnel.others.as_str() {
+                "" => format!("The tunnel does not hand {shown} to RAST."),
+                others => format!(
+                    "The tunnel hands names without a rule of their own to {others}, not to RAST."
+                ),
+            },
+        ),
+        // Every name that comes through it reaches RAST, so this one does not.
+        Some(_) => waiting(
+            Stop::Record,
+            format!("{shown} leads to another server: it {said}."),
+        ),
+        None if here == Some(true) => waiting(
+            Stop::Server,
+            format!("{shown} leads to this server, where something else {said}."),
+        ),
+        None => waiting(
+            Stop::Record,
+            format!("{shown} {said}, and that is not this app."),
+        ),
+    }
+}
+
+/// How many levels `name` is below its zone; none when it is not in it.
+fn levels_below(name: &str, zone: &str) -> Option<usize> {
+    if name == zone {
+        return Some(0);
+    }
+    let front = name.strip_suffix(zone)?.strip_suffix('.')?;
+    Some(front.split('.').count())
+}
+
+/// Names are registered below this one, as below `co.id` or `com.au`: an
+/// answer for it alone means that the name under it is nobody's yet.
+fn is_registry(zone: &str) -> bool {
+    const SECOND: [&str; 17] = [
+        "ac", "biz", "co", "com", "desa", "edu", "go", "gov", "mil", "my", "ne", "net", "or",
+        "org", "ponpes", "sch", "web",
+    ];
+    zone.split_once('.')
+        .is_some_and(|(second, country)| country.len() == 2 && SECOND.contains(&second))
+}
+
+impl Dns {
+    /// Whether the name leads where `wanted` says; none when that cannot be
+    /// seen from outside: behind Cloudflare's proxy, or at the domain itself,
+    /// where providers answer with addresses for a name.
+    fn follows(&self, wanted: &Record, at_zone: bool) -> Option<bool> {
+        let there = match wanted.kind {
+            "CNAME" => self.cname.as_ref() == Some(&wanted.value),
+            _ => self
+                .addresses
+                .iter()
+                .any(|ip| ip.to_string() == wanted.value),
+        };
+        match there {
+            true => Some(true),
+            false if self.cloudflare || (at_zone && wanted.kind == "CNAME") => None,
+            false => Some(false),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Found {
+    pub status: u16,
+    pub text: String,
+    /// Where a redirect leads.
+    to: Option<String>,
 }
 
 impl Found {
     fn is(&self, answer: &str) -> bool {
         self.status == 200 && self.text == answer
     }
+
+    /// The other host a redirect leads to.
+    fn elsewhere(&self, name: &str) -> Option<String> {
+        let to: axum::http::Uri = self.to.as_deref()?.parse().ok()?;
+        to.host()
+            .filter(|host| !host.eq_ignore_ascii_case(name))
+            .map(str::to_ascii_lowercase)
+    }
+}
+
+/// Why a probe got no answer.
+#[derive(Debug)]
+enum Miss {
+    /// The connection stands, without a certificate for the name.
+    Certificate,
+    Other(String),
+}
+
+/// Open the name as its visitors do.
+async fn visit(name: &str, at: &[IpAddr], answer: &str) -> Met {
+    if at.is_empty() {
+        return Met::Nowhere;
+    }
+    let (secure, plain) = tokio::join!(probe(name, at, 443, true), probe(name, at, 80, false));
+    if secure.as_ref().is_ok_and(|found| found.is(answer)) {
+        return Met::Here;
+    }
+    if plain.as_ref().is_ok_and(|found| found.is(answer)) {
+        return Met::Plain;
+    }
+    let to_itself = |found: &Found| {
+        let to = found.to.as_deref().unwrap_or_default();
+        to.starts_with("https://") && found.elsewhere(name).is_none()
+    };
+    match (secure, plain) {
+        (Err(Miss::Certificate), Ok(found)) if to_itself(&found) => Met::NoCertificate,
+        (Ok(found), _) | (_, Ok(found)) => Met::Other(found),
+        (Err(Miss::Certificate), _) => Met::NoCertificate,
+        (Err(Miss::Other(why)), _) => Met::Silent(why),
+    }
 }
 
 /// Fetch [`PROBE_PATH`] from the addresses DNS gave, as a browser would reach
-/// them.
-async fn probe(domain: &str, at: &[IpAddr], port: u16, tls: bool) -> Result<Found, String> {
-    let mut last = "no address".to_string();
+/// them: from the first one that takes a connection.
+async fn probe(domain: &str, at: &[IpAddr], port: u16, tls: bool) -> Result<Found, Miss> {
+    let late = || Miss::Other("no answer in time".into());
+    let mut last = Miss::Other("no address".into());
     for ip in at.iter().take(3) {
-        let attempt = async {
-            let stream = TcpStream::connect(SocketAddr::new(*ip, port))
-                .await
-                .map_err(|e| e.to_string())?;
-            if !tls {
-                return fetch(stream, domain).await;
+        let connection = TcpStream::connect(SocketAddr::new(*ip, port));
+        match timeout(CONNECT, connection).await {
+            Ok(Ok(stream)) => {
+                let answer = ask_over(stream, domain, tls);
+                return timeout(STEP, answer).await.unwrap_or_else(|_| Err(late()));
             }
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            let name = rustls_pki_types::ServerName::try_from(domain.to_string())
-                .map_err(|e| e.to_string())?;
-            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(name, stream)
-                .await
-                .map_err(|e| e.to_string())?;
-            fetch(stream, domain).await
-        };
-        match timeout(STEP, attempt).await {
-            Ok(Ok(found)) => return Ok(found),
-            Ok(Err(why)) => last = why,
-            Err(_) => last = "no answer in time".into(),
+            Ok(Err(why)) => last = Miss::Other(why.to_string()),
+            Err(_) => last = late(),
         }
     }
     Err(last)
 }
 
-async fn fetch<S>(stream: S, domain: &str) -> Result<Found, String>
+async fn ask_over(stream: TcpStream, domain: &str, tls: bool) -> Result<Found, Miss> {
+    let other = |e: String| Miss::Other(e);
+    if !tls {
+        return fetch(stream, domain, PROBE_PATH, MAX_PROBE)
+            .await
+            .map_err(other);
+    }
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| other(e.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = rustls_pki_types::ServerName::try_from(domain.to_string())
+        .map_err(|e| other(e.to_string()))?;
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await
+        .map_err(|_| Miss::Certificate)?;
+    fetch(stream, domain, PROBE_PATH, MAX_PROBE)
+        .await
+        .map_err(other)
+}
+
+/// One GET over a connection that stands, with at most `limit` bytes of its
+/// answer.
+pub(super) async fn fetch<S>(
+    stream: S,
+    host: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Found, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -529,22 +1039,32 @@ where
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let request = hyper::Request::get(PROBE_PATH)
-        .header(header::HOST, domain)
+    let request = hyper::Request::get(path)
+        .header(header::HOST, host)
         .header(header::USER_AGENT, "RAST")
-        .header(header::ACCEPT, "text/plain")
+        .header(header::ACCEPT, "text/plain, application/json")
         .body(Body::empty())
         .map_err(|e| e.to_string())?;
     let answer = sender
         .send_request(request)
         .await
         .map_err(|e| e.to_string())?;
-    let status = answer.status().as_u16();
-    let text = axum::body::to_bytes(Body::new(answer.into_body()), 4096)
+    let status = answer.status();
+    let to = answer
+        .headers()
+        .get(header::LOCATION)
+        .filter(|_| status.is_redirection())
+        .and_then(|to| to.to_str().ok())
+        .map(str::to_string);
+    let text = axum::body::to_bytes(Body::new(answer.into_body()), limit)
         .await
         .map(|body| String::from_utf8_lossy(&body).trim().to_string())
         .unwrap_or_default();
-    Ok(Found { status, text })
+    Ok(Found {
+        status: status.as_u16(),
+        text,
+        to,
+    })
 }
 
 // ---------------------------------------------------------------- DNS
@@ -620,15 +1140,11 @@ async fn addresses(dns: &TokioResolver, name: &str) -> (Vec<IpAddr>, Option<Stri
     (ips, cname)
 }
 
-async fn look_up(domain: &str) -> Dns {
-    let mut found = Dns::default();
-    let Some(system) = system_dns() else {
-        return found;
-    };
-    // The zone: the nearest name upwards that has nameservers.
-    let mut name = domain;
+/// The nearest name upwards that has nameservers, with them.
+async fn zone_of(dns: &TokioResolver, name: &str) -> Option<(String, Vec<String>)> {
+    let mut name = name;
     while name.contains('.') {
-        let servers: Vec<String> = ask(&system, name, RecordType::NS)
+        let mut servers: Vec<String> = ask(dns, name, RecordType::NS)
             .await
             .iter()
             .filter_map(|data| match data {
@@ -637,17 +1153,34 @@ async fn look_up(domain: &str) -> Dns {
             })
             .collect();
         if !servers.is_empty() {
-            found.zone = Some(name.to_string());
-            found.nameservers = servers;
-            found.nameservers.sort();
-            break;
+            servers.sort();
+            return Some((name.to_string(), servers));
         }
         name = name.split_once('.').map_or("", |(_, rest)| rest);
     }
-    found.cloudflare = found
-        .nameservers
+    None
+}
+
+fn at_cloudflare(nameservers: &[String]) -> bool {
+    nameservers
         .iter()
-        .any(|server| server.ends_with(".ns.cloudflare.com"));
+        .any(|server| server.ends_with(".ns.cloudflare.com"))
+}
+
+/// What DNS says about a name; none when this server cannot ask it.
+async fn look_up(domain: &str) -> Option<Dns> {
+    let system = system_dns()?;
+    let mut found = Dns::default();
+    match zone_of(&system, domain).await {
+        Some((zone, servers)) => {
+            found.zone = Some(zone);
+            found.nameservers = servers;
+        }
+        // The root always has nameservers.
+        None if ask(&system, ".", RecordType::NS).await.is_empty() => return None,
+        None => return Some(found),
+    }
+    found.cloudflare = at_cloudflare(&found.nameservers);
 
     let mut servers = Vec::new();
     for server in found.nameservers.iter().take(3) {
@@ -671,7 +1204,128 @@ async fn look_up(domain: &str) -> Dns {
         found.cname = found.cname.or(cname);
     }
     found.addresses.truncate(8);
+    Some(found)
+}
+
+// ---------------------------------------------------------------- names
+
+/// How long the zones that were found count as now.
+const ZONES_FRESH: Duration = Duration::from_secs(300);
+const MAX_ZONES: usize = 30;
+
+/// The zones of the tunnel's names, kept for a while.
+#[derive(Default)]
+pub struct Zones(tokio::sync::Mutex<Option<KeptZones>>);
+
+struct KeptZones {
+    at: Instant,
+    /// The names they were looked up for.
+    names: BTreeSet<String>,
+    zones: Vec<String>,
+}
+
+/// The domains whose names can lead to this server with a record alone: the
+/// ones of the tunnel's own rules, of the apps' domains that work, and of
+/// the Cloudflare account RAST may add records in. RAST's own comes first.
+pub async fn zones(state: &AppState) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    if let Some(Target::Tunnel(id)) = target(&state.db).await {
+        if let Some(tunnel) = tunnel(state).await.filter(|it| it.id == id) {
+            found.extend(zones_of_names(state, tunnel.names()).await);
+        }
+    }
+    let rows = sqlx::query("SELECT * FROM web_app_domains WHERE state = 'live'")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    let live = rows.iter().map(|row| row_to_domain(row, None));
+    let base = base_view(&state.db).await.filter(|it| it.state == "live");
+    found.extend(live.chain(base).filter_map(|it| it.dns.zone));
+    match super::cloudflare::zones(state).await {
+        Ok(zones) => found.extend(zones),
+        Err(error) => tracing::debug!(%error, "cannot list the Cloudflare zones"),
+    }
+    let rast = rast_host(&state.config).unwrap_or_default();
+    let mut found: Vec<String> = found.into_iter().collect();
+    found.sort_by_key(|zone| levels_below(&rast, zone).is_none());
+    found.truncate(MAX_ZONES);
     found
+}
+
+/// The zones at Cloudflare that these names are in.
+async fn zones_of_names(state: &AppState, names: BTreeSet<String>) -> Vec<String> {
+    let mut kept = state.studio.zones.0.lock().await;
+    if let Some(it) = kept.as_ref() {
+        if it.at.elapsed() < ZONES_FRESH && it.names == names {
+            return it.zones.clone();
+        }
+    }
+    let Some(system) = system_dns() else {
+        return Vec::new();
+    };
+    // The shortest first: most others are in its zone.
+    let mut left: Vec<&String> = names.iter().collect();
+    left.sort_by_key(|name| name.split('.').count());
+    let mut zones: Vec<String> = Vec::new();
+    let work = async {
+        for name in left {
+            if zones.iter().any(|zone| levels_below(name, zone).is_some()) {
+                continue;
+            }
+            match zone_of(&system, name).await {
+                Some((zone, servers)) if at_cloudflare(&servers) => zones.push(zone),
+                _ => {}
+            }
+            if zones.len() >= MAX_ZONES {
+                break;
+            }
+        }
+    };
+    let whole = timeout(STEP, work).await.is_ok();
+    if whole {
+        *kept = Some(KeptZones {
+            at: Instant::now(),
+            names,
+            zones: zones.clone(),
+        });
+    }
+    zones
+}
+
+/// Names that would open this app with one record more, one for each zone.
+pub async fn free_names(
+    state: &AppState,
+    project: &SandboxProject,
+    zones: &[String],
+) -> AppResult<Vec<String>> {
+    let taken: BTreeSet<String> = sqlx::query_scalar("SELECT domain FROM web_app_domains")
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .collect();
+    let own = of_project(&state.db, &project.id).await?;
+    let base = base_name(state, &project.slug).await;
+    let tunnel = tunnel(state).await;
+    let rast = rast_host(&state.config);
+    Ok(zones
+        .iter()
+        // One name of each zone is enough.
+        .filter(|zone| {
+            !own.iter()
+                .any(|it| levels_below(&it.domain, zone).is_some())
+        })
+        .map(|zone| format!("{}.{zone}", project.slug))
+        .filter(|name| {
+            !taken.contains(name)
+                && rast.as_ref() != Some(name)
+                && !base
+                    .as_ref()
+                    .is_some_and(|it| it.opens() && it.domain == *name)
+                && tunnel
+                    .as_ref()
+                    .is_none_or(|it| it.elsewhere(name).is_none())
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------- serving
@@ -732,7 +1386,7 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
             .unwrap_or_default()
             .to_ascii_lowercase();
         let known = async {
-            if find(&state.db, &name).await?.is_some() {
+            if find(&state.db, &name).await?.is_some() || is_check_name(&state.db, &name).await {
                 return Ok(true);
             }
             match under_base(&state.db, &name).await? {
@@ -755,11 +1409,7 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
         Err(e) => return e.into_response(),
     };
     if request.uri().path() == PROBE_PATH {
-        return (
-            [(header::CACHE_CONTROL, "no-store")],
-            state.studio.probe_answer.clone(),
-        )
-            .into_response();
+        return probe_answer(&state);
     }
     let project = match get_project(&state.db, &domain.project_id).await {
         Ok(Some(project)) => project,
@@ -804,6 +1454,14 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
     serve::serve_project_request(&state, &project, &path, request, &site).await
 }
 
+fn probe_answer(state: &AppState) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        state.studio.probe_answer.clone(),
+    )
+        .into_response()
+}
+
 /// A name under the base domain: the app's live deployment, or its staged
 /// one. The proxy in front of RAST gives these names their certificates.
 async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Response {
@@ -814,6 +1472,9 @@ async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Resp
             "This address is not connected to an app on this server.",
         )
     };
+    if request.uri().path() == PROBE_PATH && is_check_name(&state.db, host).await {
+        return probe_answer(state);
+    }
     let (project, staged) = match under_base(&state.db, host).await {
         Ok(Some(found)) => found,
         Ok(None) => return unknown(),
@@ -930,10 +1591,188 @@ mod tests {
         let found = probe("example.com", &at, port, false).await.unwrap();
         assert!(found.is("mine") && !found.is("other"));
         // Speaks no TLS there.
-        assert!(probe("example.com", &at, port, true).await.is_err());
-        let (state, why) = judge("example.com", &Dns::default(), "mine").await;
-        assert_eq!(state, "waiting");
+        assert!(matches!(
+            probe("example.com", &at, port, true).await,
+            Err(Miss::Certificate)
+        ));
+        assert!(matches!(
+            visit("example.com", &[], "mine").await,
+            Met::Nowhere
+        ));
+    }
+
+    /// What DNS says about `shop.example.com`, at Cloudflare or elsewhere.
+    fn dns(cloudflare: bool) -> Dns {
+        Dns {
+            zone: Some("example.com".into()),
+            nameservers: vec![if cloudflare {
+                "ada.ns.cloudflare.com".into()
+            } else {
+                "ns1.domaincontrol.com".into()
+            }],
+            cloudflare,
+            addresses: vec!["198.51.100.7".parse().unwrap()],
+            ..Dns::default()
+        }
+    }
+
+    fn answered(status: u16, to: Option<&str>) -> Met {
+        Met::Other(Found {
+            status,
+            text: String::new(),
+            to: to.map(Into::into),
+        })
+    }
+
+    fn through_tunnel() -> Way {
+        Way {
+            target: Some(Target::Tunnel(ID.into())),
+            tunnel: Some(Tunnel {
+                id: ID.into(),
+                connected: true,
+                others: "http://127.0.0.1:8722".into(),
+                passes: true,
+                dashboard: false,
+                rules: vec![super::super::tunnel::Rule {
+                    host: "drive.example.com".into(),
+                    service: "http://127.0.0.1:8090".into(),
+                    here: false,
+                }],
+            }),
+            listening: true,
+        }
+    }
+
+    fn judged(name: &str, dns: &Dns, met: &Met, way: &Way) -> (&'static str, Stop, String) {
+        let found = judge(name, name, dns, met, way);
+        assert_eq!(found.0 == "live", found.1 == Stop::None, "{found:?}");
+        found
+    }
+
+    #[test]
+    fn a_check_says_where_the_way_through_a_tunnel_stops() {
+        let shop = "shop.example.com";
+        let mut way = through_tunnel();
+        let none = Dns {
+            addresses: Vec::new(),
+            ..dns(true)
+        };
+        let stop = |name: &str, dns: &Dns, met: &Met, way: &Way| judged(name, dns, met, way).1;
+
+        assert_eq!(stop(shop, &Dns::default(), &Met::Nowhere, &way), Stop::Name);
+        // `co.id` answers, `tokoku.co.id` is nobody's.
+        let registry = Dns {
+            zone: Some("co.id".into()),
+            ..Dns::default()
+        };
+        assert_eq!(
+            stop("tokoku.co.id", &registry, &Met::Nowhere, &way),
+            Stop::Name
+        );
+        assert_eq!(
+            stop(shop, &dns(false), &answered(200, None), &way),
+            Stop::Nameservers
+        );
+
+        let (_, at, why) = judged(shop, &none, &Met::Nowhere, &way);
+        assert_eq!(at, Stop::Record);
         assert!(why.contains("no record"), "{why}");
+        let mut direct = none.clone();
+        direct.cname = Some(format!("{ID}.cfargotunnel.com"));
+        let (_, at, why) = judged(shop, &direct, &Met::Nowhere, &way);
+        assert_eq!(at, Stop::Record);
+        assert!(why.contains("proxy is off"), "{why}");
+        direct.cname = Some("11112222-0000-4000-8000-123456789abc.cfargotunnel.com".into());
+        let (_, _, why) = judged(shop, &direct, &Met::Nowhere, &way);
+        assert!(why.contains("another tunnel"), "{why}");
+
+        // All names without a rule reach RAST, so this one went elsewhere.
+        let (_, at, why) = judged(shop, &dns(true), &answered(404, None), &way);
+        assert_eq!(at, Stop::Record);
+        assert!(
+            why.contains("another server") && why.contains("404"),
+            "{why}"
+        );
+        let parked = answered(302, Some("https://parked.example.net/x"));
+        let (_, _, why) = judged(shop, &dns(true), &parked, &way);
+        assert!(
+            why.contains("sends visitors to parked.example.net"),
+            "{why}"
+        );
+        let (_, at, why) = judged("drive.example.com", &dns(true), &answered(200, None), &way);
+        assert_eq!(at, Stop::Rule);
+        assert!(why.contains("http://127.0.0.1:8090"), "{why}");
+
+        let met = answered(404, None);
+        let tunnel = way.tunnel.as_mut().unwrap();
+        (tunnel.passes, tunnel.others) = (false, "http_status:404".into());
+        let (_, at, why) = judged(shop, &dns(true), &met, &way);
+        assert_eq!(at, Stop::Tunnel);
+        assert!(why.contains("http_status:404"), "{why}");
+        way.tunnel.as_mut().unwrap().connected = false;
+        let (_, at, why) = judged(shop, &dns(true), &met, &way);
+        assert_eq!(at, Stop::Tunnel);
+        assert!(why.contains("not connected"), "{why}");
+        // One that runs elsewhere: its record is what can be looked at.
+        way.tunnel = None;
+        assert_eq!(stop(shop, &dns(true), &met, &way), Stop::Record);
+
+        // Whatever the rest says: it opens.
+        assert_eq!(stop(shop, &dns(false), &Met::Here, &way), Stop::None);
+    }
+
+    #[test]
+    fn a_check_says_where_the_way_to_an_address_stops() {
+        let shop = "shop.example.com";
+        let way = |listening| Way {
+            target: Some(Target::Address("203.0.113.9".parse().unwrap())),
+            tunnel: None,
+            listening,
+        };
+        let met = answered(404, None);
+        let (_, at, why) = judged(shop, &dns(false), &met, &way(true));
+        assert_eq!(at, Stop::Record);
+        assert!(why.contains("198.51.100.7, not to this server"), "{why}");
+        let mut right = dns(false);
+        right.addresses = vec!["203.0.113.9".parse().unwrap()];
+        let (_, at, why) = judged(shop, &right, &met, &way(true));
+        assert_eq!(at, Stop::Server);
+        assert!(why.contains("HTTP 404"), "{why}");
+        let quiet = Met::Silent("connection refused".into());
+        let (_, at, why) = judged(shop, &right, &quiet, &way(true));
+        assert_eq!(at, Stop::Server);
+        assert!(why.contains("connection refused"), "{why}");
+        let (_, at, why) = judged(shop, &right, &met, &way(false));
+        assert_eq!(at, Stop::Server);
+        assert!(why.contains("does not listen"), "{why}");
+        // Cloudflare's proxy in front: its addresses say nothing.
+        let (_, _, why) = judged(shop, &dns(true), &met, &way(true));
+        assert!(!why.contains("198.51.100.7"), "{why}");
+        // No way in yet: what DNS says is still said.
+        let unknown = Way {
+            target: None,
+            tunnel: None,
+            listening: true,
+        };
+        assert_eq!(judged(shop, &dns(false), &met, &unknown).1, Stop::Record);
+    }
+
+    #[test]
+    fn a_missing_certificate_is_told_from_one_that_will_not_come() {
+        let way = through_tunnel();
+        let (state, stop, why) = judged("shop.example.com", &dns(true), &Met::Plain, &way);
+        assert_eq!((state, stop), ("insecure", Stop::Certificate));
+        assert!(why.contains("not there yet"), "{why}");
+        let deep = "shop.apps.example.com";
+        let (state, stop, why) = judged(deep, &dns(true), &Met::NoCertificate, &way);
+        assert_eq!((state, stop), ("waiting", Stop::Certificate));
+        assert!(why.contains("one level below"), "{why}");
+        // A server's own certificates have no such limit.
+        let (_, _, why) = judged(deep, &dns(false), &Met::Plain, &way);
+        assert!(why.contains("not there yet"), "{why}");
+        assert_eq!(levels_below("example.com", "example.com"), Some(0));
+        assert_eq!(levels_below(deep, "example.com"), Some(2));
+        assert_eq!(levels_below("myexample.com", "example.com"), None);
     }
 
     /// `cargo test -- --ignored --nocapture real_domains`: needs the internet.
@@ -941,15 +1780,16 @@ mod tests {
     #[ignore]
     async fn real_domains_are_looked_up_at_their_own_nameservers() {
         for name in ["example.com", "www.iana.org", "nothing-here.example.com"] {
-            let dns = look_up(name).await;
+            let dns = look_up(name).await.unwrap();
             println!("{name}: {dns:?}");
             assert!(dns.zone.is_some() && !dns.nameservers.is_empty(), "{name}");
             assert_eq!(dns.addresses.is_empty(), name.starts_with("nothing"));
         }
-        let dns = look_up("example.com").await;
-        let (state, why) = judge("example.com", &dns, "mine").await;
-        println!("{why}");
-        assert_eq!(state, "waiting");
-        assert!(why.contains("HTTP 404"), "{why}");
+        let nobodys = look_up("rast-nobody-has-this-one.com").await.unwrap();
+        assert!(nobodys.zone.is_none(), "{nobodys:?}");
+        let dns = look_up("example.com").await.unwrap();
+        let met = visit("example.com", &dns.addresses, "mine").await;
+        println!("{met:?}");
+        assert!(matches!(met, Met::Other(ref found) if found.status == 404));
     }
 }

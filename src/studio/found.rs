@@ -6,7 +6,10 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde::Serialize;
 
-use super::{plan, project_file, Detected};
+use super::{
+    dotenv::{self, EnvFile},
+    plan, project_file, Detected,
+};
 use crate::server_mysql::usable_database;
 
 /// A folder someone may make an app of.
@@ -27,6 +30,8 @@ pub struct Found {
     /// Its `.env` asks for MySQL: the database's name, empty when that is
     /// left open.
     pub mysql: Option<String>,
+    /// Its `.env` files, which go along.
+    pub env: Vec<EnvFile>,
 }
 
 /// What a deploy would make of the folder: the project's `rast.toml` goes
@@ -57,6 +62,7 @@ pub fn detected(dir: &Path, pages: bool) -> Detected {
 pub fn look(dir: &Path, folder: String) -> Found {
     let file = project_file::read(dir);
     let detected = detected(dir, false);
+    let env = dotenv::look(dir).unwrap_or_default();
     let pages = Path::new(&detected.public_dir).join("index.html");
     let ready = detected.mode == "server"
         || !detected.build_command.is_empty()
@@ -68,21 +74,20 @@ pub fn look(dir: &Path, folder: String) -> Found {
         detected: Some(detected),
         project_file: !matches!(file, Ok(None)),
         problem: file.err(),
-        mysql: mysql_wanted(dir),
+        mysql: mysql_wanted(&env),
+        env,
     }
 }
 
-/// The MySQL database the project's own settings name.
-fn mysql_wanted(dir: &Path) -> Option<String> {
-    // The example counts only while there is no `.env`.
-    let text = [".env", ".env.example"]
-        .iter()
-        .find_map(|name| project_file::text_of(dir, name).ok().flatten())?;
-    let name = match env_value(&text, "DB_CONNECTION").as_deref() {
-        Some("mysql" | "mariadb") => env_value(&text, "DB_DATABASE").unwrap_or_default(),
+/// The MySQL database the project's own settings name. The example counts
+/// only while there is no `.env`.
+pub fn mysql_wanted(files: &[EnvFile]) -> Option<String> {
+    let text = dotenv::text_or_example(files)?;
+    let name = match env_value(text, "DB_CONNECTION").as_deref() {
+        Some("mysql" | "mariadb") => env_value(text, "DB_DATABASE").unwrap_or_default(),
         Some(other) if !other.is_empty() => return None,
         _ => {
-            let url = env_value(&text, "DATABASE_URL")?;
+            let url = env_value(text, "DATABASE_URL")?;
             let rest = url
                 .strip_prefix("mysql://")
                 .or_else(|| url.strip_prefix("mariadb://"))?;
