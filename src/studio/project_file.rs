@@ -38,18 +38,34 @@ pub struct ProjectFile {
 
 /// The project's `rast.toml`, checked; `Ok(None)` when it has none.
 pub fn read(dir: &Path) -> Result<Option<ProjectFile>, String> {
-    let path = dir.join(NAME);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(_) => return Ok(None),
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    // Opened without following a link, and looked at as opened: a link or
+    // a pipe put in its place is never read.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(NAME));
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!("{NAME} has to be a file of the project"))
+        }
+        Err(e) => return Err(format!("cannot read {NAME}: {e}")),
     };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {NAME}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{NAME} has to be a file of the project"));
     }
-    if meta.len() > MAX_BYTES {
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {NAME}: {e}"))?;
+    if text.len() as u64 > MAX_BYTES {
         return Err(format!("{NAME} is larger than 64 KB"));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {NAME}: {e}"))?;
     parse(&text).map(Some)
 }
 
