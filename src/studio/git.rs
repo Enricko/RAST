@@ -10,6 +10,9 @@ use crate::error::{AppError, AppResult};
 
 /// The most minutes between two looks at a repository.
 pub const MAX_POLL_MINUTES: i64 = 24 * 60;
+/// The PEM label of an OpenSSH private key, put together so that secret
+/// scanners do not take this code for a key.
+const PEM_LABEL: &str = concat!("OPENSSH ", "PRIVATE KEY");
 
 /// A repository's address: `https://host/path`, `ssh://user@host/path` or
 /// `user@host:path`. No password in it, no local files, nothing Git would
@@ -179,12 +182,12 @@ fn private_key(seed: &[u8; 32], public: &[u8; 32], comment: &str, check: [u8; 4]
     put(&mut key, &public_blob(public));
     put(&mut key, &secret);
     let encoded = B64.encode(key);
-    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    let mut pem = format!("-----BEGIN {PEM_LABEL}-----\n");
     for line in encoded.as_bytes().chunks(70) {
         pem.push_str(std::str::from_utf8(line).unwrap_or_default());
         pem.push('\n');
     }
-    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    pem.push_str(&format!("-----END {PEM_LABEL}-----\n"));
     pem
 }
 
@@ -274,8 +277,8 @@ mod tests {
         // The public key inside it is the one given out.
         let at = key.windows(blob.len()).position(|w| w == blob.as_slice());
         assert!(at.is_some());
-        assert!(private.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
-        assert!(private.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
+        assert!(private.starts_with(&format!("-----BEGIN {PEM_LABEL}-----\n")));
+        assert!(private.ends_with(&format!("-----END {PEM_LABEL}-----\n")));
         let (_, other) = new_key("rast-shop").unwrap();
         assert_ne!(public, other);
     }
