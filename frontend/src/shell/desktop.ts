@@ -45,7 +45,7 @@ import {
 import type { DesktopController, DesktopOptions, SessionSnapshot, ShellDeps } from "./shared";
 import { openDisplaySettings } from "./display-settings";
 import { openPersonalizeDialog } from "./personalize";
-import { dropIndex, moveTo, taskbarSlots } from "./taskbar-order";
+import { dropIndex, fitTaskbar, moveTo, taskbarSlots, type TaskbarDensity } from "./taskbar-order";
 import { createDesktopIcons } from "./desktop-icons";
 import { createDesktopFiles, type DesktopFiles } from "./desktop-files";
 import { createWidgetLayer, type WidgetLayer } from "./widgets";
@@ -716,6 +716,15 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     showAbout: () => showAbout(),
     showPersonalize: () => showPersonalize(),
     setTheme: (preference) => setShellTheme(preference),
+    showStatus: () => toggleStatusPanel(userButton),
+    fullscreen: () =>
+      fullscreenSupported()
+        ? {
+            label: isFullscreen() ? "Exit full screen" : "Full screen",
+            icon: isFullscreen() ? "fullscreen-exit" : "fullscreen",
+            toggle: () => switchFullscreen(),
+          }
+        : null,
     notify: (message, kind) => {
       if (kind === "error") toast.error(message);
       else if (kind === "warning") toast.warning(message);
@@ -1079,7 +1088,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   });
 
   const themeButton = h("button", {
-    class: "tray-button",
+    class: "tray-button tray-theme",
     type: "button",
     ariaLabel: "Switch theme",
     dataset: { tip: "Switch dark / light mode" },
@@ -1284,21 +1293,30 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   disposers.push(() => document.removeEventListener("keydown", onTooltipKey));
 
   // ------------------------------------------------------- taskbar density
-  // When the app strip runs out of room the buttons become icon-only
-  // (`is-compact`); if that is still not enough the tray drops its secondary
-  // text (`is-tight`). Names stay available as tooltips and accessible names.
+  // When the app strip runs out of room the tray drops its secondary text
+  // (`is-tight`) or the buttons become icon-only (`is-compact`), see
+  // fitTaskbar; past that the strip scrolls (`is-scrollable`). Names stay
+  // available as tooltips and accessible names. Phones: taskbar.css.
   let densityFrame = 0;
   function updateTaskbarDensity(): void {
     densityFrame = 0;
     if (disposed) return;
-    const overflowing = (): boolean => taskbarApps.scrollWidth > taskbarApps.clientWidth + 1;
-    taskbar.classList.remove("is-compact", "is-tight");
-    // A vertical taskbar shows icons only (taskbar.css).
-    if (isVerticalTaskbar()) return;
-    if (!overflowing()) return;
-    taskbar.classList.add("is-compact");
-    if (!overflowing()) return;
-    taskbar.classList.add("is-tight");
+    const apply = (density: TaskbarDensity): void => {
+      taskbar.classList.toggle("is-tight", density.tight);
+      taskbar.classList.toggle("is-compact", density.compact);
+      taskbar.classList.toggle("is-scrollable", density.scrollable);
+    };
+    if (isVerticalTaskbar()) {
+      // A vertical taskbar shows icons only (taskbar.css).
+      apply({ tight: false, compact: false, scrollable: taskbarApps.scrollHeight > taskbarApps.clientHeight + 1 });
+      return;
+    }
+    apply(
+      fitTaskbar((density) => {
+        apply(density);
+        return taskbarApps.scrollWidth > taskbarApps.clientWidth + 1;
+      }),
+    );
   }
   function scheduleTaskbarDensity(): void {
     if (densityFrame || disposed) return;
@@ -1658,8 +1676,12 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     moved?.focus();
   });
 
+  /** The focused window whose button was last scrolled into view. */
+  let revealedWindow: string | null = null;
+
   function renderTaskbar(): void {
     if (disposed) return;
+    const scrolled = { left: taskbarApps.scrollLeft, top: taskbarApps.scrollTop };
     taskbarApps.replaceChildren();
     if (reorder?.active) return;
     const windows = wm.list();
@@ -1717,6 +1739,13 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     // The anchor of an open tooltip may have been replaced by this render.
     if (tooltipAnchor && !tooltipAnchor.isConnected) hideTaskbarTooltip();
     updateTaskbarDensity();
+    // A strip that scrolls stays where it was, and follows the focused window.
+    taskbarApps.scrollTo(scrolled.left, scrolled.top);
+    const focused = windows.find((win) => win.focused && !win.minimized)?.id ?? null;
+    if (focused !== revealedWindow) {
+      revealedWindow = focused;
+      taskbarApps.querySelector(".taskbar-app.is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 
   function updateConnectionButton(): void {
@@ -1729,6 +1758,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     connectionButton.classList.toggle("is-disconnected", state === "offline");
     connectionButton.setAttribute("aria-label", `Live connection: ${label}`);
     connectionButton.dataset.tip = `Live connection: ${label} — click for status and last update`;
+    // On a phone this button shows only while the connection is down.
+    scheduleTaskbarDensity();
   }
 
   function updateTray(): void {

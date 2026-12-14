@@ -433,21 +433,24 @@
 }
 
 .tray-notif-badge {
+  /* Grows to the right of the bell, so "99+" does not cover it. */
   position: absolute;
-  top: 2px;
-  right: 2px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
+  top: calc(50% - 15px);
+  left: calc(50% - 1px);
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
   border-radius: 999px;
   background: var(--accent);
-  color: #fff;
-  font-size: 10px;
+  color: var(--accent-fg);
+  font-size: 9px;
   font-weight: 700;
-  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  line-height: 14px;
   text-align: center;
   pointer-events: none;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  /* A ring in the taskbar's colour keeps the badge apart from the bell. */
+  box-shadow: 0 0 0 2px var(--taskbar-bg-solid);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -531,6 +534,7 @@
 /* Set by the shell when the app strip overflows: icon-only app buttons
    (names stay available as tooltips and accessible names). */
 .taskbar.is-compact .taskbar-app:not(.is-more) {
+  flex: 0 0 auto;
   width: 36px;
   padding: 0;
   justify-content: center;
@@ -540,7 +544,7 @@
   display: none;
 }
 
-/* Still not enough room: the tray drops its secondary text as well. */
+/* The tray's secondary text (date, name, role) goes before the app names do. */
 .taskbar.is-tight .tray-clock-date,
 .taskbar.is-tight .user-chip-text {
   display: none;
@@ -550,17 +554,48 @@
   padding: 0 4px;
 }
 
-/* Phones: icon-only app buttons and an avatar-only account button. */
-@container rast-stage (max-width: 820px) {
+/* The app strip still does not fit: it scrolls, and its edges fade so a cut-off
+   button reads as "more this way". The fade is narrower than the space around
+   an icon, so it never dims the first or last icon at rest. */
+.taskbar.is-scrollable .taskbar-apps {
+  --strip-fade: 10px;
+  scroll-padding: 0 calc(var(--strip-fade) + 4px);
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--strip-fade),
+    #000 calc(100% - var(--strip-fade)),
+    transparent
+  );
+}
+
+/* Account menu rows for the tray controls a phone has no room for. */
+.menu-panel .menu-item.is-from-tray {
+  display: none;
+}
+
+/* Narrow screens and phones on their side: finger-sized (44px) controls,
+   icon-only app buttons, and no secondary text in the tray. */
+@container rast-stage ((max-width: 820px) or ((max-width: 960px) and (max-height: 480px))) {
   .taskbar {
     gap: 6px;
-    padding: 0 8px var(--safe-bottom);
+    padding: 0 max(8px, env(safe-area-inset-right, 0px)) var(--safe-bottom) max(8px, env(safe-area-inset-left, 0px));
     background: var(--taskbar-bg-solid);
     backdrop-filter: none;
   }
 
-  .taskbar-app {
+  .taskbar-start,
+  .tray-button {
     width: 44px;
+    height: 44px;
+  }
+
+  .taskbar-app,
+  .taskbar.is-compact .taskbar-app:not(.is-more) {
+    flex: 0 0 auto;
+    width: 44px;
+    height: 44px;
+    padding: 0;
     justify-content: center;
   }
 
@@ -574,20 +609,38 @@
     bottom: 2px;
   }
 
-  .user-chip {
+  .taskbar-tray {
+    gap: 2px;
+  }
+
+  .tray-clock {
+    min-width: 44px;
+    height: 44px;
+    padding: 0 5px 0 8px;
+    align-items: center;
+  }
+
+  .user-chip,
+  .taskbar.is-tight .user-chip {
     width: 44px;
+    height: 44px;
+    padding: 0;
     justify-content: center;
   }
 }
 
-@container rast-stage (max-width: 480px) {
-  .taskbar-app,
-  .user-chip {
-    width: 40px;
+/* Phones: the space goes to the apps. The tray keeps what is read at a glance
+   (notifications, time, account); the connection shows only while it is down.
+   Connection details and full screen move to the account menu, which has the
+   theme already. */
+@container rast-stage ((max-width: 600px) or ((max-width: 960px) and (max-height: 480px))) {
+  .tray-connection.is-connected,
+  .tray-theme,
+  .tray-fullscreen {
+    display: none;
   }
 
-  /* The first five apps; the rest are in the start menu. */
-  .taskbar-app:nth-child(n + 6) {
-    display: none;
+  .menu-panel .menu-item.is-from-tray {
+    display: flex;
   }
 }

@@ -94,7 +94,9 @@ settings that are yours. Server owners set RAST up with
 - **Personalize** (right-click the desktop) sets the wallpaper (also your own
   picture, cropped per screen), light or dark mode, the accent colour,
   widgets and each screen's scale.
-- **Phones** get a layout of their own, one app at a time.
+- **Phones** get a layout of their own, one app at a time. Swipe the apps on
+  the taskbar to reach the rest; connection status, full screen and the theme
+  are in the account menu (your picture, at the end of the taskbar).
 
 ## File Station
 

@@ -27,6 +27,20 @@ this file by `scripts/changelog-section.sh`.
   (a runtime the server updated by itself, for one), instead of at the next
   catalog check. App Center's **Check for updates** also lets apt look.
 - What App Center installed or updated shows as one notification.
+- The taskbar fits phones, upright and on their side. Its controls are
+  finger-sized and the tray keeps notifications, the clock and your account, so
+  the apps get the room; the connection shows there only while it is down.
+  **Connection status** and **Full screen** are in the account menu, next to
+  the theme. Apps that do not fit scroll with a swipe (only the first five
+  showed before, so an open window could have no button).
+- On a wider screen that runs short of room, the taskbar drops the date and your
+  name before the app names.
+
+### Fixed
+
+- The unread count no longer covers the bell in the taskbar.
+- The account, connection and clock panels scroll on a short screen instead of
+  running off its top.
 
 ### Planned
 
