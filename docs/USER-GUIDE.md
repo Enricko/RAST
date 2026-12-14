@@ -316,14 +316,32 @@ RAST finds out how to build and start these by itself:
 | Python (`requirements.txt`, `app.py`, `manage.py`) | a virtual environment, then FastAPI, Flask, Django or the file itself |
 | Go (`go.mod`) | `go build`, then the program |
 | Rust (`Cargo.toml`) | `cargo build --release`, then the program; Laravel for Rust with its `serve` command. The first build takes minutes, later ones compile what changed |
+| Ruby (`Gemfile`) | `bundle install`, then Rails, or `rackup` for `config.ru` |
+| Java (`pom.xml`, or `build.gradle` with `gradlew`) | Maven or the Gradle wrapper builds the jar, then `java -jar` with `-Dserver.port=$PORT` |
+| .NET (`*.csproj`) | `dotnet publish`, then the app's dll |
+| Deno (`deno.json`) | its `start` task, or `main.ts` |
+| Bun (`bun.lock`) | `bun install`, `bun run build`, then `bun run start` |
+| A `Dockerfile` | builds its image and runs it, whatever the language (see below) |
 
 A server whose pages are built with Node.js (Laravel with Vite, for example)
 gets its pages built first, then the server.
 
 **Settings** has your own build and start command for everything else. An app
-with a server listens on `0.0.0.0` and the port in `$PORT`. Languages come
-from App Center (Node.js, PHP, Python, Go, Rust), and apps with a build or a server
-need Docker; plain pages need neither.
+with a server listens on `0.0.0.0` and the port in `$PORT`. Node.js, PHP,
+Python, Go and Rust come from App Center; Ruby, Java, .NET, Deno and Bun run
+in their official Docker images, which the first deploy fetches. Apps with a
+build or a server need Docker; plain pages need neither.
+
+**A Dockerfile** goes before everything else: RAST builds its image (the
+build log shows Docker's output) and runs it with the image's own command,
+or the start command when there is one. The app answers on the one port its
+`EXPOSE` names, or on `$PORT` when it names none or several. It runs as
+RAST's service account, not root, so it cannot listen on ports below 1024 and
+writes only to `/tmp` and `$DATA_DIR` (`/data`), which stays between deploys;
+the paths kept between deploys are not used. Tests and the command before it
+goes live run inside the image, with `sh`. To build such a project the usual
+way, put `dockerfile = false` in its `rast.toml`; with **It is: Pages** the
+Dockerfile is not used either.
 
 - **Deployments**: every deploy with its build log. The live one and the one
   before it are kept, and **Roll back** switches in seconds.
@@ -429,6 +447,7 @@ test = "npm test"
 health = "/health"
 before_live = "npx prisma migrate deploy"
 persist = ["uploads", "data/app.db"]
+dockerfile = false           # build it the usual way, though it has a Dockerfile
 ```
 
 Every field is optional. What **Settings** says comes first, then

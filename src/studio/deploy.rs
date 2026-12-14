@@ -80,6 +80,8 @@ pub struct Release {
     pub finished_at: Option<i64>,
     /// The commit it was made from, for apps from Git.
     pub commit: String,
+    /// What it runs in ([`plan::Plan::image`]).
+    pub image: String,
 }
 
 #[derive(Default)]
@@ -239,6 +241,7 @@ fn row_to_release(row: &sqlx::sqlite::SqliteRow) -> Release {
         created_at: row.get("created_at"),
         finished_at: row.get("finished_at"),
         commit: row.get("git_commit"),
+        image: row.get("image"),
     }
 }
 
@@ -489,10 +492,13 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     copy_project(state, project, &app).await?;
 
     let (looked, kept) = (app.clone(), base.join("data"));
+    let pages = project.mode == "static";
     let (mut plan, file, usual) = tokio::task::spawn_blocking(move || {
         let file = project_file::read(&looked)?.unwrap_or_default();
+        // Pages, or `dockerfile = false`: the Dockerfile is not what runs.
+        let dockerfile = !pages && file.dockerfile != Some(false);
         Ok::<_, String>((
-            plan::detect(&looked),
+            plan::detect_with(&looked, dockerfile),
             file,
             project_file::usual_persist(&looked, &kept),
         ))
@@ -529,7 +535,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     }
     match project.mode.as_str() {
         "static" => plan.command.clear(),
-        "server" if plan.command.is_empty() => {
+        "server" if plan.command.is_empty() && plan.image != plan::DOCKERFILE => {
             return Err(
                 "RAST does not know how to start this app: set a start command in Settings or in rast.toml".into(),
             )
@@ -549,7 +555,29 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     set_stage(state, &project.id, number, "build").await;
     changed(state, project, "building");
 
-    if !plan.build.is_empty() {
+    let own_image = plan.image == plan::DOCKERFILE;
+    if own_image {
+        // The Dockerfile builds it; a build command has nothing to build in.
+        let request = Request::Image {
+            app: project.id.clone(),
+            release: number,
+        };
+        let built = state
+            .studio
+            .client
+            .call(&request)
+            .await
+            .map_err(|refused| refused.message)?;
+        if built["success"] != Value::Bool(true) {
+            return Err("the Dockerfile did not build; its log says why".into());
+        }
+        if !plan.build.is_empty() {
+            note(
+                &folder,
+                "RAST: the Dockerfile builds this app, so its build command was not run",
+            );
+        }
+    } else if !plan.build.is_empty() {
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
@@ -557,6 +585,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             env: env.clone(),
             limits,
             tests: false,
+            image: plan.image.clone(),
         };
         let built = state
             .studio
@@ -589,6 +618,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             env: env.clone(),
             limits,
             tests: true,
+            image: plan.image.clone(),
         };
         let tested = state
             .studio
@@ -611,7 +641,12 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         .live_release
         .filter(|_| project.deployed && !project.stopped);
     if plan.is_server() {
-        if !persist.is_empty() {
+        if own_image && !persist.is_empty() {
+            note(
+                &folder,
+                &format!("RAST: an app from a Dockerfile keeps its files in $DATA_DIR ({}), so these were not linked there: {}", containers::DATA_MOUNT, persist.join(", ")),
+            );
+        } else if !persist.is_empty() {
             let (release, data) = (app.clone(), base.join("data"));
             let kept = persist.clone();
             tokio::task::spawn_blocking(move || keep_in_data(&release, &data, &kept))
@@ -632,6 +667,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             command: plan.command.clone(),
             env,
             limits,
+            image: plan.image.clone(),
         };
         set_stage(state, &project.id, number, "start").await;
         start_and_check(state, &project.id, number, &request, &health).await?;
@@ -641,7 +677,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         if !before_live.is_empty() {
             set_stage(state, &project.id, number, "before").await;
             changed(state, project, "before-live");
-            run_before_live(state, &project.id, number, &before_live).await?;
+            run_before_live(state, &project.id, number, &before_live, &plan.image).await?;
         }
     } else {
         let looked = app.clone();
@@ -735,6 +771,7 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             command: staged.command.clone(),
             env: env_of(state, project)?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+            image: staged.image.clone(),
         };
         if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
             let request = Request::Stop {
@@ -760,7 +797,7 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             }
             if !before_live.is_empty() {
                 set_stage(&state, &project.id, number, "before").await;
-                run_before_live(&state, &project.id, number, &before_live).await?;
+                run_before_live(&state, &project.id, number, &before_live, &staged.image).await?;
             }
             go_live(&state, &project.id, number, Live::Watched).await
         }
@@ -867,6 +904,7 @@ async fn run_before_live(
     id: &str,
     number: u32,
     command: &str,
+    image: &str,
 ) -> Result<(), String> {
     let base = containers::app_dir(&state.config.data_dir, id);
     let folder = containers::release_dir(&state.config.data_dir, id, number);
@@ -883,6 +921,7 @@ async fn run_before_live(
         app: id.to_string(),
         release: number,
         command: command.to_string(),
+        image: image.to_string(),
     };
     let ran = state
         .studio
@@ -947,13 +986,14 @@ async fn save_plan(
     plan: &plan::Plan,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE web_app_releases SET kind = ?, mode = ?, command = ?, public_dir = ?
+        "UPDATE web_app_releases SET kind = ?, mode = ?, command = ?, public_dir = ?, image = ?
          WHERE project_id = ? AND number = ?",
     )
     .bind(&plan.kind)
     .bind(if plan.is_server() { "server" } else { "static" })
     .bind(&plan.command)
     .bind(&plan.public_dir)
+    .bind(&plan.image)
     .bind(&project.id)
     .bind(number)
     .execute(&state.db)
@@ -1340,6 +1380,9 @@ async fn prune(state: &AppState, id: &str) {
             tracing::warn!(project = id, release = one.number, %error, "cannot remove an old release");
             continue;
         }
+        if one.image == plan::DOCKERFILE {
+            drop_images(state, id, Some(one.number)).await;
+        }
         if Some(one.number) != newest {
             let _ = sqlx::query(
                 "UPDATE web_app_releases SET files = 0 WHERE project_id = ? AND number = ?",
@@ -1349,6 +1392,17 @@ async fn prune(state: &AppState, id: &str) {
             .execute(&state.db)
             .await;
         }
+    }
+}
+
+/// Remove the images a release's Dockerfile made, or all of the app's.
+async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
+    let request = Request::DropImages {
+        app: id.to_string(),
+        release,
+    };
+    if let Err(error) = state.studio.client.call(&request).await {
+        tracing::warn!(project = id, ?release, %error, "cannot remove a web app's images");
     }
 }
 
@@ -1382,6 +1436,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             command: release.command,
             env: env_of(state, project)?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+            image: release.image.clone(),
         };
         if let Err(why) =
             start_and_check(state, &project.id, number, &request, &project.health_path).await
@@ -1432,6 +1487,7 @@ pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()>
     if let Err(error) = remove_tree(folder).await {
         tracing::warn!(project = %project.id, %error, "cannot remove a deleted web app's files");
     }
+    drop_images(state, &project.id, None).await;
     changed(state, project, "deleted");
     Ok(())
 }

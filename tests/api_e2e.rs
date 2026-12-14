@@ -5936,6 +5936,59 @@ async fn a_web_apps_rast_toml_and_kept_paths_are_used() {
 }
 
 #[tokio::test]
+async fn a_web_apps_dockerfile_is_built_unless_rast_toml_says_no() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/boxed");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>boxed</p>").unwrap();
+    std::fs::write(site.join("Dockerfile"), "FROM nginx:alpine\nEXPOSE 80\n").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Boxed", "folder": "/boxed"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let deploy = || async {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                &format!("/api/studio/projects/{id}/deploy"),
+                None,
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+
+    // The Dockerfile is what runs: its image is made first (here there is
+    // no Docker to make it).
+    let body = deploy().await;
+    let latest = &body["project"]["latest"];
+    assert_eq!(latest["kind"], "Dockerfile", "{body}");
+    assert_eq!(latest["image"], "dockerfile", "{body}");
+    assert_eq!(latest["mode"], "server", "{body}");
+    assert_eq!(latest["state"], "failed", "{body}");
+    assert_eq!(latest["stage"], "build", "{body}");
+
+    // rast.toml can say no: the folder is pages again.
+    std::fs::write(site.join("rast.toml"), "dockerfile = false\n").unwrap();
+    let body = deploy().await;
+    let latest = &body["project"]["latest"];
+    assert_eq!(latest["state"], "ready", "{body}");
+    assert_eq!(latest["image"], "", "{body}");
+    assert_eq!(latest["mode"], "static", "{body}");
+}
+
+#[tokio::test]
 async fn a_web_app_from_git_gets_a_deploy_key_and_its_settings() {
     let server = TestServer::start().await;
     server

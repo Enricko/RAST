@@ -584,9 +584,19 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
     } else {
         match resolve_project_dir(state, &project).await {
             Ok(dir) => {
-                let plan = tokio::task::spawn_blocking(move || plan::detect(&dir))
-                    .await
-                    .map_err(|e| AppError::internal(e.to_string()))?;
+                let pages = project.mode == "static";
+                let plan = tokio::task::spawn_blocking(move || {
+                    // As a deploy would: without the Dockerfile when rast.toml
+                    // or Settings leave it out.
+                    let left_out = project_file::read(&dir)
+                        .ok()
+                        .flatten()
+                        .and_then(|file| file.dockerfile)
+                        == Some(false);
+                    plan::detect_with(&dir, !pages && !left_out)
+                })
+                .await
+                .map_err(|e| AppError::internal(e.to_string()))?;
                 let mode = if plan.is_server() { "server" } else { "static" };
                 let detected = Detected {
                     kind: plan.kind,
