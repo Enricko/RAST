@@ -318,7 +318,7 @@ shares.
 `hostApi` 8 binds and scopes the window sessions of `hostApi` 3. The
 request names the window's app (`{"app": "files"}`; 400 without it): File
 Station, Mail, Resource Monitor or Activity Logs, which the account may
-open now. Control Panel, Terminal, Sandbox Studio, Backup, App Center and
+open now. Control Panel, Terminal, Web Apps, Backup, App Center and
 Docker never get one (403). The account must first allow the calling app
 to open that app's windows, from its own signed-in session with its
 password (and its 2FA code when 2FA is on): Control Panel → Profile → Apps

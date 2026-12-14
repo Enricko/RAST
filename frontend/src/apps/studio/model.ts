@@ -1,11 +1,18 @@
-export interface RuntimeStatus {
-  running: boolean;
-  state: string;
-  pid: number | null;
-  port: number | null;
-  startedAt: number | null;
-  lastError: string | null;
-  detectedKind: string;
+export type AppStatus = "new" | "deploying" | "running" | "stopped" | "down" | "failed";
+
+export interface Release {
+  number: number;
+  state: "building" | "ready" | "failed";
+  kind: string;
+  mode: "static" | "server";
+  command: string;
+  publicDir: string;
+  error: string | null;
+  /** Its files are kept: it can be live again. */
+  files: boolean;
+  createdBy: string;
+  createdAt: number;
+  finishedAt: number | null;
 }
 
 export interface ProjectView {
@@ -15,22 +22,26 @@ export interface ProjectView {
   slug: string;
   folder: string;
   mode: "auto" | "static" | "server";
-  runtime: string;
+  buildCommand: string;
   command: string;
-  port: number | null;
   publicDir: string;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
+  liveRelease: number | null;
+  stopped: boolean;
   packageId: string | null;
   createdAt: number;
   updatedAt: number;
-  status: RuntimeStatus;
+  status: AppStatus;
   previewUrl: string;
   deployUrl: string;
-  detectedKind: string;
-  detectedMode: string;
-  detectedCommand: string;
+  /** What RAST finds in the folder; null for Server folders. */
+  detected: { kind: string; mode: "static" | "server"; buildCommand: string; command: string; publicDir: string } | null;
+  folderError: string | null;
+  latest: Release | null;
+  live: Release | null;
+  envNames: string[];
 }
 
 export type ViewportMode = "desktop" | "tablet" | "mobile";
@@ -42,20 +53,99 @@ export function fullDeployUrl(origin: string, deployPath: string): string {
   return `${cleanOrigin}${cleanPath}`;
 }
 
+export const STATUS_LABEL: Record<AppStatus, string> = {
+  new: "Ready to deploy",
+  deploying: "Deploying…",
+  running: "Live",
+  stopped: "Stopped",
+  down: "Down",
+  failed: "Deploy failed",
+};
+
+/** Whether a release can be made live in place of the one that is. */
+export function canRollBack(release: Release, live: number | null): boolean {
+  return release.state === "ready" && release.files && release.number !== live;
+}
+
+/** The variables in `.env` text: `KEY=value` lines, `export`, quotes, and
+ * `#` comments. `bad` has the lines that are none of these. */
+export function parseEnv(text: string): { env: Record<string, string>; bad: string[] } {
+  const env: Record<string, string> = {};
+  const bad: string[] = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line || line.startsWith("#")) continue;
+    const found = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!found) {
+      bad.push(line);
+      continue;
+    }
+    let value = found[2]!;
+    const quote = value[0];
+    if (quote === '"' || quote === "'") {
+      let rest = value.slice(1);
+      // A quoted value may go on over several lines (a private key).
+      while (closingQuote(rest, quote) < 0 && i + 1 < lines.length) rest += `\n${lines[++i]!}`;
+      const end = closingQuote(rest, quote);
+      value = end < 0 ? rest : rest.slice(0, end);
+      if (quote === '"') value = value.replace(/\\([nrt"\\$])/g, (_, c: string) => ({ n: "\n", r: "\r", t: "\t" })[c] ?? c);
+    } else {
+      value = value.replace(/\s+#.*$/, "").trim();
+    }
+    env[found[1]!] = value;
+  }
+  return { env, bad };
+}
+
+function closingQuote(text: string, quote: string): number {
+  for (let i = 0; i < text.length; i++) {
+    if (quote === '"' && text[i] === "\\") i++;
+    else if (text[i] === quote) return i;
+  }
+  return -1;
+}
+
+/** Variables as `.env` text that `parseEnv` reads back the same. */
+export function formatEnv(env: Record<string, string>): string {
+  return Object.keys(env)
+    .sort()
+    .map((key) => {
+      const value = env[key]!;
+      if (/^[A-Za-z0-9_./:@%+,=?&~-]*$/.test(value)) return `${key}=${value}`;
+      const escaped = value.replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
+      return `${key}="${escaped}"`;
+    })
+    .join("\n");
+}
+
+const ID = { idOrSlug: "string?" };
 export const STUDIO_COMMANDS = [
-  { id: "project.list", label: "List all Sandbox Studio projects" },
+  { id: "project.list", label: "List all web apps" },
   {
     id: "project.create",
-    label: "Register a folder as a Sandbox project",
-    params: { name: "string", folder: "string", slug: "string?", mode: "auto|static|server?", command: "string?", publicDir: "string?", visibility: "public|auth|private?" },
+    label: "Add a folder as a web app",
+    params: {
+      name: "string",
+      folder: "string",
+      slug: "string?",
+      mode: "auto|static|server?",
+      buildCommand: "string?",
+      command: "string?",
+      publicDir: "string?",
+      visibility: "public|auth|private?",
+    },
   },
-  { id: "project.select", label: "Select a project in Sandbox Studio", params: { idOrSlug: "string" } },
-  { id: "project.start", label: "Start the sandbox server for a project", params: { idOrSlug: "string?" } },
-  { id: "project.stop", label: "Stop the sandbox server for a project", params: { idOrSlug: "string?" } },
-  { id: "project.reload", label: "Reload the live preview iframe" },
-  { id: "project.viewport", label: "Switch preview viewport (desktop, tablet, mobile)", params: { viewport: "desktop|tablet|mobile" } },
-  { id: "project.logs", label: "Read recent stdout/stderr logs for a project", params: { idOrSlug: "string?" } },
-  { id: "project.deploy", label: "Deploy project to /app/<slug>", params: { idOrSlug: "string?", slug: "string?", visibility: "public|auth|private?" } },
-  { id: "project.undeploy", label: "Unpublish project from /app/<slug>", params: { idOrSlug: "string?" } },
-  { id: "project.package", label: "Package & install project as a Custom RAST App", params: { idOrSlug: "string?", version: "string?" } },
+  { id: "project.select", label: "Select a web app", params: { idOrSlug: "string" } },
+  { id: "project.deploy", label: "Deploy the app's folder as it is now to /app/<slug>; a build goes on after the answer", params: { ...ID, slug: "string?", visibility: "public|auth|private?" } },
+  { id: "project.releases", label: "List the app's deployments and their state", params: ID },
+  { id: "project.buildLog", label: "Read the build log of a deployment", params: { ...ID, release: "number?" } },
+  { id: "project.rollback", label: "Make an earlier deployment live again", params: { ...ID, release: "number" } },
+  { id: "project.start", label: "Start the deployed app again after a stop", params: ID },
+  { id: "project.stop", label: "Stop the deployed app", params: ID },
+  { id: "project.logs", label: "Read what the app's server printed last", params: ID },
+  { id: "project.undeploy", label: "Unpublish the app from /app/<slug>", params: ID },
+  { id: "project.package", label: "Package & install the app as a RAST app", params: { ...ID, version: "string?" } },
+  { id: "project.reload", label: "Reload the preview" },
+  { id: "project.viewport", label: "Switch the preview's size (desktop, tablet, mobile)", params: { viewport: "desktop|tablet|mobile" } },
 ];

@@ -50,6 +50,7 @@ mod code;
 mod events;
 pub(crate) mod sandbox;
 mod terminal;
+mod webapps;
 
 use crate::{
     config::Config,
@@ -205,6 +206,11 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 tracing::warn!(error = %error, program = program.name, "workspaces are unavailable");
             }
         }
+    }
+    // Web Apps: a container per deployed app.
+    match webapps::start(&cfg, &options) {
+        Ok(apps) => workspaces.push(tokio::spawn(apps.serve(stopped(rx.clone())))),
+        Err(error) => tracing::warn!(error = %error, "web apps are unavailable"),
     }
     let served = serve(Arc::unwrap_or_clone(options), stopped(rx.clone())).await;
     if let Some(shells) = shells {

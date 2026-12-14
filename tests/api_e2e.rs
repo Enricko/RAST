@@ -8068,6 +8068,117 @@ async fn failed_sign_ins_lock_only_their_own_address() {
 /// A project's public folder is served only when it resolves inside the
 /// project: a `publicDir` that is a link to somewhere else publishes nothing
 /// from there on the anonymous /app route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_app_is_served_from_its_releases() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(site.join(".well-known")).unwrap();
+    std::fs::write(site.join("index.html"), "<p>one</p>").unwrap();
+    std::fs::write(site.join(".env"), "SECRET=1").unwrap();
+    std::fs::write(site.join(".well-known/security.txt"), "hello").unwrap();
+    let call = |method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let page = |path: &'static str| {
+        let server = &server;
+        async move {
+            let (status, _, body) = server.request("GET", path, None, HeaderMap::new()).await;
+            (status, body.to_string())
+        }
+    };
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Site", "folder": "/site"})),
+    )
+    .await;
+    assert_eq!(body["project"]["status"], "new", "{body}");
+    let base = format!(
+        "/api/studio/projects/{}",
+        body["project"]["id"].as_str().unwrap()
+    );
+    assert_eq!(page("/app/site/").await.0, StatusCode::NOT_FOUND);
+
+    let (status, body) = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["liveRelease"], 1, "{body}");
+    assert!(page("/app/site/").await.1.contains("one"));
+    // The project's hidden files are no pages; .well-known is.
+    assert_eq!(page("/app/site/.env").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        page("/app/site/.well-known/security.txt").await.0,
+        StatusCode::OK
+    );
+
+    // An edit is online after the next deploy, and can be taken back.
+    std::fs::write(site.join("index.html"), "<p>two</p>").unwrap();
+    assert!(page("/app/site/").await.1.contains("one"));
+    call("POST", format!("{base}/deploy"), None).await;
+    assert!(page("/app/site/").await.1.contains("two"));
+    let (status, body) = call("POST", format!("{base}/releases/1/activate"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(page("/app/site/").await.1.contains("one"));
+
+    let (status, _) = call("GET", format!("{base}/releases/1/log"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call("GET", format!("{base}/releases/99/log"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A deploy that fails leaves the live release.
+    std::fs::remove_file(site.join("index.html")).unwrap();
+    let (_, body) = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["latest"]["state"], "failed", "{body}");
+    assert_eq!(body["project"]["liveRelease"], 1, "{body}");
+    assert!(page("/app/site/").await.1.contains("one"));
+
+    let (_, body) = call("POST", format!("{base}/stop"), None).await;
+    assert_eq!(body["project"]["status"], "stopped", "{body}");
+    assert_eq!(page("/app/site/").await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Variables: kept encrypted, names RAST sets are refused.
+    let (status, body) = call(
+        "PUT",
+        format!("{base}/env"),
+        Some(json!({"env": {"TOKEN": "s3cret-value"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("s3cret-value"));
+    let kept: String = sqlx::query_scalar("SELECT env FROM sandbox_projects")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert!(!kept.is_empty() && !kept.contains("s3cret-value"));
+    let (_, body) = call("GET", format!("{base}/env"), None).await;
+    assert_eq!(body["env"]["TOKEN"], "s3cret-value");
+    let (status, _) = call(
+        "PUT",
+        format!("{base}/env"),
+        Some(json!({"env": {"PORT": "1"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Deleting it removes its releases and leaves the project's folder.
+    let (status, _) = call("DELETE", base.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(site.join(".env").is_file());
+    let left = std::fs::read_dir(server.state.config.data_dir.join("webapps"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 0);
+}
+
 #[tokio::test]
 async fn a_studio_public_folder_stays_inside_its_project() {
     let server = TestServer::start().await;

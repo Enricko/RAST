@@ -223,7 +223,7 @@ pub fn app_label(app_id: &str) -> String {
         "logs" => "Activity Logs",
         "controlpanel" => "Control Panel",
         "terminal" => "Terminal",
-        "studio" => "Sandbox Studio",
+        "studio" => "Web Apps",
         "agent" => "RAST AI",
         "mail" => "Mail",
         SERVER_FILES => "Server folders (root)",
@@ -251,7 +251,7 @@ pub fn app_description(app_id: &str) -> String {
             "Shells: root on this server for administrators, a private sandbox for others."
         }
         "studio" => {
-            "Run, preview and deploy web or desktop apps to /app/<name>, or package them as RAST apps."
+            "Deploy websites and web apps from a folder: build, run, roll back, at /app/<name> or packaged as RAST apps."
         }
         "mail" => "Email on the server's domain: your own address and the shared ones you hold.",
         SERVER_FILES => {
@@ -1152,7 +1152,7 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
         "user.changed" | "settings.changed" | "group.changed" | "mail.admin"
         | "security.changed" => Some("controlpanel"),
         "mail.changed" => Some("mail"),
-        "studio.changed" | "studio.logs" => Some("studio"),
+        "studio.changed" => Some("studio"),
         "terminal.changed" => Some("terminal"),
         "ai.delta" | "ai.message" | "ai.conversation" | "ai.config" => Some("agent"),
         "job.queued" | "job.start" | "job.progress" | "job.done" | "job.failed"
@@ -1382,7 +1382,6 @@ mod tests {
         assert_eq!(event_app("session.changed", &serde_json::json!({})), None);
         for (kind, app) in [
             ("studio.changed", "studio"),
-            ("studio.logs", "studio"),
             ("terminal.changed", "terminal"),
         ] {
             assert_eq!(event_app(kind, &serde_json::json!({})), Some(app), "{kind}");

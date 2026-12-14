@@ -9,7 +9,25 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Web Apps** (Sandbox Studio before): deploy websites and web apps from a
+  folder in Home, a shared folder or Server folders. A deploy copies the
+  folder, builds it (Node.js, PHP, Python and Go projects are recognised, or
+  set your own commands) and runs it in a container of its own at
+  `/app/<name>`. The live app goes on until the new deployment answers, and
+  **Roll back** brings back the one before. Each app has encrypted
+  **Variables**, build and app **Logs**, a `/data` folder that stays between
+  deploys, and WebSockets. Apps go on when RAST restarts and come back with
+  the server.
+
 ### Changed
+
+- Projects in Sandbox Studio show up in Web Apps. They ran inside RAST and
+  ended whenever it restarted; deploy each one once to bring it back. An edit
+  in the project's folder is online after the next deploy, for plain pages
+  too. Files whose name starts with a dot (`.env`, `.git`) are never served,
+  except `.well-known`.
 
 - The **Applications** window (the desktop's Applications icon) is laid out
   like App Center: a wide search, a sidebar with **All apps**, **On the

@@ -1,4 +1,4 @@
-//! HTTP API for Sandbox Studio (`/api/studio/*`) and deployed apps (`/app/{slug}`).
+//! HTTP API for Web Apps (`/api/studio/*`) and deployed apps (`/app/{slug}`).
 
 use axum::{
     extract::{Path, Request, State},
@@ -7,20 +7,26 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
+use std::{collections::BTreeMap, time::Duration};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    audit::{self, AuditLog},
     auth::{self, session, AuthUser},
     db::now_ms,
     error::{AppError, AppResult},
     state::AppState,
     studio::{
-        self, build_view, clean_rel_dir, clean_slug, create_project, detect_project,
-        get_project_by_slug, list_projects, owned_project, package, resolve_project_dir, serve,
-        validate_mode, validate_visibility, CreateProjectInput,
+        self, build_view, clean_command, clean_rel_dir, clean_slug, containers, create_project,
+        deploy, get_project_by_slug, list_projects, owned_project, package, serve, validate_mode,
+        validate_visibility, CreateProjectInput,
     },
 };
+
+/// A deploy that is done this fast (plain pages) is answered as done.
+const DEPLOY_WAIT: Duration = Duration::from_secs(4);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -32,8 +38,18 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/start", post(start))
         .route("/api/studio/projects/{id}/stop", post(stop))
         .route("/api/studio/projects/{id}/logs", get(logs))
-        .route("/api/studio/projects/{id}/deploy", post(deploy))
+        .route("/api/studio/projects/{id}/deploy", post(deploy_now))
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
+        .route("/api/studio/projects/{id}/env", get(env).put(set_env))
+        .route("/api/studio/projects/{id}/releases", get(releases))
+        .route(
+            "/api/studio/projects/{id}/releases/{number}/log",
+            get(release_log),
+        )
+        .route(
+            "/api/studio/projects/{id}/releases/{number}/activate",
+            post(activate),
+        )
         .route("/api/studio/projects/{id}/package", post(package_app))
         .route("/api/studio/projects/{id}/preview", any(preview_root))
         .route(
@@ -57,7 +73,7 @@ async fn list(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<V
     let projects = list_projects(&state.db, &user).await?;
     let mut items = Vec::with_capacity(projects.len());
     for p in projects {
-        items.push(build_view(&state, p).await);
+        items.push(build_view(&state, p).await?);
     }
     Ok(Json(json!({ "items": items })))
 }
@@ -69,7 +85,7 @@ async fn create(
 ) -> AppResult<Json<Value>> {
     let project = create_project(&state, &user, input).await?;
     studio::changed(&state, &project, "created");
-    let view = build_view(&state, project).await;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
 
@@ -79,7 +95,7 @@ async fn get_one(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    let view = build_view(&state, project).await;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
 
@@ -89,8 +105,8 @@ struct UpdateInput {
     name: Option<String>,
     slug: Option<String>,
     mode: Option<String>,
+    build_command: Option<String>,
     command: Option<String>,
-    port: Option<Option<u16>>,
     public_dir: Option<String>,
     visibility: Option<String>,
 }
@@ -125,16 +141,11 @@ async fn update(
     if let Some(mode) = input.mode {
         project.mode = validate_mode(&mode)?.into();
     }
-    if let Some(command) = input.command {
-        project.command = command.trim().to_string();
+    if let Some(command) = input.build_command {
+        project.build_command = clean_command(&command)?;
     }
-    if let Some(port_opt) = input.port {
-        if let Some(p) = port_opt {
-            if p < 1024 {
-                return Err(AppError::bad_request("port must be >= 1024"));
-            }
-        }
-        project.port = port_opt;
+    if let Some(command) = input.command {
+        project.command = clean_command(&command)?;
     }
     if let Some(public_dir) = input.public_dir {
         project.public_dir = clean_rel_dir(&public_dir)?;
@@ -145,14 +156,14 @@ async fn update(
     project.updated_at = now_ms();
     sqlx::query(
         "UPDATE sandbox_projects
-         SET name = ?, slug = ?, mode = ?, command = ?, port = ?, public_dir = ?, visibility = ?, updated_at = ?
+         SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?, visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
     .bind(&project.slug)
     .bind(&project.mode)
+    .bind(&project.build_command)
     .bind(&project.command)
-    .bind(project.port.map(|p| p as i64))
     .bind(&project.public_dir)
     .bind(&project.visibility)
     .bind(project.updated_at)
@@ -161,7 +172,7 @@ async fn update(
     .await?;
 
     studio::changed(&state, &project, "updated");
-    let view = build_view(&state, project).await;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
 
@@ -171,36 +182,53 @@ async fn remove(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    state.studio.stop(&project.id).await;
-    sqlx::query("DELETE FROM sandbox_projects WHERE id = ?")
-        .bind(&project.id)
-        .execute(&state.db)
-        .await?;
-    studio::changed(&state, &project, "deleted");
+    deploy::remove(&state, &project).await?;
+    record(&state, &user, "webapp.delete", &project.name, "");
     Ok(Json(json!({ "deleted": true })))
 }
 
+/// Start the live release again after a stop.
 async fn start(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    let dir = resolve_project_dir(&state, &project).await?;
-    let detected = detect_project(&dir);
-    let port = state
-        .studio
-        .start(
-            &state.config,
-            &project,
-            &dir,
-            &detected,
-            studio::notifier(&state, &project),
-        )
-        .await?;
-    studio::changed(&state, &project, "started");
-    let view = build_view(&state, project).await;
-    Ok(Json(json!({ "project": view, "port": port })))
+    let number = project
+        .live_release
+        .filter(|_| project.deployed)
+        .ok_or(AppError::Conflict("deploy this app first".into()))?;
+    activated(&state, &user, project, number, "webapp.start").await
+}
+
+/// Make an earlier release live again.
+async fn activate(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, number)): Path<(String, u32)>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    activated(&state, &user, project, number, "webapp.rollback").await
+}
+
+async fn activated(
+    state: &AppState,
+    user: &AuthUser,
+    project: studio::SandboxProject,
+    number: u32,
+    action: &'static str,
+) -> AppResult<Json<Value>> {
+    deploy::activate(state, &project, number).await?;
+    record(
+        state,
+        user,
+        action,
+        &project.name,
+        &format!("release {number}"),
+    );
+    let project = owned_project(&state.db, user, &project.id).await?;
+    let view = build_view(state, project).await?;
+    Ok(Json(json!({ "project": view })))
 }
 
 async fn stop(
@@ -209,90 +237,119 @@ async fn stop(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    state.studio.stop(&project.id).await;
-    studio::changed(&state, &project, "stopped");
-    let view = build_view(&state, project).await;
+    deploy::stop(&state, &project).await?;
+    record(&state, &user, "webapp.stop", &project.name, "");
+    let project = owned_project(&state.db, &user, &id).await?;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
 
+/// What the live release's server printed last.
 async fn logs(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    let lines = state.studio.logs(&project.id);
+    let lines = match project.live_release {
+        Some(number) => state.studio.logs(&project.id, number, 500).await,
+        None => Vec::new(),
+    };
     Ok(Json(json!({ "lines": lines })))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DeployInput {
-    visibility: Option<String>,
-    slug: Option<String>,
-}
-
-async fn deploy(
+async fn releases(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<String>,
-    body: Option<Json<DeployInput>>,
 ) -> AppResult<Json<Value>> {
-    let mut project = owned_project(&state.db, &user, &id).await?;
-    if let Some(Json(inp)) = body {
-        if let Some(vis) = inp.visibility {
-            project.visibility = validate_visibility(&vis)?.into();
-        }
-        if let Some(slug_raw) = inp.slug {
-            let slug = clean_slug(&slug_raw)?;
-            if slug != project.slug {
-                if get_project_by_slug(&state.db, &slug).await?.is_some() {
-                    return Err(AppError::conflict(format!(
-                        "a project with slug '{slug}' already exists"
-                    )));
-                }
-                project.slug = slug;
-            }
-        }
-    }
-    let dir = resolve_project_dir(&state, &project).await?;
-    let detected = detect_project(&dir);
-    let effective_mode = if project.mode == "auto" {
-        detected.mode.as_str()
-    } else {
-        project.mode.as_str()
-    };
-    // Ensure server-mode projects are running when deployed.
-    if effective_mode == "server" && state.studio.active_port(&project.id).is_none() {
-        let _ = state
-            .studio
-            .start(
-                &state.config,
-                &project,
-                &dir,
-                &detected,
-                studio::notifier(&state, &project),
-            )
-            .await?;
-    }
-    let now = now_ms();
-    project.deployed = true;
-    project.deployed_at = Some(now);
-    project.updated_at = now;
-    sqlx::query(
-        "UPDATE sandbox_projects SET slug = ?, visibility = ?, deployed = 1, deployed_at = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(&project.slug)
-    .bind(&project.visibility)
-    .bind(now)
-    .bind(now)
-    .bind(&project.id)
-    .execute(&state.db)
-    .await?;
+    let project = owned_project(&state.db, &user, &id).await?;
+    let items = deploy::releases(&state.db, &project.id).await?;
+    let disk = deploy::disk_used(&state, &project.id).await;
+    Ok(Json(
+        json!({ "items": items, "live": project.live_release, "diskBytes": disk }),
+    ))
+}
 
+async fn release_log(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, number)): Path<(String, u32)>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    let text = deploy::build_log(&state, &project.id, number).await?;
+    Ok(Json(json!({ "log": text })))
+}
+
+async fn env(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    Ok(Json(json!({ "env": deploy::env_of(&state, &project)? })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EnvInput {
+    env: BTreeMap<String, String>,
+}
+
+/// Replace the app's variables; they hold from its next deploy or start.
+async fn set_env(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<EnvInput>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    containers::check_env(&input.env).map_err(AppError::bad_request)?;
+    let text = serde_json::to_string(&input.env).map_err(|e| AppError::internal(e.to_string()))?;
+    let sealed = state
+        .secrets
+        .encrypt_str(&text)
+        .map_err(|_| AppError::internal("cannot keep the app's variables"))?;
+    sqlx::query("UPDATE sandbox_projects SET env = ?, updated_at = ? WHERE id = ?")
+        .bind(sealed)
+        .bind(now_ms())
+        .bind(&project.id)
+        .execute(&state.db)
+        .await?;
+    // The names, never the values.
+    let names: Vec<&str> = input.env.keys().map(String::as_str).collect();
+    record(
+        &state,
+        &user,
+        "webapp.env",
+        &project.name,
+        &names.join(", "),
+    );
     studio::changed(&state, &project, "updated");
-    let view = build_view(&state, project).await;
+    let project = owned_project(&state.db, &user, &id).await?;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
+}
+
+/// Deploy the project's folder as it is now. Plain pages are live when this
+/// answers; a build goes on (`studio.changed` tells when it is done).
+async fn deploy_now(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    let (number, task) = deploy::begin(&state, &user, &project).await?;
+    record(
+        &state,
+        &user,
+        "webapp.deploy",
+        &project.name,
+        &format!("release {number}"),
+    );
+    let _ = tokio::time::timeout(DEPLOY_WAIT, task).await;
+    let project = owned_project(&state.db, &user, &id).await?;
+    let view = build_view(&state, project).await?;
+    Ok(Json(json!({ "project": view, "release": number })))
 }
 
 async fn undeploy(
@@ -301,7 +358,16 @@ async fn undeploy(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let mut project = owned_project(&state.db, &user, &id).await?;
+    if state.studio.is_busy(&project.id) {
+        return Err(AppError::Conflict(
+            "this app is being deployed; wait until that is done".into(),
+        ));
+    }
     let now = now_ms();
+    if let Err(error) = state.studio.stop(&project.id).await {
+        return Err(AppError::Conflict(error.message));
+    }
+    record(&state, &user, "webapp.undeploy", &project.name, "");
     project.deployed = false;
     project.updated_at = now;
     sqlx::query("UPDATE sandbox_projects SET deployed = 0, updated_at = ? WHERE id = ?")
@@ -310,7 +376,7 @@ async fn undeploy(
         .execute(&state.db)
         .await?;
     studio::changed(&state, &project, "undeployed");
-    let view = build_view(&state, project).await;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
 
@@ -335,7 +401,7 @@ async fn package_app(
         user.id,
         crate::notifications::NewNotification::new(
             "studio",
-            "Sandbox Studio",
+            "Web Apps",
             "success",
             format!("Packaged {} as RAST app", project.name),
         )
@@ -344,7 +410,7 @@ async fn package_app(
     .await;
     let refreshed = owned_project(&state.db, &user, &id).await?;
     studio::changed(&state, &refreshed, "packaged");
-    let view = build_view(&state, refreshed).await;
+    let view = build_view(&state, refreshed).await?;
     Ok(Json(json!({ "package": result, "project": view })))
 }
 
@@ -405,14 +471,11 @@ async fn deployed_sub(
 }
 
 fn not_deployed() -> Response {
-    (
+    serve::notice(
         StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        "<!doctype html><meta charset=utf-8><title>Not deployed</title>\
-         <style>body{font:15px/1.6 system-ui;background:#0e1217;color:#e5ebf3;display:grid;place-items:center;min-height:100vh;margin:0}</style>\
-         <div><h2>404 — App not found</h2><p>No deployed app is published at this address.</p></div>",
+        "404 — App not found",
+        "No deployed app is published at this address.",
     )
-        .into_response()
 }
 
 async fn handle_deployed(
@@ -491,8 +554,15 @@ async fn current_session_user(
     Some((id, role == "admin"))
 }
 
-// Keep `studio` module referenced cleanly.
-#[allow(dead_code)]
-fn _touch() {
-    let _ = studio::clean_slug;
+/// Put a change to an app in Activity Logs.
+fn record(state: &AppState, user: &AuthUser, action: &'static str, app: &str, detail: &str) {
+    let entry = AuditLog::new(action)
+        .actor(user)
+        .object("webapp", app)
+        .detail(detail)
+        .success();
+    let state = state.clone();
+    tokio::spawn(async move {
+        audit::record_with_events(&state.db, &state.events, entry).await;
+    });
 }

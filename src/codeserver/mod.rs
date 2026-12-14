@@ -371,7 +371,7 @@ impl<R: tokio::io::AsyncRead> TakeExt for BufReader<R> {
 }
 
 /// `{ok: true, …}` → the object; `{ok: false, code, message}` → [`Refused`].
-fn parse_answer(line: &str) -> Result<Value, Refused> {
+pub(crate) fn parse_answer(line: &str) -> Result<Value, Refused> {
     let value: Value = serde_json::from_str(line.trim()).map_err(|_| Refused {
         code: "unavailable".into(),
         message: "the Docker helper gave no answer; restart rast-worker.service so it runs the same version as RAST".into(),
