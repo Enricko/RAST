@@ -252,15 +252,23 @@ fi
 unset RAST_GIT_KEY
 "#;
 
+/// A branch, or a pull request's (`refs/pull/<n>/head`) or merge request's
+/// (`refs/merge-requests/<n>/head`) own reference.
+const GIT_REF: &str = r#"case "$RAST_GIT_BRANCH" in
+  refs/pull/*/head|refs/merge-requests/*/head) ref="$RAST_GIT_BRANCH" ;;
+  *) ref="refs/heads/$RAST_GIT_BRANCH" ;;
+esac
+"#;
+
 /// Fetch the branch's newest commit into the release: its files in
 /// `source`, its name in `source.commit`.
 const GIT_FETCH: &str = r#"exec >>/release/build.log 2>&1
 set -eu
 printf '%s
 ' '== RAST: source =='
-{SSH}rm -rf /release/.git-fetch /release/source /release/source.commit
+{SSH}{REF}rm -rf /release/.git-fetch /release/source /release/source.commit
 git init -q --bare /release/.git-fetch
-git -C /release/.git-fetch fetch --quiet --depth 1 --no-tags -- "$RAST_GIT_URL" "+refs/heads/$RAST_GIT_BRANCH:refs/rast/fetched"
+git -C /release/.git-fetch fetch --quiet --depth 1 --no-tags -- "$RAST_GIT_URL" "+$ref:refs/rast/fetched"
 commit=$(git -C /release/.git-fetch rev-parse --verify refs/rast/fetched)
 mkdir /release/source
 git -C /release/.git-fetch archive --format=tar refs/rast/fetched | tar -x --no-same-owner -C /release/source
@@ -273,7 +281,7 @@ printf '%s at %s
 
 /// The branch's newest commit, then a tab and `refs/heads/<branch>`.
 const GIT_ASK: &str = r#"set -eu
-{SSH}git ls-remote --heads -- "$RAST_GIT_URL" "refs/heads/$RAST_GIT_BRANCH"
+{SSH}{REF}git ls-remote -- "$RAST_GIT_URL" "$ref"
 "#;
 
 /// What a release's tests print first in its build log.
@@ -896,6 +904,7 @@ impl WebApps {
                 GIT_ASK
             }
             .replace("{SSH}", GIT_SSH)
+            .replace("{REF}", GIT_REF)
             .into(),
         );
         let mut docker = docker_command(&self.options);

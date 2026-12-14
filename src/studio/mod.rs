@@ -8,6 +8,7 @@
 //! * [`domains`]: domains of their own, and the listener that answers them;
 //! * [`serve`]: the pages and the way to an app's server.
 
+pub mod cloudflare;
 pub mod containers;
 pub mod deploy;
 pub mod domains;
@@ -16,6 +17,7 @@ pub mod hooks;
 pub mod mysql;
 pub mod package;
 pub mod plan;
+pub mod previews;
 pub mod project_file;
 pub mod serve;
 
@@ -98,6 +100,12 @@ pub struct SandboxProject {
     /// The password of the app's MySQL user, encrypted.
     #[serde(skip)]
     pub mysql_password: String,
+    /// An app from Git deploys each pull request of its branch as a preview.
+    pub previews: bool,
+    /// On a preview: the app it previews (empty otherwise), and the pull
+    /// request's number.
+    pub preview_of: String,
+    pub preview_number: i64,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -289,6 +297,9 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         mysql: row.get::<i64, _>("mysql") != 0,
         mysql_database: row.get("mysql_database"),
         mysql_password: row.get("mysql_password"),
+        previews: row.get::<i64, _>("previews") != 0,
+        preview_of: row.get("preview_of"),
+        preview_number: row.get("preview_number"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),

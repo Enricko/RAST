@@ -59,6 +59,15 @@ pub fn routes() -> Router<AppState> {
             "/api/studio/projects/{id}/domains/{domain}/check",
             post(check_domain),
         )
+        .route(
+            "/api/studio/projects/{id}/domains/{domain}/cloudflare",
+            post(domain_at_cloudflare),
+        )
+        .route("/api/studio/cloudflare", axum::routing::put(set_cloudflare))
+        .route(
+            "/api/studio/base-domain/cloudflare",
+            post(base_domain_at_cloudflare),
+        )
         .route("/api/studio/projects/{id}/releases", get(releases))
         .route(
             "/api/studio/projects/{id}/releases/{number}/log",
@@ -155,6 +164,7 @@ struct UpdateInput {
     watch_folder: Option<bool>,
     promote: Option<String>,
     mysql: Option<bool>,
+    previews: Option<bool>,
     visibility: Option<String>,
 }
 
@@ -174,7 +184,13 @@ async fn update(
         }
         project.name = trimmed.to_string();
     }
-    if let Some(slug_raw) = input.slug {
+    // A preview keeps the name its pull request gave it.
+    if let Some(slug_raw) = input.slug.filter(|raw| raw.trim() != project.slug) {
+        if !project.preview_of.is_empty() {
+            return Err(AppError::bad_request(
+                "a pull request's preview keeps its address",
+            ));
+        }
         let slug = clean_slug(&slug_raw)?;
         if slug != project.slug {
             if get_project_by_slug(&state.db, &slug).await?.is_some() {
@@ -257,13 +273,22 @@ async fn update(
     if let Some(mysql) = input.mysql {
         project.mysql = mysql;
     }
+    let previews_off = input.previews == Some(false) && project.previews;
+    if let Some(previews) = input.previews {
+        if previews && (!project.from_git() || !project.preview_of.is_empty()) {
+            return Err(AppError::bad_request(
+                "only an app from a Git repository can deploy its pull requests",
+            ));
+        }
+        project.previews = previews;
+    }
     project.updated_at = now_ms();
     sqlx::query(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
              git_url = ?, git_branch = ?, poll_minutes = ?, watch_folder = ?, promote = ?,
-             mysql = ?, visibility = ?, updated_at = ?
+             mysql = ?, previews = ?, visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -282,6 +307,7 @@ async fn update(
     .bind(project.watch_folder)
     .bind(&project.promote)
     .bind(project.mysql)
+    .bind(project.previews)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
@@ -290,6 +316,9 @@ async fn update(
 
     if mysql_off {
         studio::mysql::close_socket(&state, &project.id);
+    }
+    if previews_off {
+        studio::previews::close_all(&state, &project).await?;
     }
     studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await?;
@@ -303,6 +332,8 @@ async fn remove(
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
     deploy::remove(&state, &project).await?;
+    // Its previews go with it.
+    studio::previews::close_all(&state, &project).await?;
     record(&state, &user, "webapp.delete", &project.name, "");
     Ok(Json(json!({ "deleted": true })))
 }
@@ -482,7 +513,73 @@ async fn domain_setup(State(state): State<AppState>, _user: AuthUser) -> Json<Va
         "listen": state.config.apps_bind.map(|bind| bind.to_string()),
         "listening": listening,
         "baseDomain": domains::base_domain(&state.db).await,
+        "cloudflare": studio::cloudflare::has_token(&state).await,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudflareInput {
+    /// Empty: forget it.
+    token: String,
+}
+
+/// The Cloudflare API token RAST makes DNS records with.
+async fn set_cloudflare(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(input): Json<CloudflareInput>,
+) -> AppResult<Json<Value>> {
+    studio::cloudflare::set_token(&state, &input.token).await?;
+    let detail = if input.token.trim().is_empty() {
+        "forgotten"
+    } else {
+        "given"
+    };
+    record(&state, &user, "webapp.domain.cloudflare_token", "", detail);
+    Ok(domain_setup(State(state), user).await)
+}
+
+/// Make `*.<base>` at Cloudflare.
+async fn base_domain_at_cloudflare(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Value>> {
+    let base = domains::base_domain(&state.db)
+        .await
+        .ok_or_else(|| AppError::bad_request("choose a base domain first"))?;
+    let name = format!("*.{base}");
+    let made = studio::cloudflare::make_record(&state, &name).await?;
+    record(&state, &user, "webapp.domain.cloudflare", "", &name);
+    let mut setup = domain_setup(State(state), user).await.0;
+    setup["made"] = json!(made == studio::cloudflare::Made::Added);
+    Ok(Json(setup))
+}
+
+/// Make the app's domain's record at Cloudflare, then check it.
+async fn domain_at_cloudflare(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, domain)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    if !domains::of_project(&state.db, &project.id)
+        .await?
+        .iter()
+        .any(|d| d.domain == domain)
+    {
+        return Err(AppError::NotFound("this app has no such domain"));
+    }
+    let made = studio::cloudflare::make_record(&state, &domain).await?;
+    record(
+        &state,
+        &user,
+        "webapp.domain.cloudflare",
+        &project.name,
+        &domain,
+    );
+    let mut answer = checked(&state, project, &domain).await?.0;
+    answer["made"] = json!(made == studio::cloudflare::Made::Added);
+    Ok(Json(answer))
 }
 
 #[derive(Debug, Deserialize)]

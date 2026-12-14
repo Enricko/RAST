@@ -46,6 +46,8 @@ export interface DomainSetup {
   listening: boolean;
   /** Every app also answers at `<name>.<baseDomain>`. */
   baseDomain: string | null;
+  /** RAST has a Cloudflare API token to make DNS records with. */
+  cloudflare: boolean;
 }
 
 export interface ProjectView {
@@ -93,6 +95,12 @@ export interface ProjectView {
   mysqlDatabase: string;
   /** The app's MySQL user, when it has a database. */
   mysqlUser: string | null;
+  /** An app from Git deploys each pull request to its branch as a preview. */
+  previews: boolean;
+  /** On a preview: the app it previews; empty otherwise. */
+  previewOf: string;
+  /** On a preview: its pull request's number. */
+  previewNumber: number;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
