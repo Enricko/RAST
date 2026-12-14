@@ -38,7 +38,7 @@ use crate::{
     error::{AppError, AppResult},
     server_mysql::{
         self, give_statements, new_password,
-        relay::{Address, Relay, Target},
+        relay::{text_in_home, Address, Relay, Target},
         shown_databases, Place, Who,
     },
     state::AppState,
@@ -248,8 +248,8 @@ fn client_password(text: &str) -> Option<String> {
     None
 }
 
-/// The owner's MySQL server, switched on and running; where its socket is,
-/// and root's password.
+/// The owner's MySQL server, switched on and running: the home folder its
+/// socket is in, and root's password.
 async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String), String> {
     if installed_version(state, &MYSQL).is_none() {
         return Err(
@@ -280,14 +280,12 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
         });
     }
     let home = state.storage.home_dir(&user.username.to_ascii_lowercase());
-    let file = home.join(MYSQL_CLIENT_FILE);
-    let text = tokio::fs::read_to_string(&file)
-        .await
+    let text = text_in_home(&home, MYSQL_CLIENT_FILE)
         .map_err(|_| "MySQL has not made its root password yet; deploy again in a minute")?;
     let password = client_password(&text)
         .filter(|password| !password.is_empty())
         .ok_or("MySQL's client.cnf has no password for root: put it back to deploy")?;
-    Ok((home.join(MYSQL_SOCKET), password))
+    Ok((home, password))
 }
 
 /// Sign in on a socket, asking again for `tries` seconds: the server may have
@@ -297,15 +295,13 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
 /// MySQL made the certificate itself, so it is not checked; the socket is
 /// what says whose server it is.
 async fn connect(
-    socket: &Path,
+    socket: impl Fn() -> std::io::Result<Address>,
     user: &str,
     password: &str,
     database: Option<&str>,
     tries: u32,
 ) -> Result<MySqlConnection, String> {
-    let socket = Address::of(socket).map_err(|e| e.to_string())?;
     let mut options = MySqlConnectOptions::new()
-        .socket(socket.path())
         .username(user)
         .password(password)
         .ssl_mode(MySqlSslMode::Preferred)
@@ -315,10 +311,17 @@ async fn connect(
     }
     let mut last = String::new();
     for left in (0..tries.max(1)).rev() {
-        match tokio::time::timeout(Duration::from_secs(10), options.connect()).await {
-            Ok(Ok(connection)) => return Ok(connection),
-            Ok(Err(error)) => last = error.to_string(),
-            Err(_) => last = "it does not answer".into(),
+        // Looked up each time: a server that starts makes its socket anew.
+        match socket() {
+            Ok(at) => {
+                let signed_in = options.clone().socket(at.path());
+                match tokio::time::timeout(Duration::from_secs(10), signed_in.connect()).await {
+                    Ok(Ok(connection)) => return Ok(connection),
+                    Ok(Err(error)) => last = error.to_string(),
+                    Err(_) => last = "it does not answer".into(),
+                }
+            }
+            Err(error) => last = error.to_string(),
         }
         if left > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -331,13 +334,12 @@ async fn connect(
 /// for this.
 pub async fn owners_databases(state: &AppState, username: &str) -> Result<Vec<String>, String> {
     let home = state.storage.home_dir(&username.to_ascii_lowercase());
-    let text = tokio::fs::read_to_string(home.join(MYSQL_CLIENT_FILE))
-        .await
-        .unwrap_or_default();
+    let text = text_in_home(&home, MYSQL_CLIENT_FILE).unwrap_or_default();
     let Some(password) = client_password(&text).filter(|password| !password.is_empty()) else {
         return Ok(Vec::new());
     };
-    let mut connection = connect(&home.join(MYSQL_SOCKET), "root", &password, None, 1).await?;
+    let socket = || Address::in_home(&home, MYSQL_SOCKET);
+    let mut connection = connect(socket, "root", &password, None, 1).await?;
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata ORDER BY 1",
     )
@@ -374,8 +376,9 @@ pub async fn prepare(
     };
     let target = match place {
         Place::Account => {
-            let (socket, root) = owners_server(state, project.owner_id).await?;
-            let mut connection = connect(&socket, "root", &root, None, 30)
+            let (home, root) = owners_server(state, project.owner_id).await?;
+            let socket = || Address::in_home(&home, MYSQL_SOCKET);
+            let mut connection = connect(socket, "root", &root, None, 30)
                 .await
                 .map_err(|e| format!("cannot reach MySQL: {e}"))?;
             for statement in give_statements(name, &database.user, &password)? {
@@ -385,7 +388,7 @@ pub async fn prepare(
                     .map_err(|e| format!("MySQL refused to make the database: {e}"))?;
             }
             let _ = connection.close().await;
-            Target::Socket(socket)
+            Target::Account(home)
         }
         Place::Server => {
             let owner = Who::of(state, project.owner_id).await;
@@ -406,7 +409,8 @@ pub async fn prepare(
     open_socket(state, &project.id, place, target)
         .map_err(|e| format!("cannot open the app's database socket: {e}"))?;
     let socket = socket_dir(&state.config.data_dir, &project.id, place).join(SOCKET_FILE);
-    match connect(&socket, &database.user, &password, Some(name), 3).await {
+    let socket = || Address::of(&socket);
+    match connect(socket, &database.user, &password, Some(name), 3).await {
         Ok(connection) => {
             let _ = connection.close().await;
         }
@@ -450,11 +454,10 @@ async fn target_of(state: &AppState, owner: i64, place: Place) -> Option<Target>
         Place::Server => Some(Target::Server),
         Place::Account => {
             let record = crate::users::find_by_id(&state.db, owner).await.ok()??;
-            Some(Target::Socket(
+            Some(Target::Account(
                 state
                     .storage
-                    .home_dir(&record.username.to_ascii_lowercase())
-                    .join(MYSQL_SOCKET),
+                    .home_dir(&record.username.to_ascii_lowercase()),
             ))
         }
     }
