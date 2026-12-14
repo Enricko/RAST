@@ -370,6 +370,42 @@ If you run both, the chain is
 `Cloudflare → cloudflared → nginx → rast`, and nginx must forward
 `CF-Connecting-IP` (it does by default) — the client IP then survives.
 
+### Domains for web apps
+
+Web Apps can answer at domains of their own. RAST serves them on a second
+listener, `apps_bind` (`127.0.0.1:8722`), which knows the apps' domains and
+nothing else: RAST's desktop and API are not behind it. Let your tunnel or
+proxy hand it every name that has no rule, once, and keep the Host header.
+
+`cloudflared`: the last rule of `ingress` (names with a rule stay as they
+are), then `sudo systemctl restart cloudflared`:
+
+```yaml
+  - service: http://127.0.0.1:8722
+```
+
+Caddy, which gets a certificate when a domain is opened for the first time,
+after asking RAST whether the domain is an app's:
+
+```
+{
+    on_demand_tls {
+        ask http://127.0.0.1:8722/.well-known/rast-web-app-domain
+    }
+}
+
+https:// {
+    tls {
+        on_demand
+    }
+    reverse_proxy 127.0.0.1:8722
+}
+```
+
+With nginx, use a `default_server` that proxies to `http://127.0.0.1:8722`
+with `proxy_set_header Host $host` and `X-Forwarded-Proto $scheme`, and get
+the certificates with certbot.
+
 ### Other proxies
 
 Any proxy that can preserve `Host`, `X-Forwarded-For`, `X-Forwarded-Proto` and

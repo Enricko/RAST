@@ -8179,6 +8179,116 @@ async fn a_web_app_is_served_from_its_releases() {
     assert_eq!(left, 0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_app_answers_at_its_own_domain() {
+    use tower::ServiceExt;
+
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<head></head><p>shop</p>").unwrap();
+    let call = |method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let visit = |host: &'static str, path: &'static str| {
+        let router = rast::studio::domains::router(server.state.clone());
+        async move {
+            let request = axum::http::Request::get(path)
+                .header("host", host)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let answer = router.oneshot(request).await.unwrap();
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Shop", "folder": "/site"})),
+    )
+    .await;
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let base = format!("/api/studio/projects/{id}");
+    call("POST", format!("{base}/deploy"), None).await;
+
+    // A name under .invalid leads nowhere: the check says so.
+    let (status, body) = call(
+        "POST",
+        format!("{base}/domains"),
+        Some(json!({"domain": "Shop.Example.invalid."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let domain = &body["project"]["domains"][0];
+    assert_eq!(domain["domain"], "shop.example.invalid");
+    assert_eq!(domain["state"], "waiting");
+    assert!(domain["record"].is_null());
+    let again = json!({"domain": "shop.example.invalid"});
+    let (status, _) = call("POST", format!("{base}/domains"), Some(again)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Its record follows from where domains have to lead.
+    let target = json!({"kind": "address", "value": "203.0.113.9"});
+    let (status, body) = call("PUT", "/api/studio/domains".into(), Some(target)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call("GET", base.clone(), None).await;
+    assert_eq!(body["project"]["domains"][0]["record"]["kind"], "A");
+    let bad = json!({"kind": "tunnel", "value": "mine"});
+    let (status, _) = call("PUT", "/api/studio/domains".into(), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The app is at the root of its domain, and nothing of RAST is there.
+    let (status, page) = visit("shop.example.invalid:80", "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("shop") && !page.contains("<base"), "{page}");
+    let (_, page) = visit("shop.example.invalid", "/api/auth/me").await;
+    assert!(page.contains("shop") && !page.contains("csrf"), "{page}");
+    let (_, answer) = visit("shop.example.invalid", "/.well-known/rast-web-app").await;
+    assert_eq!(answer, server.state.studio.probe_answer);
+    for path in [
+        "/",
+        "/app/shop/",
+        "/api/auth/me",
+        "/.well-known/rast-web-app",
+    ] {
+        assert_eq!(visit("other.example", path).await.0, StatusCode::NOT_FOUND);
+    }
+
+    // A web server asks before it gets a certificate.
+    let ask = "/.well-known/rast-web-app-domain?domain=shop.example.invalid";
+    assert_eq!(visit("127.0.0.1:8722", ask).await.0, StatusCode::OK);
+    let ask = "/.well-known/rast-web-app-domain?domain=other.example";
+    assert_eq!(visit("127.0.0.1:8722", ask).await.0, StatusCode::NOT_FOUND);
+
+    // For people signed in to RAST: at RAST's address only.
+    let auth = json!({"visibility": "auth"});
+    call("PATCH", base.clone(), Some(auth)).await;
+    let (status, page) = visit("shop.example.invalid", "/").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!page.contains("<p>shop"), "{page}");
+    call("PATCH", base.clone(), Some(json!({"visibility": "public"}))).await;
+
+    let gone = format!("{base}/domains/shop.example.invalid");
+    let (status, _) = call("DELETE", gone, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = visit("shop.example.invalid", "/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn a_studio_public_folder_stays_inside_its_project() {
     let server = TestServer::start().await;

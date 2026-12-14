@@ -560,6 +560,12 @@ write_config_template() {
 # env: RAST_BIND
 bind = "127.0.0.1:8720"
 
+# Where web apps answer at domains of their own (Web Apps -> Domains). Nothing
+# else of RAST is served there: let your tunnel or reverse proxy hand it every
+# name it has no rule for. "off" turns it off.
+# env: RAST_APPS_BIND
+# apps_bind = "127.0.0.1:8722"
+
 # Canonical public URL (no trailing slash needed). Required in production:
 # it drives the Secure cookie flag, login redirects and links.
 # Must start with http:// or https://.

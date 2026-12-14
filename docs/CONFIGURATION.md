@@ -46,6 +46,7 @@ applied by `src/config.rs`.
 | Key | Type | Default | Validation / notes | Env override |
 | --- | --- | --- | --- | --- |
 | `bind` | string | `"127.0.0.1:8720"` | Parsed as `HOST:PORT` socket address | `RAST_BIND` |
+| `apps_bind` | string | `"127.0.0.1:8722"` | Web apps at domains of their own, and nothing else of RAST; `HOST:PORT`, or `"off"` | `RAST_APPS_BIND` |
 | `public_url` | string | unset | Must start with `http://` or `https://`; trailing `/` stripped | `RAST_PUBLIC_URL` |
 | `data_dir` | path | `"/var/lib/rast"` | Must not be empty; must be local storage with SQLite locking | `RAST_DATA_DIR` |
 | `storage_dir` | path | `"/srv/rast"` | Must not be empty; should not be inside `data_dir` (warning only) | `RAST_STORAGE_DIR` |
@@ -79,6 +80,7 @@ accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (case-insensitive).
 | --- | --- | --- |
 | `RAST_CONFIG` | — | Path to the TOML file (see resolution above) |
 | `RAST_BIND` | `bind` | Listen address |
+| `RAST_APPS_BIND` | `apps_bind` | Listen address for web apps' own domains, or `off` |
 | `RAST_PUBLIC_URL` | `public_url` | Canonical URL, e.g. `https://desktop.example.com` |
 | `RAST_DATA_DIR` | `data_dir` | Database, secrets, backups, apps |
 | `RAST_STORAGE_DIR` | `storage_dir` | User homes, shared folders, trash |

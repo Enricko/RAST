@@ -5,10 +5,12 @@
 //! * [`plan`]: how a project is built and started;
 //! * [`deploy`]: releases, the switch to a new one, rollback, start and stop;
 //! * [`containers`]: what the Docker worker does for them;
+//! * [`domains`]: domains of their own, and the listener that answers them;
 //! * [`serve`]: the pages and the way to an app's server.
 
 pub mod containers;
 pub mod deploy;
+pub mod domains;
 pub mod package;
 pub mod plan;
 pub mod serve;
@@ -93,6 +95,7 @@ pub struct ProjectView {
     pub live: Option<deploy::Release>,
     /// Names only: values are asked for on their own.
     pub env_names: Vec<String>,
+    pub domains: Vec<domains::Domain>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -515,6 +518,7 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         latest,
         live,
         env_names,
+        domains: domains::of_project(&state.db, &project.id).await?,
         project,
     })
 }

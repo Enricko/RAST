@@ -284,6 +284,7 @@ mod tests {
             .collect::<Vec<_>>();
         Config {
             bind: "127.0.0.1:8720".parse().unwrap(),
+            apps_bind: None,
             public_url: None,
             data_dir: "/tmp/rast".into(),
             storage_dir: "/tmp/rast-data".into(),
