@@ -120,6 +120,8 @@ export interface StoreSections {
   builtIn: AppPackage[];
   tools: PackageView[];
   components: ServerComponent[];
+  /** Packages of services the server also runs by itself (its own MySQL). */
+  hostServices: PackageView[];
 }
 
 /**
@@ -136,6 +138,7 @@ export function storeSections(apps: AppPackage[], packages: PackageView[], compo
     appPackages: visible.filter((p) => isAppPackage(p)),
     tools: visible.filter((p) => !isAppPackage(p)),
     components: components.filter((c) => componentMatches(c, query)),
+    hostServices: sortByName(packages.filter((p) => p.hostService && packageMatches(p, query))),
   };
 }
 
@@ -147,6 +150,7 @@ export function installedSections(sections: StoreSections): StoreSections {
     appPackages: sections.appPackages.filter(isInstalled),
     tools: sections.tools.filter(isInstalled),
     components: sections.components.filter((c) => c.installed !== "none"),
+    hostServices: sections.hostServices,
   };
 }
 

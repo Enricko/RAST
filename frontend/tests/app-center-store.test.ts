@@ -108,6 +108,13 @@ test("the store splits apps, tools and server components", () => {
   assert.deepEqual(installed.components.map((c) => c.id), ["docker"]);
   assert.equal(sectionsEmpty(installed), false);
 
+  // The server's own MySQL is listed with what is installed; the app is not.
+  const mysql = pkg("mysql", { name: "MySQL", packageType: "app", hostService: { name: "MySQL", running: true } as never });
+  const withOwn = installedSections(storeSections([], [mysql, go], []));
+  assert.deepEqual(withOwn.hostServices.map((p) => p.id), ["mysql"]);
+  assert.deepEqual(withOwn.appPackages, []);
+  assert.deepEqual(installed.hostServices, []);
+
   // One search covers every page.
   const found = storeSections([agent, files], [agentPkg, vscode, go], [docker, ufw], "go toolchain");
   assert.deepEqual(found.tools.map((p) => p.id), ["go"]);

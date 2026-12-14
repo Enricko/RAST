@@ -15,6 +15,24 @@ capabilities, a read-only system and no network unless the account is an
 administrator's, and RAST serves its Unix socket to that person only. The
 limits of Control Panel → **App resources** hold for them.
 
+## The server's own MySQL
+
+A server often runs a MySQL or MariaDB already, set up outside RAST. App
+Center finds it (`src/packages/host_service.rs`) and shows it as **System** on
+the MySQL tile and page, under **Installed** and under **Server**: version,
+package, port, whether it runs, and an update apt has ready. A start, a stop
+and an update show within a minute.
+
+It stays separate from these packages: the MySQL app makes a new server for
+each account, and phpMyAdmin and web apps' databases work with that one. Both
+kinds run side by side, as the app's servers use no TCP port.
+
+RAST only looks at the server's own: it reads its program file, dpkg's and
+apt's records and the kernel's lists of listening sockets. It opens no
+connection to it, and never updates, starts or stops it. Updates come from
+the server's package manager, by themselves where automatic updates
+(`unattended-upgrades`) are on.
+
 ## Who can use them
 
 | | |

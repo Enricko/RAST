@@ -1,6 +1,6 @@
 // Pure helpers for the App Center (unit-tested in tests/packages.test.ts).
 
-import type { AppPackage, JobHistory, PackageView, SystemInstall, SystemLinks, VersionChoice } from "./types";
+import type { AppPackage, HostService, JobHistory, PackageView, SystemInstall, SystemLinks, VersionChoice } from "./types";
 
 export type PackageFilter = "all" | "installed" | "updates";
 
@@ -103,8 +103,13 @@ export function installedLabel(p: PackageView): string | null {
     const more = p.installed.length - 1;
     return more > 0 ? `${shown.version} +${more}` : shown.version;
   }
-  if (p.system) return `${p.system.version ?? "Unknown version"} · System`;
+  if (p.system) return systemVersionLabel(p.system);
   return null;
+}
+
+/** "8.5.4 · System": what the server has from outside App Center. */
+export function systemVersionLabel(s: { version?: string | null }): string {
+  return `${s.version ?? "Unknown version"} · System`;
 }
 
 export function tileState(p: PackageView): TileState {
@@ -128,6 +133,7 @@ export function statusLine(p: PackageView): { kind: "update" | "installed" | "av
     const where = p.installed.length === 0 ? " (system)" : "";
     return { kind: "installed", text: p.latest ? `Installed${where} · ${upToDateText(p).replace(/^Up/, "up")}` : `Installed${where}` };
   }
+  if (p.hostService) return { kind: "available", text: `App not installed · ${hostServiceText(p.hostService)}` };
   if (p.official && suggestedVersion(p)) return { kind: "available", text: "Not installed" };
   return { kind: "unavailable", text: p.unavailableReason ? "Not available for this server" : "Not installed" };
 }
@@ -225,10 +231,52 @@ export function versionOptionLabel(v: VersionChoice): string {
 }
 
 /** Where a system runtime comes from, e.g. "apt · php8.5-cli" or "manual install". */
-export function systemSourceLabel(s: Pick<SystemInstall, "source" | "sourcePackage" | "displaced">): string {
+export function systemSourceLabel(s: Pick<SystemInstall, "source" | "sourcePackage"> & Partial<Pick<SystemInstall, "displaced">>): string {
   if (s.source === "apt") return s.sourcePackage ? `apt · ${s.sourcePackage}` : "apt";
   if (s.source === "snap") return "snap";
   return s.displaced ? "manual install · moved aside" : "manual install";
+}
+
+/** "this server runs MySQL 8.4.13.1", or "has" while it is stopped. */
+export function hostServiceText(s: Pick<HostService, "name" | "version" | "running">): string {
+  return `this server ${s.running ? "runs" : "has"} ${hostServiceName(s)}`;
+}
+
+/** "MySQL 8.4.13.1". */
+export function hostServiceName(s: Pick<HostService, "name" | "version">): string {
+  return s.version ? `${s.name} ${s.version}` : s.name;
+}
+
+/** Where the server's own service comes from, its port and its updates. */
+export function hostServiceDetails(s: Pick<HostService, "source" | "sourcePackage" | "running" | "port" | "update" | "automaticUpdates">): string {
+  const parts = [systemSourceLabel(s)];
+  if (s.running && s.port) parts.push(`port ${s.port}`);
+  // Only apt says which versions there are.
+  if (s.source === "apt" && !s.update) parts.push(s.automaticUpdates ? "kept up to date by the server" : "up to date");
+  return parts.join(" · ");
+}
+
+/** Packages that work with another package's service: phpMyAdmin with MySQL. */
+const WORKS_WITH: Record<string, string> = { phpmyadmin: "mysql" };
+
+/**
+ * What a page says about the server's own copy of its service, so nobody
+ * looks for that one's data in the app: on the service's app and on apps that
+ * work with it. `null` without such a service.
+ */
+export function hostServiceNote(
+  p: Pick<PackageView, "id" | "name" | "installed" | "hostService">,
+  packages: Array<Pick<PackageView, "id" | "name" | "hostService">>,
+): string | null {
+  const own = p.hostService;
+  if (own) {
+    return p.installed.length > 0
+      ? `This server also ${own.running ? "runs" : "has"} its own ${hostServiceName(own)}, with databases separate from the app's.`
+      : `The app gives each account a ${p.name} server of its own, with its own databases, beside the server's.`;
+  }
+  const service = packages.find((other) => other.id === WORKS_WITH[p.id]);
+  if (!service?.hostService) return null;
+  return `Opens the databases of the ${service.name} app. This server's own ${hostServiceName(service.hostService)} is separate from it.`;
 }
 
 /** The version a fresh install would pick: newest compatible, not installed, stable. */

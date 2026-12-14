@@ -7,6 +7,7 @@
 //! * [`install`] — staged installs under `<data_dir>/packages/runtimes`.
 //! * [`sandbox`] — confinement (process group, seccomp, Landlock) for checks.
 //! * [`system`] — runtimes the operating system already has (apt, manual).
+//! * [`host_service`] — services the server already runs by itself (MySQL).
 //! * [`shell`] — the defaults on every login shell's PATH (`/etc/profile.d`).
 //! * [`service`] — the orchestration used by the HTTP API.
 
@@ -18,6 +19,7 @@ pub mod components;
 pub mod docker_engine;
 pub mod github;
 pub mod host;
+pub mod host_service;
 pub mod install;
 pub mod links;
 pub mod manifest;

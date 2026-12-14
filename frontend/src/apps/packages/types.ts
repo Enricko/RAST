@@ -97,6 +97,27 @@ export interface SystemInstall {
   detectedAt: number;
 }
 
+/**
+ * The server's own copy of the service an app is for (the server's MySQL
+ * beside the MySQL app): it runs beside App Center's and is not this package.
+ */
+export interface HostService {
+  /** "MySQL" or "MariaDB". */
+  name: string;
+  path: string;
+  version?: string | null;
+  source: "apt" | "snap" | "manual" | string;
+  sourcePackage?: string | null;
+  /** It listens right now. */
+  running: boolean;
+  port?: number | null;
+  /** A newer version the server's package sources have ready. */
+  update?: string | null;
+  /** The server installs (security) updates by itself. */
+  automaticUpdates: boolean;
+  detectedAt: number;
+}
+
 /** What a login shell runs for the package's main command. */
 export interface TerminalView {
   command: string;
@@ -205,6 +226,8 @@ export interface PackageView {
   consumers: ConsumerView[];
   unavailableReason?: string | null;
   system?: SystemInstall | null;
+  /** The server's own copy of this service; it runs beside the package. */
+  hostService?: HostService | null;
   terminal?: TerminalView | null;
   /** Package icon; absent for older catalogs/imports (the UI falls back to a monogram). */
   icon?: PackageIcon | null;

@@ -12,7 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
@@ -39,9 +39,9 @@ const OUTPUT_LIMIT: usize = 16 * 1024;
 pub struct Probe {
     pub id: &'static str,
     pub command: &'static str,
-    args: &'static [&'static str],
+    pub(super) args: &'static [&'static str],
     /// Well-known install locations that are not on the system PATH.
-    extra: &'static [&'static str],
+    pub(super) extra: &'static [&'static str],
 }
 
 pub const PROBES: &[Probe] = &[
@@ -228,13 +228,7 @@ pub fn detect_with(
         // The owner of the real file names the actual runtime package
         // (python3.14-minimal rather than the python3 symlink's package).
         let source_package = owners.get(&real).or_else(|| owners.get(&path)).cloned();
-        let source = if path.starts_with("/snap/") || real.starts_with("/snap/") {
-            "snap"
-        } else if source_package.is_some() {
-            "apt"
-        } else {
-            "manual"
-        };
+        let source = source_of(&path, &real, source_package.as_deref());
         let version_command = std::iter::once(probe.command)
             .chain(probe.args.iter().copied())
             .collect::<Vec<_>>()
@@ -275,14 +269,25 @@ pub fn detect_with(
     out
 }
 
-struct Found {
-    path: PathBuf,
-    real: PathBuf,
+/// How a command came to the server: `apt`, `snap` or `manual`.
+pub(super) fn source_of(path: &str, real: &str, package: Option<&str>) -> &'static str {
+    if path.starts_with("/snap/") || real.starts_with("/snap/") {
+        "snap"
+    } else if package.is_some() {
+        "apt"
+    } else {
+        "manual"
+    }
+}
+
+pub(super) struct Found {
+    pub(super) path: PathBuf,
+    pub(super) real: PathBuf,
     on_path: bool,
     displaced: bool,
 }
 
-fn find(probe: &Probe, search: &Search, own: &Path) -> Option<Found> {
+pub(super) fn find(probe: &Probe, search: &Search, own: &Path) -> Option<Found> {
     let extra = probe
         .extra
         .iter()
@@ -333,7 +338,11 @@ fn find(probe: &Probe, search: &Search, own: &Path) -> Option<Found> {
 
 /// Run the version command confined: read/execute only in the install's own
 /// tree and the system directories, no network, a private scratch home.
-fn read_version(probe: &Probe, f: &Found, scratch: &Path) -> Result<(String, String), String> {
+pub(super) fn read_version(
+    probe: &Probe,
+    f: &Found,
+    scratch: &Path,
+) -> Result<(String, String), String> {
     let home = scratch.join(format!("detect-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&home).map_err(|e| format!("cannot create a scratch directory: {e}"))?;
     let result = (|| {
@@ -433,7 +442,7 @@ pub fn parse_version(id: &str, output: &str) -> Option<String> {
 
 /// Which dpkg package lists each path (merged-/usr aware: `/bin/x` and
 /// `/usr/bin/x` are the same file).
-fn dpkg_owners(info: &Path, paths: &[String]) -> HashMap<String, String> {
+pub(super) fn dpkg_owners(info: &Path, paths: &[String]) -> HashMap<String, String> {
     let mut aliases: HashMap<String, String> = HashMap::new();
     for p in paths {
         aliases.insert(p.clone(), p.clone());
@@ -482,7 +491,7 @@ fn dpkg_owners(info: &Path, paths: &[String]) -> HashMap<String, String> {
 /// The upstream version of an installed dpkg package, with the version dpkg
 /// records (`2.9.5-1`, `1:25.0.5+8-1ubuntu1`): read from the `status` file
 /// next to the `info` directory.
-fn dpkg_version(info: &Path, package: &str) -> Option<(String, String)> {
+pub(super) fn dpkg_version(info: &Path, package: &str) -> Option<(String, String)> {
     let status = fs::read_to_string(info.parent()?.join("status")).ok()?;
     for stanza in status.split("\n\n") {
         let field = |name: &str| {
@@ -496,12 +505,24 @@ fn dpkg_version(info: &Path, package: &str) -> Option<(String, String)> {
             continue;
         }
         let raw = field("Version:")?;
-        // Without the epoch (`1:`); the Debian revision is not numeric-dotted
-        // and falls away in `parse_version`.
-        let upstream = raw.split_once(':').map_or(raw, |(_, rest)| rest);
-        return parse_version("", upstream).map(|v| (v, raw.to_string()));
+        return upstream_version(raw).map(|v| (v, raw.to_string()));
     }
     None
+}
+
+/// The upstream version in a dpkg version: without the epoch (`1:`); the
+/// Debian revision is not numeric-dotted and falls away in `parse_version`.
+pub(super) fn upstream_version(raw: &str) -> Option<String> {
+    let upstream = raw.split_once(':').map_or(raw, |(_, rest)| rest);
+    parse_version("", upstream)
+}
+
+/// When the operating system's packages last changed: dpkg writes its status
+/// file anew with every install, update and removal, and apt its lists with
+/// every refresh. Both are missing on a server without apt.
+pub fn packages_changed_at() -> [Option<SystemTime>; 2] {
+    ["/var/lib/dpkg/status", "/var/lib/apt/lists"]
+        .map(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
 }
 
 /// The release line of a system version in the catalog's channels: the

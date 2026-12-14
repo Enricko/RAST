@@ -21,6 +21,7 @@ use super::{
     catalog::{self, Catalog, Detected, TrustedKey, Verified},
     github::{self, Check, GithubRef},
     host::{self, HostInfo},
+    host_service::{self, HostService},
     install::{self, Layout, Reporter},
     links,
     manifest::{self, Artifact, Manifest, Provenance, Requirements},
@@ -42,6 +43,9 @@ use crate::{
 const INSPECTION_TTL_MS: i64 = 30 * 60 * 1000;
 /// How often RAST looks whether the published catalog changed.
 const CATALOG_WATCH: Duration = Duration::from_secs(3 * 60);
+/// How often RAST looks whether the operating system's packages changed, or a
+/// service of the server's own started or stopped.
+const HOST_WATCH: Duration = Duration::from_secs(20);
 /// "Installed by" of a version recorded again from its files on disk.
 const RECOVERED_BY: &str = "App Center (recovered)";
 
@@ -102,6 +106,8 @@ pub struct PackageManager {
     github_updates: RwLock<HashMap<String, GithubUpdate>>,
     /// Runtimes the operating system provides, by package id.
     system: RwLock<HashMap<String, SystemInstall>>,
+    /// Services the server runs by itself that App Center has an app for.
+    host_services: RwLock<HashMap<String, HostService>>,
     /// Set by tests that provide their own system runtimes.
     system_fixed: std::sync::atomic::AtomicBool,
     /// The login-shell profile script (see [`shell`]).
@@ -285,6 +291,9 @@ pub struct PackageView {
     pub unavailable_reason: Option<String>,
     /// The runtime the operating system already has, if any.
     pub system: Option<SystemInstall>,
+    /// The server's own copy of the service this app is for, if any: it is
+    /// not this package, and runs beside it.
+    pub host_service: Option<HostService>,
     /// What a login shell runs for the main command.
     pub terminal: Option<TerminalView>,
     /// Package icon from the signed catalog (or the installed manifest for
@@ -375,6 +384,7 @@ impl PackageManager {
             status: RwLock::new(status),
             github_updates: RwLock::new(HashMap::new()),
             system: RwLock::new(HashMap::new()),
+            host_services: RwLock::new(HashMap::new()),
             system_fixed: std::sync::atomic::AtomicBool::new(false),
             profile: RwLock::new(std::path::PathBuf::from(shell::PROFILE_SCRIPT)),
             busy: Arc::new(Mutex::new(HashSet::new())),
@@ -428,6 +438,7 @@ impl PackageManager {
         self.separate_imported_shims().await;
         let me = self.clone();
         tokio::spawn(async move { me.refresh_system().await });
+        self.watch_host();
         if self.config.packages_links_enabled() {
             self.watch_links();
         }
@@ -800,12 +811,13 @@ impl PackageManager {
             .and_then(|g| g.as_ref().map(|v| v.catalog.clone()))
     }
 
-    /// Look again for the runtimes the operating system provides (at start
-    /// and with every catalog check). Publishes `package.changed` when the
-    /// result differs.
+    /// Look again for the runtimes and services the server has from elsewhere
+    /// (at start, with every catalog check and after apt changed something).
+    /// Publishes `package.changed` when the result differs.
     pub async fn refresh_system(&self) {
         let root = self.layout.root.clone();
         let scratch = self.layout.staging();
+        let services = host_service::detect_all(root.clone(), scratch.clone()).await;
         let found = tokio::task::spawn_blocking(move || system::detect_all(&root, &scratch))
             .await
             .unwrap_or_default();
@@ -824,8 +836,9 @@ impl PackageManager {
             v.sort();
             v
         };
-        let changed = match self.system.write() {
-            Ok(_) if self.system_fixed.load(std::sync::atomic::Ordering::SeqCst) => false,
+        let fixed = || self.system_fixed.load(std::sync::atomic::Ordering::SeqCst);
+        let runtimes_changed = match self.system.write() {
+            Ok(_) if fixed() => false,
             Ok(mut g) => {
                 let changed = key(&g) != key(&found);
                 *g = found;
@@ -833,10 +846,76 @@ impl PackageManager {
             }
             Err(_) => false,
         };
+        let services_changed = match self.host_services.write() {
+            Ok(_) if fixed() => false,
+            Ok(mut g) => {
+                let changed = host_service::differ(&g, &services);
+                *g = services;
+                changed
+            }
+            Err(_) => false,
+        };
+        if runtimes_changed || services_changed {
+            self.events
+                .publish("package.changed", json!({"reason": "system"}));
+        }
+    }
+
+    /// Look again whether the server's own services run (App Center shows
+    /// them started and stopped as it happens).
+    async fn refresh_host_services(&self) {
+        if self.host_services.read().is_ok_and(|g| g.is_empty()) {
+            return;
+        }
+        let Ok(states) = tokio::task::spawn_blocking(host_service::states).await else {
+            return;
+        };
+        let mut changed = false;
+        if let Ok(mut g) = self.host_services.write() {
+            if !self.system_fixed.load(std::sync::atomic::Ordering::SeqCst) {
+                for (id, service) in g.iter_mut() {
+                    let Some(&(running, port)) = states.get(id.as_str()) else {
+                        continue;
+                    };
+                    changed |= (service.running, service.port) != (running, port);
+                    (service.running, service.port) = (running, port);
+                }
+            }
+        }
         if changed {
             self.events
                 .publish("package.changed", json!({"reason": "system"}));
         }
+    }
+
+    /// Keep what App Center shows of the server itself right without waiting
+    /// for a catalog check: apt (an administrator, or the server's automatic
+    /// updates) changes packages, and the server's own services start and
+    /// stop.
+    fn watch_host(self: &Arc<Self>) {
+        let me = self.clone();
+        let mut shutdown = self.events.shutdown_receiver();
+        tokio::spawn(async move {
+            let mut seen = system::packages_changed_at();
+            let mut unsettled = false;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(HOST_WATCH) => {}
+                    _ = shutdown.changed() => return,
+                }
+                let now = system::packages_changed_at();
+                if now != seen {
+                    // One run of apt changes them many times: look when it is
+                    // done.
+                    seen = now;
+                    unsettled = true;
+                } else if std::mem::take(&mut unsettled) {
+                    me.refresh_system().await;
+                    continue;
+                }
+                me.refresh_host_services().await;
+            }
+        });
     }
 
     /// With `packages_system_wide`, a root watcher re-links /usr/local/bin
@@ -890,6 +969,16 @@ impl PackageManager {
         }
         if let Ok(mut p) = self.profile.write() {
             *p = profile;
+        }
+    }
+
+    /// Tests: use these services instead of looking for the host's.
+    #[doc(hidden)]
+    pub fn set_host_services_for_tests(&self, found: HashMap<String, HostService>) {
+        self.system_fixed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut g) = self.host_services.write() {
+            *g = found;
         }
     }
 
@@ -1083,6 +1172,11 @@ impl PackageManager {
         let consumers = store::consumers(&self.db).await?;
         let active = store::active_jobs(&self.db).await?;
         let systems = self.system.read().map(|g| g.clone()).unwrap_or_default();
+        let services = self
+            .host_services
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let shell = self.shell_status();
         let mut ids: Vec<String> = Vec::new();
         if let Some(c) = &catalog {
@@ -1109,6 +1203,7 @@ impl PackageManager {
                 &pkg_consumers,
                 job,
                 systems.get(&id),
+                services.get(&id),
                 shell.active,
             ) {
                 packages.push(view);
@@ -1210,6 +1305,7 @@ impl PackageManager {
         consumers: &[&ConsumerRow],
         active_job: Option<JobHistory>,
         system: Option<&SystemInstall>,
+        host_service: Option<&HostService>,
         shell_active: bool,
     ) -> Option<PackageView> {
         let from_catalog = catalog.and_then(|c| c.package(id));
@@ -1567,6 +1663,7 @@ impl PackageManager {
             consumers: consumer_views,
             unavailable_reason,
             system: system.cloned(),
+            host_service: host_service.filter(|_| official).cloned(),
             terminal,
             icon,
             app_id: base.and_then(|b| b.app.as_ref()).map(|app| app.id.clone()),
