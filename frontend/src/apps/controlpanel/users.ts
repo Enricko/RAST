@@ -16,7 +16,7 @@ import {
   validateUsername,
 } from "../../core/forms";
 import { formatDateTime, relativeTime } from "../../core/format";
-import { iconSvg } from "../../core/icons";
+import { appIconSvg, iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import type {
   AccessRules,
@@ -53,7 +53,8 @@ import {
   type ShareRef,
 } from "./access-ui";
 import { renderGroupsView } from "./groups";
-import { emptyList, hint, panelSection, tabStrip, valueRow } from "./panel";
+import { dialogPages, emptyList, hint, panelSection, tabStrip } from "./panel";
+import { loadAppPolicies, ruleRow } from "./rules-editor";
 
 const PER_PAGE_OPTIONS = [10, 25, 50, 100];
 const DEFAULT_PER_PAGE = 25;
@@ -102,12 +103,19 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
       const appBody: Array<Node> = [
         hint("Which apps you may open, and whether you can change things in them or only look."),
         ...(apps.length > 0
-          ? apps.map((app) =>
-              valueRow(
-                app.label || app.appId,
-                app.allowed ? (app.readOnly ? badge("Read-only", "info") : badge("Allowed", "ok")) : badge("Restricted", "neutral"),
+          ? [
+              h(
+                "ul",
+                { class: "rule-list is-flush" },
+                ...apps.map((app) =>
+                  ruleRow({
+                    icon: appIconSvg(app.appId, app.appId === "server-files" ? "disk" : "box", 22),
+                    name: app.label || app.appId,
+                    control: app.allowed ? (app.readOnly ? badge("View only", "info") : badge("Allowed", "ok")) : badge("No Access", "neutral"),
+                  }),
+                ),
               ),
-            )
+            ]
           : [emptyList("No application rules reported.")]),
       ];
 
@@ -115,7 +123,7 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
         panelSection("Group memberships", groupBody, {
           aside: h("span", { class: "small muted" }, groups.length === 0 ? "No groups" : `${groups.length} group${groups.length === 1 ? "" : "s"}`),
         }),
-        panelSection("Application access", appBody),
+        panelSection("Apps", appBody),
       );
     } catch (error) {
       if (disposed || token !== loadToken) return;
@@ -251,7 +259,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
   const search = h("input", {
     class: "input users-search",
     type: "search",
-    placeholder: "Search username or display name…",
+    placeholder: "Search users…",
     ariaLabel: "Search users",
   });
   const countLabel = h("div", { class: "small muted" });
@@ -286,11 +294,11 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
         "tr",
         {},
         h("th", {}, "User"),
-        h("th", {}, "Role"),
-        h("th", { class: "hide-sm" }, "Groups"),
-        h("th", {}, "Status"),
+        h("th", { class: "users-role" }, "Role"),
+        h("th", { class: "users-groups" }, "Groups"),
+        h("th", { class: "users-status" }, "Status"),
         h("th", { class: "quota-col" }, "Quota"),
-        h("th", { class: "hide-sm" }, "Last sign-in"),
+        h("th", { class: "users-seen" }, "Last sign-in"),
         h("th", { class: "actions-col" }, h("span", { class: "sr-only" }, "Actions")),
       ),
     ),
@@ -352,6 +360,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       const end = Math.min(response.total, response.page * response.perPage);
       countLabel.textContent = response.total === 0 ? "No accounts" : `${start}–${end} of ${response.total}`;
       pagerControl.update({ page: response.page, totalPages: pageCount, totalItems: response.total });
+      // One page needs no way to the next.
+      footer.hidden = pageCount <= 1;
     } catch (error) {
       if (token !== loadToken) return;
       tableBody.replaceChildren(
@@ -461,14 +471,25 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
               { class: "user-cell-text" },
               h("span", { class: "user-cell-name" }, user.displayName || user.username, isSelf ? h("span", { class: "badge badge-you" }, "you") : null, user.twoFactorEnabled ? badge("2FA", "ok") : null),
               h("span", { class: "user-cell-id small faint" }, `@${user.username}`),
+              // Narrow windows: the Role and Status columns, folded in here.
+              h("span", { class: "user-cell-badges" }, roleBadge(user.role), activeBadge(user.active)),
             ),
           ),
         ),
-        h("td", {}, roleBadge(user.role)),
-        h("td", { class: "hide-sm" }, groupChips(user.groups, 2)),
-        h("td", {}, activeBadge(user.active)),
+        h("td", { class: "users-role" }, roleBadge(user.role)),
+        h("td", { class: "users-groups" }, groupChips(user.groups, 2)),
+        h(
+          "td",
+          { class: "users-status" },
+          activeBadge(user.active),
+          h(
+            "div",
+            { class: "users-seen-inline small faint", title: user.lastLoginAt ? `Last sign-in ${formatDateTime(user.lastLoginAt)}` : "" },
+            user.lastLoginAt ? relativeTime(user.lastLoginAt) : "Never signed in",
+          ),
+        ),
         h("td", { class: "quota-col" }, quotaCell(user)),
-        h("td", { class: "hide-sm" }, lastLoginCell(user)),
+        h("td", { class: "users-seen" }, lastLoginCell(user)),
         h("td", { class: "actions-col" }, actionButton),
       );
       row.addEventListener("dblclick", () => openEditModal(user));
@@ -501,17 +522,16 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
   async function openCreateModalAsync(): Promise<void> {
     if (creating) return;
     creating = true;
-    // Shared folders feed the direct-rule editor; groups load inside the picker.
+    // Shared folders and apps feed the direct-rule editor; groups load inside the picker.
     const problems: string[] = [];
-    let shares: ShareRef[] = [];
-    try {
-      shares = asArray<Share>(await ctx.api.get<Share[]>("/api/shares")).map((share) => ({
-        shareName: share.name,
-        shareId: share.id,
-      }));
-    } catch (error) {
-      problems.push(`Shared folders: ${apiErrorMessage(error)}`);
-    }
+    const [sharesLoad, appsLoad] = await Promise.allSettled([ctx.api.get<Share[]>("/api/shares"), loadAppPolicies(ctx)]);
+    const shares: ShareRef[] =
+      sharesLoad.status === "fulfilled"
+        ? asArray<Share>(sharesLoad.value).map((share) => ({ shareName: share.name, shareId: share.id }))
+        : [];
+    if (sharesLoad.status === "rejected") problems.push(`Shared folders: ${apiErrorMessage(sharesLoad.reason)}`);
+    const apps = appsLoad.status === "fulfilled" ? appsLoad.value : [];
+    if (appsLoad.status === "rejected") problems.push(`Apps: ${apiErrorMessage(appsLoad.reason)}`);
 
     // ---------------------------------------------------------------- account
     const username = h("input", { class: "input", type: "text", autocomplete: "off", spellcheck: false, dataset: { createField: "username" } });
@@ -555,7 +575,6 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     });
 
     // ---------------------------------------------------------------- groups
-    const groupCount = h("span", { class: "small muted", dataset: { createCount: "groups" } });
     const groupPicker = createEntityPicker({
       fetchPage: fetchGroupsPage,
       selected: [],
@@ -568,19 +587,16 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     // ---------------------------------------------------------------- direct rules
     const rulesEditor = renderDirectRulesEditor({
       shares,
+      apps,
       rules: { folderRules: [], appRules: [] },
       onChange: () => updateCounts(),
     });
-    const ruleCount = h("span", { class: "small muted", dataset: { createCount: "rules" } });
 
     function updateCounts(): void {
-      const groups = groupPicker.selectedIds().length;
-      groupCount.textContent = groups === 0 ? "None selected" : `${plural(groups, "group")} selected`;
       const rules = rulesEditor.collect();
-      const total = rules.folderRules.length + rules.appRules.length;
-      ruleCount.textContent = total === 0 ? "Everything inherits" : plural(total, "direct rule");
+      pages.count("groups", groupPicker.selectedIds().length);
+      pages.count("rules", rules.folderRules.length + rules.appRules.length);
     }
-    updateCounts();
 
     // Administrators bypass groups and rules; say so instead of hiding them.
     const adminNote = (): HTMLElement =>
@@ -604,54 +620,52 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     });
 
     const alert = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
-    const section = (title: string, extra: Node | null, ...children: Array<Node | null>): HTMLElement =>
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, title), extra),
-        ...children,
-      );
-
-    const body = h(
-      "div",
-      { class: "col user-editor user-create" },
-      accessAvailability(problems),
-      section(
-        "Account",
-        null,
-        h("div", { class: "form-grid-2" }, usernameField.el, displayField.el),
-        h("div", { class: "form-grid-2" }, roleField.el, quotaField.el),
-        h(
-          "div",
-          { class: "form-grid-2" },
-          password.el,
-          h("div", { class: "field" }, h("span", { class: "field-label" }, "Options"), activeSwitch.el, forceChange.el),
-        ),
-      ),
-      section(
-        "Group Membership",
-        groupCount,
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Groups grant their shared-folder and application access to members. Pick any number; you can change them later.",
-        ),
-        adminNotes[0] ?? null,
-        groupPicker.el,
-      ),
-      section(
-        "Direct Rules",
-        ruleCount,
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Optional rules for this account only, on top of its groups. Inherit uses what the groups and defaults allow; No Access always wins.",
-        ),
-        adminNotes[1] ?? null,
-        rulesEditor.el,
-      ),
-      alert,
+    const pages = dialogPages(
+      [
+        {
+          id: "account",
+          label: "Account",
+          body: [
+            h("div", { class: "form-grid-2" }, usernameField.el, displayField.el),
+            h("div", { class: "form-grid-2" }, roleField.el, quotaField.el),
+            h(
+              "div",
+              { class: "form-grid-2" },
+              password.el,
+              h("div", { class: "field" }, h("span", { class: "field-label" }, "Options"), activeSwitch.el, forceChange.el),
+            ),
+          ],
+        },
+        {
+          id: "groups",
+          label: "Groups",
+          body: [
+            h(
+              "p",
+              { class: "section-note muted" },
+              "Groups give their members access to shared folders and apps. Pick any number; you can change them later.",
+            ),
+            adminNotes[0],
+            groupPicker.el,
+          ],
+        },
+        {
+          id: "rules",
+          label: "Direct rules",
+          body: [
+            h(
+              "p",
+              { class: "section-note muted" },
+              "Optional rules for this account only, on top of its groups. Inherit uses what the groups and defaults allow; No Access always wins.",
+            ),
+            adminNotes[1],
+            rulesEditor.el,
+          ],
+        },
+      ],
+      { top: [accessAvailability(problems), alert] },
     );
+    pages.el.classList.add("user-editor", "user-create");
 
     const showAlert = (message: string): void => {
       alert.hidden = false;
@@ -661,7 +675,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
 
     modal({
       title: "Add user",
-      body,
+      body: pages.el,
       wide: true,
       session: ctx.dialog("user-create"),
       onClose: () => {
@@ -696,6 +710,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
             invalid((m) => password.setError(m), validatePassword(password.value()), password.input);
             if (firstInvalid) {
               const target: HTMLElement = firstInvalid;
+              pages.show("account");
               target.scrollIntoView({ block: "center" });
               target.focus({ preventScroll: true });
               return;
@@ -729,6 +744,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
               void load();
             } catch (error) {
               if (error instanceof ApiError && error.isConflict) {
+                pages.show("account");
                 usernameField.setError(apiErrorMessage(error));
                 username.scrollIntoView({ block: "center" });
                 username.focus({ preventScroll: true });
@@ -833,17 +849,11 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       id,
       label: membershipNames.get(Number(id)) ?? `Group #${id}`,
     }));
-    let membershipGroupCount = h(
-      "span",
-      { class: "small muted" },
-      `${initialMembershipOptions.length} group${initialMembershipOptions.length === 1 ? "" : "s"} selected`,
-    );
     let groupPicker: EntityPicker | null = null;
     groupPicker = createEntityPicker({
       fetchPage: fetchGroupsPage,
       selected: initialMembershipOptions,
       onChange: () => {
-        if (groupPicker) membershipGroupCount.textContent = `${groupPicker.selectedIds().length} group${groupPicker.selectedIds().length === 1 ? "" : "s"} selected`;
         markDirty();
       },
       searchPlaceholder: "Search groups by name…",
@@ -855,15 +865,11 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     let baselineRules = normalizeRuleSignature(accessData.rules);
     let rulesEditor = renderDirectRulesEditor({
       shares: accessData.shares,
+      apps: accessData.apps,
       rules: accessData.rules,
       onChange: () => markDirty(),
     });
     const rulesHost = h("div", { class: "rules-host" }, rulesEditor.el);
-    const rulesHint = h(
-      "div",
-      { class: "section-note muted" },
-      "Direct rules apply to this account only and override what the groups alone would grant. Inherit removes the direct rule for that resource; explicit No Access always wins.",
-    );
 
     // ---------------------------------------------------- effective access (F13)
     const effectivePanel: EffectiveAccessPanel = createEffectiveAccessPanel({
@@ -905,8 +911,15 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
 
     let workflow: SaveWorkflow | null = null;
     let closing = false;
+    /** What is set on each tab, so nothing hides behind one. */
+    function paintCounts(): void {
+      const rules = rulesEditor.collect();
+      pages.count("groups", groupPicker?.selectedIds().length ?? 0);
+      pages.count("rules", rules.folderRules.length + rules.appRules.length);
+    }
     function markDirty(): void {
       if (!workflow || closing) return;
+      paintCounts();
       workflow.markEdited();
       const dirty = signature() !== savedSignature;
       const invalid = validationMessage();
@@ -984,13 +997,16 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
         for (const group of user.groups ?? []) freshNames.set(Number(group.id), group.name);
         const selected = fresh.membershipIds.map((id) => ({ id, label: freshNames.get(Number(id)) ?? `Group #${id}` }));
         groupPicker?.setSelected(selected);
-        if (groupPicker) {
-          membershipGroupCount.textContent = `${groupPicker.selectedIds().length} group${groupPicker.selectedIds().length === 1 ? "" : "s"} selected`;
-        }
         baselineMembership = JSON.stringify([...fresh.membershipIds].sort((a, b) => a - b));
         baselineRules = normalizeRuleSignature(fresh.rules);
-        rulesEditor = renderDirectRulesEditor({ shares: fresh.shares, rules: fresh.rules, onChange: () => markDirty() });
+        rulesEditor = renderDirectRulesEditor({
+          shares: fresh.shares,
+          apps: fresh.apps,
+          rules: fresh.rules,
+          onChange: () => markDirty(),
+        });
         rulesHost.replaceChildren(rulesEditor.el);
+        paintCounts();
         savedSignature = signature();
       }
       await effectivePanel.reload();
@@ -1076,55 +1092,52 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       ),
     );
 
-    const bodyHost = h(
-      "div",
-      { class: "col user-editor" },
-      availability,
-      conflictHost,
-      identity,
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Account")),
-        h("div", { class: "form-grid-2" }, displayField.el, roleField.el),
-        h("div", { class: "form-grid-2" }, quotaField.el, h("div", { class: "field" }, h("span", { class: "field-label" }, "Options"), activeSwitch.el, forceChange.el)),
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h(
-          "div",
-          { class: "appearance-section-head" },
-          h("span", { class: "appearance-section-title" }, "Group Membership"),
-          membershipGroupCount,
-        ),
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Groups grant shared-folder and application access to their members. Changing membership affects everything the groups below allow.",
-        ),
-        groupPicker?.el ?? null,
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Direct Overrides")),
-        rulesHint,
-        h("div", { class: "rules-host" }, rulesHost),
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Effective Access")),
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Final result computed by the server, combining group rules, direct overrides, legacy membership and role defaults. Read-only here.",
-        ),
-        effectiveHost,
-      ),
-      activeWorkflow.el,
+    const note = (text: string): HTMLElement => h("p", { class: "section-note muted" }, text);
+    const pages = dialogPages(
+      [
+        {
+          id: "account",
+          label: "Account",
+          body: [
+            identity,
+            h("div", { class: "form-grid-2" }, displayField.el, roleField.el),
+            h(
+              "div",
+              { class: "form-grid-2" },
+              quotaField.el,
+              h("div", { class: "field" }, h("span", { class: "field-label" }, "Options"), activeSwitch.el, forceChange.el),
+            ),
+          ],
+        },
+        {
+          id: "groups",
+          label: "Groups",
+          body: [
+            note("Groups give their members access to shared folders and apps. Changing membership changes everything those groups allow."),
+            groupPicker?.el,
+          ],
+        },
+        {
+          id: "rules",
+          label: "Direct rules",
+          body: [
+            note("These rules are for this account only, on top of its groups. Inherit removes the direct rule; No Access always wins."),
+            rulesHost,
+          ],
+        },
+        {
+          id: "effective",
+          label: "Effective access",
+          body: [
+            note("What this account can open right now, from its groups, direct rules and the defaults. Saved changes count; unsaved ones do not."),
+            effectiveHost,
+          ],
+        },
+      ],
+      { top: [availability, conflictHost], footer: activeWorkflow.el },
     );
+    pages.el.classList.add("user-editor");
+    paintCounts();
 
     const cancelButton = h("button", { class: "btn btn-ghost", type: "button" }, "Cancel");
     cancelButton.addEventListener("click", () => close());
@@ -1132,7 +1145,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
 
     const close = modal({
       title: `Edit ${user.username}`,
-      body: bodyHost,
+      body: pages.el,
       wide: true,
       session: ctx.dialog("user-edit", { userId: user.id, username: user.username }),
       onClose: () => {

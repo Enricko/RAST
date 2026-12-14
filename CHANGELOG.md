@@ -35,9 +35,22 @@ this file by `scripts/changelog-section.sh`.
   showed before, so an open window could have no button).
 - On a wider screen that runs short of room, the taskbar drops the date and your
   name before the app names.
+- The dialogs of **Users & Groups** have tabs, with a count of what is set on
+  each, and Save stays in view. Each app's row says what it is for and whether
+  it is open by default; choosing **Allow** for App Center, Terminal or the
+  server's folders says what that hands over.
+- **Users & Groups** on a phone shows each account's role and status and its
+  menu, which were off the screen.
 
 ### Fixed
 
+- **Users & Groups** lists every app in a group's and an account's rules. Mail,
+  Web Apps and the apps from App Center (VS Code, Browser, MySQL, WordCraft…)
+  were missing, so no rule could be set for them there.
+- A group or account with a rule for an app that was uninstalled can be saved
+  again. The rule stays, shows as **Not installed**, and can be cleared.
+- The account menu in the **Users** table is no longer outside the window at its
+  usual size.
 - The unread count no longer covers the bell in the taskbar.
 - The account, connection and clock panels scroll on a short screen instead of
   running off its top.

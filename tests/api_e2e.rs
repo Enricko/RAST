@@ -3273,6 +3273,119 @@ async fn event_streams_end_when_the_server_shuts_down() {
     );
 }
 
+/// The rule editors list every application, and a rule whose app was
+/// uninstalled never blocks saving the group or account that has it.
+#[tokio::test]
+async fn app_rule_catalogue_is_complete_and_rules_of_removed_apps_still_save() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+
+    let (status, _, _) = server
+        .request("GET", "/api/access/apps", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "administrators only");
+
+    let catalogue = || async {
+        let (status, _, body) = server
+            .request("GET", "/api/access/apps", None, admin.headers())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["items"].as_array().expect("items").clone()
+    };
+    let items = catalogue().await;
+    let find = |items: &[Value], id: &str| {
+        items
+            .iter()
+            .find(|item| item["appId"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is missing"))
+    };
+    for id in rast::access::app_ids() {
+        let item = find(&items, &id);
+        assert!(!item["label"].as_str().unwrap().is_empty(), "{id}");
+        assert!(!item["description"].as_str().unwrap().is_empty(), "{id}");
+    }
+    assert_eq!(find(&items, "controlpanel")["alwaysAllowed"], true);
+    assert_eq!(find(&items, "studio")["adminOnly"], true);
+    assert_eq!(find(&items, "mail")["defaultAllowed"], true);
+    assert_eq!(find(&items, "applications")["allowReadOnly"], true);
+    assert_eq!(find(&items, "terminal")["allowReadOnly"], false);
+    // RAST AI comes from App Center and starts uninstalled.
+    assert_eq!(find(&items, "agent")["appCenter"], true);
+    assert_eq!(find(&items, "agent")["installed"], false);
+
+    let (status, _, group) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "Writers", "appRules": [{"appId": "backup", "rule": "none"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    let group_id = group["id"].as_i64().unwrap();
+
+    // The rules an uninstalled App Center app leaves behind.
+    sqlx::query(
+        "INSERT INTO group_app_rules (group_id, app_id, rule) VALUES (?, 'gone-app', 'none')",
+    )
+    .bind(group_id)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO user_app_rules (user_id, app_id, rule, updated_at) VALUES (?, 'gone-app', 'allow', 1)")
+        .bind(alice.user_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let gone = find(&catalogue().await, "gone-app");
+    assert_eq!(gone["installed"], false);
+    assert_eq!(gone["label"], "gone-app");
+
+    // An editor sends every rule back.
+    let put_group = |rules: Value| {
+        let admin = &admin;
+        let server = &server;
+        async move {
+            server
+                .request(
+                    "PUT",
+                    &format!("/api/groups/{group_id}"),
+                    Some(json!({"name": "Writers", "appRules": rules})),
+                    admin.headers_with_csrf(),
+                )
+                .await
+        }
+    };
+    let (status, _, saved) = put_group(json!([
+        {"appId": "backup", "rule": "none"},
+        {"appId": "gone-app", "rule": "none"}
+    ]))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["appRules"].as_array().unwrap().len(), 2, "{saved}");
+    let (status, _, saved) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", alice.user_id),
+            Some(json!({"appRules": [{"appId": "gone-app", "rule": "allow"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    // Cleared, it is gone; a new rule for an app nobody knows is refused.
+    let (status, _, saved) = put_group(json!([{"appId": "backup", "rule": "none"}])).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, _, refused) = put_group(json!([{"appId": "gone-app", "rule": "allow"}])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}
+
 #[tokio::test]
 async fn create_user_saves_groups_rules_and_options_with_the_account() {
     let server = TestServer::start().await;

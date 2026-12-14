@@ -62,7 +62,7 @@ no share (they had no effect) are dropped and counted in
 `settings['migration.0005.conflicts']` (structurally 0). Group ids are stable
 across renames.
 
-## 2. Apps (fixed ids, enforceable capabilities)
+## 2. Apps (enforceable capabilities)
 
 | id | label | non-admin default | group `allow` means |
 | --- | --- | --- | --- |
@@ -76,6 +76,16 @@ across renames.
 | `terminal` | Terminal | **denied** (administrators get root shells) | shells in the account's own sandbox container: only its home folder, no network, no privileges, memory/CPU/process limits ([TERMINAL.md](TERMINAL.md)). Never a shell on the server itself |
 | `server-files` | Server folders (root) | **denied** (administrators always have them) | File Station's **Server** location: every folder of the server, read and changed **as root** through the root helper ([TERMINAL.md](TERMINAL.md#server-folders-in-file-station)). A full grant: whoever has it can change anything on the server, RAST's own accounts included. Not an app: it has no window and never shows on the desktop |
 | `agent` | RAST AI | **denied** (admin-only; the app starts uninstalled) | chat in the account's own conversations with the providers its AI limits allow. Setting up providers, agents, skills and limits, and reading others' chats, remain admin-only |
+| `mail` | Mail | allowed | — |
+| `studio` | Web Apps | **administrators only**, whatever a rule says: its projects run as RAST's own service account | — (no rule opens it) |
+| an installed App Center app's id | its name | open when it is only a window (it can do no more than the account already may); **denied** when it runs a program on the server, as VS Code, MySQL and phpMyAdmin do. Phone is for administrators only | open the app |
+
+The ids above the last row are fixed; App Center's come and go with the apps.
+`GET /api/access/apps` (administrators) lists them all with what a rule does,
+and the Control Panel builds its rule lists from it, so no app is left out. An
+app that is gone from the server stays in that list while a group or account
+still has a rule for it. Saving keeps such a rule; a new rule for an unknown id
+is refused.
 
 Explicit `none` always wins and blocks the API prefix + live events + launcher.
 
@@ -188,6 +198,7 @@ resources (do not leak existence).
 | PUT | `/api/users/{id}/access-rules` | same shape; replaces direct rules, audit `user.access_update` |
 | GET | `/api/users/{id}/effective-access?q=&level=all\|none\|read\|write\|admin&page=&perPage=` | `{user,groups,folders:[{shareId,shareName,path,level,sources,fallback,conflict?}],foldersTotal,foldersAll,page,perPage,levelCounts,apps:[{appId,label,allowed,readOnly,sources,fallback}]}`; `conflict:{deniedBy,overriddenGrants}` when an explicit No Access overrode grants; apps always complete |
 | GET | `/api/access/me` | same query/shape for the caller; hidden (No Access) folders are never listed |
+| GET | `/api/access/apps` | (administrators) every app a rule can name: `{items:[{appId,label,description,appCenter,installed,defaultAllowed,alwaysAllowed,adminOnly,allowReadOnly}]}` |
 
 `GET /api/auth/me` additionally returns
 `permissions: { apps: { "<appId>": {allowed, readOnly} }, groups: [{id,name}] }`.
@@ -259,11 +270,13 @@ for deliveries immediately (generation cache) and the API emits
 * Control Panel tab becomes **Users & Groups** (`users` id, label changed) with
   two inner tabs (Users / Groups) using the shared segmented control.
   Groups tab: search + table + create; editor modal with General, Members,
-  Shared Folders, Applications sections and one Save action (existing
+  Folders and Apps tabs and one Save action that stays in view (existing
   dirty/saving/saved/error FSM), delete confirmation showing affected
   users/rules and noting users/files are retained.
-  Users tab: search, group membership chips, edit modal with Group Membership,
-  Direct Overrides and Effective Access (level + provenance + conflict note).
+  Users tab: search, group membership chips, edit modal with Account, Groups,
+  Direct rules and Effective access (level + provenance + conflict note) tabs.
+  Both editors share the rule lists of `rules-editor.ts`, one row per folder
+  and per app of `GET /api/access/apps`.
 * File Station: on `access.changed` revalidate the current directory; on
   `403/404` clear inaccessible rows/selections and show an access message;
   events are already filtered server-side.

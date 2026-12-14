@@ -9,16 +9,15 @@ import { ApiError, apiErrorMessage } from "../../core/api";
 import type { AppContext } from "../../core/app";
 import { badge, pager, type Pager } from "../../core/components";
 import { debounce, h } from "../../core/dom";
-import { iconSvg } from "../../core/icons";
+import { appIconSvg, iconSvg } from "../../core/icons";
 import type {
   AccessRuleSource,
   AccessRules,
-  AppRule,
+  AppPolicy,
   EffectiveAccess,
   EffectiveAppAccess,
   EffectiveFolderAccess,
   FolderLevel,
-  FolderRule,
   GroupImpact,
   GroupImpactUser,
   GroupMember,
@@ -27,15 +26,11 @@ import type {
   Share,
 } from "../../core/types";
 import {
-  APP_RULE_OPTIONS,
-  FOLDER_RULE_OPTIONS,
-  ALWAYS_ALLOWED_APPS,
-  RULE_APPS,
-  appLabel,
   folderLevelLabel,
   folderLevelTone,
   sourceLabel,
 } from "./common";
+import { appRulesEditor, folderRulesEditor, loadAppPolicies, ruleRow } from "./rules-editor";
 
 const PICKER_PAGE_SIZE = 25;
 const MAX_MEMBER_PAGES = 10;
@@ -124,7 +119,7 @@ export function createEntityPicker(options: EntityPickerOptions): EntityPicker {
     void load();
   });
   pagerHost.appendChild(pagerControl.el);
-  const hintLabel = h("div", { class: "field-hint" }, options.hint ?? "");
+  const hintLabel = h("div", { class: "field-hint", hidden: !options.hint }, options.hint ?? "");
   const empty = h("div", { class: "field-hint", hidden: true }, options.emptyText ?? "Nothing found.");
   const errorHost = h("div", { class: "inline-availability", hidden: true });
   const selectedHost = h("div", { class: "picker-selected" }, selectedLabel, chips);
@@ -229,8 +224,10 @@ export function createEntityPicker(options: EntityPickerOptions): EntityPicker {
         page,
         totalPages: pages,
         totalItems: total,
-        label: `${total.toLocaleString()} ${total === 1 ? "match" : "matches"} · page ${page} of ${pages}`,
+        label: `Page ${page} of ${pages}`,
       });
+      // One page needs no way to the next.
+      pagerHost.hidden = pages <= 1;
       renderList();
     } catch (error) {
       if (token !== loadToken || disposed) return;
@@ -293,15 +290,17 @@ export interface UserAccessBasics {
   membershipGroups: GroupRef[];
   rules: AccessRules;
   shares: ShareRef[];
+  apps: AppPolicy[];
   errors: string[];
 }
 
 /** Load direct rules + memberships for the user editor (tolerant of 404/501). */
 export async function loadUserAccessData(ctx: AppContext, userId: number): Promise<UserAccessBasics> {
-  const [membershipResult, rulesResult, sharesResult] = await Promise.allSettled([
+  const [membershipResult, rulesResult, sharesResult, appsResult] = await Promise.allSettled([
     ctx.api.get<{ groupIds?: number[]; groups?: GroupRef[] }>(`/api/users/${userId}/groups`),
     ctx.api.get<AccessRules>(`/api/users/${userId}/access-rules`),
     ctx.api.get<Share[]>("/api/shares"),
+    loadAppPolicies(ctx),
   ]);
   const errors: string[] = [];
   let membershipIds: number[] = [];
@@ -330,7 +329,11 @@ export async function loadUserAccessData(ctx: AppContext, userId: number): Promi
     errors.push(`Shared folders: ${apiErrorMessage(sharesResult.reason)}`);
   }
 
-  return { membershipIds, membershipGroups, rules, shares, errors };
+  let apps: AppPolicy[] = [];
+  if (appsResult.status === "fulfilled") apps = appsResult.value;
+  else errors.push(`Apps: ${apiErrorMessage(appsResult.reason)}`);
+
+  return { membershipIds, membershipGroups, rules, shares, apps, errors };
 }
 
 export interface GroupMembersLoad {
@@ -400,133 +403,24 @@ export interface DirectRulesEditor {
   collect(): AccessRules;
 }
 
-/** Folder + application rule selects. `inherit` means "remove the direct rule". */
+/** Folder + app rules of one account. `inherit` means "no direct rule". */
 export function renderDirectRulesEditor(options: {
   shares: ShareRef[];
+  apps: AppPolicy[];
   rules: AccessRules;
   onChange: () => void;
 }): DirectRulesEditor {
-  const folderRules = new Map<string, GroupFolderRuleLike>();
-  for (const rule of options.rules.folderRules) {
-    folderRules.set(rule.shareName, { rule: rule.rule, shareId: rule.shareId });
-  }
-  const appRules = new Map<string, AppRule>();
-  for (const rule of options.rules.appRules) appRules.set(rule.appId, rule.rule);
-
-  const shareIds = new Map<string, string | undefined>();
-  for (const share of options.shares) shareIds.set(share.shareName, share.shareId);
-  for (const rule of options.rules.folderRules) {
-    if (rule.shareId && !shareIds.has(rule.shareName)) shareIds.set(rule.shareName, rule.shareId);
-  }
-
-  // Direct rules may reference shares that are no longer listed; keep them
-  // visible so an admin can clear them.
-  const folderNames = Array.from(new Set([...options.shares.map((share) => share.shareName), ...folderRules.keys()])).sort(
-    (a, b) => a.localeCompare(b),
-  );
-  const MAX_ROWS = 200;
-  const shownFolders = folderNames.slice(0, MAX_ROWS);
-
-  const folderBody = h("tbody");
-  for (const shareName of shownFolders) {
-    const select = h(
-      "select",
-      { class: "select select-sm rule-select", ariaLabel: `Direct rule for ${shareName}` },
-      ...FOLDER_RULE_OPTIONS.map((option) =>
-        h("option", { value: option.value, selected: (folderRules.get(shareName)?.rule ?? "inherit") === option.value }, option.label),
-      ),
-    );
-    select.addEventListener("change", () => {
-      folderRules.set(shareName, { rule: select.value as FolderRule, shareId: shareIds.get(shareName) });
-      options.onChange();
-    });
-    folderBody.appendChild(
-      h("tr", {}, h("td", { class: "mono small" }, shareName), h("td", { class: "rule-cell" }, select)),
-    );
-  }
-  if (shownFolders.length === 0) {
-    folderBody.appendChild(h("tr", {}, h("td", { colspan: 2, class: "table-empty" }, "No shared folders available.")));
-  }
-  const folderTable = h(
-    "table",
-    { class: "table rules-table" },
-    h("thead", {}, h("tr", {}, h("th", {}, "Shared folder"), h("th", { class: "rule-col" }, "Direct rule"))),
-    folderBody,
-  );
-
-  const appBody = h("tbody");
-  for (const app of RULE_APPS) {
-    if (ALWAYS_ALLOWED_APPS.has(app.id)) {
-      appRules.delete(app.id);
-      appBody.appendChild(
-        h(
-          "tr",
-          {},
-          h("td", {}, app.label),
-          h("td", { class: "rule-cell" }, h("span", { class: "small muted" }, "Always allowed (admin tabs stay role-gated)")),
-        ),
-      );
-      continue;
-    }
-    const select = h(
-      "select",
-      { class: "select select-sm rule-select", ariaLabel: `Direct rule for ${app.label}` },
-      ...APP_RULE_OPTIONS.map((option) =>
-        h("option", { value: option.value, selected: (appRules.get(app.id) ?? "inherit") === option.value }, option.label),
-      ),
-    );
-    select.addEventListener("change", () => {
-      appRules.set(app.id, select.value as AppRule);
-      options.onChange();
-    });
-    appBody.appendChild(h("tr", {}, h("td", {}, app.label), h("td", { class: "rule-cell" }, select)));
-  }
-  const appTable = h(
-    "table",
-    { class: "table rules-table" },
-    h("thead", {}, h("tr", {}, h("th", {}, "Application"), h("th", { class: "rule-col" }, "Direct rule"))),
-    appBody,
-  );
-
-  const collect = (): AccessRules => ({
-    folderRules: Array.from(folderRules.entries())
-      .filter(([, value]) => value.rule !== "inherit")
-      .map(([shareName, value]) => ({
-        shareName,
-        rule: value.rule,
-        ...(value.shareId ? { shareId: value.shareId } : {}),
-      })),
-    appRules: Array.from(appRules.entries())
-      .filter(([, rule]) => rule !== "inherit")
-      .map(([appId, rule]) => ({ appId, rule })),
-  });
-
-  const el = h(
-    "div",
-    { class: "access-rules-editor" },
-    h(
+  const folders = folderRulesEditor({ shares: options.shares, rules: options.rules.folderRules, onChange: options.onChange });
+  const apps = appRulesEditor({ apps: options.apps, rules: options.rules.appRules, onChange: options.onChange });
+  return {
+    el: h(
       "div",
-      { class: "access-subsection" },
-      h("div", { class: "access-subsection-title" }, "Shared folders"),
-      h("div", { class: "table-wrap table-wrap-compact" }, folderTable),
+      { class: "access-rules-editor" },
+      h("section", { class: "access-subsection" }, h("h3", { class: "access-subsection-title" }, "Shared folders"), folders.el),
+      h("section", { class: "access-subsection" }, h("h3", { class: "access-subsection-title" }, "Apps"), apps.el),
     ),
-    shownFolders.length < folderNames.length
-      ? h("div", { class: "field-hint" }, `Showing the first ${MAX_ROWS} of ${folderNames.length} shared folders.`)
-      : null,
-    h(
-      "div",
-      { class: "access-subsection" },
-      h("div", { class: "access-subsection-title" }, "Applications"),
-      h("div", { class: "table-wrap table-wrap-compact" }, appTable),
-    ),
-  );
-
-  return { el, collect };
-}
-
-interface GroupFolderRuleLike {
-  rule: FolderRule;
-  shareId?: string;
+    collect: () => ({ folderRules: folders.collect(), appRules: apps.collect() }),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -717,128 +611,83 @@ export function folderConflictText(folder: EffectiveFolderAccess): string | null
   return null;
 }
 
-function fallbackLabel(fallback: string | null | undefined): string {
+/** Why a resource is open or closed when no rule decided it. */
+export function fallbackLabel(fallback: string | null | undefined, allowed: boolean): string {
   switch (fallback) {
     case "admin":
-      return "Administrator bypass";
+      return "Administrators have full access";
+    case "admin-only":
+      return "Administrators only";
     case "always":
-      return "Always available";
+      return "Always allowed";
     case "legacy-acl":
-      return "Legacy share membership";
-    case "explicit":
-      return "Explicit rule";
+      return "Member of the shared folder";
     case "default":
-      return "Role default";
+      return allowed ? "Open by default" : "Closed by default";
     case "none":
-      return "No grant";
+      return "No rule gives access";
     case "not-installed":
-      return "Not installed (App Center)";
+      return "Not installed";
     default:
       return "";
   }
 }
 
-function sourceChips(sources: AccessRuleSource[]): Node {
-  const wrap = h("div", { class: "prov-chips" });
-  if (!sources || sources.length === 0) {
-    wrap.appendChild(h("span", { class: "small faint" }, "No rules"));
-    return wrap;
-  }
-  for (const source of sources) {
-    const type = source.type ?? source.kind ?? "direct";
-    wrap.appendChild(
+/** Where a decision comes from: the rules behind it, else why it is so. */
+function reasonLine(sources: AccessRuleSource[], fallback: string): Node | null {
+  if (sources.length === 0 && !fallback) return null;
+  return h(
+    "div",
+    { class: "rule-row-line prov-chips" },
+    ...sources.map((source) =>
       h(
         "span",
-        { class: `prov-chip prov-${type}` },
+        { class: `prov-chip prov-${source.type ?? source.kind ?? "direct"}` },
         h("span", { class: "prov-who" }, sourceLabel(source)),
         h("span", { class: "prov-rule" }, ruleWord(source.rule)),
       ),
-    );
-  }
-  return wrap;
-}
-
-function folderTable(folders: EffectiveFolderAccess[]): HTMLElement {
-  const body = h("tbody");
-  for (const folder of folders) {
-    const conflict = folderConflictText(folder);
-    body.appendChild(
-      h(
-        "tr",
-        {},
-        h(
-          "td",
-          {},
-          h("div", { class: "mono small" }, folder.shareName),
-          folder.path ? h("div", { class: "small faint" }, folder.path) : null,
-        ),
-        h("td", {}, badge(folderLevelLabel(folder.level ?? "none"), folderLevelTone(folder.level ?? "none"))),
-        h("td", {}, sourceChips(folder.sources ?? [])),
-        h(
-          "td",
-          { class: "small muted" },
-          ...[
-            fallbackLabel(folder.fallback) ? h("span", {}, fallbackLabel(folder.fallback)) : null,
-            conflict ? h("div", { class: "conflict-note" }, conflict) : null,
-          ].filter((node): node is HTMLElement => node !== null),
-        ),
-      ),
-    );
-  }
-  if (folders.length === 0) {
-    body.appendChild(h("tr", {}, h("td", { colspan: 4, class: "table-empty" }, "No shared folders match this search or filter.")));
-  }
-  return h(
-    "table",
-    { class: "table effective-table" },
-    h(
-      "thead",
-      {},
-      h(
-        "tr",
-        {},
-        h("th", {}, "Shared folder"),
-        h("th", {}, "Effective level"),
-        h("th", {}, "Provenance"),
-        h("th", {}, "Notes"),
-      ),
     ),
-    body,
+    fallback ? h("span", {}, fallback) : null,
   );
 }
 
-function appTable(apps: EffectiveAppAccess[]): HTMLElement {
-  const body = h("tbody");
-  for (const app of apps) {
-    const constant = RULE_APPS.find((item) => item.id === app.appId);
-    const decision = app.allowed ? (app.readOnly ? "Read-only" : "Allowed") : "Denied";
-    body.appendChild(
-      h(
-        "tr",
-        {},
-        h("td", {}, app.label || constant?.label || appLabel(app.appId)),
-        h("td", {}, badge(decision, app.allowed ? (app.readOnly ? "warn" : "ok") : "error")),
-        h("td", {}, sourceChips(app.sources ?? [])),
-        h(
-          "td",
-          { class: "small muted" },
-          fallbackLabel(app.fallback) ? h("span", {}, fallbackLabel(app.fallback)) : null,
-        ),
-      ),
-    );
-  }
-  if (apps.length === 0) {
-    body.appendChild(h("tr", {}, h("td", { colspan: 4, class: "table-empty" }, "No applications to evaluate.")));
-  }
+function folderList(folders: EffectiveFolderAccess[]): HTMLElement {
+  if (folders.length === 0) return h("p", { class: "rule-list-empty" }, "No shared folders match this search or filter.");
   return h(
-    "table",
-    { class: "table effective-table" },
-    h(
-      "thead",
-      {},
-      h("tr", {}, h("th", {}, "Application"), h("th", {}, "Effective access"), h("th", {}, "Provenance"), h("th", {}, "Notes")),
-    ),
-    body,
+    "ul",
+    { class: "rule-list" },
+    ...folders.map((folder) => {
+      const level = folder.level ?? "none";
+      const conflict = folderConflictText(folder);
+      return ruleRow({
+        icon: iconSvg("folder", 18),
+        name: folder.shareName,
+        lines: [
+          reasonLine(folder.sources ?? [], fallbackLabel(folder.fallback, level !== "none")),
+          conflict ? h("div", { class: "conflict-note" }, conflict) : null,
+        ],
+        control: badge(folderLevelLabel(level), folderLevelTone(level)),
+      });
+    }),
+  );
+}
+
+function appList(apps: EffectiveAppAccess[]): HTMLElement {
+  if (apps.length === 0) return h("p", { class: "rule-list-empty" }, "The server reported no apps.");
+  return h(
+    "ul",
+    { class: "rule-list" },
+    ...apps.map((app) => {
+      const missing = app.fallback === "not-installed";
+      return ruleRow({
+        icon: appIconSvg(app.appId, app.appId === "server-files" ? "disk" : "box", 22),
+        name: app.label || app.appId,
+        lines: [reasonLine(app.sources ?? [], missing ? "" : fallbackLabel(app.fallback, app.allowed))],
+        control: missing
+          ? badge("Not installed")
+          : badge(app.allowed ? (app.readOnly ? "View only" : "Allowed") : "No Access", app.allowed ? (app.readOnly ? "warn" : "ok") : "error"),
+      });
+    }),
   );
 }
 
@@ -877,22 +726,17 @@ export function createEffectiveAccessPanel(options: EffectiveAccessPanelOptions)
   const panel = h(
     "div",
     { class: "effective-access" },
-    h(
-      "div",
-      { class: "small muted" },
-      "Final decision computed by the server: explicit No Access always wins over grants. Search and filter the shared-folder list; applications are always shown.",
-    ),
-    toolbar,
-    availabilityHost,
     errorHost,
     h(
-      "div",
+      "section",
       { class: "access-subsection" },
-      h("div", { class: "access-subsection-title" }, "Shared folders"),
+      h("h3", { class: "access-subsection-title" }, "Shared folders"),
+      toolbar,
+      availabilityHost,
       folderHost,
       pagerHost,
     ),
-    h("div", { class: "access-subsection" }, h("div", { class: "access-subsection-title" }, "Applications"), appsHost),
+    h("section", { class: "access-subsection" }, h("h3", { class: "access-subsection-title" }, "Apps"), appsHost),
   );
 
   const pagerControl: Pager = pager((nextPage) => {
@@ -930,19 +774,17 @@ export function createEffectiveAccessPanel(options: EffectiveAccessPanelOptions)
     } else {
       availabilityHost.hidden = true;
     }
-    folderHost.replaceChildren(
-      h("div", { class: "table-wrap table-wrap-compact" }, folderTable(pageData.folders)),
-    );
-    appsHost.replaceChildren(
-      h("div", { class: "table-wrap table-wrap-compact" }, appTable(pageData.apps)),
-    );
+    folderHost.replaceChildren(folderList(pageData.folders));
+    appsHost.replaceChildren(appList(pageData.apps));
     const pages = Math.max(1, Math.ceil(pageData.total / pageData.perPage));
     pagerControl.update({
       page: pageData.page,
       totalPages: pages,
       totalItems: pageData.total,
-      label: `${pageData.total.toLocaleString()} folder${pageData.total === 1 ? "" : "s"} · page ${pageData.page} of ${pages}`,
+      label: `Page ${pageData.page} of ${pages}`,
     });
+    // One page needs no way to the next.
+    pagerHost.hidden = pages <= 1;
   }
 
   function renderFailure(message: string): void {
@@ -1018,8 +860,7 @@ export async function loadGroupImpact(ctx: AppContext, groupId: number): Promise
 }
 
 function impactChangeLine(change: { resource: string; kind: "folder" | "app"; before?: string | boolean | null; after?: string | boolean | null }): string {
-  const resource = change.kind === "app" ? appLabel(change.resource) : change.resource;
-  return `${resource}: ${ruleWord(change.before)} → ${ruleWord(change.after)}`;
+  return `${change.resource}: ${ruleWord(change.before)} → ${ruleWord(change.after)}`;
 }
 
 function impactUserChanges(user: GroupImpactUser): string[] {
@@ -1037,7 +878,7 @@ function impactUserChanges(user: GroupImpactUser): string[] {
   const afterApps = user.after?.apps ?? {};
   for (const [appId, before] of Object.entries(beforeApps)) {
     const after = afterApps[appId] ?? false;
-    if (after !== before) lines.push(`${appLabel(appId)}: ${ruleWord(before)} → ${ruleWord(after)}`);
+    if (after !== before) lines.push(`${appId}: ${ruleWord(before)} → ${ruleWord(after)}`);
   }
   return lines;
 }

@@ -364,6 +364,12 @@ impl PackageManager {
         guard.as_ref()?.catalog.package(id)?.icon.clone()
     }
 
+    /// The name the accepted catalog gives a package, installed or not.
+    pub fn catalog_name(&self, id: &str) -> Option<String> {
+        let guard = self.catalog.read().ok()?;
+        Some(guard.as_ref()?.catalog.package(id)?.name.clone())
+    }
+
     pub fn new(
         config: Arc<Config>,
         db: SqlitePool,

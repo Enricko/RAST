@@ -550,6 +550,8 @@ did not come back is reported too.
 updates with **Update now**; RAST restarts by itself and the desktop offers
 **Reload**.
 
-**Users & Groups** decides who may open which app and folder.
-**Effective Access** explains, for one account, why it may or may not open
-something.
+**Users & Groups** decides who may open which app and folder. Open a group, or
+an account, and its tabs hold the rules: one row for every shared folder and
+every app, the ones from App Center included. **Inherit** leaves things as they
+are, **Allow** opens, and **No Access** always wins. **Effective access**
+explains, for one account, why it may or may not open something.

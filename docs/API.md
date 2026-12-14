@@ -1058,8 +1058,7 @@ installations keep their v0.1.x access. Personal homes keep ownership rules; adm
 folder policy, and group permissions never grant administrator capabilities.
 
 Folder rules: `inherit | none | read | write`. Application rules:
-`inherit | none | allow` for ids `files`, `applications`, `monitor`, `backup`,
-`logs`, `controlpanel`, `packages` (group `allow` for Docker/Backup is read-only
+`inherit | none | allow` for the ids of `GET /api/access/apps` (group `allow` for Docker/Backup is read-only
 status metadata: no env values, logs, archive downloads or restore guide;
 deploy/config/mutations remain admin-only; for App Center it lets the
 group manage packages, except approving a new GitHub source). Folder rules reference shared
@@ -1082,6 +1081,7 @@ returned with the current name.
 | PUT | `/api/users/{id}/access-rules` | replace direct overrides (explicit deny/grant) |
 | GET | `/api/users/{id}/effective-access?q=&level=&page=&perPage=` | evaluator explanation: `{user,groups,folders:[{shareId,shareName,path,level,sources,fallback,conflict?}],foldersTotal,foldersAll,page,perPage,levelCounts,apps:[...]}`; `fallback` is `admin`, `explicit`, `legacy-acl` or `none` |
 | GET | `/api/access/me` | caller's own effective access, same query (hidden shares omitted) |
+| GET | `/api/access/apps` | every app a rule can name: `{items:[{appId,label,description,appCenter,installed,defaultAllowed,alwaysAllowed,adminOnly,allowReadOnly}]}`. Installed App Center apps included, and apps that are gone but still have a rule (`installed:false`) |
 
 `GET /api/auth/me` includes `permissions: {apps: {<id>:{allowed,readOnly,label,installed}},
 groups:[{id,name}]}` used by the launcher. Live updates: `group.changed`

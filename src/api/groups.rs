@@ -46,6 +46,7 @@ pub fn routes() -> Router<AppState> {
             get(get_user_effective_access),
         )
         .route("/api/access/me", get(my_effective_access))
+        .route("/api/access/apps", get(list_app_policies))
         .route("/api/groups/{id}/members", get(get_group_members))
         .route("/api/groups/{id}/impact", get(get_group_impact))
 }
@@ -386,14 +387,20 @@ pub(crate) async fn validate_folder_rules(
     Ok(out)
 }
 
-pub(crate) fn validate_app_rules(rules: &[AppRuleInput]) -> AppResult<Vec<AppRuleDto>> {
+/// `stored` is what the group or account has now. An editor sends every rule
+/// back, so a rule for an app that is gone from the server is accepted when
+/// it is already there (it applies again once the app is installed).
+pub(crate) fn validate_app_rules(
+    rules: &[AppRuleInput],
+    stored: &[AppRuleDto],
+) -> AppResult<Vec<AppRuleDto>> {
     if rules.len() > MAX_RULES {
         return Err(AppError::bad_request("too many application rules"));
     }
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     for input in rules {
         let app_id = input.app_id.trim().to_ascii_lowercase();
-        if !access::is_app_id(&app_id) {
+        if !access::is_app_id(&app_id) && !stored.iter().any(|rule| rule.app_id == app_id) {
             return Err(AppError::bad_request(format!(
                 "unknown application id {:?}",
                 input.app_id
@@ -802,7 +809,7 @@ pub async fn create_group(
     let members = validate_members(&state.db, body.members.as_deref().unwrap_or(&[])).await?;
     let folder_rules =
         validate_folder_rules(&state.db, body.folder_rules.as_deref().unwrap_or(&[])).await?;
-    let app_rules = validate_app_rules(body.app_rules.as_deref().unwrap_or(&[]))?;
+    let app_rules = validate_app_rules(body.app_rules.as_deref().unwrap_or(&[]), &[])?;
     check_workspace(&state.db, None, &name, body.shared_workspace).await?;
 
     let now = db::now_ms();
@@ -906,7 +913,10 @@ pub async fn update_group(
     let members = validate_members(&state.db, body.members.as_deref().unwrap_or(&[])).await?;
     let folder_rules =
         validate_folder_rules(&state.db, body.folder_rules.as_deref().unwrap_or(&[])).await?;
-    let app_rules = validate_app_rules(body.app_rules.as_deref().unwrap_or(&[]))?;
+    let app_rules = validate_app_rules(
+        body.app_rules.as_deref().unwrap_or(&[]),
+        &existing.app_rules,
+    )?;
     check_workspace(&state.db, Some(id), &name, body.shared_workspace).await?;
 
     let old_members: Vec<i64> = existing.members.iter().map(|m| m.user_id).collect();
@@ -1290,7 +1300,8 @@ pub async fn set_user_access_rules(
 ) -> AppResult<Json<AccessRulesDto>> {
     ensure_user_exists(&state.db, id).await?;
     let folder_rules = validate_folder_rules(&state.db, &body.folder_rules).await?;
-    let app_rules = validate_app_rules(&body.app_rules)?;
+    let stored = load_direct_rules(&state.db, id).await?;
+    let app_rules = validate_app_rules(&body.app_rules, &stored.app_rules)?;
 
     let now = db::now_ms();
     let mut tx = state.db.begin().await?;
@@ -1413,6 +1424,22 @@ pub async fn my_effective_access(
     ))
 }
 
+/// GET /api/access/apps — every application a rule can name, with what the
+/// rule does (the Control Panel's rule editors list them all).
+pub async fn list_app_policies(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut items = access::app_policies(&state.db).await?;
+    for item in items.iter_mut().filter(|item| item.label == item.app_id) {
+        // Gone from the server: App Center's catalog may still know its name.
+        if let Some(name) = state.packages.catalog_name(&item.app_id) {
+            item.label = name;
+        }
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
 /// Query for `GET /api/groups/{id}/members`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1483,14 +1510,6 @@ fn normalized_app_rules(rules: &[AppRuleDto]) -> Vec<(String, String)> {
     out
 }
 
-/// Helper for tests/UI: list of application ids with labels.
-pub fn app_catalog() -> Vec<serde_json::Value> {
-    access::app_ids()
-        .iter()
-        .map(|id| json!({"id": id, "label": access::app_label(id)}))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,14 +1537,20 @@ mod tests {
                 rule: "none".into(),
             },
         ];
-        let out = validate_app_rules(&rules).unwrap();
+        let out = validate_app_rules(&rules, &[]).unwrap();
         assert_eq!(out.len(), 1, "duplicate app ids collapse");
         assert_eq!(out[0].rule, "none", "last rule wins");
-        assert!(validate_app_rules(&[AppRuleInput {
+        let unknown = [AppRuleInput {
             app_id: "admin-panel".into(),
-            rule: "allow".into()
-        }])
-        .is_err());
+            rule: "allow".into(),
+        }];
+        assert!(validate_app_rules(&unknown, &[]).is_err());
+        // Already stored (its app was uninstalled): kept, not refused.
+        let stored = [AppRuleDto {
+            app_id: "admin-panel".into(),
+            rule: "allow".into(),
+        }];
+        assert_eq!(validate_app_rules(&unknown, &stored).unwrap().len(), 1);
     }
 
     #[test]

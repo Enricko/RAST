@@ -1484,10 +1484,15 @@ pre.code {
 
 .appearance-preview-note {
   display: flex;
+  margin-top: 8px;
   align-items: center;
   gap: 8px;
   font-size: 11.5px;
   color: var(--text-faint);
+}
+
+.appearance-preview-note .icon {
+  flex: none;
 }
 
 .appearance-actions {

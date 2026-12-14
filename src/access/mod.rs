@@ -321,6 +321,74 @@ fn app_grant_read_only(app_id: &str) -> bool {
     !app_default_allowed(app_id) && !app_grant_manages(app_id)
 }
 
+/// What the policy says about one application, for the rule editors: every
+/// application a group or account can have a rule for, with what the rule
+/// does.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPolicy {
+    pub app_id: String,
+    pub label: String,
+    pub description: String,
+    /// It comes from App Center (otherwise it is part of RAST).
+    pub app_center: bool,
+    /// Closed for everyone while it is not installed; its rules are kept.
+    pub installed: bool,
+    /// Accounts with no rule may open it.
+    pub default_allowed: bool,
+    /// No rule can close it.
+    pub always_allowed: bool,
+    /// No rule can open it for an account that is not an administrator.
+    pub admin_only: bool,
+    /// Allow shows status only; changes stay with administrators.
+    pub allow_read_only: bool,
+}
+
+/// Every application a rule can name: the ones the policy knows
+/// ([`app_ids`]), then apps that are gone from the server but still have a
+/// rule, so it can be seen and cleared.
+pub async fn app_policies(pool: &SqlitePool) -> AppResult<Vec<AppPolicy>> {
+    let removed = removed_apps(pool).await;
+    let mut policies: Vec<AppPolicy> = app_ids()
+        .into_iter()
+        .map(|id| AppPolicy {
+            label: app_label(&id),
+            description: app_description(&id),
+            app_center: OPTIONAL_APPS.contains(&id.as_str()) || package_app(&id).is_some(),
+            installed: !removed.contains(&id),
+            default_allowed: app_default_allowed(&id),
+            always_allowed: app_always_allowed(&id),
+            admin_only: app_admin_only(&id),
+            allow_read_only: app_grant_read_only(&id),
+            app_id: id,
+        })
+        .collect();
+    let ruled: Vec<String> = sqlx::query_scalar(
+        "SELECT app_id FROM group_app_rules WHERE rule <> 'inherit'
+         UNION SELECT app_id FROM user_app_rules WHERE rule <> 'inherit'
+         ORDER BY app_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    for id in ruled {
+        if policies.iter().any(|policy| policy.app_id == id) {
+            continue;
+        }
+        policies.push(AppPolicy {
+            label: id.clone(),
+            description: String::new(),
+            app_center: true,
+            installed: false,
+            default_allowed: false,
+            always_allowed: false,
+            admin_only: app_admin_only(&id),
+            allow_read_only: false,
+            app_id: id,
+        });
+    }
+    Ok(policies)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderRule {
     Inherit,
@@ -1407,8 +1475,8 @@ mod tests {
         assert_eq!(app_label(SERVER_FILES), "Server folders (root)");
     }
 
-    #[test]
-    fn installed_package_apps_join_the_policy() {
+    #[tokio::test]
+    async fn installed_package_apps_join_the_policy() {
         let app = |id: &str, name: &str, window_only: bool| PackageApp {
             id: id.into(),
             name: name.into(),
@@ -1441,6 +1509,18 @@ mod tests {
         // VS Code's window runs the account's code: granted like Terminal.
         assert!(!app_default_allowed("vscode"));
         assert!(!app_grant_read_only("vscode"));
+        // The rule editors get them all, with what a rule does.
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::connect(&dir.path().join("apps.db"), 1)
+            .await
+            .unwrap();
+        let policies = app_policies(&pool).await.unwrap();
+        let listed: Vec<&str> = policies.iter().map(|p| p.app_id.as_str()).collect();
+        assert_eq!(listed, app_ids());
+        let policy = |id: &str| policies.iter().find(|p| p.app_id == id).unwrap();
+        assert!(policy("zz-window-app").app_center && policy("zz-window-app").default_allowed);
+        assert!(policy("vscode").installed && !policy("vscode").default_allowed);
+        assert!(!policy("files").app_center && policy("controlpanel").always_allowed);
         set_package_apps(Vec::new());
         assert!(!is_app_id("zz-window-app"));
         assert_eq!(app_label("zz-window-app"), "Unknown application");

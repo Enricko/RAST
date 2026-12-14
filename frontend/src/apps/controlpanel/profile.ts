@@ -4,7 +4,7 @@
 import { apiErrorMessage } from "../../core/api";
 import { badge, usageBar } from "../../core/components";
 import { h } from "../../core/dom";
-import { formatBytes, formatDateTime, relativeTime } from "../../core/format";
+import { formatDateTime, relativeTime } from "../../core/format";
 import { formField, passwordField, validatePassword, validateRequiredText, withButtonBusy } from "../../core/forms";
 import { iconSvg } from "../../core/icons";
 import type {
@@ -80,7 +80,6 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
       valueRow("Storage quota", usageBar(u.usedBytes, u.quotaBytes, { unlimitedLabel: "no quota" })),
       valueRow("Last sign-in", u.lastLoginAt ? `${relativeTime(u.lastLoginAt)} (${formatDateTime(u.lastLoginAt)})` : "Never"),
       valueRow("Account created", formatDateTime(u.createdAt)),
-      valueRow("Quota", u.quotaBytes > 0 ? formatBytes(u.quotaBytes) : "Unlimited"),
     );
   };
   drawAccount(user);

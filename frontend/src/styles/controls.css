@@ -1495,6 +1495,7 @@ input[type="radio"]:disabled {
 }
 
 .accent-preview {
+  margin-top: 10px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;

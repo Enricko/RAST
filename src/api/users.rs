@@ -143,7 +143,7 @@ pub async fn create_user(
     // Validate the whole selection before anything is written.
     let group_ids = groups::validate_group_ids(&state.db, &body.group_ids).await?;
     let folder_rules = groups::validate_folder_rules(&state.db, &body.folder_rules).await?;
-    let app_rules = groups::validate_app_rules(&body.app_rules)?;
+    let app_rules = groups::validate_app_rules(&body.app_rules, &[])?;
     let initial = InitialAccess {
         active: body.active.unwrap_or(true),
         must_change_password: body.must_change_password.unwrap_or(false),

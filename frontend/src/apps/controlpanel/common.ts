@@ -436,27 +436,6 @@ export const APP_RULE_OPTIONS: Array<{ value: AppRule; label: string }> = [
   { value: "allow", label: "Allow" },
 ];
 
-/** Fixed executable app catalogue used by group/user rule editors. */
-export const RULE_APPS: Array<{ id: string; label: string }> = [
-  { id: "files", label: "File Station" },
-  { id: "applications", label: "Docker" },
-  { id: "monitor", label: "Resource Monitor" },
-  { id: "backup", label: "Backup Center" },
-  { id: "packages", label: "App Center" },
-  { id: "logs", label: "Activity Logs" },
-  { id: "controlpanel", label: "Control Panel" },
-  { id: "terminal", label: "Terminal" },
-  { id: "server-files", label: "Server folders (root)" },
-  { id: "agent", label: "RAST AI" },
-];
-
-/** Apps always open to every signed-in account (cannot be denied by policy). */
-export const ALWAYS_ALLOWED_APPS = new Set<string>(["controlpanel"]);
-
-export function appLabel(appId: string): string {
-  return RULE_APPS.find((app) => app.id === appId)?.label ?? appId;
-}
-
 export function folderLevelLabel(level: FolderLevel): string {
   switch (level) {
     case "admin":
