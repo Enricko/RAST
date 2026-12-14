@@ -52,6 +52,9 @@ pub const PROBE_PATH: &str = "/.well-known/rast-web-app";
 /// `ask`): `?domain=` is an app's (200) or not (404).
 pub const ASK_PATH: &str = "/.well-known/rast-web-app-domain";
 const TARGET: &str = "webapps.domainTarget";
+const BASE: &str = "webapps.baseDomain";
+/// After an app's name, the address of its staged deployment.
+pub const STAGING: &str = "--staging";
 const MAX_DOMAINS: i64 = 20;
 const STEP: Duration = Duration::from_secs(8);
 /// How often the background looks for domains to check.
@@ -130,6 +133,74 @@ pub async fn set_target(pool: &SqlitePool, target: Target) -> AppResult<Target> 
     let text = serde_json::to_string(&target).map_err(|e| AppError::internal(e.to_string()))?;
     set_setting(pool, TARGET, &text).await?;
     Ok(target)
+}
+
+/// The domain every app gets a name under (`<name>.<base>`), when chosen.
+pub async fn base_domain(pool: &SqlitePool) -> Option<String> {
+    get_setting(pool, BASE)
+        .await
+        .filter(|base| !base.is_empty())
+}
+
+/// Choose the base domain, or none with an empty name.
+pub async fn set_base_domain(state: &AppState, raw: &str) -> AppResult<Option<String>> {
+    if raw.trim().is_empty() {
+        set_setting(&state.db, BASE, "").await?;
+        return Ok(None);
+    }
+    let base = clean_domain(raw)?;
+    if let Some(rast) = rast_host(&state.config) {
+        if rast == base {
+            return Err(AppError::conflict(
+                "this is RAST's own address; choose a domain for the apps only, such as apps.example.com",
+            ));
+        }
+    }
+    set_setting(&state.db, BASE, &base).await?;
+    Ok(Some(base))
+}
+
+/// The app's own name under the base domain, and its staging name.
+pub fn base_urls(base: &str, slug: &str) -> (String, String) {
+    (
+        format!("https://{slug}.{base}/"),
+        format!("https://{slug}{STAGING}.{base}/"),
+    )
+}
+
+/// The app a name under the base domain is for, and whether it is the
+/// staging name.
+async fn under_base(pool: &SqlitePool, host: &str) -> AppResult<Option<(SandboxProject, bool)>> {
+    let Some(base) = base_domain(pool).await else {
+        return Ok(None);
+    };
+    let Some(label) = host.strip_suffix(&format!(".{base}")) else {
+        return Ok(None);
+    };
+    if label.is_empty() || label.contains('.') {
+        return Ok(None);
+    }
+    let (slug, staged) = match label.strip_suffix(STAGING) {
+        Some(slug) => (slug, true),
+        None => (label, false),
+    };
+    Ok(super::get_project_by_slug(pool, slug)
+        .await?
+        .map(|project| (project, staged)))
+}
+
+/// Whether the app answers at that name now: it is live, or it has a
+/// staged deployment.
+async fn answers(state: &AppState, project: &SandboxProject, staged: bool) -> AppResult<bool> {
+    if !owner_may_run(&state.db, project.owner_id).await? {
+        return Ok(false);
+    }
+    if staged {
+        return Ok(super::deploy::staged(&state.db, &project.id)
+            .await?
+            .is_some());
+    }
+    Ok(project.deployed)
 }
 
 // ---------------------------------------------------------------- domains
@@ -660,9 +731,18 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
             })
             .unwrap_or_default()
             .to_ascii_lowercase();
-        return match find(&state.db, &name).await {
-            Ok(Some(_)) => StatusCode::OK.into_response(),
-            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        let known = async {
+            if find(&state.db, &name).await?.is_some() {
+                return Ok(true);
+            }
+            match under_base(&state.db, &name).await? {
+                Some((project, staged)) => answers(&state, &project, staged).await,
+                None => Ok(false),
+            }
+        };
+        return match known.await {
+            Ok(true) => StatusCode::OK.into_response(),
+            Ok(false) => StatusCode::NOT_FOUND.into_response(),
             Err(e) => e.into_response(),
         };
     }
@@ -671,7 +751,7 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
     };
     let domain = match find(&state.db, &host).await {
         Ok(Some(domain)) => domain,
-        Ok(None) => return unknown(),
+        Ok(None) => return serve_base_name(&state, &host, request).await,
         Err(e) => return e.into_response(),
     };
     if request.uri().path() == PROBE_PATH {
@@ -717,6 +797,49 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
         rast_host: rast_host(&state.config),
     };
     serve::serve_project_request(&state, &project, &path, request, &site).await
+}
+
+/// A name under the base domain: the app's live deployment, or its staged
+/// one. The proxy in front of RAST gives these names their certificates.
+async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Response {
+    let unknown = || {
+        serve::notice(
+            StatusCode::NOT_FOUND,
+            "Nothing here yet",
+            "This address is not connected to an app on this server.",
+        )
+    };
+    let (project, staged) = match under_base(&state.db, host).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return unknown(),
+        Err(e) => return e.into_response(),
+    };
+    match answers(state, &project, staged).await {
+        Ok(true) => {}
+        Ok(false) => return unknown(),
+        Err(e) => return e.into_response(),
+    }
+    if project.visibility != "public" {
+        return serve::notice(
+            StatusCode::FORBIDDEN,
+            &project.name,
+            "This app is open to people signed in to RAST, at its address there.",
+        );
+    }
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    let site = serve::Site::Domain {
+        proto: came_by(request.headers(), peer, &state.config).unwrap_or("https"),
+        rast_host: rast_host(&state.config),
+    };
+    let path = request.uri().path().to_string();
+    if staged {
+        serve::serve_staged_request(state, &project, &path, request, &site).await
+    } else {
+        serve::serve_project_request(state, &project, &path, request, &site).await
+    }
 }
 
 #[cfg(test)]

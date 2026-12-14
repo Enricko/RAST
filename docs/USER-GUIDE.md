@@ -395,6 +395,13 @@ the app's data. RAST first keeps a copy of `/data` (the newest two copies are
 kept, in the app's `snapshots` folder), and a deployment whose command fails
 does not go live. Only apps with a server can have one.
 
+**It goes live**: **By itself** makes a deployment live once it passes the
+checks. **When I press Promote** keeps it waiting at its staging address
+while the live one goes on: open it from **Deployments → Open staging**,
+then **Promote**. The command before it goes live runs at Promote, and the
+new server is watched for its first minutes as with any deploy. A newer
+deployment that passes the checks takes the waiting one's place.
+
 ### Data kept between deploys
 
 Each deployment is a fresh copy of the project, so files the app writes there
@@ -455,6 +462,14 @@ With a Cloudflare Tunnel the domain's DNS has to be at Cloudflare, in the
 tunnel's account: the domain stays registered where you bought it, and only
 its nameservers change. On the free plan Cloudflare's certificate covers
 `example.com` and `shop.example.com`, not `a.shop.example.com`.
+
+**Base domain**, under **Connection of this server**, gives every app an
+address of its own without adding domains one by one: with `apps.example.com`
+the app `shop` answers at `shop.apps.example.com`, and a deployment that
+waits for Promote at `shop--staging.apps.example.com`. It needs, once, a DNS
+record `*.apps.example.com` that leads to this server, and certificates for
+those names from the web server in front of RAST
+([how](INSTALL.md#domains-for-web-apps)).
 
 A domain opens the app for everyone, so it answers while **Who can open it**
 is **Everyone with the address**. Choose a domain unrelated to

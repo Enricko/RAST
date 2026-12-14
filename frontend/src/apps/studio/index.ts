@@ -130,6 +130,12 @@ export function mountStudio(ctx: AppContext): AppInstance {
     return p;
   }
 
+  async function promote(id: string, release: number): Promise<ProjectView> {
+    const p = await change(id, `/releases/${release}/promote`);
+    ctx.toast.success(`Deployment #${release} of ${p.name} is being promoted.`);
+    return p;
+  }
+
   async function packageProject(id: string, version?: string): Promise<{ package: unknown; project: ProjectView }> {
     const res = await ctx.api.post<{ package: { version: string }; project: ProjectView }>(path(id, "/package"), version ? { version } : {});
     replaceProject(res.project);
@@ -187,6 +193,8 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const own = p.domains.find((d) => d.state === "live");
     const where = p.deployed && own && p.visibility === "public"
       ? h("a", { class: "st-link", href: `https://${own.domain}/`, target: "_blank", rel: "noopener noreferrer", title: `Open https://${own.domain}` }, own.domain)
+      : p.deployed && p.baseUrl && p.visibility === "public"
+      ? h("a", { class: "st-link", href: p.baseUrl, target: "_blank", rel: "noopener noreferrer", title: `Open ${p.baseUrl}` }, p.baseUrl.replace(/^https:\/\//, "").replace(/\/$/, ""))
       : p.deployed
       ? h("a", { class: "st-link", href: p.deployUrl, target: "_blank", rel: "noopener noreferrer", title: `Open ${url}` }, `/app/${p.slug}`)
       : h("span", {}, p.folder);
@@ -409,6 +417,15 @@ export function mountStudio(ctx: AppContext): AppInstance {
           r.error ? h("span", { class: "small st-error" }, r.error) : null,
         ),
       );
+      if (r.state === "staged" && r.stage === "staged" && p.staged?.number === r.number) {
+        if (p.stagingUrl) {
+          row.append(h("a", { class: "btn btn-ghost btn-sm", href: p.stagingUrl, target: "_blank", rel: "noopener noreferrer", title: "Look at this deployment before it goes live" }, iconSvg("external", 13), "Open staging"));
+        }
+        const up = h("button", { class: "btn btn-primary btn-sm", type: "button", title: "Make this deployment live" }, iconSvg("upload", 13), "Promote") as HTMLButtonElement;
+        up.disabled = p.status === "deploying";
+        up.addEventListener("click", () => act(up, () => promote(p.id, r.number)));
+        row.append(up);
+      }
       if (canRollBack(r, p.deployed ? res.live : null)) {
         const back = h("button", { class: "btn btn-sm", type: "button", title: "Make this deployment live again" }, iconSvg("restore", 13), "Roll back") as HTMLButtonElement;
         back.disabled = p.status === "deploying";
@@ -659,6 +676,35 @@ export function mountStudio(ctx: AppContext): AppInstance {
       once,
       setup.listening ? null : h("p", { class: "small st-error" }, setup.listen ? `RAST could not open ${setup.listen}: another program uses it. Choose another apps_bind in rast.toml and restart RAST.` : "Domains are turned off in rast.toml (apps_bind)."),
       h("div", {}, save),
+      baseDomainForm(setup),
+    );
+  }
+
+  function baseDomainForm(setup: DomainSetup): HTMLElement {
+    const base = text(setup.baseDomain ?? "", "apps.example.com");
+    const save = h("button", { class: "btn btn-sm", type: "button" }, "Save") as HTMLButtonElement;
+    save.addEventListener("click", () =>
+      act(save, async () => {
+        const domain = base.value.trim() ? domainFrom(base.value) : "";
+        if (base.value.trim() && !domain) throw new Error("Write the domain, such as apps.example.com.");
+        await ctx.api.put("/api/studio/base-domain", { domain });
+        dirty = false;
+        ctx.toast.success(domain ? `Apps answer at their name under ${domain}.` : "Saved.");
+        await load(true);
+      }),
+    );
+    const listen = setup.listen ?? "127.0.0.1:8722";
+    const example = setup.baseDomain ?? "apps.example.com";
+    return h(
+      "div",
+      { class: "st-form" },
+      h("h4", {}, "Base domain"),
+      field(
+        "Every app also answers at its name under",
+        base,
+        `Such as shop.${example}, and shop--staging.${example} for a deployment that waits for Promote. Once: a DNS record *.${example} that leads to this server, and certificates for those names from your web server (Caddy's on-demand TLS asks http://${listen}/.well-known/rast-web-app-domain first). Empty: none.`,
+      ),
+      h("div", {}, save),
     );
   }
 
@@ -695,6 +741,10 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const health = text(p.healthPath, "e.g. /health");
     const beforeLive = h("textarea", { class: "input", rows: 2, spellcheck: false, placeholder: "e.g. php artisan migrate --force" }) as HTMLTextAreaElement;
     beforeLive.value = p.beforeLive;
+    const goLive = choice(p.promote, [
+      ["auto", "By itself, once it passes the checks"],
+      ["manual", "When I press Promote"],
+    ]);
     const persist = h("textarea", { class: "input", rows: 3, spellcheck: false, placeholder: "e.g. storage\ndatabase/database.sqlite" }) as HTMLTextAreaElement;
     persist.value = p.persist;
     const fromGit = p.gitUrl !== "";
@@ -811,6 +861,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           testCommand: tests.value.trim(),
           healthPath: health.value.trim(),
           beforeLive: beforeLive.value.trim(),
+          promote: goLive.value,
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
           ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim(), pollMinutes: Number(poll.value) || 0 } : {}),
           ...(!fromGit && !p.onServer ? { watchFolder: watch.checked } : {}),
@@ -842,6 +893,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
         field("Test command", tests, "Runs after the build, without the app's data. Empty: no tests."),
         field("Health check path", health, "Has to answer 2xx or 3xx three times in a row, asked at localhost. Empty: any answer at / counts."),
         field("Command before it goes live", beforeLive, "Runs in the new release once it answers, for example database migrations. A copy of /data is kept first. Empty: none."),
+        field("It goes live", goLive, "With Promote, a deployment that passes the checks waits at its staging address while the live one goes on; the command before it goes live runs when you press Promote."),
         h("h4", {}, "Data kept between deploys"),
         h("p", { class: "muted" }, "Each path, one per line, lives in the app's /data folder instead of the release, so a deploy does not replace it. Empty: what rast.toml says, else what RAST knows of the framework (Laravel's storage and SQLite file, Django's db.sqlite3)."),
         field("Paths", persist),

@@ -68,6 +68,23 @@ pub fn routes() -> Router<AppState> {
             "/api/studio/projects/{id}/releases/{number}/activate",
             post(activate),
         )
+        .route(
+            "/api/studio/projects/{id}/releases/{number}/promote",
+            post(promote),
+        )
+        .route(
+            "/api/studio/base-domain",
+            axum::routing::put(set_base_domain),
+        )
+        .route("/api/studio/projects/{id}/staging", any(staging_root))
+        .route(
+            "/api/studio/projects/{id}/staging/",
+            any(staging_root_slash),
+        )
+        .route(
+            "/api/studio/projects/{id}/staging/{*path}",
+            any(staging_sub),
+        )
         .route("/api/studio/projects/{id}/package", post(package_app))
         .route("/api/studio/projects/{id}/preview", any(preview_root))
         .route(
@@ -136,6 +153,7 @@ struct UpdateInput {
     git_branch: Option<String>,
     poll_minutes: Option<i64>,
     watch_folder: Option<bool>,
+    promote: Option<String>,
     visibility: Option<String>,
 }
 
@@ -214,6 +232,12 @@ async fn update(
         }
         project.poll_minutes = minutes;
     }
+    if let Some(promote) = input.promote {
+        if !matches!(promote.as_str(), "auto" | "manual") {
+            return Err(AppError::bad_request("promote is auto or manual"));
+        }
+        project.promote = promote;
+    }
     if let Some(watch) = input.watch_folder {
         let on_server = crate::storage::server::server_path(&project.folder).is_some();
         if watch && (project.from_git() || on_server) {
@@ -231,8 +255,8 @@ async fn update(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
-             git_url = ?, git_branch = ?, poll_minutes = ?, watch_folder = ?, visibility = ?,
-             updated_at = ?
+             git_url = ?, git_branch = ?, poll_minutes = ?, watch_folder = ?, promote = ?,
+             visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -249,6 +273,7 @@ async fn update(
     .bind(&project.git_branch)
     .bind(project.poll_minutes)
     .bind(project.watch_folder)
+    .bind(&project.promote)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
@@ -312,6 +337,26 @@ async fn activated(
     );
     let project = owned_project(&state.db, user, &project.id).await?;
     let view = build_view(state, project).await?;
+    Ok(Json(json!({ "project": view })))
+}
+
+/// Make the staged deployment live; it goes on in the background.
+async fn promote(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, number)): Path<(String, u32)>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    deploy::promote(&state, &project, number).await?;
+    record(
+        &state,
+        &user,
+        "webapp.promote",
+        &project.name,
+        &format!("release {number}"),
+    );
+    let project = owned_project(&state.db, &user, &id).await?;
+    let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
 
@@ -425,7 +470,30 @@ async fn domain_setup(State(state): State<AppState>, _user: AuthUser) -> Json<Va
         "target": domains::target(&state.db).await,
         "listen": state.config.apps_bind.map(|bind| bind.to_string()),
         "listening": listening,
+        "baseDomain": domains::base_domain(&state.db).await,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BaseDomainInput {
+    /// Empty: none.
+    domain: String,
+}
+
+async fn set_base_domain(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(input): Json<BaseDomainInput>,
+) -> AppResult<Json<Value>> {
+    let base = domains::set_base_domain(&state, &input.domain).await?;
+    record(
+        &state,
+        &user,
+        "webapp.domain.base",
+        "",
+        base.as_deref().unwrap_or("none"),
+    );
+    Ok(domain_setup(State(state), user).await)
 }
 
 async fn set_domain_setup(
@@ -700,6 +768,44 @@ async fn preview_sub(
     };
     let base = format!("/api/studio/projects/{id}/preview/");
     serve::serve_project_request(&state, &project, &path, request, &serve::Site::Path(base)).await
+}
+
+async fn staging_root(Path(id): Path<String>) -> Redirect {
+    Redirect::temporary(&format!("/api/studio/projects/{id}/staging/"))
+}
+
+async fn staging_root_slash(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    staging(&state, &user, &id, "", request).await
+}
+
+async fn staging_sub(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, path)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    staging(&state, &user, &id, &path, request).await
+}
+
+/// The staged deployment, for its owner at RAST's own address.
+async fn staging(
+    state: &AppState,
+    user: &AuthUser,
+    id: &str,
+    path: &str,
+    request: Request,
+) -> Response {
+    let project = match owned_project(&state.db, user, id).await {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let base = format!("/api/studio/projects/{id}/staging/");
+    serve::serve_staged_request(state, &project, path, request, &serve::Site::Path(base)).await
 }
 
 // ---------------------------------------------------------------- Public /app/<slug> routes

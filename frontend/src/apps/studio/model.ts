@@ -1,11 +1,12 @@
 export type AppStatus = "new" | "deploying" | "running" | "stopped" | "down" | "failed";
 
 /** Where a deploy is, or where it stopped; empty for older deployments. */
-export type Stage = "" | "copy" | "build" | "test" | "start" | "check" | "before" | "watch" | "live";
+export type Stage = "" | "copy" | "build" | "test" | "start" | "check" | "staged" | "promote" | "before" | "watch" | "live";
 
 export interface Release {
   number: number;
-  state: "building" | "ready" | "failed";
+  /** `staged`: passed its checks, waits for Promote. */
+  state: "building" | "ready" | "staged" | "failed";
   stage: Stage;
   kind: string;
   mode: "static" | "server";
@@ -43,6 +44,8 @@ export interface DomainSetup {
   target: { kind: "tunnel" | "hostname" | "address"; value: string } | null;
   listen: string | null;
   listening: boolean;
+  /** Every app also answers at `<name>.<baseDomain>`. */
+  baseDomain: string | null;
 }
 
 export interface ProjectView {
@@ -76,6 +79,14 @@ export interface ProjectView {
   watchFolder: boolean;
   /** The folder is a Server folder. */
   onServer: boolean;
+  /** `manual`: a deployment that passes its checks waits for Promote. */
+  promote: "auto" | "manual";
+  /** The deployment that waits for Promote. */
+  staged: Release | null;
+  /** Where to look at it. */
+  stagingUrl: string | null;
+  /** The app's name under the base domain. */
+  baseUrl: string | null;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -153,6 +164,8 @@ const AT: Record<Stage, string> = {
   test: "the tests",
   start: "the start",
   check: "the check that it answers",
+  staged: "",
+  promote: "the promotion",
   before: "the command before it goes live",
   watch: "its first minutes live",
   live: "",
@@ -165,6 +178,8 @@ const NOW: Record<Stage, string> = {
   test: "Running the tests…",
   start: "Starting…",
   check: "Checking that it answers…",
+  staged: "Building…",
+  promote: "Promoting…",
   before: "Running the command before it goes live…",
   watch: "Building…",
   live: "Building…",
@@ -175,6 +190,11 @@ export function releaseState(r: Release, isLive: boolean): string {
   if (r.state === "building") return NOW[r.stage];
   if (r.state === "failed") return AT[r.stage] ? `Failed at ${AT[r.stage]}` : "Failed";
   if (isLive) return r.stage === "watch" ? "Live, watched for its first minutes" : "Live";
+  if (r.state === "staged") {
+    if (r.stage === "promote") return "Promoting…";
+    if (r.stage === "before") return "Running the command before it goes live…";
+    return r.files ? "Waits for Promote" : "Not promoted";
+  }
   return "Earlier";
 }
 

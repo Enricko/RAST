@@ -739,7 +739,7 @@ impl WebApps {
                     .and_then(|listed| listed.port);
                 Ok(json!({ "port": port }))
             }
-            Request::Keep { app, release } => {
+            Request::Keep { app, release, also } => {
                 if !valid_app(&app) {
                     return Err(Refusal::new("invalid", "not a web app"));
                 }
@@ -756,19 +756,26 @@ impl WebApps {
                     return Err(unavailable(stderr_summary(&kept)));
                 }
                 for other in self.list().await? {
-                    if other.app == app && other.release != release {
+                    if other.app == app && other.release != release && Some(other.release) != also {
                         self.end(&container(&app, other.release)).await;
                     }
                 }
                 tracing::info!(%app, release, "a web app's release is live");
                 Ok(json!({}))
             }
-            Request::Stop { app, release } => {
+            Request::Stop {
+                app,
+                release,
+                except,
+            } => {
                 if !valid_app(&app) {
                     return Err(Refusal::new("invalid", "not a web app"));
                 }
                 for listed in self.list().await? {
-                    if listed.app == app && release.is_none_or(|only| only == listed.release) {
+                    if listed.app == app
+                        && release.is_none_or(|only| only == listed.release)
+                        && Some(listed.release) != except
+                    {
                         self.end(&container(&app, listed.release)).await;
                     }
                 }

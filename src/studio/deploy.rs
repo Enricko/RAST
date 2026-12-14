@@ -62,7 +62,8 @@ const MAX_FILES: usize = 400_000;
 #[serde(rename_all = "camelCase")]
 pub struct Release {
     pub number: u32,
-    /// `building`, `ready` or `failed`.
+    /// `building`, `ready`, `staged` (passed its checks, waits for
+    /// Promote) or `failed`.
     pub state: String,
     /// Where the deploy is, or where it stopped: `copy`, `build`, `test`,
     /// `start`, `check`, `watch` or `live`; empty for older releases.
@@ -203,6 +204,7 @@ impl StudioManager {
             let request = Request::Stop {
                 app: id.to_string(),
                 release: None,
+                except: None,
             };
             self.client.call(&request).await.map(|_| ())
         } else {
@@ -307,6 +309,40 @@ fn read_tail(path: &Path) -> io::Result<String> {
 
 /// Start a deploy; it goes on by itself. The answer is the new release's
 /// number and the task that ends with the deploy.
+/// The app's staged deployment: the newest that passed its checks and
+/// waits for Promote, newer than the live one.
+pub async fn staged(pool: &SqlitePool, id: &str) -> AppResult<Option<Release>> {
+    let row = sqlx::query(
+        "SELECT r.* FROM web_app_releases r JOIN sandbox_projects p ON p.id = r.project_id
+         WHERE r.project_id = ? AND r.state = 'staged' AND r.files = 1
+           AND r.number > COALESCE(p.live_release, 0)
+         ORDER BY r.number DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.as_ref().map(row_to_release))
+}
+
+/// The staged deployment's number, when it is a server that runs.
+async fn staged_server(state: &AppState, id: &str) -> Option<u32> {
+    staged(&state.db, id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|one| one.mode == "server")
+        .map(|one| one.number)
+}
+
+/// Settings first, then rast.toml.
+fn pick(set: &str, written: &Option<String>) -> String {
+    if !set.is_empty() {
+        set.to_string()
+    } else {
+        written.clone().unwrap_or_default()
+    }
+}
+
 pub async fn begin(
     state: &AppState,
     user: &AuthUser,
@@ -371,6 +407,7 @@ async fn fail(state: &AppState, project: &SandboxProject, number: u32, error: &s
     let request = Request::Stop {
         app: project.id.clone(),
         release: Some(number),
+        except: None,
     };
     let _ = state.studio.client.call(&request).await;
     state.studio.forget();
@@ -408,6 +445,7 @@ fn stage_name(stage: &str) -> &'static str {
         "test" => "the tests",
         "start" | "check" => "the check that the app answers",
         "before" => "the command before it goes live",
+        "promote" => "the promotion",
         "watch" => "the first minutes live",
         _ => "the deploy",
     }
@@ -462,13 +500,6 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     .await
     .map_err(|e| e.to_string())??;
     // Settings, then rast.toml, then what RAST found.
-    let pick = |set: &str, written: &Option<String>| -> Option<String> {
-        if !set.is_empty() {
-            Some(set.to_string())
-        } else {
-            written.clone()
-        }
-    };
     if let Some(build) = &file.build {
         plan.build = build.clone();
     }
@@ -478,9 +509,10 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     if let Some(public) = &file.public_dir {
         plan.public_dir = public.clone();
     }
-    let tests = pick(&project.test_command, &file.test).unwrap_or_default();
-    let health = pick(&project.health_path, &file.health).unwrap_or_default();
-    let before_live = pick(&project.before_live, &file.before_live).unwrap_or_default();
+    let tests = pick(&project.test_command, &file.test);
+    let health = pick(&project.health_path, &file.health);
+    let before_live = pick(&project.before_live, &file.before_live);
+    let manual = project.promote == "manual";
     let persist = if !project.persist.is_empty() {
         project.persist_paths()
     } else {
@@ -603,6 +635,9 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         };
         set_stage(state, &project.id, number, "start").await;
         start_and_check(state, &project.id, number, &request, &health).await?;
+        if manual {
+            return stage(state, project, number).await;
+        }
         if !before_live.is_empty() {
             set_stage(state, &project.id, number, "before").await;
             changed(state, project, "before-live");
@@ -618,6 +653,9 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         save_plan(state, project, number, &plan)
             .await
             .map_err(text)?;
+        if manual {
+            return stage(state, project, number).await;
+        }
     }
     if !plan.is_server() {
         return go_live(state, &project.id, number, Live::Now).await;
@@ -625,6 +663,135 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     go_live(state, &project.id, number, Live::Watched).await?;
     let (state, project) = (state.clone(), project.clone());
     tokio::spawn(async move { watch(&state, &project, number, before, &health).await });
+    Ok(())
+}
+
+/// It passed its checks and waits for Promote at the staging address; the
+/// live one goes on. A server keeps running for its staging address.
+async fn stage(state: &AppState, project: &SandboxProject, number: u32) -> Result<(), String> {
+    // The one staged before it will not be promoted any more.
+    if let Ok(all) = releases(&state.db, &project.id).await {
+        for older in all
+            .iter()
+            .filter(|one| one.state == "staged" && one.number < number)
+        {
+            let request = Request::Stop {
+                app: project.id.clone(),
+                release: Some(older.number),
+                except: None,
+            };
+            let _ = state.studio.client.call(&request).await;
+        }
+        state.studio.forget();
+    }
+    sqlx::query(
+        "UPDATE web_app_releases SET state = 'staged', stage = 'staged', error = NULL,
+                finished_at = ?
+         WHERE project_id = ? AND number = ?",
+    )
+    .bind(now_ms())
+    .bind(&project.id)
+    .bind(number)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    changed(state, project, "staged");
+    notify(
+        state,
+        project,
+        "info",
+        format!("{} is ready to promote", project.name),
+        format!("Deployment #{number} passed its checks. Look at it at its staging address, then press Promote to make it live."),
+    )
+    .await;
+    Ok(())
+}
+
+/// Make the staged deployment live: the command before it goes live runs
+/// now, then it goes live and a server is watched, as an automatic deploy
+/// is.
+pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) -> AppResult<()> {
+    let busy = state.studio.hold(&project.id)?;
+    let staged = staged(&state.db, &project.id)
+        .await?
+        .filter(|one| one.number == number)
+        .ok_or_else(|| {
+            AppError::conflict("only the deployment that waits for Promote can be promoted")
+        })?;
+    let app = containers::release_dir(&state.config.data_dir, &project.id, number).join("app");
+    let file = tokio::task::spawn_blocking(move || project_file::read(&app))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .map_err(AppError::conflict)?
+        .unwrap_or_default();
+    let health = pick(&project.health_path, &file.health);
+    let before_live = pick(&project.before_live, &file.before_live);
+    let server = staged.mode == "server";
+    if server && state.studio.port_again(&project.id, number).await.is_none() {
+        // RAST or the server restarted since it was staged.
+        let request = Request::Run {
+            app: project.id.clone(),
+            release: number,
+            command: staged.command.clone(),
+            env: env_of(state, project)?,
+            limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+        };
+        if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
+            let request = Request::Stop {
+                app: project.id.clone(),
+                release: Some(number),
+                except: None,
+            };
+            let _ = state.studio.client.call(&request).await;
+            state.studio.forget();
+            return Err(AppError::conflict(why));
+        }
+    }
+    set_stage(state, &project.id, number, "promote").await;
+    changed(state, project, "promoting");
+    let before = project
+        .live_release
+        .filter(|_| project.deployed && !project.stopped);
+    let (state, project) = (state.clone(), project.clone());
+    tokio::spawn(async move {
+        let result = async {
+            if !server {
+                return go_live(&state, &project.id, number, Live::Now).await;
+            }
+            if !before_live.is_empty() {
+                set_stage(&state, &project.id, number, "before").await;
+                run_before_live(&state, &project.id, number, &before_live).await?;
+            }
+            go_live(&state, &project.id, number, Live::Watched).await
+        }
+        .await;
+        match &result {
+            Ok(()) if server => {
+                let (state, project, health) = (state.clone(), project.clone(), health.clone());
+                tokio::spawn(async move { watch(&state, &project, number, before, &health).await });
+            }
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(project = %project.id, release = number, %error, "a web app's promotion failed");
+                fail(&state, &project, number, error).await;
+                notify(
+                    &state,
+                    &project,
+                    "error",
+                    format!("{} was not promoted", project.name),
+                    format!("Deployment #{number}: {}", first_line(error)),
+                )
+                .await;
+            }
+        }
+        prune(&state, &project.id).await;
+        drop(busy);
+        changed(
+            &state,
+            &project,
+            if result.is_ok() { "deployed" } else { "failed" },
+        );
+    });
     Ok(())
 }
 
@@ -1105,10 +1272,20 @@ async fn go_live(state: &AppState, id: &str, number: u32, how: Live) -> Result<(
 /// Keep the live release's container (a server) and stop the app's others,
 /// or stop them all (pages).
 async fn settle(state: &AppState, id: &str, number: u32, server: bool) {
+    // A staged server goes on, for its staging address.
+    let also = staged_server(state, id).await.filter(|one| *one != number);
     let settled = if server {
         let request = Request::Keep {
             app: id.to_string(),
             release: number,
+            also,
+        };
+        state.studio.client.call(&request).await.map(|_| ())
+    } else if let Some(staged) = also {
+        let request = Request::Stop {
+            app: id.to_string(),
+            release: None,
+            except: Some(staged),
         };
         state.studio.client.call(&request).await.map(|_| ())
     } else {
@@ -1138,8 +1315,14 @@ async fn prune(state: &AppState, id: &str) {
         .map(|one| one.number)
         .collect();
     let newest = all.first().map(|one| one.number);
+    let staged = staged(&state.db, id)
+        .await
+        .ok()
+        .flatten()
+        .map(|one| one.number);
     for one in &all {
         let keep = Some(one.number) == live
+            || Some(one.number) == staged
             || before.contains(&one.number)
             || one.state == "building"
             || !one.files;
@@ -1206,6 +1389,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             let request = Request::Stop {
                 app: project.id.clone(),
                 release: Some(number),
+                except: None,
             };
             let _ = state.studio.client.call(&request).await;
             state.studio.forget();
@@ -1351,11 +1535,16 @@ pub async fn recover(state: &AppState) {
             Request::Keep {
                 app: one.app.clone(),
                 release: one.release,
+                also: staged_server(state, &one.app).await,
             }
+        } else if staged_server(state, &one.app).await == Some(one.release) {
+            // Staged: it answers at its staging address until Promote.
+            continue;
         } else {
             Request::Stop {
                 app: one.app.clone(),
                 release: Some(one.release),
+                except: None,
             }
         };
         let _ = state.studio.client.call(&request).await;

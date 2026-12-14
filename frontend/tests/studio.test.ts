@@ -38,6 +38,10 @@ test("a deployment says where it is, and where it stopped", () => {
   assert.equal(releaseState({ ...release, state: "ready", stage: "watch" }, true), "Live, watched for its first minutes");
   assert.equal(releaseState({ ...release, state: "ready", stage: "live" }, true), "Live");
   assert.equal(releaseState({ ...release, state: "ready", stage: "live" }, false), "Earlier");
+  assert.equal(releaseState({ ...release, state: "staged", stage: "staged" }, false), "Waits for Promote");
+  assert.equal(releaseState({ ...release, state: "staged", stage: "promote" }, false), "Promoting…");
+  assert.equal(releaseState({ ...release, state: "staged", stage: "staged", files: false }, false), "Not promoted");
+  assert.equal(releaseState({ ...release, state: "failed", stage: "promote" }, false), "Failed at the promotion");
 });
 
 test("a domain is read from what people paste", () => {
@@ -48,7 +52,7 @@ test("a domain is read from what people paste", () => {
 });
 
 test("the steps follow from where the domain's DNS is", () => {
-  const setup: DomainSetup = { target: { kind: "tunnel", value: "t" }, listen: "127.0.0.1:8722", listening: true };
+  const setup: DomainSetup = { target: { kind: "tunnel", value: "t" }, listen: "127.0.0.1:8722", listening: true, baseDomain: null };
   const domain: WebDomain = {
     domain: "shop.example.com",
     state: "waiting",

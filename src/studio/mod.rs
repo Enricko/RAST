@@ -87,6 +87,9 @@ pub struct SandboxProject {
     pub hook_secret: String,
     /// An app from a folder is deployed by itself when the folder changed.
     pub watch_folder: bool,
+    /// `auto`: a deployment that passes its checks goes live; `manual`: it
+    /// waits, staged, for Promote.
+    pub promote: String,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -127,6 +130,12 @@ pub struct ProjectView {
     pub hook_secret: Option<String>,
     /// The folder is a Server folder, outside every Home.
     pub on_server: bool,
+    /// The deployment that waits for Promote.
+    pub staged: Option<deploy::Release>,
+    /// Its address: under the base domain, else RAST's own (owner only).
+    pub staging_url: Option<String>,
+    /// `https://<name>.<base domain>/`, once a base domain is chosen.
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -266,6 +275,7 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         poll_minutes: row.get("poll_minutes"),
         hook_secret: row.get("hook_secret"),
         watch_folder: row.get::<i64, _>("watch_folder") != 0,
+        promote: row.get("promote"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -598,6 +608,14 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         Some(number) => deploy::release(&state.db, &project.id, number).await?,
         None => None,
     };
+    let staged = deploy::staged(&state.db, &project.id).await?;
+    let base = domains::base_domain(&state.db)
+        .await
+        .map(|base| domains::base_urls(&base, &project.slug));
+    let staging_url = staged.as_ref().map(|_| match &base {
+        Some((_, staging)) => staging.clone(),
+        None => format!("/api/studio/projects/{}/staging/", project.id),
+    });
     // Also while the release before it is being ended: the next deploy can
     // start after that.
     let deploying = state.studio.is_busy(&project.id)
@@ -641,6 +659,9 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
             kept => state.secrets.decrypt_string(kept).ok(),
         },
         on_server,
+        staged,
+        staging_url,
+        base_url: base.map(|(live, _)| live),
         project,
     })
 }

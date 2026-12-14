@@ -406,6 +406,17 @@ With nginx, use a `default_server` that proxies to `http://127.0.0.1:8722`
 with `proxy_set_header Host $host` and `X-Forwarded-Proto $scheme`, and get
 the certificates with certbot.
 
+A **base domain** (Web Apps → Domains → Connection of this server, such as
+`apps.example.com`) gives every app `<name>.apps.example.com` and
+`<name>--staging.apps.example.com`. It needs one DNS record at the domain's
+provider, `*.apps` as an A record to the server's public IP address (or a
+CNAME to a name that leads to it), and nothing more in Caddy: the `ask`
+above answers for those names too, so Caddy gets each certificate when the
+name is first opened. With a Cloudflare Tunnel, add a public hostname
+`*.apps.example.com` to the tunnel instead; Cloudflare's free certificate
+does not cover two levels below the domain, so pick the base domain with
+that in mind (`example.com` itself as the base works).
+
 ### Other proxies
 
 Any proxy that can preserve `Host`, `X-Forwarded-For`, `X-Forwarded-Proto` and
