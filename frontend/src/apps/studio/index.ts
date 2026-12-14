@@ -847,6 +847,24 @@ export function mountStudio(ctx: AppContext): AppInstance {
         ),
       ];
     };
+    const database = h("input", { type: "checkbox", checked: p.mysql }) as HTMLInputElement;
+    const databaseSection = (): HTMLElement[] => {
+      const made = p.mysql && p.mysqlDatabase !== "" && p.mysqlUser;
+      return [
+        h("h4", {}, "Database"),
+        h(
+          "label",
+          { class: "st-field" },
+          h("span", { class: "row" }, database, h("span", {}, "A MySQL database")),
+          h(
+            "span",
+            { class: "small muted" },
+            "On your own MySQL server from App Center, made at the next deploy, with a user that can use only it. The app gets DB_DATABASE, DB_USERNAME, DB_PASSWORD, DB_SOCKET and DATABASE_URL; its Variables go first. Turned off, the app no longer gets it and the database stays, for phpMyAdmin.",
+          ),
+        ),
+        ...(made ? [h("p", { class: "small muted" }, `Database ${p.mysqlDatabase}, user ${p.mysqlUser}, socket /run/mysqld/mysqld.sock. Open it in phpMyAdmin.`)] : []),
+      ];
+    };
     const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
     save.addEventListener("click", () =>
       act(save, async () => {
@@ -862,6 +880,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           healthPath: health.value.trim(),
           beforeLive: beforeLive.value.trim(),
           promote: goLive.value,
+          mysql: database.checked,
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
           ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim(), pollMinutes: Number(poll.value) || 0 } : {}),
           ...(!fromGit && !p.onServer ? { watchFolder: watch.checked } : {}),
@@ -894,6 +913,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
         field("Health check path", health, "Has to answer 2xx or 3xx three times in a row, asked at localhost. Empty: any answer at / counts."),
         field("Command before it goes live", beforeLive, "Runs in the new release once it answers, for example database migrations. A copy of /data is kept first. Empty: none."),
         field("It goes live", goLive, "With Promote, a deployment that passes the checks waits at its staging address while the live one goes on; the command before it goes live runs when you press Promote."),
+        ...databaseSection(),
         h("h4", {}, "Data kept between deploys"),
         h("p", { class: "muted" }, "Each path, one per line, lives in the app's /data folder instead of the release, so a deploy does not replace it. Empty: what rast.toml says, else what RAST knows of the framework (Laravel's storage and SQLite file, Django's db.sqlite3)."),
         field("Paths", persist),

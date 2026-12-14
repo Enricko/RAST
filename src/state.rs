@@ -177,6 +177,7 @@ impl AppState {
         crate::studio::deploy::spawn_poller(&state);
         // Web Apps from a folder: deployed again when the folder changed.
         crate::studio::hooks::spawn_folder_watcher(&state);
+        crate::studio::mysql::spawn_sockets(&state);
         Ok(state)
     }
 

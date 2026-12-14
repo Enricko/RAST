@@ -130,6 +130,10 @@ pub enum Request {
         /// What it runs in ([`crate::studio::plan::Plan::image`]).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
+        /// Its database's socket folder is mounted at
+        /// [`crate::studio::mysql::SOCKET_DIR`], read-only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mysql: bool,
     },
     /// It works: keep it running, also after the server restarts, and stop
     /// the app's other releases.

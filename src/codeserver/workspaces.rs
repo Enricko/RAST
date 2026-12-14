@@ -533,7 +533,7 @@ pub(super) async fn may_use(state: &AppState, program: &Program, user_id: i64) -
 }
 
 /// The account as a signed-in one, while it is active.
-async fn account(state: &AppState, user_id: i64) -> AppResult<Option<AuthUser>> {
+pub(crate) async fn account(state: &AppState, user_id: i64) -> AppResult<Option<AuthUser>> {
     let Some(record) = crate::users::find_by_id(&state.db, user_id).await? else {
         return Ok(None);
     };

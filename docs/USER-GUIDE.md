@@ -350,6 +350,18 @@ Dockerfile is not used either.
 - **Logs**: what the app prints.
 - **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
   else in the app's folder is new with each one. **Delete** removes them too.
+- **Database**: Settings → **A MySQL database** gives the app a database on
+  your own MySQL server from App Center (install MySQL there first). The next
+  deploy switches your MySQL on, makes a database named after the app
+  (`web_<name>`) and a user that can use only it, and gives the app
+  `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_SOCKET`, `DB_DATABASE`,
+  `DB_USERNAME`, `DB_PASSWORD` and `DATABASE_URL`; your own Variables with
+  these names go first. The app reaches MySQL at the socket
+  `/run/mysqld/mysqld.sock` (Laravel reads `DB_SOCKET`; elsewhere use the
+  socket, not a host and port), never your home folder or root's password.
+  The command before it goes live can run migrations. phpMyAdmin shows the
+  database. Turning it off, or deleting the app, keeps the database: drop it
+  in phpMyAdmin when you no longer need it.
 
 ### Apps from a Git repository
 

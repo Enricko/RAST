@@ -13,6 +13,7 @@ pub mod deploy;
 pub mod domains;
 pub mod git;
 pub mod hooks;
+pub mod mysql;
 pub mod package;
 pub mod plan;
 pub mod project_file;
@@ -90,6 +91,13 @@ pub struct SandboxProject {
     /// `auto`: a deployment that passes its checks goes live; `manual`: it
     /// waits, staged, for Promote.
     pub promote: String,
+    /// It has a MySQL database on its owner's server ([`mysql`]).
+    pub mysql: bool,
+    /// Its name, once it was made.
+    pub mysql_database: String,
+    /// The password of the app's MySQL user, encrypted.
+    #[serde(skip)]
+    pub mysql_password: String,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -136,6 +144,8 @@ pub struct ProjectView {
     pub staging_url: Option<String>,
     /// `https://<name>.<base domain>/`, once a base domain is chosen.
     pub base_url: Option<String>,
+    /// The app's MySQL user, when it has a database.
+    pub mysql_user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +286,9 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         hook_secret: row.get("hook_secret"),
         watch_folder: row.get::<i64, _>("watch_folder") != 0,
         promote: row.get("promote"),
+        mysql: row.get::<i64, _>("mysql") != 0,
+        mysql_database: row.get("mysql_database"),
+        mysql_password: row.get("mysql_password"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -672,6 +685,7 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         staged,
         staging_url,
         base_url: base.map(|(live, _)| live),
+        mysql_user: project.mysql.then(|| mysql::user_name(&project.id)),
         project,
     })
 }
