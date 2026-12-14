@@ -296,6 +296,7 @@ async fn proxy(
         .get(header::HOST)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("localhost"));
+    let asked = host.to_str().unwrap_or_default().to_string();
     headers.insert(header::HOST, host);
     headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
     if let Site::Path(base) = site {
@@ -345,7 +346,7 @@ async fn proxy(
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         let headers = response.headers_mut();
-        *headers = to_browser(incoming.headers(), site);
+        *headers = to_browser(incoming.headers(), site, &asked);
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         return response;
@@ -353,7 +354,7 @@ async fn proxy(
     let (parts, body) = incoming.into_parts();
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = parts.status;
-    *response.headers_mut() = to_browser(&parts.headers, site);
+    *response.headers_mut() = to_browser(&parts.headers, site, &asked);
     response
 }
 
@@ -398,18 +399,49 @@ fn own_cookie(cookie: &HeaderValue, rast_host: &str) -> HeaderValue {
     HeaderValue::from_str(&kept.join(";")).unwrap_or_else(|_| cookie.clone())
 }
 
-/// The app's response headers as the visitor gets them.
-fn to_browser(from: &HeaderMap, site: &Site) -> HeaderMap {
+/// The path of a redirect that stays in the app: `/login`, or the same with
+/// the host that the visitor asked (many frameworks write it out, and with
+/// `http` behind a proxy).
+fn own_path<'a>(to: &'a str, host: &str) -> Option<&'a str> {
+    if to.starts_with('/') {
+        return (!to.starts_with("//")).then_some(to);
+    }
+    let rest = to
+        .strip_prefix("http://")
+        .or_else(|| to.strip_prefix("https://"))?;
+    let at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (asked, path) = rest.split_at(at);
+    if host.is_empty() || !asked.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    match path {
+        "" => Some("/"),
+        path => path.starts_with('/').then_some(path),
+    }
+}
+
+/// The app's response headers as the visitor, who asked `host`, gets them.
+fn to_browser(from: &HeaderMap, site: &Site, host: &str) -> HeaderMap {
     let base_prefix = match site {
         Site::Path(base) => base,
-        Site::Domain { rast_host, .. } => {
+        Site::Domain { proto, rast_host } => {
             let mut to = HeaderMap::new();
             for (name, value) in from {
                 if HOP_BY_HOP.contains(&name.as_str()) {
                     continue;
                 }
                 let value = match (name, rast_host) {
-                    (&header::SET_COOKIE, Some(host)) => own_cookie(value, host),
+                    (&header::SET_COOKIE, Some(rast)) => own_cookie(value, rast),
+                    // Back to `http` would be blocked for a page's script.
+                    (&header::LOCATION, _) => value
+                        .to_str()
+                        .ok()
+                        .filter(|to| *proto == "https" && to.starts_with("http://"))
+                        .and_then(|to| own_path(to, host))
+                        .and_then(|path| {
+                            HeaderValue::from_str(&format!("https://{host}{path}")).ok()
+                        })
+                        .unwrap_or_else(|| value.clone()),
                     _ => value.clone(),
                 };
                 to.append(name.clone(), value);
@@ -428,13 +460,12 @@ fn to_browser(from: &HeaderMap, site: &Site) -> HeaderMap {
         }
         // A redirect to the app's own `/login` is `/app/<slug>/login` here.
         if lower == "location" {
-            if let Some(path) = value
-                .to_str()
-                .ok()
-                .filter(|to| to.starts_with('/') && !to.starts_with("//"))
-                .filter(|to| !to.starts_with(base_prefix))
-            {
-                let moved = format!("{}{path}", base_prefix.trim_end_matches('/'));
+            if let Some(path) = value.to_str().ok().and_then(|to| own_path(to, host)) {
+                let moved = if path.starts_with(base_prefix) {
+                    path.to_string()
+                } else {
+                    format!("{}{path}", base_prefix.trim_end_matches('/'))
+                };
                 if let Ok(moved) = HeaderValue::from_str(&moved) {
                     to.append(name.clone(), moved);
                     continue;
@@ -554,7 +585,7 @@ mod tests {
         }
         headers.append(header::LOCATION, HeaderValue::from_static("/login"));
         headers.append("x-frame-options", HeaderValue::from_static("DENY"));
-        let sent = to_browser(&headers, &site);
+        let sent = to_browser(&headers, &site, "shop.example.com");
         let cookies: Vec<_> = sent.get_all(header::SET_COOKIE).iter().collect();
         assert_eq!(
             cookies,
@@ -566,5 +597,47 @@ mod tests {
         );
         assert_eq!(sent.get(header::LOCATION).unwrap(), "/login");
         assert_eq!(sent.get("x-frame-options").unwrap(), "DENY");
+    }
+
+    #[test]
+    fn redirects_that_name_the_host_stay_in_the_app() {
+        let moved = |site: &Site, host: &str, to: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.append(header::LOCATION, HeaderValue::from_static(to));
+            let sent = to_browser(&headers, site, host);
+            sent[header::LOCATION].to_str().unwrap().to_string()
+        };
+        let site = Site::Path("/app/demo/".into());
+        let host = "desktop.example.com";
+        for (from, to) in [
+            (
+                "http://desktop.example.com/login?a=1",
+                "/app/demo/login?a=1",
+            ),
+            ("https://Desktop.example.com", "/app/demo/"),
+            ("https://desktop.example.com/app/demo/x", "/app/demo/x"),
+            ("/app/demo/x", "/app/demo/x"),
+            (
+                "https://desktop.example.com.evil.example/x",
+                "https://desktop.example.com.evil.example/x",
+            ),
+            ("https://github.com/login", "https://github.com/login"),
+            ("//other.example/x", "//other.example/x"),
+            ("next", "next"),
+        ] {
+            assert_eq!(moved(&site, host, from), to, "{from}");
+        }
+        let domain = |proto| Site::Domain {
+            proto,
+            rast_host: None,
+        };
+        let host = "shop.example.com";
+        let (plain, other) = ("http://shop.example.com/login", "http://other.example/");
+        assert_eq!(
+            moved(&domain("https"), host, plain),
+            "https://shop.example.com/login"
+        );
+        assert_eq!(moved(&domain("http"), host, plain), plain);
+        assert_eq!(moved(&domain("https"), host, other), other);
     }
 }

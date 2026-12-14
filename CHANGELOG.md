@@ -13,8 +13,8 @@ this file by `scripts/changelog-section.sh`.
 
 - **Web Apps** (Sandbox Studio before): deploy websites and web apps from a
   folder in Home, a shared folder or Server folders. A deploy copies the
-  folder, builds it (Node.js, PHP, Python and Go projects are recognised, or
-  set your own commands) and runs it in a container of its own at
+  folder, builds it (Node.js, PHP, Python, Go and Rust projects are
+  recognised, with pages built by Node.js too, or set your own commands) and runs it in a container of its own at
   `/app/<name>`. The live app goes on until the new deployment answers, and
   **Roll back** brings back the one before. Each app has encrypted
   **Variables**, build and app **Logs**, a `/data` folder that stays between

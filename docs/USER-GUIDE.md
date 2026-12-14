@@ -315,10 +315,14 @@ RAST finds out how to build and start these by itself:
 | PHP (`index.php`, `composer.json`) | `composer install`, then PHP's own server, on `public/` when there is one |
 | Python (`requirements.txt`, `app.py`, `manage.py`) | a virtual environment, then FastAPI, Flask, Django or the file itself |
 | Go (`go.mod`) | `go build`, then the program |
+| Rust (`Cargo.toml`) | `cargo build --release`, then the program; Laravel for Rust with its `serve` command. The first build takes minutes, later ones compile what changed |
+
+A server whose pages are built with Node.js (Laravel with Vite, for example)
+gets its pages built first, then the server.
 
 **Settings** has your own build and start command for everything else. An app
 with a server listens on `0.0.0.0` and the port in `$PORT`. Languages come
-from App Center (Node.js, PHP, Python, Go), and apps with a build or a server
+from App Center (Node.js, PHP, Python, Go, Rust), and apps with a build or a server
 need Docker; plain pages need neither.
 
 - **Deployments**: every deploy with its build log. The live one and the one

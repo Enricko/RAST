@@ -414,7 +414,12 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             .map_err(|refused| refused.message)?;
         if built["success"] != Value::Bool(true) {
             let why = built["error"].as_str().unwrap_or_default().trim();
-            return Err(if why.is_empty() {
+            let log = build_log(state, &project.id, number)
+                .await
+                .unwrap_or_default();
+            return Err(if let Some(missing) = missing_tool(&log) {
+                missing
+            } else if why.is_empty() {
                 "the build failed; its log says why".into()
             } else {
                 format!("the build failed: {why}")
@@ -445,6 +450,26 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     go_live(state, &project.id, number, plan.is_server()).await
 }
 
+/// What to install when a command the app needs is not there.
+fn missing_tool(log: &str) -> Option<String> {
+    let tool = log.lines().rev().take(20).find_map(|line| {
+        line.strip_suffix(": command not found")?
+            .rsplit([' ', ':'])
+            .next()
+    })?;
+    let name = match tool {
+        "cargo" | "rustc" => "Rust",
+        "node" | "npm" | "npx" | "corepack" => "Node.js",
+        "php" => "PHP",
+        "go" => "Go",
+        "python3" | "pip3" => "Python",
+        _ => return None,
+    };
+    Some(format!(
+        "this app needs {name}: install it in App Center, then deploy again"
+    ))
+}
+
 async fn save_plan(
     state: &AppState,
     project: &SandboxProject,
@@ -473,7 +498,7 @@ fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
         "" if app.join("index.html").is_file() && !app.join("package.json").is_file() => "",
         "" => plan::built_dir(app)
             .or_else(|| app.join("index.html").is_file().then_some(""))
-            .ok_or("no index.html in the project or where builds put one; set the public folder in Settings")?,
+            .ok_or("RAST found neither a server to start nor an index.html; set a start command, or the folder with the pages, in Settings")?,
         chosen => chosen,
     };
     let inside = |path: PathBuf| {
@@ -981,5 +1006,13 @@ mod tests {
         std::fs::write(dir.path().join("index.html"), "outside").unwrap();
         std::os::unix::fs::symlink(dir.path(), app.join("www")).unwrap();
         assert!(public_dir(&app, "www").is_err());
+    }
+
+    #[test]
+    fn a_missing_language_is_named() {
+        let said = missing_tool("> build\n/bin/bash: line 3: cargo: command not found\n");
+        assert!(said.unwrap().contains("Rust"));
+        assert!(missing_tool("bash: frobnicate: command not found").is_none());
+        assert!(missing_tool("error: expected item").is_none());
     }
 }
