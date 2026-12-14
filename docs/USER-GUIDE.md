@@ -333,6 +333,26 @@ need Docker; plain pages need neither.
 - **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
   else in the app's folder is new with each one. **Delete** removes them too.
 
+### Apps from a Git repository
+
+**New → From: A Git repository** takes the repository's address and branch
+instead of a folder. Each deploy fetches the branch's newest commit, and
+**Deployments** shows which commit each one was made from. RAST runs Git in a
+container of the app, never on the server itself.
+
+- A public repository needs only its `https://` address.
+- A private one uses its SSH address (`git@github.com:you/app.git`) and the
+  **deploy key** in **Settings → Source**: add it to the repository as a
+  read-only deploy key (on GitHub: the repository's Settings → Deploy keys),
+  then deploy. **New key** makes another one; the repository then needs the
+  new key. Passwords and tokens in the address are refused.
+- **Deploy new commits by themselves**: RAST looks at the branch every so
+  many minutes and deploys a new commit, through the same checks as any
+  deploy. A commit is deployed once, also when its deploy failed: push a fix,
+  or deploy by hand.
+
+Submodules and Git LFS files are not fetched.
+
 ### Checks before it goes live
 
 Every deploy goes through the same stages, and **Deployments** shows the one

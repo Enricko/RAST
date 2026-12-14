@@ -27,6 +27,11 @@ this file by `scripts/changelog-section.sh`.
   domain an app keeps its cookies, so sign-ins work. They are served on a
   listener of their own, the new setting `apps_bind` (`127.0.0.1:8722`, or
   `"off"`), where nothing else of RAST answers.
+- **Web apps from a Git repository**: a web app can come from a repository's
+  branch instead of a folder, public over `https://` or private with a
+  read-only deploy key that RAST makes for it. Each deployment shows its
+  commit, and RAST can look for new commits every few minutes and deploy
+  them through the same checks. Git runs in a container of the app.
 - **A web app's own rast.toml and the data it keeps**: a `rast.toml` in the
   project's folder can set its build, start, pages folder, tests, health
   check, a command before it goes live and the paths kept between deploys;

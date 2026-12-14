@@ -39,6 +39,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/stop", post(stop))
         .route("/api/studio/projects/{id}/logs", get(logs))
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
+        .route("/api/studio/projects/{id}/deploy-key", post(new_deploy_key))
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
         .route("/api/studio/projects/{id}/env", get(env).put(set_env))
         .route(
@@ -125,6 +126,9 @@ struct UpdateInput {
     health_path: Option<String>,
     before_live: Option<String>,
     persist: Option<Vec<String>>,
+    git_url: Option<String>,
+    git_branch: Option<String>,
+    poll_minutes: Option<i64>,
     visibility: Option<String>,
 }
 
@@ -182,6 +186,27 @@ async fn update(
             .map_err(AppError::bad_request)?
             .join("\n");
     }
+    let git_asked =
+        input.git_url.is_some() || input.git_branch.is_some() || input.poll_minutes.is_some();
+    if git_asked && !project.from_git() {
+        return Err(AppError::bad_request(
+            "this app comes from a folder; make a new app for a repository",
+        ));
+    }
+    if let Some(url) = input.git_url {
+        project.git_url = studio::git::clean_url(&url)?;
+    }
+    if let Some(branch) = input.git_branch {
+        project.git_branch = studio::git::clean_branch(&branch)?;
+    }
+    if let Some(minutes) = input.poll_minutes {
+        if !(0..=studio::git::MAX_POLL_MINUTES).contains(&minutes) {
+            return Err(AppError::bad_request(
+                "look for new commits every 1 to 1440 minutes, or 0 for never",
+            ));
+        }
+        project.poll_minutes = minutes;
+    }
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
@@ -190,7 +215,7 @@ async fn update(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
-             visibility = ?, updated_at = ?
+             git_url = ?, git_branch = ?, poll_minutes = ?, visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -203,6 +228,9 @@ async fn update(
     .bind(&project.health_path)
     .bind(&project.before_live)
     .bind(&project.persist)
+    .bind(&project.git_url)
+    .bind(&project.git_branch)
+    .bind(project.poll_minutes)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
@@ -468,6 +496,46 @@ async fn deploy_now(
     let project = owned_project(&state.db, &user, &id).await?;
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view, "release": number })))
+}
+
+/// A new deploy key for an app from Git; the old one stops working here.
+async fn new_deploy_key(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let mut project = owned_project(&state.db, &user, &id).await?;
+    if !project.from_git() {
+        return Err(AppError::bad_request(
+            "only an app from a Git repository has a deploy key",
+        ));
+    }
+    let (private, public) = studio::git::new_key(&format!("rast-{}", project.slug))?;
+    let private = state
+        .secrets
+        .encrypt_str(&private)
+        .map_err(|_| AppError::internal("cannot keep the deploy key"))?;
+    project.updated_at = now_ms();
+    sqlx::query(
+        "UPDATE sandbox_projects SET git_key = ?, git_public_key = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&private)
+    .bind(&public)
+    .bind(project.updated_at)
+    .bind(&project.id)
+    .execute(&state.db)
+    .await?;
+    record(
+        &state,
+        &user,
+        "webapp.deploy_key",
+        &project.name,
+        "new deploy key",
+    );
+    let project = owned_project(&state.db, &user, &id).await?;
+    studio::changed(&state, &project, "updated");
+    let view = build_view(&state, project).await?;
+    Ok(Json(json!({ "project": view })))
 }
 
 async fn undeploy(
