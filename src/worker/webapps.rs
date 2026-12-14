@@ -51,6 +51,20 @@ const LABEL_RELEASE: &str = "rast.web.release";
 /// Whose app it is: two RASTs on one server leave each other's alone.
 const LABEL_DATA: &str = "rast.web.data";
 
+/// In front of every build: Composer is no runtime of App Center's, so it is
+/// fetched once per app, checked against the sum its site publishes.
+const BUILD_TOOLS: &str = r#"composer() {
+  if [ ! -s /cache/composer.phar ]; then
+    local from=https://getcomposer.org/download/latest-stable/composer.phar sum
+    curl -fsSL -o /cache/composer.new "$from"
+    sum=$(curl -fsSL "$from.sha256")
+    echo "${sum%% *}  /cache/composer.new" | sha256sum --check --quiet
+    mv /cache/composer.new /cache/composer.phar
+  fi
+  php /cache/composer.phar "$@"
+}
+"#;
+
 pub(super) struct WebApps {
     sandbox: SandboxLauncher,
     options: Arc<WorkerOptions>,
@@ -270,7 +284,11 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     run.extend(args(&["/bin/bash", "-c"]));
     run.push(if spec.build {
         // Its output goes where RAST reads it while it runs.
-        format!("exec >/release/build.log 2>&1\nset -e\n{}", spec.command).into()
+        format!(
+            "exec >/release/build.log 2>&1\nset -e\n{BUILD_TOOLS}{}",
+            spec.command
+        )
+        .into()
     } else {
         spec.command.into()
     });

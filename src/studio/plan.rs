@@ -70,41 +70,101 @@ pub fn built_dir(dir: &Path) -> Option<&'static str> {
 
 pub fn detect(dir: &Path) -> Plan {
     let has = |name: &str| dir.join(name).is_file();
-    if has("package.json") {
-        return node(dir);
+    let node = has("package.json").then(|| node(dir));
+    // A server in another language may use Node.js for its pages only
+    // (Laravel's `npm run build`): build those first, then the server.
+    let server = rust(dir).or_else(|| php(dir)).or_else(|| {
+        let only_pages = node.as_ref().is_none_or(|node| !node.is_server());
+        let other = only_pages.then(|| go(dir).or_else(|| python(dir)))?;
+        other.filter(Plan::is_server)
+    });
+    match (server, node) {
+        (Some(mut server), Some(node)) => {
+            if node.build.lines().count() > 1 {
+                server.build = [node.build.as_str(), server.build.as_str()]
+                    .join("\n")
+                    .trim()
+                    .to_string();
+            }
+            server
+        }
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) if has("index.html") => Plan::new("Static site", "", "", ""),
+        (None, None) => Plan::new("Static site", "", "", built_dir(dir).unwrap_or_default()),
     }
-    if has("composer.json") || has("index.php") || has("public/index.php") {
-        let build = if has("composer.json") {
-            "composer install --no-dev --no-interaction --optimize-autoloader"
-        } else {
-            ""
-        };
-        let root = if has("public/index.php") {
-            " -t public"
-        } else {
-            ""
-        };
-        return Plan::new("PHP", build, &format!("php -S 0.0.0.0:$PORT{root}"), "");
-    }
-    if [
-        "requirements.txt",
-        "app.py",
-        "main.py",
-        "server.py",
-        "manage.py",
-    ]
-    .iter()
-    .any(|name| has(name))
+}
+
+/// A Rust program: the package's binary, as Cargo would run it.
+fn rust(dir: &Path) -> Option<Plan> {
+    let manifest: toml::Table = read(dir, "Cargo.toml").parse().ok()?;
+    let package = manifest.get("package")?.as_table()?;
+    let text = |value: Option<&toml::Value>| value.and_then(|v| v.as_str()).map(str::to_string);
+    let first_bin = manifest
+        .get("bin")
+        .and_then(|bins| bins.as_array())
+        .and_then(|bins| text(bins.first()?.get("name")));
+    let main = dir.join("src/main.rs").is_file();
+    let name = text(package.get("default-run"))
+        .or(first_bin)
+        .or_else(|| text(package.get("name")).filter(|_| main))?;
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return python(dir);
+        return None;
     }
-    if has("go.mod") {
-        return Plan::new("Go", "go build -o .rast-app .", "./.rast-app", "");
+    let locked = if dir.join("Cargo.lock").is_file() {
+        " --locked"
+    } else {
+        ""
+    };
+    // The target folder is kept between deploys: only what changed is
+    // compiled again.
+    let build = format!(
+        "export CARGO_TARGET_DIR=/cache/target\ncargo build --release{locked} --bin {name}\ncp /cache/target/release/{name} .rast-app"
+    );
+    let uses = |krate: &str| {
+        manifest
+            .get("dependencies")
+            .and_then(|list| list.get(krate))
+            .is_some()
+    };
+    Some(if uses("laravel-rust") {
+        Plan::new(
+            "Laravel for Rust",
+            &build,
+            "./.rast-app serve --host 0.0.0.0 --port $PORT",
+            "",
+        )
+    } else {
+        Plan::new("Rust", &build, "./.rast-app", "")
+    })
+}
+
+fn php(dir: &Path) -> Option<Plan> {
+    let has = |name: &str| dir.join(name).is_file();
+    if !(has("composer.json") || has("index.php") || has("public/index.php")) {
+        return None;
     }
-    if has("index.html") {
-        return Plan::new("Static site", "", "", "");
-    }
-    Plan::new("Static site", "", "", built_dir(dir).unwrap_or_default())
+    let build = if has("composer.json") {
+        "composer install --no-dev --no-interaction --optimize-autoloader"
+    } else {
+        ""
+    };
+    let root = if has("public/index.php") {
+        " -t public"
+    } else {
+        ""
+    };
+    let kind = if has("artisan") { "Laravel" } else { "PHP" };
+    let command = format!("php -S 0.0.0.0:$PORT{root}");
+    Some(Plan::new(kind, build, &command, ""))
+}
+
+fn go(dir: &Path) -> Option<Plan> {
+    dir.join("go.mod")
+        .is_file()
+        .then(|| Plan::new("Go", "go build -o .rast-app .", "./.rast-app", ""))
 }
 
 fn node(dir: &Path) -> Plan {
@@ -134,9 +194,9 @@ fn node(dir: &Path) -> Plan {
             "npx --yes yarn run",
         )
     } else if lock("package-lock.json") {
-        ("npm ci", "npm run")
+        ("npm ci --include=dev", "npm run")
     } else {
-        ("npm install", "npm run")
+        ("npm install --include=dev", "npm run")
     };
     let mut build = install.to_string();
     if script("build").is_some() {
@@ -168,8 +228,20 @@ fn node(dir: &Path) -> Plan {
     Plan::new(kind, &build, command, "")
 }
 
-fn python(dir: &Path) -> Plan {
+fn python(dir: &Path) -> Option<Plan> {
     let has = |name: &str| dir.join(name).is_file();
+    if ![
+        "requirements.txt",
+        "app.py",
+        "main.py",
+        "server.py",
+        "manage.py",
+    ]
+    .iter()
+    .any(|name| has(name))
+    {
+        return None;
+    }
     let needs = read(dir, "requirements.txt").to_ascii_lowercase();
     let build = if has("requirements.txt") {
         "python3 -m venv .venv\n.venv/bin/pip install --no-cache-dir -r requirements.txt"
@@ -203,7 +275,7 @@ fn python(dir: &Path) -> Plan {
             None => ("Python", String::new()),
         }
     };
-    Plan::new(kind, build, &command, "")
+    Some(Plan::new(kind, build, &command, ""))
 }
 
 #[cfg(test)]
@@ -237,14 +309,14 @@ mod tests {
             ),
         ]);
         assert_eq!(vite.kind, "Vite");
-        assert_eq!(vite.build, "npm ci\nnpm run build");
+        assert_eq!(vite.build, "npm ci --include=dev\nnpm run build");
         assert!(!vite.is_server());
 
         let express = project(&[(
             "package.json",
             r#"{"scripts":{"start":"node server.js"},"dependencies":{"express":"5"}}"#,
         )]);
-        assert_eq!(express.build, "npm install");
+        assert_eq!(express.build, "npm install --include=dev");
         assert_eq!(express.command, "npm start");
 
         let next = project(&[(
@@ -270,5 +342,80 @@ mod tests {
         assert!(laravel.command.ends_with("-t public"));
         assert!(laravel.build.starts_with("composer install"));
         assert_eq!(project(&[("go.mod", "module x")]).command, "./.rast-app");
+    }
+
+    const PAGES: (&str, &str) = (
+        "package.json",
+        r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"7"}}"#,
+    );
+
+    #[test]
+    fn rust_programs_are_built_and_run() {
+        let plain = project(&[
+            ("Cargo.toml", "[package]\nname = \"shop-api\""),
+            ("src/main.rs", ""),
+        ]);
+        assert_eq!(
+            (plain.kind.as_str(), plain.command.as_str()),
+            ("Rust", "./.rast-app")
+        );
+        assert!(plain.build.contains("cargo build --release --bin shop-api"));
+        let laravel = project(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"x\"\n[lib]\nname = \"app\"\n[dependencies]\nlaravel-rust = \"0.2\"",
+            ),
+            ("Cargo.lock", ""),
+            ("src/main.rs", ""),
+            ("package-lock.json", "{}"),
+            PAGES,
+        ]);
+        assert!(laravel
+            .command
+            .contains("serve --host 0.0.0.0 --port $PORT"));
+        assert!(laravel
+            .build
+            .starts_with("npm ci --include=dev\nnpm run build\n"));
+        assert!(laravel.build.contains("--locked --bin x\n"));
+        let chosen = project(&[(
+            "Cargo.toml",
+            "[package]\nname = \"x\"\ndefault-run = \"web\"\n[[bin]]\nname = \"cli\"",
+        )]);
+        assert!(chosen.build.contains("--bin web\n"));
+        // A library, a workspace, or a name that is no plain name: not run.
+        for manifest in [
+            "[package]\nname = \"lib\"",
+            "[workspace]\nmembers = [\"a\"]",
+            "[package]\nname = \"x\"\ndefault-run = \"a; rm\"",
+        ] {
+            assert!(
+                !project(&[("Cargo.toml", manifest)]).is_server(),
+                "{manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_servers_own_language_goes_before_the_tools_for_its_pages() {
+        let laravel = project(&[
+            ("composer.json", "{}"),
+            ("artisan", ""),
+            ("public/index.php", ""),
+            PAGES,
+        ]);
+        assert_eq!(laravel.kind, "Laravel");
+        assert!(laravel.command.starts_with("php "));
+        assert!(laravel.build.contains("npm run build\ncomposer install"));
+        let go = project(&[("go.mod", "module x"), PAGES]);
+        assert_eq!(go.kind, "Go");
+        assert!(go.build.starts_with("npm install"));
+        // A Node.js server with a Python tool beside it stays Node.js.
+        let node = project(&[
+            ("package.json", r#"{"scripts":{"start":"node server.js"}}"#),
+            ("requirements.txt", ""),
+        ]);
+        assert_eq!(node.command, "npm start");
+        // Pages with a Python script that is no server stay pages.
+        assert_eq!(project(&[("requirements.txt", ""), PAGES]).kind, "Vite");
     }
 }
