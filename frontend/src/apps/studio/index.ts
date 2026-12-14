@@ -16,6 +16,7 @@ import {
   formatEnv,
   fullDeployUrl,
   parseEnv,
+  releaseState,
   STATUS_LABEL,
   STUDIO_COMMANDS,
   type DomainSetup,
@@ -392,7 +393,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const list = h("div", { class: "st-rows" });
     for (const r of res.items) {
       const isLive = r.number === res.live && p.deployed;
-      const state = r.state === "building" ? "Building…" : r.state === "failed" ? "Failed" : isLive ? "Live" : "Earlier";
+      const state = releaseState(r, isLive);
       const seconds = r.finishedAt ? Math.max(1, Math.round((r.finishedAt - r.createdAt) / 1000)) : 0;
       const row = h(
         "div",
@@ -687,6 +688,9 @@ export function mountStudio(ctx: AppContext): AppInstance {
     build.value = p.buildCommand;
     const command = text(p.command, found?.command || "e.g. node server.js");
     const publicDir = text(p.publicDir, found?.publicDir || "e.g. dist");
+    const tests = h("textarea", { class: "input", rows: 2, spellcheck: false, placeholder: "e.g. npm test" }) as HTMLTextAreaElement;
+    tests.value = p.testCommand;
+    const health = text(p.healthPath, "e.g. /health");
     const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
     save.addEventListener("click", () =>
       act(save, async () => {
@@ -698,6 +702,8 @@ export function mountStudio(ctx: AppContext): AppInstance {
           buildCommand: build.value.trim(),
           command: command.value.trim(),
           publicDir: publicDir.value.trim(),
+          testCommand: tests.value.trim(),
+          healthPath: health.value.trim(),
         });
         dirty = false;
         replaceProject(res.project);
@@ -719,6 +725,10 @@ export function mountStudio(ctx: AppContext): AppInstance {
         field("Build command", build),
         field("Start command", command, "The app listens on 0.0.0.0 and the port in $PORT."),
         field("Folder with the pages", publicDir, "For apps without a server, inside the project."),
+        h("h4", {}, "Checks before it goes live"),
+        h("p", { class: "muted" }, "A deployment that fails a check never reaches visitors: the live one stays. A new server is watched for its first two minutes, and when it stops answering the one before it comes back."),
+        field("Test command", tests, "Runs after the build, without the app's data. Empty: no tests."),
+        field("Health check path", health, "Has to answer 2xx or 3xx three times in a row, asked at localhost. Empty: any answer at / counts."),
         h("div", {}, save),
       ),
     );

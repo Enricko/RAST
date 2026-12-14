@@ -5767,6 +5767,88 @@ async fn studio_projects_are_announced_to_their_owner() {
 }
 
 #[tokio::test]
+async fn a_web_apps_checks_are_kept_and_a_failed_stage_is_told() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/checked");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>hello</p>").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Checked", "folder": "/checked", "mode": "static"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let base = format!("/api/studio/projects/{id}");
+
+    // Plain pages need no Docker: deployed, and its release is live.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("{base}/deploy"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["live"]["stage"], "live", "{body}");
+
+    // The checks are kept; a path that is no path is refused.
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &base,
+            Some(json!({"testCommand": " npm test ", "healthPath": "/health?full=1"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["testCommand"], "npm test");
+    assert_eq!(body["project"]["healthPath"], "/health?full=1");
+    for bad in ["health", "/a b", "//elsewhere.example.test/"] {
+        let (status, _, body) = server
+            .request(
+                "PATCH",
+                &base,
+                Some(json!({ "healthPath": bad })),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    // Tests run in a container: without Docker the deploy stops there, the
+    // live release stays, and the owner is told where it stopped.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("{base}/deploy"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["latest"]["state"], "failed", "{body}");
+    assert_eq!(body["project"]["latest"]["stage"], "test", "{body}");
+    assert_eq!(body["project"]["liveRelease"], 1, "{body}");
+    let title: String = sqlx::query_scalar(
+        "SELECT title FROM notifications WHERE user_id = ? AND app_id = 'studio' ORDER BY id DESC",
+    )
+    .bind(admin.user_id)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(title, "Checked was not deployed");
+}
+
+#[tokio::test]
 async fn control_panel_is_always_available_to_users_with_restricted_endpoints() {
     let server = TestServer::start().await;
     server
