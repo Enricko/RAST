@@ -5936,6 +5936,141 @@ async fn a_web_apps_rast_toml_and_kept_paths_are_used() {
 }
 
 #[tokio::test]
+async fn a_web_app_from_git_gets_a_deploy_key_and_its_settings() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    for bad in [
+        "file:///etc",
+        "https://user:token@github.com/you/app.git",
+        "ext::sh -c id",
+    ] {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                "/api/studio/projects",
+                Some(json!({"name": "Bad", "gitUrl": bad})),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Shop", "gitUrl": " git@github.com:you/shop.git ", "gitBranch": "release/1"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let project = &body["project"];
+    assert_eq!(project["gitUrl"], "git@github.com:you/shop.git");
+    assert_eq!(project["gitBranch"], "release/1");
+    assert_eq!(project["folder"], "");
+    assert_eq!(project["pollMinutes"], 0);
+    assert!(project["detected"].is_null(), "{body}");
+    assert!(project.get("gitKey").is_none(), "{body}");
+    let key = project["gitPublicKey"].as_str().unwrap().to_string();
+    assert!(
+        key.starts_with("ssh-ed25519 ") && key.ends_with(" rast-shop"),
+        "{key}"
+    );
+    let id = project["id"].as_str().unwrap().to_string();
+    let base = format!("/api/studio/projects/{id}");
+
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &base,
+            Some(json!({"gitBranch": "main", "pollMinutes": 5})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["gitBranch"], "main");
+    assert_eq!(body["project"]["pollMinutes"], 5);
+    for bad in [
+        json!({"pollMinutes": 2000}),
+        json!({"pollMinutes": -1}),
+        json!({"gitBranch": "a..b"}),
+        json!({"gitUrl": "/srv/repo"}),
+    ] {
+        let (status, _, body) = server
+            .request("PATCH", &base, Some(bad.clone()), admin.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    // A new key replaces the old one.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("{base}/deploy-key"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let renewed = body["project"]["gitPublicKey"].as_str().unwrap();
+    assert!(
+        renewed.starts_with("ssh-ed25519 ") && renewed != key,
+        "{body}"
+    );
+
+    // Git runs in a container: without Docker the deploy stops while it
+    // fetches, and nothing went live.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("{base}/deploy"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["latest"]["state"], "failed", "{body}");
+    assert_eq!(body["project"]["latest"]["stage"], "copy", "{body}");
+    assert!(body["project"]["liveRelease"].is_null(), "{body}");
+
+    // An app from a folder has no repository to change.
+    let site = server.state.storage.homes_root.join("admin/plain");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>hi</p>").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Plain", "folder": "/plain"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["gitUrl"], "");
+    let plain = body["project"]["id"].as_str().unwrap().to_string();
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{plain}"),
+            Some(json!({"gitUrl": "https://github.com/you/plain.git"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("/api/studio/projects/{plain}/deploy-key"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
 async fn control_panel_is_always_available_to_users_with_restricted_endpoints() {
     let server = TestServer::start().await;
     server

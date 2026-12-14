@@ -5,3 +5,7 @@
 # catalog_cli.rs test: PEM wrapper around an Ed25519 key generated at test
 # time (the label is now passed in, so newer commits do not match).
 538dc241280465a0b2f975b2625080a2153fa274:src/packages/catalog_cli.rs:private-key:7380
+# git.rs: the PEM wrapper RAST writes around a deploy key it makes (the
+# label is now put together, so newer commits do not match).
+39b077658d5d3a8d6422ba0b40c9ef557bc82284:src/studio/git.rs:private-key:182
+39b077658d5d3a8d6422ba0b40c9ef557bc82284:src/studio/git.rs:private-key:277

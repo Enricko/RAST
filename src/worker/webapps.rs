@@ -177,6 +177,42 @@ struct Spec<'a> {
     tests: bool,
 }
 
+/// How Git reaches a repository over SSH: with the deploy key when there is
+/// one, and the hosts it met before in the app's cache.
+const GIT_SSH: &str = r#"ssh_options='-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/cache/.rast-known-hosts'
+if [ -n "${RAST_GIT_KEY:-}" ]; then
+  (umask 077; printf '%s' "$RAST_GIT_KEY" >/tmp/rast-key)
+  export GIT_SSH_COMMAND="ssh -i /tmp/rast-key -o IdentitiesOnly=yes $ssh_options"
+else
+  export GIT_SSH_COMMAND="ssh $ssh_options"
+fi
+unset RAST_GIT_KEY
+"#;
+
+/// Fetch the branch's newest commit into the release: its files in
+/// `source`, its name in `source.commit`.
+const GIT_FETCH: &str = r#"exec >>/release/build.log 2>&1
+set -eu
+printf '%s
+' '== RAST: source =='
+{SSH}rm -rf /release/.git-fetch /release/source /release/source.commit
+git init -q --bare /release/.git-fetch
+git -C /release/.git-fetch fetch --quiet --depth 1 --no-tags -- "$RAST_GIT_URL" "+refs/heads/$RAST_GIT_BRANCH:refs/rast/fetched"
+commit=$(git -C /release/.git-fetch rev-parse --verify refs/rast/fetched)
+mkdir /release/source
+git -C /release/.git-fetch archive --format=tar refs/rast/fetched | tar -x --no-same-owner -C /release/source
+rm -rf /release/.git-fetch
+printf '%s
+' "$commit" >/release/source.commit
+printf '%s at %s
+' "$RAST_GIT_BRANCH" "$commit"
+"#;
+
+/// The branch's newest commit, then a tab and `refs/heads/<branch>`.
+const GIT_ASK: &str = r#"set -eu
+{SSH}git ls-remote --heads -- "$RAST_GIT_URL" "refs/heads/$RAST_GIT_BRANCH"
+"#;
+
 /// What a release's tests print first in its build log.
 pub const TESTS_HEADER: &str = "== RAST: tests ==";
 
@@ -465,6 +501,168 @@ impl WebApps {
         }
     }
 
+    /// Fetch a branch, or ask for its newest commit, in a container of the
+    /// app ([`Request::Git`]).
+    async fn git(
+        &self,
+        app: &str,
+        release: Option<u32>,
+        url: &str,
+        branch: &str,
+        key: &str,
+    ) -> Result<Value, Refusal> {
+        let url = crate::studio::git::clean_url(url)
+            .map_err(|_| Refusal::new("invalid", "not a repository's address"))?;
+        let branch = crate::studio::git::clean_branch(branch)
+            .map_err(|_| Refusal::new("invalid", "not a branch"))?;
+        if !key.is_empty()
+            && (key.len() > 8192 || !key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"))
+        {
+            return Err(Refusal::new("invalid", "not a deploy key"));
+        }
+        if !valid_app(app) {
+            return Err(Refusal::new("invalid", "not a web app"));
+        }
+        let base = app_dir(&self.data_dir, app);
+        let (cache, release_dir, uid, gid) = match release {
+            Some(number) => {
+                let found = folders(&self.data_dir, app, number)?;
+                (found.cache, Some(found.release), found.uid, found.gid)
+            }
+            None => {
+                let cache = base.join("cache");
+                let meta = std::fs::symlink_metadata(&cache)
+                    .map_err(|_| unavailable("the app has not been deployed yet"))?;
+                if !meta.file_type().is_dir() || meta.uid() == 0 || meta.gid() == 0 {
+                    return Err(unavailable("the app's folder cannot be used"));
+                }
+                (cache, None, meta.uid(), meta.gid())
+            }
+        };
+        self.image_ready().await?;
+        self.network().await?;
+        // ssh wants a name for the user it runs as.
+        let passwd = base.join("git.passwd");
+        let _ = std::fs::remove_file(&passwd);
+        std::fs::write(
+            &passwd,
+            format!("root:x:0:0::/root:/bin/false\napp:x:{uid}:{gid}::/tmp:/bin/bash\n"),
+        )
+        .map_err(|e| unavailable(format!("cannot prepare Git: {e}")))?;
+        let name = format!("{}-git", container(app, release.unwrap_or(0)));
+        let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
+        let mut run = args(&[
+            "run",
+            "--rm",
+            "--name",
+            &name,
+            "--label",
+            &format!("{LABEL}=build"),
+            "--label",
+            &format!("{LABEL_APP}={app}"),
+            "--label",
+            &format!("{LABEL_RELEASE}={}", release.unwrap_or(0)),
+            "--label",
+            &format!("{LABEL_DATA}={}", self.data_dir.display()),
+            "--hostname",
+            "app",
+            "--user",
+            &format!("{uid}:{gid}"),
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,mode=1777",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--network",
+            NETWORK,
+            "--init",
+            "--log-driver",
+            "none",
+            "--memory",
+            "1024m",
+            "--memory-swap",
+            "1024m",
+            "--workdir",
+            "/tmp",
+            "-e",
+            "LANG=C.UTF-8",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "GIT_TERMINAL_PROMPT=0",
+            "-e",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "-e",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "-e",
+            "GIT_ALLOW_PROTOCOL=https:ssh",
+            "-e",
+            "RAST_GIT_URL",
+            "-e",
+            "RAST_GIT_BRANCH",
+            "-e",
+            "RAST_GIT_KEY",
+        ]);
+        let mut mounts = vec![
+            mount(&passwd, Path::new("/etc/passwd"), true),
+            mount(&cache, Path::new("/cache"), false),
+        ];
+        if let Some(dir) = &release_dir {
+            mounts.push(mount(dir, Path::new("/release"), false));
+        }
+        for value in mounts {
+            run.push("--mount".into());
+            run.push(value);
+        }
+        run.push(self.sandbox.image.clone().into());
+        run.extend(args(&["/bin/bash", "-c"]));
+        run.push(
+            if release.is_some() {
+                GIT_FETCH
+            } else {
+                GIT_ASK
+            }
+            .replace("{SSH}", GIT_SSH)
+            .into(),
+        );
+        let mut docker = docker_command(&self.options);
+        docker
+            .args(run)
+            .env("RAST_GIT_URL", &url)
+            .env("RAST_GIT_BRANCH", &branch)
+            .env("RAST_GIT_KEY", key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = docker
+            .spawn()
+            .map_err(|e| unavailable(format!("cannot run Docker: {e}")))?;
+        let waited = tokio::time::timeout(EXEC_TIMEOUT, child.wait_with_output()).await;
+        let _ = std::fs::remove_file(&passwd);
+        let output = match waited {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => return Err(unavailable(format!("cannot run Docker: {e}"))),
+            Err(_) => {
+                let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
+                return Err(Refusal::new(
+                    "timeout",
+                    "Git took longer than 10 minutes and was stopped",
+                ));
+            }
+        };
+        let error = String::from_utf8_lossy(&output.stderr);
+        let error: String = error.trim().chars().take(600).collect();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let commit = stdout
+            .split_whitespace()
+            .next()
+            .filter(|word| crate::studio::git::is_commit(word))
+            .unwrap_or_default();
+        Ok(json!({"success": output.status.success(), "commit": commit, "error": error}))
+    }
+
     async fn list(&self) -> Result<Vec<Listed>, Refusal> {
         let format = format!(
             "{{{{.Label \"{LABEL_APP}\"}}}}\t{{{{.Label \"{LABEL_RELEASE}\"}}}}\t{{{{.State}}}}\t{{{{.Ports}}}}"
@@ -614,6 +812,13 @@ impl WebApps {
                 }
                 Ok(json!({"success": output.success, "output": text}))
             }
+            Request::Git {
+                app,
+                release,
+                url,
+                branch,
+                key,
+            } => self.git(&app, release, &url, &branch, &key).await,
             Request::Logs {
                 app,
                 release,

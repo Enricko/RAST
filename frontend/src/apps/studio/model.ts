@@ -17,6 +17,8 @@ export interface Release {
   createdBy: string;
   createdAt: number;
   finishedAt: number | null;
+  /** The commit it was made from, for apps from Git. */
+  commit: string;
 }
 
 export interface DomainRecord {
@@ -61,6 +63,13 @@ export interface ProjectView {
   beforeLive: string;
   /** Paths kept in /data between deploys, one per line; empty: rast.toml's, else the framework's. */
   persist: string;
+  /** Empty: the app comes from its folder. */
+  gitUrl: string;
+  gitBranch: string;
+  /** The deploy key to add to the repository, for an address over SSH. */
+  gitPublicKey: string;
+  /** How often RAST deploys a new commit by itself; 0: never. */
+  pollMinutes: number;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -161,6 +170,16 @@ export function releaseState(r: Release, isLive: boolean): string {
   if (r.state === "failed") return AT[r.stage] ? `Failed at ${AT[r.stage]}` : "Failed";
   if (isLive) return r.stage === "watch" ? "Live, watched for its first minutes" : "Live";
   return "Earlier";
+}
+
+/** A commit's short name, as Git shows it. */
+export function shortCommit(commit: string): string {
+  return commit.slice(0, 7);
+}
+
+/** Whether an address reaches the repository over SSH, which needs the deploy key. */
+export function overSsh(url: string): boolean {
+  return url.trim() !== "" && !url.trim().startsWith("https://");
 }
 
 /** Whether a release can be made live in place of the one that is. */

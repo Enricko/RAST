@@ -141,6 +141,20 @@ pub enum Request {
         release: u32,
         command: String,
     },
+    /// Fetch a Git branch. With a release, its files go to the release's
+    /// `source` folder and its commit to `source.commit`, and what Git says
+    /// to the build log: `{success, error}`. Without one, only the branch's
+    /// newest commit is asked for: `{success, commit, error}`. The key is
+    /// given to that container alone.
+    Git {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<u32>,
+        url: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        key: String,
+    },
     /// What the release printed last: `{lines}`.
     Logs {
         app: String,
@@ -175,7 +189,7 @@ impl Client {
     pub async fn call(&self, request: &Request) -> Result<Value, Refused> {
         let limit = match request {
             Request::Build { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
-            Request::Exec { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
+            Request::Exec { .. } | Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
             _ => Duration::from_secs(90),
         };
         match tokio::time::timeout(limit, self.exchange(request)).await {

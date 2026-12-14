@@ -173,6 +173,8 @@ impl AppState {
             let state = state.clone();
             tokio::spawn(async move { crate::studio::deploy::recover(&state).await });
         }
+        // Web Apps from Git: new commits of the branch, where asked for.
+        crate::studio::deploy::spawn_poller(&state);
         Ok(state)
     }
 

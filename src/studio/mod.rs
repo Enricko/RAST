@@ -11,6 +11,7 @@
 pub mod containers;
 pub mod deploy;
 pub mod domains;
+pub mod git;
 pub mod package;
 pub mod plan;
 pub mod project_file;
@@ -70,6 +71,16 @@ pub struct SandboxProject {
     pub before_live: String,
     /// Paths kept in `/data` between deploys, one per line.
     pub persist: String,
+    /// Empty: the app comes from its folder.
+    pub git_url: String,
+    pub git_branch: String,
+    /// The deploy key's private half, encrypted.
+    #[serde(skip)]
+    pub git_key: String,
+    /// What the repository's settings take as its deploy key.
+    pub git_public_key: String,
+    /// How often RAST looks for a new commit and deploys it; 0: never.
+    pub poll_minutes: i64,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -94,8 +105,8 @@ pub struct ProjectView {
     pub status: &'static str,
     pub deploy_url: String,
     pub preview_url: String,
-    /// What RAST finds in the folder now; absent for Server folders, which
-    /// are looked at when they are deployed.
+    /// What RAST finds in the folder now; absent for Server folders and
+    /// repositories, which are looked at when they are deployed.
     pub detected: Option<Detected>,
     /// The folder cannot be used any more.
     pub folder_error: Option<String>,
@@ -216,6 +227,11 @@ impl SandboxProject {
             .map(str::to_string)
             .collect()
     }
+
+    /// Whether the app comes from a Git repository, not a folder.
+    pub fn from_git(&self) -> bool {
+        !self.git_url.is_empty()
+    }
 }
 
 fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
@@ -233,6 +249,11 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         health_path: row.get("health_path"),
         before_live: row.get("before_live"),
         persist: row.get("persist"),
+        git_url: row.get("git_url"),
+        git_branch: row.get("git_branch"),
+        git_key: row.get("git_key"),
+        git_public_key: row.get("git_public_key"),
+        poll_minutes: row.get("poll_minutes"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -310,7 +331,13 @@ pub async fn owned_project(
 pub struct CreateProjectInput {
     pub name: String,
     pub slug: Option<String>,
+    #[serde(default)]
     pub folder: String,
+    /// A repository instead of a folder.
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub mode: Option<String>,
     pub build_command: Option<String>,
     pub command: Option<String>,
@@ -350,7 +377,27 @@ pub async fn create_project(
             "a project with slug '{slug}' already exists"
         )));
     }
-    let folder = project_folder(state, user, input.folder.trim()).await?;
+    // From a repository, or from a folder.
+    let (folder, git_url, git_branch, git_key, git_public_key) =
+        match input.git_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => {
+                let url = git::clean_url(url)?;
+                let branch = git::clean_branch(input.git_branch.as_deref().unwrap_or("main"))?;
+                let (private, public) = git::new_key(&format!("rast-{slug}"))?;
+                let private = state
+                    .secrets
+                    .encrypt_str(&private)
+                    .map_err(|_| AppError::internal("cannot keep the deploy key"))?;
+                (String::new(), url, branch, private, public)
+            }
+            _ => (
+                project_folder(state, user, input.folder.trim()).await?,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
     let mode = validate_mode(input.mode.as_deref().unwrap_or("auto"))?;
     let visibility = validate_visibility(input.visibility.as_deref().unwrap_or("public"))?;
     let build_command = clean_command(input.build_command.as_deref().unwrap_or(""))?;
@@ -360,8 +407,8 @@ pub async fn create_project(
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, deployed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, git_key, git_public_key, deployed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&id)
     .bind(user.id)
@@ -373,6 +420,10 @@ pub async fn create_project(
     .bind(&command)
     .bind(&public_dir)
     .bind(visibility)
+    .bind(&git_url)
+    .bind(&git_branch)
+    .bind(&git_key)
+    .bind(&git_public_key)
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -410,6 +461,11 @@ async fn project_folder(state: &AppState, user: &AuthUser, folder: &str) -> AppR
 
 /// A project's folder in Home or a shared folder.
 pub async fn resolve_project_dir(state: &AppState, project: &SandboxProject) -> AppResult<PathBuf> {
+    if project.from_git() {
+        return Err(AppError::bad_request(
+            "this app comes from a Git repository, not a folder",
+        ));
+    }
     let owner = load_owner(&state.db, project.owner_id).await?;
     let resolved = state
         .storage
@@ -493,7 +549,7 @@ async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<AuthUser> {
 
 pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<ProjectView> {
     let on_server = crate::storage::server::server_path(&project.folder).is_some();
-    let (detected, folder_error) = if on_server {
+    let (detected, folder_error) = if on_server || project.from_git() {
         (None, None)
     } else {
         match resolve_project_dir(state, &project).await {

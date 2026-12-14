@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
-import { releaseState, type DomainSetup, type Release, type WebDomain } from "../src/apps/studio/model";
+import { overSsh, releaseState, shortCommit, type DomainSetup, type Release, type WebDomain } from "../src/apps/studio/model";
 
 test("Web Apps formats /app/<slug> URLs and exposes AI control commands", () => {
   assert.equal(fullDeployUrl("https://rast.example.com/", "/app/portfolio/"), "https://rast.example.com/app/portfolio/");
@@ -22,7 +22,7 @@ test("variables survive being shown and saved again", () => {
 });
 
 test("only a kept, finished deployment that is not live can be rolled back to", () => {
-  const release: Release = { number: 3, state: "ready", stage: "live", kind: "", mode: "static", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: 1 };
+  const release: Release = { number: 3, state: "ready", stage: "live", kind: "", mode: "static", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: 1, commit: "" };
   assert.equal(canRollBack(release, 4), true);
   assert.equal(canRollBack(release, 3), false);
   assert.equal(canRollBack({ ...release, files: false }, 4), false);
@@ -30,7 +30,7 @@ test("only a kept, finished deployment that is not live can be rolled back to", 
 });
 
 test("a deployment says where it is, and where it stopped", () => {
-  const release: Release = { number: 5, state: "building", stage: "test", kind: "", mode: "server", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: null };
+  const release: Release = { number: 5, state: "building", stage: "test", kind: "", mode: "server", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: null, commit: "" };
   assert.equal(releaseState(release, false), "Running the tests…");
   assert.equal(releaseState({ ...release, state: "failed" }, false), "Failed at the tests");
   assert.equal(releaseState({ ...release, state: "failed", stage: "before" }, false), "Failed at the command before it goes live");
@@ -65,4 +65,12 @@ test("the steps follow from where the domain's DNS is", () => {
   const address: DomainSetup = { ...setup, target: { kind: "address", value: "203.0.113.9" } };
   assert.match(domainSteps({ ...domain, record: { kind: "A", name: "shop", value: "203.0.113.9" } }, address)[0]!, /ns1\.registrar\.example/);
   assert.deepEqual(domainSteps({ ...domain, state: "live" }, setup), []);
+});
+
+test("an app from Git shows its commit and whether it needs the deploy key", () => {
+  assert.equal(shortCommit("0123456789abcdef0123456789abcdef01234567"), "0123456");
+  assert.equal(overSsh("git@github.com:you/app.git"), true);
+  assert.equal(overSsh("ssh://git@git.example.test/you/app.git"), true);
+  assert.equal(overSsh("https://github.com/you/app.git"), false);
+  assert.equal(overSsh(""), false);
 });

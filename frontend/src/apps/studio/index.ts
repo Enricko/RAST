@@ -16,7 +16,9 @@ import {
   formatEnv,
   fullDeployUrl,
   parseEnv,
+  overSsh,
   releaseState,
+  shortCommit,
   STATUS_LABEL,
   STUDIO_COMMANDS,
   type DomainSetup,
@@ -150,7 +152,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const ok = await confirmDialog({
       within: ctx.root,
       title: `Delete ${p.name}?`,
-      message: `This stops the app, unpublishes /app/${p.slug} and deletes its deployments, its variables and what it saved in its data folder (/data). Your project in ${p.folder} stays as it is.`,
+      message: `This stops the app, unpublishes /app/${p.slug} and deletes its deployments, its variables and what it saved in its data folder (/data). ${p.gitUrl ? "The repository" : `Your project in ${p.folder}`} stays as it is.`,
       confirmLabel: "Delete",
       danger: true,
     });
@@ -403,7 +405,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           "div",
           { class: "st-row-text" },
           h("strong", {}, `#${r.number} · ${state}`),
-          h("span", { class: "small muted" }, [relativeTime(r.createdAt), r.createdBy, r.kind, seconds ? `${seconds} s` : ""].filter(Boolean).join(" · ")),
+          h("span", { class: "small muted" }, [relativeTime(r.createdAt), r.createdBy, r.commit ? shortCommit(r.commit) : "", r.kind, seconds ? `${seconds} s` : ""].filter(Boolean).join(" · ")),
           r.error ? h("span", { class: "small st-error" }, r.error) : null,
         ),
       );
@@ -695,6 +697,48 @@ export function mountStudio(ctx: AppContext): AppInstance {
     beforeLive.value = p.beforeLive;
     const persist = h("textarea", { class: "input", rows: 3, spellcheck: false, placeholder: "e.g. storage\ndatabase/database.sqlite" }) as HTMLTextAreaElement;
     persist.value = p.persist;
+    const fromGit = p.gitUrl !== "";
+    const gitUrl = text(p.gitUrl, "git@github.com:you/app.git");
+    const gitBranch = text(p.gitBranch, "main");
+    const poll = h("input", { class: "input", type: "number", min: "0", max: "1440", value: String(p.pollMinutes) }) as HTMLInputElement;
+    const sourceSection = (): HTMLElement[] => {
+      if (!fromGit) return [];
+      const key = h("textarea", { class: "input", rows: 2, readOnly: true, spellcheck: false }) as HTMLTextAreaElement;
+      key.value = p.gitPublicKey;
+      const copy = h("button", { class: "btn btn-sm", type: "button" }, "Copy key") as HTMLButtonElement;
+      copy.addEventListener("click", () => {
+        void copyText(p.gitPublicKey).then((ok) => ok && ctx.toast.success("Copied the deploy key."));
+      });
+      const renew = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "New key") as HTMLButtonElement;
+      renew.addEventListener("click", () =>
+        act(renew, async () => {
+          const ok = await confirmDialog({
+            within: ctx.root,
+            title: "Make a new deploy key?",
+            message: "The key the repository has now stops working here. Add the new one to the repository before the next deploy.",
+            confirmLabel: "Make a new key",
+          });
+          if (!ok) return;
+          const res = await ctx.api.post<{ project: ProjectView }>(`${path(p.id)}/deploy-key`, {});
+          replaceProject(res.project);
+          render();
+        }),
+      );
+      return [
+        h("h4", {}, "Source"),
+        field("Repository", gitUrl, "https://… for a public repository, or git@host:owner/app.git for a private one."),
+        field("Branch", gitBranch),
+        h(
+          "label",
+          { class: "st-field" },
+          h("span", {}, "Deploy key"),
+          key,
+          h("span", { class: "small muted" }, overSsh(p.gitUrl) ? "Add it to the repository as a read-only deploy key (GitHub: Settings → Deploy keys)." : "Only needed when the address starts with git@ or ssh://."),
+          h("div", { class: "row" }, copy, renew),
+        ),
+        field("Deploy new commits by themselves", poll, "RAST looks at the branch every this many minutes and deploys a new commit, through the same checks. 0: only when you deploy."),
+      ];
+    };
     const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
     save.addEventListener("click", () =>
       act(save, async () => {
@@ -710,6 +754,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           healthPath: health.value.trim(),
           beforeLive: beforeLive.value.trim(),
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+          ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim(), pollMinutes: Number(poll.value) || 0 } : {}),
         });
         dirty = false;
         replaceProject(res.project);
@@ -725,6 +770,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
         field("Name", name),
         field("Address", slug, `${window.location.origin}/app/…`),
         field("Who can open it", visibility),
+        ...sourceSection(),
         h("h4", {}, "Build and run"),
         h("p", { class: "muted" }, `${found ? `RAST found: ${found.kind}. ` : ""}Empty fields use what RAST finds in the folder. Changes here hold from the next deploy.`),
         field("Type", mode),
@@ -763,17 +809,38 @@ export function mountStudio(ctx: AppContext): AppInstance {
     folder.addEventListener("change", suggestName);
     if (initialFolder) suggestName();
     const visibility = choice("public", VISIBILITY);
+    const source = choice("folder", [
+      ["folder", "A folder on this server"],
+      ["git", "A Git repository"],
+    ]);
+    const repo = text("", "https://github.com/you/app.git");
+    const branch = text("main", "main");
+    repo.addEventListener("change", () => {
+      if (!name.value.trim()) name.value = (repo.value.trim().replace(/\.git$/, "").split(/[/:]/).pop() ?? "").replace(/[-_]+/g, " ").trim();
+    });
+    const folderRow = field("Project folder", h("div", { class: "row" }, folder, browse), "In Home, a shared folder or the server.");
+    const gitRows = h("div", { class: "st-form" }, field("Repository", repo, "https://… for a public one; git@host:owner/app.git for a private one, with the deploy key RAST shows after this."), field("Branch", branch));
+    const showSource = (): void => {
+      const git = source.value === "git";
+      folderRow.hidden = git;
+      gitRows.hidden = !git;
+    };
+    source.addEventListener("change", showSource);
+    showSource();
     const create = async (close: () => void, thenDeploy: boolean): Promise<void> => {
       try {
+        const git = source.value === "git";
         const res = await ctx.api.post<{ project: ProjectView }>("/api/studio/projects", {
           name: name.value.trim(),
-          folder: folder.value.trim(),
+          ...(git ? { gitUrl: repo.value.trim(), gitBranch: branch.value.trim() } : { folder: folder.value.trim() }),
           visibility: visibility.value,
         });
         replaceProject(res.project);
         close();
-        select(res.project.id, thenDeploy ? "preview" : "settings");
-        if (thenDeploy) await deploy(res.project.id);
+        // A private repository needs its deploy key first.
+        const deployNow = thenDeploy && !(git && overSsh(res.project.gitUrl));
+        select(res.project.id, deployNow ? "preview" : "settings");
+        if (deployNow) await deploy(res.project.id);
       } catch (err) {
         ctx.toast.error(errorMessage(err));
       }
@@ -781,7 +848,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
     modal({
       within: ctx.root,
       title: "Add a web app",
-      body: h("div", { class: "st-form" }, field("Project folder", h("div", { class: "row" }, folder, browse), "In Home, a shared folder or the server."), field("Name", name), field("Who can open it", visibility)),
+      body: h("div", { class: "st-form" }, field("From", source), folderRow, gitRows, field("Name", name), field("Who can open it", visibility)),
       actions: [
         { label: "Cancel", variant: "ghost", onClick: (close) => close() },
         { label: "Add and set up", variant: "ghost", keepOpen: true, onClick: (close) => create(close, false) },
