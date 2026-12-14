@@ -2,7 +2,7 @@
 // tools, Server, Installed, Updates and search results). Unit-tested in
 // tests/app-center-store.test.ts.
 
-import { filterApps, isAppPackage, onAppTiles, sortForTiles } from "./format";
+import { filterApps, hostUpdate, isAppPackage, onAppTiles, sortForTiles } from "./format";
 import type { AppPackage, PackageView, ServerComponent } from "./types";
 
 /** The pages in the sidebar. */
@@ -164,9 +164,9 @@ export function sectionsEmpty(s: StoreSections, withBuiltIn = true): boolean {
   );
 }
 
-/** Packages with a verified update that can be installed now. */
+/** Packages with a verified update that can be installed now, the server's own copy of a service included. */
 export function readyUpdates(packages: PackageView[]): PackageView[] {
-  return sortByName(packages.filter((p) => p.updates.length > 0));
+  return sortByName(packages.filter((p) => p.updates.length > 0 || hostUpdate(p)));
 }
 
 /**

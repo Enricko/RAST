@@ -184,10 +184,15 @@ these pages:
   firewall.
 - **Installed**: everything on this server, with its version and size. What
   the server has from elsewhere (apt, for one) shows as **System**: Python or
-  PHP, and a MySQL or MariaDB it runs by itself. The MySQL app is separate
-  from that one: it gives each account a server of its own.
+  PHP, and the MySQL or MariaDB it runs.
 - **Updates**: updates ready to install (**Update all** installs them
   together), and newer releases the catalog has not checked yet.
+
+**MySQL** is there twice on its page. **For the whole server** is the one every
+account, website and service uses: an administrator installs it, or updates it
+to the newest version, with one click, and RAST saves every database first.
+**For each account** is the MySQL app, which gives an account a server of its
+own to try things in. See [MySQL and phpMyAdmin](MYSQL.md).
 
 Click a card for its page: **Install**, **Update**, other versions (**Make
 default**, **Remove**) and details. Every package comes from a signed

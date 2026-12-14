@@ -39,7 +39,7 @@ jobs:
             sh -n "$f"
             dash -n "$f"
           done
-          for f in scripts/*.sh; do
+          for f in scripts/*.sh src/packages/host_service.sh; do
             bash -n "$f"
           done
 
@@ -47,7 +47,7 @@ jobs:
         run: shellcheck -s sh -x installer/install.sh installer/uninstall.sh src/packages/docker_engine.sh
 
       - name: ShellCheck (maintenance scripts, bash)
-        run: shellcheck -s bash -x scripts/*.sh
+        run: shellcheck -s bash -x scripts/*.sh src/packages/host_service.sh
 
       - name: Installer help and safe-path smoke tests
         run: |

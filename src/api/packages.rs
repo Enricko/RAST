@@ -19,6 +19,7 @@ use crate::{
     access,
     auth::AuthUser,
     error::{AppError, AppResult},
+    packages::host_update::{self, Action},
     state::AppState,
 };
 
@@ -69,6 +70,8 @@ pub fn routes() -> Router<AppState> {
             "/api/packages/components/{id}/install",
             post(install_component),
         )
+        .route("/api/packages/services/{id}/install", post(install_service))
+        .route("/api/packages/services/{id}/update", post(update_service))
         .route("/api/packages/apps/{id}", delete(uninstall_app))
         .route("/api/packages/{id}", get(package).delete(uninstall))
         .route("/api/packages/{id}/install", post(install))
@@ -106,6 +109,37 @@ pub async fn install_component(
     } else {
         crate::packages::components::install(&state, &user, &id).await?
     };
+    Ok(Json(json!({ "jobId": job_id })))
+}
+
+/// POST /api/packages/services/{id}/install — put the service an app is for
+/// (the `mysql` package's) on the whole server with apt (administrators; see
+/// [`crate::packages::host_update`]) → `{jobId}`.
+pub async fn install_service(
+    State(state): State<AppState>,
+    PackageManager(user): PackageManager,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    host_copy(&state, &user, &id, Action::Install).await
+}
+
+/// POST /api/packages/services/{id}/update — save every database of the
+/// server's own MySQL, then update it with apt (administrators) → `{jobId}`.
+pub async fn update_service(
+    State(state): State<AppState>,
+    PackageManager(user): PackageManager,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    host_copy(&state, &user, &id, Action::Update).await
+}
+
+async fn host_copy(
+    state: &AppState,
+    user: &AuthUser,
+    id: &str,
+    action: Action,
+) -> AppResult<Json<Value>> {
+    let job_id = host_update::start(state, user, id, action).await?;
     Ok(Json(json!({ "jobId": job_id })))
 }
 
@@ -269,11 +303,13 @@ pub async fn package(
     ))
 }
 
-/// POST /api/packages/check — fetch and verify the catalog now.
+/// POST /api/packages/check — fetch and verify the catalog now, and let apt
+/// look for a new version of the server's own services.
 pub async fn check(
     State(state): State<AppState>,
     PackageManager(user): PackageManager,
 ) -> AppResult<Json<Value>> {
+    host_update::refresh_sources(&state, &user);
     let status = state.packages.check_now(Some(&user)).await?;
     Ok(Json(json!({ "catalog": status })))
 }

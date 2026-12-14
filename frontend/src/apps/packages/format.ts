@@ -1,12 +1,12 @@
 // Pure helpers for the App Center (unit-tested in tests/packages.test.ts).
 
-import type { AppPackage, HostService, JobHistory, PackageView, SystemInstall, SystemLinks, VersionChoice } from "./types";
+import type { AppPackage, HostOffer, HostService, JobHistory, PackageView, SystemInstall, SystemLinks, VersionChoice } from "./types";
 
 export type PackageFilter = "all" | "installed" | "updates";
 
 /** Tile order: updates first, then installed, then the rest; by name within each. */
 export function sortForTiles(packages: PackageView[]): PackageView[] {
-  const rank = (p: PackageView) => (p.updates.length > 0 ? 0 : p.installed.length > 0 || p.system ? 1 : 2);
+  const rank = (p: PackageView) => (p.updates.length > 0 || hostUpdate(p) ? 0 : p.installed.length > 0 || p.system || p.hostService ? 1 : 2);
   return [...packages].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
 
@@ -76,8 +76,8 @@ export function appTileLine(app: AppPackage, pkg?: PackageView): string {
 export function filterPackages(packages: PackageView[], view: PackageFilter, query = ""): PackageView[] {
   const q = query.trim().toLowerCase();
   return packages.filter((p) => {
-    if (view === "installed" && p.installed.length === 0 && !p.system) return false;
-    if (view === "updates" && p.updateState === "none") return false;
+    if (view === "installed" && p.installed.length === 0 && !p.system && !p.hostService) return false;
+    if (view === "updates" && p.updateState === "none" && !hostUpdate(p)) return false;
     if (!q) return true;
     return [p.name, p.id, p.description, p.publisher.name, p.sourceRepo ?? ""].some((v) => v.toLowerCase().includes(q));
   });
@@ -94,6 +94,8 @@ export interface TileState {
   version?: string;
   /** Whether the installed version becomes the default (terminal command). */
   makeDefault?: boolean;
+  /** It is about the server's own copy (its MySQL), which apt installs and updates. */
+  server?: boolean;
 }
 
 /** The version a tile shows as installed: the default, else the first, else the system's. */
@@ -112,13 +114,25 @@ export function systemVersionLabel(s: { version?: string | null }): string {
   return `${s.version ?? "Unknown version"} · System`;
 }
 
+/** The newer version apt has for the server's own copy, if App Center can install it. */
+export function hostUpdate(p: Pick<PackageView, "hostService">): { from: string; to: string } | null {
+  const own = p.hostService;
+  if (!own?.update || own.source !== "apt") return null;
+  return { from: own.version ?? "?", to: own.update };
+}
+
 export function tileState(p: PackageView): TileState {
+  // The server's own copy comes first: every account and root use it.
+  const server = hostUpdate(p);
+  if (server) return { action: "update", subtitle: `${server.from} → ${server.to}`, version: server.to, server: true };
   const update = p.updates[0];
   if (update) {
     return { action: "update", subtitle: `${update.from} → ${update.to}`, version: update.to, makeDefault: update.replacesDefault };
   }
   const installed = installedLabel(p);
   if (installed) return { action: "installed", subtitle: installed };
+  if (p.hostService) return { action: "installed", subtitle: systemVersionLabel(p.hostService), server: true };
+  if (p.hostOffer) return { action: "install", subtitle: p.hostOffer.version, version: p.hostOffer.version, server: true };
   const next = p.official ? suggestedVersion(p) : null;
   if (next) return { action: "install", subtitle: next.version, version: next.version, makeDefault: true };
   if (p.unavailableReason) return { action: "unavailable", subtitle: "Not available" };
@@ -127,13 +141,18 @@ export function tileState(p: PackageView): TileState {
 
 /** The coloured status line under a package's name on its page (text, not only colour). */
 export function statusLine(p: PackageView): { kind: "update" | "installed" | "available" | "unavailable"; text: string } {
+  const server = hostUpdate(p);
+  if (server) return { kind: "update", text: `Update available: ${server.from} → ${server.to}` };
   const update = p.updates[0];
   if (update) return { kind: "update", text: `Update available: ${update.from}${update.fromSystem ? " (system)" : ""} → ${update.to}` };
   if (p.installed.length > 0 || p.system) {
     const where = p.installed.length === 0 ? " (system)" : "";
     return { kind: "installed", text: p.latest ? `Installed${where} · ${upToDateText(p).replace(/^Up/, "up")}` : `Installed${where}` };
   }
-  if (p.hostService) return { kind: "available", text: `App not installed · ${hostServiceText(p.hostService)}` };
+  if (p.hostService) {
+    const s = p.hostService;
+    return { kind: "installed", text: `Installed for the whole server${s.source === "apt" ? " · up to date" : ""}${s.running ? "" : " · stopped"}` };
+  }
   if (p.official && suggestedVersion(p)) return { kind: "available", text: "Not installed" };
   return { kind: "unavailable", text: p.unavailableReason ? "Not available for this server" : "Not installed" };
 }
@@ -237,9 +256,9 @@ export function systemSourceLabel(s: Pick<SystemInstall, "source" | "sourcePacka
   return s.displaced ? "manual install · moved aside" : "manual install";
 }
 
-/** "this server runs MySQL 8.4.13.1", or "has" while it is stopped. */
+/** "This server runs MySQL 8.4.13.1", or "has" while it is stopped. */
 export function hostServiceText(s: Pick<HostService, "name" | "version" | "running">): string {
-  return `this server ${s.running ? "runs" : "has"} ${hostServiceName(s)}`;
+  return `This server ${s.running ? "runs" : "has"} ${hostServiceName(s)}`;
 }
 
 /** "MySQL 8.4.13.1". */
@@ -256,27 +275,60 @@ export function hostServiceDetails(s: Pick<HostService, "source" | "sourcePackag
   return parts.join(" · ");
 }
 
+/**
+ * What the dialog says before the server's own copy is updated: what RAST
+ * does first, that it is away for a while, and the way back.
+ */
+export function hostUpdateText(s: Pick<HostService, "name" | "version" | "update">): string {
+  return (
+    `RAST first saves every database of this server in a backup file, then installs ${s.name} ${s.update ?? ""} from the server's package sources. ` +
+    `Your databases, accounts and settings stay. ${s.name} stops for a few minutes meanwhile, so websites and apps that use it wait for it; on a busy disk it takes longer. ` +
+    `${s.name} cannot go back to an older version: for that, restore the backup.`
+  );
+}
+
+/** What the dialog says before the server gets a copy of its own. */
+export function hostInstallText(o: Pick<HostOffer, "name" | "version" | "package">): string {
+  return (
+    `One ${o.name} for the whole server: every account, website and service can use it, and root, with the command ${o.name.toLowerCase()}. ` +
+    `RAST installs ${o.package} ${o.version} from the server's package sources and starts it with the server. It listens on this server only, on port 3306.`
+  );
+}
+
 /** Packages that work with another package's service: phpMyAdmin with MySQL. */
 const WORKS_WITH: Record<string, string> = { phpmyadmin: "mysql" };
 
 /**
- * What a page says about the server's own copy of its service, so nobody
- * looks for that one's data in the app: on the service's app and on apps that
- * work with it. `null` without such a service.
+ * What the page of an app says about the server's own copy of the service it
+ * works with, so nobody looks for that one's data in the app. `null` without
+ * such a service.
  */
-export function hostServiceNote(
-  p: Pick<PackageView, "id" | "name" | "installed" | "hostService">,
-  packages: Array<Pick<PackageView, "id" | "name" | "hostService">>,
-): string | null {
-  const own = p.hostService;
-  if (own) {
-    return p.installed.length > 0
-      ? `This server also ${own.running ? "runs" : "has"} its own ${hostServiceName(own)}, with databases separate from the app's.`
-      : `The app gives each account a ${p.name} server of its own, with its own databases, beside the server's.`;
-  }
+export function worksWithNote(p: Pick<PackageView, "id">, packages: Array<Pick<PackageView, "id" | "name" | "hostService">>): string | null {
   const service = packages.find((other) => other.id === WORKS_WITH[p.id]);
   if (!service?.hostService) return null;
   return `Opens the databases of the ${service.name} app. This server's own ${hostServiceName(service.hostService)} is separate from it.`;
+}
+
+/**
+ * The version people read about when the server's package sources do not have
+ * it yet: the catalog is checked against the maker's releases every hour.
+ */
+export function hostComing(p: Pick<PackageView, "hostService" | "latest">): string | null {
+  const own = p.hostService;
+  const newest = p.latest?.version;
+  if (!own?.version || own.update || own.source !== "apt" || !newest) return null;
+  return compareVersions(newest, own.version) > 0 ? newest : null;
+}
+
+/** Compares dotted versions by their numbers: "8.4.14" is newer than "8.4.13.1". */
+export function compareVersions(a: string, b: string): number {
+  const numbers = (v: string) => v.split(/[^0-9]+/).filter(Boolean).map(Number);
+  const [left, right] = [numbers(a), numbers(b)];
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
 }
 
 /** The version a fresh install would pick: newest compatible, not installed, stable. */

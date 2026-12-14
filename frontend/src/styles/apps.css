@@ -2639,6 +2639,54 @@ button.pkg-pill {
   color: var(--text-faint);
 }
 
+/* The server's own copy of a service, and the app for each account. */
+
+.pkg-section-note {
+  max-width: 78ch;
+  margin: 0 0 10px;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+
+.pkg-vlist + .pkg-section-note,
+.pkg-vlist + .pkg-host-result,
+.pkg-vlist + .pkg-section-actions,
+.pkg-section-note + .pkg-host-result {
+  margin-top: 10px;
+}
+
+.pkg-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pkg-host-result {
+  display: flex;
+  gap: 8px;
+  max-width: 92ch;
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.pkg-host-result .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--ok-strong);
+}
+
+.pkg-host-result.is-error {
+  color: var(--text);
+}
+
+.pkg-host-result.is-error .icon {
+  color: var(--danger-strong);
+}
+
 /* Folded sections: paths and verification, consumers, activity. */
 
 .pkg-more {

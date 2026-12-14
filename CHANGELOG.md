@@ -11,19 +11,22 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
-- App Center finds the MySQL or MariaDB a server already runs by itself (from
-  apt, for one) and shows it as **System** on the MySQL tile and page, under
-  **Installed** and under **Server**: its version, where it comes from, its
-  port, whether it runs and whether an update waits. It is not the MySQL app,
-  which gives each account a server of its own; the pages of MySQL and
-  phpMyAdmin say so. RAST only looks: it opens no connection to that server
-  and never changes it ([docs/MYSQL.md](docs/MYSQL.md)).
+- MySQL in App Center works like PHP: **Install** and **Update** are about the
+  one MySQL of the whole server, for every account, website and service, root
+  included. App Center finds the MySQL or MariaDB a server already runs and
+  shows its version, port, whether it runs and the newer version apt has.
+  **Update** first saves every database in `/var/backups/rast-mysql/`, lets
+  the new version check the server's settings, then updates it with apt and
+  checks that every database is there. The MySQL app, which gives an account a
+  server of its own, has its own part on the page
+  ([docs/MYSQL.md](docs/MYSQL.md#the-servers-own-mysql)).
 
 ### Changed
 
 - What apt installs, updates or removes shows in App Center within a minute
   (a runtime the server updated by itself, for one), instead of at the next
-  catalog check.
+  catalog check. App Center's **Check for updates** also lets apt look.
+- What App Center installed or updated shows as one notification.
 
 ### Planned
 
