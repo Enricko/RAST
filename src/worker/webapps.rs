@@ -33,9 +33,12 @@ use super::{
 use crate::{
     config::Config,
     resources::{Host, Limits},
-    studio::containers::{
-        app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
-        APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
+    studio::{
+        containers::{
+            app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
+            APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
+        },
+        plan::{DOCKERFILE, LANGUAGE_IMAGES},
     },
     terminal::helper::Refusal,
 };
@@ -159,6 +162,51 @@ fn mount(source: &Path, target: &Path, readonly: bool) -> OsString {
     value
 }
 
+/// What a container runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flavor {
+    /// The Terminal sandbox's image, with App Center's runtimes.
+    Shell,
+    /// A language's official image ([`LANGUAGE_IMAGES`]), with its own
+    /// tools on its own `PATH`.
+    Language,
+    /// The image the release's Dockerfile made: its own folder, its own
+    /// command when it has no other, and the port its app answers on.
+    Built { port: u16 },
+}
+
+impl Flavor {
+    fn port(self) -> u16 {
+        match self {
+            Flavor::Built { port } => port,
+            _ => APP_PORT,
+        }
+    }
+}
+
+/// The name of the image a release's Dockerfile made.
+fn image_tag(app: &str, release: u32) -> String {
+    format!("rast-web-{app}:{release}")
+}
+
+/// The one TCP port an image says it answers on, from
+/// `docker image inspect --format '{{json .Config.ExposedPorts}}'`;
+/// with none, or more than one, the app answers on `$PORT`.
+fn exposed_port(text: &str) -> u16 {
+    let Ok(Value::Object(ports)) = serde_json::from_str::<Value>(text.trim()) else {
+        return APP_PORT;
+    };
+    let tcp: Vec<u16> = ports
+        .keys()
+        .filter_map(|key| key.strip_suffix("/tcp")?.parse().ok())
+        .filter(|port| *port != 0)
+        .collect();
+    match tcp.as_slice() {
+        [one] => *one,
+        _ => APP_PORT,
+    }
+}
+
 struct Spec<'a> {
     name: &'a str,
     data_dir: &'a Path,
@@ -171,6 +219,7 @@ struct Spec<'a> {
     env: Vec<&'a str>,
     limits: Limits,
     image: &'a str,
+    flavor: Flavor,
     command: &'a str,
     build: bool,
     /// A build that runs the tests: its output goes after the build's.
@@ -219,6 +268,8 @@ pub const TESTS_HEADER: &str = "== RAST: tests ==";
 /// `docker run …` for a release or its build.
 fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     let folders = spec.folders;
+    let built = matches!(spec.flavor, Flavor::Built { .. });
+    let port = spec.flavor.port();
     let mut run = args(&[
         "run",
         "--name",
@@ -235,7 +286,6 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
         "app",
         "--user",
         &format!("{}:{}", folders.uid, folders.gid),
-        "--read-only",
         "--tmpfs",
         "/tmp:rw,exec,nosuid,nodev,mode=1777",
         "--cap-drop",
@@ -247,17 +297,20 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
         "--init",
         "--restart",
         "no",
-        "--workdir",
-        APP_MOUNT,
         "-e",
         "LANG=C.UTF-8",
         "-e",
-        &format!("PORT={APP_PORT}"),
+        &format!("PORT={port}"),
         "-e",
         "HOST=0.0.0.0",
         "-e",
         &format!("DATA_DIR={DATA_MOUNT}"),
     ]);
+    // An image of its own keeps its own folder, and may write in it: its
+    // files are not the release's, which stay out of it.
+    if !built {
+        run.extend(args(&["--read-only", "--workdir", APP_MOUNT]));
+    }
     if spec.build {
         run.extend(args(&[
             "--rm",
@@ -280,7 +333,7 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
             "--log-opt",
             "max-file=2",
             "--publish",
-            &format!("127.0.0.1::{APP_PORT}"),
+            &format!("127.0.0.1::{port}"),
             "-e",
             &format!("HOME={DATA_MOUNT}"),
         ]));
@@ -298,41 +351,56 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     for name in &spec.env {
         run.extend(args(&["-e", name]));
     }
-    let mut mounts = vec![mount(&folders.app, Path::new(APP_MOUNT), false)];
+    let mut mounts = Vec::new();
+    if !built {
+        mounts.push(mount(&folders.app, Path::new(APP_MOUNT), false));
+    }
     if spec.build {
         mounts.push(mount(&folders.cache, Path::new("/cache"), false));
         mounts.push(mount(&folders.release, Path::new("/release"), false));
     } else {
         mounts.push(mount(&folders.data, Path::new(DATA_MOUNT), false));
     }
-    let mut path = OsString::from("PATH=");
-    if let Some((bin, runtimes)) = spec.runtimes {
-        mounts.push(mount(bin, bin, true));
-        mounts.push(mount(runtimes, runtimes, true));
-        if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
-            path.push(bin);
-            path.push(":");
+    // Another image keeps its own PATH, where its tools are.
+    if spec.flavor == Flavor::Shell {
+        let mut path = OsString::from("PATH=");
+        if let Some((bin, runtimes)) = spec.runtimes {
+            mounts.push(mount(bin, bin, true));
+            mounts.push(mount(runtimes, runtimes, true));
+            if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
+                path.push(bin);
+                path.push(":");
+            }
         }
+        path.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        run.push("-e".into());
+        run.push(path);
     }
-    path.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-    run.push("-e".into());
-    run.push(path);
     for value in mounts {
         run.push("--mount".into());
         run.push(value);
     }
     run.push(spec.image.into());
-    run.extend(args(&["/bin/bash", "-c"]));
+    // The image's own command, when the project names none.
+    if built && !spec.build && spec.command.trim().is_empty() {
+        return run;
+    }
+    run.extend(args(&[if built { "/bin/sh" } else { "/bin/bash" }, "-c"]));
+    let tools = if spec.flavor == Flavor::Shell {
+        BUILD_TOOLS
+    } else {
+        ""
+    };
     run.push(if spec.build && spec.tests {
         format!(
-            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{TESTS_HEADER}'\nset -e\n{BUILD_TOOLS}{}",
+            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{TESTS_HEADER}'\nset -e\n{tools}{}",
             spec.command
         )
         .into()
     } else if spec.build {
         // Its output goes where RAST reads it while it runs.
         format!(
-            "exec >/release/build.log 2>&1\nset -e\n{BUILD_TOOLS}{}",
+            "exec >/release/build.log 2>&1\nset -e\n{tools}{}",
             spec.command
         )
         .into()
@@ -342,11 +410,12 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     run
 }
 
-/// `127.0.0.1:49153->8080/tcp` → 49153.
+/// `127.0.0.1:49153->8080/tcp` → 49153: an app publishes one port, on
+/// this server's loopback address only.
 fn published_port(text: &str) -> Option<u16> {
     text.split(',').find_map(|part| {
         let (from, to) = part.trim().split_once("->")?;
-        (to == format!("{APP_PORT}/tcp"))
+        to.ends_with("/tcp")
             .then(|| from.strip_prefix("127.0.0.1:")?.parse().ok())
             .flatten()
     })
@@ -396,6 +465,180 @@ impl WebApps {
         ))
     }
 
+    /// What a release runs in: the image's name and how it is run.
+    async fn flavor(
+        &self,
+        app: &str,
+        release: u32,
+        image: &str,
+    ) -> Result<(String, Flavor), Refusal> {
+        if image.is_empty() {
+            self.image_ready().await?;
+            return Ok((self.sandbox.image.clone(), Flavor::Shell));
+        }
+        if LANGUAGE_IMAGES.contains(&image) {
+            self.pull(image).await?;
+            return Ok((image.to_string(), Flavor::Language));
+        }
+        if image != DOCKERFILE {
+            return Err(Refusal::new("invalid", "not an image Web Apps runs"));
+        }
+        let tag = image_tag(app, release);
+        let seen = self
+            .sandbox
+            .docker(
+                args(&[
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .Config.ExposedPorts}}",
+                    &tag,
+                ]),
+                QUICK,
+            )
+            .await
+            .map_err(unavailable)?;
+        if !seen.success {
+            return Err(unavailable(
+                "the release's image is gone; deploy again to make it",
+            ));
+        }
+        let port = exposed_port(&seen.stdout);
+        Ok((tag, Flavor::Built { port }))
+    }
+
+    /// Fetch a language's official image the first time it is needed.
+    async fn pull(&self, image: &str) -> Result<(), Refusal> {
+        let seen = self
+            .sandbox
+            .docker(
+                args(&["image", "inspect", "--format", "{{.Id}}", image]),
+                QUICK,
+            )
+            .await;
+        if seen.is_ok_and(|output| output.success) {
+            return Ok(());
+        }
+        let pulled = self
+            .sandbox
+            .docker(args(&["pull", "--quiet", image]), BUILD_TIMEOUT)
+            .await
+            .map_err(unavailable)?;
+        if pulled.success {
+            Ok(())
+        } else {
+            Err(unavailable(format!(
+                "could not fetch {image}: {}",
+                stderr_summary(&pulled)
+            )))
+        }
+    }
+
+    /// Make the release's image from its Dockerfile ([`Request::Image`]).
+    async fn build_image(&self, app: &str, release: u32) -> Result<Value, Refusal> {
+        let folders = folders(&self.data_dir, app, release)?;
+        let dockerfile = folders.app.join("Dockerfile");
+        match std::fs::symlink_metadata(&dockerfile) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Err(Refusal::new("invalid", "the release has no Dockerfile")),
+        }
+        // A new log, never a link someone left in its place; the release's
+        // owner writes the tests' output after Docker's.
+        let log_path = folders.release.join("build.log");
+        let _ = std::fs::remove_file(&log_path);
+        let log = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o664)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&log_path)
+                .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?
+        };
+        let _ = std::os::unix::fs::fchown(&log, Some(folders.uid), Some(folders.gid));
+        let out = log
+            .try_clone()
+            .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?;
+        let tag = image_tag(app, release);
+        let mut build = args(&[
+            "build",
+            "--progress=plain",
+            "--tag",
+            &tag,
+            "--label",
+            &format!("{LABEL_APP}={app}"),
+            "--label",
+            &format!("{LABEL_RELEASE}={release}"),
+            "--label",
+            &format!("{LABEL_DATA}={}", self.data_dir.display()),
+            "--file",
+        ]);
+        build.push(dockerfile.into());
+        build.push(folders.app.clone().into());
+        let mut docker = docker_command(&self.options);
+        docker
+            .args(build)
+            .env("DOCKER_BUILDKIT", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(log));
+        let child = docker
+            .spawn()
+            .map_err(|e| unavailable(format!("cannot run Docker: {e}")))?;
+        match tokio::time::timeout(BUILD_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) => Ok(json!({
+                "success": output.status.success(),
+                "error": if output.status.success() { "" } else { "the Dockerfile did not build" },
+            })),
+            Ok(Err(e)) => Err(unavailable(format!("cannot run Docker: {e}"))),
+            Err(_) => Err(Refusal::new(
+                "timeout",
+                format!(
+                    "it took longer than {} minutes and was stopped",
+                    BUILD_TIMEOUT.as_secs().div_ceil(60)
+                ),
+            )),
+        }
+    }
+
+    /// Remove the images a release's Dockerfile made, or all of the app's.
+    async fn drop_images(&self, app: &str, release: Option<u32>) -> Result<Value, Refusal> {
+        if !valid_app(app) {
+            return Err(Refusal::new("invalid", "not a web app"));
+        }
+        let mut list = args(&[
+            "image",
+            "ls",
+            "--quiet",
+            "--no-trunc",
+            "--filter",
+            &format!("label={LABEL_APP}={app}"),
+            "--filter",
+            &format!("label={LABEL_DATA}={}", self.data_dir.display()),
+        ]);
+        if let Some(number) = release {
+            list.extend(args(&[
+                "--filter",
+                &format!("label={LABEL_RELEASE}={number}"),
+            ]));
+        }
+        let found = self
+            .sandbox
+            .docker(list, QUICK)
+            .await
+            .map_err(unavailable)?;
+        let mut ids: Vec<&str> = found.stdout.split_whitespace().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if found.success && !ids.is_empty() {
+            let mut remove = args(&["image", "rm", "--force"]);
+            remove.extend(ids.iter().map(OsString::from));
+            let _ = self.sandbox.docker(remove, QUICK).await;
+        }
+        Ok(json!({}))
+    }
+
     /// The apps' own network, where containers do not reach each other.
     async fn network(&self) -> Result<(), Refusal> {
         let seen = self
@@ -435,18 +678,23 @@ impl WebApps {
 
     async fn start_container(
         &self,
-        (app, release): (&str, u32),
+        (app, release, image): (&str, u32, &str),
         command: &str,
         env: &BTreeMap<String, String>,
         limits: Limits,
         (build, tests): (bool, bool),
     ) -> Result<(bool, String), Refusal> {
-        if command.trim().is_empty() || command.len() > MAX_COMMAND || command.contains('\0') {
+        // Only an image of its own may run without a command: its own.
+        let own_command = image == DOCKERFILE && !build;
+        if (command.trim().is_empty() && !own_command)
+            || command.len() > MAX_COMMAND
+            || command.contains('\0')
+        {
             return Err(Refusal::new("invalid", "not a command"));
         }
         check_env(env).map_err(|why| Refusal::new("invalid", why))?;
         let folders = folders(&self.data_dir, app, release)?;
-        self.image_ready().await?;
+        let (image, flavor) = self.flavor(app, release, image).await?;
         self.network().await?;
         let name = match build {
             true => format!("{}-build", container(app, release)),
@@ -465,7 +713,8 @@ impl WebApps {
                 .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
             env: env.keys().map(String::as_str).collect(),
             limits: limits.on(Host::read()),
-            image: &self.sandbox.image,
+            image: &image,
+            flavor,
             command,
             build,
             tests,
@@ -708,9 +957,16 @@ impl WebApps {
                 env,
                 limits,
                 tests,
+                image,
             } => {
                 let (ok, error) = self
-                    .start_container((&app, release), &command, &env, limits, (true, tests))
+                    .start_container(
+                        (&app, release, &image),
+                        &command,
+                        &env,
+                        limits,
+                        (true, tests),
+                    )
                     .await?;
                 Ok(json!({"success": ok, "error": error}))
             }
@@ -720,9 +976,16 @@ impl WebApps {
                 command,
                 env,
                 limits,
+                image,
             } => {
                 let (ok, error) = self
-                    .start_container((&app, release), &command, &env, limits, (false, false))
+                    .start_container(
+                        (&app, release, &image),
+                        &command,
+                        &env,
+                        limits,
+                        (false, false),
+                    )
                     .await?;
                 if !ok {
                     let _ = self
@@ -785,6 +1048,7 @@ impl WebApps {
                 app,
                 release,
                 command,
+                image,
             } => {
                 if !valid_app(&app) {
                     return Err(Refusal::new("invalid", "not a web app"));
@@ -797,20 +1061,23 @@ impl WebApps {
                 }
                 let name = container(&app, release);
                 let script = format!("exec 2>&1\n{command}");
+                // An image of its own runs in its own folder, with sh.
+                let exec = if image == DOCKERFILE {
+                    args(&["exec", &name, "/bin/sh", "-c", &script])
+                } else {
+                    args(&[
+                        "exec",
+                        "--workdir",
+                        APP_MOUNT,
+                        &name,
+                        "/bin/bash",
+                        "-c",
+                        &script,
+                    ])
+                };
                 let output = self
                     .sandbox
-                    .docker(
-                        args(&[
-                            "exec",
-                            "--workdir",
-                            APP_MOUNT,
-                            &name,
-                            "/bin/bash",
-                            "-c",
-                            &script,
-                        ]),
-                        EXEC_TIMEOUT,
-                    )
+                    .docker(exec, EXEC_TIMEOUT)
                     .await
                     .map_err(unavailable)?;
                 let mut text = output.stdout;
@@ -819,6 +1086,8 @@ impl WebApps {
                 }
                 Ok(json!({"success": output.success, "output": text}))
             }
+            Request::Image { app, release } => self.build_image(&app, release).await,
+            Request::DropImages { app, release } => self.drop_images(&app, release).await,
             Request::Git {
                 app,
                 release,
@@ -959,6 +1228,7 @@ mod tests {
                 env: vec!["DB_PASSWORD"],
                 limits: Limits::NONE,
                 image: "rast-shell:1",
+                flavor: Flavor::Shell,
                 command: "npm start",
                 build,
                 tests,
@@ -991,6 +1261,74 @@ mod tests {
         let tests = run(true, true);
         assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
         assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
+    }
+
+    #[test]
+    fn an_image_of_its_own_keeps_its_folder_command_and_port() {
+        let base = Path::new("/d/webapps/x");
+        let found = Folders {
+            app: base.join("releases/2/app"),
+            release: base.join("releases/2"),
+            data: base.join("data"),
+            cache: base.join("cache"),
+            uid: 993,
+            gid: 980,
+        };
+        let run = |flavor, command, build, tests| {
+            run_args(Spec {
+                name: "rast-web-x-2",
+                data_dir: Path::new("/d"),
+                app: APP,
+                release: 2,
+                folders: &found,
+                runtimes: Some((Path::new("/rt/bin"), Path::new("/rt/runtimes"))),
+                env: vec![],
+                limits: Limits::NONE,
+                image: "rast-web-x:2",
+                flavor,
+                command,
+                build,
+                tests,
+            })
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        let built = Flavor::Built { port: 3000 };
+        let live = run(built, "", false, false);
+        for part in [
+            "--user 993:980",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--publish 127.0.0.1::3000",
+            "-e PORT=3000",
+        ] {
+            assert!(live.contains(part), "{part}: {live}");
+        }
+        assert!(live.ends_with("rast-web-x:2"), "{live}");
+        assert!(!live.contains("target=/app") && !live.contains("--workdir"));
+        assert!(!live.contains("/rt/") && !live.contains("PATH="));
+        let named = run(built, "node server.js", false, false);
+        assert!(named.ends_with("rast-web-x:2 /bin/sh -c node server.js"));
+        let tests = run(built, "npm test", true, true);
+        assert!(tests.contains("target=/release") && !tests.contains("target=/app"));
+        assert!(tests.contains("/bin/sh -c exec >>/release/build.log"));
+        // A language's image keeps its PATH and gets no Composer.
+        let ruby = run(Flavor::Language, "bundle install", true, false);
+        assert!(ruby.contains("--read-only") && ruby.contains("target=/app"));
+        assert!(!ruby.contains("PATH=") && !ruby.contains("composer()"));
+        assert!(!ruby.contains("--publish") && ruby.contains("/bin/bash -c"));
+    }
+
+    #[test]
+    fn an_images_one_port_is_used() {
+        assert_eq!(exposed_port(r#"{"3000/tcp":{}}"#), 3000);
+        assert_eq!(exposed_port(r#"{"3000/tcp":{},"9229/tcp":{}}"#), APP_PORT);
+        assert_eq!(exposed_port(r#"{"53/udp":{}}"#), APP_PORT);
+        assert_eq!(exposed_port("null"), APP_PORT);
+        assert_eq!(exposed_port(""), APP_PORT);
+        assert_eq!(published_port("127.0.0.1:49200->3000/tcp"), Some(49200));
     }
 
     #[test]

@@ -115,6 +115,9 @@ pub enum Request {
         limits: Limits,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tests: bool,
+        /// What it runs in ([`crate::studio::plan::Plan::image`]).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        image: String,
     },
     /// Start the release, next to one that runs already: `{port}`, on this
     /// server's loopback address.
@@ -124,6 +127,9 @@ pub enum Request {
         command: String,
         env: BTreeMap<String, String>,
         limits: Limits,
+        /// What it runs in ([`crate::studio::plan::Plan::image`]).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        image: String,
     },
     /// It works: keep it running, also after the server restarts, and stop
     /// the app's other releases.
@@ -148,6 +154,18 @@ pub enum Request {
         app: String,
         release: u32,
         command: String,
+        /// What it runs in ([`crate::studio::plan::Plan::image`]).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        image: String,
+    },
+    /// Make the release's image from the Dockerfile in its folder; what
+    /// Docker says goes to its build log: `{success, error}`.
+    Image { app: String, release: u32 },
+    /// Remove the images made for one release, or for every one of the app.
+    DropImages {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<u32>,
     },
     /// Fetch a Git branch. With a release, its files go to the release's
     /// `source` folder and its commit to `source.commit`, and what Git says
@@ -273,10 +291,12 @@ mod tests {
             env: BTreeMap::new(),
             limits: Limits::NONE,
             tests,
+            image: String::new(),
         };
         // A worker from before tests were asked for still takes a build.
         let plain = serde_json::to_value(build(false)).unwrap();
         assert!(plain.get("tests").is_none(), "{plain}");
+        assert!(plain.get("image").is_none(), "{plain}");
         let tests = serde_json::to_value(build(true)).unwrap();
         assert_eq!(tests["tests"], true);
         let back: Request = serde_json::from_value(plain).unwrap();

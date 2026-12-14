@@ -10,6 +10,7 @@
 //! health = "/health"
 //! before_live = "php artisan migrate --force"
 //! persist = ["database/database.sqlite", "storage"]
+//! dockerfile = false   # build it the usual way, though it has a Dockerfile
 //! ```
 
 use std::path::{Component, Path};
@@ -34,6 +35,8 @@ pub struct ProjectFile {
     pub health: Option<String>,
     pub before_live: Option<String>,
     pub persist: Option<Vec<String>>,
+    /// `false`: the project's Dockerfile is not used.
+    pub dockerfile: Option<bool>,
 }
 
 /// The project's `rast.toml`, checked; `Ok(None)` when it has none.
@@ -156,9 +159,11 @@ start = "node server.js"
 health = "/up"
 before_live = "php artisan migrate --force"
 persist = ["storage/", "database/database.sqlite", "storage/app", "storage"]
+dockerfile = false
 "#,
         )
         .unwrap();
+        assert_eq!(file.dockerfile, Some(false));
         assert_eq!(file.build.as_deref(), Some("npm run build"));
         assert_eq!(file.health.as_deref(), Some("/up"));
         assert_eq!(
@@ -177,6 +182,7 @@ persist = ["storage/", "database/database.sqlite", "storage/app", "storage"]
             "public_dir = \"../x\"",
             "unknown = 1",
             "build = 2",
+            "dockerfile = \"no\"",
             "start = \"a\\u0000b\"",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

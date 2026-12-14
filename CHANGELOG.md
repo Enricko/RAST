@@ -38,6 +38,12 @@ this file by `scripts/changelog-section.sh`.
   runs at Promote. A base domain (Web Apps → Domains) gives every app
   `<name>.<base>` and `<name>--staging.<base>` with one wildcard DNS record;
   Caddy's on-demand certificates ask RAST about these names too.
+- **Any language in a web app**: a project with a `Dockerfile` is built into
+  its own image and run from it, on the port it exposes, as RAST's service
+  account and without capabilities. Ruby (Rails, Rack), Java (Maven, Gradle),
+  .NET, Deno and Bun projects are recognised and built in their official
+  Docker images. `dockerfile = false` in `rast.toml` builds a project the
+  usual way; old images go with their deployments.
 - **Deploys on a push or a change**: an app from a repository has a webhook
   address and secret for GitHub, Gitea and GitLab, and deploys right after a
   push to its branch; unsigned calls are refused. An app from a folder can be
