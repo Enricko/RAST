@@ -1522,68 +1522,6 @@ pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()>
 }
 
 /// After RAST starts: deploys it was in the middle of are over.
-/// Look at the repositories of apps that ask for it, and deploy a new
-/// commit of their branch.
-pub fn spawn_poller(state: &AppState) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        let mut looked: HashMap<String, Instant> = HashMap::new();
-        let mut ticks = tokio::time::interval(Duration::from_secs(60));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            let due: Vec<String> = match sqlx::query_scalar(
-                "SELECT id FROM sandbox_projects
-                 WHERE git_url != '' AND poll_minutes > 0 AND deployed = 1 AND stopped = 0",
-            )
-            .fetch_all(&state.db)
-            .await
-            {
-                Ok(ids) => ids,
-                Err(_) => continue,
-            };
-            looked.retain(|id, _| due.contains(id));
-            for id in due {
-                let Ok(Some(project)) = get_project(&state.db, &id).await else {
-                    continue;
-                };
-                let every = Duration::from_secs(project.poll_minutes.max(1) as u64 * 60);
-                if looked.get(&id).is_some_and(|at| at.elapsed() < every)
-                    || state.studio.is_busy(&id)
-                {
-                    continue;
-                }
-                looked.insert(id.clone(), Instant::now());
-                if let Err(error) = deploy_if_new(&state, &project).await {
-                    tracing::warn!(app = %id, %error, "cannot look at a web app's repository");
-                }
-            }
-        }
-    });
-}
-
-/// Deploy the newest commit of the app's branch, unless its newest
-/// deploy was made from it already. `Ok(true)`: a deploy started.
-pub async fn deploy_if_new(state: &AppState, project: &SandboxProject) -> Result<bool, String> {
-    let commit = newest_commit(state, project).await?;
-    let newest = releases(&state.db, &project.id)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|one| !one.commit.is_empty());
-    if newest.is_some_and(|one| one.commit == commit) {
-        return Ok(false);
-    }
-    let owner = load_owner(&state.db, project.owner_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    begin(state, &owner, project)
-        .await
-        .map_err(|e| e.to_string())?;
-    tracing::info!(app = %project.id, %commit, "deploying a new commit");
-    Ok(true)
-}
-
 pub async fn recover(state: &AppState) {
     let ended = sqlx::query(
         "UPDATE web_app_releases SET state = 'failed', finished_at = ?,
@@ -1673,47 +1611,13 @@ async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> 
         .map_err(|e| format!("cannot copy the project: {e}"))
 }
 
-/// The deploy key, for an address over SSH.
-fn git_key(state: &AppState, project: &SandboxProject) -> Result<String, String> {
-    if !super::git::over_ssh(&project.git_url) || project.git_key.is_empty() {
-        return Ok(String::new());
-    }
-    state
-        .secrets
-        .decrypt_string(&project.git_key)
-        .map_err(|_| "cannot read the app's deploy key; make a new one in Settings".to_string())
-}
-
-/// The newest commit of an app's branch, asked of its repository.
-pub async fn newest_commit(state: &AppState, project: &SandboxProject) -> Result<String, String> {
-    let request = Request::Git {
-        app: project.id.clone(),
-        release: None,
-        url: project.git_url.clone(),
-        branch: project.git_branch.clone(),
-        key: git_key(state, project)?,
-    };
-    let answer = state
-        .studio
-        .client
-        .call(&request)
-        .await
-        .map_err(|refused| refused.message)?;
-    let commit = answer["commit"].as_str().unwrap_or_default();
-    if answer["success"] != Value::Bool(true) || commit.is_empty() {
-        return Err(git_error(&answer, &project.git_branch));
-    }
-    Ok(commit.to_string())
-}
-
 fn git_error(answer: &Value, branch: &str) -> String {
     let said = answer["error"].as_str().unwrap_or_default();
-    if said.contains("Permission denied")
-        || said.contains("Repository not found")
+    if said.contains("Authentication failed")
+        || said.to_lowercase().contains("repository not found")
         || said.contains("could not read Username")
     {
-        "the repository refused RAST: add the deploy key from Settings to it, or check the address"
-            .into()
+        "RAST cannot read the repository: check its address, and that it is public".into()
     } else if said.contains("couldn't find remote ref") || said.is_empty() {
         format!("the repository has no branch {branch}")
     } else {
@@ -1744,10 +1648,9 @@ async fn fetch_project(
     std::fs::create_dir_all(to).map_err(|e| format!("cannot make the release's folder: {e}"))?;
     let request = Request::Git {
         app: project.id.clone(),
-        release: Some(number),
+        release: number,
         url: project.git_url.clone(),
         branch: project.git_branch.clone(),
-        key: git_key(state, project)?,
     };
     let answer = state
         .studio

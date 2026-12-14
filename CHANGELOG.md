@@ -27,21 +27,16 @@ this file by `scripts/changelog-section.sh`.
   domain an app keeps its cookies, so sign-ins work. They are served on a
   listener of their own, the new setting `apps_bind` (`127.0.0.1:8722`, or
   `"off"`), where nothing else of RAST answers.
-- **Web apps from a Git repository**: a web app can come from a repository's
-  branch instead of a folder, public over `https://` or private with a
-  read-only deploy key that RAST makes for it. Each deployment shows its
-  commit, and RAST can look for new commits every few minutes and deploy
-  them through the same checks. Git runs in a container of the app.
+- **Web apps from a public Git repository**: a web app can come from the
+  branch of a public repository (its `https://` address) instead of a folder.
+  Deploy fetches the newest commit, and each deployment shows which one it
+  was made from. Git runs in a container of the app.
 - **Promote, staging addresses and a base domain**: an app can wait for
   Promote: a deployment that passes its checks then waits at its staging
   address while the live one goes on, and the command before it goes live
   runs at Promote. A base domain (Web Apps → Domains) gives every app
   `<name>.<base>` and `<name>--staging.<base>` with one wildcard DNS record;
   Caddy's on-demand certificates ask RAST about these names too.
-- **Previews of pull requests**: an app from a repository can deploy each
-  pull request to its branch, from the same repository, as an app of its own
-  (`pr-<n>--<name>`) through the same checks, and removes it when the pull
-  request is closed or merged. GitHub, Gitea and GitLab; forks never run.
 - **DNS records at Cloudflare**: with a Cloudflare API token, Web Apps →
   Domains adds a domain's record, or the base domain's wildcard, itself. It
   never changes a record that is there already.
@@ -56,10 +51,9 @@ this file by `scripts/changelog-section.sh`.
   .NET, Deno and Bun projects are recognised and built in their official
   Docker images. `dockerfile = false` in `rast.toml` builds a project the
   usual way; old images go with their deployments.
-- **Deploys on a push or a change**: an app from a repository has a webhook
-  address and secret for GitHub, Gitea and GitLab, and deploys right after a
-  push to its branch; unsigned calls are refused. An app from a folder can be
-  deployed again by itself when the folder changes, through the same checks.
+- **Deploys when a folder changes**: a web app from a folder in Home or a
+  shared folder can be deployed again by itself when the folder changes,
+  through the same checks.
 - **A web app's own rast.toml and the data it keeps**: a `rast.toml` in the
   project's folder can set its build, start, pages folder, tests, health
   check, a command before it goes live and the paths kept between deploys;

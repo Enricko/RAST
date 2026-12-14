@@ -173,10 +173,8 @@ impl AppState {
             let state = state.clone();
             tokio::spawn(async move { crate::studio::deploy::recover(&state).await });
         }
-        // Web Apps from Git: new commits of the branch, where asked for.
-        crate::studio::deploy::spawn_poller(&state);
         // Web Apps from a folder: deployed again when the folder changed.
-        crate::studio::hooks::spawn_folder_watcher(&state);
+        crate::studio::watch::spawn_folder_watcher(&state);
         crate::studio::mysql::spawn_sockets(&state);
         Ok(state)
     }

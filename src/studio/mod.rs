@@ -13,13 +13,12 @@ pub mod containers;
 pub mod deploy;
 pub mod domains;
 pub mod git;
-pub mod hooks;
 pub mod mysql;
 pub mod package;
 pub mod plan;
-pub mod previews;
 pub mod project_file;
 pub mod serve;
+pub mod watch;
 
 use std::path::PathBuf;
 
@@ -78,16 +77,6 @@ pub struct SandboxProject {
     /// Empty: the app comes from its folder.
     pub git_url: String,
     pub git_branch: String,
-    /// The deploy key's private half, encrypted.
-    #[serde(skip)]
-    pub git_key: String,
-    /// What the repository's settings take as its deploy key.
-    pub git_public_key: String,
-    /// How often RAST looks for a new commit and deploys it; 0: never.
-    pub poll_minutes: i64,
-    /// What the repository's webhook signs its calls with, encrypted.
-    #[serde(skip)]
-    pub hook_secret: String,
     /// An app from a folder is deployed by itself when the folder changed.
     pub watch_folder: bool,
     /// `auto`: a deployment that passes its checks goes live; `manual`: it
@@ -100,12 +89,6 @@ pub struct SandboxProject {
     /// The password of the app's MySQL user, encrypted.
     #[serde(skip)]
     pub mysql_password: String,
-    /// An app from Git deploys each pull request of its branch as a preview.
-    pub previews: bool,
-    /// On a preview: the app it previews (empty otherwise), and the pull
-    /// request's number.
-    pub preview_of: String,
-    pub preview_number: i64,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -142,8 +125,6 @@ pub struct ProjectView {
     /// Names only: values are asked for on their own.
     pub env_names: Vec<String>,
     pub domains: Vec<domains::Domain>,
-    /// For an app from Git: what its repository's webhook is set up with.
-    pub hook_secret: Option<String>,
     /// The folder is a Server folder, outside every Home.
     pub on_server: bool,
     /// The deployment that waits for Promote.
@@ -288,18 +269,11 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         persist: row.get("persist"),
         git_url: row.get("git_url"),
         git_branch: row.get("git_branch"),
-        git_key: row.get("git_key"),
-        git_public_key: row.get("git_public_key"),
-        poll_minutes: row.get("poll_minutes"),
-        hook_secret: row.get("hook_secret"),
         watch_folder: row.get::<i64, _>("watch_folder") != 0,
         promote: row.get("promote"),
         mysql: row.get::<i64, _>("mysql") != 0,
         mysql_database: row.get("mysql_database"),
         mysql_password: row.get("mysql_password"),
-        previews: row.get::<i64, _>("previews") != 0,
-        preview_of: row.get("preview_of"),
-        preview_number: row.get("preview_number"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -424,32 +398,16 @@ pub async fn create_project(
         )));
     }
     // From a repository, or from a folder.
-    let (folder, git_url, git_branch, git_key, git_public_key) =
-        match input.git_url.as_deref().map(str::trim) {
-            Some(url) if !url.is_empty() => {
-                let url = git::clean_url(url)?;
-                let branch = git::clean_branch(input.git_branch.as_deref().unwrap_or("main"))?;
-                let (private, public) = git::new_key(&format!("rast-{slug}"))?;
-                let private = state
-                    .secrets
-                    .encrypt_str(&private)
-                    .map_err(|_| AppError::internal("cannot keep the deploy key"))?;
-                (String::new(), url, branch, private, public)
-            }
-            _ => (
-                project_folder(state, user, input.folder.trim()).await?,
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
-        };
-    let hook_secret = match git_url.is_empty() {
-        true => String::new(),
-        false => state
-            .secrets
-            .encrypt_str(&hooks::new_secret())
-            .map_err(|_| AppError::internal("cannot keep the webhook secret"))?,
+    let (folder, git_url, git_branch) = match input.git_url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => {
+            let branch = git::clean_branch(input.git_branch.as_deref().unwrap_or("main"))?;
+            (String::new(), git::clean_url(url)?, branch)
+        }
+        _ => (
+            project_folder(state, user, input.folder.trim()).await?,
+            String::new(),
+            String::new(),
+        ),
     };
     let mode = validate_mode(input.mode.as_deref().unwrap_or("auto"))?;
     let visibility = validate_visibility(input.visibility.as_deref().unwrap_or("public"))?;
@@ -460,8 +418,8 @@ pub async fn create_project(
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, git_key, git_public_key, hook_secret, deployed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, deployed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&id)
     .bind(user.id)
@@ -475,9 +433,6 @@ pub async fn create_project(
     .bind(visibility)
     .bind(&git_url)
     .bind(&git_branch)
-    .bind(&git_key)
-    .bind(&git_public_key)
-    .bind(&hook_secret)
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -688,10 +643,6 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         live,
         env_names,
         domains: domains::of_project(&state.db, &project.id).await?,
-        hook_secret: match project.hook_secret.as_str() {
-            "" => None,
-            kept => state.secrets.decrypt_string(kept).ok(),
-        },
         on_server,
         staged,
         staging_url,
