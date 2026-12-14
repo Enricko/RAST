@@ -21,6 +21,10 @@ import { openGithubImport } from "./github";
 import {
   appTileLine,
   groupByChannel,
+  hostServiceDetails,
+  hostServiceName,
+  hostServiceNote,
+  hostServiceText,
   isAppPackage,
   jobActionLabel,
   jobCancellable,
@@ -35,6 +39,7 @@ import {
   statusLine,
   suggestedVersion,
   systemSourceLabel,
+  systemVersionLabel,
   systemWideText,
   tileState,
   updateSummary,
@@ -72,6 +77,7 @@ import type {
   ConsumerView,
   DockerSetup,
   ExecutablePath,
+  HostService,
   InstalledView,
   JobEvent,
   JobHistory,
@@ -877,6 +883,21 @@ class PackageCenterApp {
         ? h("div", { class: "ac-grid" }, ...s.components.map((c) => this.componentCard(c)))
         : emptyBlock("No server components", "This version of RAST lists none."),
     );
+    if (s.hostServices.length) {
+      content.appendChild(
+        h(
+          "section",
+          { class: "ac-shelf", ariaLabel: "The server's own services" },
+          h(
+            "div",
+            { class: "ac-shelf-head" },
+            h("h3", { class: "ac-shelf-title" }, "The server's own services"),
+            h("span", { class: "ac-shelf-note" }, "Set up outside App Center, for the whole server"),
+          ),
+          h("div", { class: "ac-list" }, ...s.hostServices.map((p) => this.hostServiceRow(p))),
+        ),
+      );
+    }
   }
 
   private renderInstalled(content: HTMLElement): void {
@@ -895,6 +916,7 @@ class PackageCenterApp {
     list("Apps", [...s.appPackages.map((p) => this.packageRow(p)), ...s.apps.map((app) => this.appRow(app))]);
     list("Developer tools", s.tools.map((p) => this.packageRow(p)));
     list("Server components", s.components.map((c) => this.componentRow(c)));
+    list("The server's own services", s.hostServices.map((p) => this.hostServiceRow(p)));
     if (s.builtIn.length) {
       const fold = h(
         "details",
@@ -1110,6 +1132,8 @@ class PackageCenterApp {
 
   private packageCard(p: PackageView): HTMLElement {
     const state = tileState(p);
+    // The server's own MySQL shows before the version Install would add.
+    const own = state.action === "install" ? p.hostService : null;
     return this.cardShell({
       dataset: { packageId: p.id },
       icon: this.iconEl(p, "tile"),
@@ -1117,9 +1141,15 @@ class PackageCenterApp {
       publisher: publisherText(p),
       verified: p.official,
       description: shortDescription(p.description),
-      meta: state.action === "update" ? `Update ${state.subtitle}` : state.action === "install" ? `Version ${state.subtitle}` : state.subtitle,
-      metaTitle: tileTitle(p, state),
-      metaKind: state.action,
+      meta: own
+        ? systemVersionLabel(own)
+        : state.action === "update"
+          ? `Update ${state.subtitle}`
+          : state.action === "install"
+            ? `Version ${state.subtitle}`
+            : state.subtitle,
+      metaTitle: own ? `${capitalize(hostServiceText(own))} (${hostServiceDetails(own)})` : tileTitle(p, state),
+      metaKind: own?.running ? "installed" : state.action,
       action: this.tileAction(p, state),
       progress: this.progressEl(p),
       open: () => this.openDetail(p.id),
@@ -1246,6 +1276,22 @@ class PackageCenterApp {
       action: this.componentAction(c, "tile"),
       progress: this.componentProgress(c, "tile"),
       open: () => this.openAppPage(`component:${c.id}`),
+    });
+  }
+
+  /** The server's own copy of a service: its page explains both. */
+  private hostServiceRow(p: PackageView): HTMLElement {
+    const s = p.hostService!;
+    return this.rowShell({
+      dataset: { hostService: p.id },
+      icon: this.iconEl(p, "tile"),
+      name: s.name,
+      sub: hostServiceDetails(s),
+      meta: s.version ?? "Unknown version",
+      metaTitle: s.path,
+      action: h("span", { class: "pkg-pill is-static" }, s.running ? "Running" : "Stopped"),
+      progress: null,
+      open: () => this.openDetail(p.id),
     });
   }
 
@@ -1782,6 +1828,7 @@ class PackageCenterApp {
 
   private hero(p: PackageView): HTMLElement {
     const status = statusLine(p);
+    const beside = hostServiceNote(p, this.overview?.packages ?? []);
     const pending = updateSummary(p);
     const publisher = p.official
       ? h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("shield", 13), `${p.publisher.name} · Official`)
@@ -1798,6 +1845,7 @@ class PackageCenterApp {
         publisher,
         h("h2", { class: "pkg-hero-name" }, p.name),
         h("div", { class: `pkg-hero-status is-${status.kind}` }, status.text),
+        beside ? h("div", { class: "pkg-hero-note" }, iconSvg("info", 13), beside) : null,
         pending.kind === "detected" ? h("div", { class: "pkg-hero-note" }, iconSvg("clock", 13), pending.text) : null,
         p.unavailableReason && p.installed.length === 0 ? h("div", { class: "pkg-hero-note is-warn" }, p.unavailableReason) : null,
         this.heroActions(p),
@@ -1924,6 +1972,7 @@ class PackageCenterApp {
     const section = h("section", { class: "pkg-section" }, h("h3", { class: "pkg-section-title" }, "Versions on this server"));
     const rows: HTMLElement[] = [];
     if (p.system) rows.push(this.systemRow(p));
+    if (p.hostService) rows.push(this.hostServiceVersion(p.hostService));
     for (const v of p.installed) rows.push(this.installedRow(p, v));
     if (rows.length) section.appendChild(h("div", { class: "pkg-vlist" }, ...rows));
     else section.appendChild(h("p", { class: "pkg-empty-line" }, "No version is installed."));
@@ -1957,6 +2006,33 @@ class PackageCenterApp {
         h("span", { class: "pkg-vrow-meta" }, systemSourceLabel(s)),
       ),
       actions,
+    );
+  }
+
+  private hostServiceVersion(s: HostService): HTMLElement {
+    const update = s.update
+      ? h(
+          "span",
+          {
+            class: "badge warn",
+            title: s.automaticUpdates ? "The server installs security updates by itself" : "It comes with the server's package updates (sudo apt upgrade)",
+          },
+          `${s.update} available`,
+        )
+      : null;
+    return h(
+      "div",
+      { class: "pkg-vrow" },
+      h("span", { class: "pkg-vrow-version" }, s.version ?? "Unknown"),
+      h(
+        "span",
+        { class: "pkg-vrow-info", title: s.path },
+        h("span", { class: "badge" }, "System"),
+        h("span", { class: `badge${s.running ? " ok" : ""}` }, s.running ? "Running" : "Stopped"),
+        update,
+        h("span", { class: "pkg-vrow-meta" }, hostServiceDetails(s)),
+      ),
+      h("div", { class: "pkg-row-actions" }),
     );
   }
 
@@ -2053,6 +2129,17 @@ class PackageCenterApp {
           ),
           h("pre", { class: "code pkg-check-output" }, s.output),
           h("p", { class: "small muted" }, "Installed outside App Center: RAST never changes or removes it. Updates install next to it."),
+        ),
+      );
+    }
+    const own = p.hostService;
+    if (own) {
+      blocks.push(
+        techBlock(
+          `The server's own ${hostServiceName(own)}`,
+          h("div", { class: "pkg-paths" }, pathRow({ name: own.name, path: own.path }, this.ctx)),
+          h("div", { class: "pkg-meta small muted" }, hostServiceDetails(own), own.detectedAt ? ` · checked ${relativeTime(own.detectedAt)}` : ""),
+          h("p", { class: "small muted" }, "Set up outside App Center for the whole server: RAST only shows it."),
         ),
       );
     }
@@ -2604,7 +2691,8 @@ function installedText(p: PackageView): string {
   const parts: string[] = [];
   if (def) parts.push(def.version);
   parts.push(...others);
-  if (p.system) parts.push(`${p.system.version ?? "unknown"} (system)`);
+  const system = p.system ?? p.hostService;
+  if (system) parts.push(`${system.version ?? "unknown"} (system)`);
   return parts.length ? parts.join(", ") : "—";
 }
 

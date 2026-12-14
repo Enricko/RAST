@@ -27,7 +27,9 @@ use rast::{
     api,
     auth::Role,
     config::{Config, FileConfig},
-    packages::{install::Layout, manifest, shell, store, system::SystemInstall},
+    packages::{
+        host_service::HostService, install::Layout, manifest, shell, store, system::SystemInstall,
+    },
     state::AppState,
     users,
 };
@@ -915,6 +917,66 @@ async fn a_system_runtime_is_listed_updated_alongside_and_restored() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_servers_own_service_shows_beside_its_package_and_is_never_its_install() {
+    let server = Server::start().await;
+    let admin = server.login("admin", Role::Admin).await;
+    let bytes = catalog(1);
+    server.publish(&bytes, &server.signer.sign(&bytes));
+    server
+        .request("POST", "/api/packages/check", None, admin.clone())
+        .await;
+    let service = HostService {
+        name: "Lua Server".into(),
+        path: "/usr/sbin/luad".into(),
+        // Older than the catalog's: still nothing App Center updates.
+        version: Some("5.4.1".into()),
+        source: "apt".into(),
+        source_package: Some("lua-server".into()),
+        running: true,
+        port: Some(3306),
+        update: Some("5.4.2".into()),
+        automatic_updates: true,
+        detected_at: 0,
+    };
+    let packages = &server.state.packages;
+    packages.set_host_services_for_tests([("lua".to_string(), service)].into_iter().collect());
+
+    let (_, body) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    let pkg = lua(&body);
+    assert_eq!(
+        pkg["hostService"],
+        json!({
+            "name": "Lua Server", "path": "/usr/sbin/luad", "version": "5.4.1",
+            "source": "apt", "sourcePackage": "lua-server", "running": true,
+            "port": 3306, "update": "5.4.2", "automaticUpdates": true,
+            "detectedAt": 0,
+        })
+    );
+    assert!(pkg["system"].is_null());
+    assert_eq!(pkg["installed"], json!([]));
+    assert_eq!(pkg["updates"], json!([]));
+    assert_eq!(pkg["updateState"], "none");
+    assert_eq!(body["counts"]["installed"], 0);
+
+    // The package installs and goes as if the service were not there.
+    server.record_installed("5.4.8").await;
+    let (_, body) = server
+        .request("GET", "/api/packages/lua", None, admin.clone())
+        .await;
+    assert_eq!(body["package"]["hostService"]["version"], "5.4.1");
+    assert_eq!(body["package"]["installed"][0]["version"], "5.4.8");
+    assert_eq!(body["package"]["updates"], json!([]));
+
+    packages.set_host_services_for_tests(Default::default());
+    let (_, body) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert!(lua(&body)["hostService"].is_null());
 }
 
 #[tokio::test]

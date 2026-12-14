@@ -6,6 +6,8 @@ import {
   filterApps,
   filterPackages,
   groupByChannel,
+  hostServiceDetails,
+  hostServiceNote,
   installedLabel,
   isAppPackage,
   jobCancellable,
@@ -19,13 +21,14 @@ import {
   statusLine,
   suggestedVersion,
   systemSourceLabel,
+  systemVersionLabel,
   systemWideText,
   tileState,
   updateSummary,
   upToDateText,
   versionOptionLabel,
 } from "../src/apps/packages/format";
-import type { AppPackage, PackageView, VersionChoice } from "../src/apps/packages/types";
+import type { AppPackage, HostService, PackageView, VersionChoice } from "../src/apps/packages/types";
 
 function choice(version: string, extra: Partial<VersionChoice> = {}): VersionChoice {
   return {
@@ -208,6 +211,48 @@ test("each tile offers one action with one short line", () => {
   assert.equal(statusLine(empty).kind, "unavailable");
   // Third-party packages are installed release by release, never from the tile.
   assert.equal(tileState(pkg("tool", { official: false, versions: [choice("1.0.0")] })).action, "none");
+});
+
+test("the server's own MySQL shows beside the app, which still installs", () => {
+  const own: HostService = {
+    name: "MySQL",
+    path: "/usr/sbin/mysqld",
+    version: "8.4.13.1",
+    source: "apt",
+    sourcePackage: "mysql-server-core",
+    running: true,
+    port: 3306,
+    update: null,
+    automaticUpdates: true,
+    detectedAt: 0,
+  };
+  const mysql = pkg("mysql", { name: "MySQL", packageType: "app", versions: [choice("8.4.13.1", { channel: "8.4" })], hostService: own });
+  // It is not the app's install: the tile and the page still offer Install.
+  assert.deepEqual(tileState(mysql), { action: "install", subtitle: "8.4.13.1", version: "8.4.13.1", makeDefault: true });
+  assert.equal(installedLabel(mysql), null);
+  assert.equal(systemVersionLabel(own), "8.4.13.1 · System");
+  assert.deepEqual(statusLine(mysql), { kind: "available", text: "App not installed · this server runs MySQL 8.4.13.1" });
+  assert.equal(hostServiceNote(mysql, []), "The app gives each account a MySQL server of its own, with its own databases, beside the server's.");
+  assert.equal(hostServiceDetails(own), "apt · mysql-server-core · port 3306 · kept up to date by the server");
+
+  const installed = pkg("mysql", { ...mysql, installed: [{ version: "8.4.13.1", isDefault: true, channel: "8.4" } as never], latest: mysql.versions[0]! });
+  assert.deepEqual(statusLine(installed), { kind: "installed", text: "Installed · up to date" });
+  assert.equal(hostServiceNote(installed, []), "This server also runs its own MySQL 8.4.13.1, with databases separate from the app's.");
+
+  // phpMyAdmin works with the app's databases, so its page says which.
+  const phpmyadmin = pkg("phpmyadmin", { name: "phpMyAdmin", packageType: "app", versions: [choice("5.2.3")] });
+  assert.equal(hostServiceNote(phpmyadmin, [mysql, phpmyadmin]), "Opens the databases of the MySQL app. This server's own MySQL 8.4.13.1 is separate from it.");
+  assert.equal(hostServiceNote(phpmyadmin, [pkg("mysql")]), null);
+  assert.equal(hostServiceNote(pkg("go"), [mysql]), null);
+  assert.deepEqual(statusLine(phpmyadmin), { kind: "available", text: "Not installed" });
+
+  // Stopped, of an unknown version, with an update, or set up by hand.
+  const stopped = { ...own, running: false, port: null, version: null };
+  assert.equal(statusLine({ ...mysql, hostService: stopped }).text, "App not installed · this server has MySQL");
+  assert.equal(hostServiceDetails(stopped), "apt · mysql-server-core · kept up to date by the server");
+  assert.equal(hostServiceDetails({ ...own, automaticUpdates: false }), "apt · mysql-server-core · port 3306 · up to date");
+  assert.equal(hostServiceDetails({ ...own, update: "8.4.14" }), "apt · mysql-server-core · port 3306");
+  assert.equal(hostServiceDetails({ ...own, source: "manual", sourcePackage: null }), "manual install · port 3306");
 });
 
 test("tiles list updates first, then installed, then the rest", () => {

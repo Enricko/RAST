@@ -9,6 +9,22 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- App Center finds the MySQL or MariaDB a server already runs by itself (from
+  apt, for one) and shows it as **System** on the MySQL tile and page, under
+  **Installed** and under **Server**: its version, where it comes from, its
+  port, whether it runs and whether an update waits. It is not the MySQL app,
+  which gives each account a server of its own; the pages of MySQL and
+  phpMyAdmin say so. RAST only looks: it opens no connection to that server
+  and never changes it ([docs/MYSQL.md](docs/MYSQL.md)).
+
+### Changed
+
+- What apt installs, updates or removes shows in App Center within a minute
+  (a runtime the server updated by itself, for one), instead of at the next
+  catalog check.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

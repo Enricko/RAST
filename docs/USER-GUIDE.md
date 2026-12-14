@@ -182,7 +182,10 @@ these pages:
   versions, ready in Terminal shells. Filter by languages or build tools.
 - **Server**: server components such as Docker Engine, LibreOffice and the
   firewall.
-- **Installed**: everything on this server, with its version and size.
+- **Installed**: everything on this server, with its version and size. What
+  the server has from elsewhere (apt, for one) shows as **System**: Python or
+  PHP, and a MySQL or MariaDB it runs by itself. The MySQL app is separate
+  from that one: it gives each account a server of its own.
 - **Updates**: updates ready to install (**Update all** installs them
   together), and newer releases the catalog has not checked yet.
 
