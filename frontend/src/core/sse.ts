@@ -82,6 +82,7 @@ const KNOWN_EVENTS = [
   "terminal.changed",
   "alerts.changed",
   "code.changed",
+  "studio.changed",
 ];
 
 const IDLE_DISCONNECT_MS = 30_000;
