@@ -657,9 +657,6 @@ struct RunSpec<'a> {
     image: &'a str,
 }
 
-/// `docker run …` for a workspace: the Terminal sandbox's confinement, the
-/// package read-only, code-server on a socket with its own sign-in off (RAST
-/// signs the account in, see `crate::codeserver::proxy`).
 /// `true 2026-12-14T18:06:51.68648012Z`: it runs, since not long ago.
 fn still_starting(state: &str) -> bool {
     let Some(("true", since)) = state.trim().split_once(' ') else {
@@ -669,6 +666,9 @@ fn still_starting(state: &str) -> bool {
         .is_ok_and(|since| (chrono::Utc::now() - since.to_utc()).num_minutes() < STARTING_MINUTES)
 }
 
+/// `docker run …` for a workspace: the Terminal sandbox's confinement, the
+/// package read-only, code-server on a socket with its own sign-in off (RAST
+/// signs the account in, see `crate::codeserver::proxy`).
 fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
     let mount = |source: &Path, target: &Path, readonly: bool| -> OsString {
         let mut value = OsString::from("type=bind,source=");

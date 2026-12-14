@@ -939,6 +939,11 @@ div.st-aside {
   right: 14px;
 }
 
+/* Its lines end before the button that lies over them. */
+.st-log-box > .st-log {
+  padding-right: 46px;
+}
+
 .st-log {
   min-height: 60px;
   max-height: 300px;
