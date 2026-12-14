@@ -730,21 +730,33 @@ async fn phpmyadmin_opens_the_servers_mysql_for_administrators() {
         .await;
     let (_, _, body) = page(&boss).await;
     assert_eq!(body["wayIn"], json!([way_in]), "it runs: {body}");
+    let kept = || async {
+        let kept: Vec<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key LIKE 'phpmyadmin.server.%'")
+                .fetch_all(&server.state.db)
+                .await
+                .unwrap();
+        kept
+    };
+    // MySQL is off at that moment: the password is forgotten all the same,
+    // and the account is locked later.
+    *locked(&outside.refuse) = Some("Can't connect to MySQL server".into());
     server.state.doors.close(&server.state, boss_id).await;
     let (_, _, body) = page(&boss).await;
     assert_eq!(body["wayIn"], json!([]), "{body}");
     assert!(!socket.exists());
+    assert_eq!(kept().await, [""]);
+    let asked = outside.sql_for("dbadmin").len();
+    server.state.doors.close_unused(&server.state, &[]).await;
+    assert_eq!(outside.sql_for("dbadmin").len(), asked, "not over and over");
+    Doors::default().restore(&server.state).await;
+    assert_eq!(outside.sql_for("dbadmin").len(), asked + 1);
     let last = outside.sql_for("dbadmin").pop().unwrap();
     assert_eq!(
         last,
         format!("ALTER USER IF EXISTS '{account}'@'localhost' ACCOUNT LOCK;")
     );
-    let kept: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key LIKE 'phpmyadmin.server.%'")
-            .fetch_one(&server.state.db)
-            .await
-            .unwrap();
-    assert_eq!(kept, 0);
+    assert!(kept().await.is_empty());
 
     // Opened again: another password.
     let (status, body) = start(boss).await;

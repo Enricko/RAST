@@ -47,11 +47,16 @@ const SOCKET: &str = "mysqld.sock";
 const SINCE: &str = "5.2.3.1";
 /// What was opened this short ago stays: phpMyAdmin may still be starting.
 const NEW: Duration = Duration::from_secs(120);
+/// An account that could not be locked (MySQL or the root helper was off) is
+/// tried again after this long.
+const AGAIN: Duration = Duration::from_secs(600);
 
 /// The administrators whose phpMyAdmin reaches the server's MySQL now.
 #[derive(Debug, Default)]
 pub struct Doors {
     open: Mutex<HashMap<i64, Door>>,
+    /// Closed, with the account still to be locked; when that was tried last.
+    to_lock: Mutex<HashMap<i64, Instant>>,
     /// Opened and closed one at a time.
     busy: tokio::sync::Mutex<()>,
 }
@@ -117,6 +122,10 @@ impl Doors {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn to_lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Instant>> {
+        self.to_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// What RAST adds to a request of `user`'s for phpMyAdmin.
     pub fn header(&self, user: &AuthUser) -> Option<HeaderValue> {
         if !user.is_admin() {
@@ -146,6 +155,7 @@ impl Doors {
         crate::db::set_setting(&state.db, &key(user.id), &sealed)
             .await
             .map_err(|e| e.to_string())?;
+        self.to_lock().remove(&user.id);
         self.hold(state, user, &password)
     }
 
@@ -179,14 +189,12 @@ impl Doors {
     pub async fn close(&self, state: &AppState, owner: i64) {
         let _one = self.busy.lock().await;
         let was = self.lock().remove(&owner).is_some();
-        if !was && kept(state, owner).await.is_none() {
+        if !was && !opened(state).await.contains(&owner) {
             return;
         }
-        let forgotten = sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(key(owner))
-            .execute(&state.db)
-            .await;
-        if let Err(error) = forgotten {
+        // The password is forgotten at once; the setting stays, empty, until
+        // the account is locked.
+        if let Err(error) = crate::db::set_setting(&state.db, &key(owner), "").await {
             tracing::warn!(owner, %error, "cannot forget a password of the server's MySQL");
         }
         let locked = match lock_statements(&account_name(owner)) {
@@ -194,8 +202,16 @@ impl Doors {
             Err(error) => Err(error),
         };
         if let Err(error) = locked {
-            tracing::warn!(owner, %error, "cannot lock phpMyAdmin's account on the server's MySQL");
+            if self.to_lock().insert(owner, Instant::now()).is_none() {
+                tracing::warn!(owner, %error, "cannot lock phpMyAdmin's account on the server's MySQL now; RAST tries again");
+            }
+            return;
         }
+        self.to_lock().remove(&owner);
+        let _ = sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(key(owner))
+            .execute(&state.db)
+            .await;
     }
 
     /// Close it for everyone whose phpMyAdmin stopped.
@@ -210,7 +226,11 @@ impl Doors {
                 .lock()
                 .get(&owner)
                 .is_some_and(|door| door.since.elapsed() < NEW);
-            if !new && !running.contains(&owner) {
+            let tried = self
+                .to_lock()
+                .get(&owner)
+                .is_some_and(|tried| tried.elapsed() < AGAIN);
+            if !new && !tried && !running.contains(&owner) {
                 self.close(state, owner).await;
             }
         }
@@ -231,7 +251,8 @@ impl Doors {
     }
 }
 
-/// The accounts it is open for, also those from before RAST restarted.
+/// The accounts it is open for, also those from before RAST restarted, and
+/// those still to be locked.
 async fn opened(state: &AppState) -> Vec<i64> {
     let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM settings WHERE key LIKE ? || '%'")
         .bind(KEY)

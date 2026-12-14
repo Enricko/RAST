@@ -1023,6 +1023,19 @@ async fn phpmyadmin_is_the_account_s_own_below_its_own_prefix() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("sql=SELECT"));
+    // A link or picture on another site, or on a web app's own name under
+    // RAST's domain, opens none of its pages; an address typed in does.
+    for (from, opens) in [
+        ("cross-site", false),
+        ("same-site", false),
+        ("same-origin", true),
+        ("none", true),
+    ] {
+        let (status, _, body) = rig
+            .send("GET", page, Some(&boss), &[("sec-fetch-site", from)], "")
+            .await;
+        assert_eq!(status == StatusCode::OK, opens, "{from}: {status} {body}");
+    }
 
     // Others need a grant, and never reach someone else's.
     for path in [page, "/api/phpmyadmin/status", "/api/mysql/status"] {
