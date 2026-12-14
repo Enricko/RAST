@@ -97,6 +97,12 @@ this file by `scripts/changelog-section.sh`.
 - The account, connection and clock panels scroll on a short screen instead of
   running off its top.
 
+### Fixed
+
+- An account's MySQL that takes long to start the first time, on a slow disk,
+  is said to be starting; it read "MySQL did not start" although it did. A web
+  app's deployment waits for it.
+
 ### Security
 
 - phpMyAdmin (package 5.2.3.1) runs nothing that is kept in a database. It

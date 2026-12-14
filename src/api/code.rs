@@ -251,7 +251,7 @@ async fn start(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<
                 "restartForShares": started.get("restartForShares").and_then(Value::as_bool) == Some(true),
             })))
         }
-        Err(refused) if refused.code == "preparing" => Ok(Json(json!({
+        Err(refused) if refused.later() => Ok(Json(json!({
             "state": "preparing",
             "message": refused.message,
         }))),

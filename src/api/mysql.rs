@@ -9,8 +9,9 @@
 //!   clientFile, dataDir}`
 //! * `POST /api/mysql/start` → `{state: "running", version, …}` once the
 //!   server answers, or `{state: "preparing", message}` while the server
-//!   builds the container image (ask again in a few seconds). It stays
-//!   switched on: it starts again by itself after the server restarted.
+//!   builds the container image or MySQL is still starting, which takes
+//!   longer the first time (ask again in a few seconds). It stays switched
+//!   on: it starts again by itself after the server restarted.
 //! * `POST /api/mysql/stop` → `{}`: switched off (its databases stay)
 //! * `GET /api/phpmyadmin/status` → `{installed, version, mysql, servers}`:
 //!   `servers` are the MySQL servers the account may open: its own
@@ -34,7 +35,7 @@ use crate::{
     codeserver::{
         program::{MYSQL_CLIENT_FILE, MYSQL_DIR, MYSQL_SOCKET},
         workspaces::{installed_version, not_installed, switch, switched_on},
-        Program, Refused, Workspaces, MYSQL, PHPMYADMIN,
+        Program, Workspaces, MYSQL, PHPMYADMIN,
     },
     error::{AppError, AppResult},
     server_mysql::{
@@ -92,8 +93,8 @@ async fn mysql_status(State(state): State<AppState>, user: AuthUser) -> AppResul
     Ok(Json(answer))
 }
 
-/// Start the account's program and say how it went: `Ok(None)` while the
-/// server prepares the container image (with its message).
+/// Start the account's program and say how it went: `Err`, with its message,
+/// while the server prepares the container image or the program starts.
 async fn start(
     state: &AppState,
     workspaces: &Workspaces,
@@ -116,7 +117,7 @@ async fn start(
             }
             Ok(Ok(version))
         }
-        Err(Refused { code, message }) if code == "preparing" => Ok(Err(message)),
+        Err(refused) if refused.later() => Ok(Err(refused.message)),
         Err(refused) => Err(to_error(refused)),
     }
 }

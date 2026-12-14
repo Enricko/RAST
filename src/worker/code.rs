@@ -49,6 +49,10 @@ use crate::{
 
 const QUICK: Duration = Duration::from_secs(30);
 const RUN: Duration = Duration::from_secs(60);
+/// A container that runs and does not answer yet is starting for this long:
+/// MySQL's first start makes the data directory, a minute and a half on a
+/// busy disk. What takes longer has gone wrong.
+const STARTING_MINUTES: i64 = 10;
 
 pub(super) struct CodeLauncher {
     program: &'static Program,
@@ -416,16 +420,7 @@ impl CodeLauncher {
         let waited = tokio::time::Instant::now();
         while !socket.exists() {
             if waited.elapsed() >= self.program.ready {
-                let logs = self
-                    .sandbox
-                    .docker(args(&["logs", "--tail", "5", &container]), QUICK)
-                    .await
-                    .map(|out| stderr_summary(&out))
-                    .unwrap_or_default();
-                return Err(Refusal::new(
-                    "unavailable",
-                    format!("{label} did not start: {logs}"),
-                ));
+                return Err(self.not_ready(&container).await);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -444,6 +439,38 @@ impl CodeLauncher {
             "shares": shown(&wanted_shares),
             "restartForShares": false,
         }))
+    }
+
+    /// Why a container does not answer after [`Program::ready`]: it is still
+    /// starting, which goes on, or it ended.
+    async fn not_ready(&self, container: &str) -> Refusal {
+        let label = self.program.name;
+        let state = self
+            .sandbox
+            .docker(
+                args(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}} {{.State.StartedAt}}",
+                    container,
+                ]),
+                QUICK,
+            )
+            .await;
+        if state.is_ok_and(|out| out.success && still_starting(&out.stdout)) {
+            return Refusal::new(
+                "starting",
+                format!("{label} is still starting. The first time it can take a few minutes."),
+            );
+        }
+        let logs = self
+            .sandbox
+            .docker(args(&["logs", "--tail", "5", container]), QUICK)
+            .await
+            .map(|out| stderr_summary(&out))
+            .unwrap_or_default();
+        Refusal::new("unavailable", format!("{label} did not start: {logs}"))
     }
 
     /// [`SandboxLauncher::resize`] for this program's container.
@@ -633,6 +660,15 @@ struct RunSpec<'a> {
 /// `docker run …` for a workspace: the Terminal sandbox's confinement, the
 /// package read-only, code-server on a socket with its own sign-in off (RAST
 /// signs the account in, see `crate::codeserver::proxy`).
+/// `true 2026-12-14T18:06:51.68648012Z`: it runs, since not long ago.
+fn still_starting(state: &str) -> bool {
+    let Some(("true", since)) = state.trim().split_once(' ') else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(since)
+        .is_ok_and(|since| (chrono::Utc::now() - since.to_utc()).num_minutes() < STARTING_MINUTES)
+}
+
 fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
     let mount = |source: &Path, target: &Path, readonly: bool| -> OsString {
         let mut value = OsString::from("type=bind,source=");
@@ -901,7 +937,7 @@ async fn handle(launcher: Arc<CodeLauncher>, stream: UnixStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codeserver::{CODE, PHONE, PHPMYADMIN};
+    use crate::codeserver::{CODE, MYSQL, PHONE, PHPMYADMIN};
 
     fn launcher(dir: &Path) -> CodeLauncher {
         let cfg = crate::storage::tests::test_config(dir);
@@ -1057,30 +1093,55 @@ mod tests {
         ));
     }
 
-    /// A container with 4 GB and 2 cores, as Docker says it, and what
-    /// `docker update` was asked for.
-    async fn resized(state: &str, memory_mb: Option<u64>, cpus: Option<u32>) -> (Value, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let docker = dir.path().join("docker");
-        let log = dir.path().join("log");
-        std::fs::write(
-            &docker,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = container ]; then echo '{state}'; \
-                 else echo \"$*\" >> '{}'; fi\n",
-                log.display()
-            ),
-        )
-        .unwrap();
+    /// With a script in place of `docker`.
+    fn with_docker(dir: &Path, program: &'static Program, script: &str) -> CodeLauncher {
+        let docker = dir.join("docker");
+        std::fs::write(&docker, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = crate::storage::tests::test_config(dir.path());
+        let cfg = crate::storage::tests::test_config(dir);
         let mut options = WorkerOptions::from_config(&cfg);
-        options.socket_path = dir.path().join("run/worker.sock");
+        options.socket_path = dir.join("run/worker.sock");
         options.docker_bin = docker;
         let options = Arc::new(options);
         let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
         let dirs = (cfg.shared_dir(), cfg.data_dir.clone());
-        let code = CodeLauncher::new(&CODE, sandbox, &options.socket_path, dirs);
+        CodeLauncher::new(program, sandbox, &options.socket_path, dirs)
+    }
+
+    #[tokio::test]
+    async fn what_does_not_answer_yet_is_starting_unless_it_ended() {
+        let minutes_ago = |minutes: i64| {
+            (chrono::Utc::now() - chrono::TimeDelta::minutes(minutes))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        for (state, code) in [
+            (format!("true {}", minutes_ago(2)), "starting"),
+            (format!("true {}", minutes_ago(12)), "unavailable"),
+            (format!("false {}", minutes_ago(2)), "unavailable"),
+            (String::new(), "unavailable"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                "if [ \"$1\" = container ]; then echo '{state}'; else echo 'the disk is full' >&2; fi"
+            );
+            let mysql = with_docker(dir.path(), &MYSQL, &script);
+            let refusal = mysql.not_ready("rast-mysql-7").await;
+            assert_eq!(refusal.code, code, "{state}");
+            let says = refusal.message.contains("the disk is full");
+            assert_eq!(says, code == "unavailable", "{}", refusal.message);
+        }
+    }
+
+    /// A container with 4 GB and 2 cores, as Docker says it, and what
+    /// `docker update` was asked for.
+    async fn resized(state: &str, memory_mb: Option<u64>, cpus: Option<u32>) -> (Value, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            "if [ \"$1\" = container ]; then echo '{state}'; else echo \"$*\" >> '{}'; fi",
+            log.display()
+        );
+        let code = with_docker(dir.path(), &CODE, &script);
         let answer = code
             .resize(
                 "rast-code-7",

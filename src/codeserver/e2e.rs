@@ -14,7 +14,10 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::json;
-use tokio::net::{TcpStream, UnixListener};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpStream, UnixListener},
+};
 use tokio_tungstenite::{
     client_async,
     tungstenite::{client::IntoClientRequest, Message as Msg},
@@ -1128,6 +1131,28 @@ async fn phpmyadmin_needs_mysql_which_stays_switched_on() {
         seen["socket"],
         "/home/boss/.local/share/rast-mysql/mysqld.sock"
     );
+
+    // Its first start can outlast a request: it goes on, and its window is
+    // told to ask again instead of that it failed.
+    let socket = MYSQL.control_socket(&rig.state.config.worker_socket);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let worker = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((asked, _)) = worker.accept().await {
+            let mut asked = BufReader::new(asked);
+            asked.read_line(&mut String::new()).await.unwrap();
+            let answer =
+                json!({"ok": false, "code": "starting", "message": "MySQL is still starting."});
+            let _ = asked.write_all(format!("{answer}\n").as_bytes()).await;
+        }
+    });
+    let (status, _, body) = rig
+        .send("POST", "/api/mysql/start", Some(&boss), &headers, "")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["state"], "preparing");
+    assert_eq!(seen["message"], "MySQL is still starting.");
 
     // Switched off: phpMyAdmin goes with it.
     let (status, _, body) = rig

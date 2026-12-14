@@ -359,8 +359,9 @@ async fn start_switched_on(state: &AppState, workspaces: &Workspaces, listed: &[
                 program = program.name,
                 "started a program that is switched on"
             ),
-            // The image is being built, or Docker is off: the next look.
-            Err(refused) if matches!(refused.code.as_str(), "preparing" | "off") => {}
+            // It is being set up or still starting, or Docker is off: the
+            // next look.
+            Err(refused) if refused.later() || refused.code == "off" => {}
             Err(refused) => {
                 tracing::warn!(user = owner, program = program.name, error = %refused, "could not start a program that is switched on")
             }

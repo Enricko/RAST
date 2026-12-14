@@ -266,12 +266,16 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
     crate::sandbox::ready_home(&state.db, &state.storage, &user)
         .await
         .map_err(|e| e.public_message())?;
-    let mut started = state.mysql.start(state, &user).await;
-    if started.as_ref().is_err_and(|e| e.code == "unavailable") {
-        // The first start makes the data directory and can outlast one wait
-        // on a slow disk; it goes on meanwhile.
-        started = state.mysql.start(state, &user).await;
-    }
+    let started = loop {
+        match state.mysql.start(state, &user).await {
+            // The first start makes the data directory and can outlast one
+            // wait on a slow disk. The worker says when it took too long.
+            Err(refused) if refused.code == "starting" => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            answer => break answer,
+        }
+    };
     if let Err(refused) = started {
         return Err(if refused.code == "preparing" {
             "MySQL is still being set up on this server; deploy again in a few minutes".into()
@@ -625,6 +629,72 @@ mod tests {
         }
         let long = project(&app.id, &"long-name-".repeat(5)[..48]);
         assert!(plain_name(&user_name(&long, Place::Server, "x"), 32));
+    }
+
+    /// On a slow disk the first start of the owner's server outlasts one
+    /// wait: the worker says it goes on, and the deployment waits for it.
+    #[tokio::test]
+    async fn a_deployment_waits_for_the_owners_first_start() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::config::FileConfig {
+            data_dir: Some(dir.path().join("data")),
+            storage_dir: Some(dir.path().join("storage")),
+            packages_check_interval_minutes: Some(0),
+            worker_socket: Some(dir.path().join("run/worker.sock")),
+            ..Default::default()
+        };
+        let cfg = crate::config::Config::from_parts(None, file, |_| None).unwrap();
+        let state = AppState::new(cfg).await.unwrap();
+        let password = format!("Pw-{}-A1!", uuid::Uuid::new_v4().simple());
+        let role = crate::auth::Role::User;
+        let owner = crate::users::create(
+            &state.db,
+            &state.config,
+            "alice",
+            &password,
+            role,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let home = state.storage.home_dir("alice");
+        let client = home.join(MYSQL_CLIENT_FILE);
+        std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+        std::fs::write(&client, "[client]\nuser=root\npassword=made-here\n").unwrap();
+        let spec = serde_json::from_value(serde_json::json!({
+            "id": MYSQL.app_id, "window": {"entry": "ui/app.js", "sdk": 1}
+        }))
+        .unwrap();
+        let app = crate::apphost::App::for_tests_in_package(
+            MYSQL.app_id,
+            MYSQL.package_id,
+            spec,
+            dir.path().join("mysql"),
+        );
+        state.apps.insert_for_tests(app);
+
+        let socket = MYSQL.control_socket(&state.config.worker_socket);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let worker = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            for answer in [
+                r#"{"ok":false,"code":"starting","message":"MySQL is still starting."}"#,
+                r#"{"ok":true,"state":"running"}"#,
+                r#"{"ok":false,"code":"unavailable","message":"the disk is full"}"#,
+            ] {
+                let (asked, _) = worker.accept().await.unwrap();
+                let mut asked = BufReader::new(asked);
+                asked.read_line(&mut String::new()).await.unwrap();
+                let line = format!("{answer}\n");
+                asked.write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        let started = owners_server(&state, owner.id).await.unwrap();
+        assert_eq!(started, (home, "made-here".to_string()));
+        let error = owners_server(&state, owner.id).await.unwrap_err();
+        assert_eq!(error, "MySQL could not start: the disk is full");
     }
 
     #[test]

@@ -192,8 +192,10 @@ pub static MYSQL: Program = Program {
     // InnoDB writes out what it holds; a hard stop costs a recovery at the
     // next start, never data that was committed.
     stop_grace: Some(25),
-    // The first start makes the data directory: half a minute on a slow disk.
-    ready: Duration::from_secs(75),
+    // The first start makes the data directory, which takes longer on a slow
+    // disk: it goes on, and who asked hears that it is starting. The answer
+    // has to come well within `START_TIMEOUT`.
+    ready: Duration::from_secs(60),
 };
 
 /// phpMyAdmin (the `phpmyadmin` package) for the account's own MySQL server:
