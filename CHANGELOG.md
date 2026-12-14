@@ -44,6 +44,8 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- The buttons and messages in the windows of **phpMyAdmin**, **MySQL** and
+  **VS Code** can be read in the dark theme, also in the versions installed now.
 - **Users & Groups** lists every app in a group's and an account's rules. Mail,
   Web Apps and the apps from App Center (VS Code, Browser, MySQL, WordCraft…)
   were missing, so no rule could be set for them there.

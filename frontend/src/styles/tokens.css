@@ -24,6 +24,9 @@
   --text-dim: #4e5a67;
   --text-faint: #5f6b78;
   --text-on-accent: var(--accent-fg);
+  /* App Center windows written with this name (phpMyAdmin, MySQL, VS Code)
+     fell back to a grey for light pages. Follows --text-dim in every theme. */
+  --text-secondary: var(--text-dim);
 
   /* Borders */
   --border: #dce1e7;
