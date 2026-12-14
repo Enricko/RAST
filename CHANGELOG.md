@@ -21,7 +21,7 @@ this file by `scripts/changelog-section.sh`.
   server of its own, has its own part on the page
   ([docs/MYSQL.md](docs/MYSQL.md#the-servers-own-mysql)).
 - **Web Apps and phpMyAdmin work with the server's MySQL too**, not only with
-  an account's own. An app's **Settings → Database** has the choice, and takes
+  an account's own. An app's **Database** tab has the choice, and takes
   a database that is there already or makes a new one; the app gets a MySQL
   user that can use only that database. Each deployment keeps the database it
   was made with, so rolling back brings it back. Administrators' phpMyAdmin
@@ -96,9 +96,6 @@ this file by `scripts/changelog-section.sh`.
 - The unread count no longer covers the bell in the taskbar.
 - The account, connection and clock panels scroll on a short screen instead of
   running off its top.
-
-### Fixed
-
 - An account's MySQL that takes long to start the first time, on a slow disk,
   is said to be starting; it read "MySQL did not start" although it did. A web
   app's deployment waits for it.
