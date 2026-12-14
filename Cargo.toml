@@ -31,7 +31,7 @@ tower = "0.5"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-http = { version = "0.7", features = ["trace", "cors", "compression-gzip", "request-id"] }
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "mysql", "migrate", "macros", "derive"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "mysql", "tls-rustls-ring-webpki", "migrate", "macros", "derive"] }
 argon2 = "0.6.0"
 rand = "0.9"
 sha2 = "0.10"

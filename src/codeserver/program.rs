@@ -15,6 +15,9 @@ use super::{
     RECONNECT_GRACE_SECS, SOCKET_MOUNT, SOCKET_NAME, URL_PREFIX, WINDOW_CLOSED_STOP,
 };
 
+/// How long a program gets to answer, unless its own entry says otherwise.
+const READY: Duration = Duration::from_secs(25);
+
 /// One kind of workspace program.
 #[derive(Debug)]
 pub struct Program {
@@ -62,6 +65,9 @@ pub struct Program {
     /// its apps' data, a database writing out what it holds) before it is
     /// stopped hard; `None`: stopped at once.
     pub stop_grace: Option<u32>,
+    /// How long it gets to answer on its socket after its container starts
+    /// (less than [`super::START_TIMEOUT`], which waits for all of it).
+    pub ready: Duration,
 }
 
 /// How a program is started.
@@ -117,6 +123,7 @@ pub static CODE: Program = Program {
     launch: Launch::CodeServer,
     keep_prefix: false,
     stop_grace: None,
+    ready: READY,
 };
 
 /// An Android phone (the `android-emulator` package): the package's program
@@ -146,6 +153,7 @@ pub static PHONE: Program = Program {
     launch: Launch::Serve,
     keep_prefix: false,
     stop_grace: Some(18),
+    ready: READY,
 };
 
 /// A MySQL server of the account's own (the `mysql` package): its databases
@@ -177,6 +185,8 @@ pub static MYSQL: Program = Program {
     // InnoDB writes out what it holds; a hard stop costs a recovery at the
     // next start, never data that was committed.
     stop_grace: Some(25),
+    // The first start makes the data directory: half a minute on a slow disk.
+    ready: Duration::from_secs(75),
 };
 
 /// phpMyAdmin (the `phpmyadmin` package) for the account's own MySQL server:
@@ -203,6 +213,7 @@ pub static PHPMYADMIN: Program = Program {
     launch: Launch::Serve,
     keep_prefix: true,
     stop_grace: None,
+    ready: READY,
 };
 
 /// The account's MySQL server keeps its files here, below the home folder:
@@ -340,6 +351,13 @@ mod tests {
         assert!(matches!(PHPMYADMIN.stop, StopWhen::WindowClosed(_)));
         assert!(PHPMYADMIN.keep_prefix && !MYSQL.keep_prefix && !CODE.keep_prefix);
         assert!(MYSQL.stop_grace.is_some() && CODE.stop_grace.is_none());
+        for program in [&CODE, &PHONE, &MYSQL, &PHPMYADMIN] {
+            assert!(
+                program.ready < super::super::START_TIMEOUT,
+                "{}",
+                program.name
+            );
+        }
         assert!(MYSQL.adjustable && PHPMYADMIN.adjustable);
         assert!(!MYSQL.kvm && !PHPMYADMIN.kvm && !MYSQL.shares && !PHPMYADMIN.shares);
         assert!(MYSQL_SOCKET.starts_with(MYSQL_DIR) && MYSQL_CLIENT_FILE.starts_with(MYSQL_DIR));
