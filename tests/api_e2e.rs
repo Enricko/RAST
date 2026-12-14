@@ -8743,6 +8743,173 @@ async fn a_web_app_answers_at_its_own_domain() {
 }
 
 #[tokio::test]
+async fn a_web_app_waits_for_promote_at_its_staging_address() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/staged");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>first</p>").unwrap();
+    let call = |method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let visit = |host: String, path: String| {
+        let router = rast::studio::domains::router(server.state.clone());
+        async move {
+            let request = axum::http::Request::get(path)
+                .header("host", host)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let answer = router.oneshot(request).await.unwrap();
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Shop", "folder": "/staged", "mode": "static"})),
+    )
+    .await;
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let base = format!("/api/studio/projects/{id}");
+    assert_eq!(body["project"]["promote"], "auto");
+    let (status, _) = call("PATCH", base.clone(), Some(json!({"promote": "later"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call("PATCH", base.clone(), Some(json!({"promote": "manual"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["promote"], "manual");
+
+    // It passes the checks and waits: nothing is live yet.
+    let (status, body) = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let project = &body["project"];
+    assert_eq!(project["latest"]["state"], "staged", "{body}");
+    assert_eq!(project["staged"]["number"], 1, "{body}");
+    assert!(project["liveRelease"].is_null(), "{body}");
+    assert_eq!(
+        project["stagingUrl"],
+        format!("/api/studio/projects/{id}/staging/")
+    );
+    assert!(project["baseUrl"].is_null(), "{body}");
+    let (status, page) = call("GET", format!("{base}/staging/"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.as_str().unwrap_or_default().contains("first"),
+        "{page}"
+    );
+    let (status, _, _) = server
+        .request("GET", "/app/shop/", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A base domain: every app at its name under it, staged ones too.
+    let (status, _) = call(
+        "PUT",
+        "/api/studio/base-domain".into(),
+        Some(json!({"domain": "apps"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call(
+        "PUT",
+        "/api/studio/base-domain".into(),
+        Some(json!({"domain": " Apps.Example.invalid. "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["baseDomain"], "apps.example.invalid");
+    let (_, body) = call("GET", base.clone(), None).await;
+    assert_eq!(
+        body["project"]["baseUrl"],
+        "https://shop.apps.example.invalid/"
+    );
+    assert_eq!(
+        body["project"]["stagingUrl"],
+        "https://shop--staging.apps.example.invalid/"
+    );
+    let ask = |name: &str| format!("/.well-known/rast-web-app-domain?domain={name}");
+    let at = || "127.0.0.1:8722".to_string();
+    let staging = "shop--staging.apps.example.invalid".to_string();
+    let live = "shop.apps.example.invalid".to_string();
+    assert_eq!(visit(at(), ask(&staging)).await.0, StatusCode::OK);
+    assert_eq!(visit(at(), ask(&live)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        visit(at(), ask("a.b.apps.example.invalid")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        visit(at(), ask("other.apps.example.invalid")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, page) = visit(staging.clone(), "/".into()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("first"), "{page}");
+    assert_eq!(
+        visit(live.clone(), "/".into()).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Only the staged one can be promoted; then it is live.
+    let (status, _) = call("POST", format!("{base}/releases/7/promote"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, body) = call("POST", format!("{base}/releases/1/promote"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut live_now = Value::Null;
+    for _ in 0..50 {
+        let (_, body) = call("GET", base.clone(), None).await;
+        if body["project"]["liveRelease"] == 1 && body["project"]["status"] != "deploying" {
+            live_now = body;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(live_now["project"]["live"]["state"], "ready", "{live_now}");
+    assert!(live_now["project"]["staged"].is_null(), "{live_now}");
+    let (status, page) = visit(live.clone(), "/".into()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("first"), "{page}");
+    assert_eq!(visit(at(), ask(&staging)).await.0, StatusCode::NOT_FOUND);
+
+    // The next deployment waits while the first stays live.
+    std::fs::write(site.join("index.html"), "<p>second</p>").unwrap();
+    let (_, body) = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["staged"]["number"], 2, "{body}");
+    assert!(visit(live.clone(), "/".into()).await.1.contains("first"));
+    assert!(visit(staging.clone(), "/".into())
+        .await
+        .1
+        .contains("second"));
+    let (status, _) = call("POST", format!("{base}/releases/1/activate"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(visit(staging.clone(), "/".into())
+        .await
+        .1
+        .contains("second"));
+
+    let (status, body) = call(
+        "PUT",
+        "/api/studio/base-domain".into(),
+        Some(json!({"domain": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["baseDomain"].is_null(), "{body}");
+    assert_eq!(visit(live, "/".into()).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_studio_public_folder_stays_inside_its_project() {
     let server = TestServer::start().await;
     server

@@ -127,12 +127,20 @@ pub enum Request {
     },
     /// It works: keep it running, also after the server restarts, and stop
     /// the app's other releases.
-    Keep { app: String, release: u32 },
-    /// Stop and remove one release, or every one of the app.
+    Keep {
+        app: String,
+        release: u32,
+        /// Another release that goes on too: the staged one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        also: Option<u32>,
+    },
+    /// Stop and remove one release, or every one of the app (but `except`).
     Stop {
         app: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        except: Option<u32>,
     },
     /// Run `command` once in the release's running container, in `/app`:
     /// `{success, output}`.

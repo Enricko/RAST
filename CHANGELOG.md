@@ -32,6 +32,12 @@ this file by `scripts/changelog-section.sh`.
   read-only deploy key that RAST makes for it. Each deployment shows its
   commit, and RAST can look for new commits every few minutes and deploy
   them through the same checks. Git runs in a container of the app.
+- **Promote, staging addresses and a base domain**: an app can wait for
+  Promote: a deployment that passes its checks then waits at its staging
+  address while the live one goes on, and the command before it goes live
+  runs at Promote. A base domain (Web Apps → Domains) gives every app
+  `<name>.<base>` and `<name>--staging.<base>` with one wildcard DNS record;
+  Caddy's on-demand certificates ask RAST about these names too.
 - **Deploys on a push or a change**: an app from a repository has a webhook
   address and secret for GitHub, Gitea and GitLab, and deploys right after a
   push to its branch; unsigned calls are refused. An app from a folder can be

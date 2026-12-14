@@ -92,6 +92,37 @@ pub async fn serve_project_request(
             "Deploy this app in Web Apps to see it here.",
         );
     };
+    serve_release(state, project, &live, subpath, request, site).await
+}
+
+/// Answer a request for the project's staged deployment: the newest that
+/// passed its checks and waits for Promote.
+pub async fn serve_staged_request(
+    state: &AppState,
+    project: &SandboxProject,
+    subpath: &str,
+    request: Request,
+    site: &Site,
+) -> Response {
+    match deploy::staged(&state.db, &project.id).await {
+        Ok(Some(staged)) => serve_release(state, project, &staged, subpath, request, site).await,
+        Ok(None) => notice(
+            StatusCode::NOT_FOUND,
+            "Nothing staged",
+            "No deployment of this app waits for Promote.",
+        ),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn serve_release(
+    state: &AppState,
+    project: &SandboxProject,
+    live: &deploy::Release,
+    subpath: &str,
+    request: Request,
+    site: &Site,
+) -> Response {
     if project.stopped {
         return notice(
             StatusCode::SERVICE_UNAVAILABLE,
