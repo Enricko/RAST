@@ -355,6 +355,45 @@ A new server is watched for its first two minutes while the one before it
 keeps running. When it stops answering three times in a row, RAST makes the
 one before it live again by itself and tells you.
 
+**Command before it goes live**, such as `php artisan migrate --force` or
+`python manage.py migrate`, runs in the new deployment once it answers, with
+the app's data. RAST first keeps a copy of `/data` (the newest two copies are
+kept, in the app's `snapshots` folder), and a deployment whose command fails
+does not go live. Only apps with a server can have one.
+
+### Data kept between deploys
+
+Each deployment is a fresh copy of the project, so files the app writes there
+(uploads, a SQLite database, logs) are gone after the next deploy. Paths in
+**Settings → Data kept between deploys**, one per line, live in the app's
+`/data` folder instead, and the deployment gets a link to them. The first
+deploy moves what the project has there into `/data`; later deploys keep what
+the app wrote and drop their own copy.
+
+When the field is empty, RAST keeps what it knows each framework needs:
+Laravel's `storage` and `database/database.sqlite`, and Django's
+`db.sqlite3`. Paths are inside the project, such as `storage` or
+`instance/app.db`.
+
+### The project's rast.toml
+
+A project can carry its settings in a `rast.toml` file in its own folder
+(not RAST's own `rast.toml`), so they travel with the code:
+
+```toml
+build = "npm ci && npm run build"
+start = "node server.js"
+public_dir = "dist"          # for pages without a server
+test = "npm test"
+health = "/health"
+before_live = "npx prisma migrate deploy"
+persist = ["uploads", "data/app.db"]
+```
+
+Every field is optional. What **Settings** says comes first, then
+`rast.toml`, then what RAST finds by itself. A `rast.toml` with a field RAST
+does not know, or a value it cannot use, stops the deploy and says why.
+
 Each app runs in a container of its own as RAST's service account, without
 access to other apps or the server's files, within the memory and cores of
 Control Panel → Settings → App resources. It goes on when RAST restarts and

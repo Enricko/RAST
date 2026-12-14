@@ -27,6 +27,14 @@ this file by `scripts/changelog-section.sh`.
   domain an app keeps its cookies, so sign-ins work. They are served on a
   listener of their own, the new setting `apps_bind` (`127.0.0.1:8722`, or
   `"off"`), where nothing else of RAST answers.
+- **A web app's own rast.toml and the data it keeps**: a `rast.toml` in the
+  project's folder can set its build, start, pages folder, tests, health
+  check, a command before it goes live and the paths kept between deploys;
+  Settings still come first. Paths kept between deploys live in `/data`, so a
+  SQLite database or uploads are no longer lost on the next deploy, and
+  Laravel's `storage` and SQLite file and Django's `db.sqlite3` are kept
+  without any setting. A command before it goes live (database migrations,
+  for example) runs in the new deployment after a copy of `/data` is kept.
 - **Checks before a web app goes live**: a deploy goes through stages (copy,
   build, tests, start, check) and Deployments shows the one it is at or
   stopped at. Settings → **Test command** runs the app's tests after the

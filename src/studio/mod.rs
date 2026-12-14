@@ -13,6 +13,7 @@ pub mod deploy;
 pub mod domains;
 pub mod package;
 pub mod plan;
+pub mod project_file;
 pub mod serve;
 
 use std::path::PathBuf;
@@ -65,6 +66,10 @@ pub struct SandboxProject {
     /// Empty: any HTTP answer at `/` means the app works. Else this path
     /// has to answer 2xx or 3xx ([`deploy::healthy`]).
     pub health_path: String,
+    /// Run in the new release after its check, before it goes live.
+    pub before_live: String,
+    /// Paths kept in `/data` between deploys, one per line.
+    pub persist: String,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -202,6 +207,17 @@ pub fn clean_command(raw: &str) -> AppResult<String> {
     Ok(text.to_string())
 }
 
+impl SandboxProject {
+    /// The paths set in Settings to keep between deploys.
+    pub fn persist_paths(&self) -> Vec<String> {
+        self.persist
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
     SandboxProject {
         id: row.get("id"),
@@ -215,6 +231,8 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         public_dir: row.get("public_dir"),
         test_command: row.get("test_command"),
         health_path: row.get("health_path"),
+        before_live: row.get("before_live"),
+        persist: row.get("persist"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),

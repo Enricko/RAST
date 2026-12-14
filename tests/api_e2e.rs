@@ -5849,6 +5849,93 @@ async fn a_web_apps_checks_are_kept_and_a_failed_stage_is_told() {
 }
 
 #[tokio::test]
+async fn a_web_apps_rast_toml_and_kept_paths_are_used() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/filed");
+    std::fs::create_dir_all(site.join("site")).unwrap();
+    std::fs::write(site.join("site/index.html"), "<p>hello</p>").unwrap();
+    std::fs::write(site.join("rast.toml"), "public_dir = \"site\"\n").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Filed", "folder": "/filed", "mode": "static"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let base = format!("/api/studio/projects/{id}");
+    let deploy = || async {
+        let (status, _, body) = server
+            .request(
+                "POST",
+                &format!("{base}/deploy"),
+                None,
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+
+    // What rast.toml says is used when Settings leave it empty.
+    let body = deploy().await;
+    assert_eq!(body["project"]["live"]["publicDir"], "site", "{body}");
+
+    // A rast.toml RAST cannot read stops the deploy and says why.
+    std::fs::write(
+        site.join("rast.toml"),
+        "public_dir = \"site\"\nport = 3000\n",
+    )
+    .unwrap();
+    let body = deploy().await;
+    assert_eq!(body["project"]["latest"]["state"], "failed", "{body}");
+    let error = body["project"]["latest"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(error.contains("rast.toml"), "{body}");
+    assert_eq!(body["project"]["liveRelease"], 1, "{body}");
+
+    // A command before going live needs a server to run in.
+    std::fs::write(site.join("rast.toml"), "public_dir = \"site\"\n").unwrap();
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &base,
+            Some(json!({"beforeLive": " echo ready ", "persist": ["storage", "storage/logs", "db.sqlite3"]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["beforeLive"], "echo ready");
+    assert_eq!(body["project"]["persist"], "storage\ndb.sqlite3");
+    let body = deploy().await;
+    assert_eq!(body["project"]["latest"]["state"], "failed", "{body}");
+    let error = body["project"]["latest"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(error.contains("needs an app with a server"), "{body}");
+    assert_eq!(body["project"]["latest"]["stage"], "copy", "{body}");
+
+    for bad in ["../outside", "/etc", "a/./b", ""] {
+        let (status, _, body) = server
+            .request(
+                "PATCH",
+                &base,
+                Some(json!({ "persist": [bad] })),
+                admin.headers_with_csrf(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn control_panel_is_always_available_to_users_with_restricted_endpoints() {
     let server = TestServer::start().await;
     server

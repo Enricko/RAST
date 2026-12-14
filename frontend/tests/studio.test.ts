@@ -33,6 +33,7 @@ test("a deployment says where it is, and where it stopped", () => {
   const release: Release = { number: 5, state: "building", stage: "test", kind: "", mode: "server", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: null };
   assert.equal(releaseState(release, false), "Running the tests…");
   assert.equal(releaseState({ ...release, state: "failed" }, false), "Failed at the tests");
+  assert.equal(releaseState({ ...release, state: "failed", stage: "before" }, false), "Failed at the command before it goes live");
   assert.equal(releaseState({ ...release, state: "failed", stage: "" }, false), "Failed");
   assert.equal(releaseState({ ...release, state: "ready", stage: "watch" }, true), "Live, watched for its first minutes");
   assert.equal(releaseState({ ...release, state: "ready", stage: "live" }, true), "Live");

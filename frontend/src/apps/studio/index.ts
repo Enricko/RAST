@@ -691,6 +691,10 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const tests = h("textarea", { class: "input", rows: 2, spellcheck: false, placeholder: "e.g. npm test" }) as HTMLTextAreaElement;
     tests.value = p.testCommand;
     const health = text(p.healthPath, "e.g. /health");
+    const beforeLive = h("textarea", { class: "input", rows: 2, spellcheck: false, placeholder: "e.g. php artisan migrate --force" }) as HTMLTextAreaElement;
+    beforeLive.value = p.beforeLive;
+    const persist = h("textarea", { class: "input", rows: 3, spellcheck: false, placeholder: "e.g. storage\ndatabase/database.sqlite" }) as HTMLTextAreaElement;
+    persist.value = p.persist;
     const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
     save.addEventListener("click", () =>
       act(save, async () => {
@@ -704,6 +708,8 @@ export function mountStudio(ctx: AppContext): AppInstance {
           publicDir: publicDir.value.trim(),
           testCommand: tests.value.trim(),
           healthPath: health.value.trim(),
+          beforeLive: beforeLive.value.trim(),
+          persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
         });
         dirty = false;
         replaceProject(res.project);
@@ -729,6 +735,10 @@ export function mountStudio(ctx: AppContext): AppInstance {
         h("p", { class: "muted" }, "A deployment that fails a check never reaches visitors: the live one stays. A new server is watched for its first two minutes, and when it stops answering the one before it comes back."),
         field("Test command", tests, "Runs after the build, without the app's data. Empty: no tests."),
         field("Health check path", health, "Has to answer 2xx or 3xx three times in a row, asked at localhost. Empty: any answer at / counts."),
+        field("Command before it goes live", beforeLive, "Runs in the new release once it answers, for example database migrations. A copy of /data is kept first. Empty: none."),
+        h("h4", {}, "Data kept between deploys"),
+        h("p", { class: "muted" }, "Each path, one per line, lives in the app's /data folder instead of the release, so a deploy does not replace it. Empty: what rast.toml says, else what RAST knows of the framework (Laravel's storage and SQLite file, Django's db.sqlite3)."),
+        field("Paths", persist),
         h("div", {}, save),
       ),
     );

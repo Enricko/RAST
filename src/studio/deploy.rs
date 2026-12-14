@@ -23,7 +23,7 @@ use tokio::{
 use super::{
     changed,
     containers::{self, Client, Listed, Request},
-    get_project, load_owner, plan, resolve_project_dir, SandboxProject,
+    get_project, load_owner, plan, project_file, resolve_project_dir, SandboxProject,
 };
 use crate::{
     auth::AuthUser,
@@ -49,6 +49,8 @@ const WATCH: Duration = Duration::from_secs(120);
 const WATCH_STEP: Duration = Duration::from_secs(10);
 /// Checks in a row that a watched release fails before RAST goes back.
 const WATCH_MISSES: u32 = 3;
+/// Copies of `/data` kept from before a release's `before_live` command.
+const KEPT_SNAPSHOTS: usize = 2;
 /// How long what runs is believed before Docker is asked again.
 const FRESH: Duration = Duration::from_secs(5);
 /// The most of a build's output that is shown.
@@ -402,6 +404,7 @@ fn stage_name(stage: &str) -> &'static str {
         "build" => "the build",
         "test" => "the tests",
         "start" | "check" => "the check that the app answers",
+        "before" => "the command before it goes live",
         "watch" => "the first minutes live",
         _ => "the deploy",
     }
@@ -444,10 +447,42 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     make().map_err(|e| format!("cannot make the release's folder: {e}"))?;
     copy_project(state, project, &app).await?;
 
-    let looked = app.clone();
-    let mut plan = tokio::task::spawn_blocking(move || plan::detect(&looked))
-        .await
-        .map_err(|e| e.to_string())?;
+    let (looked, kept) = (app.clone(), base.join("data"));
+    let (mut plan, file, usual) = tokio::task::spawn_blocking(move || {
+        let file = project_file::read(&looked)?.unwrap_or_default();
+        Ok::<_, String>((
+            plan::detect(&looked),
+            file,
+            project_file::usual_persist(&looked, &kept),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // Settings, then rast.toml, then what RAST found.
+    let pick = |set: &str, written: &Option<String>| -> Option<String> {
+        if !set.is_empty() {
+            Some(set.to_string())
+        } else {
+            written.clone()
+        }
+    };
+    if let Some(build) = &file.build {
+        plan.build = build.clone();
+    }
+    if let Some(start) = &file.start {
+        plan.command = start.clone();
+    }
+    if let Some(public) = &file.public_dir {
+        plan.public_dir = public.clone();
+    }
+    let tests = pick(&project.test_command, &file.test).unwrap_or_default();
+    let health = pick(&project.health_path, &file.health).unwrap_or_default();
+    let before_live = pick(&project.before_live, &file.before_live).unwrap_or_default();
+    let persist = if !project.persist.is_empty() {
+        project.persist_paths()
+    } else {
+        file.persist.clone().unwrap_or(usual)
+    };
     if !project.build_command.is_empty() {
         plan.build = project.build_command.clone();
     }
@@ -461,10 +496,15 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         "static" => plan.command.clear(),
         "server" if plan.command.is_empty() => {
             return Err(
-                "RAST does not know how to start this app: set a start command in Settings".into(),
+                "RAST does not know how to start this app: set a start command in Settings or in rast.toml".into(),
             )
         }
         _ => {}
+    }
+    if !before_live.is_empty() && !plan.is_server() {
+        return Err(
+            "a command before it goes live needs an app with a server; this one is pages".into(),
+        );
     }
     let env = env_of(state, project).map_err(text)?;
     let limits = crate::resources::for_role(&state.db, crate::auth::Role::Admin).await;
@@ -504,13 +544,13 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         }
     }
 
-    if !project.test_command.is_empty() {
+    if !tests.is_empty() {
         set_stage(state, &project.id, number, "test").await;
         changed(state, project, "testing");
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
-            command: project.test_command.clone(),
+            command: tests.clone(),
             env: env.clone(),
             limits,
             tests: true,
@@ -536,6 +576,21 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         .live_release
         .filter(|_| project.deployed && !project.stopped);
     if plan.is_server() {
+        if !persist.is_empty() {
+            let (release, data) = (app.clone(), base.join("data"));
+            let kept = persist.clone();
+            tokio::task::spawn_blocking(move || keep_in_data(&release, &data, &kept))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("cannot keep the paths in /data: {e}"))?;
+            note(
+                &folder,
+                &format!(
+                    "RAST: kept in /data between deploys: {}",
+                    persist.join(", ")
+                ),
+            );
+        }
         let request = Request::Run {
             app: project.id.clone(),
             release: number,
@@ -544,7 +599,12 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             limits,
         };
         set_stage(state, &project.id, number, "start").await;
-        start_and_check(state, &project.id, number, &request, &project.health_path).await?;
+        start_and_check(state, &project.id, number, &request, &health).await?;
+        if !before_live.is_empty() {
+            set_stage(state, &project.id, number, "before").await;
+            changed(state, project, "before-live");
+            run_before_live(state, &project.id, number, &before_live).await?;
+        }
     } else {
         let looked = app.clone();
         let chosen = plan.public_dir.clone();
@@ -561,7 +621,132 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     }
     go_live(state, &project.id, number, Live::Watched).await?;
     let (state, project) = (state.clone(), project.clone());
-    tokio::spawn(async move { watch(&state, &project, number, before).await });
+    tokio::spawn(async move { watch(&state, &project, number, before, &health).await });
+    Ok(())
+}
+
+/// Add a line of RAST's own to the release's build log.
+fn note(folder: &Path, line: &str) {
+    let log = folder.join("build.log");
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log);
+    if let Ok(mut file) = file {
+        use std::io::Write;
+        let _ = writeln!(file, "\n{line}");
+    }
+}
+
+/// Keep `paths` of a release in the app's data folder, and link to them
+/// from the release (`/data/<path>` in its container). The first deploy
+/// moves what the project has there; later ones drop their own copy for
+/// what the app kept.
+fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
+    for path in paths {
+        let in_release = app.join(path);
+        let in_data = data.join(path);
+        // What the project or the app put there is never followed out.
+        if !plain_inside(app, &in_release)? || !plain_inside(data, &in_data)? {
+            return Err(io::Error::other(format!("{path} leads through a link")));
+        }
+        if let Some(parent) = in_data.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let have = std::fs::symlink_metadata(&in_release).ok();
+        let kept = std::fs::symlink_metadata(&in_data).is_ok();
+        match have {
+            Some(_) if !kept => std::fs::rename(&in_release, &in_data)?,
+            Some(meta) if meta.is_dir() => std::fs::remove_dir_all(&in_release)?,
+            Some(_) => std::fs::remove_file(&in_release)?,
+            None => {}
+        }
+        if let Some(parent) = in_release.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(Path::new(containers::DATA_MOUNT).join(path), &in_release)?;
+    }
+    Ok(())
+}
+
+/// Whether every folder between `root` and `path` is a real folder (or not
+/// there yet), not a link.
+fn plain_inside(root: &Path, path: &Path) -> io::Result<bool> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(false);
+    };
+    let mut at = root.to_path_buf();
+    let parts: Vec<_> = relative.components().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+/// Run the release's `before_live` command in its container (database
+/// migrations, for example), after a copy of `/data` is kept.
+async fn run_before_live(
+    state: &AppState,
+    id: &str,
+    number: u32,
+    command: &str,
+) -> Result<(), String> {
+    let base = containers::app_dir(&state.config.data_dir, id);
+    let folder = containers::release_dir(&state.config.data_dir, id, number);
+    let (data, snapshots) = (base.join("data"), base.join("snapshots"));
+    let copied = tokio::task::spawn_blocking(move || snapshot(&data, &snapshots, number))
+        .await
+        .map_err(|e| e.to_string())?;
+    copied.map_err(|e| format!("cannot keep a copy of /data before the command: {e}"))?;
+    note(
+        &folder,
+        &format!("== RAST: before it goes live ==\n$ {command}"),
+    );
+    let request = Request::Exec {
+        app: id.to_string(),
+        release: number,
+        command: command.to_string(),
+    };
+    let ran = state
+        .studio
+        .client
+        .call(&request)
+        .await
+        .map_err(|refused| refused.message)?;
+    note(
+        &folder,
+        ran["output"].as_str().unwrap_or_default().trim_end(),
+    );
+    if ran["success"] != Value::Bool(true) {
+        return Err(format!(
+            "the command before it goes live failed; a copy of /data from before it is kept as snapshot {number}"
+        ));
+    }
+    Ok(())
+}
+
+/// Copy the data folder to `snapshots/<number>`; only the newest few stay.
+fn snapshot(data: &Path, snapshots: &Path, number: u32) -> io::Result<()> {
+    std::fs::create_dir_all(snapshots)?;
+    let to = snapshots.join(number.to_string());
+    if std::fs::symlink_metadata(&to).is_ok() {
+        std::fs::remove_dir_all(&to)?;
+    }
+    copy_tree(data, &to)?;
+    let mut kept: Vec<u32> = std::fs::read_dir(snapshots)?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    kept.sort_unstable_by(|a, b| b.cmp(a));
+    for old in kept.into_iter().skip(KEPT_SNAPSHOTS) {
+        std::fs::remove_dir_all(snapshots.join(old.to_string()))?;
+    }
     Ok(())
 }
 
@@ -760,7 +945,13 @@ fn judge(status: u16, health_path: &str) -> Health {
 
 /// Watch a release that just went live, with the one before it still
 /// running; go back to that one when the new one stops answering.
-async fn watch(state: &AppState, project: &SandboxProject, number: u32, before: Option<u32>) {
+async fn watch(
+    state: &AppState,
+    project: &SandboxProject,
+    number: u32,
+    before: Option<u32>,
+    health: &str,
+) {
     let since = Instant::now();
     let mut misses = 0;
     loop {
@@ -784,7 +975,7 @@ async fn watch(state: &AppState, project: &SandboxProject, number: u32, before: 
             return;
         }
         let good = match state.studio.port_again(&project.id, number).await {
-            Some(port) => healthy(port, &now.health_path).await == Health::Good,
+            Some(port) => healthy(port, health).await == Health::Good,
             None => false,
         };
         misses = if good { 0 } else { misses + 1 };
@@ -1259,6 +1450,80 @@ pub async fn disk_used(state: &AppState, id: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_paths_live_in_data_and_survive_a_deploy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, data) = (dir.path().join("1"), dir.path().join("data"));
+        std::fs::create_dir_all(first.join("storage/logs")).unwrap();
+        std::fs::write(first.join("storage/logs/a.log"), "one").unwrap();
+        std::fs::write(first.join("db.sqlite3"), "rows").unwrap();
+        let paths = ["storage".to_string(), "db.sqlite3".to_string()];
+        keep_in_data(&first, &data, &paths).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.join("db.sqlite3")).unwrap(),
+            "rows"
+        );
+        assert_eq!(
+            std::fs::read_link(first.join("storage")).unwrap(),
+            Path::new("/data/storage")
+        );
+        // The next release brings an empty database: the kept one stays.
+        let second = dir.path().join("2");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("db.sqlite3"), "").unwrap();
+        keep_in_data(&second, &data, &paths).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.join("db.sqlite3")).unwrap(),
+            "rows"
+        );
+        assert_eq!(
+            std::fs::read_link(second.join("db.sqlite3")).unwrap(),
+            Path::new("/data/db.sqlite3")
+        );
+        assert!(std::fs::read_link(second.join("storage")).is_ok());
+    }
+
+    #[test]
+    fn a_kept_path_is_never_followed_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, data, away) = (
+            dir.path().join("app"),
+            dir.path().join("data"),
+            dir.path().join("away"),
+        );
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(&away, app.join("storage")).unwrap();
+        let paths = ["storage/app".to_string()];
+        assert!(keep_in_data(&app, &data, &paths).is_err());
+        std::fs::remove_file(app.join("storage")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&away, data.join("storage")).unwrap();
+        assert!(keep_in_data(&app, &data, &paths).is_err());
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_the_newest_snapshots_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, snapshots) = (dir.path().join("data"), dir.path().join("snapshots"));
+        std::fs::create_dir_all(&data).unwrap();
+        for number in 1..=4 {
+            std::fs::write(data.join("db"), number.to_string()).unwrap();
+            snapshot(&data, &snapshots, number).unwrap();
+        }
+        let mut kept: Vec<String> = std::fs::read_dir(&snapshots)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["3", "4"]);
+        assert_eq!(
+            std::fs::read_to_string(snapshots.join("3/db")).unwrap(),
+            "3"
+        );
+    }
 
     #[test]
     fn a_copy_keeps_the_project_and_nothing_from_outside() {

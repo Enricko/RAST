@@ -32,6 +32,8 @@ pub const APP_MOUNT: &str = "/app";
 pub const DATA_MOUNT: &str = "/data";
 /// How long a build may take.
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a command before going live may run.
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const MAX_ENV: usize = 200;
 pub const MAX_ENV_BYTES: usize = 48 * 1024;
 pub const MAX_COMMAND: usize = 4096;
@@ -132,6 +134,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<u32>,
     },
+    /// Run `command` once in the release's running container, in `/app`:
+    /// `{success, output}`.
+    Exec {
+        app: String,
+        release: u32,
+        command: String,
+    },
     /// What the release printed last: `{lines}`.
     Logs {
         app: String,
@@ -166,6 +175,7 @@ impl Client {
     pub async fn call(&self, request: &Request) -> Result<Value, Refused> {
         let limit = match request {
             Request::Build { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
+            Request::Exec { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
             _ => Duration::from_secs(90),
         };
         match tokio::time::timeout(limit, self.exchange(request)).await {
