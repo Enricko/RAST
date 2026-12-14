@@ -617,10 +617,26 @@ export function mountStudio(ctx: AppContext): AppInstance {
             { class: "st-steps" },
             h("ol", {}, ...steps.map((step) => h("li", {}, step))),
             h("dl", { class: "st-record" }, ...(d.record ? [copyCell("Type", d.record.kind), copyCell("Name", d.record.name), copyCell("Value", d.record.value)] : [])),
+            setup.cloudflare && d.record ? cloudflareButton(p, d) : null,
             h("p", { class: "small muted" }, "RAST keeps checking and shows Live when it is done. A new record takes minutes; changed nameservers can take up to a day."),
           )
         : null,
     );
+  }
+
+  /** Have RAST add the domain's record at Cloudflare with its token. */
+  function cloudflareButton(p: ProjectView, d: WebDomain): HTMLElement {
+    const button = h("button", { class: "btn btn-sm", type: "button" }, "Add this record at Cloudflare") as HTMLButtonElement;
+    button.addEventListener("click", () =>
+      act(button, async () => {
+        const res = await ctx.api.post<{ project: ProjectView; made: boolean }>(path(p.id, `/domains/${encodeURIComponent(d.domain)}/cloudflare`), {});
+        dirty = false;
+        replaceProject(res.project);
+        render();
+        ctx.toast.success(res.made ? `Added the record for ${d.domain} at Cloudflare.` : `Cloudflare has this record for ${d.domain} already.`);
+      }),
+    );
+    return h("div", {}, button);
   }
 
   function copyCell(label: string, value: string): HTMLElement {
@@ -704,7 +720,55 @@ export function mountStudio(ctx: AppContext): AppInstance {
         base,
         `Such as shop.${example}, and shop--staging.${example} for a deployment that waits for Promote. Once: a DNS record *.${example} that leads to this server, and certificates for those names from your web server (Caddy's on-demand TLS asks http://${listen}/.well-known/rast-web-app-domain first). Empty: none.`,
       ),
-      h("div", {}, save),
+      h("div", { class: "row" }, save, ...(setup.baseDomain && setup.cloudflare ? [baseAtCloudflare(setup.baseDomain)] : [])),
+      cloudflareForm(setup),
+    );
+  }
+
+  function baseAtCloudflare(base: string): HTMLButtonElement {
+    const button = h("button", { class: "btn btn-sm", type: "button" }, `Add *.${base} at Cloudflare`) as HTMLButtonElement;
+    button.addEventListener("click", () =>
+      act(button, async () => {
+        const res = await ctx.api.post<DomainSetup & { made: boolean }>("/api/studio/base-domain/cloudflare", {});
+        ctx.toast.success(res.made ? `Added *.${base} at Cloudflare.` : `Cloudflare has *.${base} already.`);
+      }),
+    );
+    return button;
+  }
+
+  /** A Cloudflare API token, for RAST to add the DNS records itself. */
+  function cloudflareForm(setup: DomainSetup): HTMLElement {
+    const token = h("input", { class: "input", type: "password", autocomplete: "off", spellcheck: false, placeholder: setup.cloudflare ? "Kept. Write a new one to replace it." : "" }) as HTMLInputElement;
+    const save = h("button", { class: "btn btn-sm", type: "button" }, "Save token") as HTMLButtonElement;
+    save.addEventListener("click", () =>
+      act(save, async () => {
+        const value = token.value.trim();
+        if (!value) throw new Error("Paste the token first.");
+        await ctx.api.put("/api/studio/cloudflare", { token: value });
+        dirty = false;
+        ctx.toast.success("Cloudflare accepted the token.");
+        await load(true);
+      }),
+    );
+    const forget = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Forget token") as HTMLButtonElement;
+    forget.addEventListener("click", () =>
+      act(forget, async () => {
+        await ctx.api.put("/api/studio/cloudflare", { token: "" });
+        dirty = false;
+        ctx.toast.success("Forgot the token.");
+        await load(true);
+      }),
+    );
+    return h(
+      "div",
+      { class: "st-form" },
+      h("h4", {}, "Cloudflare"),
+      field(
+        "API token",
+        token,
+        "Only for domains whose DNS is at Cloudflare. Make it in Cloudflare: My Profile → API Tokens → Create Token, with Zone → Zone → Read and Zone → DNS → Edit, for the zones of your apps. RAST keeps it encrypted, never shows it again, and only adds records; one that leads elsewhere stays as it is.",
+      ),
+      h("div", { class: "row" }, save, ...(setup.cloudflare ? [forget] : [])),
     );
   }
 
@@ -788,6 +852,25 @@ export function mountStudio(ctx: AppContext): AppInstance {
         ),
         field("Deploy new commits by themselves", poll, "RAST looks at the branch every this many minutes and deploys a new commit, through the same checks. 0: only when you deploy."),
         ...webhookSection(),
+        ...previewSection(),
+      ];
+    };
+    const previews = h("input", { type: "checkbox", checked: p.previews }) as HTMLInputElement;
+    const previewSection = (): HTMLElement[] => {
+      if (p.previewOf !== "") {
+        return [h("p", { class: "small muted" }, `The preview of pull request #${p.previewNumber}. It goes when the pull request is closed or merged.`)];
+      }
+      return [
+        h(
+          "label",
+          { class: "st-field" },
+          h("span", { class: "row" }, previews, h("span", {}, "Deploy each pull request as a preview")),
+          h(
+            "span",
+            { class: "small muted" },
+            "Through the webhook, with pull request events on: each pull request to this branch from the same repository is deployed, through the same checks, as an app of its own named pr-<number>--…. It goes when the pull request is closed or merged. Pull requests from forks are never run.",
+          ),
+        ),
       ];
     };
     const webhookSection = (): HTMLElement[] => {
@@ -829,7 +912,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           { class: "st-field" },
           h("span", {}, "Webhook secret"),
           shown(secret),
-          h("span", { class: "small muted" }, "GitHub and Gitea: Settings → Webhooks, content type application/json, this secret, push events. GitLab: the secret goes in Secret token. The server has to be reachable from the internet."),
+          h("span", { class: "small muted" }, "GitHub and Gitea: Settings → Webhooks, content type application/json, this secret, push events (and pull requests, for previews). GitLab: the secret goes in Secret token, with push and merge request events. The server has to be reachable from the internet."),
           h("div", { class: "row" }, copyOf("Copy secret", secret, "Copied the webhook secret."), renew),
         ),
       ];
@@ -883,6 +966,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           mysql: database.checked,
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
           ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim(), pollMinutes: Number(poll.value) || 0 } : {}),
+          ...(fromGit && p.previewOf === "" ? { previews: previews.checked } : {}),
           ...(!fromGit && !p.onServer ? { watchFolder: watch.checked } : {}),
         });
         dirty = false;

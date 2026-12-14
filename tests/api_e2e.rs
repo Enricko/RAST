@@ -6339,6 +6339,287 @@ async fn a_web_apps_webhook_has_to_be_signed_and_a_folder_can_be_watched() {
 }
 
 #[tokio::test]
+async fn a_web_apps_cloudflare_records_need_a_token_and_a_name() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (status, _, body) = server
+        .request("GET", "/api/studio/domains", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cloudflare"], false, "{body}");
+
+    // Not a token: refused before Cloudflare is asked. None: forgotten.
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/studio/cloudflare",
+            Some(json!({"token": "not a token"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/studio/cloudflare",
+            Some(json!({"token": ""})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cloudflare"], false);
+
+    // No base domain, then no token: nothing to make.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/base-domain/cloudflare",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = server
+        .request(
+            "PUT",
+            "/api/studio/base-domain",
+            Some(json!({"domain": "apps.example.com"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/base-domain/cloudflare",
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("token"),
+        "{body}"
+    );
+
+    // Only a domain of the app's own.
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>hi</p>").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Site", "folder": "/site"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("/api/studio/projects/{id}/domains/shop.example.com/cloudflare"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn a_web_apps_pull_request_is_a_preview_until_it_is_closed() {
+    use hmac::Mac;
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Shop", "gitUrl": "https://github.com/you/shop.git"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let key = body["project"]["hookSecret"].as_str().unwrap().to_string();
+    assert_eq!(body["project"]["previews"], false, "{body}");
+    let hook = format!("/api/studio/hooks/{id}");
+    let send = |action: &str, head: u64| {
+        let payload = json!({
+            "action": action,
+            "number": 7,
+            "pull_request": {
+                "head": {"repo": {"id": head}},
+                "base": {"ref": "main", "repo": {"id": 1}},
+            },
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(&bytes);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", "pull_request".parse().unwrap());
+        headers.insert(
+            "x-hub-signature-256",
+            format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+                .parse()
+                .unwrap(),
+        );
+        (bytes, headers)
+    };
+    let previews = || async {
+        let (status, _, body) = server
+            .request("GET", "/api/studio/projects", None, admin.headers())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["previewOf"] == id.as_str())
+            .cloned()
+            .collect::<Vec<Value>>()
+    };
+
+    // Previews off: a pull request deploys nothing.
+    let (bytes, headers) = send("opened", 1);
+    let (status, body) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deploying"], false);
+    assert!(previews().await.is_empty());
+
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{id}"),
+            Some(json!({"previews": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["previews"], true);
+
+    // A fork's pull request is never run.
+    let (bytes, headers) = send("opened", 2);
+    let (status, body) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deploying"], false);
+    assert!(previews().await.is_empty());
+
+    // One from the same repository is an app of its own, from its ref.
+    let (bytes, headers) = send("opened", 1);
+    let (status, body) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deploying"], true);
+    let made = previews().await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    let preview = &made[0];
+    assert_eq!(preview["slug"], "pr-7--shop");
+    assert_eq!(preview["previewNumber"], 7);
+    assert_eq!(preview["gitBranch"], "refs/pull/7/head");
+    assert_eq!(preview["gitUrl"], "https://github.com/you/shop.git");
+    assert!(preview["hookSecret"].is_null(), "{preview}");
+    let preview_id = preview["id"].as_str().unwrap().to_string();
+    // A preview has no previews of its own.
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{preview_id}"),
+            Some(json!({"previews": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Saved as it is, it keeps its address; it cannot have another.
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{preview_id}"),
+            Some(json!({"slug": "pr-7--shop", "name": "Shop · PR #7"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["slug"], "pr-7--shop");
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{preview_id}"),
+            Some(json!({"slug": "shop-7"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // A new commit deploys the same preview again.
+    let (bytes, headers) = send("synchronize", 1);
+    let (status, _) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(previews().await.len(), 1);
+
+    // Closed: the preview goes.
+    let (bytes, headers) = send("closed", 1);
+    let (status, body) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deploying"], false);
+    let mut gone = false;
+    for _ in 0..60 {
+        if previews().await.is_empty() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert!(gone, "the preview stayed");
+
+    // An app from a folder has no pull requests.
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>hi</p>").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Site", "folder": "/site"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plain = body["project"]["id"].as_str().unwrap().to_string();
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{plain}"),
+            Some(json!({"previews": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
 async fn control_panel_is_always_available_to_users_with_restricted_endpoints() {
     let server = TestServer::start().await;
     server

@@ -4,7 +4,10 @@
 //! * `POST /api/studio/hooks/{id}`: a webhook call, signed with the app's
 //!   secret (`X-Hub-Signature-256`, `X-Gitea-Signature`) or carrying it
 //!   (`X-Gitlab-Token`). A push to the app's branch deploys its newest
-//!   commit, through the same checks as any deploy.
+//!   commit, through the same checks as any deploy. With previews on, a pull
+//!   request (merge request) to that branch from the same repository is
+//!   deployed as an app of its own ([`super::previews`]), again at each
+//!   push to it, and removed when it is closed or merged.
 
 use std::{
     collections::HashMap,
@@ -47,6 +50,14 @@ pub enum Call {
     Ping,
     /// A push to this branch.
     Push(String),
+    /// A pull request to `target`, from the same repository: opened or
+    /// pushed to (`open`), or closed or merged.
+    Review {
+        number: u64,
+        git_ref: String,
+        target: String,
+        open: bool,
+    },
     /// Something else: nothing to do.
     Other,
 }
@@ -85,11 +96,16 @@ pub fn read_call(headers: &HeaderMap, body: &[u8], secret: &str) -> Result<Call,
         .unwrap_or_default();
     match event {
         "ping" => return Ok(Call::Ping),
-        "push" | "Push Hook" => {}
+        "push" | "Push Hook" | "pull_request" | "Merge Request Hook" => {}
         _ => return Ok(Call::Other),
     }
     let payload: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "the call's body is not JSON")?;
+    match event {
+        "pull_request" => return Ok(pull_request(&payload)),
+        "Merge Request Hook" => return Ok(merge_request(&payload)),
+        _ => {}
+    }
     // A deleted branch has no commit to deploy.
     if payload["deleted"] == serde_json::Value::Bool(true) {
         return Ok(Call::Other);
@@ -103,6 +119,63 @@ pub fn read_call(headers: &HeaderMap, body: &[u8], secret: &str) -> Result<Call,
             None => Call::Other,
         },
     )
+}
+
+/// GitHub's and Gitea's pull request: only from a branch of the same
+/// repository, whose people may already push to it.
+fn pull_request(payload: &serde_json::Value) -> Call {
+    let request = &payload["pull_request"];
+    let (head, base) = (
+        &request["head"]["repo"]["id"],
+        &request["base"]["repo"]["id"],
+    );
+    let open = match payload["action"].as_str().unwrap_or_default() {
+        "opened" | "reopened" | "synchronize" | "synchronized" => true,
+        "closed" => false,
+        _ => return Call::Other,
+    };
+    let (Some(number), Some(target)) = (
+        payload["number"].as_u64().filter(|n| *n > 0),
+        request["base"]["ref"].as_str(),
+    ) else {
+        return Call::Other;
+    };
+    // A fork's code is someone else's: never run here.
+    if head.is_null() || head != base {
+        return Call::Other;
+    }
+    Call::Review {
+        number,
+        git_ref: format!("refs/pull/{number}/head"),
+        target: target.to_string(),
+        open,
+    }
+}
+
+/// GitLab's merge request, from the same project.
+fn merge_request(payload: &serde_json::Value) -> Call {
+    let request = &payload["object_attributes"];
+    let open = match request["action"].as_str().unwrap_or_default() {
+        "open" | "reopen" | "update" => true,
+        "close" | "merge" => false,
+        _ => return Call::Other,
+    };
+    let (Some(number), Some(target)) = (
+        request["iid"].as_u64().filter(|n| *n > 0),
+        request["target_branch"].as_str(),
+    ) else {
+        return Call::Other;
+    };
+    let (source, into) = (&request["source_project_id"], &request["target_project_id"]);
+    if source.is_null() || source != into {
+        return Call::Other;
+    }
+    Call::Review {
+        number,
+        git_ref: format!("refs/merge-requests/{number}/head"),
+        target: target.to_string(),
+        open,
+    }
 }
 
 /// Answer a webhook call for app `id`: `Ok(true)` when a deploy will start.
@@ -126,6 +199,24 @@ pub async fn answer(
     let call = read_call(headers, body, &secret).map_err(AppError::Unauthorized)?;
     let branch = match call {
         Call::Push(branch) => branch,
+        Call::Review {
+            number,
+            git_ref,
+            target,
+            open,
+        } => {
+            if !project.previews || target != project.git_branch || !project.preview_of.is_empty() {
+                return Ok(false);
+            }
+            if !open {
+                super::previews::close(state, &project, number).await?;
+                return Ok(false);
+            }
+            let preview = super::previews::open(state, &project, number, &git_ref).await?;
+            let state = state.clone();
+            tokio::spawn(async move { deploy_when_free(&state, &preview).await });
+            return Ok(true);
+        }
         Call::Ping | Call::Other => return Ok(false),
     };
     if branch != project.git_branch || project.stopped {
@@ -357,6 +448,67 @@ mod tests {
         assert_eq!(read_call(&gone, deleted, "s3cret"), Ok(Call::Other));
         assert_eq!(new_secret().len(), 48);
         assert_ne!(new_secret(), new_secret());
+    }
+
+    #[test]
+    fn pull_requests_from_the_same_repository_are_previews_and_forks_are_not() {
+        let github = |action: &str, head: serde_json::Value| {
+            serde_json::json!({
+                "action": action,
+                "number": 7,
+                "pull_request": {
+                    "head": {"repo": {"id": head}},
+                    "base": {"ref": "main", "repo": {"id": 1}},
+                },
+            })
+        };
+        let review = |open: bool| Call::Review {
+            number: 7,
+            git_ref: "refs/pull/7/head".into(),
+            target: "main".into(),
+            open,
+        };
+        for action in ["opened", "reopened", "synchronize", "synchronized"] {
+            assert_eq!(
+                pull_request(&github(action, 1.into())),
+                review(true),
+                "{action}"
+            );
+        }
+        assert_eq!(pull_request(&github("closed", 1.into())), review(false));
+        assert_eq!(pull_request(&github("labeled", 1.into())), Call::Other);
+        // A fork, or a head whose repository is gone: never run.
+        assert_eq!(pull_request(&github("opened", 2.into())), Call::Other);
+        assert_eq!(
+            pull_request(&github("opened", serde_json::Value::Null)),
+            Call::Other
+        );
+
+        let gitlab = |action: &str, source: u64| {
+            serde_json::json!({
+                "object_attributes": {
+                    "action": action,
+                    "iid": 3,
+                    "target_branch": "main",
+                    "source_project_id": source,
+                    "target_project_id": 9,
+                },
+            })
+        };
+        let merge = |open: bool| Call::Review {
+            number: 3,
+            git_ref: "refs/merge-requests/3/head".into(),
+            target: "main".into(),
+            open,
+        };
+        for action in ["open", "reopen", "update"] {
+            assert_eq!(merge_request(&gitlab(action, 9)), merge(true), "{action}");
+        }
+        for action in ["close", "merge"] {
+            assert_eq!(merge_request(&gitlab(action, 9)), merge(false), "{action}");
+        }
+        assert_eq!(merge_request(&gitlab("approved", 9)), Call::Other);
+        assert_eq!(merge_request(&gitlab("open", 4)), Call::Other);
     }
 
     #[test]

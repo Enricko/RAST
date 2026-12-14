@@ -387,6 +387,15 @@ container of the app, never on the server itself.
   A call that is not signed with the secret is refused; a push to another
   branch, or a ping, deploys nothing. The server has to be reachable from the
   internet for this, and **New secret** makes another one.
+- **Previews of pull requests**: with **Deploy each pull request as a
+  preview** on and the webhook's pull request events (GitLab: merge request
+  events) on, each pull request to the app's branch is deployed through the
+  same checks as an app of its own, `pr-<number>--<name>` (at
+  `/app/pr-7--shop/` and under the base domain), with the app's settings,
+  deploy key and Variables but not its domains or database. A new commit
+  deploys it again; it goes when the pull request is closed or merged, or
+  when previews are turned off. Pull requests from forks are never run. An
+  app has 10 previews at most.
 
 Submodules and Git LFS files are not fetched.
 
@@ -501,6 +510,13 @@ waits for Promote at `shop--staging.apps.example.com`. It needs, once, a DNS
 record `*.apps.example.com` that leads to this server, and certificates for
 those names from the web server in front of RAST
 ([how](INSTALL.md#domains-for-web-apps)).
+
+**Cloudflare**: for domains whose DNS is at Cloudflare, give RAST an API
+token (Cloudflare: My Profile → API Tokens, with Zone → Read and DNS → Edit)
+and it adds the records itself: **Add this record at Cloudflare** beside a
+domain's record, and **Add \*.apps.example.com at Cloudflare** beside the
+base domain. RAST keeps the token encrypted and never shows it again, and
+only adds records: one that leads elsewhere stays, and RAST tells you.
 
 A domain opens the app for everyone, so it answers while **Who can open it**
 is **Everyone with the address**. Choose a domain unrelated to

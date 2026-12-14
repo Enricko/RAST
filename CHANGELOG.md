@@ -38,6 +38,13 @@ this file by `scripts/changelog-section.sh`.
   runs at Promote. A base domain (Web Apps → Domains) gives every app
   `<name>.<base>` and `<name>--staging.<base>` with one wildcard DNS record;
   Caddy's on-demand certificates ask RAST about these names too.
+- **Previews of pull requests**: an app from a repository can deploy each
+  pull request to its branch, from the same repository, as an app of its own
+  (`pr-<n>--<name>`) through the same checks, and removes it when the pull
+  request is closed or merged. GitHub, Gitea and GitLab; forks never run.
+- **DNS records at Cloudflare**: with a Cloudflare API token, Web Apps →
+  Domains adds a domain's record, or the base domain's wildcard, itself. It
+  never changes a record that is there already.
 - **A MySQL database for a web app**: Settings → A MySQL database makes one
   on the owner's MySQL server from App Center at the next deploy, with a user
   that may use only it, and gives the app `DB_*` and `DATABASE_URL`. The app
