@@ -2,7 +2,7 @@
 //! with the project's folder, and the app reads them there by itself; RAST
 //! shows them next to the app's own Variables, which go before them.
 
-use std::{io, path::Path, time::UNIX_EPOCH};
+use std::{collections::BTreeMap, io, path::Path, time::UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -18,6 +18,9 @@ use crate::{
 /// `.env.production`).
 pub const MAIN: &str = ".env";
 const MAX_FILES: usize = 12;
+/// How many `${NAME}` are filled in for one deployment: names that use each
+/// other many times over would never end.
+const MAX_REFERENCES: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +121,91 @@ pub fn text_or_example(files: &[EnvFile]) -> Option<&str> {
         let file = files.iter().find(|file| file.name == *name)?;
         file.text.as_deref()
     })
+}
+
+/// A variable's value in `.env` text, as the last line with it says.
+pub fn value_in(text: &str, name: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (key, value) = line
+                .strip_prefix("export ")
+                .unwrap_or(line)
+                .split_once('=')?;
+            (key.trim() == name).then(|| unquoted(value.trim()))
+        })
+        .next_back()
+}
+
+fn unquoted(value: &str) -> String {
+    for quote in ['"', '\''] {
+        if let Some(rest) = value.strip_prefix(quote) {
+            return rest.split(quote).next().unwrap_or_default().to_string();
+        }
+    }
+    value
+        .split(" #")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// An app's own Variables with each `${NAME}` filled in, as the reader of a
+/// `.env` does (`MAIL_FROM_NAME="${APP_NAME}"`): the app gets them as its
+/// environment, where nothing looks for them any more. The value is the one
+/// among these Variables, else what RAST gives besides, else the project's
+/// `.env`; a name that none of them has stays as it is written.
+pub fn filled(
+    own: &BTreeMap<String, String>,
+    given: &BTreeMap<String, String>,
+    file: &str,
+) -> BTreeMap<String, String> {
+    let value = |name: &str| {
+        let kept = own.get(name).or_else(|| given.get(name)).cloned();
+        kept.or_else(|| value_in(file, name))
+    };
+    let mut left = MAX_REFERENCES;
+    own.iter()
+        .map(|(name, text)| {
+            (
+                name.clone(),
+                fill(text, &value, &[name.as_str()], &mut left),
+            )
+        })
+        .collect()
+}
+
+/// `inside`: the names whose values this text is part of, which it cannot
+/// use itself.
+fn fill(
+    text: &str,
+    value: &dyn Fn(&str) -> Option<String>,
+    inside: &[&str],
+    left: &mut usize,
+) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        out.push_str(before);
+        let name = after.split_once('}').map(|(name, _)| name);
+        let found = name
+            .filter(|name| *left > 0 && !inside.contains(name))
+            .and_then(|name| Some((name, value(name)?)));
+        match found {
+            Some((name, text)) => {
+                *left -= 1;
+                out.push_str(&fill(&text, value, &[inside, &[name]].concat(), left));
+                rest = &after[name.len() + 1..];
+            }
+            None => {
+                out.push_str("${");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 async fn in_folder(state: &AppState, project: &SandboxProject) -> AppResult<Vec<EnvFile>> {
@@ -233,5 +321,59 @@ mod tests {
         );
         assert_eq!(text_or_example(&[]), None);
         assert!(look(&dir.path().join("nowhere")).is_err());
+    }
+
+    #[test]
+    fn a_variable_may_use_another() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let given = map(&[("DB_HOST", "localhost"), ("DB_DATABASE", "web_shop")]);
+        let file = "APP_NAME=\"From the file\"\nDOMAIN=example.com # ours\nDB_HOST=10.0.0.1\n";
+        let fill = |pairs: &[(&str, &str)]| filled(&map(pairs), &given, file);
+
+        let found = fill(&[
+            ("APP_NAME", "Shop"),
+            ("MAIL_FROM_NAME", "${APP_NAME}"),
+            ("ADMIN", "admin@${DOMAIN}, ${APP_NAME} on ${DB_HOST}"),
+            ("SITE", "https://${HOSTNAME_OF_IT}/"),
+            ("HOSTNAME_OF_IT", "www.${DOMAIN}"),
+        ]);
+        assert_eq!(found["MAIL_FROM_NAME"], "Shop");
+        assert_eq!(found["ADMIN"], "admin@example.com, Shop on localhost");
+        assert_eq!(found["SITE"], "https://www.example.com/");
+        assert_eq!(found.len(), 5, "only the app's own: {found:?}");
+
+        // What is no reference to a variable there is stays as it is.
+        for plain in [
+            "",
+            "p$ss${w}ord",
+            "${",
+            "${NOWHERE}",
+            "${APP_NAME",
+            "$APP_NAME",
+            "${}",
+            "$${}é${",
+        ] {
+            assert_eq!(fill(&[("KEY", plain)])["KEY"], plain, "{plain}");
+        }
+        assert_eq!(
+            fill(&[("KEY", "${NOWHERE ${DOMAIN}")])["KEY"],
+            "${NOWHERE example.com"
+        );
+
+        // Names that use each other, or themselves, end.
+        let round = fill(&[("A", "a${B}"), ("B", "b${A}"), ("C", "${C}c")]);
+        assert_eq!(round["A"], "ab${A}");
+        assert_eq!(round["B"], "ba${B}");
+        assert_eq!(round["C"], "${C}c");
+        let many: Vec<(String, String)> = (0..60)
+            .map(|n| (format!("N{n}"), format!("${{N{}}}${{N{}}}", n + 1, n + 1)))
+            .collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(fill(&many).len(), 60);
     }
 }

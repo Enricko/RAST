@@ -309,12 +309,18 @@ them.
 
 For administrators: put a website or web app online from a folder.
 
-1. **New**, then choose the project's folder: in Home, in a shared folder, or
-   anywhere on the server (with Server folders).
-2. **Add and deploy**. RAST copies the folder, builds it and, once the app
-   answers, serves it at `/app/<name>`.
+1. **New web app**, then choose the project's folder: in Home, in a shared
+   folder, or anywhere on the server (with Server folders). The page says what
+   RAST found there and how it will run it.
+2. **Deploy**. RAST copies the folder, builds it and, once the app answers,
+   serves it at `/app/<name>`.
 3. After changing the project, **Deploy again**. The live app goes on until
    the new one works; when a build or a start fails, it simply stays.
+
+Each app has a page with tabs: **Overview**, **Deployments**, **Domains**,
+**Variables**, **Database**, **Logs** and **Settings**. What you save there is
+used from the next deployment: the app then shows **Live, changes wait**, and
+its button becomes **Deploy changes**.
 
 RAST finds out how to build and start these by itself:
 
@@ -350,35 +356,66 @@ RAST's service account, not root, so it cannot listen on ports below 1024 and
 writes only to `/tmp` and `$DATA_DIR` (`/data`), which stays between deploys;
 the paths kept between deploys are not used. Tests and the command before it
 goes live run inside the image, with `sh`. To build such a project the usual
-way, put `dockerfile = false` in its `rast.toml`; with **It is: Pages** the
+way, put `dockerfile = false` in its `rast.toml`; with **What it is: Pages** the
 Dockerfile is not used either.
 
 - **Deployments**: every deploy with its build log. The live one and the one
   before it are kept, and **Roll back** switches in seconds.
-- **Variables**: `NAME=value` lines as in a `.env` file, kept encrypted and
-  given to the build and the app. Deploy again after a change.
+- **Variables**: the project's own `.env`, and what RAST keeps besides
+  ([below](#variables-and-the-projects-env)).
 - **Logs**: what the app prints.
 - **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
   else in the app's folder is new with each one. **Delete** removes them too.
-- **Database**: Settings → **Database** gives the app a MySQL database, on
-  the server's MySQL (the one `sudo mysql` opens) or on your own from App
-  Center. Choose a database that is there, or let the next deployment make
-  one named after the app (`web_<name>`). It gets a user that can use only
-  that one, and the app gets
+- **Database** gives the app a MySQL database, on the server's MySQL (the one
+  `sudo mysql` opens) or on your own from App Center. Choose a database that
+  is there, or let the next deployment make one named after the app
+  (`web_<name>`). It gets a user that can use only that one, and the app gets
   `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_SOCKET`, `DB_DATABASE`,
   `DB_USERNAME`, `DB_PASSWORD` and `DATABASE_URL`; your own Variables with
   these names go first. The app reaches MySQL at the socket
   `/run/mysqld/mysqld.sock` (Laravel reads `DB_SOCKET`; elsewhere use the
   socket, not a host and port), never your home folder or root's password.
-  The command before it goes live can run migrations. Each deployment keeps
+  The last command before it goes live can run migrations. Each deployment keeps
   its database, also when you go back to it. phpMyAdmin shows the database.
   Turning it off, or deleting the app, keeps the database: drop it in
   phpMyAdmin when you no longer need it. More in
   [MySQL and phpMyAdmin](MYSQL.md#web-apps-and-phpmyadmin-on-either-mysql).
 
+### Variables and the project's .env
+
+A project's `.env` goes along with every deployment, so its app reads it as it
+does on your computer. **Variables** shows that file:
+
+- **The project's .env**: each variable with its value. Change a value there
+  and RAST keeps yours, encrypted, and gives it to the build and the app as an
+  environment variable; frameworks let that go before the file. The file
+  itself stays as it is, and the arrow brings its value back. **Open the
+  file** opens it in a code editor, or in File Station.
+- **Only in RAST**: variables the file leaves out, such as a key that does not
+  belong in the project.
+- **.env.example** and the other `.env` files, folded: RAST says which names
+  of the example the app does not have yet, and adds them with one press.
+- **Set by RAST**: `PORT`, `HOST`, `DATA_DIR` and the database's. A `PORT` in
+  the file is not used.
+
+Passwords, keys and tokens stay hidden until you press the eye. **Paste a
+.env** fills in many at once, and **Copy as .env** copies everything on the
+page as the text of such a file. A value may use another variable, as in the
+file: with `APP_NAME=Shop`, `MAIL_FROM_NAME=${APP_NAME} Mail` gives the app
+`Shop Mail`. When the file still has settings for a developer's computer
+(`APP_ENV=local`, `APP_DEBUG=true`, `APP_URL=http://localhost`), the page says
+what visitors need, and **Fill these in** writes that over them. When the
+`.env` changes after a deployment, the page says that the app gets it with the
+next one.
+
+Visitors never get a `.env`, also when the app is plain pages. What a build
+puts into pages (`VITE_…`, `NEXT_PUBLIC_…`) is for everyone who opens them.
+An app from Git shows the files its live deployment got; a repository usually
+leaves its `.env` out, so paste yours under **Variables**.
+
 ### Apps from a public Git repository
 
-**New → From: A public Git repository** takes the repository's `https://`
+**New web app → A public Git repository** takes the repository's `https://`
 address and branch instead of a folder. **Deploy** fetches the branch's
 newest commit, and **Deployments** shows which commit each one was made from.
 RAST runs Git in a container of the app, never on the server itself.
@@ -387,11 +424,11 @@ Passwords and tokens in the address are refused.
 Submodules and Git LFS files are not fetched.
 
 An app from a folder in Home or a shared folder can be deployed again by
-itself when the folder changes: turn on **Settings → Source → Deploy when
-the folder changes**. Once the app is deployed, RAST looks at the folder
-every 15 seconds and deploys it after 20 seconds without changes, through
-the same checks. `node_modules`, `vendor`, `.git` and the other folders a
-deploy makes anew are left out.
+itself when the folder changes: turn on **Settings → Where it comes from →
+Deploy when the folder changes**. Once the app is deployed, RAST looks at the
+folder every 15 seconds and deploys it after 20 seconds without changes,
+through the same checks. `node_modules`, `vendor`, `.git` and the other folders
+a deploy makes anew are left out.
 
 ### Checks before it goes live
 
@@ -415,29 +452,30 @@ A new server is watched for its first two minutes while the one before it
 keeps running. When it stops answering three times in a row, RAST makes the
 one before it live again by itself and tells you.
 
-**Command before it goes live**, such as `php artisan migrate --force` or
+**Last command**, such as `php artisan migrate --force` or
 `python manage.py migrate`, runs in the new deployment once it answers, with
 the app's data. RAST first keeps a copy of `/data` (the newest two copies are
 kept, in the app's `snapshots` folder), and a deployment whose command fails
 does not go live. Only apps with a server can have one.
 
 **It goes live**: **By itself** makes a deployment live once it passes the
-checks. **When I press Promote** keeps it waiting at its staging address
-while the live one goes on: open it from **Deployments → Open staging**,
-then **Promote**. The command before it goes live runs at Promote, and the
-new server is watched for its first minutes as with any deploy. A newer
-deployment that passes the checks takes the waiting one's place.
+checks. **When I press Promote** keeps it waiting at an address of its own
+while the live one goes on: open it with **Look at it**, at the top of the
+app's page or under **Deployments**, then **Promote**. The last command runs
+at Promote, and the new server is watched for its first minutes as with any
+deploy. A newer deployment that passes the checks takes the waiting one's
+place.
 
 ### Data kept between deploys
 
 Each deployment is a fresh copy of the project, so files the app writes there
 (uploads, a SQLite database, logs) are gone after the next deploy. Paths in
-**Settings → Data kept between deploys**, one per line, live in the app's
-`/data` folder instead, and the deployment gets a link to them. The first
-deploy moves what the project has there into `/data`; later deploys keep what
-the app wrote and drop their own copy. A path the project does not have yet
-becomes an empty folder; one with an extension, such as `app.db`, is a file
-the app makes itself.
+**Settings → Files that stay between deployments**, one per line, live in the
+app's `/data` folder instead, and the deployment gets a link to them. The
+first deploy moves what the project has there into `/data`; later deploys keep
+what the app wrote and drop their own copy. A path the project does not have
+yet becomes an empty folder; one with an extension, such as `app.db`, is a
+file the app makes itself.
 
 When the field is empty, RAST keeps what it knows each framework needs:
 Laravel's `storage` and `database/database.sqlite` (Laravel for Rust too),
@@ -478,34 +516,40 @@ its own. Only deploy projects you trust.
 **Domains** gives an app addresses of its own, from any provider (GoDaddy,
 Hostinger, Rumahweb, Cloudflare and others).
 
-1. Once per server, say how people reach it: a Cloudflare Tunnel, its public
-   IP address, or a host name that leads to it. Then let the tunnel or proxy
-   hand every name it has no rule for to RAST's address for apps,
-   `http://127.0.0.1:8722` ([how](INSTALL.md#domains-for-web-apps)).
-2. **Add domain**. RAST looks at the domain's DNS and shows what is left to
-   do there, with the record to copy.
-3. RAST keeps checking. **Live** means that the domain opens this app over
-   HTTPS; visitors who come over HTTP are sent on to HTTPS.
+Write the domain and press **Connect**; with `example.com`, RAST offers
+`www.example.com` too. RAST then looks at the domain and shows its way to the
+app, with the step it is at and what to do there:
 
-With a Cloudflare Tunnel the domain's DNS has to be at Cloudflare, in the
-tunnel's account: the domain stays registered where you bought it, and only
-its nameservers change. On the free plan Cloudflare's certificate covers
-`example.com` and `shop.example.com`, not `a.shop.example.com`.
+| Step | What RAST looks at |
+| --- | --- |
+| **DNS at Cloudflare** | With a Cloudflare Tunnel, the domain's DNS has to be at Cloudflare, in the tunnel's account. The domain stays registered where you bought it; only its nameservers change |
+| **DNS record** | A record that leads to this server. RAST shows the one to add, to copy, or adds it for you |
+| **Tunnel to RAST** | Whether the tunnel, or the web server in front of RAST, hands the name to RAST, and which rule sends it elsewhere |
+| **HTTPS** | The certificate. Cloudflare's free one covers `example.com` and `shop.example.com`, not `a.shop.example.com` |
 
-**Base domain**, under **Connection of this server**, gives every app an
-address of its own without adding domains one by one: with `apps.example.com`
-the app `shop` answers at `shop.apps.example.com`, and a deployment that
-waits for Promote at `shop--staging.apps.example.com`. It needs, once, a DNS
-record `*.apps.example.com` that leads to this server, and certificates for
-those names from the web server in front of RAST
-([how](INSTALL.md#domains-for-web-apps)).
+RAST keeps checking, and **Check now** looks at once. **Live, with HTTPS**
+means that the domain opens this app; visitors who come over HTTP are sent on
+to HTTPS.
 
-**Cloudflare**: for domains whose DNS is at Cloudflare, give RAST an API
-token (Cloudflare: My Profile → API Tokens, with Zone → Read and DNS → Edit)
-and it adds the records itself: **Add this record at Cloudflare** beside a
-domain's record, and **Add \*.apps.example.com at Cloudflare** beside the
-base domain. RAST keeps the token encrypted and never shows it again, and
-only adds records: one that leads elsewhere stays, and RAST tells you.
+**For every app** has what holds for the whole server:
+
+- **How visitors reach this server**. RAST finds a Cloudflare Tunnel that runs
+  here by itself, with its ID, whether it is connected, and whether it hands
+  names to RAST. **Use another way** is for a public IP address with Caddy or
+  nginx, a host name that leads here, or a tunnel on another machine. The
+  tunnel or web server hands every name it has no rule for to RAST's address
+  for apps, `http://127.0.0.1:8722`, once
+  ([how](INSTALL.md#domains-for-web-apps)).
+- **A name for every app** gives every app an address without connecting
+  domains one by one: with `example.com` the app `shop` answers at
+  `shop.example.com`, and a deployment that waits for Promote at
+  `shop--staging.example.com`. It needs one DNS record, `*.example.com`. Names
+  that have a record of their own stay as they are.
+- **Records at Cloudflare**: with an API token RAST adds the DNS records
+  itself when you connect a domain. **Add a token** opens Cloudflare's page
+  with the permissions filled in (Zone → Read and DNS → Edit). RAST keeps the
+  token encrypted and never shows it again, and only adds records: one that
+  leads elsewhere stays, and RAST tells you.
 
 A domain opens the app for everyone, so it answers while **Who can open it**
 is **Everyone with the address**. Choose a domain unrelated to

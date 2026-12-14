@@ -238,6 +238,12 @@
   .syn-field {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  /* The button of a value stays beside it. */
+  .syn-field > .syn-field-value + .btn {
+    grid-row: 1 / span 2;
+    grid-column: 2;
+  }
 }
 
 /* ---- Footer ---------------------------------------------------------------- */

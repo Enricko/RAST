@@ -5,8 +5,8 @@ import { h } from "../../core/dom";
 import { relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { moreButton } from "./actions";
-import { addresses, releaseState, sourceText, STATUS_LABEL, summary, type ProjectView } from "./model";
-import { mark, outButton, smallButton, statusText } from "./parts";
+import { addresses, sourceText, statusLine, summary, type ProjectView } from "./model";
+import { mark, outButton, rowList, smallButton, statusText } from "./parts";
 import type { Page, Studio } from "./studio";
 
 /** A search box is worth its place from this many apps on. */
@@ -17,11 +17,13 @@ const LANGUAGES = "HTML, PHP and Laravel, Node.js, Next.js, Python, Django, Go, 
 export function homePage(studio: Studio): Page {
   const line = h("p", { class: "st-head-text" });
   const search = h("input", { class: "input st-search", type: "search", placeholder: "Search", ariaLabel: "Search web apps", spellcheck: false });
-  const domains = smallButton("Domains", () => void studio.go({ page: "domains" }), { icon: "network", title: "How domains reach this server, for every app" });
+  const domains = smallButton("Domains", () => void studio.go({ page: "domains" }), { icon: "network", title: "How domains reach this server, for every app", compact: true });
   const add = smallButton("New web app", () => void studio.go({ page: "new" }), { icon: "plus", primary: true });
   const head = h("header", { class: "st-head" }, h("div", { class: "st-head-main" }, h("h2", { class: "st-title" }, "Web Apps"), line), h("div", { class: "st-head-actions" }, search, domains, add));
   const body = h("div", { class: "st-scroll" });
   const el = h("div", { class: "st-page" }, head, body);
+  const list = h("div", { class: "st-apps", role: "list" });
+  const rows = rowList(list);
 
   function render(): void {
     const projects = studio.projects();
@@ -34,9 +36,9 @@ export function homePage(studio: Studio): Page {
     line.textContent = summary(projects);
     const query = search.hidden ? "" : search.value.trim().toLowerCase();
     const found = projects.filter((p) => !query || [p.name, p.slug, sourceText(p), kindOf(p), ...p.domains.map((d) => d.domain)].some((text) => text.toLowerCase().includes(query)));
-    const top = body.scrollTop;
-    body.replaceChildren(found.length ? h("div", { class: "st-apps", role: "list" }, ...found.map((p) => row(studio, p))) : h("p", { class: "st-none" }, `No app matches "${search.value.trim()}".`));
-    body.scrollTop = top;
+    rows(found.map((p) => ({ id: p.id, shows: [p, whenText(p)], make: () => row(studio, p) })));
+    const shown = found.length ? list : h("p", { class: "st-none" }, `No app matches "${search.value.trim()}".`);
+    if (body.firstElementChild !== shown) body.replaceChildren(shown);
   }
   search.addEventListener("input", render);
   render();
@@ -48,18 +50,18 @@ export function kindOf(p: ProjectView): string {
   return p.live?.kind || p.detected?.kind || p.latest?.kind || "";
 }
 
+const whenText = (p: ProjectView): string => (p.latest ? `${p.latest.state === "failed" ? "Tried" : "Deployed"} ${relativeTime(p.latest.createdAt)}` : `Added ${relativeTime(p.createdAt)}`);
+
 function row(studio: Studio, p: ProjectView): HTMLElement {
   const [address] = addresses(p, window.location.origin);
-  const building = p.status === "deploying" && p.latest ? releaseState(p.latest, false) : "";
-  const when = p.latest ? `${p.latest.state === "failed" ? "Tried" : "Deployed"} ${relativeTime(p.latest.createdAt)}` : `Added ${relativeTime(p.createdAt)}`;
   const open = h(
     "button",
     { class: "st-app-open", type: "button", title: `${p.name}: overview, deployments, domains and settings` },
     mark(p.name),
     h("span", { class: "st-app-main" }, h("strong", {}, p.name), h("span", { class: "st-app-sub" }, address?.text ?? sourceText(p))),
-    statusText(p.status, building || (p.staged && p.status === "running" ? "Live, one waits" : STATUS_LABEL[p.status])),
+    statusText(p.status, statusLine(p)),
     h("span", { class: "st-app-from" }, h("span", {}, kindOf(p) || (p.gitUrl ? "Git repository" : "Folder")), h("span", { class: "st-app-sub" }, sourceText(p))),
-    h("span", { class: "st-app-when" }, when),
+    h("span", { class: "st-app-when" }, whenText(p)),
   );
   open.addEventListener("click", () => void studio.go({ page: "app", id: p.id, tab: "overview" }));
   return h("div", { class: "st-app", role: "listitem" }, open, h("div", { class: "st-app-actions" }, nextAction(studio, p), moreButton(studio, () => studio.find(p.id))));

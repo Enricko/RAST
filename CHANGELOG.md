@@ -29,11 +29,38 @@ this file by `scripts/changelog-section.sh`.
   signs in to the server's without a password to type
   ([docs/MYSQL.md](docs/MYSQL.md#web-apps-and-phpmyadmin-on-either-mysql)).
   Database schema v50 → v51.
+- **A web app's Variables show its `.env`.** Each variable of the project's
+  file is there with its value; one changed on the page is kept by RAST and
+  goes before the file, which stays as it is. The page also shows the other
+  `.env` files, adds the names of `.env.example` the app does not have yet,
+  fills in what visitors need where the file has settings for a developer's
+  computer (`APP_DEBUG=true`, `APP_URL=http://localhost`), hides passwords and
+  keys, and says when the `.env` changed after the last deployment. **New web
+  app** does the same before the first one.
+- **A domain says where it is on its way to the app**: its DNS at Cloudflare,
+  the DNS record, the tunnel, HTTPS. The step it waits at names the reason and
+  what to do, such as the nameservers to replace, the record to add or the rule
+  of the tunnel that sends the name elsewhere.
+- **RAST finds the Cloudflare Tunnel of the server by itself**, with its ID,
+  whether it is connected and whether it hands names to RAST, so a domain can
+  be connected without setting anything up first. It reads only the status page
+  of `cloudflared` and changes nothing there. Web Apps offers names that are
+  free for an app, connects `www` along with a domain, and with an API token
+  makes the DNS record in the same press.
 
 ### Changed
 
+- **Web Apps has a new window.** The first page lists every app with its state,
+  its address and the one thing to do next. An app has a page of its own with
+  Overview, Deployments, Domains, Variables, Database, Logs and Settings;
+  adding an app is a page that says what RAST found in the folder. Settings
+  that are seldom changed stay folded, everything fits a phone, and changes
+  that wait for a deployment show on every device.
 - An app's **Variables** hold only what you put there: the database's, which
   RAST gives the app, are shown apart from them.
+- A web app's variable may use another one, as in a `.env`:
+  `MAIL_FROM_NAME=${APP_NAME}` gives the app the name. Pasted from a Laravel
+  `.env`, such a line reached the app as it was written.
 - phpMyAdmin goes on when an account switches its own MySQL off while
   phpMyAdmin is open on the server's.
 - What apt installs, updates or removes shows in App Center within a minute

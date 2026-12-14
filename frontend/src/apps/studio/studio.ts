@@ -46,8 +46,6 @@ export interface Studio {
   /** Run a button's action: busy while it runs, its error as a message. */
   act(button: HTMLButtonElement | null, work: () => Promise<unknown>): void;
   reload(): Promise<void>;
-  /** Saved changes that no deployment has yet; `add` after saving some. */
-  waiting: { has(id: string): boolean; add(id: string): void };
   /** Forget an app that was deleted. */
   forget(id: string): void;
   viewport: "desktop" | "tablet" | "mobile";

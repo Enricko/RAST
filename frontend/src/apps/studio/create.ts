@@ -7,7 +7,7 @@ import { iconSvg } from "../../core/icons";
 import { errorMessage, pickFolder } from "../../core/ui";
 import { panelSection, radioGroup } from "../controlpanel/panel";
 import { databaseForm } from "./database";
-import { envFrom, envRows, freeSlug, nameFrom, parseEnv, slugFrom, slugProblem, type FoundFolder, type ProjectView } from "./model";
+import { envFrom, envOf, envRows, exampleOf, formatEnv, forVisitors, freeSlug, nameFrom, parseEnv, slugFrom, slugProblem, type FoundFolder, type ProjectView } from "./model";
 import { planRows } from "./overview";
 import { formRow, smallButton, textArea, textInput } from "./parts";
 import { WHO } from "./settings";
@@ -20,6 +20,9 @@ export function createPage(studio: Studio, startFolder = ""): Page {
   const taken = studio.projects().map((p) => p.slug);
   let found: FoundFolder | null = null;
   let asked = 0;
+  /** The folder that was looked at last, and that look. */
+  let lookedAt = "";
+  let looking: Promise<void> = Promise.resolve();
   let timer = 0;
   let disposed = false;
   let made = false;
@@ -51,9 +54,14 @@ export function createPage(studio: Studio, startFolder = ""): Page {
   const git = (): boolean => source.value() === "git";
   const chosen = (): boolean => (git() ? REPOSITORY.test(repository.value.trim()) : found !== null);
 
-  async function look(): Promise<void> {
+  function look(): Promise<void> {
     window.clearTimeout(timer);
-    const path = folder.value.trim();
+    lookedAt = folder.value.trim();
+    looking = lookAt(lookedAt);
+    return looking;
+  }
+
+  async function lookAt(path: string): Promise<void> {
     const mine = ++asked;
     let problem = "";
     let next: FoundFolder | null = null;
@@ -185,8 +193,53 @@ export function createPage(studio: Studio, startFolder = ""): Page {
 
   const env = textArea("", "APP_ENV=production\nAPP_KEY=…", 5);
   env.setAttribute("aria-label", "Variables, one NAME=value per line");
+  env.dataset.sync = "off";
   const envNote = h("p", { class: "syn-hint" });
-  const envSection = panelSection("Variables", [envNote, h("div", { class: "st-field-wide" }, env)]);
+  const envOffer = h("p", { class: "st-aside", hidden: true });
+  const envSection = panelSection("Variables", [envNote, envOffer, h("div", { class: "st-field-wide" }, env)]);
+
+  function setEnv(text: string): void {
+    env.value = text;
+    env.rows = Math.min(14, Math.max(5, text.split("\n").length));
+    renderEnv();
+    env.focus();
+  }
+
+  /** Put these among what is written there, each on its own line. */
+  function writeEnv(values: Record<string, string>): void {
+    const lines = env.value.trim() ? env.value.trimEnd().split("\n") : [];
+    for (const [name, value] of Object.entries(values)) {
+      const line = formatEnv({ [name]: value });
+      const at = lines.findIndex((one) => one.replace(/^\s*(export\s+)?/, "").split("=")[0]!.trim() === name);
+      if (at < 0) lines.push(line);
+      else lines[at] = line;
+    }
+    setEnv(lines.join("\n"));
+  }
+
+  /** What the project brings along, and what to write besides. */
+  function renderEnv(): void {
+    const files = git() ? [] : (found?.env ?? []);
+    const main = envOf(files);
+    const example = exampleOf(files);
+    const there = parseEnv(env.value).env;
+    const count = main ? Object.keys(main).length : 0;
+    const keeps = "RAST keeps it encrypted.";
+    envNote.textContent = git()
+      ? `Optional. A repository usually leaves its .env out: paste yours here, one NAME=value per line. ${keeps}`
+      : count
+        ? `The project's .env goes along, with its ${count} variable${count === 1 ? "" : "s"}. What you write here goes before it. ${keeps}`
+        : `Optional, one NAME=value per line. ${keeps}`;
+    const better = forVisitors({ ...main, ...there });
+    const lines = Object.entries(better).map(([name, value]) => `${name}=${value}`);
+    const wanted = !count && example && !env.value.trim() ? Object.keys(envOf([example], example.name)!).length : 0;
+    envOffer.hidden = !lines.length && !wanted;
+    if (lines.length) {
+      const one = lines.length === 1;
+      envOffer.replaceChildren(`${one ? "One setting is" : `${lines.length} settings are`} for a developer's computer. For visitors: ${lines.join(", ")}. `, smallButton(one ? "Write it here" : "Write them here", () => writeEnv(better)));
+    } else if (wanted) envOffer.replaceChildren(`The project has no .env. Its ${example!.name} shows the ${wanted} variables it wants. `, smallButton("Start from it", () => setEnv(example!.text!.trim())));
+  }
+  env.addEventListener("input", renderEnv);
 
   // ---------------------------------------------------------- the page
 
@@ -215,9 +268,7 @@ export function createPage(studio: Studio, startFolder = ""): Page {
     rest.hidden = !chosen();
     add.disabled = deploy.disabled = !chosen();
     databaseSection.hidden = onlyPages();
-    envNote.textContent = git()
-      ? "Optional. A repository usually leaves its .env out: paste yours here, one NAME=value per line. RAST keeps it encrypted."
-      : "Optional, one NAME=value per line. The project's own .env goes along; what you write here goes before it. RAST keeps it encrypted.";
+    renderEnv();
     renderFound();
   }
 
@@ -227,6 +278,9 @@ export function createPage(studio: Studio, startFolder = ""): Page {
         control.focus();
         return new Error(text);
       };
+      // The folder may be another one since RAST looked.
+      if (!git()) await (folder.value.trim() === lookedAt ? looking : look());
+      if (!git() && !found) throw wrong(folder, folder.value.trim() ? folderNote.textContent! : "Choose the project's folder first.");
       if (!name.value.trim()) throw wrong(name, "Give the app a name.");
       const problem = slugProblem(slug.value, taken);
       if (problem) throw wrong(slug, problem);

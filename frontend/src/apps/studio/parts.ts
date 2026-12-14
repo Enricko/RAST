@@ -5,7 +5,7 @@ import { iconButton } from "../../core/components";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { copyText } from "../../core/ui";
-import { STATUS_LABEL, type AppStatus, type DeployStep } from "./model";
+import { STATUS_LABEL, type AppStatus, type DeployStep, type WayStep } from "./model";
 
 /** "● Live": how an app is. */
 export function statusText(status: AppStatus, label: string = STATUS_LABEL[status]): HTMLElement {
@@ -54,16 +54,21 @@ export function outButton(url: string, label: string, options: { primary?: boole
   return h("a", { class: `btn btn-sm${options.primary ? " btn-primary" : ""}`, href: url, target: "_blank", rel: "noopener noreferrer", title: options.title ?? `Open ${url}` }, iconSvg("external", 14), label);
 }
 
-export function smallButton(label: string, onClick: (button: HTMLButtonElement) => void, options: { icon?: string; primary?: boolean; ghost?: boolean; title?: string; disabled?: boolean } = {}): HTMLButtonElement {
-  const button = h(
-    "button",
-    { class: `btn btn-sm${options.primary ? " btn-primary" : options.ghost ? " btn-ghost" : ""}`, type: "button", ...(options.title ? { title: options.title } : {}) },
-    options.icon ? iconSvg(options.icon, 14) : null,
-    label,
-  );
+/** With `compact`, only its icon is left in a narrow window. */
+export function smallButton(label: string, onClick: (button: HTMLButtonElement) => void, options: { icon?: string; primary?: boolean; ghost?: boolean; title?: string; disabled?: boolean; compact?: boolean } = {}): HTMLButtonElement {
+  const button = h("button", { class: `btn btn-sm${options.primary ? " btn-primary" : options.ghost ? " btn-ghost" : ""}${options.compact ? " is-compact" : ""}`, type: "button" });
+  if (options.title) button.title = options.title;
+  relabel(button, label, options.icon);
   button.disabled = options.disabled === true;
   button.addEventListener("click", () => onClick(button));
   return button;
+}
+
+/** Another label, and icon, for a button of `smallButton`. */
+export function relabel(button: HTMLButtonElement, label: string, icon?: string): void {
+  const compact = button.classList.contains("is-compact");
+  button.replaceChildren(...(icon ? [iconSvg(icon, 14)] : []), compact ? h("span", {}, label) : label);
+  if (compact && !button.title) button.title = label;
 }
 
 /** The message an empty page or a page without its content shows. */
@@ -82,12 +87,13 @@ export function notice(tone: "info" | "warning" | "error", title: string, text: 
   );
 }
 
-/** Where a deployment is: its steps in a line. */
-export function stepsLine(steps: readonly DeployStep[]): HTMLElement {
-  const words = { done: "done", now: "now", failed: "failed", next: "to do" };
+/** How far something is: its steps in a line. `now` goes on by itself,
+ * `todo` waits for someone. */
+export function stepsLine(steps: ReadonlyArray<Pick<DeployStep, "label"> & { state: DeployStep["state"] | WayStep["state"] }>, label = "Steps of this deployment"): HTMLElement {
+  const words = { done: "done", now: "now", todo: "to do now", failed: "failed", next: "later" };
   return h(
     "ol",
-    { class: "st-steps", ariaLabel: "Steps of this deployment" },
+    { class: "st-steps", ariaLabel: label },
     ...steps.map((step) =>
       h(
         "li",
@@ -193,6 +199,75 @@ export function saveBar(options: { save: (button: HTMLButtonElement, thenDeploy:
       save.classList.toggle("btn-primary", !deploy);
       text.textContent = deploy ? "Used from the next deployment." : "Used as soon as they are saved.";
     },
+  };
+}
+
+// ------------------------------------------------------------ drawing again
+
+const nameOf = (control: HTMLElement): string => control.getAttribute("aria-label") || control.textContent || "";
+
+/** Change `old` for what `make` returns, with the keyboard on the control
+ * that has the name of the one it was on. */
+function swap(old: HTMLElement, make: () => HTMLElement): HTMLElement {
+  const on = document.activeElement;
+  const name = on instanceof HTMLElement && on !== old && old.contains(on) ? nameOf(on) : "";
+  const now = make();
+  if (name) [...now.querySelectorAll<HTMLElement>("button, a[href], [tabindex]")].find((one) => nameOf(one) === name)?.focus({ preventScroll: true });
+  return now;
+}
+
+/** `shows`: everything that `make` uses. */
+export type Redraw = (shows: unknown, make: () => ReadonlyArray<Node | null>) => void;
+
+/** Draws a part of a page again only when what it shows is something else.
+ * News comes every few seconds: a button that is being pressed and a text
+ * that is being marked stay. */
+export function redraw(box: HTMLElement): Redraw {
+  let before = "";
+  return (shows, make) => {
+    const now = JSON.stringify(shows);
+    if (now === before) return;
+    before = now;
+    swap(box, () => {
+      box.replaceChildren(...make().filter((node) => node !== null));
+      return box;
+    });
+  };
+}
+
+export interface ListRow {
+  id: string;
+  /** Everything that `make` uses. */
+  shows: unknown;
+  make: () => HTMLElement;
+}
+
+/** The same for a list, one row at a time. */
+export function rowList(list: HTMLElement): (rows: readonly ListRow[]) => void {
+  const there = new Map<string, { shows: string; el: HTMLElement }>();
+  return (rows) => {
+    const ids = new Set(rows.map((row) => row.id));
+    for (const [id, { el }] of there) {
+      if (ids.has(id)) continue;
+      el.remove();
+      there.delete(id);
+    }
+    rows.forEach(({ id, shows, make }, index) => {
+      const now = JSON.stringify(shows);
+      const old = there.get(id);
+      const el =
+        old?.shows === now
+          ? old.el
+          : old
+            ? swap(old.el, () => {
+                const made = make();
+                old.el.replaceWith(made);
+                return made;
+              })
+            : make();
+      there.set(id, { shows: now, el });
+      if (list.children[index] !== el) list.insertBefore(el, list.children[index] ?? null);
+    });
   };
 }
 

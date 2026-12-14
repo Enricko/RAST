@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::Path};
 use serde::Serialize;
 
 use super::{
-    dotenv::{self, EnvFile},
+    dotenv::{self, value_in, EnvFile},
     plan, project_file, Detected,
 };
 use crate::server_mysql::usable_database;
@@ -83,11 +83,11 @@ pub fn look(dir: &Path, folder: String) -> Found {
 /// only while there is no `.env`.
 pub fn mysql_wanted(files: &[EnvFile]) -> Option<String> {
     let text = dotenv::text_or_example(files)?;
-    let name = match env_value(text, "DB_CONNECTION").as_deref() {
-        Some("mysql" | "mariadb") => env_value(text, "DB_DATABASE").unwrap_or_default(),
+    let name = match value_in(text, "DB_CONNECTION").as_deref() {
+        Some("mysql" | "mariadb") => value_in(text, "DB_DATABASE").unwrap_or_default(),
         Some(other) if !other.is_empty() => return None,
         _ => {
-            let url = env_value(text, "DATABASE_URL")?;
+            let url = value_in(text, "DATABASE_URL")?;
             let rest = url
                 .strip_prefix("mysql://")
                 .or_else(|| url.strip_prefix("mariadb://"))?;
@@ -102,34 +102,6 @@ pub fn mysql_wanted(files: &[EnvFile]) -> Option<String> {
     })
 }
 
-/// A variable's value in `.env` text, as the last line with it says.
-fn env_value(text: &str, name: &str) -> Option<String> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (key, value) = line
-                .strip_prefix("export ")
-                .unwrap_or(line)
-                .split_once('=')?;
-            (key.trim() == name).then(|| unquoted(value.trim()))
-        })
-        .next_back()
-}
-
-fn unquoted(value: &str) -> String {
-    for quote in ['"', '\''] {
-        if let Some(rest) = value.strip_prefix(quote) {
-            return rest.split(quote).next().unwrap_or_default().to_string();
-        }
-    }
-    value
-        .split(" #")
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
 /// The variables that have a framework show its errors to visitors, with the
 /// code and settings behind them: Laravel's, Flask's, Django's.
 const SHOWS_ERRORS: &[&str] = &["APP_DEBUG", "FLASK_DEBUG", "DEBUG"];
@@ -142,7 +114,7 @@ pub fn shows_errors(env: &BTreeMap<String, String>, app: &Path) -> Option<&'stat
         .flatten()
         .unwrap_or_default();
     SHOWS_ERRORS.iter().copied().find(|name| {
-        let value = env.get(*name).cloned().or_else(|| env_value(&own, name));
+        let value = env.get(*name).cloned().or_else(|| value_in(&own, name));
         value.is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),

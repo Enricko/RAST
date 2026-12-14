@@ -16,11 +16,11 @@ import { packageApp } from "./actions";
 import { appPage, isTab, type AppPage } from "./app";
 import { createPage } from "./create";
 import { homePage } from "./home";
-import { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode } from "./model";
+import { canRollBack, domainFrom, domainTodo, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type DomainSetup, type ProjectView, type ViewportMode } from "./model";
 import { serverDomainsPage } from "./server-domains";
 import type { Page, Place, Studio } from "./studio";
 
-export { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
+export { canRollBack, domainFrom, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
 
 export function mountStudio(ctx: AppContext): AppInstance {
   ctx.root.classList.add("st");
@@ -35,12 +35,9 @@ export function mountStudio(ctx: AppContext): AppInstance {
   /** `page`, while it is an app's. */
   let app: AppPage | null = null;
   let asking = false;
-  /** Apps with saved changes, and the deployment that was their newest then. */
-  const changedAt = new Map<string, number>();
 
   const path = (id: string, rest = ""): string => `/api/studio/projects/${encodeURIComponent(id)}${rest}`;
   const find = (id: string): ProjectView | undefined => projects.find((p) => p.id === id);
-  const newest = (id: string): number => find(id)?.latest?.number ?? 0;
 
   const studio: Studio = {
     ctx,
@@ -86,10 +83,6 @@ export function mountStudio(ctx: AppContext): AppInstance {
         });
     },
     reload: () => load(true),
-    waiting: {
-      has: (id) => changedAt.get(id) === newest(id),
-      add: (id) => void changedAt.set(id, newest(id)),
-    },
     forget(id) {
       projects = projects.filter((p) => p.id !== id);
       if (app?.id === id) show({ page: "home" });
@@ -305,8 +298,11 @@ export function mountStudio(ctx: AppContext): AppInstance {
       case "project.rollback":
         if (typeof args.release !== "number") throw new Error("release must be a deployment's number");
         return { project: await studio.change(need(args.idOrSlug).id, `/releases/${args.release}/activate`) };
-      case "project.domains":
-        return { domains: need(args.idOrSlug).domains, setup: await ctx.api.get("/api/studio/domains") };
+      case "project.domains": {
+        const { domains } = need(args.idOrSlug);
+        const setup = await ctx.api.get<DomainSetup>("/api/studio/domains");
+        return { domains: domains.map((d) => ({ ...d, todo: domainTodo(d, setup) })), setup };
+      }
       case "project.addDomain":
       case "project.checkDomain":
       case "project.removeDomain": {

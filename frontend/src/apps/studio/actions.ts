@@ -3,6 +3,8 @@
 import { iconSvg } from "../../core/icons";
 import { h } from "../../core/dom";
 import { confirmDialog, contextMenu, copyText, type ContextMenuEntry } from "../../core/ui";
+import { joinPath } from "../files/types";
+import { revealParams } from "../files/reveal";
 import { addresses, type ProjectView } from "./model";
 import type { Studio } from "./studio";
 
@@ -11,6 +13,15 @@ export function openFolder(studio: Studio, p: ProjectView): void {
   const { ctx } = studio;
   if (ctx.desktop.apps().some((app) => app.id === "code")) ctx.openApp("code", { root: p.folder });
   else ctx.openApp("files", { path: p.folder });
+}
+
+/** A file of the project in an editor when there is one, else in File Station. */
+export function openFile(studio: Studio, p: ProjectView, name: string): void {
+  const { ctx } = studio;
+  const path = joinPath(p.folder, name);
+  const editor = ctx.desktop.apps().find((app) => app.opens?.includes("text"));
+  if (editor) ctx.openApp(editor.id, { path });
+  else ctx.openApp("files", revealParams(path));
 }
 
 export async function packageApp(studio: Studio, id: string, version?: string): Promise<{ package: unknown; project: ProjectView }> {

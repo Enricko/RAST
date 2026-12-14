@@ -7,7 +7,7 @@ import { h } from "../../core/dom";
 import { errorMessage } from "../../core/ui";
 import { hint, panelSection, valueRow } from "../controlpanel/panel";
 import type { AppDatabase, MysqlServers, ProjectView } from "./model";
-import { formRow, saveBar, smallButton, textInput } from "./parts";
+import { formRow, redraw, saveBar, smallButton, textInput } from "./parts";
 import type { Studio, TabPage } from "./studio";
 
 export type DatabaseChoice = "none" | AppDatabase["server"];
@@ -167,6 +167,7 @@ export function databaseTab(studio: Studio, id: string): TabPage {
   const choiceOf = (p: ProjectView): DatabaseChoice => (p.mysql ? p.mysqlServer : "none");
   const form = databaseForm(ctx, { project: id, slug: () => project.slug, choice: choiceOf(project), name: project.mysqlDatabase, onChange: () => bar.set(dirty()) });
   const now = h("div", {});
+  const drawNow = redraw(now);
   const pages = h("div", {});
 
   const dirty = (): boolean => {
@@ -182,7 +183,6 @@ export function databaseTab(studio: Studio, id: string): TabPage {
         const res = await ctx.api.patch<{ project: ProjectView }>(studio.path(id), value.mysql ? value : { mysql: false });
         project = res.project;
         bar.set(false);
-        if (project.deployed && databaseChanges(project)) studio.waiting.add(id);
         studio.keep(project);
         if (thenDeploy) await studio.deploy(id);
         else ctx.toast.success("Saved.");
@@ -196,28 +196,29 @@ export function databaseTab(studio: Studio, id: string): TabPage {
   function render(): void {
     const live = project.deployed ? project.database : null;
     const mode = project.mode === "auto" ? (project.detected?.mode ?? project.live?.mode) : project.mode;
-    now.replaceChildren(
-      ...(live
-        ? [
-            panelSection("The live app uses", [
-              valueRow("Database", h("span", {}, h("code", {}, live.name), ` on ${databaseServerName(live.server)}`), openInPhpMyAdmin(ctx, project)),
-              valueRow("Signed in as", h("span", {}, h("code", {}, live.user ?? "a user of its own"), ", who can use only this database")),
-              databaseChanges(project) ? hint(project.nextDatabase ? `The next deployment uses ${project.nextDatabase.name} on ${databaseServerName(project.nextDatabase.server)}. The data in ${live.name} stays where it is.` : `The next deployment has no database. The data in ${live.name} stays where it is.`) : null,
-            ]),
-          ]
-        : []),
-    );
+    drawNow([live, project.nextDatabase, project.ownerId], () => [
+      live &&
+        panelSection("The live app uses", [
+          valueRow("Database", h("span", {}, h("code", {}, live.name), ` on ${databaseServerName(live.server)}`), openInPhpMyAdmin(ctx, project)),
+          valueRow("Signed in as", h("span", {}, h("code", {}, live.user ?? "a user of its own"), ", who can use only this database")),
+          databaseChanges(project) ? hint(project.nextDatabase ? `The next deployment uses ${project.nextDatabase.name} on ${databaseServerName(project.nextDatabase.server)}. The data in ${live.name} stays where it is.` : `The next deployment has no database. The data in ${live.name} stays where it is.`) : null,
+        ]),
+    ]);
     pages.replaceChildren(...(mode === "static" ? [h("p", { class: "st-aside" }, "This app is pages, which have nothing to use a database with. It takes an app with a server, such as PHP, Node.js or Python.")] : []));
   }
 
   body.append(
     now,
     panelSection(project.deployed ? "The next deployment uses" : "Database", [pages, form.el]),
-    panelSection("What the app gets", [
-      hint("These variables, unless its own Variables have the same name. The app reaches MySQL through a socket: Laravel reads DB_SOCKET by itself, others use the address in DATABASE_URL."),
-      h("p", { class: "st-names" }, ...GIVEN.map((name) => h("code", {}, name))),
-      hint("A deployment keeps the database it was made with, so rolling back brings it back. Deleting the app keeps the database."),
-    ]),
+    panelSection(
+      "What the app gets",
+      [
+        hint("These variables, unless its own Variables have the same name. The app reaches MySQL through a socket: Laravel reads DB_SOCKET by itself, others use the address in DATABASE_URL."),
+        h("p", { class: "st-names" }, ...GIVEN.map((name) => h("code", {}, name))),
+        hint("A deployment keeps the database it was made with, so rolling back brings it back. Deleting the app keeps the database."),
+      ],
+      { collapsible: true, open: false },
+    ),
   );
   render();
   return {

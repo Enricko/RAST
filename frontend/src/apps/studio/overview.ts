@@ -11,7 +11,7 @@ import { openFolder } from "./actions";
 import { databaseServerName, openInPhpMyAdmin } from "./database";
 import { BUILD_EVERY, readBuildLog } from "./deployments";
 import { addresses, deploySteps, releaseState, repositoryName, shortCommit, tookText, type Detected, type ProjectView, type Release, type ViewportMode } from "./model";
-import { copyLog, logView, notice, outLink, poll, smallButton, stepsLine, type LogView } from "./parts";
+import { copyLog, logView, notice, outLink, poll, redraw, smallButton, stepsLine, type LogView, type Redraw } from "./parts";
 import type { Studio, TabPage } from "./studio";
 
 /** How wide the screens are that the preview stands for. */
@@ -42,14 +42,17 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
   const memory = h("span", {}, "Measuring…");
   const main = h("div", { class: "st-overview" }, screen.el, facts);
   body.append(progress, hints, main);
-  let log: LogView | null = null;
-  let logOf = 0;
+  const drawHints = redraw(hints);
+  const drawFacts = redraw(facts);
+  /** The deployment above all that; its log stays in place while what is
+   * around it goes on. */
+  let shown: { number: number; log: LogView; section: HTMLElement; time: HTMLElement; before: Redraw; after: Redraw } | null = null;
   let disposed = false;
 
   // ---------------------------------------------------------- a deployment
 
   async function readLog(r: Release): Promise<void> {
-    const into = log;
+    const into = shown?.log;
     if (!into) return;
     try {
       into.set(await readBuildLog(studio, id, r.number, r.state === "building"));
@@ -68,63 +71,63 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
   function renderProgress(p: ProjectView): void {
     const r = shownRelease(p);
     if (!r) {
-      log = null;
+      shown = null;
       progress.replaceChildren();
       return;
     }
-    if (!log || logOf !== r.number) {
-      log = logView(`Build log of deployment #${r.number}`);
-      logOf = r.number;
+    if (shown?.number !== r.number) {
+      const log = logView(`Build log of deployment #${r.number}`);
+      const [before, after] = [h("div", { class: "st-progress-part" }), h("div", { class: "st-progress-part" })];
+      const section = h("section", { class: "st-progress" }, before, h("div", { class: "st-log-box" }, log.el, copyLog(log)), after);
+      shown = { number: r.number, log, section, time: h("span", { class: "st-app-sub" }), before: redraw(before), after: redraw(after) };
+      progress.replaceChildren(section);
     }
+    const { section, time, before, after } = shown;
     const failed = r.state === "failed";
-    const top = log.el.scrollTop;
-    progress.replaceChildren(
-      h(
-        "section",
-        { class: `st-progress${failed ? " is-failed" : ""}` },
-        h("div", { class: "st-progress-head" }, h("h3", {}, `Deployment #${r.number}`), h("span", { class: "st-progress-state" }, releaseState(r, r.number === p.liveRelease)), h("span", { class: "st-app-sub" }, tookText(r, Date.now()))),
-        stepsLine(deploySteps(p, r)),
-        failed && r.error ? h("p", { class: "st-error" }, r.error) : null,
-        h("div", { class: "st-log-box" }, log.el, copyLog(log)),
-        failed ? h("p", { class: "syn-hint" }, "Change the project or its Settings, then deploy again.") : p.deployed ? h("p", { class: "syn-hint" }, "Visitors get the live deployment until this one works.") : null,
-      ),
-    );
-    log.el.scrollTop = top;
+    const [state, steps] = [releaseState(r, r.number === p.liveRelease), deploySteps(p, r)];
+    section.classList.toggle("is-failed", failed);
+    time.textContent = tookText(r, Date.now());
+    before([state, steps, r.error], () => [
+      h("div", { class: "st-progress-head" }, h("h3", {}, `Deployment #${r.number}`), h("span", { class: "st-progress-state" }, state), time),
+      stepsLine(steps),
+      failed && r.error ? h("p", { class: "st-error" }, r.error) : null,
+    ]);
+    after([failed, p.deployed], () => [
+      failed ? h("p", { class: "syn-hint" }, "Change the project or its Settings, then deploy again.") : p.deployed ? h("p", { class: "syn-hint" }, "Visitors get the live deployment until this one works.") : null,
+    ]);
   }
 
   // ---------------------------------------------------------- facts
 
   function renderHints(p: ProjectView): void {
-    const name = p.showsErrors;
-    const show = name && p.status === "running" && p.visibility === "public";
-    hints.replaceChildren(
-      ...(show
-        ? [
-            notice("warning", `${name} is on, so errors show visitors the app's code and settings.`, "Passwords can be among them. Turn it off for an app that everyone can open.", [
-              smallButton("Turn it off", (button) => studio.act(button, () => turnOff(p, name)), { title: `Sets ${name} to false in Variables` }),
-            ]),
-          ]
-        : []),
-    );
+    const name = p.status === "running" && p.visibility === "public" ? p.showsErrors : null;
+    drawHints(name, () => [
+      name
+        ? notice("warning", `${name} is on, so errors show visitors the app's code and settings.`, "Passwords can be among them. Turn it off for an app that everyone can open.", [
+            smallButton("Turn it off", (button) => studio.act(button, () => turnOff(p, name)), { title: `Sets ${name} to false in Variables` }),
+          ])
+        : null,
+    ]);
   }
 
   async function turnOff(p: ProjectView, name: string): Promise<void> {
     const { env } = await ctx.api.get<{ env: Record<string, string> }>(studio.path(p.id, "/env"));
     const res = await ctx.api.put<{ project: ProjectView }>(studio.path(p.id, "/env"), { env: { ...env, [name]: "false" } });
-    studio.waiting.add(p.id);
     studio.keep(res.project);
     ctx.toast.success(`${name} is false from the next deployment.`);
   }
 
-  function renderFacts(p: ProjectView): void {
+  function factsOf(p: ProjectView): HTMLElement[] {
     const live = p.deployed ? p.live : null;
     const open = addresses(p, window.location.origin);
     const to = (tab: "domains" | "settings" | "deployments" | "database" | "variables", label: string): HTMLElement => smallButton(label, () => void studio.go({ page: "app", id, tab }), { ghost: true });
     const sections: HTMLElement[] = [];
+    const waiting = p.domains.filter((d) => d.state !== "live");
     if (open.length) {
       sections.push(
         panelSection("Opens at", [
           ...open.map((a) => h("div", { class: "syn-field st-address" }, outLink(a.url, a.text), copyButton(a.url, `Copy ${a.url}`))),
+          waiting.length ? h("div", { class: "syn-field st-address" }, h("span", { class: "st-status" }, h("span", { class: "st-dot is-staged" }), h("span", {}, waiting.length === 1 ? `${waiting[0]!.domain} waits` : `${waiting.length} domains wait`)), to("domains", "See why")) : null,
           valueRow("For", VISIBILITY[p.visibility], to("settings", "Change")),
         ]),
       );
@@ -142,7 +145,7 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
       sections.push(foundSection(p, to("settings", "Change")));
     }
     if (p.status === "running" && live?.mode === "server") sections.push(panelSection("Right now", [valueRow("Processor", cpu), valueRow("Memory", memory)]));
-    facts.replaceChildren(...sections);
+    return sections;
   }
 
   function sourceRow(p: ProjectView, live?: Release): HTMLElement {
@@ -172,7 +175,8 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
     if (!p) return;
     renderProgress(p);
     renderHints(p);
-    renderFacts(p);
+    // The latest deployment is the one above.
+    drawFacts([{ ...p, latest: p.latest !== null }, p.live && relativeTime(p.live.createdAt)], () => factsOf(p));
     const stays = p.deployed && !p.stopped && p.live !== null && p.status !== "down";
     screen.show(stays ? p : null, p.deployed && p.stopped ? "It is stopped. Start it to see it here." : p.status === "down" ? "It ended by itself. Start it to see it here." : "");
     main.classList.toggle("is-alone", !screen.visible());

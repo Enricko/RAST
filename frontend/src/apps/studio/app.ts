@@ -11,9 +11,9 @@ import { databaseTab } from "./database";
 import { deploymentsTab } from "./deployments";
 import { domainsTab } from "./domains";
 import { logsTab } from "./logs";
-import { addresses, releaseState, sourceText, STATUS_LABEL, type ProjectView } from "./model";
+import { addresses, releaseState, sourceText, STATUS_LABEL, statusLine, type ProjectView } from "./model";
 import { overviewTab } from "./overview";
-import { mark, notice, outButton, outLink, smallButton, statusText } from "./parts";
+import { mark, notice, outButton, outLink, redraw, smallButton, statusText } from "./parts";
 import { settingsTab } from "./settings";
 import type { Page, Studio, Tab, TabPage } from "./studio";
 import { variablesTab } from "./variables";
@@ -41,7 +41,6 @@ export interface AppPage extends Page {
 export function appPage(studio: Studio, id: string, first: Tab, release?: number): AppPage {
   let active: Tab = first;
   let page: TabPage & { reloadPreview?(): void };
-  let shown = "";
 
   const head = h("header", { class: "st-head is-app" });
   const notices = h("div", { class: "st-notices" });
@@ -49,6 +48,8 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
   const tabsRow = h("div", { class: "st-tabs" }, tabs.el);
   const body = h("div", { class: "st-tab", role: "tabpanel" });
   const el = h("div", { class: "st-page" }, head, notices, tabsRow, body);
+  const drawHead = redraw(head);
+  const drawNotices = redraw(notices);
 
   function open(tab: Tab, of?: number): TabPage {
     switch (tab) {
@@ -82,14 +83,10 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
   function renderTop(): void {
     const p = studio.find(id);
     if (!p) return;
-    // Buttons someone is about to press stay while nothing about them changed.
-    const key = JSON.stringify([p.name, p.status, p.latest, p.staged, p.domains, p.visibility, p.slug, p.baseUrl, p.deployed, p.folderError, p.envNames.length, studio.waiting.has(id), studio.projects().length]);
-    if (key === shown) return;
-    shown = key;
-    head.replaceChildren(...header(studio, p));
-    notices.replaceChildren(...noticesOf(studio, p));
+    const address = addresses(p, window.location.origin)[0];
+    drawHead([p.name, p.status, statusLine(p), address, p.deployed, p.pending, p.gitUrl, p.gitBranch, p.folder, studio.projects().length > 1], () => header(studio, p));
+    drawNotices([p.name, p.status, p.latest, p.staged, p.stagingUrl, p.deployed, p.liveRelease, p.folder, p.folderError], () => noticesOf(studio, p));
     tabs.count("domains", p.domains.length);
-    tabs.count("variables", p.envNames.length);
   }
 
   renderTop();
@@ -117,33 +114,31 @@ function header(studio: Studio, p: ProjectView): HTMLElement[] {
   const back = h("button", { class: "btn btn-ghost btn-icon btn-sm st-back", type: "button", title: "All web apps", ariaLabel: "All web apps" }, iconSvg("arrowLeft", 17));
   back.addEventListener("click", () => void studio.go({ page: "home" }));
 
-  const others = studio.projects();
-  const name =
-    others.length > 1
-      ? h("button", { class: "st-switch", type: "button", title: "Go to another web app" }, h("span", {}, p.name), iconSvg("chevronDown", 15))
-      : h("span", {}, p.name);
-  if (others.length > 1) {
+  const several = studio.projects().length > 1;
+  const name = several ? h("button", { class: "st-switch", type: "button", title: "Go to another web app" }, h("span", {}, p.name), iconSvg("chevronDown", 15)) : h("span", {}, p.name);
+  if (several) {
     name.addEventListener("click", () => {
       const at = name.getBoundingClientRect();
       contextMenu(
         at.left,
         at.bottom,
-        others.map((one) => ({ label: one.name, hint: STATUS_LABEL[one.status], checked: one.id === p.id, onClick: () => void studio.go({ page: "app", id: one.id, tab: "overview" }) })),
+        studio.projects().map((one) => ({ label: one.name, hint: STATUS_LABEL[one.status], checked: one.id === p.id, onClick: () => void studio.go({ page: "app", id: one.id, tab: "overview" }) })),
         { ariaLabel: "Web apps", anchor: name },
       );
     });
   }
 
   const [address] = addresses(p, window.location.origin);
-  const building = p.status === "deploying" && p.latest ? releaseState(p.latest, false) : undefined;
-  const line = h("p", { class: "st-head-text" }, statusText(p.status, building), address ? h("span", { class: "st-head-address" }, outLink(address.url, address.text), copyButton(address.url, "Copy the address")) : h("span", {}, sourceText(p)));
+  const line = h("p", { class: "st-head-text" }, statusText(p.status, statusLine(p)), address ? h("span", { class: "st-head-address" }, outLink(address.url, address.text), copyButton(address.url, "Copy the address")) : h("span", {}, sourceText(p)));
 
   const busy = p.status === "deploying";
-  const deploy = smallButton(busy ? "Deploying…" : p.deployed ? "Deploy again" : "Deploy", (button) => studio.act(button, () => studio.deploy(p.id)), {
+  const waits = p.pending && p.deployed;
+  const what = p.gitUrl ? `Fetch the newest commit of ${p.gitBranch}, build it and make it live` : "Copy the folder as it is now, build it and make it live";
+  const deploy = smallButton(busy ? "Deploying…" : waits ? "Deploy changes" : p.deployed ? "Deploy again" : "Deploy", (button) => studio.act(button, () => studio.deploy(p.id)), {
     icon: "upload",
     primary: true,
     disabled: busy,
-    title: p.gitUrl ? `Fetch the newest commit of ${p.gitBranch}, build it and make it live` : "Copy the folder as it is now, build it and make it live",
+    title: waits ? `Saved changes wait for this. ${what}` : what,
   });
   const start = p.status === "stopped" || p.status === "down" ? smallButton("Start", (button) => studio.act(button, () => studio.change(p.id, "/start")), { icon: "play" }) : null;
   const open = p.status === "running" && address ? outButton(address.url, "Open") : null;
@@ -171,9 +166,6 @@ function noticesOf(studio: Studio, p: ProjectView): HTMLElement[] {
         smallButton("Promote", (button) => studio.act(button, () => studio.change(p.id, `/releases/${staged.number}/promote`)), { primary: true, icon: "upload", title: "Make this deployment live" }),
       ]),
     );
-  }
-  if (studio.waiting.has(p.id) && p.deployed && p.status !== "deploying") {
-    out.push(notice("info", "Saved changes wait for the next deployment.", "", [smallButton("Deploy now", (button) => studio.act(button, () => studio.deploy(p.id)), { icon: "upload" })]));
   }
   return out;
 }

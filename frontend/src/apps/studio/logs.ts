@@ -2,6 +2,7 @@
 
 import { h } from "../../core/dom";
 import { errorMessage } from "../../core/ui";
+import { liveLabel } from "../controlpanel/panel";
 import { emptyPage, logView, poll, smallButton, copyLog } from "./parts";
 import type { Studio, TabPage } from "./studio";
 
@@ -12,7 +13,7 @@ export function logsTab(studio: Studio, id: string): TabPage {
   const toEnd = smallButton("Go to the end", () => log.toEnd(), { icon: "arrowDown", ghost: true });
   toEnd.hidden = true;
   const log = logView("What the app prints", { onFollow: (following) => (toEnd.hidden = following) });
-  const page = h("div", { class: "st-logs" }, h("div", { class: "syn-toolbar" }, search, h("span", { class: "syn-toolbar-end" }), toEnd, copyLog(log)), log.el);
+  const page = h("div", { class: "st-logs" }, h("div", { class: "syn-toolbar" }, search, liveLabel(), h("span", { class: "syn-toolbar-end" }), toEnd, copyLog(log)), log.el);
   const el = h("div", { class: "st-scroll is-filled" });
   search.addEventListener("input", () => log.filter(search.value));
   let read = false;

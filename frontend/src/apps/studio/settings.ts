@@ -49,6 +49,15 @@ export function settingsTab(studio: Studio, id: string): TabPage {
   const body = h("div", { class: "st-scroll" });
   let project = studio.find(id)!;
   let read: () => Values = () => valuesOf(project);
+  /** Sections someone opened or closed here stay so. */
+  const folds = new Map<string, boolean>();
+
+  /** Open when something in it was chosen, with what it is in a few words. */
+  function fold(title: string, set: boolean, about: string, rows: Array<Node | null>): HTMLElement {
+    const section = panelSection(title, rows, { collapsible: true, open: folds.get(title) ?? set, aside: h("span", {}, about) }) as HTMLDetailsElement;
+    section.querySelector("summary")!.addEventListener("click", () => folds.set(title, !section.open));
+    return section;
+  }
 
   function differing(): Array<keyof Values> {
     const [was, is] = [valuesOf(project), read()];
@@ -68,7 +77,6 @@ export function settingsTab(studio: Studio, id: string): TabPage {
         const res = await ctx.api.patch<{ project: ProjectView }>(studio.path(id), patch);
         project = res.project;
         fill();
-        if (project.deployed && keys.some((key) => !AT_ONCE.includes(key))) studio.waiting.add(id);
         studio.keep(project);
         if (thenDeploy) await studio.deploy(id);
         else ctx.toast.success("Saved.");
@@ -127,8 +135,8 @@ export function settingsTab(studio: Studio, id: string): TabPage {
       name: name.value.trim(),
       slug: slug.value.trim(),
       visibility: who.value() as Values["visibility"],
-      gitUrl: fromGit ? gitUrl.value.trim() : "",
-      gitBranch: fromGit ? gitBranch.value.trim() : "",
+      gitUrl: fromGit ? gitUrl.value.trim() : p.gitUrl,
+      gitBranch: fromGit ? gitBranch.value.trim() : p.gitBranch,
       watchFolder: !fromGit && !p.onServer ? watch.input.checked : p.watchFolder,
       mode: mode.value as Values["mode"],
       buildCommand: build.value.trim(),
@@ -159,21 +167,21 @@ export function settingsTab(studio: Studio, id: string): TabPage {
           ? [formRow("Repository", gitUrl, "The https:// address of a public repository."), formRow("Branch", gitBranch, "Deploy fetches its newest commit.")]
           : [formRow("Folder", h("div", { class: "st-path" }, h("code", {}, p.folder), smallButton("Open", () => openFolder(studio, p), { ghost: true }))), p.onServer ? null : watch.el],
       ),
-      panelSection("Build and start", [
-        hint(`${found ? `RAST found ${found.kind}. ` : ""}Leave a field empty to use what RAST finds, shown in grey. A rast.toml in the project can say the same.`),
+      fold("Build and start", p.mode !== "auto" || Boolean(p.buildCommand || p.command || p.publicDir), p.buildCommand || p.command || p.publicDir ? "Your own commands" : (found?.kind ?? "RAST finds out"), [
+        hint("Leave a field empty to use what RAST finds, shown in grey. A rast.toml in the project can say the same."),
         formRow("What it is", mode),
         formRow("Build command", build),
         formRow("Start command", command, "The app listens on 0.0.0.0 and the port in $PORT."),
         formRow("Folder with the pages", publicDir, "For apps without a server, inside the project."),
       ]),
-      panelSection("Checks before it goes live", [
+      fold("Checks before it goes live", Boolean(p.testCommand || p.healthPath || p.beforeLive) || p.promote === "manual", p.promote === "manual" ? "Waits for Promote" : "Goes live by itself", [
         hint("A deployment that fails a check never reaches visitors: the live one stays. A new server is watched for two minutes more, and the one before it comes back when it stops answering."),
         formRow("Test command", tests, "Runs after the build, without the app's data. Empty: no tests."),
         formRow("Health check path", health, "Has to answer 2xx or 3xx three times in a row. Empty: any answer at / counts."),
         formRow("Last command", beforeLive, "Runs in the new deployment once it answers, such as database migrations. RAST keeps a copy of /data first. Empty: none."),
         formRow("It goes live", promote.el),
       ]),
-      panelSection("Files that stay between deployments", [
+      fold("Files that stay between deployments", p.persist !== "", p.persist ? "Your own list" : "What the framework needs", [
         hint("Each deployment is a fresh copy of the project. These paths live in the app's data folder (/data) instead, so what the app writes there stays."),
         formRow("Paths", persist, "One per line, inside the project. Empty: what RAST knows of the framework, such as Laravel's storage and SQLite file, or Django's db.sqlite3."),
       ]),

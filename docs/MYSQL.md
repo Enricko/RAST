@@ -94,7 +94,7 @@ Administrators choose which MySQL a web app and their phpMyAdmin use:
 | | Your own MySQL | This server's MySQL |
 | --- | --- | --- |
 | What it is | the account's server from the MySQL app | the one `sudo mysql` opens |
-| A web app's database | Web Apps → **Settings → Database** | the same place |
+| A web app's database | Web Apps → the app → **Database** | the same place |
 | phpMyAdmin | the first choice at the top of its window | the second one |
 | Who may | whoever may use Web Apps, or phpMyAdmin | administrators |
 

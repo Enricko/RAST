@@ -102,8 +102,7 @@
 
 .st .st-head-address .copy-button,
 .st .st-address .copy-button,
-.st .st-record .copy-button,
-.st .st-inline-code .copy-button {
+.st .st-record .copy-button {
   width: 22px;
   height: 22px;
 }
@@ -242,8 +241,17 @@
 }
 
 .st-scroll > .syn-section:first-child,
-.st-scroll > :first-child > .syn-section:first-child {
+.st-scroll > :first-child > .syn-section:first-child,
+.st-scroll > .st-hints:empty:first-child + * > .syn-section:first-child {
   margin-top: 0;
+}
+
+.st-scroll > .st-hints:empty:first-child + .syn-toolbar {
+  margin-top: 0;
+}
+
+.st .syn-section-aside {
+  font-weight: 400;
 }
 
 .st-scroll > .syn-hint:first-child {
@@ -362,8 +370,12 @@
 .st-hints .st-notice {
   margin-bottom: 16px;
   padding-inline: 14px;
-  border: 1px solid var(--warning-border);
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
+}
+
+.st-hints .st-notice.is-warning {
+  border-color: var(--warning-border);
 }
 
 /* ---- Every app, in rows --------------------------------------------------------- */
@@ -662,14 +674,6 @@ div.st-aside {
   gap: 2px;
 }
 
-.st-inline-code {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  color: var(--text);
-  vertical-align: middle;
-}
-
 .st-buttons {
   display: flex;
   flex-wrap: wrap;
@@ -713,6 +717,10 @@ div.st-aside {
 .st-more[open] > summary .st-chevron,
 .st-item.is-open .st-chevron {
   transform: rotate(180deg);
+}
+
+.st-row:hover > .st-row-chevron:not(:disabled) {
+  color: var(--accent-text);
 }
 
 /* A setting with a button: what it does beside it. */
@@ -830,7 +838,12 @@ div.st-aside {
   border-color: var(--danger-border);
 }
 
-.st-progress > p {
+/* What comes before and after the log, drawn apart from it. */
+.st-progress-part {
+  display: contents;
+}
+
+.st-progress-part > p {
   margin: 0;
 }
 
@@ -890,9 +903,22 @@ div.st-aside {
 }
 
 .st-step.is-now,
+.st-step.is-todo,
 .st-step.is-failed {
   color: var(--text);
   font-weight: 600;
+}
+
+.st-step.is-todo .st-step-mark {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.st-step.is-todo .st-step-mark::after {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  content: "";
 }
 
 .st-step.is-now .st-step-mark {
@@ -985,7 +1011,6 @@ div.st-aside {
   cursor: pointer;
 }
 
-.st-row-open:hover:not(:disabled) .st-chevron,
 .st-row-open:hover:not(:disabled) strong {
   color: var(--accent-text);
 }
@@ -1019,8 +1044,22 @@ div.st-aside {
   line-height: 1.5;
 }
 
-.st-row-more.st-error {
-  margin-top: 0;
+p.st-row-more.st-error {
+  margin: 0 14px 12px 34px;
+}
+
+/* After the row's buttons, at the same place in every row. */
+.st-row-chevron {
+  padding: 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  cursor: pointer;
+}
+
+.st-row-chevron:disabled {
+  width: 27px;
+  cursor: default;
 }
 
 .st-add {
@@ -1035,34 +1074,81 @@ div.st-aside {
   min-width: 0;
 }
 
-.st-todo {
+/* Names to fill in with one press. */
+.st-offers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: -2px 0 10px;
+}
+
+.st-offers > .btn {
+  max-width: 100%;
+}
+
+/* The way to a domain: its steps, and what to do about the one it is at. */
+.st-way {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 10px;
 }
 
-.st-todo > ol {
+.st-way .st-steps {
+  font-size: var(--font-size-sm);
+}
+
+.st-way-now {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 840px;
+  padding: 11px 14px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  line-height: 1.5;
+}
+
+.syn-section-body > .st-way-now {
+  max-width: none;
+  margin: 6px 0 8px;
+}
+
+.st-way-now > p,
+.st-way-now > ol {
+  max-width: 76ch;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.st-way-now > ol {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  margin: 0;
   padding-left: 18px;
 }
 
-.st-todo > .syn-hint {
-  margin: 0;
+.st-way-why {
+  font-weight: 600;
+}
+
+.st-way-now > .st-buttons {
+  padding: 2px 0;
 }
 
 .st-record {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 26px;
-  align-self: stretch;
   margin: 0;
-  padding: 10px 12px;
-  border-radius: var(--radius);
-  background: var(--surface-2);
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.st-record.is-lines {
+  flex-direction: column;
 }
 
 .st-record dt {
@@ -1083,31 +1169,119 @@ div.st-aside {
 
 /* ---- Variables ------------------------------------------------------------------------------ */
 
-.st-env {
-  display: flex;
-  flex-direction: column;
+.st-aside-line {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
 }
 
-.st-env-row {
+.st-aside-line > .btn {
+  margin: -6px 0;
+}
+
+.st-vars {
+  display: flex;
+  flex-direction: column;
+}
+
+.st-vars:not(:empty) {
+  margin: 4px 0;
+}
+
+.st-var {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto auto;
+  grid-template-columns: minmax(130px, 30%) minmax(0, 1fr) auto auto;
   align-items: start;
-  gap: 4px 8px;
+  gap: 2px 10px;
+  padding: 2px 0;
 }
 
-.st-env-row > .btn {
-  margin-top: calc((var(--control-h) - var(--control-h-sm)) / 2);
+.st-var + .st-var {
+  border-top: 1px solid var(--border-subtle);
 }
 
-.st .st-env-row > textarea.input {
-  height: auto;
-  min-height: var(--control-h);
-  padding: 6px 10px;
+.st-var-name {
+  overflow: hidden;
+  padding: 7px 0;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A value reads as text until it is pointed at or written in. */
+.st .st-var > textarea.input {
+  min-height: 34px;
+  padding: 6px 9px;
+  overflow: hidden;
+  border-color: transparent;
+  background: transparent;
   resize: none;
 }
 
-.st-env-problem.st-env-problem {
+.st .st-var > textarea.input:hover:not(:read-only) {
+  border-color: var(--border-strong);
+}
+
+.st .st-var > textarea.input:focus {
+  overflow: auto;
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.st .st-var > textarea.input[rows="1"]:not(:focus) {
+  overflow-wrap: normal;
+  white-space: pre;
+}
+
+.st .st-var.is-fixed > :is(.st-var-name, textarea.input) {
+  color: var(--text-dim);
+}
+
+.st-var.is-own > .st-var-name {
+  font-weight: 600;
+}
+
+.st-var-tag {
+  padding: 7px 0;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.st-var.is-own > .st-var-tag {
+  color: var(--accent-text);
+}
+
+/* Room for both buttons, so every row's line up. */
+.st-var-buttons {
+  display: flex;
+  justify-content: flex-end;
+  min-width: calc(2 * var(--control-h-sm));
+  margin-top: calc((34px - var(--control-h-sm)) / 2);
+}
+
+.st-var.is-mine {
+  grid-template-columns: minmax(130px, 30%) minmax(0, 1fr) auto;
+  padding: 4px 0;
+}
+
+.st-var.is-mine + .st-var.is-mine {
+  border-top: 0;
+}
+
+.st-var.is-mine > input.st-var-name {
+  height: 34px;
+  padding: 6px 9px;
+}
+
+.st .st-var.is-mine > textarea.input:not(:focus) {
+  border-color: var(--border-strong);
+}
+
+.st-var-problem.st-var-problem {
   grid-column: 1 / -1;
   margin: 0 2px 4px;
 }
@@ -1171,9 +1345,13 @@ div.st-aside {
     max-width: none;
   }
 
-  .st-facts .syn-field,
-  .st .syn-field.st-given {
+  .st-facts .syn-field {
     grid-template-columns: 92px minmax(0, 1fr) auto;
+  }
+
+  .st-facts .syn-field > .syn-field-value + .btn {
+    grid-row: auto;
+    grid-column: auto;
   }
 
   .st .syn-field.st-given {
@@ -1204,23 +1382,87 @@ div.st-aside {
     min-width: 0;
   }
 
-  .st-row:has(> .st-row-actions) {
+  /* Buttons with words go under the text. */
+  .st-row:has(> .st-row-actions > .btn:not(.btn-icon, .is-compact)) {
     flex-wrap: wrap;
   }
 
-  .st-row:has(> .st-row-open) > .st-row-actions {
-    padding: 0 0 10px 34px;
+  .st-row > .st-row-actions:has(> .btn:not(.btn-icon, .is-compact)) {
+    flex-basis: 100%;
+    order: 1;
+    margin: -2px 0 0 10px;
   }
 
-  .st-env-row {
+  .st-row > .st-row-open ~ .st-row-actions:has(> .btn:not(.btn-icon, .is-compact)) {
+    margin: -4px 0 12px 34px;
+  }
+
+  /* The value goes under its name, the whole width. */
+  .st-var,
+  .st-var.is-mine {
     grid-template-columns: minmax(0, 1fr) auto auto;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 4px 0 6px;
   }
 
-  .st-env-row > textarea {
+  .st-var > textarea.input {
     grid-row: 2;
     grid-column: 1 / -1;
+  }
+
+  .st-var:not(.is-mine) > .st-var-name,
+  .st-var-tag {
+    padding: 6px 0 0;
+  }
+
+  .st .st-var:not(.is-mine) > textarea.input {
+    margin: 0 -9px;
+  }
+
+  .st-var-buttons {
+    margin-top: 2px;
+  }
+
+  .st-row-more {
+    margin-left: 14px;
+  }
+}
+
+/* Only its icon is left of a compact button, sooner in a full toolbar. */
+@container win (max-width: 800px) {
+  .st .syn-toolbar > .btn.is-compact {
+    width: var(--control-h-sm);
+    padding: 0;
+  }
+
+  .st .syn-toolbar > .btn.is-compact > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@container win (max-width: 560px) {
+  .st .btn.is-compact {
+    width: var(--control-h-sm);
+    padding: 0;
+  }
+
+  .st .btn.is-compact > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .st-foot-text {
+    flex-basis: 100%;
+  }
+
+  .st-foot {
+    justify-content: flex-end;
   }
 }
 
@@ -1250,6 +1492,11 @@ div.st-aside {
     flex-wrap: wrap;
   }
 
+  .st-head:not(.is-app) > .st-head-actions {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
   .st-search {
     flex: 1;
     min-width: 110px;
@@ -1277,4 +1524,29 @@ div.st-aside {
   .st-step.is-now .st-step-mark {
     animation: none;
   }
+}
+
+/* ---- The dialog for Cloudflare's token (over the window, outside `.st`) --------------------------- */
+
+.st-token {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  line-height: 1.5;
+}
+
+.st-token p {
+  margin: 0;
+}
+
+.st-token ol {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+.st-token li > * + * {
+  margin-top: 8px;
 }

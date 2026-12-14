@@ -23,7 +23,7 @@ use tokio::{
 use super::{
     changed,
     containers::{self, Client, Listed, Request},
-    get_project, load_owner,
+    dotenv, get_project, load_owner,
     mysql::Database,
     plan, project_file, resolve_project_dir, SandboxProject,
 };
@@ -288,18 +288,29 @@ pub fn own_env(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap
     serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))
 }
 
-/// Everything a deployment with this database is given. Its own Variables
-/// go before what RAST adds.
-fn env_of(
+/// Everything deployment `number` with this database is given. Its own
+/// Variables go before what RAST adds.
+async fn env_of(
     state: &AppState,
     project: &SandboxProject,
+    number: u32,
     database: Option<&Database>,
 ) -> AppResult<BTreeMap<String, String>> {
     let mut env = own_env(state, project)?;
-    if let Some(database) = database {
-        for (name, value) in super::mysql::given(state, database)? {
-            env.entry(name).or_insert(value);
-        }
+    let given = match database {
+        Some(database) => super::mysql::given(state, database)?,
+        None => BTreeMap::new(),
+    };
+    if env.values().any(|value| value.contains("${")) {
+        let app = containers::release_dir(&state.config.data_dir, &project.id, number).join("app");
+        let file = tokio::task::spawn_blocking(move || project_file::text_of(&app, dotenv::MAIN))
+            .await
+            .map_err(io::Error::other)?;
+        // One that cannot be read has nothing to fill in.
+        env = dotenv::filled(&env, &given, &file.ok().flatten().unwrap_or_default());
+    }
+    for (name, value) in given {
+        env.entry(name).or_insert(value);
     }
     Ok(env)
 }
@@ -673,7 +684,9 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         }
         None => None,
     };
-    let env = env_of(state, project, database.as_ref()).map_err(text)?;
+    let env = env_of(state, project, number, database.as_ref())
+        .await
+        .map_err(text)?;
     let limits = crate::resources::for_role(&state.db, crate::auth::Role::Admin).await;
     save_plan(state, project, number, &plan)
         .await
@@ -904,7 +917,7 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             app: project.id.clone(),
             release: number,
             command: staged.command.clone(),
-            env: env_of(state, project, database.as_ref())?,
+            env: env_of(state, project, number, database.as_ref()).await?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: staged.image.clone(),
             database: database.as_ref().map(|one| one.place),
@@ -1605,7 +1618,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             app: project.id.clone(),
             release: number,
             command: release.command,
-            env: env_of(state, project, database.as_ref())?,
+            env: env_of(state, project, number, database.as_ref()).await?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: release.image.clone(),
             database: database.as_ref().map(|one| one.place),

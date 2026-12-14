@@ -787,9 +787,10 @@ fn judge(name: &str, shown: &str, dns: &Dns, met: &Met, way: &Way) -> (&'static 
         Met::Nowhere | Met::Other(_) | Met::Silent(_) => {}
     }
     if zone.is_empty() || (matches!(met, Met::Nowhere) && is_registry(zone)) {
+        let domain = shown.strip_prefix("*.").unwrap_or(shown);
         return waiting(
             Stop::Name,
-            format!("DNS does not know {shown}. Is it spelled right, and registered?"),
+            format!("DNS does not know {domain}. Is it spelled right, and registered?"),
         );
     }
     let to_tunnel = matches!(way.target, Some(Target::Tunnel(_)));
@@ -1660,6 +1661,15 @@ mod tests {
         let stop = |name: &str, dns: &Dns, met: &Met, way: &Way| judged(name, dns, met, way).1;
 
         assert_eq!(stop(shop, &Dns::default(), &Met::Nowhere, &way), Stop::Name);
+        // Names for every app are asked for under the domain itself.
+        let (_, _, why) = judge(
+            "x1.example.test",
+            "*.example.test",
+            &Dns::default(),
+            &Met::Nowhere,
+            &way,
+        );
+        assert!(why.starts_with("DNS does not know example.test."), "{why}");
         // `co.id` answers, `tokoku.co.id` is nobody's.
         let registry = Dns {
             zone: Some("co.id".into()),
