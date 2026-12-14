@@ -114,6 +114,16 @@ pub fn request_allowed(method: &Method, headers: &HeaderMap, cfg: &crate::config
     same_origin(headers, cfg)
 }
 
+/// Whether a page elsewhere had the browser ask for this: a link, picture or
+/// frame on another site, or at another name under RAST's own domain, such as
+/// a web app's. RAST's session goes along with some of these requests; the
+/// browser says where they come from, and pages cannot change that.
+fn asked_from_elsewhere(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|from| from != "same-origin" && from != "none")
+}
+
 /// `/code` → `/code/` (code-server's pages use relative addresses).
 pub async fn redirect(uri: Uri) -> Response {
     let target = match uri.query() {
@@ -133,12 +143,21 @@ pub async fn redirect_phpmyadmin(uri: Uri) -> Response {
     Redirect::permanent(&target).into_response()
 }
 
-/// `/phpmyadmin/{*rest}`, any method.
+/// `/phpmyadmin/{*rest}`, any method. It is signed in to accounts that may do
+/// everything in their MySQL, so other pages open none of its own, not even
+/// to read.
 pub async fn serve_phpmyadmin(
     State(state): State<AppState>,
     user: AuthUser,
     request: Request,
 ) -> Response {
+    if asked_from_elsewhere(request.headers()) {
+        return page(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request rejected",
+            "Open phpMyAdmin from the RAST desktop.",
+        );
+    }
     let phpmyadmin = state.phpmyadmin.clone();
     serve_from(state, phpmyadmin, user, request).await
 }

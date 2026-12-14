@@ -7,8 +7,8 @@
 //! it.
 
 use std::{
-    io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -19,21 +19,23 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 
+use crate::codeserver::program::MYSQL_SOCKET;
+
 /// Where the connections go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// The server's own MySQL, wherever it listens at that moment.
     Server,
-    /// An account's own server: its socket in the home folder.
-    Socket(PathBuf),
+    /// An account's own server: its socket in this home folder.
+    Account(PathBuf),
 }
 
 impl Target {
     async fn connect(&self) -> io::Result<UnixStream> {
         match self {
             Self::Server => super::connect().await,
-            Self::Socket(path) => {
-                let at = Address::of(path)?;
+            Self::Account(home) => {
+                let at = Address::in_home(home, MYSQL_SOCKET)?;
                 UnixStream::connect(at.path()).await
             }
         }
@@ -44,9 +46,49 @@ impl Target {
     fn most(&self) -> usize {
         match self {
             Self::Server => 64,
-            Self::Socket(_) => 128,
+            Self::Account(_) => 128,
         }
     }
+}
+
+/// What an account's MySQL keeps in the home folder, opened without following
+/// a link: programs in the account's containers may put one there, to a file
+/// or socket that RAST gets to and they do not. It goes down one folder at a
+/// time; RAST's service has no `openat2` (systemd's `RestrictSUIDSGID`).
+#[cfg(target_os = "linux")]
+fn open_in_home(home: &Path, name: &str, flags: i32) -> io::Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let open = |path: &Path, flags: i32| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    };
+    let mut at = open(home, libc::O_PATH | libc::O_DIRECTORY)?;
+    let mut parts = Path::new(name).iter().peekable();
+    while let Some(part) = parts.next() {
+        let flags = match parts.peek() {
+            Some(_) => libc::O_PATH | libc::O_DIRECTORY,
+            None => flags,
+        };
+        let path = PathBuf::from(format!("/proc/self/fd/{}", at.as_raw_fd())).join(part);
+        at = open(&path, flags | libc::O_NOFOLLOW)?;
+    }
+    Ok(at)
+}
+
+/// The text of a small file there.
+pub fn text_in_home(home: &Path, name: &str) -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    let file = open_in_home(home, name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(home.join(name))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is not a file"));
+    }
+    let mut text = String::new();
+    file.take(64 * 1024).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// A socket's path as the system takes it. Its address holds 107 bytes, and
@@ -54,10 +96,34 @@ impl Target {
 /// folder, which is held open meanwhile.
 pub struct Address {
     path: PathBuf,
-    _folder: Option<std::fs::File>,
+    _held: Option<std::fs::File>,
 }
 
 impl Address {
+    /// A socket in an account's home folder (see [`open_in_home`]), named by
+    /// itself: what is put in its place from now on is not reached.
+    pub fn in_home(home: &Path, name: &str) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let at = {
+            use std::os::fd::AsRawFd;
+            let socket = open_in_home(home, name, libc::O_PATH)?;
+            Self {
+                path: PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd())),
+                _held: Some(socket),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let at = Self::as_it_is(&home.join(name));
+        let kind = match &at._held {
+            Some(socket) => socket.metadata()?.file_type(),
+            None => std::fs::symlink_metadata(&at.path)?.file_type(),
+        };
+        match kind.is_socket() {
+            true => Ok(at),
+            false => Err(io::Error::other("it is not a socket")),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn of(path: &Path) -> io::Result<Self> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -74,7 +140,7 @@ impl Address {
             .open(folder)?;
         Ok(Self {
             path: PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd())).join(name),
-            _folder: Some(folder),
+            _held: Some(folder),
         })
     }
 
@@ -86,7 +152,7 @@ impl Address {
     fn as_it_is(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
-            _folder: None,
+            _held: None,
         }
     }
 
@@ -165,13 +231,23 @@ async fn pass_on(listener: UnixListener, target: Target) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::codeserver::program::MYSQL_CLIENT_FILE;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Where the MySQL of the account with this home folder listens.
+    fn socket_of(home: &Path) -> PathBuf {
+        let socket = home.join(MYSQL_SOCKET);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        socket
+    }
 
     #[tokio::test]
     async fn each_connection_is_passed_on_until_it_is_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let (front, back) = (dir.path().join("in/app.sock"), dir.path().join("db.sock"));
-        let relay = Relay::open(&front, 0o750, 0o660, Target::Socket(back.clone())).unwrap();
+        let (front, back) = (dir.path().join("in/app.sock"), socket_of(dir.path()));
+        let target = Target::Account(dir.path().to_path_buf());
+        let relay = Relay::open(&front, 0o750, 0o660, target).unwrap();
         assert!(relay.is_open());
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&front), 0o660);
@@ -214,13 +290,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let far = dir.path().join("x".repeat(120));
         std::fs::create_dir(&far).unwrap();
-        let (front, back) = (far.join("app.sock"), far.join("db.sock"));
+        let (front, back) = (far.join("app.sock"), socket_of(&far));
         let server = UnixListener::bind(Address::of(&back).unwrap().path()).unwrap();
         let served = tokio::spawn(async move {
             let (mut one, _) = server.accept().await.unwrap();
             one.write_all(b"hello").await.unwrap();
         });
-        let relay = Relay::open(&front, 0o750, 0o660, Target::Socket(back)).unwrap();
+        let relay = Relay::open(&front, 0o750, 0o660, Target::Account(far)).unwrap();
         assert!(UnixStream::connect(&front).await.is_err(), "too long");
         let at = Address::of(&front).unwrap();
         let mut app = UnixStream::connect(at.path()).await.unwrap();
@@ -235,12 +311,74 @@ mod tests {
         assert_eq!(Address::of(short).unwrap().path(), short);
     }
 
+    /// Programs in the account's containers may change the home folder, and
+    /// RAST gets to sockets and files that they do not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn no_link_in_the_home_folder_leads_elsewhere() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        // What the account may not reach: the root helper's socket, say, and
+        // another account's password.
+        let others = dir.path().join("others");
+        std::fs::create_dir(&others).unwrap();
+        let helper = UnixListener::bind(others.join("mysqld.sock")).unwrap();
+        std::fs::write(others.join("client.cnf"), "[client]\npassword=theirs\n").unwrap();
+
+        let linked = |name: &str, link: &dyn Fn(&Path)| {
+            let home = dir.path().join(name);
+            let folder = socket_of(&home).parent().unwrap().to_path_buf();
+            link(&folder);
+            home
+        };
+        let itself = linked("itself", &|folder| {
+            symlink(others.join("mysqld.sock"), folder.join("mysqld.sock")).unwrap();
+            symlink(others.join("client.cnf"), folder.join("client.cnf")).unwrap();
+        });
+        let its_folder = linked("its-folder", &|folder| {
+            std::fs::remove_dir(folder).unwrap();
+            symlink(&others, folder).unwrap();
+        });
+        let not_one = linked("not-one", &|folder| {
+            std::fs::write(folder.join("mysqld.sock"), "").unwrap();
+            std::fs::create_dir(folder.join("client.cnf")).unwrap();
+        });
+        for home in [itself, its_folder, not_one] {
+            assert!(Address::in_home(&home, MYSQL_SOCKET).is_err(), "{home:?}");
+            assert!(text_in_home(&home, MYSQL_CLIENT_FILE).is_err(), "{home:?}");
+            let front = home.join("app.sock");
+            let _relay = Relay::open(&front, 0o750, 0o600, Target::Account(home)).unwrap();
+            let mut app = UnixStream::connect(&front).await.unwrap();
+            let mut nothing = Vec::new();
+            // Closed at once; what the app sends meanwhile reaches no one.
+            let _ = app.write_all(b"run this").await;
+            let _ = app.read_to_end(&mut nothing).await;
+            assert!(nothing.is_empty());
+        }
+        let reached = tokio::time::timeout(Duration::from_millis(200), helper.accept()).await;
+        assert!(reached.is_err(), "a link led to another socket");
+
+        // Its own are used, wherever the home folder itself is.
+        let home = dir.path().join("home");
+        let own = UnixListener::bind(socket_of(&home)).unwrap();
+        std::fs::write(home.join(MYSQL_CLIENT_FILE), "[client]\n").unwrap();
+        let moved = dir.path().join("moved");
+        symlink(&home, &moved).unwrap();
+        let at = Address::in_home(&moved, MYSQL_SOCKET).unwrap();
+        let (one, other) = tokio::join!(UnixStream::connect(at.path()), own.accept());
+        assert!(one.is_ok() && other.is_ok());
+        assert_eq!(
+            text_in_home(&moved, MYSQL_CLIENT_FILE).unwrap(),
+            "[client]\n"
+        );
+    }
+
     #[tokio::test]
     async fn what_an_earlier_run_left_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let front = dir.path().join("app.sock");
         std::fs::write(&front, b"left over").unwrap();
-        let back = Target::Socket(dir.path().join("none.sock"));
+        let back = Target::Account(dir.path().to_path_buf());
         let _relay = Relay::open(&front, 0o750, 0o600, back.clone()).unwrap();
         assert!(UnixStream::connect(&front).await.is_ok());
         // A link in its folder's place is not followed.

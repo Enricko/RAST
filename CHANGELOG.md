@@ -70,6 +70,17 @@ this file by `scripts/changelog-section.sh`.
 - The account, connection and clock panels scroll on a short screen instead of
   running off its top.
 
+### Security
+
+- phpMyAdmin (package 5.2.3.1) runs nothing that is kept in a database. It
+  took bookmarks from any open database that had phpMyAdmin's own tables, so a
+  web app could write a query there that ran as `root` once its table was
+  opened. Its saved queries, history and designer pages are off for that.
+- A link or picture on another site, or on a web app's own domain, opens no
+  page of phpMyAdmin.
+- RAST follows no link in a home folder to an account's MySQL socket and
+  password file.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

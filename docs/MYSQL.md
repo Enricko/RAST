@@ -134,8 +134,15 @@ administrator's own, `rast_admin_<number>`, which may do what root may. It
 works from that administrator's phpMyAdmin only: RAST makes its password
 anew when it is opened there, adds it to the requests it passes on
 and keeps it out of the home folder and the browser. Two minutes after the
-last phpMyAdmin window closed, RAST locks the account and closes the way in.
+last phpMyAdmin window closed, RAST locks the account and closes the way in
+(with MySQL off at that moment, the account is locked once it runs again).
 Audited as `phpmyadmin.server`.
+
+A web app can write in its own database only, and MySQL's defaults let it make
+no functions there. Where the binary log is off or
+`log_bin_trust_function_creators` is on, it can, and a function behind a view
+runs with the rights of whoever opens that view: in phpMyAdmin, and with
+`sudo mysql` too.
 
 This takes the phpMyAdmin package 5.2.3.1 or newer.
 
@@ -171,8 +178,9 @@ The rest of this page is about the two apps.
 - RAST serves it at `/phpmyadmin/` on its own address, behind RAST's sign-in,
   like VS Code at `/code/`: RAST takes its cookies and sign-in headers off the
   requests it passes on, and a request that changes something must come from
-  a page of RAST's own address. phpMyAdmin runs in RAST's window, so it can do
-  what the person's own pages can.
+  a page of RAST's own address. A link, picture or frame on another site, or
+  on a web app's own domain, opens none of its pages. phpMyAdmin runs in
+  RAST's window, so it can do what the person's own pages can.
 - For the account's own MySQL it needs the `mysql` package and access to the
   MySQL app. Opening it switches the account's MySQL on, then starts
   phpMyAdmin signed in to that server as `root` (with the password in
@@ -180,7 +188,10 @@ The rest of this page is about the two apps.
   [the server's](#phpmyadmin) instead, also without the `mysql` package. It
   stops 2 minutes after its last window closed; MySQL keeps running.
 - The package's phpMyAdmin keeps its sessions, templates and temporary files
-  in its container, and reads no settings of its own from the home folder.
+  in its container, and reads no settings of its own from the home folder. Its
+  saved queries, history, designer pages and other features that need tables
+  in a database are off (from 5.2.3.1): phpMyAdmin takes such tables from
+  any database that is open, and would run what a web app wrote there.
 - Changing root's password in phpMyAdmin makes `client.cnf` wrong: the
   person puts the new one there too.
 
