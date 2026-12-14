@@ -55,6 +55,10 @@ pub struct Program {
     /// It shows the shared folders the account may use, beside its home
     /// folder.
     pub shares: bool,
+    /// An administrator's may be opened on the server's own MySQL: RAST's
+    /// folder for that is mounted in its container
+    /// ([`crate::server_mysql::phpmyadmin`]).
+    pub server_mysql: bool,
     /// How the program is started ([`Program::args`]).
     pub launch: Launch,
     /// RAST passes its requests on with [`Self::url_prefix`] kept in the
@@ -120,6 +124,7 @@ pub static CODE: Program = Program {
     stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
     kvm: false,
     shares: true,
+    server_mysql: false,
     launch: Launch::CodeServer,
     keep_prefix: false,
     stop_grace: None,
@@ -150,6 +155,7 @@ pub static PHONE: Program = Program {
     stop: StopWhen::Idle(IDLE_STOP),
     kvm: true,
     shares: false,
+    server_mysql: false,
     launch: Launch::Serve,
     keep_prefix: false,
     stop_grace: Some(18),
@@ -180,6 +186,7 @@ pub static MYSQL: Program = Program {
     stop: StopWhen::Manual,
     kvm: false,
     shares: false,
+    server_mysql: false,
     launch: Launch::Serve,
     keep_prefix: false,
     // InnoDB writes out what it holds; a hard stop costs a recovery at the
@@ -210,6 +217,7 @@ pub static PHPMYADMIN: Program = Program {
     stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
     kvm: false,
     shares: false,
+    server_mysql: true,
     launch: Launch::Serve,
     keep_prefix: true,
     stop_grace: None,

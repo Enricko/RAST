@@ -33,6 +33,7 @@ use super::{
 use crate::{
     config::Config,
     resources::{Host, Limits},
+    server_mysql::Place,
     studio::{
         containers::{
             app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
@@ -149,8 +150,13 @@ fn folders(data_dir: &Path, app: &str, release: u32) -> Result<Folders, Refusal>
 }
 
 /// The app's database socket folder: RAST's own, next to its releases.
-fn database_dir(data_dir: &Path, app: &str, folders: &Folders) -> Result<PathBuf, Refusal> {
-    let dir = mysql::socket_dir(data_dir, app);
+fn database_dir(
+    data_dir: &Path,
+    app: &str,
+    place: Place,
+    folders: &Folders,
+) -> Result<PathBuf, Refusal> {
+    let dir = mysql::socket_dir(data_dir, app, place);
     let meta = std::fs::symlink_metadata(&dir)
         .map_err(|_| unavailable("the app's database is not ready; deploy again"))?;
     if !meta.file_type().is_dir() || (meta.uid(), meta.gid()) != (folders.uid, folders.gid) {
@@ -237,7 +243,7 @@ struct Spec<'a> {
     /// A build that runs the tests: its output goes after the build's.
     tests: bool,
     /// The app's database socket folder, for [`mysql::SOCKET_DIR`].
-    mysql: Option<&'a Path>,
+    database: Option<&'a Path>,
 }
 
 /// Fetch the branch's newest commit into the release: its files in
@@ -357,7 +363,7 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
         mounts.push(mount(&folders.release, Path::new("/release"), false));
     } else {
         mounts.push(mount(&folders.data, Path::new(DATA_MOUNT), false));
-        if let Some(dir) = spec.mysql {
+        if let Some(dir) = spec.database {
             mounts.push(mount(dir, Path::new(mysql::SOCKET_DIR), true));
         }
     }
@@ -682,7 +688,7 @@ impl WebApps {
         command: &str,
         env: &BTreeMap<String, String>,
         limits: Limits,
-        (build, tests, database): (bool, bool, bool),
+        (build, tests, database): (bool, bool, Option<Place>),
     ) -> Result<(bool, String), Refusal> {
         // Only an image of its own may run without a command: its own.
         let own_command = image == DOCKERFILE && !build;
@@ -694,10 +700,10 @@ impl WebApps {
         }
         check_env(env).map_err(|why| Refusal::new("invalid", why))?;
         let folders = folders(&self.data_dir, app, release)?;
-        let socket_dir = match database && !build {
-            true => Some(database_dir(&self.data_dir, app, &folders)?),
-            false => None,
-        };
+        let socket_dir = database
+            .filter(|_| !build)
+            .map(|place| database_dir(&self.data_dir, app, place, &folders))
+            .transpose()?;
         let (image, flavor) = self.flavor(app, release, image).await?;
         self.network().await?;
         let name = match build {
@@ -722,7 +728,7 @@ impl WebApps {
             command,
             build,
             tests,
-            mysql: socket_dir.as_deref(),
+            database: socket_dir.as_deref(),
         });
         let mut docker = docker_command(&self.options);
         docker
@@ -911,7 +917,7 @@ impl WebApps {
                         &command,
                         &env,
                         limits,
-                        (true, tests, false),
+                        (true, tests, None),
                     )
                     .await?;
                 Ok(json!({"success": ok, "error": error}))
@@ -923,7 +929,7 @@ impl WebApps {
                 env,
                 limits,
                 image,
-                mysql,
+                database,
             } => {
                 let (ok, error) = self
                     .start_container(
@@ -931,7 +937,7 @@ impl WebApps {
                         &command,
                         &env,
                         limits,
-                        (false, false, mysql),
+                        (false, false, database),
                     )
                     .await?;
                 if !ok {
@@ -1178,7 +1184,7 @@ mod tests {
                 command: "npm start",
                 build,
                 tests,
-                mysql: None,
+                database: None,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1215,7 +1221,7 @@ mod tests {
             command: "npm start",
             build: false,
             tests: false,
-            mysql: Some(&socket_dir),
+            database: Some(&socket_dir),
         })
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -1262,7 +1268,7 @@ mod tests {
                 command,
                 build,
                 tests,
-                mysql: None,
+                database: None,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())

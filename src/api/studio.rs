@@ -1,7 +1,7 @@
 //! HTTP API for Web Apps (`/api/studio/*`) and deployed apps (`/app/{slug}`).
 
 use axum::{
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post},
@@ -15,14 +15,17 @@ use serde_json::{json, Value};
 use crate::{
     audit::{self, AuditLog},
     auth::{self, session, AuthUser},
+    codeserver::{workspaces::installed_version, MYSQL},
     db::now_ms,
     error::{AppError, AppResult},
+    server_mysql::{self, usable_database, Place},
     state::AppState,
     studio::{
         self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug, containers,
-        create_project, deploy, domains, get_project_by_slug, list_projects, owned_project,
+        create_project, deploy, domains, get_project_by_slug, list_projects, mysql, owned_project,
         package, serve, validate_mode, validate_visibility, CreateProjectInput,
     },
+    users,
 };
 
 /// A deploy that is done this fast (plain pages) is answered as done.
@@ -41,6 +44,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
         .route("/api/studio/projects/{id}/env", get(env).put(set_env))
+        .route("/api/studio/mysql", get(mysql_servers))
         .route(
             "/api/studio/domains",
             get(domain_setup).put(set_domain_setup),
@@ -157,6 +161,8 @@ struct UpdateInput {
     watch_folder: Option<bool>,
     promote: Option<String>,
     mysql: Option<bool>,
+    mysql_server: Option<Place>,
+    mysql_database: Option<String>,
     visibility: Option<String>,
 }
 
@@ -244,11 +250,21 @@ async fn update(
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
-    // The database is made at the next deploy; off, the app no longer gets
-    // it, and it stays on the owner's server.
-    let mysql_off = input.mysql == Some(false) && project.mysql;
+    // The next deployment gets it; the live one goes on with what it has.
     if let Some(mysql) = input.mysql {
         project.mysql = mysql;
+    }
+    if let Some(place) = input.mysql_server {
+        project.mysql_server = place;
+    }
+    if let Some(name) = input.mysql_database {
+        let name = name.trim();
+        if !name.is_empty() && !usable_database(name) {
+            return Err(AppError::bad_request(
+                "a database's name has up to 64 letters, digits, _ and -, and is none of MySQL's own",
+            ));
+        }
+        project.mysql_database = name.to_string();
     }
     project.updated_at = now_ms();
     sqlx::query(
@@ -256,7 +272,8 @@ async fn update(
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
              git_url = ?, git_branch = ?, watch_folder = ?, promote = ?,
-             mysql = ?, visibility = ?, updated_at = ?
+             mysql = ?, mysql_server = ?, mysql_database = ?, visibility = ?,
+             updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -274,15 +291,14 @@ async fn update(
     .bind(project.watch_folder)
     .bind(&project.promote)
     .bind(project.mysql)
+    .bind(project.mysql_server.as_str())
+    .bind(&project.mysql_database)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
     .execute(&state.db)
     .await?;
 
-    if mysql_off {
-        studio::mysql::close_socket(&state, &project.id);
-    }
     studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
@@ -419,7 +435,75 @@ async fn env(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    Ok(Json(json!({ "env": deploy::env_of(&state, &project)? })))
+    // What RAST adds for the live deployment's database is shown apart: kept
+    // as the app's own, it would stay when the database changes.
+    let live = match project.live_release {
+        Some(number) => deploy::release(&state.db, &project.id, number).await?,
+        None => None,
+    };
+    let database = mysql::find(&state.db, live.and_then(|one| one.database_id)).await?;
+    let given = match &database {
+        Some(database) => mysql::given(&state, database)?,
+        None => BTreeMap::new(),
+    };
+    Ok(Json(
+        json!({ "env": deploy::own_env(&state, &project)?, "given": given }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ServersQuery {
+    /// For this app, on its owner's server; else for the account's own.
+    project: Option<String>,
+}
+
+/// The MySQL servers an app's database can be on, with what they have.
+async fn mysql_servers(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<ServersQuery>,
+) -> AppResult<Json<Value>> {
+    let owner = match &query.project {
+        Some(id) => owned_project(&state.db, &user, id).await?.owner_id,
+        None => user.id,
+    };
+    let owner = users::find_by_id(&state.db, owner)
+        .await?
+        .ok_or(AppError::NotFound("project owner not found"))?;
+    let installed = installed_version(&state, &MYSQL);
+    let (own, own_error) = match &installed {
+        Some(_) => listed(mysql::owners_databases(&state, &owner.username).await),
+        None => (Vec::new(), None),
+    };
+    let service = state.packages.host_copy(MYSQL.package_id).0;
+    let running = server_mysql::socket().is_some();
+    let (shared, shared_error) = match running {
+        true => listed(server_mysql::databases(&server_mysql::Who::from(&user)).await),
+        false => (Vec::new(), None),
+    };
+    Ok(Json(json!({
+        "account": {
+            "installed": installed.is_some(),
+            "version": installed,
+            "databases": own,
+            "error": own_error,
+        },
+        "server": {
+            "installed": service.is_some() || running,
+            "name": service.as_ref().map(|one| one.name.clone()),
+            "version": service.as_ref().and_then(|one| one.version.clone()),
+            "running": running,
+            "databases": shared,
+            "error": shared_error,
+        },
+    })))
+}
+
+fn listed(databases: Result<Vec<String>, String>) -> (Vec<String>, Option<String>) {
+    match databases {
+        Ok(names) => (names, None),
+        Err(error) => (Vec::new(), Some(error)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -676,6 +760,8 @@ async fn undeploy(
         .bind(&project.id)
         .execute(&state.db)
         .await?;
+    // The next deployment, or going back to this one, gives it back.
+    mysql::leave_all(&state, &project).await;
     studio::changed(&state, &project, "undeployed");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))

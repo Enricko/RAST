@@ -23,7 +23,9 @@ use tokio::{
 use super::{
     changed,
     containers::{self, Client, Listed, Request},
-    get_project, load_owner, plan, project_file, resolve_project_dir, SandboxProject,
+    get_project, load_owner,
+    mysql::Database,
+    plan, project_file, resolve_project_dir, SandboxProject,
 };
 use crate::{
     auth::AuthUser,
@@ -82,6 +84,9 @@ pub struct Release {
     pub commit: String,
     /// What it runs in ([`plan::Plan::image`]).
     pub image: String,
+    /// The database it was deployed with ([`super::mysql::find`]).
+    #[serde(skip)]
+    pub database_id: Option<i64>,
 }
 
 #[derive(Default)]
@@ -242,6 +247,7 @@ fn row_to_release(row: &sqlx::sqlite::SqliteRow) -> Release {
         finished_at: row.get("finished_at"),
         commit: row.get("git_commit"),
         image: row.get("image"),
+        database_id: row.get("database_id"),
     }
 }
 
@@ -265,24 +271,28 @@ pub async fn release(pool: &SqlitePool, id: &str, number: u32) -> AppResult<Opti
     Ok(row.as_ref().map(row_to_release))
 }
 
-pub fn env_of(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap<String, String>> {
-    let mut env: BTreeMap<String, String> = if project.env.is_empty() {
-        BTreeMap::new()
-    } else {
-        let text = state
-            .secrets
-            .decrypt_string(&project.env)
-            .map_err(|_| AppError::internal("cannot read the app's variables"))?;
-        serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))?
-    };
-    // Its database, once made; its own Variables go first.
-    if super::mysql::in_use(project) {
-        let password = state
-            .secrets
-            .decrypt_string(&project.mysql_password)
-            .map_err(|_| AppError::internal("cannot read the database's password"))?;
-        let user = super::mysql::user_name(&project.id);
-        for (name, value) in super::mysql::env(&project.mysql_database, &user, &password) {
+/// The app's Variables, as people set them.
+pub fn own_env(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap<String, String>> {
+    if project.env.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let text = state
+        .secrets
+        .decrypt_string(&project.env)
+        .map_err(|_| AppError::internal("cannot read the app's variables"))?;
+    serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))
+}
+
+/// Everything a deployment with this database is given. Its own Variables
+/// go before what RAST adds.
+fn env_of(
+    state: &AppState,
+    project: &SandboxProject,
+    database: Option<&Database>,
+) -> AppResult<BTreeMap<String, String>> {
+    let mut env = own_env(state, project)?;
+    if let Some(database) = database {
+        for (name, value) in super::mysql::given(state, database)? {
             env.entry(name).or_insert(value);
         }
     }
@@ -561,18 +571,22 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             "a command before it goes live needs an app with a server; this one is pages".into(),
         );
     }
-    let prepared;
-    let project = if project.mysql {
-        if !plan.is_server() {
-            return Err("a MySQL database needs an app with a server; this one is pages".into());
+    let database = match super::mysql::wanted(project) {
+        Some(_) if !plan.is_server() => {
+            return Err("a MySQL database needs an app with a server; this one is pages".into())
         }
-        set_stage(state, &project.id, number, "database").await;
-        prepared = super::mysql::prepare(state, project).await?;
-        &prepared
-    } else {
-        project
+        Some((place, name)) => {
+            set_stage(state, &project.id, number, "database").await;
+            changed(state, project, "database");
+            let ready = super::mysql::prepare(state, project, place, &name).await?;
+            keep_database(state, project, number, &ready)
+                .await
+                .map_err(text)?;
+            Some(ready)
+        }
+        None => None,
     };
-    let env = env_of(state, project).map_err(text)?;
+    let env = env_of(state, project, database.as_ref()).map_err(text)?;
     let limits = crate::resources::for_role(&state.db, crate::auth::Role::Admin).await;
     save_plan(state, project, number, &plan)
         .await
@@ -698,7 +712,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             env,
             limits,
             image: plan.image.clone(),
-            mysql: super::mysql::in_use(project),
+            database: database.as_ref().map(|one| one.place),
         };
         set_stage(state, &project.id, number, "start").await;
         start_and_check(state, &project.id, number, &request, &health).await?;
@@ -796,14 +810,17 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
     let server = staged.mode == "server";
     if server && state.studio.port_again(&project.id, number).await.is_none() {
         // RAST or the server restarted since it was staged.
+        let database = super::mysql::ready_again(state, project, staged.database_id)
+            .await
+            .map_err(AppError::conflict)?;
         let request = Request::Run {
             app: project.id.clone(),
             release: number,
             command: staged.command.clone(),
-            env: env_of(state, project)?,
+            env: env_of(state, project, database.as_ref())?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: staged.image.clone(),
-            mysql: super::mysql::in_use(project),
+            database: database.as_ref().map(|one| one.place),
         };
         if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
             let request = Request::Stop {
@@ -1014,6 +1031,30 @@ fn missing_tool(log: &str) -> Option<String> {
     Some(format!(
         "this app needs {name}: install it in App Center, then deploy again"
     ))
+}
+
+/// The release has this database; and an app that had no name for its own
+/// yet keeps this one, also when its address changes.
+async fn keep_database(
+    state: &AppState,
+    project: &SandboxProject,
+    number: u32,
+    database: &Database,
+) -> AppResult<()> {
+    sqlx::query("UPDATE web_app_releases SET database_id = ? WHERE project_id = ? AND number = ?")
+        .bind(database.id)
+        .bind(&project.id)
+        .bind(number)
+        .execute(&state.db)
+        .await?;
+    sqlx::query(
+        "UPDATE sandbox_projects SET mysql_database = ? WHERE id = ? AND mysql_database = ''",
+    )
+    .bind(&database.name)
+    .bind(&project.id)
+    .execute(&state.db)
+    .await?;
+    Ok(())
 }
 
 async fn save_plan(
@@ -1372,7 +1413,9 @@ async fn settle(state: &AppState, id: &str, number: u32, server: bool) {
     if let Err(error) = settled {
         // People get the new release; only the old one's container is left.
         tracing::warn!(project = id, release = number, %error, "could not settle a web app's containers");
+        return;
     }
+    super::mysql::settle(state, id).await;
 }
 
 /// Forget the files of releases that cannot be needed again: all but the
@@ -1467,14 +1510,17 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
     }
     let server = release.mode == "server";
     if server && state.studio.port_again(&project.id, number).await.is_none() {
+        let database = super::mysql::ready_again(state, project, release.database_id)
+            .await
+            .map_err(AppError::conflict)?;
         let request = Request::Run {
             app: project.id.clone(),
             release: number,
             command: release.command,
-            env: env_of(state, project)?,
+            env: env_of(state, project, database.as_ref())?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: release.image.clone(),
-            mysql: super::mysql::in_use(project),
+            database: database.as_ref().map(|one| one.place),
         };
         if let Err(why) =
             start_and_check(state, &project.id, number, &request, &project.health_path).await
@@ -1517,6 +1563,7 @@ pub async fn stop(state: &AppState, project: &SandboxProject) -> AppResult<()> {
 pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()> {
     let _busy = state.studio.hold(&project.id)?;
     state.studio.stop(&project.id).await.map_err(refused)?;
+    super::mysql::leave_all(state, project).await;
     sqlx::query("DELETE FROM sandbox_projects WHERE id = ?")
         .bind(&project.id)
         .execute(&state.db)
@@ -1526,7 +1573,6 @@ pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()>
         tracing::warn!(project = %project.id, %error, "cannot remove a deleted web app's files");
     }
     drop_images(state, &project.id, None).await;
-    super::mysql::close_socket(state, &project.id);
     changed(state, project, "deleted");
     Ok(())
 }

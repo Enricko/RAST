@@ -58,6 +58,7 @@ pub(super) struct CodeLauncher {
     run_dir: PathBuf,
     /// RAST's shared folders (`<storage>/shared`).
     shared_dir: PathBuf,
+    data_dir: PathBuf,
     /// One start or stop at a time.
     busy: tokio::sync::Mutex<()>,
 }
@@ -67,12 +68,13 @@ impl CodeLauncher {
         program: &'static Program,
         sandbox: Arc<SandboxLauncher>,
         worker_socket: &Path,
-        shared_dir: PathBuf,
+        (shared_dir, data_dir): (PathBuf, PathBuf),
     ) -> Self {
         Self {
             program,
             sandbox,
             shared_dir,
+            data_dir,
             run_dir: worker_socket.with_file_name(program.id),
             busy: tokio::sync::Mutex::new(()),
         }
@@ -148,6 +150,28 @@ impl CodeLauncher {
                 Some((share, path))
             })
             .collect()
+    }
+
+    /// The folder in which RAST opens the server's own MySQL for this
+    /// account's program: it made one for an administrator's only.
+    fn server_mysql_dir(&self, owner: i64, home: &Home) -> Option<PathBuf> {
+        if !self.program.server_mysql {
+            return None;
+        }
+        let dir = crate::server_mysql::phpmyadmin::folder(&self.data_dir, owner);
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(dir = %dir.display(), %error, "phpMyAdmin starts without a way to the server's MySQL");
+                }
+                return None;
+            }
+        };
+        (meta.file_type().is_dir()
+            && (meta.uid(), meta.gid()) == (home.uid, home.gid)
+            && !dir.to_string_lossy().contains(','))
+        .then_some(dir)
     }
 
     /// passwd and group files, and the socket folder the account's
@@ -358,6 +382,7 @@ impl CodeLauncher {
                 .await;
             let dir = self.prepare_dir(owner, &home, &shares)?;
             let _ = std::fs::remove_file(&socket);
+            let server_mysql = self.server_mysql_dir(owner, &home);
             let run = run_args(RunSpec {
                 program: self.program,
                 kvm_group,
@@ -373,6 +398,7 @@ impl CodeLauncher {
                 network,
                 limits,
                 shares: &shares,
+                server_mysql: server_mysql.as_deref(),
                 image: &self.sandbox.image,
             });
             let output = self.sandbox.docker(run, RUN).await.map_err(|e| {
@@ -599,6 +625,8 @@ struct RunSpec<'a> {
     limits: Limits,
     /// Shared folders and where they are on the server.
     shares: &'a [(ShareMount, PathBuf)],
+    /// [`CodeLauncher::server_mysql_dir`].
+    server_mysql: Option<&'a Path>,
     image: &'a str,
 }
 
@@ -707,6 +735,10 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
             false,
         ),
     ];
+    if let Some(dir) = spec.server_mysql {
+        let target = Path::new(crate::server_mysql::phpmyadmin::MOUNT);
+        mounts.push(mount(dir, target, true));
+    }
     if program.shares {
         run.push("--label".into());
         run.push(
@@ -799,7 +831,7 @@ pub(super) fn start(
         program,
         sandbox,
         &options.socket_path,
-        cfg.shared_dir(),
+        (cfg.shared_dir(), cfg.data_dir.clone()),
     ));
     // SAFETY: geteuid never fails.
     let allowed_uid = options
@@ -869,7 +901,7 @@ async fn handle(launcher: Arc<CodeLauncher>, stream: UnixStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codeserver::{CODE, PHONE};
+    use crate::codeserver::{CODE, PHONE, PHPMYADMIN};
 
     fn launcher(dir: &Path) -> CodeLauncher {
         let cfg = crate::storage::tests::test_config(dir);
@@ -878,7 +910,8 @@ mod tests {
         options.socket_path = dir.join("run/worker.sock");
         let options = Arc::new(options);
         let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
-        CodeLauncher::new(&CODE, sandbox, &options.socket_path, cfg.shared_dir())
+        let dirs = (cfg.shared_dir(), cfg.data_dir.clone());
+        CodeLauncher::new(&CODE, sandbox, &options.socket_path, dirs)
     }
 
     #[test]
@@ -944,6 +977,7 @@ mod tests {
                 network,
                 limits,
                 shares: &[],
+                server_mysql: None,
                 image: "rast-shell:123",
             })
             .into_iter()
@@ -1045,7 +1079,8 @@ mod tests {
         options.docker_bin = docker;
         let options = Arc::new(options);
         let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
-        let code = CodeLauncher::new(&CODE, sandbox, &options.socket_path, cfg.shared_dir());
+        let dirs = (cfg.shared_dir(), cfg.data_dir.clone());
+        let code = CodeLauncher::new(&CODE, sandbox, &options.socket_path, dirs);
         let answer = code
             .resize(
                 "rast-code-7",
@@ -1197,6 +1232,7 @@ mod tests {
                 cpus: Some(2),
             },
             shares: &shares,
+            server_mysql: None,
             image: "rast-shell:123",
         })
         .into_iter()
@@ -1296,6 +1332,7 @@ mod tests {
                 cpus: Some(6),
             },
             shares: &[],
+            server_mysql: None,
             image: "rast-shell:123",
         })
         .into_iter()
@@ -1331,6 +1368,58 @@ mod tests {
                 "/run/rast-android/phone.sock"
             ]
         );
+    }
+
+    #[test]
+    fn only_phpmyadmin_sees_the_way_to_the_servers_mysql() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut code = launcher(dir.path());
+        let made = crate::server_mysql::phpmyadmin::folder(&code.data_dir, 7);
+        std::fs::create_dir_all(&made).unwrap();
+        let meta = std::fs::metadata(&made).unwrap();
+        let home = Home {
+            name: "alice".into(),
+            path: dir.path().join("homes/alice"),
+            uid: meta.uid(),
+            gid: meta.gid(),
+        };
+        assert_eq!(code.server_mysql_dir(7, &home), None);
+        code.program = &PHPMYADMIN;
+        assert_eq!(code.server_mysql_dir(7, &home), Some(made.clone()));
+        // RAST made none: no administrator's.
+        assert_eq!(code.server_mysql_dir(8, &home), None);
+        // Someone else's folder, or a link in its place.
+        let other = Home {
+            uid: meta.uid() + 1,
+            name: home.name.clone(),
+            path: home.path.clone(),
+            gid: home.gid,
+        };
+        assert_eq!(code.server_mysql_dir(7, &other), None);
+        std::os::unix::fs::symlink(&made, made.with_file_name("9")).unwrap();
+        assert_eq!(code.server_mysql_dir(9, &home), None);
+
+        let run = run_args(RunSpec {
+            program: &PHPMYADMIN,
+            kvm_group: None,
+            container: "rast-phpmyadmin-7",
+            owner: 7,
+            version: "5.2.3.1",
+            home: &home,
+            dir: Path::new("/run/rast/phpmyadmin/7"),
+            package: Path::new("/data/packages/runtimes/phpmyadmin/5.2.3.1"),
+            runtimes: None,
+            network: true,
+            limits: Limits::NONE,
+            shares: &[],
+            server_mysql: Some(&made),
+            image: "rast-shell:123",
+        });
+        let wanted = format!(
+            "type=bind,source={},target=/run/mysqld,readonly",
+            made.display()
+        );
+        assert!(run.iter().any(|a| a.to_string_lossy() == wanted), "{run:?}");
     }
 
     #[test]

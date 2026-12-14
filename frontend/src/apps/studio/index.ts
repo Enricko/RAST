@@ -26,6 +26,7 @@ import {
   type ViewportMode,
   type WebDomain,
 } from "./model";
+import { databaseChanges, databaseForm, databaseServerName } from "./database";
 
 export { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
 
@@ -834,24 +835,18 @@ export function mountStudio(ctx: AppContext): AppInstance {
         ),
       ];
     };
-    const database = h("input", { type: "checkbox", checked: p.mysql }) as HTMLInputElement;
-    const databaseSection = (): HTMLElement[] => {
-      const made = p.mysql && p.mysqlDatabase !== "" && p.mysqlUser;
-      return [
-        h("h4", {}, "Database"),
-        h(
-          "label",
-          { class: "st-field" },
-          h("span", { class: "row" }, database, h("span", {}, "A MySQL database")),
-          h(
-            "span",
-            { class: "small muted" },
-            "On your own MySQL server from App Center, made at the next deploy, with a user that can use only it. The app gets DB_DATABASE, DB_USERNAME, DB_PASSWORD, DB_SOCKET and DATABASE_URL; its Variables go first. Turned off, the app no longer gets it and the database stays, for phpMyAdmin.",
-          ),
-        ),
-        ...(made ? [h("p", { class: "small muted" }, `Database ${p.mysqlDatabase}, user ${p.mysqlUser}, socket /run/mysqld/mysqld.sock. Open it in phpMyAdmin.`)] : []),
-      ];
-    };
+    const database = databaseForm(ctx.api, p, () => (dirty = true));
+    const databaseSection = (): HTMLElement[] => [
+      h("h4", {}, "Database"),
+      database.el,
+      h(
+        "p",
+        { class: "small muted" },
+        p.database
+          ? `The live deployment uses ${p.database.name} on ${databaseServerName(p.database.server)}, as ${p.database.user ?? "a user of its own"}.${databaseChanges(p) ? " The next deployment uses what is chosen here; the data stays where it is." : ""}`
+          : "The app gets DB_HOST, DB_SOCKET, DB_DATABASE, DB_USERNAME, DB_PASSWORD and DATABASE_URL; its own Variables go first.",
+      ),
+    ];
     const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
     save.addEventListener("click", () =>
       act(save, async () => {
@@ -867,7 +862,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           healthPath: health.value.trim(),
           beforeLive: beforeLive.value.trim(),
           promote: goLive.value,
-          mysql: database.checked,
+          ...database.value(),
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
           ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim() } : {}),
           ...(!fromGit && !p.onServer ? { watchFolder: watch.checked } : {}),

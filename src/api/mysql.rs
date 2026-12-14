@@ -12,14 +12,19 @@
 //!   builds the container image (ask again in a few seconds). It stays
 //!   switched on: it starts again by itself after the server restarted.
 //! * `POST /api/mysql/stop` → `{}`: switched off (its databases stay)
-//! * `GET /api/phpmyadmin/status` → `{installed, version, mysql}`
-//! * `POST /api/phpmyadmin/start` → `{state: "running", version, url}`:
-//!   switches the account's MySQL on first, then starts phpMyAdmin, which
-//!   runs while its window is open
+//! * `GET /api/phpmyadmin/status` → `{installed, version, mysql, servers}`:
+//!   `servers` are the MySQL servers the account may open: its own
+//!   (`account`), and for administrators the one this server runs by itself
+//!   (`server`, [`crate::server_mysql`])
+//! * `POST /api/phpmyadmin/start` `{server?}` → `{state: "running", version,
+//!   url}`: starts phpMyAdmin, which runs while its window is open, on the
+//!   account's own MySQL (switched on first; what it opens when `server` is
+//!   left out) or on the server's
 //! * `POST /api/phpmyadmin/stop` → `{}`
 //! * `/phpmyadmin/…`: phpMyAdmin itself (`crate::codeserver::proxy`)
 
 use axum::{extract::State, routing::get, routing::post, Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::code::to_error;
@@ -32,6 +37,11 @@ use crate::{
         Program, Refused, Workspaces, MYSQL, PHPMYADMIN,
     },
     error::{AppError, AppResult},
+    server_mysql::{
+        self,
+        phpmyadmin::{knows_the_server, prepare},
+        Place,
+    },
     state::AppState,
 };
 
@@ -135,8 +145,13 @@ async fn mysql_start(State(state): State<AppState>, user: AuthUser) -> AppResult
 
 async fn mysql_stop(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     switch(&state, &MYSQL, user.id, false).await?;
-    // phpMyAdmin has nothing to show without it.
-    for workspaces in [&state.phpmyadmin, &state.mysql] {
+    // phpMyAdmin has nothing to show without it, unless it is open on the
+    // server's MySQL.
+    let phpmyadmin = match state.doors.header(&user) {
+        Some(_) => None,
+        None => Some(&state.phpmyadmin),
+    };
+    for workspaces in phpmyadmin.into_iter().chain([&state.mysql]) {
         match workspaces.stop(user.id).await {
             Ok(()) => {}
             Err(refused) if refused.code == "off" => {}
@@ -151,22 +166,63 @@ async fn phpmyadmin_status(
     user: AuthUser,
 ) -> AppResult<Json<Value>> {
     let version = installed_version(&state, &PHPMYADMIN);
+    // Only an installed app has access rules.
+    let installed = installed_version(&state, &MYSQL).is_some();
+    let allowed = installed
+        && crate::access::app_access(&state.db, &user, MYSQL.app_id)
+            .await?
+            .allowed;
+    let mut servers = Vec::new();
+    if installed && allowed {
+        servers.push(json!({"id": Place::Account, "name": "Your own MySQL"}));
+    }
+    let knows = version.as_deref().is_some_and(knows_the_server);
+    if user.is_admin() && knows && server_mysql::socket().is_some() {
+        let service = state.packages.host_copy(MYSQL.package_id).0;
+        let name = service
+            .as_ref()
+            .map_or("MySQL", |service| service.name.as_str());
+        servers.push(json!({
+            "id": Place::Server,
+            "name": format!("This server's {name}"),
+            "version": service.as_ref().and_then(|service| service.version.clone()),
+        }));
+    }
     Ok(Json(json!({
         "installed": version.is_some(),
         "version": version,
-        "mysql": {
-            "installed": installed_version(&state, &MYSQL).is_some(),
-            "allowed": crate::access::app_access(&state.db, &user, MYSQL.app_id).await?.allowed,
-        },
+        "mysql": {"installed": installed, "allowed": allowed},
+        "servers": servers,
     })))
 }
 
-async fn phpmyadmin_start(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    if installed_version(&state, &PHPMYADMIN).is_none() {
+#[derive(Debug, Default, Deserialize)]
+struct StartInput {
+    /// Whose databases it opens: the account's own unless it says otherwise.
+    #[serde(default)]
+    server: Place,
+}
+
+async fn phpmyadmin_start(
+    State(state): State<AppState>,
+    user: AuthUser,
+    body: Option<Json<StartInput>>,
+) -> AppResult<Json<Value>> {
+    let place = body.map(|Json(input)| input.server).unwrap_or_default();
+    let Some(version) = installed_version(&state, &PHPMYADMIN) else {
         return Err(AppError::conflict(not_installed(&PHPMYADMIN)));
+    };
+    prepare(&state, &user).map_err(|e| AppError::internal(e.to_string()))?;
+    if place == Place::Server {
+        if !knows_the_server(&version) {
+            return Err(AppError::conflict(
+                "this phpMyAdmin opens your own MySQL only; update it in App Center",
+            ));
+        }
+        return phpmyadmin_on_the_server(&state, &user).await;
     }
-    // phpMyAdmin shows the account's own MySQL server: it needs that app
-    // too, and switches it on.
+    // The account's own MySQL server: it needs that app too, and switches it
+    // on.
     if installed_version(&state, &MYSQL).is_none() {
         return Err(AppError::conflict(
             "phpMyAdmin needs MySQL; install MySQL from App Center",
@@ -185,16 +241,54 @@ async fn phpmyadmin_start(State(state): State<AppState>, user: AuthUser) -> AppR
         return Ok(preparing(message));
     }
     match start(&state, &state.phpmyadmin, &user, "phpmyadmin.start").await? {
-        Ok(version) => Ok(Json(json!({
-            "state": "running",
-            "version": version,
-            "url": format!("{}/", PHPMYADMIN.url_prefix),
-        }))),
+        Ok(version) => Ok(phpmyadmin_runs(version, Place::Account)),
         Err(message) => Ok(preparing(message)),
     }
 }
 
+fn phpmyadmin_runs(version: Value, place: Place) -> Json<Value> {
+    // phpMyAdmin's numbers for the two in its settings (config.inc.php).
+    let number = match place {
+        Place::Account => 1,
+        Place::Server => 2,
+    };
+    Json(json!({
+        "state": "running",
+        "version": version,
+        "server": place,
+        "url": format!("{}/index.php?server={number}", PHPMYADMIN.url_prefix),
+    }))
+}
+
+/// phpMyAdmin on the MySQL this server runs by itself, for administrators:
+/// it needs no MySQL of the account's own.
+async fn phpmyadmin_on_the_server(state: &AppState, user: &AuthUser) -> AppResult<Json<Value>> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "only administrators may open this server's MySQL",
+        ));
+    }
+    if server_mysql::socket().is_none() {
+        return Err(AppError::conflict(
+            "this server runs no MySQL of its own now; install it, or see why it stopped, in App Center",
+        ));
+    }
+    let version = match start(state, &state.phpmyadmin, user, "phpmyadmin.start").await? {
+        Ok(version) => version,
+        Err(message) => return Ok(preparing(message)),
+    };
+    let entry = AuditLog::new("phpmyadmin.server").actor(user);
+    match state.doors.open(state, user).await {
+        Ok(()) => {
+            audit::record_with_events(&state.db, &state.events, entry.success()).await;
+            Ok(phpmyadmin_runs(version, Place::Server))
+        }
+        Err(message) => Err(AppError::conflict(message)),
+    }
+}
+
 async fn phpmyadmin_stop(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    state.doors.close(&state, user.id).await;
     match state.phpmyadmin.stop(user.id).await {
         Ok(()) => Ok(Json(json!({}))),
         Err(refused) if refused.code == "off" => Ok(Json(json!({}))),

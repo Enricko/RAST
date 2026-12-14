@@ -3,8 +3,9 @@
 **MySQL** (package `mysql`, app id `mysql`) and **phpMyAdmin** (package
 `phpmyadmin`, app id `phpmyadmin`) are App Center packages: each account's
 own MySQL server, and phpMyAdmin for it. App Center also installs and updates
-[the one MySQL of the whole server](#the-servers-own-mysql). What the packages
-hold and how they are built is in
+[the one MySQL of the whole server](#the-servers-own-mysql).
+[Web apps and phpMyAdmin](#web-apps-and-phpmyadmin-on-either-mysql) work with
+either one. What the packages hold and how they are built is in
 [apps/mysql](https://github.com/Enricko/rast-packages/tree/main/apps/mysql)
 and
 [apps/phpmyadmin](https://github.com/Enricko/rast-packages/tree/main/apps/phpmyadmin).
@@ -84,7 +85,61 @@ keeps every backup; remove the ones you no longer need.
 | Reached at | `127.0.0.1:3306`, `/run/mysqld/mysqld.sock` | its socket in the home folder |
 | Good for | websites and services that must always run | trying things out |
 
-Both run side by side. The rest of this page is about the app.
+Both run side by side, and their databases are apart.
+
+## Web apps and phpMyAdmin on either MySQL
+
+Administrators choose which MySQL a web app and their phpMyAdmin use:
+
+| | Your own MySQL | This server's MySQL |
+| --- | --- | --- |
+| What it is | the account's server from the MySQL app | the one `sudo mysql` opens |
+| A web app's database | Web Apps → **Settings → Database** | the same place |
+| phpMyAdmin | the first choice at the top of its window | the second one |
+| Who may | whoever may use Web Apps, or phpMyAdmin | administrators |
+
+**RAST needs no password of the server's MySQL.** What takes its administrator
+goes through RAST's root helper (the one of Terminal, `rast-terminal.service`),
+which signs in the way `sudo mysql` does and runs SQL RAST made out of checked
+names only (`src/server_mysql/`). A server whose root has a password keeps it
+in `/root/.my.cnf`. Accounts and databases that were there before stay as
+they are.
+
+### A web app's database
+
+- The next deployment makes the database when it is not there (`web_<name>`),
+  or uses the one you chose, `orders` for example. The app gets a MySQL user
+  of its own, `web_<name>_<6 letters>`, with a password RAST made, which may
+  use that one database and nothing else.
+- The app gets `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_SOCKET`,
+  `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` and `DATABASE_URL`. A variable
+  of the same name in **Variables** goes first.
+- It connects to `/run/mysqld/mysqld.sock`, a socket of RAST's for this app
+  that passes each connection on to the MySQL server. When MySQL restarts
+  (an update, for one), the app connects again through the same socket.
+- Each deployment keeps the database it was made with: going back to an older
+  one brings its database back. Choosing another MySQL or database leaves the
+  data where it is; to take it along, export it in phpMyAdmin and import it
+  there.
+- Once a new deployment has proved itself (two minutes), a user on the
+  server's MySQL that neither the live deployment nor the settings need is
+  locked and removed. When a view, trigger, routine or event runs in its
+  name, it stays, locked, so those go on working. Databases always stay, also
+  when the app is deleted.
+
+### phpMyAdmin
+
+On the server's MySQL, phpMyAdmin signs in as an account of the
+administrator's own, `rast_admin_<number>`, which may do what root may. It
+works from that administrator's phpMyAdmin only: RAST makes its password
+anew when it is opened there, adds it to the requests it passes on
+and keeps it out of the home folder and the browser. Two minutes after the
+last phpMyAdmin window closed, RAST locks the account and closes the way in.
+Audited as `phpmyadmin.server`.
+
+This takes the phpMyAdmin package 5.2.3.1 or newer.
+
+The rest of this page is about the two apps.
 
 ## Who can use them
 
@@ -107,11 +162,9 @@ Both run side by side. The rest of this page is about the app.
   in `~/.local/share/rast-mysql/client.cnf` (readable by the account only).
   Programs in Terminal and VS Code connect with that socket and file.
 
-- **Web apps** (Web Apps → Settings → A MySQL database) get a database and a
-  user of their own on their owner's server, made by RAST as `root` at a
-  deploy. The app connects through a socket RAST opens for it and passes on
-  to this one; it sees neither the home folder nor `client.cnf`. A deploy
-  switches the owner's MySQL on. See the User Guide's Web Apps section.
+- **Web apps** can have [their database](#a-web-apps-database) here, made by
+  RAST as `root` at a deploy. The app sees neither the home folder nor
+  `client.cnf`. A deploy switches the owner's MySQL on.
 
 ## phpMyAdmin
 
@@ -120,11 +173,14 @@ Both run side by side. The rest of this page is about the app.
   requests it passes on, and a request that changes something must come from
   a page of RAST's own address. phpMyAdmin runs in RAST's window, so it can do
   what the person's own pages can.
-- It needs the `mysql` package and access to the MySQL app. Opening it
-  switches the account's MySQL on, then starts phpMyAdmin signed in to that
-  server as `root` (with the password in `client.cnf`), so it asks for no
-  password. It stops 2 minutes after its last window closed; MySQL keeps
-  running.
+- For the account's own MySQL it needs the `mysql` package and access to the
+  MySQL app. Opening it switches the account's MySQL on, then starts
+  phpMyAdmin signed in to that server as `root` (with the password in
+  `client.cnf`), so it asks for no password. Administrators can open
+  [the server's](#phpmyadmin) instead, also without the `mysql` package. It
+  stops 2 minutes after its last window closed; MySQL keeps running.
+- The package's phpMyAdmin keeps its sessions, templates and temporary files
+  in its container, and reads no settings of its own from the home folder.
 - Changing root's password in phpMyAdmin makes `client.cnf` wrong: the
   person puts the new one there too.
 
@@ -134,8 +190,8 @@ Both run side by side. The rest of this page is about the app.
 | --- | --- | --- |
 | GET | `/api/mysql/status` | `{installed, version, on, running, socket, clientFile, dataDir, user}` (`running` is `null` when RAST cannot tell) |
 | POST | `/api/mysql/start` | switch the caller's MySQL on and start it → `{state:"running", version, socket, …}`, or `{state:"preparing", message}` (try again). Audited as `mysql.start` |
-| POST | `/api/mysql/stop` | switch it off and stop it, and phpMyAdmin → `{}` |
-| GET | `/api/phpmyadmin/status` | `{installed, version, mysql:{installed, allowed}}` |
-| POST | `/api/phpmyadmin/start` | switch MySQL on, start both → `{state:"running", version, url:"/phpmyadmin/"}`, or `{state:"preparing", message}`; 409 without the `mysql` package, 403 without access to MySQL. Audited as `phpmyadmin.start` |
+| POST | `/api/mysql/stop` | switch it off and stop it, and a phpMyAdmin that is open on it → `{}` |
+| GET | `/api/phpmyadmin/status` | `{installed, version, mysql:{installed, allowed}, servers:[{id, name, version}]}`. `servers` are the ones the caller may open: `account` (their own) and, for administrators, `server` (the server's, while it runs) |
+| POST | `/api/phpmyadmin/start` `{server?}` | `account` (the default): switch MySQL on, start both; `server`: start phpMyAdmin with a way to the server's MySQL → `{state:"running", version, server, url:"/phpmyadmin/index.php?server=1"}` (`2` for the server's), or `{state:"preparing", message}`; 409 without that MySQL, 403 without access to it. Audited as `phpmyadmin.start`, and `phpmyadmin.server` for the server's |
 | POST | `/api/phpmyadmin/stop` | stop the caller's phpMyAdmin → `{}` |
 | any | `/phpmyadmin/…` | the caller's phpMyAdmin |

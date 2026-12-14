@@ -22,6 +22,7 @@ use tokio::{
 use crate::{
     codeserver::{parse_answer, Refused},
     resources::Limits,
+    server_mysql::Place,
 };
 
 /// The port an app listens on inside its container (`$PORT`).
@@ -130,10 +131,11 @@ pub enum Request {
         /// What it runs in ([`crate::studio::plan::Plan::image`]).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
-        /// Its database's socket folder is mounted at
+        /// Where its MySQL database is, if it has one: the app's socket
+        /// folder for that server is mounted at
         /// [`crate::studio::mysql::SOCKET_DIR`], read-only.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        mysql: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<Place>,
     },
     /// It works: keep it running, also after the server restarts, and stop
     /// the app's other releases.

@@ -83,12 +83,16 @@ export interface ProjectView {
   stagingUrl: string | null;
   /** The app's name under the base domain. */
   baseUrl: string | null;
-  /** It has a MySQL database on its owner's MySQL server. */
+  /** Its next deployment gets a MySQL database. */
   mysql: boolean;
-  /** Its name, once the first deploy made it. */
+  /** On whose server: the owner's own, or the one the whole server uses. */
+  mysqlServer: AppDatabase["server"];
+  /** Its name; empty until RAST made one named after the app. */
   mysqlDatabase: string;
-  /** The app's MySQL user, when it has a database. */
-  mysqlUser: string | null;
+  /** The live deployment's database. */
+  database: AppDatabase | null;
+  /** The next deployment's. */
+  nextDatabase: AppDatabase | null;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -107,6 +111,20 @@ export interface ProjectView {
   live: Release | null;
   envNames: string[];
   domains: WebDomain[];
+}
+
+/** An app's MySQL database: whose server it is on, and its name. */
+export interface AppDatabase {
+  server: "account" | "server";
+  name: string;
+  /** The app's MySQL user there, once there is one. */
+  user?: string;
+}
+
+/** The MySQL servers an app's database can be on (`GET /api/studio/mysql`). */
+export interface MysqlServers {
+  account: { installed: boolean; version: string | null; databases: string[]; error: string | null };
+  server: { installed: boolean; name: string | null; version: string | null; running: boolean; databases: string[]; error: string | null };
 }
 
 export type ViewportMode = "desktop" | "tablet" | "mobile";

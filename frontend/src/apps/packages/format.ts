@@ -300,13 +300,13 @@ const WORKS_WITH: Record<string, string> = { phpmyadmin: "mysql" };
 
 /**
  * What the page of an app says about the server's own copy of the service it
- * works with, so nobody looks for that one's data in the app. `null` without
- * such a service.
+ * works with: administrators open that one with it too. `null` without such a
+ * service.
  */
 export function worksWithNote(p: Pick<PackageView, "id">, packages: Array<Pick<PackageView, "id" | "name" | "hostService">>): string | null {
   const service = packages.find((other) => other.id === WORKS_WITH[p.id]);
   if (!service?.hostService) return null;
-  return `Opens the databases of the ${service.name} app. This server's own ${hostServiceName(service.hostService)} is separate from it.`;
+  return `Opens the databases of your ${service.name} app and, for administrators, of this server's own ${hostServiceName(service.hostService)}.`;
 }
 
 /**
