@@ -713,7 +713,12 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
     }
     let path = request.uri().path().to_string();
     let site = serve::Site::Domain {
-        proto: proto.unwrap_or("https"),
+        // A proxy that says nothing: HTTPS once RAST saw it work here.
+        proto: proto.unwrap_or(if domain.state == "live" {
+            "https"
+        } else {
+            "http"
+        }),
         rast_host: rast_host(&state.config),
     };
     serve::serve_project_request(&state, &project, &path, request, &site).await
