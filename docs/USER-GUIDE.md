@@ -327,6 +327,11 @@ need Docker; plain pages need neither.
 
 - **Deployments**: every deploy with its build log. The live one and the one
   before it are kept, and **Roll back** switches in seconds.
+- **Variables**: `NAME=value` lines as in a `.env` file, kept encrypted and
+  given to the build and the app. Deploy again after a change.
+- **Logs**: what the app prints.
+- **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
+  else in the app's folder is new with each one. **Delete** removes them too.
 
 ### Checks before it goes live
 
@@ -349,11 +354,6 @@ In **Settings → Checks before it goes live**:
 A new server is watched for its first two minutes while the one before it
 keeps running. When it stops answering three times in a row, RAST makes the
 one before it live again by itself and tells you.
-- **Variables**: `NAME=value` lines as in a `.env` file, kept encrypted and
-  given to the build and the app. Deploy again after a change.
-- **Logs**: what the app prints.
-- **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
-  else in the app's folder is new with each one. **Delete** removes them too.
 
 Each app runs in a container of its own as RAST's service account, without
 access to other apps or the server's files, within the memory and cores of
