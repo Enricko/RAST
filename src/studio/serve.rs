@@ -1,17 +1,18 @@
-//! Static file server + loopback HTTP reverse proxy for Sandbox previews and `/app/<slug>`.
+//! A deployed app's pages: files of a release without a server, or the way
+//! to the app's own server in its container, WebSockets included.
 
 use std::path::{Component, Path};
 
 use axum::{
     body::Body,
     extract::Request,
-    http::{header, HeaderName, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
-use super::{detect_project, resolve_project_dir, SandboxProject};
+use super::{containers, deploy, SandboxProject};
 use crate::state::AppState;
 
 const HOP_BY_HOP: &[&str] = &[
@@ -26,6 +27,23 @@ const HOP_BY_HOP: &[&str] = &[
     "host",
 ];
 
+/// A page for people who open an app that cannot answer now.
+pub fn notice(status: StatusCode, title: &str, text: &str) -> Response {
+    let (title, text) = (html_escape(title), html_escape(text));
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        format!(
+            "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>{title}</title>\
+             <style>body{{font:15px/1.6 system-ui;background:#0e1217;color:#e5ebf3;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}}\
+             div{{max-width:460px;padding:24px}}</style><div><h2>{title}</h2><p>{text}</p></div>"
+        ),
+    )
+        .into_response()
+}
+
+/// Answer a request for the project's live release. `base_prefix` is the
+/// address it is served at (`/app/<slug>/`).
 pub async fn serve_project_request(
     state: &AppState,
     project: &SandboxProject,
@@ -33,48 +51,61 @@ pub async fn serve_project_request(
     request: Request,
     base_prefix: &str,
 ) -> Response {
-    if let Some(port) = state.studio.active_port(&project.id) {
-        return proxy_to_loopback(port, subpath, request).await;
-    }
-
-    let dir = match resolve_project_dir(state, project).await {
-        Ok(d) => d,
-        Err(e) => return e.into_response(),
+    let live = match project.live_release {
+        Some(number) if project.deployed => {
+            match deploy::release(&state.db, &project.id, number).await {
+                Ok(live) => live,
+                Err(e) => return e.into_response(),
+            }
+        }
+        _ => None,
     };
-    let detected = detect_project(&dir);
-    let effective_mode = if project.mode == "auto" {
-        detected.mode.as_str()
-    } else {
-        project.mode.as_str()
+    let Some(live) = live else {
+        return notice(
+            StatusCode::NOT_FOUND,
+            "Not deployed yet",
+            "Deploy this app in Web Apps to see it here.",
+        );
     };
-
-    if effective_mode == "server" {
-        return (
+    if project.stopped {
+        return notice(
             StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            format!(
-                "<!doctype html><meta charset=utf-8><title>{}</title>\
-                 <style>body{{font:15px/1.6 system-ui;background:#0e1217;color:#e5ebf3;display:grid;place-items:center;min-height:100vh;margin:0}}\
-                 .card{{max-width:460px;padding:24px 28px;border:1px solid #253041;border-radius:14px;background:#141a23}}\
-                 code{{background:#1e2633;padding:2px 6px;border-radius:6px}}</style>\
-                 <div class=card><h2>{}</h2><p>This project runs in <code>server</code> mode and is currently stopped. \
-                 Start it from <strong>Sandbox Studio</strong> to bring it online.</p></div>",
-                html_escape(&project.name),
-                html_escape(&project.name),
-            ),
-        )
-            .into_response();
+            &project.name,
+            "This app is stopped.",
+        );
     }
-
-    let root = if !project.public_dir.is_empty() {
-        dir.join(&project.public_dir)
-    } else if !detected.public_dir.is_empty() {
-        dir.join(&detected.public_dir)
-    } else {
-        dir.clone()
+    if live.mode == "static" {
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let dir =
+            containers::release_dir(&state.config.data_dir, &project.id, live.number).join("app");
+        let root = dir.join(&live.public_dir);
+        return serve_static_from_dir(&dir, &root, subpath, base_prefix).await;
+    }
+    let stream = match state.studio.port(&project.id, live.number).await {
+        Some(port) => TcpStream::connect(("127.0.0.1", port)).await.ok(),
+        None => None,
     };
-
-    serve_static_from_dir(&dir, &root, subpath, base_prefix).await
+    let stream = match stream {
+        Some(stream) => Some(stream),
+        None => match state.studio.port_again(&project.id, live.number).await {
+            Some(port) => TcpStream::connect(("127.0.0.1", port)).await.ok(),
+            None => None,
+        },
+    };
+    let Some(stream) = stream else {
+        return notice(
+            StatusCode::BAD_GATEWAY,
+            &project.name,
+            "This app is not running right now. Try again in a moment.",
+        );
+    };
+    let proto = match state.config.public_url.as_deref() {
+        Some(url) if url.starts_with("https://") => "https",
+        _ => "http",
+    };
+    proxy(stream, subpath, request, base_prefix, proto).await
 }
 
 /// Serve `subpath` from `root`, a folder of the project at `project_dir`.
@@ -90,6 +121,13 @@ async fn serve_static_from_dir(
     let mut target = root.to_path_buf();
     for comp in Path::new(rel).components() {
         match comp {
+            // `.env`, `.git`, `.htpasswd`: part of the project, not of its
+            // pages. `.well-known` is meant for the public.
+            Component::Normal(part)
+                if part.as_encoded_bytes().starts_with(b".") && part != ".well-known" =>
+            {
+                return (StatusCode::NOT_FOUND, "file not found").into_response();
+            }
             Component::Normal(part) => target.push(part),
             Component::CurDir => {}
             _ => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
@@ -182,30 +220,26 @@ async fn serve_static_from_dir(
     resp
 }
 
-async fn proxy_to_loopback(port: u16, subpath: &str, request: Request) -> Response {
-    let stream = match TcpStream::connect(("127.0.0.1", port)).await {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("sandbox server on port {port} is not reachable: {e}"),
-            )
-                .into_response();
-        }
+/// Pass a request to the app's server and its answer back.
+async fn proxy(
+    stream: TcpStream,
+    subpath: &str,
+    mut request: Request,
+    base_prefix: &str,
+    proto: &'static str,
+) -> Response {
+    let bad = |message: String| {
+        tracing::debug!(%message, "a web app did not answer");
+        (StatusCode::BAD_GATEWAY, "the app did not answer").into_response()
     };
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("upstream handshake failed: {e}"),
-            )
-                .into_response();
-        }
-    };
+    let _ = stream.set_nodelay(true);
+    let (mut sender, connection) =
+        match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+            Ok(pair) => pair,
+            Err(e) => return bad(e.to_string()),
+        };
     tokio::spawn(async move {
-        let _ = conn.await;
+        let _ = connection.with_upgrades().await;
     });
 
     let query = request
@@ -213,57 +247,126 @@ async fn proxy_to_loopback(port: u16, subpath: &str, request: Request) -> Respon
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let forward_path = if subpath.starts_with('/') {
-        format!("{subpath}{query}")
-    } else {
-        format!("/{subpath}{query}")
-    };
-
-    let method = request.method().clone();
-    let in_headers = request.headers().clone();
-    let body = request.into_body();
-
-    let mut builder = hyper::Request::builder()
-        .method(method)
-        .uri(forward_path)
-        .header("host", format!("127.0.0.1:{port}"));
-    for (name, value) in &in_headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) || lower == "cookie" {
-            continue;
-        }
-        builder = builder.header(name, value);
+    let path = format!("/{}{query}", subpath.trim_start_matches('/'));
+    let socket = crate::codeserver::proxy::is_websocket(request.headers());
+    let from_browser = socket
+        .then(|| {
+            request
+                .extensions_mut()
+                .remove::<hyper::upgrade::OnUpgrade>()
+        })
+        .flatten();
+    let (parts, body) = request.into_parts();
+    let mut headers = to_app(&parts.headers);
+    let host = parts
+        .headers
+        .get(header::HOST)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("localhost"));
+    headers.insert(header::HOST, host);
+    headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
+    if let Ok(prefix) = HeaderValue::from_str(base_prefix.trim_end_matches('/')) {
+        headers.insert("x-forwarded-prefix", prefix);
     }
-    let upstream_req = match builder.body(body) {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("bad request: {e}")).into_response(),
+    if from_browser.is_some() {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+    let mut outgoing = match hyper::Request::builder()
+        .method(parts.method)
+        .uri(path)
+        .body(body)
+    {
+        Ok(outgoing) => outgoing,
+        Err(e) => return bad(e.to_string()),
+    };
+    *outgoing.headers_mut() = headers;
+    let mut incoming = match sender.send_request(outgoing).await {
+        Ok(incoming) => incoming,
+        Err(e) => return bad(e.to_string()),
     };
 
-    let upstream_resp = match sender.send_request(upstream_req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
-        }
-    };
+    if incoming.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(from_browser) = from_browser else {
+            return bad("an upgrade nobody asked for".into());
+        };
+        let from_app = hyper::upgrade::on(&mut incoming);
+        tokio::spawn(async move {
+            if let (Ok(browser), Ok(app)) = tokio::join!(from_browser, from_app) {
+                let _ = tokio::io::copy_bidirectional(
+                    &mut TokioIo::new(browser),
+                    &mut TokioIo::new(app),
+                )
+                .await;
+            }
+        });
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        let headers = response.headers_mut();
+        *headers = to_browser(incoming.headers(), base_prefix);
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        return response;
+    }
+    let (parts, body) = incoming.into_parts();
+    let mut response = Response::new(Body::new(body));
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = to_browser(&parts.headers, base_prefix);
+    response
+}
 
-    let status = upstream_resp.status();
-    let resp_headers = upstream_resp.headers().clone();
-    let resp_body = Body::new(upstream_resp.into_body());
-    let mut out = Response::builder()
-        .status(status)
-        .body(resp_body)
-        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "response error").into_response());
-    for (name, value) in &resp_headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str())
-            || lower == "x-frame-options"
-            || ORIGIN_STATE.contains(&lower.as_str())
+/// The request's headers as the app gets them: never RAST's cookies, nor
+/// what says who is signed in to RAST.
+fn to_app(from: &HeaderMap) -> HeaderMap {
+    let mut to = HeaderMap::new();
+    for (name, value) in from {
+        let lower = name.as_str();
+        if HOP_BY_HOP.contains(&lower)
+            || lower == "cookie"
+            || lower == "x-csrf-token"
+            || lower == "x-forwarded-prefix"
+            || lower.starts_with("x-rast-")
         {
             continue;
         }
-        out.headers_mut().append(name, value.clone());
+        to.append(name.clone(), value.clone());
     }
-    out
+    to
+}
+
+/// The app's response headers as the visitor gets them.
+fn to_browser(from: &HeaderMap, base_prefix: &str) -> HeaderMap {
+    let mut to = HeaderMap::new();
+    for (name, value) in from {
+        let lower = name.as_str();
+        if HOP_BY_HOP.contains(&lower)
+            || lower == "x-frame-options"
+            || ORIGIN_STATE.contains(&lower)
+        {
+            continue;
+        }
+        // A redirect to the app's own `/login` is `/app/<slug>/login` here.
+        if lower == "location" {
+            if let Some(path) = value
+                .to_str()
+                .ok()
+                .filter(|to| to.starts_with('/') && !to.starts_with("//"))
+                .filter(|to| !to.starts_with(base_prefix))
+            {
+                let moved = format!("{}{path}", base_prefix.trim_end_matches('/'));
+                if let Ok(moved) = HeaderValue::from_str(&moved) {
+                    to.append(name.clone(), moved);
+                    continue;
+                }
+            }
+        }
+        to.append(name.clone(), value.clone());
+    }
+    to.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    to
 }
 
 /// Response headers that would change RAST's own origin for the visitor
@@ -302,7 +405,10 @@ mod tests {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = vec![0u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let n = socket.read(&mut request).await.unwrap();
+            let seen = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
+            assert!(!seen.contains("visitors-token"), "{seen}");
+            assert!(seen.contains("x-forwarded-prefix: /app/demo"), "{seen}");
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\n\
@@ -312,6 +418,7 @@ mod tests {
                       Clear-Site-Data: \"cookies\", \"storage\"\r\n\
                       Service-Worker-Allowed: /\r\n\
                       X-App: kept\r\n\
+                      Location: /login\r\n\
                       Content-Length: 5\r\n\
                       Connection: close\r\n\r\nhello",
                 )
@@ -323,13 +430,15 @@ mod tests {
             .header(header::COOKIE, "rast_session=visitors-token")
             .body(Body::empty())
             .unwrap();
-        let response = proxy_to_loopback(port, "/", request).await;
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let response = proxy(stream, "/", request, "/app/demo/", "https").await;
         assert_eq!(response.status(), StatusCode::OK);
         let headers = response.headers();
         for name in ["set-cookie", "clear-site-data", "service-worker-allowed"] {
             assert!(headers.get(name).is_none(), "{name}: {headers:?}");
         }
         assert_eq!(headers.get("x-app").unwrap(), "kept");
+        assert_eq!(headers.get(header::LOCATION).unwrap(), "/app/demo/login");
         assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "text/plain");
     }
 }

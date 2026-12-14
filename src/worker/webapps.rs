@@ -1,0 +1,727 @@
+//! Web Apps, the worker's side (see [`crate::studio::containers`] for the
+//! requests): a container per deployed app, made from the Terminal sandbox's
+//! image with App Center's runtimes, and the one-off container that builds a
+//! release.
+//!
+//! An app sees its own release (`/app`) and its data folder (`/data`),
+//! nothing else of the server's files. It runs as the owner of its folder
+//! (RAST's service account, never root) without capabilities, on a Docker
+//! network of its own where apps do not reach each other, and answers on a
+//! port of this server's loopback address, which RAST serves.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+use super::{
+    apply_socket_permissions, docker_command, prepare_socket_path,
+    sandbox::{args, SandboxLauncher},
+    stderr_summary, WorkerOptions,
+};
+use crate::{
+    config::Config,
+    resources::{Host, Limits},
+    studio::containers::{
+        app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
+        APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, MAX_COMMAND,
+    },
+    terminal::helper::Refusal,
+};
+
+const QUICK: Duration = Duration::from_secs(30);
+const START: Duration = Duration::from_secs(60);
+/// What an app gets to finish its requests before it is ended.
+const STOP_GRACE: u32 = 10;
+const NETWORK: &str = "rast-web";
+const LABEL: &str = "rast.web";
+const LABEL_APP: &str = "rast.web.app";
+const LABEL_RELEASE: &str = "rast.web.release";
+/// Whose app it is: two RASTs on one server leave each other's alone.
+const LABEL_DATA: &str = "rast.web.data";
+
+pub(super) struct WebApps {
+    sandbox: SandboxLauncher,
+    options: Arc<WorkerOptions>,
+    data_dir: PathBuf,
+    listener: UnixListener,
+    socket: PathBuf,
+    allowed_uid: u32,
+}
+
+/// Bind the Web Apps socket next to the worker's.
+pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> std::io::Result<WebApps> {
+    let socket = control_socket(&options.socket_path);
+    prepare_socket_path(&socket)?;
+    let listener = UnixListener::bind(&socket)?;
+    apply_socket_permissions(&socket)?;
+    // SAFETY: geteuid never fails.
+    let allowed_uid = options
+        .allowed_peer_uid
+        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    tracing::info!(socket = %socket.display(), "web apps listening");
+    Ok(WebApps {
+        sandbox: SandboxLauncher::new(cfg, options.clone()),
+        options: options.clone(),
+        data_dir: cfg.data_dir.clone(),
+        listener,
+        socket,
+        allowed_uid,
+    })
+}
+
+/// A release's folders, checked, and who owns them.
+#[derive(Debug)]
+struct Folders {
+    app: PathBuf,
+    /// The release itself (its `build.log`).
+    release: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    uid: u32,
+    gid: u32,
+}
+
+fn unavailable(message: impl Into<String>) -> Refusal {
+    Refusal::new("unavailable", message.into())
+}
+
+/// The release's folders: real folders, not root's, at their fixed places.
+fn folders(data_dir: &Path, app: &str, release: u32) -> Result<Folders, Refusal> {
+    if !valid_app(app) || release == 0 {
+        return Err(Refusal::new("invalid", "not a web app's release"));
+    }
+    if data_dir.to_string_lossy().contains(',') {
+        return Err(unavailable("RAST's data folder has a comma in its path"));
+    }
+    let base = app_dir(data_dir, app);
+    let release = release_dir(data_dir, app, release);
+    let found = Folders {
+        app: release.join("app"),
+        data: base.join("data"),
+        cache: base.join("cache"),
+        release,
+        uid: 0,
+        gid: 0,
+    };
+    let mut owner = None;
+    for dir in [&found.release, &found.app, &found.data, &found.cache] {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|_| unavailable("the release's files are gone; deploy again"))?;
+        if !meta.file_type().is_dir() || meta.uid() == 0 || meta.gid() == 0 {
+            return Err(unavailable("the release's folder cannot be used"));
+        }
+        if *owner.get_or_insert((meta.uid(), meta.gid())) != (meta.uid(), meta.gid()) {
+            return Err(unavailable("the release's folders have different owners"));
+        }
+    }
+    let (uid, gid) = owner.unwrap_or_default();
+    Ok(Folders { uid, gid, ..found })
+}
+
+fn container(app: &str, release: u32) -> String {
+    format!("rast-web-{app}-{release}")
+}
+
+fn mount(source: &Path, target: &Path, readonly: bool) -> OsString {
+    let mut value = OsString::from("type=bind,source=");
+    value.push(source);
+    value.push(",target=");
+    value.push(target);
+    if readonly {
+        value.push(",readonly");
+    }
+    value
+}
+
+struct Spec<'a> {
+    name: &'a str,
+    data_dir: &'a Path,
+    app: &'a str,
+    release: u32,
+    folders: &'a Folders,
+    runtimes: Option<(&'a Path, &'a Path)>,
+    /// Names only: the values go to the Docker command's environment, so
+    /// they are not in the server's process list.
+    env: Vec<&'a str>,
+    limits: Limits,
+    image: &'a str,
+    command: &'a str,
+    build: bool,
+}
+
+/// `docker run …` for a release or its build.
+fn run_args(spec: Spec<'_>) -> Vec<OsString> {
+    let folders = spec.folders;
+    let mut run = args(&[
+        "run",
+        "--name",
+        spec.name,
+        "--label",
+        &format!("{LABEL}={}", if spec.build { "build" } else { "1" }),
+        "--label",
+        &format!("{LABEL_APP}={}", spec.app),
+        "--label",
+        &format!("{LABEL_RELEASE}={}", spec.release),
+        "--label",
+        &format!("{LABEL_DATA}={}", spec.data_dir.display()),
+        "--hostname",
+        "app",
+        "--user",
+        &format!("{}:{}", folders.uid, folders.gid),
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,nodev,mode=1777",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--network",
+        NETWORK,
+        "--init",
+        "--restart",
+        "no",
+        "--workdir",
+        APP_MOUNT,
+        "-e",
+        "LANG=C.UTF-8",
+        "-e",
+        &format!("PORT={APP_PORT}"),
+        "-e",
+        "HOST=0.0.0.0",
+        "-e",
+        &format!("DATA_DIR={DATA_MOUNT}"),
+    ]);
+    if spec.build {
+        run.extend(args(&[
+            "--rm",
+            "--log-driver",
+            "none",
+            "-e",
+            "HOME=/cache",
+            "-e",
+            "CI=true",
+            "-e",
+            "NO_COLOR=1",
+        ]));
+    } else {
+        run.extend(args(&[
+            "--detach",
+            "--log-driver",
+            "local",
+            "--log-opt",
+            "max-size=5m",
+            "--log-opt",
+            "max-file=2",
+            "--publish",
+            &format!("127.0.0.1::{APP_PORT}"),
+            "-e",
+            &format!("HOME={DATA_MOUNT}"),
+        ]));
+        if !spec.env.contains(&"NODE_ENV") {
+            run.extend(args(&["-e", "NODE_ENV=production"]));
+        }
+    }
+    if let Some(memory) = spec.limits.memory_mb {
+        let size = format!("{memory}m");
+        run.extend(args(&["--memory", &size, "--memory-swap", &size]));
+    }
+    if let Some(cpus) = spec.limits.cpus {
+        run.extend(args(&["--cpus", &cpus.to_string()]));
+    }
+    for name in &spec.env {
+        run.extend(args(&["-e", name]));
+    }
+    let mut mounts = vec![mount(&folders.app, Path::new(APP_MOUNT), false)];
+    if spec.build {
+        mounts.push(mount(&folders.cache, Path::new("/cache"), false));
+        mounts.push(mount(&folders.release, Path::new("/release"), false));
+    } else {
+        mounts.push(mount(&folders.data, Path::new(DATA_MOUNT), false));
+    }
+    let mut path = OsString::from("PATH=");
+    if let Some((bin, runtimes)) = spec.runtimes {
+        mounts.push(mount(bin, bin, true));
+        mounts.push(mount(runtimes, runtimes, true));
+        if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
+            path.push(bin);
+            path.push(":");
+        }
+    }
+    path.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    run.push("-e".into());
+    run.push(path);
+    for value in mounts {
+        run.push("--mount".into());
+        run.push(value);
+    }
+    run.push(spec.image.into());
+    run.extend(args(&["/bin/bash", "-c"]));
+    run.push(if spec.build {
+        // Its output goes where RAST reads it while it runs.
+        format!("exec >/release/build.log 2>&1\nset -e\n{}", spec.command).into()
+    } else {
+        spec.command.into()
+    });
+    run
+}
+
+/// `127.0.0.1:49153->8080/tcp` → 49153.
+fn published_port(text: &str) -> Option<u16> {
+    text.split(',').find_map(|part| {
+        let (from, to) = part.trim().split_once("->")?;
+        (to == format!("{APP_PORT}/tcp"))
+            .then(|| from.strip_prefix("127.0.0.1:")?.parse().ok())
+            .flatten()
+    })
+}
+
+fn parse_listed(line: &str) -> Option<Listed> {
+    let mut parts = line.split('\t');
+    let app = parts.next()?.to_string();
+    let release = parts.next()?.parse().ok()?;
+    let running = parts.next()? == "running";
+    let port = parts.next().and_then(published_port);
+    valid_app(&app).then_some(Listed {
+        app,
+        release,
+        running,
+        port,
+    })
+}
+
+/// Docker's two log streams in the order they were printed, without the
+/// times Docker put in front.
+fn in_order(out: &str, err: &str, lines: usize) -> Vec<String> {
+    let mut all: Vec<(&str, &str)> = out
+        .lines()
+        .chain(err.lines())
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
+        .collect();
+    all.sort_by_key(|(time, _)| *time);
+    let skip = all.len().saturating_sub(lines);
+    all.into_iter()
+        .skip(skip)
+        .map(|(_, text)| text.to_string())
+        .collect()
+}
+
+impl WebApps {
+    async fn image_ready(&self) -> Result<(), Refusal> {
+        if self.sandbox.image_present().await {
+            return Ok(());
+        }
+        if !self.sandbox.building() {
+            self.sandbox.start_build();
+        }
+        Err(Refusal::new(
+            "preparing",
+            "Web Apps is still being set up on this server; deploy again in a few minutes",
+        ))
+    }
+
+    /// The apps' own network, where containers do not reach each other.
+    async fn network(&self) -> Result<(), Refusal> {
+        let seen = self
+            .sandbox
+            .docker(args(&["network", "inspect", NETWORK]), QUICK)
+            .await;
+        if seen.is_ok_and(|output| output.success) {
+            return Ok(());
+        }
+        let made = self
+            .sandbox
+            .docker(
+                args(&[
+                    "network",
+                    "create",
+                    "--driver",
+                    "bridge",
+                    "--opt",
+                    "com.docker.network.bridge.enable_icc=false",
+                    "--label",
+                    &format!("{LABEL}=1"),
+                    NETWORK,
+                ]),
+                QUICK,
+            )
+            .await
+            .map_err(unavailable)?;
+        // Two deploys at once: the other one made it.
+        if made.success || made.stderr.contains("already exists") {
+            return Ok(());
+        }
+        Err(unavailable(format!(
+            "could not make the apps' network: {}",
+            stderr_summary(&made)
+        )))
+    }
+
+    async fn start_container(
+        &self,
+        (app, release): (&str, u32),
+        command: &str,
+        env: &BTreeMap<String, String>,
+        limits: Limits,
+        build: bool,
+    ) -> Result<(bool, String), Refusal> {
+        if command.trim().is_empty() || command.len() > MAX_COMMAND || command.contains('\0') {
+            return Err(Refusal::new("invalid", "not a command"));
+        }
+        check_env(env).map_err(|why| Refusal::new("invalid", why))?;
+        let folders = folders(&self.data_dir, app, release)?;
+        self.image_ready().await?;
+        self.network().await?;
+        let name = match build {
+            true => format!("{}-build", container(app, release)),
+            false => container(app, release),
+        };
+        let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
+        let runtimes = self.sandbox.runtimes();
+        let run = run_args(Spec {
+            name: &name,
+            data_dir: &self.data_dir,
+            app,
+            release,
+            folders: &folders,
+            runtimes: runtimes
+                .as_ref()
+                .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
+            env: env.keys().map(String::as_str).collect(),
+            limits: limits.on(Host::read()),
+            image: &self.sandbox.image,
+            command,
+            build,
+        });
+        let mut docker = docker_command(&self.options);
+        docker
+            .args(run)
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let child = docker
+            .spawn()
+            .map_err(|e| unavailable(format!("cannot run Docker: {e}")))?;
+        let limit = if build { BUILD_TIMEOUT } else { START };
+        match tokio::time::timeout(limit, child.wait_with_output()).await {
+            Ok(Ok(output)) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                let error: String = error.trim().chars().take(600).collect();
+                Ok((output.status.success(), error))
+            }
+            Ok(Err(e)) => Err(unavailable(format!("cannot run Docker: {e}"))),
+            Err(_) => {
+                let _ = self.sandbox.docker(args(&["rm", "-f", &name]), QUICK).await;
+                Err(Refusal::new(
+                    "timeout",
+                    format!(
+                        "it took longer than {} minutes and was stopped",
+                        limit.as_secs().div_ceil(60)
+                    ),
+                ))
+            }
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<Listed>, Refusal> {
+        let format = format!(
+            "{{{{.Label \"{LABEL_APP}\"}}}}\t{{{{.Label \"{LABEL_RELEASE}\"}}}}\t{{{{.State}}}}\t{{{{.Ports}}}}"
+        );
+        let output = self
+            .sandbox
+            .docker(
+                args(&[
+                    "ps",
+                    "-a",
+                    "--filter",
+                    &format!("label={LABEL}=1"),
+                    "--filter",
+                    &format!("label={LABEL_DATA}={}", self.data_dir.display()),
+                    "--format",
+                    &format,
+                ]),
+                QUICK,
+            )
+            .await
+            .map_err(unavailable)?;
+        if !output.success {
+            return Err(unavailable(stderr_summary(&output)));
+        }
+        Ok(output.stdout.lines().filter_map(parse_listed).collect())
+    }
+
+    async fn end(&self, name: &str) {
+        let grace = STOP_GRACE.to_string();
+        let _ = self
+            .sandbox
+            .docker(args(&["stop", "-t", &grace, name]), QUICK)
+            .await;
+        let _ = self.sandbox.docker(args(&["rm", "-f", name]), QUICK).await;
+    }
+
+    async fn answer(&self, request: Request) -> Result<Value, Refusal> {
+        match request {
+            Request::Build {
+                app,
+                release,
+                command,
+                env,
+                limits,
+            } => {
+                let (ok, error) = self
+                    .start_container((&app, release), &command, &env, limits, true)
+                    .await?;
+                Ok(json!({"success": ok, "error": error}))
+            }
+            Request::Run {
+                app,
+                release,
+                command,
+                env,
+                limits,
+            } => {
+                let (ok, error) = self
+                    .start_container((&app, release), &command, &env, limits, false)
+                    .await?;
+                if !ok {
+                    let _ = self
+                        .sandbox
+                        .docker(args(&["rm", "-f", &container(&app, release)]), QUICK)
+                        .await;
+                    return Err(unavailable(format!("could not start the app: {error}")));
+                }
+                let port = self
+                    .list()
+                    .await?
+                    .into_iter()
+                    .find(|listed| listed.app == app && listed.release == release)
+                    .and_then(|listed| listed.port);
+                Ok(json!({ "port": port }))
+            }
+            Request::Keep { app, release } => {
+                if !valid_app(&app) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                let name = container(&app, release);
+                let kept = self
+                    .sandbox
+                    .docker(
+                        args(&["update", "--restart", "unless-stopped", &name]),
+                        QUICK,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if !kept.success {
+                    return Err(unavailable(stderr_summary(&kept)));
+                }
+                for other in self.list().await? {
+                    if other.app == app && other.release != release {
+                        self.end(&container(&app, other.release)).await;
+                    }
+                }
+                tracing::info!(%app, release, "a web app's release is live");
+                Ok(json!({}))
+            }
+            Request::Stop { app, release } => {
+                if !valid_app(&app) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                for listed in self.list().await? {
+                    if listed.app == app && release.is_none_or(|only| only == listed.release) {
+                        self.end(&container(&app, listed.release)).await;
+                    }
+                }
+                Ok(json!({}))
+            }
+            Request::Logs {
+                app,
+                release,
+                lines,
+            } => {
+                if !valid_app(&app) {
+                    return Err(Refusal::new("invalid", "not a web app"));
+                }
+                let lines = lines.clamp(1, 2000);
+                let output = self
+                    .sandbox
+                    .docker(
+                        args(&[
+                            "logs",
+                            "--timestamps",
+                            "--tail",
+                            &lines.to_string(),
+                            &container(&app, release),
+                        ]),
+                        QUICK,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if !output.success {
+                    return Ok(json!({"lines": []}));
+                }
+                Ok(json!({"lines": in_order(&output.stdout, &output.stderr, lines as usize)}))
+            }
+            Request::List => Ok(json!({"containers": self.list().await?})),
+        }
+    }
+
+    /// Serve until `shutdown`. The apps keep running.
+    pub(super) async fn serve(self, shutdown: impl std::future::Future<Output = ()>) {
+        let this = Arc::new(self);
+        tokio::pin!(shutdown);
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = this.listener.accept() => accepted,
+            };
+            let Ok((stream, _)) = accepted else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == this.allowed_uid => {}
+                _ => {
+                    tracing::warn!("refused a web apps request from another user");
+                    continue;
+                }
+            }
+            let apps = this.clone();
+            tokio::spawn(async move { handle(apps, stream).await });
+        }
+        let _ = std::fs::remove_file(&this.socket);
+    }
+}
+
+async fn handle(apps: Arc<WebApps>, stream: UnixStream) {
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    let mut reader = BufReader::new(read.take(128 * 1024));
+    let answer = match tokio::time::timeout(QUICK, reader.read_line(&mut line)).await {
+        Ok(Ok(_)) => match serde_json::from_str::<Request>(line.trim()) {
+            Ok(request) => apps.answer(request).await,
+            Err(_) => Err(Refusal::new("invalid", "not a web apps request")),
+        },
+        _ => Err(Refusal::new("invalid", "no request")),
+    };
+    let mut value = match answer {
+        Ok(Value::Object(mut map)) => {
+            map.insert("ok".into(), Value::Bool(true));
+            Value::Object(map)
+        }
+        Ok(_) => json!({"ok": true}),
+        Err(refusal) => json!({"ok": false, "code": refusal.code, "message": refusal.message}),
+    }
+    .to_string();
+    value.push('\n');
+    let _ = write.write_all(value.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APP: &str = "3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f";
+
+    #[test]
+    fn only_a_releases_real_folders_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_dir(dir.path(), APP, 1);
+        assert!(folders(dir.path(), APP, 1).is_err());
+        for sub in [
+            release.join("app"),
+            app_dir(dir.path(), APP).join("data"),
+            app_dir(dir.path(), APP).join("cache"),
+        ] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        let root = std::fs::metadata(dir.path()).unwrap().uid() == 0;
+        assert_eq!(folders(dir.path(), APP, 1).is_err(), root);
+        assert!(folders(dir.path(), "../x", 1).is_err());
+        assert!(folders(dir.path(), APP, 0).is_err());
+        // A link in the release's place is refused.
+        std::fs::remove_dir(release.join("app")).unwrap();
+        std::os::unix::fs::symlink("/etc", release.join("app")).unwrap();
+        assert!(folders(dir.path(), APP, 1).is_err());
+    }
+
+    #[test]
+    fn an_app_is_confined_and_its_secrets_stay_off_the_command_line() {
+        let base = Path::new("/d/webapps/x");
+        let found = Folders {
+            app: base.join("releases/2/app"),
+            release: base.join("releases/2"),
+            data: base.join("data"),
+            cache: base.join("cache"),
+            uid: 993,
+            gid: 980,
+        };
+        let run = |build| {
+            run_args(Spec {
+                name: "rast-web-x-2",
+                data_dir: Path::new("/d"),
+                app: APP,
+                release: 2,
+                folders: &found,
+                runtimes: None,
+                env: vec!["DB_PASSWORD"],
+                limits: Limits::NONE,
+                image: "rast-shell:1",
+                command: "npm start",
+                build,
+            })
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        let live = run(false);
+        for part in [
+            "--user 993:980",
+            "--read-only",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--network rast-web",
+            "--publish 127.0.0.1::8080",
+            "-e DB_PASSWORD ",
+            "source=/d/webapps/x/data,target=/data",
+        ] {
+            assert!(live.contains(part), "{part}: {live}");
+        }
+        assert!(!live.contains("docker.sock") && !live.contains("target=/release"));
+        assert!(live.ends_with("/bin/bash -c npm start"));
+        // A build reaches neither the app's data nor a port.
+        let build = run(true);
+        assert!(!build.contains("--publish") && !build.contains("target=/data"));
+        assert!(build.contains("--rm") && build.contains("/release/build.log"));
+    }
+
+    #[test]
+    fn dockers_answers_are_read() {
+        assert_eq!(published_port("127.0.0.1:49153->8080/tcp"), Some(49153));
+        assert_eq!(published_port("0.0.0.0:80->8080/tcp"), None);
+        assert_eq!(published_port(""), None);
+        let listed = parse_listed(&format!("{APP}\t3\trunning\t127.0.0.1:5000->8080/tcp"));
+        assert_eq!(listed.unwrap().port, Some(5000));
+        assert!(parse_listed("other\t3\trunning\t").is_none());
+        assert_eq!(
+            in_order(
+                "2026-01-01T00:00:02Z two\n",
+                "2026-01-01T00:00:01Z one\n2026-01-01T00:00:03Z three\n",
+                2
+            ),
+            ["two", "three"]
+        );
+    }
+}

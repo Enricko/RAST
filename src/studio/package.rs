@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
-use super::{detect_project, resolve_project_dir, SandboxProject};
+use super::{containers, deploy, resolve_project_dir, SandboxProject};
 use crate::{
     auth::AuthUser,
     db::now_ms,
@@ -28,19 +28,33 @@ pub async fn package_as_rast_app(
             "only administrators can install custom RAST packages",
         ));
     }
-    let dir = resolve_project_dir(state, project).await?;
-    let detected = detect_project(&dir);
-    let src_root = if !project.public_dir.is_empty() {
-        dir.join(&project.public_dir)
-    } else if !detected.public_dir.is_empty() {
-        dir.join(&detected.public_dir)
-    } else {
-        dir.clone()
+    // The live release when it is pages only (they are built); else the
+    // project's folder as it is.
+    let live = match project.live_release {
+        Some(number) => deploy::release(&state.db, &project.id, number).await?,
+        None => None,
+    };
+    let src_root = match live {
+        Some(live) if live.mode == "static" && live.files => {
+            containers::release_dir(&state.config.data_dir, &project.id, live.number)
+                .join("app")
+                .join(&live.public_dir)
+        }
+        _ => {
+            let dir = resolve_project_dir(state, project).await?;
+            match project.public_dir.as_str() {
+                "" => match super::plan::built_dir(&dir) {
+                    Some(built) if !dir.join("index.html").is_file() => dir.join(built),
+                    _ => dir,
+                },
+                chosen => dir.join(chosen),
+            }
+        }
     };
 
     if !src_root.join("index.html").is_file() {
         return Err(AppError::bad_request(
-            "packaging as a RAST web app requires an index.html in the project root (or publicDir — build your app first, e.g. into dist/)",
+            "packaging as a RAST web app requires an index.html in the project root (deploy it first: the pages its build makes are packaged)",
         ));
     }
 
@@ -96,7 +110,7 @@ pub async fn package_as_rast_app(
         channel: Some("custom".into()),
         min_rast_version: None,
         description: format!(
-            "Custom RAST web app packaged from Sandbox Studio ({}).",
+            "Custom RAST web app packaged from Web Apps ({}).",
             project.folder
         ),
         homepage: None,
@@ -164,7 +178,7 @@ pub async fn package_as_rast_app(
             release_tag: None,
             install_path: &install_dir.display().to_string(),
             size_bytes: total_bytes,
-            check_output: "packaged by Sandbox Studio",
+            check_output: "packaged by Web Apps",
             installed_by: &user.username,
             installed_at: None,
         },

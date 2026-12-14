@@ -474,6 +474,21 @@ fn storage_owner() -> FileOwner {
     }
 }
 
+/// Copy a server folder to the new path `to` in RAST's data folder, owned by
+/// RAST's account (a web app's release). Links and special files stay behind.
+pub async fn copy_for_rast(user: &AuthUser, from: &str, to: &Path) -> AppResult<()> {
+    ask(
+        user,
+        FileAction::Copy {
+            from: from.to_string(),
+            to: to.to_string_lossy().into_owned(),
+            owner: Some(storage_owner()),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Whether a copy or move touches Server folders.
 pub fn involved(paths: &[String], dest_dir: Option<&str>) -> bool {
     paths

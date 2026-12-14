@@ -33,8 +33,8 @@ pub struct AppState {
     pub packages: Arc<crate::packages::PackageManager>,
     /// Package Center apps RAST runs (see `crate::apphost`).
     pub apps: crate::apphost::AppHost,
-    /// Sandbox Studio preview & /app/<slug> runner.
-    pub studio: crate::studio::StudioManager,
+    /// Web Apps: deployed projects and their containers.
+    pub studio: Arc<crate::studio::StudioManager>,
     /// Mail's queue, fetcher and SMTP server.
     pub mail: crate::mail::Runtime,
     /// Server alerts: the rules' memory and how the last messages went.
@@ -136,7 +136,7 @@ impl AppState {
             docker,
             packages,
             apps,
-            studio: crate::studio::StudioManager::new(),
+            studio: crate::studio::StudioManager::new(&config_worker_socket),
             started_at: now_ms(),
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
@@ -168,6 +168,11 @@ impl AppState {
         crate::alerts::spawn(&state);
         // VS Code: stop idle workspaces and those of accounts without access.
         crate::codeserver::workspaces::spawn_reapers(&state);
+        // Web Apps: deploys that a restart ended, containers nobody needs.
+        {
+            let state = state.clone();
+            tokio::spawn(async move { crate::studio::deploy::recover(&state).await });
+        }
         Ok(state)
     }
 

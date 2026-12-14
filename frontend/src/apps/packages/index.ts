@@ -1786,7 +1786,7 @@ class PackageCenterApp {
     const publisher = p.official
       ? h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("shield", 13), `${p.publisher.name} · Official`)
       : p.source === "local"
-        ? h("div", { class: "pkg-hero-publisher", title: "Packaged locally in Sandbox Studio" }, iconSvg("package", 13), `${p.publisher.name} · Custom App`)
+        ? h("div", { class: "pkg-hero-publisher", title: "Packaged locally in Web Apps" }, iconSvg("package", 13), `${p.publisher.name} · Custom App`)
         : h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("github", 13), `${p.sourceRepo ?? p.publisher.name} · Third-party`);
     return h(
       "section",

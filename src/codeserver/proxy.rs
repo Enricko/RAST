@@ -89,7 +89,7 @@ pub fn is_program_path(path: &str) -> bool {
 }
 
 /// Whether the request asks for a WebSocket.
-fn is_websocket(headers: &HeaderMap) -> bool {
+pub(crate) fn is_websocket(headers: &HeaderMap) -> bool {
     let has = |name: header::HeaderName, token: &str| {
         headers.get_all(name).iter().any(|value| {
             value.to_str().is_ok_and(|v| {

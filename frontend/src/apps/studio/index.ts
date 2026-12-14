@@ -1,54 +1,68 @@
-// Sandbox Studio: run, preview (Desktop / Tablet / Mobile), deploy to
-// `/app/<project-name>`, and package projects as Custom RAST Apps.
+// Web Apps (Sandbox Studio before): deploy projects from a folder to
+// `/app/<name>`, watch their builds, roll back, set their variables, and
+// package them as RAST apps.
 
 import "./studio.css";
 import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
 import { clear, h } from "../../core/dom";
+import { formatBytes, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
-import { confirmDialog, copyText, errorMessage, modal, pickFolder } from "../../core/ui";
-import { fullDeployUrl, STUDIO_COMMANDS, type ProjectView, type ViewportMode } from "./model";
+import { confirmDialog, contextMenu, copyText, errorMessage, modal, pickFolder } from "../../core/ui";
+import {
+  canRollBack,
+  formatEnv,
+  fullDeployUrl,
+  parseEnv,
+  STATUS_LABEL,
+  STUDIO_COMMANDS,
+  type ProjectView,
+  type Release,
+  type ViewportMode,
+} from "./model";
 
-export { fullDeployUrl, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
+export { canRollBack, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
+
+type Tab = "preview" | "deployments" | "variables" | "logs" | "settings";
+const TABS: Array<[Tab, string]> = [
+  ["preview", "Preview"],
+  ["deployments", "Deployments"],
+  ["variables", "Variables"],
+  ["logs", "Logs"],
+  ["settings", "Settings"],
+];
+/** How often a running build's and an open app's output is read again. */
+const LOG_EVERY = 2000;
 
 export function mountStudio(ctx: AppContext): AppInstance {
-  const isAdmin = ctx.store.get().user?.role === "admin";
   ctx.root.classList.add("st");
 
   let projects: ProjectView[] = [];
+  let loaded = false;
   let selectedId: string | null = null;
   let viewport: ViewportMode = "desktop";
-  let bottomTab: "logs" | "settings" = "logs";
-  let bottomCollapsed = false;
-  let logLines: string[] = [];
+  let tab: Tab = "preview";
+  // What the page shows, so a live update of the same app leaves a form
+  // being edited, the preview and the scroll position alone.
+  let shownKey = "";
+  let dirty = false;
+  let frame: HTMLIFrameElement | null = null;
   let frameNonce = 1;
-  let frameReloadedAt = 0;
-  // The Settings form has edits not saved yet: a live redraw leaves it.
-  let settingsDirty = false;
+  let openLog: number | null = null;
+  let disposed = false;
 
-  const newBtn = h("button", { class: "btn btn-primary btn-sm", type: "button", title: "New sandbox project" }, iconSvg("plus", 13), "New");
-  const listEl = h("div", { class: "st-list", role: "listbox", ariaLabel: "Projects" });
-  const side = h(
-    "aside",
-    { class: "st-side" },
-    h("div", { class: "st-side-head" }, h("span", { class: "st-side-title" }, "Projects"), h("div", { class: "st-bar-group" }, newBtn)),
-    listEl,
-  );
-
-  const toolbar = h("div", { class: "st-toolbar" });
-  const frame = h("iframe", {
-    class: "st-frame",
-    title: "Sandbox preview",
-  }) as HTMLIFrameElement;
-  frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads");
-  const frameWrap = h("div", { class: "st-frame-wrap" }, frame);
-  const stage = h("div", { class: "st-stage" }, frameWrap);
-  const emptyEl = h("div", { class: "st-empty hidden" });
-  const bottom = h("div", { class: "st-bottom" });
-  const main = h("section", { class: "st-main" }, toolbar, stage, emptyEl, bottom);
-  ctx.root.append(side, main);
-
+  const path = (id: string, rest = ""): string => `/api/studio/projects/${encodeURIComponent(id)}${rest}`;
   const selected = (): ProjectView | null => projects.find((p) => p.id === selectedId) ?? projects[0] ?? null;
+
+  const newBtn = h("button", { class: "btn btn-primary btn-sm", type: "button", title: "Add a web app" }, iconSvg("plus", 13), "New");
+  const listEl = h("div", { class: "st-list", role: "listbox", ariaLabel: "Web apps" });
+  const side = h("aside", { class: "st-side" }, h("div", { class: "st-side-head" }, h("span", { class: "st-side-title" }, "Web Apps"), newBtn), listEl);
+  const head = h("div", { class: "st-toolbar" });
+  const note = h("div", { class: "st-note hidden", role: "status" });
+  const tabsEl = h("div", { class: "tabs", role: "tablist" });
+  const body = h("div", { class: "st-body" });
+  const main = h("section", { class: "st-main" }, head, note, tabsEl, body);
+  ctx.root.append(side, main);
 
   function findByIdOrSlug(idOrSlug?: unknown): ProjectView | null {
     if (typeof idOrSlug === "string" && idOrSlug.trim()) {
@@ -57,596 +71,707 @@ export function mountStudio(ctx: AppContext): AppInstance {
     }
     return selected();
   }
-
-  function reloadPreview(): void {
-    const p = selected();
-    if (!p) {
-      frame.src = "about:blank";
-      return;
-    }
-    frameNonce++;
-    frameReloadedAt = Date.now();
-    const sep = p.previewUrl.includes("?") ? "&" : "?";
-    frame.src = `${p.previewUrl}${sep}_r=${frameNonce}`;
-  }
-
-  function applyViewport(): void {
-    frameWrap.classList.toggle("vp-tablet", viewport === "tablet");
-    frameWrap.classList.toggle("vp-mobile", viewport === "mobile");
+  function need(idOrSlug?: unknown): ProjectView {
+    const found = findByIdOrSlug(idOrSlug);
+    if (!found) throw new Error("Choose a web app first.");
+    return found;
   }
 
   function replaceProject(updated: ProjectView): void {
     const idx = projects.findIndex((x) => x.id === updated.id);
     if (idx >= 0) projects[idx] = updated;
     else projects.unshift(updated);
-    selectedId = updated.id;
   }
 
-  function renderList(): void {
-    clear(listEl);
-    if (!projects.length) {
-      listEl.appendChild(h("p", { class: "small muted", style: "padding:10px" }, "No projects yet. Click New to add a folder."));
-      return;
-    }
-    const cur = selected();
-    for (const p of projects) {
-      const live = p.status.running || p.mode === "static" || (p.mode === "auto" && p.detectedMode === "static");
-      const item = h(
-        "button",
-        { class: `st-item${cur?.id === p.id ? " is-active" : ""}`, type: "button", role: "option", ariaSelected: cur?.id === p.id },
-        h(
-          "div",
-          { class: "st-item-top" },
-          h("span", { class: "st-item-name" }, p.name),
-          p.deployed ? h("span", { class: "st-badge is-deployed" }, "Live") : h("span", { class: "st-badge" }, p.detectedKind),
-        ),
-        h("div", { class: "st-item-sub" }, h("span", { class: `st-dot${live ? " is-live" : ""}` }), h("span", {}, p.deployed ? `/app/${p.slug}` : p.folder)),
-      );
-      item.addEventListener("click", () => {
-        selectedId = p.id;
-        renderAll(true);
-      });
-      listEl.appendChild(item);
-    }
+  function select(id: string | null, next: Tab = tab): void {
+    selectedId = id;
+    tab = next;
+    shownKey = "";
+    render();
   }
 
-  function renderToolbar(): void {
-    clear(toolbar);
-    const p = selected();
-    if (!p) return;
+  // ------------------------------------------------------------ actions
 
-    const isServer = p.mode === "server" || (p.mode === "auto" && p.detectedMode === "server");
-    const runBtn = p.status.running
-      ? h("button", { class: "btn btn-ghost btn-sm", type: "button", title: "Stop server" }, iconSvg("stop", 13), "Stop")
-      : h("button", { class: "btn btn-primary btn-sm", type: "button", title: isServer ? "Start server" : "Reload preview" }, iconSvg("play", 13), isServer ? "Start" : "Preview");
-    runBtn.addEventListener("click", () => {
-      if (p.status.running) void stopProject(p.id);
-      else if (isServer) void startProject(p.id);
-      else reloadPreview();
-    });
-
-    const relBtn = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Reload preview" }, iconSvg("refresh", 14));
-    relBtn.addEventListener("click", () => reloadPreview());
-
-    const openCodeBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", title: "Open folder in Code Editor" }, iconSvg("edit", 13), "Code");
-    openCodeBtn.addEventListener("click", () => {
-      if (ctx.desktop.apps().some((a) => a.id === "code")) ctx.openApp("code", { root: p.folder });
-      else ctx.openApp("files", { path: p.folder });
-    });
-
-    const vpSeg = h("div", { class: "st-seg", role: "group", ariaLabel: "Viewport" });
-    for (const [mode, label] of [
-      ["desktop", "Desktop"],
-      ["tablet", "Tablet"],
-      ["mobile", "Mobile"],
-    ] as Array<[ViewportMode, string]>) {
-      const b = h("button", { type: "button", class: viewport === mode ? "is-active" : "" }, label);
-      b.addEventListener("click", () => {
-        viewport = mode;
-        applyViewport();
-        renderToolbar();
-      });
-      vpSeg.appendChild(b);
-    }
-
-    const deployBtn = p.deployed
-      ? h("button", { class: "btn btn-ghost btn-sm", type: "button", title: `Unpublish /app/${p.slug}` }, iconSvg("wifiOff", 13), "Unpublish")
-      : h("button", { class: "btn btn-primary btn-sm", type: "button", title: `Deploy to /app/${p.slug}` }, iconSvg("external", 13), "Deploy");
-    deployBtn.addEventListener("click", () => {
-      if (p.deployed) void undeployProject(p.id);
-      else void deployProject(p.id);
-    });
-
-    const deployPill = p.deployed
-      ? h("a", { class: "st-url-pill", href: p.deployUrl, target: "_blank", rel: "noopener noreferrer", title: fullDeployUrl(window.location.origin, p.deployUrl) }, iconSvg("external", 12), `/app/${p.slug}`)
-      : null;
-
-    const copyUrlBtn = p.deployed
-      ? h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Copy public deploy URL" }, iconSvg("copy", 13))
-      : null;
-    copyUrlBtn?.addEventListener("click", () => {
-      const url = fullDeployUrl(window.location.origin, p.deployUrl);
-      void copyText(url).then((ok) => ok && ctx.toast.success(`Copied ${url}`));
-    });
-
-    const pkgBtn = isAdmin
-      ? h("button", { class: "btn btn-ghost btn-sm", type: "button", title: "Package & install as a Custom RAST Desktop App" }, iconSvg("package", 13), p.packageId ? "Repackage App" : "Install as RAST App")
-      : null;
-    pkgBtn?.addEventListener("click", () => void packageProject(p.id));
-
-    const delBtn = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Delete project" }, iconSvg("trash", 13));
-    delBtn.addEventListener("click", () => void deleteProject(p));
-
-    toolbar.append(
-      h("div", { class: "st-bar-group" }, runBtn, relBtn, openCodeBtn),
-      vpSeg,
-      h("div", { class: "st-spacer" }),
-      h("div", { class: "st-bar-group" }, deployPill, copyUrlBtn, deployBtn, pkgBtn, delBtn),
-    );
+  async function change(id: string, rest: string, payload?: unknown): Promise<ProjectView> {
+    const res = await ctx.api.post<{ project: ProjectView }>(path(id, rest), payload);
+    replaceProject(res.project);
+    render();
+    return res.project;
   }
 
-  function renderBottom(): void {
-    settingsDirty = false;
-    clear(bottom);
-    bottom.classList.toggle("is-collapsed", bottomCollapsed);
-    const p = selected();
-    if (!p) {
-      bottom.classList.add("hidden");
-      return;
-    }
-    bottom.classList.remove("hidden");
-
-    const logsTabBtn = h("button", { class: `btn btn-ghost btn-sm${bottomTab === "logs" ? " is-active" : ""}`, type: "button" }, "Console Logs");
-    logsTabBtn.addEventListener("click", () => {
-      bottomTab = "logs";
-      bottomCollapsed = false;
-      renderBottom();
-    });
-    const cfgTabBtn = h("button", { class: `btn btn-ghost btn-sm${bottomTab === "settings" ? " is-active" : ""}`, type: "button" }, "Settings & Deploy");
-    cfgTabBtn.addEventListener("click", () => {
-      bottomTab = "settings";
-      bottomCollapsed = false;
-      renderBottom();
-    });
-    const toggleBtn = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: bottomCollapsed ? "Expand" : "Collapse" }, iconSvg(bottomCollapsed ? "chevronUp" : "chevronDown", 13));
-    toggleBtn.addEventListener("click", () => {
-      bottomCollapsed = !bottomCollapsed;
-      renderBottom();
-    });
-
-    const statusText = p.status.running ? `Running on 127.0.0.1:${p.status.port ?? "?"} (PID ${p.status.pid ?? "?"})` : `${p.detectedKind} · ${p.folder}`;
-    bottom.appendChild(h("div", { class: "st-bottom-tabs" }, logsTabBtn, cfgTabBtn, h("span", { class: "st-spacer" }), h("span", { class: "small muted" }, statusText), toggleBtn));
-    if (bottomCollapsed) return;
-
-    if (bottomTab === "logs") {
-      const pre = h("pre", { class: "st-logs" }, logLines.length ? logLines.join("\n") : p.status.running ? "(waiting for process output…)" : "(static preview or server stopped — no process logs yet)");
-      bottom.appendChild(pre);
-      pre.scrollTop = pre.scrollHeight;
-      return;
-    }
-
-    const nameIn = h("input", { class: "input", value: p.name }) as HTMLInputElement;
-    const slugIn = h("input", { class: "input", value: p.slug, placeholder: "my-project" }) as HTMLInputElement;
-    const modeSel = h(
-      "select",
-      { class: "input" },
-      h("option", { value: "auto", selected: p.mode === "auto" }, `Auto (${p.detectedMode})`),
-      h("option", { value: "static", selected: p.mode === "static" }, "Static files"),
-      h("option", { value: "server", selected: p.mode === "server" }, "Server process"),
-    ) as HTMLSelectElement;
-    const visSel = h(
-      "select",
-      { class: "input" },
-      h("option", { value: "public", selected: p.visibility === "public" }, "Public (anyone)"),
-      h("option", { value: "auth", selected: p.visibility === "auth" }, "RAST users only"),
-      h("option", { value: "private", selected: p.visibility === "private" }, "Owner only"),
-    ) as HTMLSelectElement;
-    const cmdIn = h("input", { class: "input", value: p.command, placeholder: p.detectedCommand || "e.g. npm run dev -- --port $PORT" }) as HTMLInputElement;
-    const pubIn = h("input", { class: "input", value: p.publicDir, placeholder: "e.g. dist or public (blank = root)" }) as HTMLInputElement;
-    const saveBtn = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save Settings");
-    saveBtn.addEventListener("click", async () => {
-      try {
-        const res = await ctx.api.patch<{ project: ProjectView }>(`/api/studio/projects/${encodeURIComponent(p.id)}`, {
-          name: nameIn.value.trim(),
-          slug: slugIn.value.trim(),
-          mode: modeSel.value,
-          visibility: visSel.value,
-          command: cmdIn.value.trim(),
-          publicDir: pubIn.value.trim(),
-        });
-        replaceProject(res.project);
-        ctx.toast.success("Settings saved.");
-        renderAll(true);
-      } catch (err) {
-        ctx.toast.error(errorMessage(err));
+  async function deploy(id: string): Promise<ProjectView> {
+    const p = await change(id, "/deploy");
+    if (p.status === "deploying") {
+      if (selectedId === id || selected()?.id === id) {
+        openLog = p.latest?.number ?? null;
+        select(id, "deployments");
       }
-    });
-
-    bottom.appendChild(
-      h(
-        "div",
-        { class: "st-config" },
-        h("div", { class: "st-field" }, h("label", {}, "Project Name"), nameIn),
-        h("div", { class: "st-field" }, h("label", {}, "Deploy Slug (/app/<slug>)"), slugIn),
-        h("div", { class: "st-field" }, h("label", {}, "Run Mode"), modeSel),
-        h("div", { class: "st-field" }, h("label", {}, "Visibility"), visSel),
-        h("div", { class: "st-field" }, h("label", {}, "Start Command ($PORT)"), cmdIn),
-        h("div", { class: "st-field" }, h("label", {}, "Static / Build Folder"), pubIn),
-        h("div", { class: "st-field" }, saveBtn),
-      ),
-    );
-  }
-
-  function renderAll(reloadFrame = false): void {
-    renderList();
-    const p = selected();
-    const has = Boolean(p);
-    toolbar.classList.toggle("hidden", !has);
-    stage.classList.toggle("hidden", !has);
-    emptyEl.classList.toggle("hidden", has);
-    if (!has) {
-      clear(emptyEl);
-      const createCta = h("button", { class: "btn btn-primary", type: "button" }, iconSvg("plus", 14), "Create Sandbox Project");
-      createCta.addEventListener("click", () => openCreateDialog());
-      emptyEl.append(
-        iconSvg("studio", 34),
-        h("h3", {}, "Sandbox Studio"),
-        h("p", {}, "Preview any web or server project from your RAST files in Desktop, Tablet, or Mobile view, deploy it straight to /app/<project-name>, or package it as a Custom RAST App."),
-        createCta,
-      );
-      bottom.classList.add("hidden");
-      return;
+    } else if (p.latest?.state === "failed") {
+      throw new Error(p.latest.error ?? "The deploy failed.");
+    } else {
+      ctx.toast.success(`${p.name} is live at /app/${p.slug}`);
+      reloadPreview();
     }
-    applyViewport();
-    renderToolbar();
-    renderBottom();
-    if (reloadFrame) reloadPreview();
-    void fetchLogs();
+    return p;
   }
 
-  /** `live`: a refresh from another window or the running process: it
-   * keeps the Settings form being edited and stays quiet when it fails. */
-  async function loadProjects(reloadFrame = false, live = false): Promise<void> {
-    try {
-      const res = await ctx.api.get<{ items: ProjectView[] }>("/api/studio/projects");
-      const before = selected()?.id ?? null;
-      projects = res.items ?? [];
-      if (!selectedId && projects.length) selectedId = projects[0]!.id;
-      if (selectedId && !projects.some((p) => p.id === selectedId)) selectedId = projects[0]?.id ?? null;
-      const after = selected();
-      if (!live || !after || after.id !== before) {
-        renderAll(reloadFrame);
-        return;
-      }
-      renderList();
-      renderToolbar();
-      if (!(bottomTab === "settings" && settingsDirty)) renderBottom();
-      if (reloadFrame) reloadPreview();
-      void fetchLogs();
-    } catch (err) {
-      if (!live) ctx.toast.error(errorMessage(err));
-    }
-  }
-
-  async function fetchLogs(): Promise<void> {
-    const p = selected();
-    if (!p) return;
-    try {
-      const res = await ctx.api.get<{ lines: string[] }>(`/api/studio/projects/${encodeURIComponent(p.id)}/logs`);
-      logLines = res.lines ?? [];
-      if (bottomTab === "logs" && !bottomCollapsed) renderBottom();
-    } catch {
-      // ignore transient errors
-    }
-  }
-
-  async function startProject(id: string): Promise<ProjectView> {
-    const res = await ctx.api.post<{ project: ProjectView }>(`/api/studio/projects/${encodeURIComponent(id)}/start`);
-    replaceProject(res.project);
-    renderAll(true);
-    ctx.toast.success(`Started ${res.project.name}.`);
-    return res.project;
-  }
-
-  async function stopProject(id: string): Promise<ProjectView> {
-    const res = await ctx.api.post<{ project: ProjectView }>(`/api/studio/projects/${encodeURIComponent(id)}/stop`);
-    replaceProject(res.project);
-    renderAll(false);
-    ctx.toast.info(`Stopped ${res.project.name}.`);
-    return res.project;
-  }
-
-  async function deployProject(id: string, opts?: { slug?: string; visibility?: string }): Promise<ProjectView> {
-    const res = await ctx.api.post<{ project: ProjectView }>(`/api/studio/projects/${encodeURIComponent(id)}/deploy`, opts ?? {});
-    replaceProject(res.project);
-    renderAll(true);
-    ctx.toast.success(`Deployed at ${res.project.deployUrl}`);
-    return res.project;
-  }
-
-  async function undeployProject(id: string): Promise<ProjectView> {
-    const res = await ctx.api.post<{ project: ProjectView }>(`/api/studio/projects/${encodeURIComponent(id)}/undeploy`);
-    replaceProject(res.project);
-    renderAll(false);
-    ctx.toast.info(`Unpublished /app/${res.project.slug}.`);
-    return res.project;
+  async function activate(id: string, release: number): Promise<ProjectView> {
+    const p = await change(id, `/releases/${release}/activate`);
+    ctx.toast.success(`Deployment #${release} of ${p.name} is live.`);
+    reloadPreview();
+    return p;
   }
 
   async function packageProject(id: string, version?: string): Promise<{ package: unknown; project: ProjectView }> {
-    const res = await ctx.api.post<{ package: { packageId: string; appId: string; version: string }; project: ProjectView }>(
-      `/api/studio/projects/${encodeURIComponent(id)}/package`,
-      version ? { version } : {},
-    );
+    const res = await ctx.api.post<{ package: { version: string }; project: ProjectView }>(path(id, "/package"), version ? { version } : {});
     replaceProject(res.project);
-    renderAll(false);
-    ctx.toast.success(`Installed "${res.project.name}" (${res.package.version}) as a RAST App!`);
+    render();
+    ctx.toast.success(`Installed ${res.project.name} (${res.package.version}) as a RAST app.`);
     return res;
+  }
+
+  /** Run an action of a button: busy while it runs, its error as a toast. */
+  function act(button: HTMLButtonElement | null, work: () => Promise<unknown>): void {
+    if (button) button.disabled = true;
+    work()
+      .catch((err) => ctx.toast.error(errorMessage(err)))
+      .finally(() => {
+        if (button) button.disabled = false;
+      });
   }
 
   async function deleteProject(p: ProjectView): Promise<void> {
     const ok = await confirmDialog({
       within: ctx.root,
-      title: `Remove "${p.name}" from Sandbox Studio?`,
-      message: `This stops any running preview and unpublishes /app/${p.slug}. Your files in ${p.folder} are not deleted.`,
-      confirmLabel: "Remove",
+      title: `Delete ${p.name}?`,
+      message: `This stops the app, unpublishes /app/${p.slug} and deletes its deployments, its variables and what it saved in its data folder (/data). Your project in ${p.folder} stays as it is.`,
+      confirmLabel: "Delete",
       danger: true,
     });
     if (!ok) return;
-    try {
-      await ctx.api.request("DELETE", `/api/studio/projects/${encodeURIComponent(p.id)}`);
-      projects = projects.filter((x) => x.id !== p.id);
-      selectedId = projects[0]?.id ?? null;
-      renderAll(true);
-      ctx.toast.success("Project removed.");
-    } catch (err) {
-      ctx.toast.error(errorMessage(err));
+    await ctx.api.request("DELETE", path(p.id));
+    projects = projects.filter((x) => x.id !== p.id);
+    select(projects[0]?.id ?? null);
+    ctx.toast.success(`${p.name} is deleted.`);
+  }
+
+  // ------------------------------------------------------------ list, header
+
+  function renderList(): void {
+    clear(listEl);
+    const cur = selected();
+    for (const p of projects) {
+      const item = h(
+        "button",
+        { class: `st-item${cur?.id === p.id ? " is-active" : ""}`, type: "button", role: "option", ariaSelected: cur?.id === p.id },
+        h("span", { class: "st-item-name" }, p.name),
+        h("span", { class: "st-item-sub" }, h("span", { class: `st-dot is-${p.status}` }), STATUS_LABEL[p.status]),
+      );
+      item.addEventListener("click", () => select(p.id));
+      listEl.appendChild(item);
     }
   }
 
-  function openCreateDialog(initialFolder = "/"): void {
-    const nameIn = h("input", { class: "input", placeholder: "e.g. Profile Website" }) as HTMLInputElement;
-    const folderIn = h("input", { class: "input", value: initialFolder, placeholder: "/projects/profile", style: "flex:1;min-width:0" }) as HTMLInputElement;
-    const browse = h("button", { class: "btn", type: "button" }, "Browse…") as HTMLButtonElement;
+  function renderHead(p: ProjectView): void {
+    clear(head);
+    const kind = p.live?.kind || p.detected?.kind || "";
+    const url = fullDeployUrl(window.location.origin, p.deployUrl);
+    const where = p.deployed
+      ? h("a", { class: "st-link", href: p.deployUrl, target: "_blank", rel: "noopener noreferrer", title: `Open ${url}` }, `/app/${p.slug}`)
+      : h("span", {}, p.folder);
+    const title = h(
+      "div",
+      { class: "st-title" },
+      h("strong", {}, p.name),
+      h("span", { class: "st-item-sub" }, h("span", { class: `st-dot is-${p.status}` }), STATUS_LABEL[p.status], kind ? ` · ${kind} · ` : " · ", where),
+    );
+    const deployBtn = h("button", { class: "btn btn-primary btn-sm", type: "button", title: "Copy the folder as it is now, build it and make it live" }, iconSvg("upload", 13), p.deployed ? "Deploy again" : "Deploy") as HTMLButtonElement;
+    deployBtn.disabled = p.status === "deploying";
+    deployBtn.addEventListener("click", () => act(deployBtn, () => deploy(p.id)));
+
+    let power: HTMLButtonElement | null = null;
+    if (p.status === "stopped" || p.status === "down") {
+      power = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("play", 13), "Start") as HTMLButtonElement;
+      power.addEventListener("click", () => act(power, () => change(p.id, "/start").then(reloadPreview)));
+    }
+
+    const more = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "More", ariaLabel: "More" }, iconSvg("more", 15));
+    more.addEventListener("click", () => {
+      const at = more.getBoundingClientRect();
+      const busy = p.status === "deploying";
+      contextMenu(
+        at.left,
+        at.bottom,
+        [
+          ...(p.deployed
+            ? [
+                { label: "Open in a new tab", icon: "external", onClick: () => void window.open(p.deployUrl, "_blank", "noopener") },
+                { label: "Copy address", icon: "copy", onClick: () => void copyText(url).then((ok) => ok && ctx.toast.success(`Copied ${url}`)) },
+              ]
+            : []),
+          { label: "Open the folder", icon: "folder", onClick: () => openFolder(p) },
+          { label: p.packageId ? "Update the RAST app" : "Install as a RAST app", icon: "package", hint: "An icon on the desktop for the app's pages", disabled: busy, onClick: () => act(null, () => packageProject(p.id)) },
+          "separator" as const,
+          ...(p.deployed && !p.stopped ? [{ label: "Stop", icon: "stop", disabled: busy, onClick: () => act(null, () => change(p.id, "/stop")) }] : []),
+          ...(p.deployed ? [{ label: "Unpublish", icon: "wifiOff", disabled: busy, onClick: () => act(null, () => change(p.id, "/undeploy")) }] : []),
+          { label: "Delete…", icon: "trash", danger: true, disabled: busy, onClick: () => act(null, () => deleteProject(p)) },
+        ],
+        { ariaLabel: `${p.name} actions`, anchor: more },
+      );
+    });
+    head.append(title, h("div", { class: "st-spacer" }), ...(power ? [power] : []), deployBtn, more);
+
+    const failed = p.latest?.state === "failed" ? p.latest : null;
+    const text = p.folderError
+      ? `The project folder ${p.folder}: ${p.folderError}`
+      : failed
+        ? `Deployment #${failed.number} failed${p.deployed ? ` and #${p.liveRelease} stays live` : ""}: ${failed.error ?? "see its build log"}`
+        : "";
+    clear(note);
+    note.classList.toggle("hidden", !text);
+    if (text) {
+      note.append(h("span", {}, text));
+      if (failed && !p.folderError) {
+        const show = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Build log");
+        show.addEventListener("click", () => {
+          openLog = failed.number;
+          select(p.id, "deployments");
+        });
+        note.append(show);
+      }
+    }
+  }
+
+  function openFolder(p: ProjectView): void {
+    if (ctx.desktop.apps().some((a) => a.id === "code")) ctx.openApp("code", { root: p.folder });
+    else ctx.openApp("files", { path: p.folder });
+  }
+
+  function renderTabs(): void {
+    clear(tabsEl);
+    for (const [id, label] of TABS) {
+      const b = h("button", { class: `tab${tab === id ? " is-active" : ""}`, type: "button", role: "tab", ariaSelected: tab === id }, label);
+      b.addEventListener("click", () => {
+        if (tab !== id) select(selected()?.id ?? null, id);
+      });
+      tabsEl.appendChild(b);
+    }
+  }
+
+  // ------------------------------------------------------------ pages
+
+  function render(): void {
+    if (disposed) return;
+    renderList();
+    const p = selected();
+    for (const el of [side, head, tabsEl]) el.classList.toggle("hidden", !p);
+    if (!p) {
+      note.classList.add("hidden");
+      frame = null;
+      shownKey = "";
+      clear(body);
+      if (loaded) renderWelcome();
+      return;
+    }
+    renderHead(p);
+    renderTabs();
+    const key = `${p.id}:${tab}`;
+    if (key !== shownKey) {
+      shownKey = key;
+      dirty = false;
+      frame = null;
+      clear(body);
+      body.className = `st-body is-${tab}`;
+      if (tab === "variables") void renderVariables(p);
+      else if (tab === "settings") renderSettings(p);
+      else if (tab === "logs") renderLogs(p);
+    } else if (tab === "settings" && !dirty) {
+      clear(body);
+      renderSettings(p);
+    }
+    if (tab === "preview") renderPreview(p);
+    if (tab === "deployments") void renderDeployments(p);
+  }
+
+  function renderWelcome(): void {
+    body.className = "st-body";
+    const create = h("button", { class: "btn btn-primary", type: "button" }, iconSvg("plus", 14), "Add a web app");
+    create.addEventListener("click", () => openCreateDialog());
+    body.append(
+      h(
+        "div",
+        { class: "st-empty" },
+        iconSvg("studio", 34),
+        h("h3", {}, "Web Apps"),
+        h("p", {}, "Choose a project folder in Home, a shared folder or the server. RAST builds it, runs it in a container of its own and serves it at /app/<name>."),
+        create,
+      ),
+    );
+  }
+
+  function renderPreview(p: ProjectView): void {
+    const live = p.status === "running";
+    if (!live) {
+      frame = null;
+      clear(body);
+      const text: Partial<Record<ProjectView["status"], string>> = {
+        deploying: "The preview opens when the deploy is done.",
+        stopped: "Start the app to see it here.",
+        down: "The app ended by itself. Its Logs tab says why; Start runs it again.",
+      };
+      body.append(h("div", { class: "st-empty" }, h("h3", {}, STATUS_LABEL[p.status]), h("p", {}, text[p.status] ?? `Deploy to see ${p.name} here and at /app/${p.slug}.`)));
+      return;
+    }
+    if (frame) return;
+    clear(body);
+    const wrap = h("div", { class: "st-frame-wrap" });
+    const bar = h("div", { class: "st-seg", role: "group", ariaLabel: "Preview size" });
+    const size = (): void => {
+      wrap.classList.toggle("vp-tablet", viewport === "tablet");
+      wrap.classList.toggle("vp-mobile", viewport === "mobile");
+      for (const b of bar.children) b.classList.toggle("is-active", (b as HTMLElement).dataset["vp"] === viewport);
+    };
+    for (const [mode, label] of [
+      ["desktop", "Desktop"],
+      ["tablet", "Tablet"],
+      ["mobile", "Mobile"],
+    ] as Array<[ViewportMode, string]>) {
+      const b = h("button", { type: "button" }, label) as HTMLButtonElement;
+      b.dataset["vp"] = mode;
+      b.addEventListener("click", () => {
+        viewport = mode;
+        size();
+      });
+      bar.appendChild(b);
+    }
+    const reload = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "Reload the preview" }, iconSvg("refresh", 14));
+    reload.addEventListener("click", reloadPreview);
+    frame = h("iframe", { class: "st-frame", title: `${p.name} preview` }) as HTMLIFrameElement;
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads");
+    wrap.append(frame);
+    size();
+    body.append(h("div", { class: "st-preview-bar" }, bar, reload), h("div", { class: "st-stage" }, wrap));
+    reloadPreview();
+  }
+
+  function reloadPreview(): void {
+    const p = selected();
+    if (frame && p) frame.src = `${p.previewUrl}?_r=${++frameNonce}`;
+  }
+
+  async function renderDeployments(p: ProjectView): Promise<void> {
+    const key = shownKey;
+    let res: { items: Release[]; live: number | null; diskBytes: number };
+    try {
+      res = await ctx.api.get(path(p.id, "/releases"));
+    } catch (err) {
+      if (key === shownKey) body.replaceChildren(h("p", { class: "muted" }, errorMessage(err)));
+      return;
+    }
+    if (disposed || key !== shownKey) return;
+    const top = body.scrollTop;
+    const oldLog = body.querySelector<HTMLElement>(".st-logs");
+    const oldText = oldLog?.dataset["release"] === String(openLog) ? (oldLog.textContent ?? "") : "";
+    const oldTop = oldLog?.scrollTop ?? 0;
+    clear(body);
+    if (!res.items.length) {
+      body.append(h("div", { class: "st-empty" }, h("p", {}, "Every deploy is listed here, with its build log and a way back to the one before.")));
+      return;
+    }
+    const list = h("div", { class: "st-rows" });
+    for (const r of res.items) {
+      const isLive = r.number === res.live && p.deployed;
+      const state = r.state === "building" ? "Building…" : r.state === "failed" ? "Failed" : isLive ? "Live" : "Earlier";
+      const seconds = r.finishedAt ? Math.max(1, Math.round((r.finishedAt - r.createdAt) / 1000)) : 0;
+      const row = h(
+        "div",
+        { class: "st-row" },
+        h("span", { class: `st-dot is-${r.state === "building" ? "deploying" : r.state === "failed" ? "failed" : isLive ? "running" : "new"}` }),
+        h(
+          "div",
+          { class: "st-row-text" },
+          h("strong", {}, `#${r.number} · ${state}`),
+          h("span", { class: "small muted" }, [relativeTime(r.createdAt), r.createdBy, r.kind, seconds ? `${seconds} s` : ""].filter(Boolean).join(" · ")),
+          r.error ? h("span", { class: "small st-error" }, r.error) : null,
+        ),
+      );
+      if (canRollBack(r, p.deployed ? res.live : null)) {
+        const back = h("button", { class: "btn btn-sm", type: "button", title: "Make this deployment live again" }, iconSvg("restore", 13), "Roll back") as HTMLButtonElement;
+        back.disabled = p.status === "deploying";
+        back.addEventListener("click", () => act(back, () => activate(p.id, r.number)));
+        row.append(back);
+      }
+      if (r.files) {
+        const show = h("button", { class: "btn btn-ghost btn-sm", type: "button", ariaExpanded: openLog === r.number }, "Build log");
+        show.addEventListener("click", () => {
+          openLog = openLog === r.number ? null : r.number;
+          void renderDeployments(p);
+        });
+        row.append(show);
+      }
+      list.append(row);
+      if (openLog === r.number) {
+        const pre = h("pre", { class: "st-logs" }, oldText || "Reading the build log…");
+        pre.dataset["release"] = String(r.number);
+        list.append(pre);
+        pre.scrollTop = oldTop;
+        void fillBuildLog(p.id, r.number, pre, r.state === "building");
+      }
+    }
+    body.append(list, h("p", { class: "small muted" }, `The live deployment and the one before it are kept for a rollback. Together with the app's data they use ${formatBytes(res.diskBytes)}.`));
+    body.scrollTop = top;
+  }
+
+  async function fillBuildLog(id: string, release: number, pre: HTMLElement, building: boolean): Promise<void> {
+    try {
+      const res = await ctx.api.get<{ log: string }>(path(id, `/releases/${release}/log`));
+      setLog(pre, res.log.trim() || (building ? "Copying the project…" : "This deployment had nothing to build."));
+    } catch {
+      // The next round reads it again.
+    }
+  }
+
+  /** New text in a log; it follows the end unless someone scrolled up. */
+  function setLog(pre: HTMLElement, text: string): void {
+    if (!pre.isConnected || pre.textContent === text) return;
+    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = text;
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  }
+
+  function renderLogs(p: ProjectView): void {
+    body.append(h("pre", { class: "st-logs is-page" }, "Reading…"));
+    void fillAppLog(p);
+  }
+
+  async function fillAppLog(p: ProjectView): Promise<void> {
+    const pre = body.querySelector<HTMLElement>(".st-logs.is-page");
+    if (!pre) return;
+    if (p.live?.mode !== "server") {
+      setLog(pre, p.live ? "RAST serves this app's pages itself. Apps with a server of their own show what it prints here." : "What the app prints shows here once it is deployed.");
+      return;
+    }
+    try {
+      const res = await ctx.api.get<{ lines: string[] }>(path(p.id, "/logs"));
+      setLog(pre, res.lines.join("\n") || "The app has printed nothing so far.");
+    } catch {
+      // The next round reads it again.
+    }
+  }
+
+  async function renderVariables(p: ProjectView): Promise<void> {
+    const key = shownKey;
+    let env: Record<string, string>;
+    try {
+      env = (await ctx.api.get<{ env: Record<string, string> }>(path(p.id, "/env"))).env;
+    } catch (err) {
+      if (key === shownKey) body.replaceChildren(h("p", { class: "muted" }, errorMessage(err)));
+      return;
+    }
+    if (disposed || key !== shownKey) return;
+    const area = h("textarea", { class: "input st-env", spellcheck: false, rows: 12, placeholder: "DATABASE_URL=mysql://…\nAPP_KEY=…", ariaLabel: "Variables" }) as HTMLTextAreaElement;
+    area.value = formatEnv(env);
+    const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
+    save.addEventListener("click", () =>
+      act(save, async () => {
+        const read = parseEnv(area.value);
+        if (read.bad.length) throw new Error(`Write each variable as NAME=value. Check this line: ${read.bad[0]}`);
+        const res = await ctx.api.put<{ project: ProjectView }>(path(p.id, "/env"), { env: read.env });
+        dirty = false;
+        replaceProject(res.project);
+        render();
+        ctx.toast.success(p.deployed ? "Saved. Deploy again to use the new values." : "Saved.");
+      }),
+    );
+    body.replaceChildren(
+      h(
+        "div",
+        { class: "st-page" },
+        h("p", { class: "muted" }, "One NAME=value per line, as in a .env file. RAST keeps them encrypted and gives them to the build and to the app. A variable that a build puts into pages can be read by everyone who opens them."),
+        area,
+        h("p", { class: "small muted" }, "RAST sets PORT (the port to listen on), HOST and DATA_DIR (/data, the folder whose files stay between deploys)."),
+        h("div", {}, save),
+      ),
+    );
+  }
+
+  function field(label: string, input: HTMLElement, hint = ""): HTMLElement {
+    return h("label", { class: "st-field" }, h("span", {}, label), input, hint ? h("span", { class: "small muted" }, hint) : null);
+  }
+  function choice(value: string, options: Array<[string, string]>): HTMLSelectElement {
+    return h("select", { class: "input" }, ...options.map(([id, label]) => h("option", { value: id, selected: id === value }, label))) as HTMLSelectElement;
+  }
+  const text = (value: string, placeholder = ""): HTMLInputElement => h("input", { class: "input", value, placeholder, spellcheck: false }) as HTMLInputElement;
+  const VISIBILITY: Array<[string, string]> = [
+    ["public", "Everyone with the address"],
+    ["auth", "People signed in to RAST"],
+    ["private", "Only the owner"],
+  ];
+  const MODES: Array<[string, string]> = [
+    ["auto", "Find out from the folder"],
+    ["static", "Pages (HTML, or a build that makes them)"],
+    ["server", "A server of its own"],
+  ];
+
+  function renderSettings(p: ProjectView): void {
+    const found = p.detected;
+    const name = text(p.name);
+    const slug = text(p.slug);
+    const visibility = choice(p.visibility, VISIBILITY);
+    const mode = choice(p.mode, MODES);
+    const build = h("textarea", { class: "input", rows: 2, spellcheck: false, placeholder: found?.buildCommand || "Found out when it is deployed" }) as HTMLTextAreaElement;
+    build.value = p.buildCommand;
+    const command = text(p.command, found?.command || "e.g. node server.js");
+    const publicDir = text(p.publicDir, found?.publicDir || "e.g. dist");
+    const save = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "Save") as HTMLButtonElement;
+    save.addEventListener("click", () =>
+      act(save, async () => {
+        const res = await ctx.api.patch<{ project: ProjectView }>(path(p.id), {
+          name: name.value.trim(),
+          slug: slug.value.trim(),
+          visibility: visibility.value,
+          mode: mode.value,
+          buildCommand: build.value.trim(),
+          command: command.value.trim(),
+          publicDir: publicDir.value.trim(),
+        });
+        dirty = false;
+        replaceProject(res.project);
+        render();
+        ctx.toast.success("Saved.");
+      }),
+    );
+    body.append(
+      h(
+        "div",
+        { class: "st-page" },
+        h("h4", {}, "App"),
+        field("Name", name),
+        field("Address", slug, `${window.location.origin}/app/…`),
+        field("Who can open it", visibility),
+        h("h4", {}, "Build and run"),
+        h("p", { class: "muted" }, `${found ? `RAST found: ${found.kind}. ` : ""}Empty fields use what RAST finds in the folder. Changes here hold from the next deploy.`),
+        field("Type", mode),
+        field("Build command", build),
+        field("Start command", command, "The app listens on 0.0.0.0 and the port in $PORT."),
+        field("Folder with the pages", publicDir, "For apps without a server, inside the project."),
+        h("div", {}, save),
+      ),
+    );
+  }
+
+  function openCreateDialog(initialFolder = ""): void {
+    const name = text("", "My website");
+    const folder = text(initialFolder, "/projects/my-website");
+    folder.style.cssText = "flex:1;min-width:0";
+    const browse = h("button", { class: "btn", type: "button" }, "Browse…");
+    const suggestName = (): void => {
+      const last = folder.value.trim().replace(/\/+$/, "").split("/").pop() ?? "";
+      if (!name.value.trim()) name.value = last.replace(/[-_]+/g, " ").trim();
+    };
     browse.addEventListener("click", () => {
-      void pickFolder(ctx, { title: "Choose the project's folder", startPath: folderIn.value.trim() || "/" }).then((folder) => {
-        if (folder !== null) folderIn.value = folder;
+      void pickFolder(ctx, { title: "Choose the project's folder", startPath: folder.value.trim() || "/" }).then((picked) => {
+        if (picked === null) return;
+        folder.value = picked;
+        suggestName();
       });
     });
-    const slugIn = h("input", { class: "input", placeholder: "auto from name (e.g. profile-website)" }) as HTMLInputElement;
-    const modeSel = h(
-      "select",
-      { class: "input" },
-      h("option", { value: "auto" }, "Auto-detect (HTML / Vite / Node / Python / PHP / Go)"),
-      h("option", { value: "static" }, "Static Web App"),
-      h("option", { value: "server" }, "Server Process"),
-    ) as HTMLSelectElement;
-    const cmdIn = h("input", { class: "input", placeholder: "Optional custom command (use $PORT)" }) as HTMLInputElement;
-    const visSel = h(
-      "select",
-      { class: "input" },
-      h("option", { value: "public" }, "Public (/app/<slug> open to anyone)"),
-      h("option", { value: "auth" }, "RAST users only"),
-      h("option", { value: "private" }, "Owner only"),
-    ) as HTMLSelectElement;
-
+    folder.addEventListener("change", suggestName);
+    if (initialFolder) suggestName();
+    const visibility = choice("public", VISIBILITY);
+    const create = async (close: () => void, thenDeploy: boolean): Promise<void> => {
+      try {
+        const res = await ctx.api.post<{ project: ProjectView }>("/api/studio/projects", {
+          name: name.value.trim(),
+          folder: folder.value.trim(),
+          visibility: visibility.value,
+        });
+        replaceProject(res.project);
+        close();
+        select(res.project.id, thenDeploy ? "preview" : "settings");
+        if (thenDeploy) await deploy(res.project.id);
+      } catch (err) {
+        ctx.toast.error(errorMessage(err));
+      }
+    };
     modal({
       within: ctx.root,
-      title: "New Sandbox Project",
-      body: h(
-        "div",
-        { style: "display:flex;flex-direction:column;gap:10px;min-width:340px" },
-        h("div", { class: "st-field" }, h("label", {}, "Project Name"), nameIn),
-        h("div", { class: "st-field" }, h("label", {}, "Folder in RAST Files"), h("div", { class: "row" }, folderIn, browse)),
-        h("div", { class: "st-field" }, h("label", {}, "Deploy Slug (optional)"), slugIn),
-        h("div", { class: "st-field" }, h("label", {}, "Mode"), modeSel),
-        h("div", { class: "st-field" }, h("label", {}, "Start Command (optional)"), cmdIn),
-        h("div", { class: "st-field" }, h("label", {}, "Deploy Visibility"), visSel),
-      ),
+      title: "Add a web app",
+      body: h("div", { class: "st-form" }, field("Project folder", h("div", { class: "row" }, folder, browse), "In Home, a shared folder or the server."), field("Name", name), field("Who can open it", visibility)),
       actions: [
-        { label: "Cancel", variant: "ghost", onClick: () => undefined },
-        {
-          label: "Create",
-          variant: "primary",
-          onClick: async () => {
-            try {
-              const res = await ctx.api.post<{ project: ProjectView }>("/api/studio/projects", {
-                name: nameIn.value.trim(),
-                folder: folderIn.value.trim(),
-                slug: slugIn.value.trim() || undefined,
-                mode: modeSel.value,
-                command: cmdIn.value.trim() || undefined,
-                visibility: visSel.value,
-              });
-              replaceProject(res.project);
-              renderAll(true);
-              ctx.toast.success(`Created project "${res.project.name}".`);
-            } catch (err) {
-              ctx.toast.error(errorMessage(err));
-            }
-          },
-        },
+        { label: "Cancel", variant: "ghost", onClick: (close) => close() },
+        { label: "Add and set up", variant: "ghost", keepOpen: true, onClick: (close) => create(close, false) },
+        { label: "Add and deploy", variant: "primary", keepOpen: true, onClick: (close) => create(close, true) },
       ],
     });
-    window.setTimeout(() => nameIn.focus(), 30);
+    window.setTimeout(() => (initialFolder ? name : folder).focus(), 30);
   }
 
   newBtn.addEventListener("click", () => openCreateDialog());
+  for (const type of ["input", "change"]) {
+    body.addEventListener(type, () => {
+      dirty = true;
+    });
+  }
+
+  // ------------------------------------------------------------ RAST AI
 
   ctx.onRequest(async (method, rawParams) => {
     const p = (rawParams && typeof rawParams === "object" ? rawParams : {}) as Record<string, unknown>;
     if (method === "engine.commands") {
       const q = typeof p.search === "string" ? p.search.trim().toLowerCase() : "";
-      const hasSel = Boolean(selected());
+      const has = Boolean(selected());
       return {
-        commands: STUDIO_COMMANDS.filter((c) => !q || c.id.includes(q) || c.label.toLowerCase().includes(q)).map((c) => ({
+        commands: STUDIO_COMMANDS.filter((c) => !q || c.id.toLowerCase().includes(q) || c.label.toLowerCase().includes(q)).map((c) => ({
           ...c,
-          enabled: hasSel || c.id === "project.list" || c.id === "project.create",
+          enabled: has || c.id === "project.list" || c.id === "project.create",
         })),
       };
     }
-    if (method === "document.inspect") {
-      return {
-        projects: projects.map((x) => ({
-          id: x.id,
-          name: x.name,
-          slug: x.slug,
-          folder: x.folder,
-          mode: x.mode,
-          detectedKind: x.detectedKind,
-          running: x.status.running,
-          port: x.status.port,
-          deployed: x.deployed,
-          deployUrl: x.deployUrl,
-          packageId: x.packageId,
-        })),
-        selected: selected(),
-        viewport,
-        recentLogs: logLines.slice(-40),
-      };
-    }
+    if (method === "document.inspect") return { projects, selected: selected(), tab, viewport };
     if (method === "engine.execute") {
-      const command = typeof p.command === "string" ? p.command : "";
       const args = (p.params && typeof p.params === "object" ? p.params : {}) as Record<string, unknown>;
-      switch (command) {
-        case "project.list":
-          await loadProjects(false);
-          return { items: projects };
-        case "project.create": {
-          const res = await ctx.api.post<{ project: ProjectView }>("/api/studio/projects", args);
-          replaceProject(res.project);
-          renderAll(true);
-          return { project: res.project };
-        }
-        case "project.select": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("Project not found.");
-          selectedId = found.id;
-          renderAll(true);
-          return { project: found };
-        }
-        case "project.start": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("No project selected or found.");
-          return { project: await startProject(found.id) };
-        }
-        case "project.stop": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("No project selected or found.");
-          return { project: await stopProject(found.id) };
-        }
-        case "project.reload":
-          reloadPreview();
-          return { reloaded: true };
-        case "project.viewport": {
-          const vp = args.viewport;
-          if (vp !== "desktop" && vp !== "tablet" && vp !== "mobile") throw new Error("viewport must be desktop, tablet, or mobile");
-          viewport = vp;
-          applyViewport();
-          renderToolbar();
-          return { viewport };
-        }
-        case "project.logs": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("No project selected or found.");
-          const res = await ctx.api.get<{ lines: string[] }>(`/api/studio/projects/${encodeURIComponent(found.id)}/logs`);
-          return { lines: res.lines ?? [] };
-        }
-        case "project.deploy": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("No project selected or found.");
-          const proj = await deployProject(found.id, {
-            slug: typeof args.slug === "string" ? args.slug : undefined,
-            visibility: typeof args.visibility === "string" ? args.visibility : undefined,
-          });
-          return { project: proj, url: fullDeployUrl(window.location.origin, proj.deployUrl) };
-        }
-        case "project.undeploy": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("No project selected or found.");
-          return { project: await undeployProject(found.id) };
-        }
-        case "project.package": {
-          const found = findByIdOrSlug(args.idOrSlug);
-          if (!found) throw new Error("No project selected or found.");
-          return await packageProject(found.id, typeof args.version === "string" ? args.version : undefined);
-        }
-        default:
-          throw new Error(`Unknown command: ${command}`);
-      }
+      return execute(typeof p.command === "string" ? p.command : "", args);
     }
     throw new Error(`Unknown method: ${method}`);
   });
 
-  async function applyParams(raw: unknown): Promise<void> {
+  async function execute(command: string, args: Record<string, unknown>): Promise<unknown> {
+    switch (command) {
+      case "project.list":
+        await load();
+        return { items: projects };
+      case "project.create": {
+        const res = await ctx.api.post<{ project: ProjectView }>("/api/studio/projects", args);
+        replaceProject(res.project);
+        select(res.project.id);
+        return { project: res.project };
+      }
+      case "project.select": {
+        const found = need(args.idOrSlug);
+        select(found.id);
+        return { project: found };
+      }
+      case "project.deploy": {
+        let found = need(args.idOrSlug);
+        const changes = Object.fromEntries(["slug", "visibility"].filter((k) => typeof args[k] === "string").map((k) => [k, args[k]]));
+        if (Object.keys(changes).length) {
+          found = (await ctx.api.patch<{ project: ProjectView }>(path(found.id), changes)).project;
+          replaceProject(found);
+        }
+        const project = await deploy(found.id);
+        return { project, url: fullDeployUrl(window.location.origin, project.deployUrl) };
+      }
+      case "project.releases":
+        return ctx.api.get(path(need(args.idOrSlug).id, "/releases"));
+      case "project.buildLog": {
+        const found = need(args.idOrSlug);
+        const release = typeof args.release === "number" ? args.release : found.latest?.number;
+        if (!release) throw new Error("This app has no deployment yet.");
+        return ctx.api.get(path(found.id, `/releases/${release}/log`));
+      }
+      case "project.rollback":
+        if (typeof args.release !== "number") throw new Error("release must be a deployment's number");
+        return { project: await activate(need(args.idOrSlug).id, args.release) };
+      case "project.start":
+      case "project.stop":
+      case "project.undeploy":
+        return { project: await change(need(args.idOrSlug).id, command.replace("project.", "/")) };
+      case "project.logs":
+        return ctx.api.get(path(need(args.idOrSlug).id, "/logs"));
+      case "project.package":
+        return packageProject(need(args.idOrSlug).id, typeof args.version === "string" ? args.version : undefined);
+      case "project.reload":
+        reloadPreview();
+        return { reloaded: Boolean(frame) };
+      case "project.viewport": {
+        const vp = args.viewport;
+        if (vp !== "desktop" && vp !== "tablet" && vp !== "mobile") throw new Error("viewport must be desktop, tablet, or mobile");
+        viewport = vp;
+        if (tab === "preview") select(selected()?.id ?? null);
+        return { viewport };
+      }
+      default:
+        throw new Error(`Unknown command: ${command}`);
+    }
+  }
+
+  // ------------------------------------------------------------ live
+
+  async function load(quiet = false): Promise<void> {
+    try {
+      const res = await ctx.api.get<{ items: ProjectView[] }>("/api/studio/projects");
+      projects = res.items ?? [];
+      loaded = true;
+      render();
+    } catch (err) {
+      if (!quiet) ctx.toast.error(errorMessage(err));
+    }
+  }
+
+  function applyParams(raw: unknown): void {
     if (!raw || typeof raw !== "object") return;
     const params = raw as Record<string, unknown>;
     if (typeof params.project === "string") {
       const found = findByIdOrSlug(params.project);
-      if (found) {
-        selectedId = found.id;
-        renderAll(true);
-      }
+      if (found) select(found.id);
     } else if (typeof params.path === "string" && params.path.startsWith("/")) {
       const found = projects.find((p) => p.folder === params.path);
-      if (found) {
-        selectedId = found.id;
-        renderAll(true);
-      } else {
-        openCreateDialog(params.path);
-      }
+      if (found) select(found.id);
+      else openCreateDialog(params.path);
     }
   }
+  ctx.onReopen(applyParams);
+  ctx.onPlace(applyParams);
 
-  ctx.onReopen((p) => void applyParams(p));
-  ctx.onPlace((p) => void applyParams(p));
-
-  // Live: projects changed in another window or by an administrator, a
-  // project starting, stopping or ending by itself, and new console output.
-  const bottomEdited = (): void => {
-    if (bottomTab === "settings") settingsDirty = true;
-  };
-  bottom.addEventListener("input", bottomEdited);
-  bottom.addEventListener("change", bottomEdited);
   const realtime = getRealtime(ctx.events);
-  let reloadFrameNext = false;
-  const refreshProjects = debounceTask(() => {
-    const reloadFrame = reloadFrameNext;
-    reloadFrameNext = false;
-    void loadProjects(reloadFrame, true);
+  let reloadNext = false;
+  const refresh = debounceTask(() => {
+    const reload = reloadNext;
+    reloadNext = false;
+    void load(true).then(() => reload && reloadPreview());
   }, 250);
-  const refreshLogs = debounceTask(() => void fetchLogs(), 100);
   const stops = [
     realtime.on<{ projectId?: string; reason?: string }>("studio.changed", (data) => {
-      // The open project was started again elsewhere: its preview reloads.
-      // (This window's own Start reloaded it a moment ago.)
-      if (data?.projectId && data.projectId === selected()?.id && data.reason === "started" && Date.now() - frameReloadedAt > 2000) reloadFrameNext = true;
-      refreshProjects.run();
+      if (data?.projectId === selected()?.id && (data?.reason === "deployed" || data?.reason === "started")) reloadNext = true;
+      refresh.run();
     }),
-    realtime.on<{ projectId?: string }>("studio.logs", (data) => {
-      if (data?.projectId === selected()?.id) refreshLogs.run();
+    // A container that ended or came back by itself.
+    realtime.on<{ source?: string }>("docker.inventory", (data) => {
+      if (data?.source === "docker") refresh.run();
     }),
-    realtime.onResync(() => refreshProjects.run()),
+    realtime.onResync(() => refresh.run()),
   ];
+  const logTimer = window.setInterval(() => {
+    const p = selected();
+    if (!p || document.hidden) return;
+    if (tab === "logs") void fillAppLog(p);
+    if (tab === "deployments" && p.status === "deploying" && openLog !== null) {
+      const pre = body.querySelector<HTMLElement>(".st-logs");
+      if (pre) void fillBuildLog(p.id, openLog, pre, true);
+    }
+  }, LOG_EVERY);
 
   ctx.onDispose(() => {
-    refreshProjects.cancel();
-    refreshLogs.cancel();
+    disposed = true;
+    window.clearInterval(logTimer);
+    refresh.cancel();
     for (const stop of stops) stop();
   });
 
-  void loadProjects(true).then(() => applyParams(ctx.params));
+  void load().then(() => applyParams(ctx.params));
 
   return { destroy() {} };
 }
 
 export const studioApp: AppDefinition = {
   id: "studio",
-  name: "Sandbox Studio",
+  name: "Web Apps",
   icon: "studio",
-  description: "Run, preview and deploy web or desktop apps to /app/<name>, or package them as RAST apps.",
+  description: "Deploy websites and web apps from a folder to /app/<name>, or package them as RAST apps.",
   singleton: true,
   adminOnly: true,
-  defaultSize: { w: 1180, h: 760 },
+  defaultSize: { w: 1080, h: 720 },
   minSize: { w: 560, h: 380 },
   mount: mountStudio,
 };

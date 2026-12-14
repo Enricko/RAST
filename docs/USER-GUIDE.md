@@ -14,7 +14,7 @@ settings that are yours. Server owners set RAST up with
 - [WordCraft and PdfCraft](#wordcraft-and-pdfcraft)
 - [Terminal](#terminal)
 - [Resource Monitor, Docker, Backup Center and Activity Logs](#resource-monitor-docker-backup-center-and-activity-logs)
-- [Sandbox Studio](#sandbox-studio)
+- [Web Apps](#web-apps)
 - [Control Panel](#control-panel)
 
 ## Getting started
@@ -295,11 +295,48 @@ See [Terminal](TERMINAL.md) for the details.
 Docker and Backup Center are optional; App Center installs and removes
 them.
 
-## Sandbox Studio
+## Web Apps
 
-For administrators: start a web project, run it, preview it as desktop,
-tablet or phone, publish it at `/app/<name>`, and package it as an app for
-App Center.
+For administrators: put a website or web app online from a folder.
+
+1. **New**, then choose the project's folder: in Home, in a shared folder, or
+   anywhere on the server (with Server folders).
+2. **Add and deploy**. RAST copies the folder, builds it and, once the app
+   answers, serves it at `/app/<name>`.
+3. After changing the project, **Deploy again**. The live app goes on until
+   the new one works; when a build or a start fails, it simply stays.
+
+RAST finds out how to build and start these by itself:
+
+| Project | What RAST does |
+| --- | --- |
+| HTML pages | serves them as they are |
+| Node.js (`package.json`) | installs with npm, pnpm or yarn, runs `build`, then `npm start`, or serves the pages the build made (`dist`, `build`, `out`) |
+| PHP (`index.php`, `composer.json`) | `composer install`, then PHP's own server, on `public/` when there is one |
+| Python (`requirements.txt`, `app.py`, `manage.py`) | a virtual environment, then FastAPI, Flask, Django or the file itself |
+| Go (`go.mod`) | `go build`, then the program |
+
+**Settings** has your own build and start command for everything else. An app
+with a server listens on `0.0.0.0` and the port in `$PORT`. Languages come
+from App Center (Node.js, PHP, Python, Go), and apps with a build or a server
+need Docker; plain pages need neither.
+
+- **Deployments**: every deploy with its build log. The live one and the one
+  before it are kept, and **Roll back** switches in seconds.
+- **Variables**: `NAME=value` lines as in a `.env` file, kept encrypted and
+  given to the build and the app. Deploy again after a change.
+- **Logs**: what the app prints.
+- **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
+  else in the app's folder is new with each one. **Delete** removes them too.
+
+Each app runs in a container of its own as RAST's service account, without
+access to other apps or the server's files, within the memory and cores of
+Control Panel → Settings → App resources. It goes on when RAST restarts and
+comes back when the server does.
+
+Apps at `/app/<name>` share RAST's address, so RAST keeps cookies between
+them and the browser out; an app with a sign-in of its own needs an address
+of its own. Only deploy projects you trust.
 
 ## Control Panel
 
