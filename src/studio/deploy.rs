@@ -266,14 +266,27 @@ pub async fn release(pool: &SqlitePool, id: &str, number: u32) -> AppResult<Opti
 }
 
 pub fn env_of(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap<String, String>> {
-    if project.env.is_empty() {
-        return Ok(BTreeMap::new());
+    let mut env: BTreeMap<String, String> = if project.env.is_empty() {
+        BTreeMap::new()
+    } else {
+        let text = state
+            .secrets
+            .decrypt_string(&project.env)
+            .map_err(|_| AppError::internal("cannot read the app's variables"))?;
+        serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))?
+    };
+    // Its database, once made; its own Variables go first.
+    if super::mysql::in_use(project) {
+        let password = state
+            .secrets
+            .decrypt_string(&project.mysql_password)
+            .map_err(|_| AppError::internal("cannot read the database's password"))?;
+        let user = super::mysql::user_name(&project.id);
+        for (name, value) in super::mysql::env(&project.mysql_database, &user, &password) {
+            env.entry(name).or_insert(value);
+        }
     }
-    let text = state
-        .secrets
-        .decrypt_string(&project.env)
-        .map_err(|_| AppError::internal("cannot read the app's variables"))?;
-    serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))
+    Ok(env)
 }
 
 /// A release's build output so far. The folder is named by what the database
@@ -448,6 +461,7 @@ fn stage_name(stage: &str) -> &'static str {
         "test" => "the tests",
         "start" | "check" => "the check that the app answers",
         "before" => "the command before it goes live",
+        "database" => "making the database",
         "promote" => "the promotion",
         "watch" => "the first minutes live",
         _ => "the deploy",
@@ -547,6 +561,17 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             "a command before it goes live needs an app with a server; this one is pages".into(),
         );
     }
+    let prepared;
+    let project = if project.mysql {
+        if !plan.is_server() {
+            return Err("a MySQL database needs an app with a server; this one is pages".into());
+        }
+        set_stage(state, &project.id, number, "database").await;
+        prepared = super::mysql::prepare(state, project).await?;
+        &prepared
+    } else {
+        project
+    };
     let env = env_of(state, project).map_err(text)?;
     let limits = crate::resources::for_role(&state.db, crate::auth::Role::Admin).await;
     save_plan(state, project, number, &plan)
@@ -668,6 +693,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             env,
             limits,
             image: plan.image.clone(),
+            mysql: super::mysql::in_use(project),
         };
         set_stage(state, &project.id, number, "start").await;
         start_and_check(state, &project.id, number, &request, &health).await?;
@@ -772,6 +798,7 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             env: env_of(state, project)?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: staged.image.clone(),
+            mysql: super::mysql::in_use(project),
         };
         if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
             let request = Request::Stop {
@@ -1437,6 +1464,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             env: env_of(state, project)?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: release.image.clone(),
+            mysql: super::mysql::in_use(project),
         };
         if let Err(why) =
             start_and_check(state, &project.id, number, &request, &project.health_path).await
@@ -1488,6 +1516,7 @@ pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()>
         tracing::warn!(project = %project.id, %error, "cannot remove a deleted web app's files");
     }
     drop_images(state, &project.id, None).await;
+    super::mysql::close_socket(state, &project.id);
     changed(state, project, "deleted");
     Ok(())
 }

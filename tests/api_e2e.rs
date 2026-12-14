@@ -5989,6 +5989,72 @@ async fn a_web_apps_dockerfile_is_built_unless_rast_toml_says_no() {
 }
 
 #[tokio::test]
+async fn a_web_apps_mysql_database_needs_mysql_and_a_server() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/stored");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>stored</p>").unwrap();
+    let call = |method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let (server, admin) = (&server, &admin);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, admin.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Stored", "folder": "/stored", "mode": "static"})),
+    )
+    .await;
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let base = format!("/api/studio/projects/{id}");
+    assert_eq!(body["project"]["mysql"], false);
+    assert!(body["project"]["mysqlUser"].is_null());
+    let (status, body) = call("PATCH", base.clone(), Some(json!({"mysql": true}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["mysql"], true);
+    let user = body["project"]["mysqlUser"].as_str().unwrap_or_default();
+    assert!(user.starts_with("web_") && user.len() <= 32, "{body}");
+    assert_eq!(body["project"]["mysqlDatabase"], "", "{body}");
+
+    // Pages have nothing to use it with.
+    let (_, body) = call("POST", format!("{base}/deploy"), None).await;
+    let error = body["project"]["latest"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(error.contains("needs an app with a server"), "{body}");
+
+    // A server needs MySQL from App Center, which is not installed here.
+    let (status, body) = call(
+        "PATCH",
+        base.clone(),
+        Some(json!({"mode": "server", "command": "node server.js"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call("POST", format!("{base}/deploy"), None).await;
+    let latest = &body["project"]["latest"];
+    assert_eq!(latest["state"], "failed", "{body}");
+    assert_eq!(latest["stage"], "database", "{body}");
+    let error = latest["error"].as_str().unwrap_or_default();
+    assert!(error.contains("install MySQL in App Center"), "{body}");
+    // Nothing was made, so the app is given no database's names.
+    let names = body["project"]["envNames"].as_array().unwrap();
+    assert!(names.is_empty(), "{body}");
+
+    let (status, body) = call("PATCH", base.clone(), Some(json!({"mysql": false}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["mysql"], false);
+}
+
+#[tokio::test]
 async fn a_web_app_from_git_gets_a_deploy_key_and_its_settings() {
     let server = TestServer::start().await;
     server

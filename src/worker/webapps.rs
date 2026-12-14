@@ -38,6 +38,7 @@ use crate::{
             app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
             APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
         },
+        mysql,
         plan::{DOCKERFILE, LANGUAGE_IMAGES},
     },
     terminal::helper::Refusal,
@@ -147,6 +148,17 @@ fn folders(data_dir: &Path, app: &str, release: u32) -> Result<Folders, Refusal>
     Ok(Folders { uid, gid, ..found })
 }
 
+/// The app's database socket folder: RAST's own, next to its releases.
+fn database_dir(data_dir: &Path, app: &str, folders: &Folders) -> Result<PathBuf, Refusal> {
+    let dir = mysql::socket_dir(data_dir, app);
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|_| unavailable("the app's database is not ready; deploy again"))?;
+    if !meta.file_type().is_dir() || (meta.uid(), meta.gid()) != (folders.uid, folders.gid) {
+        return Err(unavailable("the app's database folder cannot be used"));
+    }
+    Ok(dir)
+}
+
 fn container(app: &str, release: u32) -> String {
     format!("rast-web-{app}-{release}")
 }
@@ -224,6 +236,8 @@ struct Spec<'a> {
     build: bool,
     /// A build that runs the tests: its output goes after the build's.
     tests: bool,
+    /// The app's database socket folder, for [`mysql::SOCKET_DIR`].
+    mysql: Option<&'a Path>,
 }
 
 /// How Git reaches a repository over SSH: with the deploy key when there is
@@ -360,6 +374,9 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
         mounts.push(mount(&folders.release, Path::new("/release"), false));
     } else {
         mounts.push(mount(&folders.data, Path::new(DATA_MOUNT), false));
+        if let Some(dir) = spec.mysql {
+            mounts.push(mount(dir, Path::new(mysql::SOCKET_DIR), true));
+        }
     }
     // Another image keeps its own PATH, where its tools are.
     if spec.flavor == Flavor::Shell {
@@ -682,7 +699,7 @@ impl WebApps {
         command: &str,
         env: &BTreeMap<String, String>,
         limits: Limits,
-        (build, tests): (bool, bool),
+        (build, tests, database): (bool, bool, bool),
     ) -> Result<(bool, String), Refusal> {
         // Only an image of its own may run without a command: its own.
         let own_command = image == DOCKERFILE && !build;
@@ -694,6 +711,10 @@ impl WebApps {
         }
         check_env(env).map_err(|why| Refusal::new("invalid", why))?;
         let folders = folders(&self.data_dir, app, release)?;
+        let socket_dir = match database && !build {
+            true => Some(database_dir(&self.data_dir, app, &folders)?),
+            false => None,
+        };
         let (image, flavor) = self.flavor(app, release, image).await?;
         self.network().await?;
         let name = match build {
@@ -718,6 +739,7 @@ impl WebApps {
             command,
             build,
             tests,
+            mysql: socket_dir.as_deref(),
         });
         let mut docker = docker_command(&self.options);
         docker
@@ -965,7 +987,7 @@ impl WebApps {
                         &command,
                         &env,
                         limits,
-                        (true, tests),
+                        (true, tests, false),
                     )
                     .await?;
                 Ok(json!({"success": ok, "error": error}))
@@ -977,6 +999,7 @@ impl WebApps {
                 env,
                 limits,
                 image,
+                mysql,
             } => {
                 let (ok, error) = self
                     .start_container(
@@ -984,7 +1007,7 @@ impl WebApps {
                         &command,
                         &env,
                         limits,
-                        (false, false),
+                        (false, false, mysql),
                     )
                     .await?;
                 if !ok {
@@ -1232,6 +1255,7 @@ mod tests {
                 command: "npm start",
                 build,
                 tests,
+                mysql: None,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1252,6 +1276,32 @@ mod tests {
             assert!(live.contains(part), "{part}: {live}");
         }
         assert!(!live.contains("docker.sock") && !live.contains("target=/release"));
+        assert!(!live.contains("/run/mysqld"));
+        let socket_dir = base.join("mysql");
+        let with_database = run_args(Spec {
+            name: "rast-web-x-2",
+            data_dir: Path::new("/d"),
+            app: APP,
+            release: 2,
+            folders: &found,
+            runtimes: None,
+            env: vec![],
+            limits: Limits::NONE,
+            image: "rast-shell:1",
+            flavor: Flavor::Shell,
+            command: "npm start",
+            build: false,
+            tests: false,
+            mysql: Some(&socket_dir),
+        })
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+        assert!(
+            with_database.contains("source=/d/webapps/x/mysql,target=/run/mysqld,readonly"),
+            "{with_database}"
+        );
         assert!(live.ends_with("/bin/bash -c npm start"));
         // A build reaches neither the app's data nor a port.
         let build = run(true, false);
@@ -1289,6 +1339,7 @@ mod tests {
                 command,
                 build,
                 tests,
+                mysql: None,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())

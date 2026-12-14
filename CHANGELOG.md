@@ -38,6 +38,11 @@ this file by `scripts/changelog-section.sh`.
   runs at Promote. A base domain (Web Apps → Domains) gives every app
   `<name>.<base>` and `<name>--staging.<base>` with one wildcard DNS record;
   Caddy's on-demand certificates ask RAST about these names too.
+- **A MySQL database for a web app**: Settings → A MySQL database makes one
+  on the owner's MySQL server from App Center at the next deploy, with a user
+  that may use only it, and gives the app `DB_*` and `DATABASE_URL`. The app
+  reaches it through a socket of its own, so it never sees the owner's home
+  folder or root's password; phpMyAdmin shows it.
 - **Any language in a web app**: a project with a `Dockerfile` is built into
   its own image and run from it, on the port it exposes, as RAST's service
   account and without capabilities. Ruby (Rails, Rack), Java (Maven, Gradle),

@@ -154,6 +154,7 @@ struct UpdateInput {
     poll_minutes: Option<i64>,
     watch_folder: Option<bool>,
     promote: Option<String>,
+    mysql: Option<bool>,
     visibility: Option<String>,
 }
 
@@ -250,13 +251,19 @@ async fn update(
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
+    // The database is made at the next deploy; off, the app no longer gets
+    // it, and it stays on the owner's server.
+    let mysql_off = input.mysql == Some(false) && project.mysql;
+    if let Some(mysql) = input.mysql {
+        project.mysql = mysql;
+    }
     project.updated_at = now_ms();
     sqlx::query(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
              git_url = ?, git_branch = ?, poll_minutes = ?, watch_folder = ?, promote = ?,
-             visibility = ?, updated_at = ?
+             mysql = ?, visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -274,12 +281,16 @@ async fn update(
     .bind(project.poll_minutes)
     .bind(project.watch_folder)
     .bind(&project.promote)
+    .bind(project.mysql)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
     .execute(&state.db)
     .await?;
 
+    if mysql_off {
+        studio::mysql::close_socket(&state, &project.id);
+    }
     studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))

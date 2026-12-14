@@ -1,7 +1,7 @@
 export type AppStatus = "new" | "deploying" | "running" | "stopped" | "down" | "failed";
 
 /** Where a deploy is, or where it stopped; empty for older deployments. */
-export type Stage = "" | "copy" | "build" | "test" | "start" | "check" | "staged" | "promote" | "before" | "watch" | "live";
+export type Stage = "" | "copy" | "database" | "build" | "test" | "start" | "check" | "staged" | "promote" | "before" | "watch" | "live";
 
 export interface Release {
   number: number;
@@ -87,6 +87,12 @@ export interface ProjectView {
   stagingUrl: string | null;
   /** The app's name under the base domain. */
   baseUrl: string | null;
+  /** It has a MySQL database on its owner's MySQL server. */
+  mysql: boolean;
+  /** Its name, once the first deploy made it. */
+  mysqlDatabase: string;
+  /** The app's MySQL user, when it has a database. */
+  mysqlUser: string | null;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -160,6 +166,7 @@ export const STATUS_LABEL: Record<AppStatus, string> = {
 const AT: Record<Stage, string> = {
   "": "",
   copy: "copying the project",
+  database: "making the database",
   build: "the build",
   test: "the tests",
   start: "the start",
@@ -174,6 +181,7 @@ const AT: Record<Stage, string> = {
 const NOW: Record<Stage, string> = {
   "": "Building…",
   copy: "Copying…",
+  database: "Making the database…",
   build: "Building…",
   test: "Running the tests…",
   start: "Starting…",

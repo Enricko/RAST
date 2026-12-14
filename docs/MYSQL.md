@@ -36,6 +36,12 @@ limits of Control Panel → **App resources** hold for them.
   in `~/.local/share/rast-mysql/client.cnf` (readable by the account only).
   Programs in Terminal and VS Code connect with that socket and file.
 
+- **Web apps** (Web Apps → Settings → A MySQL database) get a database and a
+  user of their own on their owner's server, made by RAST as `root` at a
+  deploy. The app connects through a socket RAST opens for it and passes on
+  to this one; it sees neither the home folder nor `client.cnf`. A deploy
+  switches the owner's MySQL on. See the User Guide's Web Apps section.
+
 ## phpMyAdmin
 
 - RAST serves it at `/phpmyadmin/` on its own address, behind RAST's sign-in,
