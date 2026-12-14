@@ -538,7 +538,9 @@ pub(crate) async fn run_unit(
             return Ok(());
         }
         if !last.is_empty() {
-            ctx.progress(0, 0, &last).await;
+            // RAST's own scripts sign their lines in the journal.
+            ctx.progress(0, 0, last.strip_prefix("RAST: ").unwrap_or(&last))
+                .await;
         }
         if tokio::time::Instant::now() > deadline {
             return Err(AppError::unavailable(format!(

@@ -19,6 +19,10 @@ use crate::{
     access,
     auth::AuthUser,
     error::{AppError, AppResult},
+    packages::{
+        host_update::{self, Action},
+        service::PackageView,
+    },
     state::AppState,
 };
 
@@ -69,6 +73,8 @@ pub fn routes() -> Router<AppState> {
             "/api/packages/components/{id}/install",
             post(install_component),
         )
+        .route("/api/packages/services/{id}/install", post(install_service))
+        .route("/api/packages/services/{id}/update", post(update_service))
         .route("/api/packages/apps/{id}", delete(uninstall_app))
         .route("/api/packages/{id}", get(package).delete(uninstall))
         .route("/api/packages/{id}/install", post(install))
@@ -80,11 +86,23 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
+/// How an install or update of the server's own service went may name its
+/// databases, settings and files: administrators read that, and they are the
+/// ones who can act on it.
+fn for_reader(user: &AuthUser, view: &mut PackageView) {
+    if !user.is_admin() {
+        view.host_result = None;
+    }
+}
+
 /// GET /api/packages
 pub async fn overview(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
     access::app_surface(&state.db, &state, &user, "packages").await?;
     let manage = can_manage(&state, &user).await?;
-    let overview = state.packages.overview(manage).await?;
+    let mut overview = state.packages.overview(manage).await?;
+    for view in &mut overview.packages {
+        for_reader(&user, view);
+    }
     let mut body = serde_json::to_value(overview).map_err(|e| AppError::internal(e.to_string()))?;
     body["apps"] = json!(apps_state(&state).await);
     let mut components = vec![crate::packages::docker_engine::view(&state, &user).await];
@@ -106,6 +124,37 @@ pub async fn install_component(
     } else {
         crate::packages::components::install(&state, &user, &id).await?
     };
+    Ok(Json(json!({ "jobId": job_id })))
+}
+
+/// POST /api/packages/services/{id}/install — put the service an app is for
+/// (the `mysql` package's) on the whole server with apt (administrators; see
+/// [`crate::packages::host_update`]) → `{jobId}`.
+pub async fn install_service(
+    State(state): State<AppState>,
+    PackageManager(user): PackageManager,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    host_copy(&state, &user, &id, Action::Install).await
+}
+
+/// POST /api/packages/services/{id}/update — save every database of the
+/// server's own MySQL, then update it with apt (administrators) → `{jobId}`.
+pub async fn update_service(
+    State(state): State<AppState>,
+    PackageManager(user): PackageManager,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    host_copy(&state, &user, &id, Action::Update).await
+}
+
+async fn host_copy(
+    state: &AppState,
+    user: &AuthUser,
+    id: &str,
+    action: Action,
+) -> AppResult<Json<Value>> {
+    let job_id = host_update::start(state, user, id, action).await?;
     Ok(Json(json!({ "jobId": job_id })))
 }
 
@@ -263,17 +312,20 @@ pub async fn package(
 ) -> AppResult<Json<Value>> {
     access::app_surface(&state.db, &state, &user, "packages").await?;
     let manage = can_manage(&state, &user).await?;
-    let (view, jobs) = state.packages.package(&id, manage).await?;
+    let (mut view, jobs) = state.packages.package(&id, manage).await?;
+    for_reader(&user, &mut view);
     Ok(Json(
         json!({ "package": view, "jobs": jobs, "host": state.packages.host }),
     ))
 }
 
-/// POST /api/packages/check — fetch and verify the catalog now.
+/// POST /api/packages/check — fetch and verify the catalog now, and let apt
+/// look for a new version of the server's own services.
 pub async fn check(
     State(state): State<AppState>,
     PackageManager(user): PackageManager,
 ) -> AppResult<Json<Value>> {
+    host_update::refresh_sources(&state, &user);
     let status = state.packages.check_now(Some(&user)).await?;
     Ok(Json(json!({ "catalog": status })))
 }

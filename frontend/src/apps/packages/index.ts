@@ -21,10 +21,13 @@ import { openGithubImport } from "./github";
 import {
   appTileLine,
   groupByChannel,
+  hostComing,
+  hostInstallText,
   hostServiceDetails,
   hostServiceName,
-  hostServiceNote,
   hostServiceText,
+  hostUpdate,
+  hostUpdateText,
   isAppPackage,
   jobActionLabel,
   jobCancellable,
@@ -39,11 +42,11 @@ import {
   statusLine,
   suggestedVersion,
   systemSourceLabel,
-  systemVersionLabel,
   systemWideText,
   tileState,
   updateSummary,
   versionOptionLabel,
+  worksWithNote,
   type TileState,
 } from "./format";
 import {
@@ -77,7 +80,6 @@ import type {
   ConsumerView,
   DockerSetup,
   ExecutablePath,
-  HostService,
   InstalledView,
   JobEvent,
   JobHistory,
@@ -99,6 +101,8 @@ interface LiveJob {
   progress: number;
   total: number;
   message: string;
+  /** It installs or updates the server's own copy with apt, which is not stopped halfway. */
+  host?: boolean;
 }
 
 /** How many cards a Home shelf shows before "See all". */
@@ -274,6 +278,9 @@ class PackageCenterApp {
     withPackage("package-system", (p) => {
       if (p.system) void this.useSystem(p);
     });
+    withPackage("host-copy", (p) => {
+      if (hostUpdate(p) || p.hostOffer) void this.changeHostCopy(p);
+    });
     withPackage("package-remove", (p, wanted) => {
       const installed = p.installed.find((v) => v.version === wanted.version);
       if (installed) void this.remove(p, installed);
@@ -444,14 +451,10 @@ class PackageCenterApp {
   private onJob(kind: string, data: JobEvent | null): void {
     if (this.disposed || !data?.id || !String(data.kind ?? "").startsWith("package")) return;
     const id = data.id;
+    const host = this.jobs.get(id)?.host ?? Boolean(this.overview?.packages.some((p) => p.hostJob === id));
     if (kind === "job.done" || kind === "job.failed" || kind === "job.cancelled") {
+      // How it went comes as a notification from the server (see `notify_job_outcome`).
       const known = this.jobs.get(id);
-      const component = (known?.packageId ?? this.packageForJob(id) ?? "").startsWith("component:")
-        ? this.overview?.components?.find((c) => `component:${c.id}` === (known?.packageId ?? this.packageForJob(id)))
-        : undefined;
-      const said = typeof data.result?.message === "string" ? data.result.message : "";
-      if (component && kind === "job.done") this.ctx.toast.success(said || `${component.name} is installed.`);
-      if (component && kind === "job.failed") this.ctx.toast.error(data.error || `${component.name} was not installed.`);
       // installVersion reports its own jobs; this covers jobs started elsewhere.
       if (!this.busy.has(id) && this.cancelling.delete(id)) this.reportCancel(kind, known?.packageId ?? this.packageForJob(id));
       this.jobs.delete(id);
@@ -470,13 +473,14 @@ class PackageCenterApp {
       progress: typeof data.progress === "number" ? data.progress : known?.progress ?? 0,
       total: typeof data.total === "number" ? data.total : known?.total ?? 0,
       message: typeof data.message === "string" && data.message ? data.message : known?.message ?? "Working…",
+      host,
     });
     this.paintProgress(packageId);
   }
 
   private packageForJob(jobId: string): string | null {
     for (const p of this.overview?.packages ?? []) {
-      if (p.activeJob?.jobId === jobId) return p.id;
+      if (p.activeJob?.jobId === jobId || p.hostJob === jobId) return p.id;
     }
     for (const c of this.overview?.components ?? []) {
       if (c.jobId === jobId) return `component:${c.id}`;
@@ -490,6 +494,7 @@ class PackageCenterApp {
     if (active && (active.status === "running" || active.status === "pending" || active.status === "queued")) {
       return { jobId: active.jobId, packageId: p.id, progress: active.progress, total: active.total, message: active.message || jobActionLabel(active) };
     }
+    if (p.hostJob) return { jobId: p.hostJob, packageId: p.id, progress: 0, total: 0, message: "Working with apt…", host: true };
     return null;
   }
 
@@ -578,7 +583,9 @@ class PackageCenterApp {
       // components (Docker Engine, LibreOffice) report theirs as jobId: without
       // them, every refresh dropped a running component install's progress.
       const active = new Set(
-        [...this.overview.packages.map((p) => p.activeJob?.jobId), ...(this.overview.components ?? []).map((c) => c.jobId)].filter(Boolean) as string[],
+        [...this.overview.packages.flatMap((p) => [p.activeJob?.jobId, p.hostJob]), ...(this.overview.components ?? []).map((c) => c.jobId)].filter(
+          Boolean,
+        ) as string[],
       );
       for (const id of [...this.jobs.keys()]) {
         if (!active.has(id) && !this.busy.has(id)) this.jobs.delete(id);
@@ -892,7 +899,7 @@ class PackageCenterApp {
             "div",
             { class: "ac-shelf-head" },
             h("h3", { class: "ac-shelf-title" }, "The server's own services"),
-            h("span", { class: "ac-shelf-note" }, "Set up outside App Center, for the whole server"),
+            h("span", { class: "ac-shelf-note" }, "One for the whole server, from its own package sources"),
           ),
           h("div", { class: "ac-list" }, ...s.hostServices.map((p) => this.hostServiceRow(p))),
         ),
@@ -1061,21 +1068,28 @@ class PackageCenterApp {
     );
   }
 
-  private async updateAll(ready: PackageView[]): Promise<void> {
-    const ok = await confirmDialog({
-      title: ready.length === 1 ? `Update ${ready[0]!.name}?` : `Update ${ready.length} packages?`,
-      message: `${ready.map((p) => `${p.name} ${p.updates[0]!.from} → ${p.updates[0]!.to}`).join(", ")}. Each one is verified before it replaces the installed version.`,
-      confirmLabel: ready.length === 1 ? "Update" : "Update all",
-      within: this.ctx.root,
-    });
-    if (!ok) return;
-    // Each package has its own lock on the server, so they install side by side.
-    await Promise.all(
-      ready.filter((p) => !this.liveJobFor(p)).map((p) => {
-        const u = p.updates[0]!;
-        return this.installVersion(p, u.to, "update", u.replacesDefault);
-      }),
-    );
+  private async updateAll(all: PackageView[]): Promise<void> {
+    const ready = all.filter((p) => p.updates.length > 0);
+    let installs: Promise<unknown> = Promise.resolve();
+    if (ready.length > 0) {
+      const ok = await confirmDialog({
+        title: ready.length === 1 ? `Update ${ready[0]!.name}?` : `Update ${ready.length} packages?`,
+        message: `${ready.map((p) => `${p.name} ${p.updates[0]!.from} → ${p.updates[0]!.to}`).join(", ")}. Each one is verified before it replaces the installed version.`,
+        confirmLabel: ready.length === 1 ? "Update" : "Update all",
+        within: this.ctx.root,
+      });
+      if (!ok) return;
+      // Each package has its own lock on the server, so they install side by side.
+      installs = Promise.all(
+        ready.filter((p) => !this.liveJobFor(p)).map((p) => {
+          const u = p.updates[0]!;
+          return this.installVersion(p, u.to, "update", u.replacesDefault);
+        }),
+      );
+    }
+    // The server's own database is away for a while: it asks by itself.
+    for (const p of all) if (hostUpdate(p) && !this.disposed) await this.changeHostCopy(p);
+    await installs;
   }
 
   // ------------------------------------------------------------------ cards
@@ -1132,8 +1146,6 @@ class PackageCenterApp {
 
   private packageCard(p: PackageView): HTMLElement {
     const state = tileState(p);
-    // The server's own MySQL shows before the version Install would add.
-    const own = state.action === "install" ? p.hostService : null;
     return this.cardShell({
       dataset: { packageId: p.id },
       icon: this.iconEl(p, "tile"),
@@ -1141,15 +1153,9 @@ class PackageCenterApp {
       publisher: publisherText(p),
       verified: p.official,
       description: shortDescription(p.description),
-      meta: own
-        ? systemVersionLabel(own)
-        : state.action === "update"
-          ? `Update ${state.subtitle}`
-          : state.action === "install"
-            ? `Version ${state.subtitle}`
-            : state.subtitle,
-      metaTitle: own ? `${capitalize(hostServiceText(own))} (${hostServiceDetails(own)})` : tileTitle(p, state),
-      metaKind: own?.running ? "installed" : state.action,
+      meta: state.action === "update" ? `Update ${state.subtitle}` : state.action === "install" ? `Version ${state.subtitle}` : state.subtitle,
+      metaTitle: tileTitle(p, state),
+      metaKind: state.action,
       action: this.tileAction(p, state),
       progress: this.progressEl(p),
       open: () => this.openDetail(p.id),
@@ -1282,15 +1288,16 @@ class PackageCenterApp {
   /** The server's own copy of a service: its page explains both. */
   private hostServiceRow(p: PackageView): HTMLElement {
     const s = p.hostService!;
+    const update = hostUpdate(p);
     return this.rowShell({
       dataset: { hostService: p.id },
       icon: this.iconEl(p, "tile"),
       name: s.name,
       sub: hostServiceDetails(s),
-      meta: s.version ?? "Unknown version",
+      meta: update ? `${update.from} → ${update.to}` : s.version ?? "Unknown version",
       metaTitle: s.path,
-      action: h("span", { class: "pkg-pill is-static" }, s.running ? "Running" : "Stopped"),
-      progress: null,
+      action: update ? this.tileAction(p, tileState(p)) : h("span", { class: "pkg-pill is-static" }, s.running ? "Running" : "Stopped"),
+      progress: this.progressEl(p),
       open: () => this.openDetail(p.id),
     });
   }
@@ -1632,7 +1639,7 @@ class PackageCenterApp {
     if ((state.action === "update" || state.action === "install") && version && !this.readOnly) {
       const update = state.action === "update";
       el = this.pill(update ? "Update" : "Install", update ? "is-strong" : "is-accent", `${update ? "Update" : "Install"} ${p.name} ${version}`, () =>
-        this.installVersion(p, version, update ? "update" : "install", state.makeDefault ?? true),
+        state.server ? this.changeHostCopy(p) : this.installVersion(p, version, update ? "update" : "install", state.makeDefault ?? true),
       );
     } else if (state.action === "installed" && p.appId && p.appId !== "packages" && this.canOpen(p.appId)) {
       const appId = p.appId;
@@ -1815,9 +1822,10 @@ class PackageCenterApp {
       this.hero(p),
       p.appId && p.installed.length > 0 ? this.serverNotice(p.appId) : null,
       this.packageFacts(p),
+      ...(p.hostService || p.hostOffer ? [this.wholeServerSection(p), this.eachAccountSection(p)] : []),
       p.description ? aboutSection(p.description) : null,
       this.infoSection(p),
-      this.versionsSection(p),
+      p.hostService || p.hostOffer ? null : this.versionsSection(p),
       this.technicalSection(p),
       this.consumersSection(p),
       this.historySection(detail.jobs),
@@ -1828,7 +1836,7 @@ class PackageCenterApp {
 
   private hero(p: PackageView): HTMLElement {
     const status = statusLine(p);
-    const beside = hostServiceNote(p, this.overview?.packages ?? []);
+    const beside = worksWithNote(p, this.overview?.packages ?? []);
     const pending = updateSummary(p);
     const publisher = p.official
       ? h("div", { class: "pkg-hero-publisher", title: p.verification.detail }, iconSvg("shield", 13), `${p.publisher.name} · Official`)
@@ -1867,7 +1875,7 @@ class PackageCenterApp {
     if ((state.action === "update" || state.action === "install") && version) {
       const update = state.action === "update";
       primary = this.actionButton(update ? `Update to ${version}` : `Install ${version}`, "primary", () =>
-        this.installVersion(p, version, update ? "update" : "install", state.makeDefault ?? true),
+        state.server ? this.changeHostCopy(p) : this.installVersion(p, version, update ? "update" : "install", state.makeDefault ?? true),
       );
     } else if (openBtn) {
       primary = openBtn;
@@ -1890,8 +1898,9 @@ class PackageCenterApp {
     }
     // When an update is ready, keep Open beside Update so the installed app stays one click away.
     const extraOpen = openBtn && primary !== openBtn ? this.actionButton("Open", "secondary", () => this.ctx.openApp(openableAppId!)) : null;
+    // With a copy for the whole server, the app for each account has its own section.
     const uninstall =
-      p.installed.length > 0
+      p.installed.length > 0 && !p.hostService && !p.hostOffer
         ? this.actionButton("Uninstall", "secondary", () => this.uninstall(p))
         : null;
     if (uninstall) uninstall.title = `Remove every ${p.name} version installed by App Center`;
@@ -1902,7 +1911,7 @@ class PackageCenterApp {
 
   private menuItems(p: PackageView): ContextMenuEntry[] {
     const items: ContextMenuEntry[] = [];
-    if (p.official && p.versions.length > 0) {
+    if (p.official && p.versions.length > 0 && !p.hostService && !p.hostOffer) {
       items.push({ label: "Install another version…", icon: "download", onClick: () => this.openVersionDialog(p) });
     }
     if (!p.official) {
@@ -1972,7 +1981,6 @@ class PackageCenterApp {
     const section = h("section", { class: "pkg-section" }, h("h3", { class: "pkg-section-title" }, "Versions on this server"));
     const rows: HTMLElement[] = [];
     if (p.system) rows.push(this.systemRow(p));
-    if (p.hostService) rows.push(this.hostServiceVersion(p.hostService));
     for (const v of p.installed) rows.push(this.installedRow(p, v));
     if (rows.length) section.appendChild(h("div", { class: "pkg-vlist" }, ...rows));
     else section.appendChild(h("p", { class: "pkg-empty-line" }, "No version is installed."));
@@ -2009,31 +2017,82 @@ class PackageCenterApp {
     );
   }
 
-  private hostServiceVersion(s: HostService): HTMLElement {
-    const update = s.update
-      ? h(
-          "span",
-          {
-            class: "badge warn",
-            title: s.automaticUpdates ? "The server installs security updates by itself" : "It comes with the server's package updates (sudo apt upgrade)",
-          },
-          `${s.update} available`,
-        )
-      : null;
-    return h(
+  /**
+   * The service for the whole server, from its own package sources: what runs,
+   * and the one button that installs or updates it for every account and root.
+   */
+  private wholeServerSection(p: PackageView): HTMLElement {
+    const s = p.hostService;
+    const name = s?.name ?? p.hostOffer!.name;
+    const admin = this.ctx.store.isAdmin();
+    const busy = Boolean(this.liveJobFor(p)?.host);
+    const actions = h("div", { class: "pkg-row-actions" });
+    const update = hostUpdate(p);
+    if (admin && !this.readOnly && !busy) {
+      if (update) actions.appendChild(this.actionButton(`Update to ${update.to}`, "primary", () => this.changeHostCopy(p)));
+      else if (!s && p.hostOffer) actions.appendChild(this.actionButton(`Install ${p.hostOffer.version}`, "primary", () => this.changeHostCopy(p)));
+    }
+    const row = h(
       "div",
       { class: "pkg-vrow" },
-      h("span", { class: "pkg-vrow-version" }, s.version ?? "Unknown"),
+      h("span", { class: "pkg-vrow-version" }, s ? s.version ?? "Unknown" : "Not installed"),
       h(
         "span",
-        { class: "pkg-vrow-info", title: s.path },
-        h("span", { class: "badge" }, "System"),
-        h("span", { class: `badge${s.running ? " ok" : ""}` }, s.running ? "Running" : "Stopped"),
-        update,
-        h("span", { class: "pkg-vrow-meta" }, hostServiceDetails(s)),
+        { class: "pkg-vrow-info", title: s?.path ?? "" },
+        s ? h("span", { class: `badge${s.running ? " ok" : " warn"}` }, s.running ? "Running" : "Stopped") : null,
+        update ? h("span", { class: "badge info" }, `${update.to} available`) : null,
+        h("span", { class: "pkg-vrow-meta" }, s ? hostServiceDetails(s) : `${p.hostOffer!.package} ${p.hostOffer!.version} from the server's package sources`),
       ),
-      h("div", { class: "pkg-row-actions" }),
+      actions,
     );
+    const coming = hostComing(p);
+    const result = p.hostResult;
+    return h(
+      "section",
+      { class: "pkg-section", dataset: { section: "whole-server" } },
+      h("h3", { class: "pkg-section-title" }, "For the whole server"),
+      h("p", { class: "pkg-section-note" }, `One ${name} for every account, website and service here, root included.`),
+      h("div", { class: "pkg-vlist" }, row),
+      coming ? h("p", { class: "pkg-section-note" }, `${name} ${coming} is out. It comes here as soon as the server's package sources have it.`) : null,
+      result && !busy
+        ? h(
+            "p",
+            { class: `pkg-host-result${result.ok ? "" : " is-error"}`, role: result.ok ? undefined : "alert" },
+            iconSvg(result.ok ? "check" : "warning", 14),
+            h("span", {}, result.message, h("span", { class: "pkg-vrow-meta" }, ` ${relativeTime(result.at)}`)),
+          )
+        : null,
+      !admin && (update || !s) ? h("p", { class: "pkg-section-note" }, `An administrator ${s ? "updates" : "installs"} it.`) : null,
+    );
+  }
+
+  /** The same service as an app: a server of its own for each account. */
+  private eachAccountSection(p: PackageView): HTMLElement {
+    const next = p.official ? suggestedVersion(p) : null;
+    const update = p.updates[0];
+    const busy = Boolean(this.liveJobFor(p));
+    const section = h(
+      "section",
+      { class: "pkg-section", dataset: { section: "each-account" } },
+      h("h3", { class: "pkg-section-title" }, "For each account"),
+      h(
+        "p",
+        { class: "pkg-section-note" },
+        `The ${p.name} app gives an account a ${p.name} of its own, to try things in without touching the server's. Each one has its own databases and runs only while it is switched on.`,
+      ),
+    );
+    const rows = p.installed.map((v) => this.installedRow(p, v));
+    if (rows.length) section.appendChild(h("div", { class: "pkg-vlist" }, ...rows));
+    if (this.readOnly) return section;
+    const actions = h("div", { class: "pkg-section-actions" });
+    const open = p.installed.length > 0 && p.appId && this.canOpen(p.appId) ? p.appId : null;
+    if (update) actions.appendChild(this.actionButton(`Update to ${update.to}`, "secondary", () => this.installVersion(p, update.to, "update", update.replacesDefault)));
+    else if (!rows.length && next) actions.appendChild(this.actionButton(`Install the app (${next.version})`, "secondary", () => this.installVersion(p, next.version, "install", true)));
+    if (open) actions.appendChild(this.actionButton("Open", "secondary", () => this.ctx.openApp(open)));
+    if (rows.length) actions.appendChild(this.actionButton("Uninstall", "ghost", () => this.uninstall(p)));
+    if (!rows.length && !next) section.appendChild(h("p", { class: "pkg-section-note" }, p.unavailableReason ?? "The catalog has no version of it yet."));
+    if (actions.childElementCount > 0 && !busy) section.appendChild(actions);
+    return section;
   }
 
   private installedRow(p: PackageView, v: InstalledView): HTMLElement {
@@ -2139,7 +2198,7 @@ class PackageCenterApp {
           `The server's own ${hostServiceName(own)}`,
           h("div", { class: "pkg-paths" }, pathRow({ name: own.name, path: own.path }, this.ctx)),
           h("div", { class: "pkg-meta small muted" }, hostServiceDetails(own), own.detectedAt ? ` · checked ${relativeTime(own.detectedAt)}` : ""),
-          h("p", { class: "small muted" }, "Set up outside App Center for the whole server: RAST only shows it."),
+          h("p", { class: "small muted" }, "From the server's own package sources, for the whole server. RAST never removes it."),
         ),
       );
     }
@@ -2434,6 +2493,28 @@ class PackageCenterApp {
     this.sync.run();
   }
 
+  /** Install the server's own copy, or update it (after saving its databases). */
+  private async changeHostCopy(p: PackageView): Promise<void> {
+    const s = p.hostService;
+    const update = hostUpdate(p);
+    if (this.liveJobFor(p) || (s ? !update : !p.hostOffer)) return;
+    const name = s?.name ?? p.hostOffer!.name;
+    const ok = await confirmDialog({
+      title: s ? `Update ${name} to ${update!.to}?` : `Install ${name} for the whole server?`,
+      message: s ? hostUpdateText(s) : hostInstallText(p.hostOffer!),
+      confirmLabel: s ? "Back up and update" : "Install",
+      session: this.ctx.dialog("host-copy", { packageId: p.id }),
+    });
+    if (!ok) return;
+    try {
+      const { jobId } = await this.ctx.api.post<{ jobId: string }>(`/api/packages/services/${encodeURIComponent(p.id)}/${s ? "update" : "install"}`);
+      this.jobs.set(jobId, { jobId, packageId: p.id, progress: 0, total: 0, message: s ? `Updating ${name}` : `Installing ${name}`, host: true });
+      this.render();
+    } catch (error) {
+      this.ctx.toast.error(errorMessage(error));
+    }
+  }
+
   private async cancelJob(p: PackageView, job: LiveJob): Promise<void> {
     if (!job.jobId || this.cancelling.has(job.jobId)) return;
     this.cancelling.add(job.jobId);
@@ -2651,7 +2732,7 @@ function paintBar(host: HTMLElement, job: LiveJob, cancelRequested = false): voi
   const label = host.querySelector<HTMLElement>(".pkg-progress-label");
   const cancel = host.querySelector<HTMLButtonElement>(".pkg-cancel");
   if (cancel) {
-    cancel.hidden = !job.jobId || !jobCancellable(job.message);
+    cancel.hidden = !job.jobId || Boolean(job.host) || !jobCancellable(job.message);
     cancel.disabled = cancelRequested;
     const text = cancel.querySelector("span");
     if (text) text.textContent = cancelRequested ? "Cancelling…" : "Cancel";
@@ -2669,6 +2750,9 @@ function paintBar(host: HTMLElement, job: LiveJob, cancelRequested = false): voi
 
 /** Hover text for a tile's version line. */
 function tileTitle(p: PackageView, state: TileState): string {
+  if (state.server) {
+    return p.hostService ? `${hostServiceText(p.hostService)} (${hostServiceDetails(p.hostService)})` : `${p.hostOffer?.package ?? ""} for the whole server`;
+  }
   if (state.action === "update") {
     const u = p.updates[0]!;
     return `Update ready: ${u.from}${u.fromSystem ? " (system)" : ""} → ${u.to}`;

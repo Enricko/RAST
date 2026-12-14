@@ -4,11 +4,12 @@
 //! shows the server's with its version, whether it runs and whether an update
 //! waits, so nobody takes it for missing, or the app for the same server.
 //!
-//! RAST only looks. The program is found the way system runtimes are (see
+//! This file only looks. The program is found the way system runtimes are (see
 //! [`super::system`]), dpkg says which version it is, the kernel's lists of
 //! listening sockets say whether it runs and on which port, and apt's own
-//! lists say whether an update waits. RAST opens no connection to the service
-//! and never changes it.
+//! lists say whether an update waits, or which version the server could have
+//! when it has none. An administrator installs and updates it with
+//! [`super::host_update`].
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -32,6 +33,9 @@ const SERVER_DIRS: &[&str] = &["/usr/libexec", "/usr/local/mysql/bin"];
 struct Kind {
     /// The App Center package it stands beside.
     package: &'static str,
+    /// The package that brings the whole service where there is none, with the
+    /// name people know it by. Distributions without it offer nothing.
+    whole: (&'static str, &'static str),
     /// Its server programs, with the names people know them by. The first one
     /// found is the one shown.
     programs: &'static [(&'static str, Probe)],
@@ -47,6 +51,7 @@ struct Kind {
 
 const KINDS: &[Kind] = &[Kind {
     package: "mysql",
+    whole: ("MySQL", "mysql-server"),
     programs: &[
         // First: MariaDB keeps `mysqld` as a second name for its program.
         (
@@ -102,6 +107,11 @@ pub struct HostService {
 }
 
 impl HostService {
+    /// Whether App Center can bring it to a newer version: apt has one ready.
+    pub fn can_update(&self) -> bool {
+        self.source == "apt" && self.source_package.is_some() && self.update.is_some()
+    }
+
     /// The same in everything but when it was looked at.
     fn same_as(&self, other: &Self) -> bool {
         Self {
@@ -111,11 +121,46 @@ impl HostService {
     }
 }
 
-/// Whether two looks found different things.
-pub fn differ(a: &HashMap<String, HostService>, b: &HashMap<String, HostService>) -> bool {
-    a.len() != b.len()
-        || a.iter()
-            .any(|(id, s)| b.get(id).is_none_or(|other| !s.same_as(other)))
+/// A service this server's package sources have, for a server without one.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostOffer {
+    /// What it is: `MySQL`.
+    pub name: String,
+    /// The version an install would bring.
+    pub version: String,
+    /// The package that brings it, e.g. `mysql-server`.
+    pub package: String,
+}
+
+/// How App Center's last install or update of it ended (until RAST restarts).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResult {
+    pub ok: bool,
+    /// What the person reads: where the backup is, or what went wrong.
+    pub message: String,
+    pub at: i64,
+}
+
+/// What a look at the server found, by App Center package id: the services it
+/// has, and those it could have.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub services: HashMap<String, HostService>,
+    pub offers: HashMap<String, HostOffer>,
+}
+
+impl Found {
+    /// Whether two looks found different things.
+    pub fn differs(&self, other: &Self) -> bool {
+        self.offers != other.offers
+            || self.services.len() != other.services.len()
+            || self
+                .services
+                .iter()
+                .any(|(id, s)| other.services.get(id).is_none_or(|found| !s.same_as(found)))
+    }
 }
 
 /// Where to look; the defaults describe the real system, tests point them at
@@ -136,17 +181,17 @@ impl Default for Places {
     }
 }
 
-/// Find the server's own copy of every service App Center has an app for, by
-/// package id. `own_root` is App Center's directory; `scratch` is a private
-/// directory for version commands.
-pub async fn detect_all(own_root: PathBuf, scratch: PathBuf) -> HashMap<String, HostService> {
-    let mut found = tokio::task::spawn_blocking(move || {
+/// Find the server's own copy of every service App Center has an app for, and
+/// what its package sources have where there is none. `own_root` is App
+/// Center's directory; `scratch` is a private directory for version commands.
+pub async fn detect_all(own_root: PathBuf, scratch: PathBuf) -> Found {
+    let mut services = tokio::task::spawn_blocking(move || {
         detect_with(KINDS, &Places::default(), &own_root, &scratch)
     })
     .await
     .unwrap_or_default();
     let mut automatic = None;
-    for service in found.values_mut() {
+    for service in services.values_mut() {
         let Some(package) = service
             .source_package
             .as_deref()
@@ -162,7 +207,25 @@ pub async fn detect_all(own_root: PathBuf, scratch: PathBuf) -> HashMap<String, 
         }
         service.automatic_updates = automatic.unwrap_or(false);
     }
-    found
+    let mut offers = HashMap::new();
+    for kind in KINDS {
+        if services.contains_key(kind.package) {
+            continue;
+        }
+        let (name, package) = kind.whole;
+        let policy = ask_apt("/usr/bin/apt-cache", &["policy", package]).await;
+        if let Some(version) = policy.as_deref().and_then(offered_version) {
+            offers.insert(
+                kind.package.to_string(),
+                HostOffer {
+                    name: name.into(),
+                    version,
+                    package: package.into(),
+                },
+            );
+        }
+    }
+    Found { services, offers }
 }
 
 /// Whether each service listens right now, and on which TCP port, by package
@@ -316,18 +379,29 @@ async fn ask_apt(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// A line of `apt-cache policy <package>`, without `(none)`.
+fn policy_field<'a>(policy: &'a str, name: &str) -> Option<&'a str> {
+    policy
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(name))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "(none)")
+}
+
+/// The version an install would bring, from the answer of
+/// `apt-cache policy <package>`.
+fn offered_version(policy: &str) -> Option<String> {
+    system::upstream_version(policy_field(policy, "Candidate:")?)
+}
+
 /// The newer version in the answer of `apt-cache policy <package>`, if there
 /// is one: the program's own version, or the whole package version when only
 /// the distribution's build of the same one is newer.
 fn waiting_update(policy: &str) -> Option<String> {
-    let field = |name: &str| {
-        policy
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(name))
-            .map(str::trim)
-            .filter(|value| *value != "(none)")
-    };
-    let (installed, candidate) = (field("Installed:")?, field("Candidate:")?);
+    let (installed, candidate) = (
+        policy_field(policy, "Installed:")?,
+        policy_field(policy, "Candidate:")?,
+    );
     if installed == candidate {
         return None;
     }
@@ -577,6 +651,16 @@ ffff89cab9a94d00: 00000003 00000000 00000000 0001 03 36182
         assert_eq!(policy(now, "(none)"), None);
         assert_eq!(waiting_update(""), None);
 
+        // A server without it: what an install would bring.
+        let offer = |candidate: &str| {
+            offered_version(&format!(
+                "mysql-server:\n  Installed: (none)\n  Candidate: {candidate}\n  Version table:\n"
+            ))
+        };
+        assert_eq!(offer(now).as_deref(), Some("8.4.13.1"));
+        assert_eq!(offer("(none)"), None);
+        assert_eq!(offered_version(""), None, "Debian has no such package");
+
         assert!(periodic_on("APT::Periodic::Unattended-Upgrade \"1\";\n"));
         assert!(periodic_on("APT::Periodic::Unattended-Upgrade \"7\";\n"));
         assert!(!periodic_on("APT::Periodic::Unattended-Upgrade \"0\";\n"));
@@ -598,18 +682,35 @@ ffff89cab9a94d00: 00000003 00000000 00000000 0001 03 36182
             automatic_updates: true,
             detected_at: 1,
         };
-        let map = |s: HostService| HashMap::from([("mysql".to_string(), s)]);
+        let found = |s: HostService| Found {
+            services: HashMap::from([("mysql".to_string(), s)]),
+            offers: HashMap::new(),
+        };
         let later = HostService {
             detected_at: 2,
             ..one.clone()
         };
-        assert!(!differ(&map(one.clone()), &map(later)));
+        assert!(!found(one.clone()).differs(&found(later)));
         let stopped = HostService {
             running: false,
             ..one.clone()
         };
-        assert!(differ(&map(one.clone()), &map(stopped)));
-        assert!(differ(&map(one.clone()), &HashMap::new()));
-        assert!(differ(&HashMap::new(), &map(one)));
+        assert!(found(one.clone()).differs(&found(stopped)));
+        assert!(found(one.clone()).differs(&Found::default()));
+        assert!(Found::default().differs(&found(one)));
+        let offered = |version: &str| Found {
+            services: HashMap::new(),
+            offers: HashMap::from([(
+                "mysql".to_string(),
+                HostOffer {
+                    name: "MySQL".into(),
+                    version: version.into(),
+                    package: "mysql-server".into(),
+                },
+            )]),
+        };
+        assert!(Found::default().differs(&offered("8.4.13.1")));
+        assert!(offered("8.4.14").differs(&offered("8.4.13.1")));
+        assert!(!offered("8.4.14").differs(&offered("8.4.14")));
     }
 }

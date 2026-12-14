@@ -114,6 +114,11 @@ test("the store splits apps, tools and server components", () => {
   assert.deepEqual(withOwn.hostServices.map((p) => p.id), ["mysql"]);
   assert.deepEqual(withOwn.appPackages, []);
   assert.deepEqual(installed.hostServices, []);
+  // Its update is one App Center installs, when apt has it.
+  const waiting = pkg("mysql", { name: "MySQL", hostService: { name: "MySQL", source: "apt", version: "8.4.8", update: "8.4.13.1" } as never });
+  const byHand = pkg("mysql", { name: "MySQL", hostService: { name: "MySQL", source: "manual", version: "8.4.8", update: "8.4.13.1" } as never });
+  assert.deepEqual(readyUpdates([waiting, go]).map((p) => p.id), ["mysql"]);
+  assert.deepEqual(readyUpdates([byHand, mysql]), []);
 
   // One search covers every page.
   const found = storeSections([agent, files], [agentPkg, vscode, go], [docker, ufw], "go toolchain");

@@ -2,8 +2,9 @@
 
 **MySQL** (package `mysql`, app id `mysql`) and **phpMyAdmin** (package
 `phpmyadmin`, app id `phpmyadmin`) are App Center packages: each account's
-own MySQL server, and phpMyAdmin for it. What the packages hold and how they
-are built is in
+own MySQL server, and phpMyAdmin for it. App Center also installs and updates
+[the one MySQL of the whole server](#the-servers-own-mysql). What the packages
+hold and how they are built is in
 [apps/mysql](https://github.com/Enricko/rast-packages/tree/main/apps/mysql)
 and
 [apps/phpmyadmin](https://github.com/Enricko/rast-packages/tree/main/apps/phpmyadmin).
@@ -17,21 +18,73 @@ limits of Control Panel → **App resources** hold for them.
 
 ## The server's own MySQL
 
-A server often runs a MySQL or MariaDB already, set up outside RAST. App
-Center finds it (`src/packages/host_service.rs`) and shows it as **System** on
-the MySQL tile and page, under **Installed** and under **Server**: version,
-package, port, whether it runs, and an update apt has ready. A start, a stop
-and an update show within a minute.
+App Center treats MySQL like PHP or Python: **Install** and **Update** on its
+page are about the one MySQL every account, website and service of the server
+uses, root included. It comes from the server's own package sources (apt on
+Debian and Ubuntu), runs as the system service `mysql`, and is the one
+`sudo mysql` opens.
 
-It stays separate from these packages: the MySQL app makes a new server for
-each account, and phpMyAdmin and web apps' databases work with that one. Both
-kinds run side by side, as the app's servers use no TCP port.
+App Center finds the MySQL or MariaDB a server already runs
+(`src/packages/host_service.rs`) and shows it on the MySQL tile and page,
+under **Installed** and under **Server**: version, package, port, whether it
+runs, and the newer version apt has. A start, a stop and an update show within
+a minute. Finding it only reads: its program file, dpkg's and apt's records
+and the kernel's lists of listening sockets. A MySQL set up by hand shows too,
+and whoever set it up updates it.
 
-RAST only looks at the server's own: it reads its program file, dpkg's and
-apt's records and the kernel's lists of listening sockets. It opens no
-connection to it, and never updates, starts or stops it. Updates come from
-the server's package manager, by themselves where automatic updates
-(`unattended-upgrades`) are on.
+Administrators can, with one click each:
+
+- **Install** it on a server without one. It listens on `127.0.0.1:3306`, so
+  it is reached from the server itself.
+- **Update** it. RAST's root helper runs one fixed script
+  (`src/packages/host_service.sh`) in a systemd unit of its own,
+  `rast-service-mysql`, so it ends what it began even when RAST restarts:
+
+  1. looks for the newest version in the package sources and downloads it;
+  2. lets the new version read this server's settings, so a setting it does
+     not take shows before anything changes;
+  3. saves every database, account, routine, trigger and event with
+     `mysqldump` in `/var/backups/rast-mysql/<time>-<version>.sql.gz`
+     (readable by root only) and reads the file back to see that it is whole;
+  4. installs the update with apt. Your own settings files stay;
+  5. waits until the new version runs, and checks that every database is
+     there.
+
+  MySQL is away from step 4 until it has upgraded its tables: usually a few
+  minutes, longer on a busy disk. Websites and apps that use it wait for it.
+
+An update stops before it changes anything, with the reason on the page, when
+MySQL does not run, when the dump fails, when the backup would leave too
+little room, when the package is held (`apt-mark hold`) or when apt wants to
+remove something. Where `unattended-upgrades` is on, updates also arrive by
+themselves, and the page says so.
+
+The catalog follows MySQL's own releases every hour. When a newer version is
+out and the package sources do not have it yet, the page names it.
+
+### Going back to the backup
+
+MySQL cannot open its tables with an older version again, so the way back is
+the file from step 3. To bring one database back as it was:
+
+```sh
+sudo zcat /var/backups/rast-mysql/FILE.sql.gz | sudo mysql --one-database NAME
+```
+
+It replaces the tables of `NAME` and leaves the other databases alone. RAST
+keeps every backup; remove the ones you no longer need.
+
+### One MySQL for the server, or one for each account
+
+| | For the whole server | For each account (the app) |
+| --- | --- | --- |
+| Who uses it | every account, website and service | the one account it belongs to |
+| Where it runs | on the server, as `mysql.service` | in a container of the account's, while it is switched on |
+| Databases | `/var/lib/mysql` | `~/.local/share/rast-mysql/` |
+| Reached at | `127.0.0.1:3306`, `/run/mysqld/mysqld.sock` | its socket in the home folder |
+| Good for | websites and services that must always run | trying things out |
+
+Both run side by side. The rest of this page is about the app.
 
 ## Who can use them
 

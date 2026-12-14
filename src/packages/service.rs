@@ -21,7 +21,8 @@ use super::{
     catalog::{self, Catalog, Detected, TrustedKey, Verified},
     github::{self, Check, GithubRef},
     host::{self, HostInfo},
-    host_service::{self, HostService},
+    host_service::{self, HostOffer, HostResult, HostService},
+    host_update,
     install::{self, Layout, Reporter},
     links,
     manifest::{self, Artifact, Manifest, Provenance, Requirements},
@@ -107,7 +108,9 @@ pub struct PackageManager {
     /// Runtimes the operating system provides, by package id.
     system: RwLock<HashMap<String, SystemInstall>>,
     /// Services the server runs by itself that App Center has an app for.
-    host_services: RwLock<HashMap<String, HostService>>,
+    host_services: RwLock<host_service::Found>,
+    /// How the last install or update of each ended, by package id.
+    host_results: RwLock<HashMap<String, HostResult>>,
     /// Set by tests that provide their own system runtimes.
     system_fixed: std::sync::atomic::AtomicBool,
     /// The login-shell profile script (see [`shell`]).
@@ -294,6 +297,13 @@ pub struct PackageView {
     /// The server's own copy of the service this app is for, if any: it is
     /// not this package, and runs beside it.
     pub host_service: Option<HostService>,
+    /// The same service from the server's own package sources, where the
+    /// server has none.
+    pub host_offer: Option<HostOffer>,
+    /// The job that installs or updates the server's own copy right now.
+    pub host_job: Option<String>,
+    /// How App Center's last install or update of it ended.
+    pub host_result: Option<HostResult>,
     /// What a login shell runs for the main command.
     pub terminal: Option<TerminalView>,
     /// Package icon from the signed catalog (or the installed manifest for
@@ -384,7 +394,8 @@ impl PackageManager {
             status: RwLock::new(status),
             github_updates: RwLock::new(HashMap::new()),
             system: RwLock::new(HashMap::new()),
-            host_services: RwLock::new(HashMap::new()),
+            host_services: RwLock::new(host_service::Found::default()),
+            host_results: RwLock::new(HashMap::new()),
             system_fixed: std::sync::atomic::AtomicBool::new(false),
             profile: RwLock::new(std::path::PathBuf::from(shell::PROFILE_SCRIPT)),
             busy: Arc::new(Mutex::new(HashSet::new())),
@@ -849,7 +860,7 @@ impl PackageManager {
         let services_changed = match self.host_services.write() {
             Ok(_) if fixed() => false,
             Ok(mut g) => {
-                let changed = host_service::differ(&g, &services);
+                let changed = g.differs(&services);
                 *g = services;
                 changed
             }
@@ -864,7 +875,11 @@ impl PackageManager {
     /// Look again whether the server's own services run (App Center shows
     /// them started and stopped as it happens).
     async fn refresh_host_services(&self) {
-        if self.host_services.read().is_ok_and(|g| g.is_empty()) {
+        if self
+            .host_services
+            .read()
+            .is_ok_and(|g| g.services.is_empty())
+        {
             return;
         }
         let Ok(states) = tokio::task::spawn_blocking(host_service::states).await else {
@@ -873,7 +888,7 @@ impl PackageManager {
         let mut changed = false;
         if let Ok(mut g) = self.host_services.write() {
             if !self.system_fixed.load(std::sync::atomic::Ordering::SeqCst) {
-                for (id, service) in g.iter_mut() {
+                for (id, service) in g.services.iter_mut() {
                     let Some(&(running, port)) = states.get(id.as_str()) else {
                         continue;
                     };
@@ -972,9 +987,37 @@ impl PackageManager {
         }
     }
 
+    /// What the last look at the server found of `id`'s service: its own copy
+    /// and what its package sources have.
+    pub fn host_copy(&self, id: &str) -> (Option<HostService>, Option<HostOffer>) {
+        self.host_services
+            .read()
+            .map(|g| (g.services.get(id).cloned(), g.offers.get(id).cloned()))
+            .unwrap_or_default()
+    }
+
+    /// Remember how an install or update of `id`'s service ended, for its
+    /// page: `None` when another one starts.
+    pub fn set_host_result(&self, id: &str, result: Option<HostResult>) {
+        if let Ok(mut results) = self.host_results.write() {
+            match result {
+                Some(result) => results.insert(id.to_string(), result),
+                None => results.remove(id),
+            };
+        }
+    }
+
+    /// Whether App Center shows a service of the server's own, or could
+    /// install one.
+    pub fn has_host_copies(&self) -> bool {
+        self.host_services
+            .read()
+            .is_ok_and(|g| !g.services.is_empty() || !g.offers.is_empty())
+    }
+
     /// Tests: use these services instead of looking for the host's.
     #[doc(hidden)]
-    pub fn set_host_services_for_tests(&self, found: HashMap<String, HostService>) {
+    pub fn set_host_services_for_tests(&self, found: host_service::Found) {
         self.system_fixed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut g) = self.host_services.write() {
@@ -1203,7 +1246,7 @@ impl PackageManager {
                 &pkg_consumers,
                 job,
                 systems.get(&id),
-                services.get(&id),
+                (services.services.get(&id), services.offers.get(&id)),
                 shell.active,
             ) {
                 packages.push(view);
@@ -1220,18 +1263,29 @@ impl PackageManager {
             "installed".to_string(),
             packages
                 .iter()
-                .filter(|p| !p.installed.is_empty() || p.system.is_some())
+                .filter(|p| {
+                    !p.installed.is_empty() || p.system.is_some() || p.host_service.is_some()
+                })
                 .count(),
         );
+        // An update of the server's own copy counts like the package's.
+        let host_update = |p: &PackageView| {
+            p.host_service
+                .as_ref()
+                .is_some_and(|service| service.can_update())
+        };
         counts.insert(
             "updates".to_string(),
-            packages.iter().filter(|p| p.update_state != "none").count(),
+            packages
+                .iter()
+                .filter(|p| p.update_state != "none" || host_update(p))
+                .count(),
         );
         counts.insert(
             "updatesReady".to_string(),
             packages
                 .iter()
-                .filter(|p| p.update_state == "ready")
+                .filter(|p| p.update_state == "ready" || host_update(p))
                 .count(),
         );
         Ok(Overview {
@@ -1305,7 +1359,7 @@ impl PackageManager {
         consumers: &[&ConsumerRow],
         active_job: Option<JobHistory>,
         system: Option<&SystemInstall>,
-        host_service: Option<&HostService>,
+        (host_service, host_offer): (Option<&HostService>, Option<&HostOffer>),
         shell_active: bool,
     ) -> Option<PackageView> {
         let from_catalog = catalog.and_then(|c| c.package(id));
@@ -1664,6 +1718,13 @@ impl PackageManager {
             unavailable_reason,
             system: system.cloned(),
             host_service: host_service.filter(|_| official).cloned(),
+            host_offer: host_offer.filter(|_| official).cloned(),
+            host_job: host_update::running_job(id).filter(|_| official),
+            host_result: self
+                .host_results
+                .read()
+                .ok()
+                .and_then(|results| results.get(id).cloned()),
             terminal,
             icon,
             app_id: base.and_then(|b| b.app.as_ref()).map(|app| app.id.clone()),

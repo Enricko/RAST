@@ -8,7 +8,12 @@
 //! need the Linux sandbox; on macOS the App Center installs nothing.
 #![cfg(target_os = "linux")]
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
 use axum::{
     body::Body,
@@ -28,7 +33,10 @@ use rast::{
     auth::Role,
     config::{Config, FileConfig},
     packages::{
-        host_service::HostService, install::Layout, manifest, shell, store, system::SystemInstall,
+        host_service::{Found, HostOffer, HostService},
+        install::Layout,
+        manifest, shell, store,
+        system::SystemInstall,
     },
     state::AppState,
     users,
@@ -121,6 +129,49 @@ fn catalog_expiring(sequence: u64, expires_at: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// Stands in for the root terminal helper in this whole test program, so no
+/// test asks the real one of the computer it runs on: it remembers what RAST
+/// gave it to run, runs nothing, and answers that the work is done.
+struct Helper {
+    asked: Mutex<Vec<String>>,
+    /// The `result` file of an install or update of the server's own service.
+    result: Mutex<String>,
+}
+
+fn helper() -> &'static Helper {
+    static HELPER: OnceLock<&'static Helper> = OnceLock::new();
+    HELPER.get_or_init(|| {
+        let helper: &'static Helper = Box::leak(Box::new(Helper {
+            asked: Mutex::new(Vec::new()),
+            result: Mutex::new(String::new()),
+        }));
+        let socket = std::env::temp_dir().join(format!("rast-helper-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::env::set_var("RAST_TERMINAL_SOCKET", &socket);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                let request: Value = serde_json::from_str(&line).unwrap_or_default();
+                let command = request["command"].as_str().unwrap_or_default().to_string();
+                let stdout = if command.starts_with("systemctl show -p ActiveState") {
+                    "inactive\n".to_string()
+                } else if command.starts_with("cat /run/rast-mysql-setup/result") {
+                    helper.result.lock().unwrap().clone()
+                } else {
+                    String::new()
+                };
+                helper.asked.lock().unwrap().push(command);
+                let answer = json!({"ok": true, "exitCode": 0, "stdout": stdout, "stderr": "", "truncated": false, "timedOut": false});
+                let _ = stream.write_all(format!("{answer}\n").as_bytes());
+            }
+        });
+        helper
+    })
+}
+
 struct Server {
     dir: tempfile::TempDir,
     state: AppState,
@@ -130,6 +181,7 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        helper();
         let dir = tempfile::tempdir().unwrap();
         let signer = Signer::new();
         let catalog_path = dir.path().join("mirror/catalog.json");
@@ -919,6 +971,30 @@ async fn a_system_runtime_is_listed_updated_alongside_and_restored() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The service the server runs by itself that [`lua`] is for.
+fn lua_server() -> HostService {
+    HostService {
+        name: "Lua Server".into(),
+        path: "/usr/sbin/luad".into(),
+        // Older than the catalog's: that one is not its update.
+        version: Some("5.4.1".into()),
+        source: "apt".into(),
+        source_package: Some("lua-server-core".into()),
+        running: true,
+        port: Some(3306),
+        update: Some("5.4.2".into()),
+        automatic_updates: true,
+        detected_at: 0,
+    }
+}
+
+fn found(service: HostService) -> Found {
+    Found {
+        services: [("lua".to_string(), service)].into_iter().collect(),
+        ..Found::default()
+    }
+}
+
 #[tokio::test]
 async fn the_servers_own_service_shows_beside_its_package_and_is_never_its_install() {
     let server = Server::start().await;
@@ -928,21 +1004,8 @@ async fn the_servers_own_service_shows_beside_its_package_and_is_never_its_insta
     server
         .request("POST", "/api/packages/check", None, admin.clone())
         .await;
-    let service = HostService {
-        name: "Lua Server".into(),
-        path: "/usr/sbin/luad".into(),
-        // Older than the catalog's: still nothing App Center updates.
-        version: Some("5.4.1".into()),
-        source: "apt".into(),
-        source_package: Some("lua-server".into()),
-        running: true,
-        port: Some(3306),
-        update: Some("5.4.2".into()),
-        automatic_updates: true,
-        detected_at: 0,
-    };
     let packages = &server.state.packages;
-    packages.set_host_services_for_tests([("lua".to_string(), service)].into_iter().collect());
+    packages.set_host_services_for_tests(found(lua_server()));
 
     let (_, body) = server
         .request("GET", "/api/packages", None, admin.clone())
@@ -952,16 +1015,19 @@ async fn the_servers_own_service_shows_beside_its_package_and_is_never_its_insta
         pkg["hostService"],
         json!({
             "name": "Lua Server", "path": "/usr/sbin/luad", "version": "5.4.1",
-            "source": "apt", "sourcePackage": "lua-server", "running": true,
+            "source": "apt", "sourcePackage": "lua-server-core", "running": true,
             "port": 3306, "update": "5.4.2", "automaticUpdates": true,
             "detectedAt": 0,
         })
     );
+    assert!(pkg["hostOffer"].is_null());
     assert!(pkg["system"].is_null());
     assert_eq!(pkg["installed"], json!([]));
     assert_eq!(pkg["updates"], json!([]));
     assert_eq!(pkg["updateState"], "none");
-    assert_eq!(body["counts"]["installed"], 0);
+    // It is there, and its update is one App Center installs.
+    assert_eq!(body["counts"]["installed"], 1);
+    assert_eq!(body["counts"]["updatesReady"], 1);
 
     // The package installs and goes as if the service were not there.
     server.record_installed("5.4.8").await;
@@ -972,11 +1038,171 @@ async fn the_servers_own_service_shows_beside_its_package_and_is_never_its_insta
     assert_eq!(body["package"]["installed"][0]["version"], "5.4.8");
     assert_eq!(body["package"]["updates"], json!([]));
 
-    packages.set_host_services_for_tests(Default::default());
+    packages.set_host_services_for_tests(Found::default());
     let (_, body) = server
         .request("GET", "/api/packages", None, admin.clone())
         .await;
     assert!(lua(&body)["hostService"].is_null());
+
+    // Where the server has none, its package sources may.
+    packages.set_host_services_for_tests(Found {
+        offers: [(
+            "lua".to_string(),
+            HostOffer {
+                name: "Lua Server".into(),
+                version: "5.4.2".into(),
+                package: "lua-server".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Found::default()
+    });
+    let (_, body) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert_eq!(
+        lua(&body)["hostOffer"],
+        json!({"name": "Lua Server", "version": "5.4.2", "package": "lua-server"})
+    );
+}
+
+#[tokio::test]
+async fn administrators_install_and_update_the_servers_own_service_through_the_root_helper() {
+    let server = Server::start().await;
+    let admin = server.login("admin", Role::Admin).await;
+    let keeper = server.login("keeper", Role::User).await;
+    let bytes = catalog(1);
+    server.publish(&bytes, &server.signer.sign(&bytes));
+    server
+        .request("POST", "/api/packages/check", None, admin.clone())
+        .await;
+    let packages = &server.state.packages;
+    let (install, update) = (
+        "/api/packages/services/lua/install",
+        "/api/packages/services/lua/update",
+    );
+    let post = |path: &'static str, headers: HeaderMap| {
+        let server = &server;
+        async move { server.request("POST", path, None, headers).await }
+    };
+    // Ends when the job does, with its status and what it said.
+    let finished = |job: String| {
+        let (server, admin) = (&server, admin.clone());
+        async move {
+            // It looks at the whole computer again before it ends, which
+            // takes a while on a busy one.
+            for _ in 0..2400 {
+                let (_, body) = server
+                    .request("GET", &format!("/api/jobs/{job}"), None, admin.clone())
+                    .await;
+                if matches!(body["status"].as_str(), Some("done" | "failed")) {
+                    return body;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the job did not end");
+        }
+    };
+
+    // Nothing there to install or update.
+    packages.set_host_services_for_tests(Found::default());
+    assert_eq!(post(update, admin.clone()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(post(install, admin.clone()).await.0, StatusCode::CONFLICT);
+
+    // Only administrators, not everyone App Center is granted to.
+    packages.set_host_services_for_tests(found(lua_server()));
+    assert_eq!(post(update, keeper.clone()).await.0, StatusCode::FORBIDDEN);
+    let keeper_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'keeper'")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let (status, body) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({
+                "name": "Runtime Keepers",
+                "members": [keeper_id],
+                "appRules": [{"appId": "packages", "rule": "allow"}]
+            })),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(post(update, keeper.clone()).await.0, StatusCode::FORBIDDEN);
+    // It is there already.
+    assert_eq!(post(install, admin.clone()).await.0, StatusCode::CONFLICT);
+    // Only what apt looks after.
+    packages.set_host_services_for_tests(found(HostService {
+        source: "manual".into(),
+        source_package: None,
+        ..lua_server()
+    }));
+    let (status, body) = post(update, admin.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    packages.set_host_services_for_tests(found(lua_server()));
+    *helper().result.lock().unwrap() =
+        "ok\nLua Server 5.4.2 runs.\n5.4.2\n/var/backups/rast-mysql/x.sql.gz\n".into();
+    let (status, body) = post(update, admin.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let job = body["jobId"].as_str().unwrap().to_string();
+    let (_, overview) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert_eq!(lua(&overview)["hostJob"], job.as_str());
+    // One at a time.
+    assert_eq!(post(update, admin.clone()).await.0, StatusCode::CONFLICT);
+    let done = finished(job).await.to_string();
+    assert!(done.contains("Lua Server 5.4.2 runs."), "{done}");
+    assert!(done.contains("/var/backups/rast-mysql/x.sql.gz"), "{done}");
+    assert!(helper().asked.lock().unwrap().iter().any(|command| command
+        .trim_end()
+        .ends_with("/run/rast-mysql-setup/setup.sh update lua-server-core")));
+    let (_, overview) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert!(lua(&overview)["hostJob"].is_null());
+    assert_eq!(lua(&overview)["hostResult"]["ok"], true);
+    assert_eq!(
+        lua(&overview)["hostResult"]["message"],
+        "Lua Server 5.4.2 runs."
+    );
+
+    // What went wrong is what the person reads.
+    *helper().result.lock().unwrap() =
+        "error\nThe backup failed, so nothing was changed\n\n\n".into();
+    let (_, body) = post(update, admin.clone()).await;
+    let failed = finished(body["jobId"].as_str().unwrap().to_string()).await;
+    assert!(
+        failed.to_string().contains("so nothing was changed"),
+        "{failed}"
+    );
+    let (_, overview) = server
+        .request("GET", "/api/packages", None, admin.clone())
+        .await;
+    assert_eq!(lua(&overview)["hostResult"]["ok"], false);
+    // It may name databases and settings: for administrators.
+    for path in ["/api/packages", "/api/packages/lua"] {
+        let (status, body) = server.request("GET", path, None, keeper.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.to_string().contains("so nothing was changed"),
+            "{path}"
+        );
+    }
+    let (_, log) = server
+        .request("GET", "/api/logs?page=1&perPage=50", None, admin.clone())
+        .await;
+    let results: Vec<&str> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "package.host_update")
+        .filter_map(|entry| entry["result"].as_str())
+        .collect();
+    assert_eq!(results, ["failure", "success"], "newest first");
 }
 
 #[tokio::test]

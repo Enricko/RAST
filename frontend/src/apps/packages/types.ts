@@ -118,6 +118,23 @@ export interface HostService {
   detectedAt: number;
 }
 
+/** A service the server's own package sources have, where the server has none. */
+export interface HostOffer {
+  /** "MySQL". */
+  name: string;
+  /** The version an install would bring. */
+  version: string;
+  /** "mysql-server". */
+  package: string;
+}
+
+/** How App Center's last install or update of the server's own copy ended. */
+export interface HostResult {
+  ok: boolean;
+  message: string;
+  at: number;
+}
+
 /** What a login shell runs for the package's main command. */
 export interface TerminalView {
   command: string;
@@ -228,6 +245,11 @@ export interface PackageView {
   system?: SystemInstall | null;
   /** The server's own copy of this service; it runs beside the package. */
   hostService?: HostService | null;
+  /** The same service for the whole server, where it has none (apt). */
+  hostOffer?: HostOffer | null;
+  /** The job that installs or updates the server's own copy right now. */
+  hostJob?: string | null;
+  hostResult?: HostResult | null;
   terminal?: TerminalView | null;
   /** Package icon; absent for older catalogs/imports (the UI falls back to a monogram). */
   icon?: PackageIcon | null;

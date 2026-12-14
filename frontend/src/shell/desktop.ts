@@ -1963,8 +1963,6 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       deploy: "App deployment",
       import: "App import",
       restore: "Restore",
-      "package.install": "Package install",
-      "package.update": "Package update",
       "app.deploy": "App deployment",
       "docker.pull": "Image download",
       "file.extract": "Unzip",
@@ -1989,6 +1987,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (disposed) return;
     const currentUserId = store.get().user?.id;
     if (typeof data?.userId === "number" && data.userId !== currentUserId) return;
+    // App Center's jobs say what they did in their own notification.
+    if (data?.kind?.startsWith("package")) return;
     jobQueue.push({ kind: data?.kind ?? "", failed, error: data?.error ?? "" });
     if (jobQueue.length > 20) jobQueue.shift();
     if (jobTimer !== undefined) window.clearTimeout(jobTimer);
