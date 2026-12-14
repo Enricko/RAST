@@ -93,6 +93,8 @@ export interface ProjectView {
   database: AppDatabase | null;
   /** The next deployment's. */
   nextDatabase: AppDatabase | null;
+  /** The variable that has the live deployment show its errors to visitors. */
+  showsErrors: string | null;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -104,13 +106,36 @@ export interface ProjectView {
   status: AppStatus;
   previewUrl: string;
   deployUrl: string;
-  /** What RAST finds in the folder; null for Server folders. */
-  detected: { kind: string; mode: "static" | "server"; buildCommand: string; command: string; publicDir: string } | null;
+  /** What a deploy would make of the folder; null for Server folders and repositories. */
+  detected: Detected | null;
   folderError: string | null;
   latest: Release | null;
   live: Release | null;
   envNames: string[];
   domains: WebDomain[];
+}
+
+/** What a deploy would make of a folder. */
+export interface Detected {
+  kind: string;
+  mode: "static" | "server";
+  buildCommand: string;
+  command: string;
+  publicDir: string;
+}
+
+/** A folder that may become an app (`GET /api/studio/folder`). */
+export interface FoundFolder {
+  folder: string;
+  /** null: a Server folder, which is looked at when it is deployed. */
+  detected: Detected | null;
+  /** It has pages, a build or a program RAST can start. */
+  ready: boolean;
+  projectFile: boolean;
+  /** Why its rast.toml cannot be used. */
+  problem: string | null;
+  /** Its .env asks for MySQL: the database's name, empty when that is left open. */
+  mysql: string | null;
 }
 
 /** An app's MySQL database: whose server it is on, and its name. */
@@ -281,6 +306,208 @@ export function formatEnv(env: Record<string, string>): string {
     })
     .join("\n");
 }
+
+// ------------------------------------------------------------ addresses
+
+/** Where an app comes from, as a line of text. */
+export function sourceText(p: Pick<ProjectView, "gitUrl" | "gitBranch" | "folder">): string {
+  return p.gitUrl ? repositoryName(p.gitUrl) : p.folder;
+}
+
+/** A repository without `https://` and `.git`. */
+export function repositoryName(url: string): string {
+  return url.replace(/^https?:\/\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+}
+
+export interface Address {
+  url: string;
+  text: string;
+  /** Its own domain, its name under the base domain, or RAST's own address. */
+  kind: "domain" | "base" | "rast";
+}
+
+/** The addresses that open a deployed app, the one to show people first. An
+ * app that is not for everyone opens at its RAST address only. */
+export function addresses(p: Pick<ProjectView, "domains" | "baseUrl" | "visibility" | "deployUrl" | "slug" | "deployed">, origin: string): Address[] {
+  if (!p.deployed) return [];
+  const all: Address[] = [];
+  if (p.visibility === "public") {
+    for (const d of p.domains) if (d.state === "live") all.push({ url: `https://${d.domain}/`, text: d.domain, kind: "domain" });
+    if (p.baseUrl) all.push({ url: p.baseUrl, text: p.baseUrl.replace(/^https?:\/\//, "").replace(/\/$/, ""), kind: "base" });
+  }
+  all.push({ url: fullDeployUrl(origin, p.deployUrl), text: `${new URL(origin).host}/app/${p.slug}`, kind: "rast" });
+  return all;
+}
+
+/** A name as RAST would make an address of it (`/app/<this>`). */
+export function slugFrom(name: string): string {
+  let out = "";
+  for (const ch of name.trim()) {
+    if (/[a-z0-9]/i.test(ch)) out += ch.toLowerCase();
+    else if (/[-_ .]/.test(ch) && out && !out.endsWith("-")) out += "-";
+  }
+  return out.slice(0, 48).replace(/-+$/, "");
+}
+
+/** Why an address cannot be used; empty: it can. */
+export function slugProblem(slug: string, taken: readonly string[]): string {
+  const clean = slugFrom(slug);
+  if (clean.length < 2) return "Write at least two letters or digits.";
+  if (["api", "assets", "app", "apps", "healthz", "login", "setup", "static", "favicon", "manifest", "robots", "ws"].includes(clean)) return `RAST uses "${clean}" itself. Choose another one.`;
+  if (taken.includes(clean)) return `Another app is at /app/${clean} already.`;
+  return "";
+}
+
+/** `slug`, or the first of `slug-2`, `slug-3`… that no app has. */
+export function freeSlug(slug: string, taken: readonly string[]): string {
+  if (!slug || !taken.includes(slug)) return slug;
+  let n = 2;
+  while (taken.includes(`${slug}-${n}`)) n++;
+  return `${slug}-${n}`;
+}
+
+/** A folder's or repository's last part as a name people read. */
+export function nameFrom(path: string): string {
+  const last = path.trim().replace(/\.git$/i, "").replace(/\/+$/, "").split(/[/:]/).pop() ?? "";
+  return last.replace(/[-_]+/g, " ").trim();
+}
+
+// ------------------------------------------------------------ what is going on
+
+/** How many apps are live, in a sentence. */
+export function summary(projects: ReadonlyArray<Pick<ProjectView, "status" | "staged">>): string {
+  const count = (status: AppStatus): number => projects.filter((p) => p.status === status).length;
+  const n = projects.length;
+  const parts: string[] = [];
+  const add = (some: number, one: string, many: string): void => {
+    if (some) parts.push(`${some} ${some === 1 ? one : many}`);
+  };
+  add(count("running"), "is live", "are live");
+  add(count("deploying"), "is being deployed", "are being deployed");
+  add(count("failed"), "failed to deploy", "failed to deploy");
+  add(count("down"), "is down", "are down");
+  add(count("stopped"), "is stopped", "are stopped");
+  add(count("new"), "is ready to deploy", "are ready to deploy");
+  if (n === 1) return parts[0] ? `1 app, which ${parts[0].slice(2)}.` : "1 app.";
+  return `${n} apps: ${parts.join(", ")}.`;
+}
+
+export interface DeployStep {
+  id: Stage;
+  label: string;
+  state: "done" | "now" | "failed" | "next";
+}
+
+const STEP: Partial<Record<Stage, string>> = {
+  copy: "Copy",
+  database: "Database",
+  build: "Build",
+  test: "Tests",
+  start: "Start",
+  check: "Check",
+  staged: "Promote",
+  before: "Last command",
+  live: "Live",
+};
+
+/** The steps a deployment takes, and where this one is. */
+export function deploySteps(p: Pick<ProjectView, "mode" | "detected" | "live" | "nextDatabase" | "testCommand" | "beforeLive" | "promote">, r: Release): DeployStep[] {
+  const at = r.stage;
+  const server = (["start", "check", "before", "watch"] as Stage[]).includes(at) || (p.mode === "auto" ? (p.detected?.mode ?? p.live?.mode ?? r.mode) === "server" : p.mode === "server");
+  const ids: Stage[] = ["copy"];
+  if (at === "database" || (server && p.nextDatabase)) ids.push("database");
+  ids.push("build");
+  if (at === "test" || p.testCommand) ids.push("test");
+  if (server) ids.push("start", "check");
+  if (at === "staged" || at === "promote" || p.promote === "manual") ids.push("staged");
+  if (at === "before" || (server && p.beforeLive)) ids.push("before");
+  ids.push("live");
+  // `promote` goes on from `staged`; a watched deployment is live.
+  const here: Stage = at === "promote" ? "staged" : at === "watch" || r.state === "ready" ? "live" : at || "build";
+  const now = ids.indexOf(here);
+  return ids.map((id, index) => ({
+    id,
+    label: STEP[id] ?? id,
+    state: index < now || (id === "live" && r.state === "ready") ? "done" : index > now ? "next" : r.state === "failed" ? "failed" : "now",
+  }));
+}
+
+/** How long a deployment took, or has been going on. */
+export function tookText(r: Pick<Release, "createdAt" | "finishedAt">, now: number): string {
+  const seconds = Math.max(1, Math.round(((r.finishedAt ?? now) - r.createdAt) / 1000));
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+// ------------------------------------------------------------ variables
+
+export interface EnvRow {
+  name: string;
+  value: string;
+}
+
+export function envRows(env: Record<string, string>): EnvRow[] {
+  return Object.keys(env)
+    .sort()
+    .map((name) => ({ name, value: env[name]! }));
+}
+
+/** Pasted variables over the ones there: a name that is there gets the new
+ * value, the others follow at the end. */
+export function mergeEnv(rows: readonly EnvRow[], env: Record<string, string>): { rows: EnvRow[]; added: number; changed: number } {
+  const left = { ...env };
+  let changed = 0;
+  const out = rows
+    .filter((row) => row.name.trim() || row.value)
+    .map((row) => {
+      const name = row.name.trim();
+      if (!(name in left)) return { ...row };
+      const value = left[name]!;
+      delete left[name];
+      if (value !== row.value) changed++;
+      return { name, value };
+    });
+  const added = envRows(left);
+  return { rows: [...out, ...added], added: added.length, changed };
+}
+
+/** Why a variable cannot have this name; empty: it can. RAST sets a few
+ * itself, and others would reach the Docker command that starts the app. */
+export function envNameProblem(name: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return "Use letters, digits and _, and start with a letter.";
+  if (["PATH", "HOME", "PORT", "HOST", "DATA_DIR", "SHELL", "USER", "TMPDIR"].includes(name) || /^(DOCKER_|LD_|RAST_|COMPOSE_|BUILDKIT_)/.test(name)) return `RAST sets ${name} itself.`;
+  return "";
+}
+
+/** The rows as variables, or what is wrong with one of them. Empty rows are
+ * left out. */
+export function envFrom(rows: readonly EnvRow[]): { env: Record<string, string>; problem: { row: number; text: string } | null } {
+  const env: Record<string, string> = {};
+  for (const [row, one] of rows.entries()) {
+    const name = one.name.trim();
+    if (!name && !one.value) continue;
+    const text = name ? envNameProblem(name) || (name in env ? `${name} is there twice.` : "") : "Give this value a name.";
+    if (text) return { env, problem: { row, text } };
+    env[name] = one.value;
+  }
+  return { env, problem: null };
+}
+
+/** My changes to `before`, made to what is there `now`: another page may have
+ * saved variables since. */
+export function rebaseEnv(before: Record<string, string>, mine: Record<string, string>, now: Record<string, string>): Record<string, string> {
+  const out = { ...now };
+  for (const name of Object.keys(before)) if (!(name in mine)) delete out[name];
+  for (const [name, value] of Object.entries(mine)) if (before[name] !== value) out[name] = value;
+  return out;
+}
+
+/** Whether two sets of variables are the same. */
+export function sameEnv(a: Record<string, string>, b: Record<string, string>): boolean {
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length && names.every((name) => name in b && a[name] === b[name]);
+}
+
+// ------------------------------------------------------------ RAST AI
 
 const ID = { idOrSlug: "string?" };
 export const STUDIO_COMMANDS = [

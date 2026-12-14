@@ -18,10 +18,10 @@ use crate::{
     codeserver::{workspaces::installed_version, MYSQL},
     db::now_ms,
     error::{AppError, AppResult},
-    server_mysql::{self, usable_database, Place},
+    server_mysql::{self, Place},
     state::AppState,
     studio::{
-        self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug, containers,
+        self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug,
         create_project, deploy, domains, get_project_by_slug, list_projects, mysql, owned_project,
         package, serve, validate_mode, validate_visibility, CreateProjectInput,
     },
@@ -34,6 +34,7 @@ const DEPLOY_WAIT: Duration = Duration::from_secs(4);
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/studio/projects", get(list).post(create))
+        .route("/api/studio/folder", get(folder))
         .route(
             "/api/studio/projects/{id}",
             get(get_one).patch(update).delete(remove),
@@ -131,6 +132,20 @@ async fn create(
     studio::changed(&state, &project, "created");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderQuery {
+    folder: String,
+}
+
+/// What RAST finds in a folder that may become an app; nothing is made.
+async fn folder(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<FolderQuery>,
+) -> AppResult<Json<studio::found::Found>> {
+    Ok(Json(studio::look_at(&state, &user, &query.folder).await?))
 }
 
 async fn get_one(
@@ -258,13 +273,7 @@ async fn update(
         project.mysql_server = place;
     }
     if let Some(name) = input.mysql_database {
-        let name = name.trim();
-        if !name.is_empty() && !usable_database(name) {
-            return Err(AppError::bad_request(
-                "a database's name has up to 64 letters, digits, _ and -, and is none of MySQL's own",
-            ));
-        }
-        project.mysql_database = name.to_string();
+        project.mysql_database = studio::clean_database(&name)?;
     }
     project.updated_at = now_ms();
     sqlx::query(
@@ -519,12 +528,7 @@ async fn set_env(
     Json(input): Json<EnvInput>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    containers::check_env(&input.env).map_err(AppError::bad_request)?;
-    let text = serde_json::to_string(&input.env).map_err(|e| AppError::internal(e.to_string()))?;
-    let sealed = state
-        .secrets
-        .encrypt_str(&text)
-        .map_err(|_| AppError::internal("cannot keep the app's variables"))?;
+    let sealed = studio::seal_env(&state, &input.env)?;
     sqlx::query("UPDATE sandbox_projects SET env = ?, updated_at = ? WHERE id = ?")
         .bind(sealed)
         .bind(now_ms())
