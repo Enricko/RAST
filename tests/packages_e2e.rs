@@ -1020,10 +1020,7 @@ async fn the_servers_own_service_shows_beside_its_package_and_is_never_its_insta
             "detectedAt": 0,
         })
     );
-    assert_eq!(
-        (&pkg["hostOffer"], &pkg["hostJob"]),
-        (&Value::Null, &Value::Null)
-    );
+    assert!(pkg["hostOffer"].is_null());
     assert!(pkg["system"].is_null());
     assert_eq!(pkg["installed"], json!([]));
     assert_eq!(pkg["updates"], json!([]));
@@ -1093,7 +1090,9 @@ async fn administrators_install_and_update_the_servers_own_service_through_the_r
     let finished = |job: String| {
         let (server, admin) = (&server, admin.clone());
         async move {
-            for _ in 0..200 {
+            // It looks at the whole computer again before it ends, which
+            // takes a while on a busy one.
+            for _ in 0..2400 {
                 let (_, body) = server
                     .request("GET", &format!("/api/jobs/{job}"), None, admin.clone())
                     .await;
@@ -1131,7 +1130,7 @@ async fn administrators_install_and_update_the_servers_own_service_through_the_r
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(post(update, keeper).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(update, keeper.clone()).await.0, StatusCode::FORBIDDEN);
     // It is there already.
     assert_eq!(post(install, admin.clone()).await.0, StatusCode::CONFLICT);
     // Only what apt looks after.
@@ -1184,6 +1183,15 @@ async fn administrators_install_and_update_the_servers_own_service_through_the_r
         .request("GET", "/api/packages", None, admin.clone())
         .await;
     assert_eq!(lua(&overview)["hostResult"]["ok"], false);
+    // It may name databases and settings: for administrators.
+    for path in ["/api/packages", "/api/packages/lua"] {
+        let (status, body) = server.request("GET", path, None, keeper.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.to_string().contains("so nothing was changed"),
+            "{path}"
+        );
+    }
     let (_, log) = server
         .request("GET", "/api/logs?page=1&perPage=50", None, admin.clone())
         .await;

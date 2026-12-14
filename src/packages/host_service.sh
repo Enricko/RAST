@@ -109,7 +109,7 @@ find_programs() {
     fi
 }
 
-ask() { "$CLIENT" ${SIGN_IN[@]+"${SIGN_IN[@]}"} --connect-timeout=10 -N -B -e "$1" 2>/dev/null; }
+ask() { "$CLIENT" ${SIGN_IN[@]+"${SIGN_IN[@]}"} --connect-timeout=10 --local-infile=0 -N -B -e "$1" 2>/dev/null; }
 
 # How root signs in: by itself (or with /root/.my.cnf), else with the account
 # the distribution keeps for its own scripts.
@@ -144,7 +144,13 @@ back_up() {
     command -v "$DUMP" >/dev/null 2>&1 || die "the program $DUMP is missing, so RAST cannot write a backup first; nothing was changed"
     install -d -m 0700 -o root -g root "$BACKUPS" || die "cannot make the folder $BACKUPS; nothing was changed"
     data=$(ask 'SELECT @@datadir')
-    size=$(find "${data:-/var/lib/mysql}" -type f \( -name '*.ibd' -o -name '*.MYD' -o -name 'ibdata*' \) -printf '%k\n' 2>/dev/null |
+    # The database server answers that, and it runs as mysql, not as root:
+    # find would carry out an answer like "-delete", and "--" does not help.
+    case $data in
+        /*) ;;
+        *) data=/var/lib/mysql ;;
+    esac
+    size=$(find "$data" -type f \( -name '*.ibd' -o -name '*.MYD' -o -name 'ibdata*' \) -printf '%k\n' 2>/dev/null |
         awk '{ s += $1 } END { printf "%d", s }')
     free=$(df --output=avail -k "$BACKUPS" 2>/dev/null | tail -n 1 | tr -d ' ')
     if [ "${free:-0}" -lt $((${size:-0} + SPARE_KB)) ]; then
@@ -175,10 +181,13 @@ back_up() {
     BACKUP=$file
 }
 
-# The first mistake a mysqld finds in this server's settings, if any.
+# The first mistake a mysqld finds in this server's settings, if any. It reads
+# them as mysql, like the service does, and not as root: one of the files is
+# mysql's own (mysqld-auto.cnf in the data folder).
 settings_error() {
     local said status
-    said=$("$1" --user=mysql --validate-config 2>&1)
+    said=$(setpriv --reuid=mysql --regid=mysql --init-groups \
+        env -i PATH="$PATH" HOME=/nonexistent "$1" --validate-config 2>&1)
     status=$?
     [ "$status" -eq 1 ] || return 0
     printf '%s\n' "$said" | grep '\[ERROR\]' | grep -v 'Aborting$' | head -n 1 |

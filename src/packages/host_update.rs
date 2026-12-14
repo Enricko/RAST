@@ -374,6 +374,21 @@ mod tests {
     }
 
     #[test]
+    fn the_script_trusts_no_answer_of_the_database_server() {
+        // The server runs as `mysql`, the script as root: a folder it names
+        // has to be a path before `find` gets it, not `-delete`.
+        let asked = SCRIPT.find("data=$(ask 'SELECT @@datadir')").unwrap();
+        let checked = SCRIPT.find("*) data=/var/lib/mysql ;;").unwrap();
+        let used = SCRIPT.find("find \"$data\"").unwrap();
+        assert!(asked < checked && checked < used);
+        assert_eq!(SCRIPT.matches("@@datadir").count(), 1);
+        // No server program runs as root, and root's client gives no files.
+        assert_eq!(SCRIPT.matches("--validate-config").count(), 1);
+        assert!(SCRIPT.contains("setpriv --reuid=mysql --regid=mysql --init-groups"));
+        assert!(SCRIPT.contains("--local-infile=0"));
+    }
+
+    #[test]
     fn what_came_of_it_is_read_from_the_result_file() {
         let done = parse_outcome(
             "ok\nMySQL 8.4.14 runs.\n8.4.14\n/var/backups/rast-mysql/20261214-120000-8.4.13.sql.gz\n",
