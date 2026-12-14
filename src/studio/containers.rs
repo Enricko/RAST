@@ -171,19 +171,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         release: Option<u32>,
     },
-    /// Fetch a Git branch. With a release, its files go to the release's
-    /// `source` folder and its commit to `source.commit`, and what Git says
-    /// to the build log: `{success, error}`. Without one, only the branch's
-    /// newest commit is asked for: `{success, commit, error}`. The key is
-    /// given to that container alone.
+    /// Fetch a public repository's branch into the release: its files to
+    /// the release's `source` folder, its commit to `source.commit`, and
+    /// what Git says to the build log: `{success, error}`.
     Git {
         app: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        release: Option<u32>,
+        release: u32,
         url: String,
         branch: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        key: String,
     },
     /// What the release printed last: `{lines}`.
     Logs {

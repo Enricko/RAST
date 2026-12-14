@@ -16,7 +16,6 @@ import {
   formatEnv,
   fullDeployUrl,
   parseEnv,
-  overSsh,
   releaseState,
   shortCommit,
   STATUS_LABEL,
@@ -812,111 +811,16 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const persist = h("textarea", { class: "input", rows: 3, spellcheck: false, placeholder: "e.g. storage\ndatabase/database.sqlite" }) as HTMLTextAreaElement;
     persist.value = p.persist;
     const fromGit = p.gitUrl !== "";
-    const gitUrl = text(p.gitUrl, "git@github.com:you/app.git");
+    const gitUrl = text(p.gitUrl, "https://github.com/you/app.git");
     const gitBranch = text(p.gitBranch, "main");
-    const poll = h("input", { class: "input", type: "number", min: "0", max: "1440", value: String(p.pollMinutes) }) as HTMLInputElement;
-    const sourceSection = (): HTMLElement[] => {
-      if (!fromGit) return [];
-      const key = h("textarea", { class: "input", rows: 2, readOnly: true, spellcheck: false }) as HTMLTextAreaElement;
-      key.value = p.gitPublicKey;
-      const copy = h("button", { class: "btn btn-sm", type: "button" }, "Copy key") as HTMLButtonElement;
-      copy.addEventListener("click", () => {
-        void copyText(p.gitPublicKey).then((ok) => ok && ctx.toast.success("Copied the deploy key."));
-      });
-      const renew = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "New key") as HTMLButtonElement;
-      renew.addEventListener("click", () =>
-        act(renew, async () => {
-          const ok = await confirmDialog({
-            within: ctx.root,
-            title: "Make a new deploy key?",
-            message: "The key the repository has now stops working here. Add the new one to the repository before the next deploy.",
-            confirmLabel: "Make a new key",
-          });
-          if (!ok) return;
-          const res = await ctx.api.post<{ project: ProjectView }>(`${path(p.id)}/deploy-key`, {});
-          replaceProject(res.project);
-          render();
-        }),
-      );
-      return [
-        h("h4", {}, "Source"),
-        field("Repository", gitUrl, "https://… for a public repository, or git@host:owner/app.git for a private one."),
-        field("Branch", gitBranch),
-        h(
-          "label",
-          { class: "st-field" },
-          h("span", {}, "Deploy key"),
-          key,
-          h("span", { class: "small muted" }, overSsh(p.gitUrl) ? "Add it to the repository as a read-only deploy key (GitHub: Settings → Deploy keys)." : "Only needed when the address starts with git@ or ssh://."),
-          h("div", { class: "row" }, copy, renew),
-        ),
-        field("Deploy new commits by themselves", poll, "RAST looks at the branch every this many minutes and deploys a new commit, through the same checks. 0: only when you deploy."),
-        ...webhookSection(),
-        ...previewSection(),
-      ];
-    };
-    const previews = h("input", { type: "checkbox", checked: p.previews }) as HTMLInputElement;
-    const previewSection = (): HTMLElement[] => {
-      if (p.previewOf !== "") {
-        return [h("p", { class: "small muted" }, `The preview of pull request #${p.previewNumber}. It goes when the pull request is closed or merged.`)];
-      }
-      return [
-        h(
-          "label",
-          { class: "st-field" },
-          h("span", { class: "row" }, previews, h("span", {}, "Deploy each pull request as a preview")),
-          h(
-            "span",
-            { class: "small muted" },
-            "Through the webhook, with pull request events on: each pull request to this branch from the same repository is deployed, through the same checks, as an app of its own named pr-<number>--…. It goes when the pull request is closed or merged. Pull requests from forks are never run.",
-          ),
-        ),
-      ];
-    };
-    const webhookSection = (): HTMLElement[] => {
-      const address = `${window.location.origin}/api/studio/hooks/${p.id}`;
-      const secret = p.hookSecret ?? "";
-      const copyOf = (label: string, value: string, done: string): HTMLButtonElement => {
-        const button = h("button", { class: "btn btn-sm", type: "button" }, label) as HTMLButtonElement;
-        button.addEventListener("click", () => {
-          void copyText(value).then((ok) => ok && ctx.toast.success(done));
-        });
-        return button;
-      };
-      const renew = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "New secret") as HTMLButtonElement;
-      renew.addEventListener("click", () =>
-        act(renew, async () => {
-          const ok = await confirmDialog({
-            within: ctx.root,
-            title: "Make a new webhook secret?",
-            message: "The repository's webhook stops working until you give it the new secret.",
-            confirmLabel: "Make a new secret",
-          });
-          if (!ok) return;
-          const res = await ctx.api.post<{ project: ProjectView }>(`${path(p.id)}/hook-secret`, {});
-          replaceProject(res.project);
-          render();
-        }),
-      );
-      const shown = (value: string): HTMLInputElement => h("input", { class: "input", value, readOnly: true, spellcheck: false }) as HTMLInputElement;
-      return [
-        h(
-          "label",
-          { class: "st-field" },
-          h("span", {}, "Webhook (deploys right after a push)"),
-          shown(address),
-          h("div", { class: "row" }, copyOf("Copy address", address, "Copied the webhook address.")),
-        ),
-        h(
-          "label",
-          { class: "st-field" },
-          h("span", {}, "Webhook secret"),
-          shown(secret),
-          h("span", { class: "small muted" }, "GitHub and Gitea: Settings → Webhooks, content type application/json, this secret, push events (and pull requests, for previews). GitLab: the secret goes in Secret token, with push and merge request events. The server has to be reachable from the internet."),
-          h("div", { class: "row" }, copyOf("Copy secret", secret, "Copied the webhook secret."), renew),
-        ),
-      ];
-    };
+    const sourceSection = (): HTMLElement[] =>
+      fromGit
+        ? [
+            h("h4", {}, "Source"),
+            field("Repository", gitUrl, "The https:// address of a public repository."),
+            field("Branch", gitBranch, "Deploy fetches its newest commit."),
+          ]
+        : [];
     const watch = h("input", { type: "checkbox", checked: p.watchFolder }) as HTMLInputElement;
     const watchSection = (): HTMLElement[] => {
       if (fromGit || p.onServer) return [];
@@ -965,8 +869,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
           promote: goLive.value,
           mysql: database.checked,
           persist: persist.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
-          ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim(), pollMinutes: Number(poll.value) || 0 } : {}),
-          ...(fromGit && p.previewOf === "" ? { previews: previews.checked } : {}),
+          ...(fromGit ? { gitUrl: gitUrl.value.trim(), gitBranch: gitBranch.value.trim() } : {}),
           ...(!fromGit && !p.onServer ? { watchFolder: watch.checked } : {}),
         });
         dirty = false;
@@ -1027,7 +930,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
     const visibility = choice("public", VISIBILITY);
     const source = choice("folder", [
       ["folder", "A folder on this server"],
-      ["git", "A Git repository"],
+      ["git", "A public Git repository"],
     ]);
     const repo = text("", "https://github.com/you/app.git");
     const branch = text("main", "main");
@@ -1035,7 +938,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
       if (!name.value.trim()) name.value = (repo.value.trim().replace(/\.git$/, "").split(/[/:]/).pop() ?? "").replace(/[-_]+/g, " ").trim();
     });
     const folderRow = field("Project folder", h("div", { class: "row" }, folder, browse), "In Home, a shared folder or the server.");
-    const gitRows = h("div", { class: "st-form" }, field("Repository", repo, "https://… for a public one; git@host:owner/app.git for a private one, with the deploy key RAST shows after this."), field("Branch", branch));
+    const gitRows = h("div", { class: "st-form" }, field("Repository", repo, "The https:// address of a public repository."), field("Branch", branch));
     const showSource = (): void => {
       const git = source.value === "git";
       folderRow.hidden = git;
@@ -1053,10 +956,8 @@ export function mountStudio(ctx: AppContext): AppInstance {
         });
         replaceProject(res.project);
         close();
-        // A private repository needs its deploy key first.
-        const deployNow = thenDeploy && !(git && overSsh(res.project.gitUrl));
-        select(res.project.id, deployNow ? "preview" : "settings");
-        if (deployNow) await deploy(res.project.id);
+        select(res.project.id, thenDeploy ? "preview" : "settings");
+        if (thenDeploy) await deploy(res.project.id);
       } catch (err) {
         ctx.toast.error(errorMessage(err));
       }

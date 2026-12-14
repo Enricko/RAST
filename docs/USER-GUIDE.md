@@ -363,39 +363,13 @@ Dockerfile is not used either.
   database. Turning it off, or deleting the app, keeps the database: drop it
   in phpMyAdmin when you no longer need it.
 
-### Apps from a Git repository
+### Apps from a public Git repository
 
-**New → From: A Git repository** takes the repository's address and branch
-instead of a folder. Each deploy fetches the branch's newest commit, and
-**Deployments** shows which commit each one was made from. RAST runs Git in a
-container of the app, never on the server itself.
-
-- A public repository needs only its `https://` address.
-- A private one uses its SSH address (`git@github.com:you/app.git`) and the
-  **deploy key** in **Settings → Source**: add it to the repository as a
-  read-only deploy key (on GitHub: the repository's Settings → Deploy keys),
-  then deploy. **New key** makes another one; the repository then needs the
-  new key. Passwords and tokens in the address are refused.
-- **Deploy new commits by themselves**: RAST looks at the branch every so
-  many minutes and deploys a new commit, through the same checks as any
-  deploy. A commit is deployed once, also when its deploy failed: push a fix,
-  or deploy by hand.
-- **Webhook**: to deploy right after a push, add a webhook to the repository
-  with the address and secret in **Settings → Source**. On GitHub and Gitea:
-  the repository's Settings → Webhooks, content type `application/json`,
-  that secret, push events. On GitLab the secret goes in **Secret token**.
-  A call that is not signed with the secret is refused; a push to another
-  branch, or a ping, deploys nothing. The server has to be reachable from the
-  internet for this, and **New secret** makes another one.
-- **Previews of pull requests**: with **Deploy each pull request as a
-  preview** on and the webhook's pull request events (GitLab: merge request
-  events) on, each pull request to the app's branch is deployed through the
-  same checks as an app of its own, `pr-<number>--<name>` (at
-  `/app/pr-7--shop/` and under the base domain), with the app's settings,
-  deploy key and Variables but not its domains or database. A new commit
-  deploys it again; it goes when the pull request is closed or merged, or
-  when previews are turned off. Pull requests from forks are never run. An
-  app has 10 previews at most.
+**New → From: A public Git repository** takes the repository's `https://`
+address and branch instead of a folder. **Deploy** fetches the branch's
+newest commit, and **Deployments** shows which commit each one was made from.
+RAST runs Git in a container of the app, never on the server itself.
+Passwords and tokens in the address are refused.
 
 Submodules and Git LFS files are not fetched.
 

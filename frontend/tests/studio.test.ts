@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
-import { overSsh, releaseState, shortCommit, type DomainSetup, type Release, type WebDomain } from "../src/apps/studio/model";
+import { releaseState, shortCommit, type DomainSetup, type Release, type WebDomain } from "../src/apps/studio/model";
 
 test("Web Apps formats /app/<slug> URLs and exposes AI control commands", () => {
   assert.equal(fullDeployUrl("https://rast.example.com/", "/app/portfolio/"), "https://rast.example.com/app/portfolio/");
@@ -73,8 +73,4 @@ test("the steps follow from where the domain's DNS is", () => {
 
 test("an app from Git shows its commit and whether it needs the deploy key", () => {
   assert.equal(shortCommit("0123456789abcdef0123456789abcdef01234567"), "0123456");
-  assert.equal(overSsh("git@github.com:you/app.git"), true);
-  assert.equal(overSsh("ssh://git@git.example.test/you/app.git"), true);
-  assert.equal(overSsh("https://github.com/you/app.git"), false);
-  assert.equal(overSsh(""), false);
 });

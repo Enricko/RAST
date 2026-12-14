@@ -39,11 +39,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/stop", post(stop))
         .route("/api/studio/projects/{id}/logs", get(logs))
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
-        .route("/api/studio/projects/{id}/deploy-key", post(new_deploy_key))
-        .route(
-            "/api/studio/projects/{id}/hook-secret",
-            post(new_hook_secret),
-        )
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
         .route("/api/studio/projects/{id}/env", get(env).put(set_env))
         .route(
@@ -109,7 +104,6 @@ pub fn routes() -> Router<AppState> {
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         // A repository's webhook: signed with the app's secret, no session.
-        .route("/api/studio/hooks/{id}", axum::routing::post(webhook))
         .route("/app/{slug}", any(deployed_redirect))
         .route("/app/{slug}/", any(deployed_root))
         .route("/app/{slug}/{*path}", any(deployed_sub))
@@ -160,11 +154,9 @@ struct UpdateInput {
     persist: Option<Vec<String>>,
     git_url: Option<String>,
     git_branch: Option<String>,
-    poll_minutes: Option<i64>,
     watch_folder: Option<bool>,
     promote: Option<String>,
     mysql: Option<bool>,
-    previews: Option<bool>,
     visibility: Option<String>,
 }
 
@@ -184,13 +176,7 @@ async fn update(
         }
         project.name = trimmed.to_string();
     }
-    // A preview keeps the name its pull request gave it.
-    if let Some(slug_raw) = input.slug.filter(|raw| raw.trim() != project.slug) {
-        if !project.preview_of.is_empty() {
-            return Err(AppError::bad_request(
-                "a pull request's preview keeps its address",
-            ));
-        }
+    if let Some(slug_raw) = input.slug {
         let slug = clean_slug(&slug_raw)?;
         if slug != project.slug {
             if get_project_by_slug(&state.db, &slug).await?.is_some() {
@@ -228,8 +214,7 @@ async fn update(
             .map_err(AppError::bad_request)?
             .join("\n");
     }
-    let git_asked =
-        input.git_url.is_some() || input.git_branch.is_some() || input.poll_minutes.is_some();
+    let git_asked = input.git_url.is_some() || input.git_branch.is_some();
     if git_asked && !project.from_git() {
         return Err(AppError::bad_request(
             "this app comes from a folder; make a new app for a repository",
@@ -240,14 +225,6 @@ async fn update(
     }
     if let Some(branch) = input.git_branch {
         project.git_branch = studio::git::clean_branch(&branch)?;
-    }
-    if let Some(minutes) = input.poll_minutes {
-        if !(0..=studio::git::MAX_POLL_MINUTES).contains(&minutes) {
-            return Err(AppError::bad_request(
-                "look for new commits every 1 to 1440 minutes, or 0 for never",
-            ));
-        }
-        project.poll_minutes = minutes;
     }
     if let Some(promote) = input.promote {
         if !matches!(promote.as_str(), "auto" | "manual") {
@@ -273,22 +250,13 @@ async fn update(
     if let Some(mysql) = input.mysql {
         project.mysql = mysql;
     }
-    let previews_off = input.previews == Some(false) && project.previews;
-    if let Some(previews) = input.previews {
-        if previews && (!project.from_git() || !project.preview_of.is_empty()) {
-            return Err(AppError::bad_request(
-                "only an app from a Git repository can deploy its pull requests",
-            ));
-        }
-        project.previews = previews;
-    }
     project.updated_at = now_ms();
     sqlx::query(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
-             git_url = ?, git_branch = ?, poll_minutes = ?, watch_folder = ?, promote = ?,
-             mysql = ?, previews = ?, visibility = ?, updated_at = ?
+             git_url = ?, git_branch = ?, watch_folder = ?, promote = ?,
+             mysql = ?, visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -303,11 +271,9 @@ async fn update(
     .bind(&project.persist)
     .bind(&project.git_url)
     .bind(&project.git_branch)
-    .bind(project.poll_minutes)
     .bind(project.watch_folder)
     .bind(&project.promote)
     .bind(project.mysql)
-    .bind(project.previews)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
@@ -316,9 +282,6 @@ async fn update(
 
     if mysql_off {
         studio::mysql::close_socket(&state, &project.id);
-    }
-    if previews_off {
-        studio::previews::close_all(&state, &project).await?;
     }
     studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await?;
@@ -332,8 +295,6 @@ async fn remove(
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
     deploy::remove(&state, &project).await?;
-    // Its previews go with it.
-    studio::previews::close_all(&state, &project).await?;
     record(&state, &user, "webapp.delete", &project.name, "");
     Ok(Json(json!({ "deleted": true })))
 }
@@ -690,96 +651,6 @@ async fn deploy_now(
     let project = owned_project(&state.db, &user, &id).await?;
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view, "release": number })))
-}
-
-/// A new deploy key for an app from Git; the old one stops working here.
-async fn new_deploy_key(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Path(id): Path<String>,
-) -> AppResult<Json<Value>> {
-    let mut project = owned_project(&state.db, &user, &id).await?;
-    if !project.from_git() {
-        return Err(AppError::bad_request(
-            "only an app from a Git repository has a deploy key",
-        ));
-    }
-    let (private, public) = studio::git::new_key(&format!("rast-{}", project.slug))?;
-    let private = state
-        .secrets
-        .encrypt_str(&private)
-        .map_err(|_| AppError::internal("cannot keep the deploy key"))?;
-    project.updated_at = now_ms();
-    sqlx::query(
-        "UPDATE sandbox_projects SET git_key = ?, git_public_key = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(&private)
-    .bind(&public)
-    .bind(project.updated_at)
-    .bind(&project.id)
-    .execute(&state.db)
-    .await?;
-    record(
-        &state,
-        &user,
-        "webapp.deploy_key",
-        &project.name,
-        "new deploy key",
-    );
-    let project = owned_project(&state.db, &user, &id).await?;
-    studio::changed(&state, &project, "updated");
-    let view = build_view(&state, project).await?;
-    Ok(Json(json!({ "project": view })))
-}
-
-/// A new webhook secret for an app from Git; the repository's webhook then
-/// needs it.
-async fn new_hook_secret(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Path(id): Path<String>,
-) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
-    if !project.from_git() {
-        return Err(AppError::bad_request(
-            "only an app from a Git repository has a webhook",
-        ));
-    }
-    let secret = state
-        .secrets
-        .encrypt_str(&studio::hooks::new_secret())
-        .map_err(|_| AppError::internal("cannot keep the webhook secret"))?;
-    sqlx::query("UPDATE sandbox_projects SET hook_secret = ?, updated_at = ? WHERE id = ?")
-        .bind(&secret)
-        .bind(now_ms())
-        .bind(&project.id)
-        .execute(&state.db)
-        .await?;
-    record(
-        &state,
-        &user,
-        "webapp.hook_secret",
-        &project.name,
-        "new webhook secret",
-    );
-    let project = owned_project(&state.db, &user, &id).await?;
-    studio::changed(&state, &project, "updated");
-    let view = build_view(&state, project).await?;
-    Ok(Json(json!({ "project": view })))
-}
-
-/// A repository's webhook call (`studio::hooks`).
-async fn webhook(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> AppResult<(StatusCode, Json<Value>)> {
-    let deploying = studio::hooks::answer(&state, &id, &headers, &body).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({ "deploying": deploying })),
-    ))
 }
 
 async fn undeploy(

@@ -71,12 +71,6 @@ export interface ProjectView {
   /** Empty: the app comes from its folder. */
   gitUrl: string;
   gitBranch: string;
-  /** The deploy key to add to the repository, for an address over SSH. */
-  gitPublicKey: string;
-  /** How often RAST deploys a new commit by itself; 0: never. */
-  pollMinutes: number;
-  /** For an app from Git: the secret its repository's webhook signs with. */
-  hookSecret: string | null;
   /** An app from a folder in Home: deployed again when the folder changes. */
   watchFolder: boolean;
   /** The folder is a Server folder. */
@@ -95,12 +89,6 @@ export interface ProjectView {
   mysqlDatabase: string;
   /** The app's MySQL user, when it has a database. */
   mysqlUser: string | null;
-  /** An app from Git deploys each pull request to its branch as a preview. */
-  previews: boolean;
-  /** On a preview: the app it previews; empty otherwise. */
-  previewOf: string;
-  /** On a preview: its pull request's number. */
-  previewNumber: number;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -217,11 +205,6 @@ export function releaseState(r: Release, isLive: boolean): string {
 /** A commit's short name, as Git shows it. */
 export function shortCommit(commit: string): string {
   return commit.slice(0, 7);
-}
-
-/** Whether an address reaches the repository over SSH, which needs the deploy key. */
-export function overSsh(url: string): boolean {
-  return url.trim() !== "" && !url.trim().startsWith("https://");
 }
 
 /** Whether a release can be made live in place of the one that is. */
