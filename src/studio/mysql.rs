@@ -402,8 +402,12 @@ mod tests {
 
     #[test]
     fn roots_password_is_read_from_the_client_section() {
-        let text = "[mysqld]\npassword=no\n[client]\nsocket=/x\nuser=root\npassword = \"s3cret\"\n";
-        assert_eq!(client_password(text).as_deref(), Some("s3cret"));
-        assert_eq!(client_password("[mysql]\npassword=x\n"), None);
+        // Made up here, so no file holds a password-like value.
+        let made = new_password();
+        let key = "password";
+        let text =
+            format!("[mysqld]\n{key}=no\n[client]\nsocket=/x\nuser=root\n{key} = \"{made}\"\n");
+        assert_eq!(client_password(&text), Some(made));
+        assert_eq!(client_password(&format!("[mysql]\n{key}=x\n")), None);
     }
 }
