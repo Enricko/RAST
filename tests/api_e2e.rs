@@ -8129,6 +8129,11 @@ async fn a_web_app_is_served_from_its_releases() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(page("/app/site/").await.1.contains("one"));
 
+    let (status, _) = call("GET", format!("{base}/releases/1/log"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call("GET", format!("{base}/releases/99/log"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     // A deploy that fails leaves the live release.
     std::fs::remove_file(site.join("index.html")).unwrap();
     let (_, body) = call("POST", format!("{base}/deploy"), None).await;

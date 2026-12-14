@@ -247,12 +247,19 @@ pub fn env_of(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap<
     serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))
 }
 
-/// A release's build output so far.
-pub async fn build_log(state: &AppState, id: &str, number: u32) -> String {
-    let path = containers::release_dir(&state.config.data_dir, id, number).join("build.log");
-    tokio::task::spawn_blocking(move || read_tail(&path).unwrap_or_default())
-        .await
-        .unwrap_or_default()
+/// A release's build output so far. The folder is named by what the database
+/// has, not by what was asked for.
+pub async fn build_log(state: &AppState, id: &str, number: u32) -> AppResult<String> {
+    let release = release(&state.db, id, number)
+        .await?
+        .ok_or(AppError::NotFound("this app has no such release"))?;
+    let path =
+        containers::release_dir(&state.config.data_dir, id, release.number).join("build.log");
+    Ok(
+        tokio::task::spawn_blocking(move || read_tail(&path).unwrap_or_default())
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 fn read_tail(path: &Path) -> io::Result<String> {

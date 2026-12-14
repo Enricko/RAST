@@ -277,7 +277,7 @@ async fn release_log(
     Path((id, number)): Path<(String, u32)>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    let text = deploy::build_log(&state, &project.id, number).await;
+    let text = deploy::build_log(&state, &project.id, number).await?;
     Ok(Json(json!({ "log": text })))
 }
 
