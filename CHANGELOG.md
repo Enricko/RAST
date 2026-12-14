@@ -9,6 +9,33 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.13.4] - 2026-12-14
+
+Web Apps deploys websites and web apps from a folder or a public Git
+repository into containers of their own, with domains, checks and rollback.
+MySQL and phpMyAdmin arrive in App Center, windows snap like on Windows, and
+the desktop shows the files of your Desktop folder. Database schema v37 → v50.
+
+### Highlights
+
+- **Web Apps** takes the place of Sandbox Studio: deploy, roll back, promote,
+  and open each app at a domain of its own.
+- **MySQL and phpMyAdmin** for each account, and a database for each web app.
+- **Snap layouts** and a **Desktop folder** on the desktop; **App Center**,
+  **Applications** and **Terminal** have new layouts.
+- **App resources**: one place for the memory and cores of every app.
+
 ### Added
 
 - **Web Apps** (Sandbox Studio before): deploy websites and web apps from a
@@ -20,6 +47,14 @@ this file by `scripts/changelog-section.sh`.
   **Variables**, build and app **Logs**, a `/data` folder that stays between
   deploys, and WebSockets. Apps go on when RAST restarts and come back with
   the server.
+- **MySQL and phpMyAdmin from App Center.** Two new App Center packages: each
+  account's own MySQL server, which RAST runs in a container of the
+  account's while it is switched on (its databases, socket and password in
+  the home folder, no TCP port), and phpMyAdmin for it, served at
+  `/phpmyadmin/` behind RAST's sign-in and signed in to that account's server.
+  Like Terminal and VS Code, other accounts than administrators use them once
+  an administrator allows them; App resources hold for both. See
+  [MySQL and phpMyAdmin](docs/MYSQL.md).
 - **Domains for web apps**, bought from any provider: Web Apps → Domains
   shows the DNS record each needs (and the nameservers to change when a
   Cloudflare Tunnel needs them), asks the domain's own nameservers where it
@@ -70,6 +105,37 @@ this file by `scripts/changelog-section.sh`.
   its first two minutes with the one before it still running, and RAST goes
   back to that one by itself when the new one stops answering. A deploy that
   fails, or goes back, is told in RAST's notifications.
+- **Snap layouts like Windows.** Drag a window to the left or right edge for
+  half the screen, into a corner for a quarter, or to the top to maximize; a
+  bar of layouts drops down near the top middle, and hovering a window's
+  maximize button shows the same layouts (halves, thirds, quarters and more;
+  rows on a portrait screen). After a window snaps, Snap Assist offers your
+  other windows for the free places. Windows snapped together fill the whole
+  screen: dragging the line between two of them resizes both, and when one
+  is closed, maximized or dragged away, its neighbours grow over its place.
+  Snapped windows stay snapped after a reload and on other devices (the
+  desktop session gains the `snapped` state and a `snap` slot).
+- **A Desktop folder in Home.** The desktop shows the files and folders of
+  `/Desktop` in your Home (made for you the first time). Drag files between
+  File Station and the desktop, onto a folder on the desktop, or around the
+  desktop to arrange them; drop files from your computer to upload them.
+  Double-click opens a folder in File Station and a file with its app or a
+  preview; right-click has New folder, Paste, Upload files, Cut, Copy,
+  Rename and Delete. Where each file sits is remembered per browser.
+- **Apps are shortcuts in the Desktop folder.** The apps on the desktop
+  become shortcut files in `/Desktop` (`Terminal.desktop`, a freedesktop.org
+  desktop entry with an `X-RAST-App` key), once per account and in the
+  places they had, so File Station shows the same things as the desktop.
+  Shortcuts show the app's icon and open the app, on the desktop and in File
+  Station; rename, move, copy or delete them like any file. Dragging an app
+  out of Applications, or "Add to desktop", makes a new shortcut. The
+  appearance settings gain `desktopShortcuts` (schema v39).
+- **App resources** (Control Panel → Settings): choose the memory and cores of
+  every app, for administrators and for everyone else. VS Code, the Android
+  phone, MySQL, Terminal sandboxes and App Center apps' browser sessions get
+  their account's choice; an App Center app's own server gets the larger of
+  the two. More applies to what is running at once, less the next time it
+  starts. The address is `/api/settings/app-resources`.
 
 ### Changed
 
@@ -78,7 +144,12 @@ this file by `scripts/changelog-section.sh`.
   in the project's folder is online after the next deploy, for plain pages
   too. Files whose name starts with a dot (`.env`, `.git`) are never served,
   except `.well-known`.
-
+- Apps have no limit on memory or cores until an administrator chooses one in
+  App resources, as on a desktop computer. This takes away the fixed limits
+  they had: 4 GB or 2 GB and 2 cores for VS Code; 1 GB, 2 CPUs, 512 processes
+  and a 512 MB `/tmp` for Terminal sandboxes; 5 GB, 6 cores, 2048 processes
+  and a 512 MB `/tmp` for the Android phone; 1 GB and 256 tasks for App Center
+  apps; 2 GB and 1024 or 512 tasks for browser sessions.
 - The **Applications** window (the desktop's Applications icon) is laid out
   like App Center: a wide search, a sidebar with **All apps**, **On the
   taskbar**, **On the desktop** and the groups **Everyday**, **Developer
@@ -88,19 +159,6 @@ this file by `scripts/changelog-section.sh`.
   Show in App Center, and small marks show which apps are on the taskbar or
   the desktop. When no app matches a search, **Search App Center** looks
   there.
-
-- Control Panel → Settings → **VS Code** is now **App resources**: its
-  memory and cores, for administrators and for everyone else, hold for every
-  app. VS Code, the Android phone, Terminal sandboxes and App Center apps'
-  browser sessions get their account's choice; an App Center app's own
-  server gets the larger of the two. Until someone chooses there is no limit,
-  as on a desktop computer. This takes away the fixed limits they had: 1 GB,
-  2 CPUs, 512 processes and a 512 MB `/tmp` for Terminal sandboxes; 5 GB, 6
-  cores, 2048 processes and a 512 MB `/tmp` for the Android phone; 1 GB and
-  256 tasks for App Center apps; 2 GB and 1024 or 512 tasks for browser
-  sessions. `/api/settings/vscode` is now `/api/settings/app-resources` (the
-  old address still answers).
-
 - VS Code has no limit on processes anymore, and its `/tmp` has the kernel's
   usual size: builds and coding agents in its terminals no longer stop VS
   Code's terminals and previews after a while. Its memory and cores stay as
@@ -109,7 +167,6 @@ this file by `scripts/changelog-section.sh`.
 - VS Code runs as long as its window is open on the desktop, also when the
   browser tab is closed or you signed out, and stops 2 minutes after the
   window is closed (no more stop after 30 minutes without a window).
-
 - App Center looks like an app store: one search over everything, a sidebar
   with **Home**, **Apps**, **Developer tools**, **Server**, **Installed** and
   **Updates**, cards with icons and a short description, a featured app on
@@ -156,67 +213,6 @@ this file by `scripts/changelog-section.sh`.
   come back after signing out and in, in another browser or on another
   device (needs the code-server package's window that saves them). Database
   change: `code_browser_state` (schema v38).
-
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
-
-### Added
-
-- **MySQL and phpMyAdmin from App Center.** Two new App Center packages: each
-  account's own MySQL server, which RAST runs in a container of the
-  account's while it is switched on (its databases, socket and password in
-  the home folder, no TCP port), and phpMyAdmin for it, served at
-  `/phpmyadmin/` behind RAST's sign-in and signed in to that account's server.
-  Like Terminal and VS Code, other accounts than administrators use them once
-  an administrator allows them; App resources hold for both. See
-  [MySQL and phpMyAdmin](docs/MYSQL.md).
-
-- **Snap layouts like Windows.** Drag a window to the left or right edge for
-  half the screen, into a corner for a quarter, or to the top to maximize; a
-  bar of layouts drops down near the top middle, and hovering a window's
-  maximize button shows the same layouts (halves, thirds, quarters and more;
-  rows on a portrait screen). After a window snaps, Snap Assist offers your
-  other windows for the free places. Windows snapped together fill the whole
-  screen: dragging the line between two of them resizes both, and when one
-  is closed, maximized or dragged away, its neighbours grow over its place.
-  Snapped windows stay snapped after a reload and on other devices (the
-  desktop session gains the `snapped` state and a `snap` slot).
-- **A Desktop folder in Home.** The desktop shows the files and folders of
-  `/Desktop` in your Home (made for you the first time). Drag files between
-  File Station and the desktop, onto a folder on the desktop, or around the
-  desktop to arrange them; drop files from your computer to upload them.
-  Double-click opens a folder in File Station and a file with its app or a
-  preview; right-click has New folder, Paste, Upload files, Cut, Copy,
-  Rename and Delete. Where each file sits is remembered per browser.
-- **Apps are shortcuts in the Desktop folder.** The apps on the desktop
-  become shortcut files in `/Desktop` (`Terminal.desktop`, a freedesktop.org
-  desktop entry with an `X-RAST-App` key), once per account and in the
-  places they had, so File Station shows the same things as the desktop.
-  Shortcuts show the app's icon and open the app, on the desktop and in File
-  Station; rename, move, copy or delete them like any file. Dragging an app
-  out of Applications, or "Add to desktop", makes a new shortcut. The
-  appearance settings gain `desktopShortcuts` (schema v39).
-- **Choose VS Code's memory and processor cores** in Control Panel → Settings →
-  VS Code, for administrators and for other users, or no limit. More applies to a running VS
-  Code at once, and its terminals and builds go on; less memory applies the
-  next time it starts.
-
-### Changed
-
-- VS Code has no limit on memory or processor cores until an administrator
-  chooses one (before: 4 GB for administrators, 2 GB for other users, and 2
-  cores), as on a desktop computer.
-
-### Fixed
-
 - **Flutter, Java, Kotlin, Gradle and Maven install from App Center again.**
   RAST checks a runtime after downloading it, and that check stopped Java and
   Flutter for a limit of RAST's own service (it may not run programs that
@@ -225,6 +221,22 @@ this file by `scripts/changelog-section.sh`.
   other failure still refuses the install.
 - **Flutter installs on servers with an `/etc/gitconfig`** (Git LFS creates
   one): the check leaves the server's git settings out.
+
+### Upgrade notes
+
+- Update with Control Panel → Update or `sudo rast update`. The database moves
+  from schema v37 to v50 at the first start. RAST 0.13.3 cannot open it
+  afterwards: to go back, restore the backup made before the update.
+- Projects in Sandbox Studio are in Web Apps after the update, with their
+  files. Deploy each one once to bring it online. Web Apps needs Docker (App
+  Center → Docker).
+- For web apps' own domains, send them to the new listener `apps_bind`
+  (`127.0.0.1:8722` by default), from your reverse proxy or your Cloudflare
+  Tunnel's catch-all rule. RAST's own address stays as it is.
+- A web app that is open to everyone can be opened by anyone who knows its
+  address. Give it production settings in **Variables** first, for example
+  `APP_DEBUG=false` for Laravel.
+- MySQL and phpMyAdmin from App Center need this version.
 
 ## [0.13.3] - 2026-12-12
 
