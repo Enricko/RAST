@@ -70,6 +70,12 @@ export interface ProjectView {
   gitPublicKey: string;
   /** How often RAST deploys a new commit by itself; 0: never. */
   pollMinutes: number;
+  /** For an app from Git: the secret its repository's webhook signs with. */
+  hookSecret: string | null;
+  /** An app from a folder in Home: deployed again when the folder changes. */
+  watchFolder: boolean;
+  /** The folder is a Server folder. */
+  onServer: boolean;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;

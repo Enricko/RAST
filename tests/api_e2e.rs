@@ -6071,6 +6071,155 @@ async fn a_web_app_from_git_gets_a_deploy_key_and_its_settings() {
 }
 
 #[tokio::test]
+async fn a_web_apps_webhook_has_to_be_signed_and_a_folder_can_be_watched() {
+    use hmac::Mac;
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Shop", "gitUrl": "https://github.com/you/shop.git"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let secret = body["project"]["hookSecret"].as_str().unwrap().to_string();
+    assert_eq!(secret.len(), 48, "{body}");
+    let hook = format!("/api/studio/hooks/{id}");
+    let call = |event: &str, payload: &Value, key: &str| {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(&bytes);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", event.parse().unwrap());
+        headers.insert(
+            "x-hub-signature-256",
+            format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+                .parse()
+                .unwrap(),
+        );
+        (bytes, headers)
+    };
+    let push = |branch: &str| json!({"ref": format!("refs/heads/{branch}"), "after": "abc"});
+
+    // Unsigned, or signed with another secret: refused, nothing starts.
+    let (status, _) = server
+        .request_raw(
+            "POST",
+            &hook,
+            serde_json::to_vec(&push("main")).unwrap(),
+            "application/json",
+            HeaderMap::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (bytes, headers) = call("push", &push("main"), "not the secret");
+    let (status, _) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A ping and a push to another branch are answered and deploy nothing.
+    for (event, payload) in [("ping", json!({"zen": "hi"})), ("push", push("other"))] {
+        let (bytes, headers) = call(event, &payload, &secret);
+        let (status, body) = server
+            .request_raw("POST", &hook, bytes, "application/json", headers)
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{event}");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["deploying"], false, "{event}");
+    }
+    let (bytes, headers) = call("push", &push("main"), &secret);
+    let (status, body) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deploying"], true);
+
+    // A new secret: the old one stops working.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("/api/studio/projects/{id}/hook-secret"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["project"]["hookSecret"], secret.as_str());
+    let (bytes, headers) = call("push", &push("main"), &secret);
+    let (status, _) = server
+        .request_raw("POST", &hook, bytes, "application/json", headers)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // An app from Git has no folder to watch.
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{id}"),
+            Some(json!({"watchFolder": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // An app from a folder: no webhook, and its folder can be watched.
+    let site = server.state.storage.homes_root.join("admin/watched");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>hi</p>").unwrap();
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Watched", "folder": "/watched"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["project"]["hookSecret"].is_null(), "{body}");
+    assert_eq!(body["project"]["watchFolder"], false);
+    assert_eq!(body["project"]["onServer"], false);
+    let plain = body["project"]["id"].as_str().unwrap().to_string();
+    let (bytes, headers) = call("push", &push("main"), &secret);
+    let (status, _) = server
+        .request_raw(
+            "POST",
+            &format!("/api/studio/hooks/{plain}"),
+            bytes,
+            "application/json",
+            headers,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{plain}"),
+            Some(json!({"watchFolder": true})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["watchFolder"], true);
+    let (status, _, body) = server
+        .request(
+            "POST",
+            &format!("/api/studio/projects/{plain}/hook-secret"),
+            None,
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
 async fn control_panel_is_always_available_to_users_with_restricted_endpoints() {
     let server = TestServer::start().await;
     server

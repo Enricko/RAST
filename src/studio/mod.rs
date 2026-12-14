@@ -12,6 +12,7 @@ pub mod containers;
 pub mod deploy;
 pub mod domains;
 pub mod git;
+pub mod hooks;
 pub mod package;
 pub mod plan;
 pub mod project_file;
@@ -81,6 +82,11 @@ pub struct SandboxProject {
     pub git_public_key: String,
     /// How often RAST looks for a new commit and deploys it; 0: never.
     pub poll_minutes: i64,
+    /// What the repository's webhook signs its calls with, encrypted.
+    #[serde(skip)]
+    pub hook_secret: String,
+    /// An app from a folder is deployed by itself when the folder changed.
+    pub watch_folder: bool,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -117,6 +123,10 @@ pub struct ProjectView {
     /// Names only: values are asked for on their own.
     pub env_names: Vec<String>,
     pub domains: Vec<domains::Domain>,
+    /// For an app from Git: what its repository's webhook is set up with.
+    pub hook_secret: Option<String>,
+    /// The folder is a Server folder, outside every Home.
+    pub on_server: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -254,6 +264,8 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         git_key: row.get("git_key"),
         git_public_key: row.get("git_public_key"),
         poll_minutes: row.get("poll_minutes"),
+        hook_secret: row.get("hook_secret"),
+        watch_folder: row.get::<i64, _>("watch_folder") != 0,
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -398,6 +410,13 @@ pub async fn create_project(
                 String::new(),
             ),
         };
+    let hook_secret = match git_url.is_empty() {
+        true => String::new(),
+        false => state
+            .secrets
+            .encrypt_str(&hooks::new_secret())
+            .map_err(|_| AppError::internal("cannot keep the webhook secret"))?,
+    };
     let mode = validate_mode(input.mode.as_deref().unwrap_or("auto"))?;
     let visibility = validate_visibility(input.visibility.as_deref().unwrap_or("public"))?;
     let build_command = clean_command(input.build_command.as_deref().unwrap_or(""))?;
@@ -407,8 +426,8 @@ pub async fn create_project(
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, git_key, git_public_key, deployed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, git_key, git_public_key, hook_secret, deployed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&id)
     .bind(user.id)
@@ -424,6 +443,7 @@ pub async fn create_project(
     .bind(&git_branch)
     .bind(&git_key)
     .bind(&git_public_key)
+    .bind(&hook_secret)
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -616,6 +636,11 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         live,
         env_names,
         domains: domains::of_project(&state.db, &project.id).await?,
+        hook_secret: match project.hook_secret.as_str() {
+            "" => None,
+            kept => state.secrets.decrypt_string(kept).ok(),
+        },
+        on_server,
         project,
     })
 }

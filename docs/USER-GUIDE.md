@@ -350,8 +350,22 @@ container of the app, never on the server itself.
   many minutes and deploys a new commit, through the same checks as any
   deploy. A commit is deployed once, also when its deploy failed: push a fix,
   or deploy by hand.
+- **Webhook**: to deploy right after a push, add a webhook to the repository
+  with the address and secret in **Settings → Source**. On GitHub and Gitea:
+  the repository's Settings → Webhooks, content type `application/json`,
+  that secret, push events. On GitLab the secret goes in **Secret token**.
+  A call that is not signed with the secret is refused; a push to another
+  branch, or a ping, deploys nothing. The server has to be reachable from the
+  internet for this, and **New secret** makes another one.
 
 Submodules and Git LFS files are not fetched.
+
+An app from a folder in Home or a shared folder can be deployed again by
+itself when the folder changes: turn on **Settings → Source → Deploy when
+the folder changes**. Once the app is deployed, RAST looks at the folder
+every 15 seconds and deploys it after 20 seconds without changes, through
+the same checks. `node_modules`, `vendor`, `.git` and the other folders a
+deploy makes anew are left out.
 
 ### Checks before it goes live
 

@@ -1522,7 +1522,7 @@ async fn fetch_project(
 }
 
 /// Folders a deploy makes anew, or that are not part of the app.
-fn left_behind(root: &Path, relative: &Path) -> bool {
+pub(crate) fn left_behind(root: &Path, relative: &Path) -> bool {
     let name = relative.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let top = relative.components().count() == 1;
     match name {
