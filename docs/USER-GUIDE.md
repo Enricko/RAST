@@ -422,11 +422,13 @@ Each deployment is a fresh copy of the project, so files the app writes there
 **Settings → Data kept between deploys**, one per line, live in the app's
 `/data` folder instead, and the deployment gets a link to them. The first
 deploy moves what the project has there into `/data`; later deploys keep what
-the app wrote and drop their own copy.
+the app wrote and drop their own copy. A path the project does not have yet
+becomes an empty folder; one with an extension, such as `app.db`, is a file
+the app makes itself.
 
 When the field is empty, RAST keeps what it knows each framework needs:
-Laravel's `storage` and `database/database.sqlite`, and Django's
-`db.sqlite3`. Paths are inside the project, such as `storage` or
+Laravel's `storage` and `database/database.sqlite` (Laravel for Rust too),
+and Django's `db.sqlite3`. Paths are inside the project, such as `storage` or
 `instance/app.db`.
 
 ### The project's rast.toml

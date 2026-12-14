@@ -134,6 +134,19 @@ pub fn detect_with(dir: &Path, dockerfile: bool) -> Plan {
     }
 }
 
+/// Whether the folder has a program on Laravel for Rust.
+pub fn is_laravel_rust(dir: &Path) -> bool {
+    let manifest = read(dir, "Cargo.toml").parse::<toml::Table>();
+    manifest.is_ok_and(|manifest| depends_on(&manifest, "laravel-rust"))
+}
+
+fn depends_on(manifest: &toml::Table, krate: &str) -> bool {
+    manifest
+        .get("dependencies")
+        .and_then(|list| list.get(krate))
+        .is_some()
+}
+
 /// A Rust program: the package's binary, as Cargo would run it.
 fn rust(dir: &Path) -> Option<Plan> {
     let manifest: toml::Table = read(dir, "Cargo.toml").parse().ok()?;
@@ -163,13 +176,7 @@ fn rust(dir: &Path) -> Option<Plan> {
     let build = format!(
         "export CARGO_TARGET_DIR=/cache/target\ncargo build --release{locked} --bin {name}\ncp /cache/target/release/{name} .rast-app"
     );
-    let uses = |krate: &str| {
-        manifest
-            .get("dependencies")
-            .and_then(|list| list.get(krate))
-            .is_some()
-    };
-    Some(if uses("laravel-rust") {
+    Some(if depends_on(&manifest, "laravel-rust") {
         Plan::new(
             "Laravel for Rust",
             &build,

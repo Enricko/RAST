@@ -59,8 +59,8 @@ this file by `scripts/changelog-section.sh`.
   check, a command before it goes live and the paths kept between deploys;
   Settings still come first. Paths kept between deploys live in `/data`, so a
   SQLite database or uploads are no longer lost on the next deploy, and
-  Laravel's `storage` and SQLite file and Django's `db.sqlite3` are kept
-  without any setting. A command before it goes live (database migrations,
+  Laravel's `storage` and SQLite file (Laravel for Rust too) and Django's
+  `db.sqlite3` are kept without any setting. A command before it goes live (database migrations,
   for example) runs in the new deployment after a copy of `/data` is kept.
 - **Checks before a web app goes live**: a deploy goes through stages (copy,
   build, tests, start, check) and Deployments shows the one it is at or
