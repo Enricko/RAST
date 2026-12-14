@@ -327,6 +327,28 @@ need Docker; plain pages need neither.
 
 - **Deployments**: every deploy with its build log. The live one and the one
   before it are kept, and **Roll back** switches in seconds.
+
+### Checks before it goes live
+
+Every deploy goes through the same stages, and **Deployments** shows the one
+it is at, or the one it stopped at: copying the project, the build, the
+tests, the start, and the check that the app answers. A deployment that fails
+any of them never reaches visitors; the live one simply stays, and RAST's
+notifications say where it stopped.
+
+In **Settings → Checks before it goes live**:
+
+- **Test command**, such as `npm test`, `php artisan test` or `pytest`, runs
+  after the build in the build's container, without the app's data
+  (`/data`). Its output follows the build's in the build log.
+- **Health check path**, such as `/health`, has to answer 2xx or 3xx three
+  times in a row. RAST asks it at `http://localhost:$PORT`, so an app that
+  checks the host name has to allow `localhost`. Empty: any answer at `/`
+  counts, a sign-in page or a 404 too.
+
+A new server is watched for its first two minutes while the one before it
+keeps running. When it stops answering three times in a row, RAST makes the
+one before it live again by itself and tells you.
 - **Variables**: `NAME=value` lines as in a `.env` file, kept encrypted and
   given to the build and the app. Deploy again after a change.
 - **Logs**: what the app prints.

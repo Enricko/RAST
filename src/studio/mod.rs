@@ -60,6 +60,11 @@ pub struct SandboxProject {
     pub build_command: String,
     pub command: String,
     pub public_dir: String,
+    /// Run after the build; a release whose tests fail does not go live.
+    pub test_command: String,
+    /// Empty: any HTTP answer at `/` means the app works. Else this path
+    /// has to answer 2xx or 3xx ([`deploy::healthy`]).
+    pub health_path: String,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -172,6 +177,22 @@ pub fn clean_rel_dir(raw: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
+/// The path an app's health is asked at: empty, or `/` and printable
+/// characters without spaces, as a request line takes it.
+pub fn clean_health_path(raw: &str) -> AppResult<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let printable = text.bytes().all(|b| b.is_ascii_graphic());
+    if !text.starts_with('/') || text.starts_with("//") || !printable || text.len() > 256 {
+        return Err(AppError::bad_request(
+            "the health check path starts with / and has no spaces, for example /health",
+        ));
+    }
+    Ok(text.to_string())
+}
+
 /// A command of the project: one script, no NUL, not endless.
 pub fn clean_command(raw: &str) -> AppResult<String> {
     let text = raw.trim();
@@ -192,6 +213,8 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         build_command: row.get("build_command"),
         command: row.get("command"),
         public_dir: row.get("public_dir"),
+        test_command: row.get("test_command"),
+        health_path: row.get("health_path"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -526,6 +549,22 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_health_check_path_is_a_path() {
+        assert_eq!(clean_health_path("  ").unwrap(), "");
+        assert_eq!(clean_health_path(" /health ").unwrap(), "/health");
+        assert_eq!(clean_health_path("/up?db=1").unwrap(), "/up?db=1");
+        for bad in [
+            "health",
+            "/a b",
+            "//other.example.test",
+            "/x\r\nHost: y",
+            "/é",
+        ] {
+            assert!(clean_health_path(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn clean_slug_validates_and_normalizes() {

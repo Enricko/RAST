@@ -173,7 +173,12 @@ struct Spec<'a> {
     image: &'a str,
     command: &'a str,
     build: bool,
+    /// A build that runs the tests: its output goes after the build's.
+    tests: bool,
 }
+
+/// What a release's tests print first in its build log.
+pub const TESTS_HEADER: &str = "== RAST: tests ==";
 
 /// `docker run …` for a release or its build.
 fn run_args(spec: Spec<'_>) -> Vec<OsString> {
@@ -282,7 +287,13 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     }
     run.push(spec.image.into());
     run.extend(args(&["/bin/bash", "-c"]));
-    run.push(if spec.build {
+    run.push(if spec.build && spec.tests {
+        format!(
+            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{TESTS_HEADER}'\nset -e\n{BUILD_TOOLS}{}",
+            spec.command
+        )
+        .into()
+    } else if spec.build {
         // Its output goes where RAST reads it while it runs.
         format!(
             "exec >/release/build.log 2>&1\nset -e\n{BUILD_TOOLS}{}",
@@ -392,7 +403,7 @@ impl WebApps {
         command: &str,
         env: &BTreeMap<String, String>,
         limits: Limits,
-        build: bool,
+        (build, tests): (bool, bool),
     ) -> Result<(bool, String), Refusal> {
         if command.trim().is_empty() || command.len() > MAX_COMMAND || command.contains('\0') {
             return Err(Refusal::new("invalid", "not a command"));
@@ -421,6 +432,7 @@ impl WebApps {
             image: &self.sandbox.image,
             command,
             build,
+            tests,
         });
         let mut docker = docker_command(&self.options);
         docker
@@ -497,9 +509,10 @@ impl WebApps {
                 command,
                 env,
                 limits,
+                tests,
             } => {
                 let (ok, error) = self
-                    .start_container((&app, release), &command, &env, limits, true)
+                    .start_container((&app, release), &command, &env, limits, (true, tests))
                     .await?;
                 Ok(json!({"success": ok, "error": error}))
             }
@@ -511,7 +524,7 @@ impl WebApps {
                 limits,
             } => {
                 let (ok, error) = self
-                    .start_container((&app, release), &command, &env, limits, false)
+                    .start_container((&app, release), &command, &env, limits, (false, false))
                     .await?;
                 if !ok {
                     let _ = self
@@ -685,7 +698,7 @@ mod tests {
             uid: 993,
             gid: 980,
         };
-        let run = |build| {
+        let run = |build, tests| {
             run_args(Spec {
                 name: "rast-web-x-2",
                 data_dir: Path::new("/d"),
@@ -698,13 +711,14 @@ mod tests {
                 image: "rast-shell:1",
                 command: "npm start",
                 build,
+                tests,
             })
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ")
         };
-        let live = run(false);
+        let live = run(false, false);
         for part in [
             "--user 993:980",
             "--read-only",
@@ -720,9 +734,13 @@ mod tests {
         assert!(!live.contains("docker.sock") && !live.contains("target=/release"));
         assert!(live.ends_with("/bin/bash -c npm start"));
         // A build reaches neither the app's data nor a port.
-        let build = run(true);
+        let build = run(true, false);
         assert!(!build.contains("--publish") && !build.contains("target=/data"));
-        assert!(build.contains("--rm") && build.contains("/release/build.log"));
+        assert!(build.contains("--rm") && build.contains("exec >/release/build.log"));
+        // Tests run like a build, after it in the same log, without the data.
+        let tests = run(true, true);
+        assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
+        assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
     }
 
     #[test]

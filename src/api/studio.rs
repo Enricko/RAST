@@ -19,9 +19,9 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
     studio::{
-        self, build_view, clean_command, clean_rel_dir, clean_slug, containers, create_project,
-        deploy, domains, get_project_by_slug, list_projects, owned_project, package, serve,
-        validate_mode, validate_visibility, CreateProjectInput,
+        self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug, containers,
+        create_project, deploy, domains, get_project_by_slug, list_projects, owned_project,
+        package, serve, validate_mode, validate_visibility, CreateProjectInput,
     },
 };
 
@@ -121,6 +121,8 @@ struct UpdateInput {
     build_command: Option<String>,
     command: Option<String>,
     public_dir: Option<String>,
+    test_command: Option<String>,
+    health_path: Option<String>,
     visibility: Option<String>,
 }
 
@@ -163,13 +165,20 @@ async fn update(
     if let Some(public_dir) = input.public_dir {
         project.public_dir = clean_rel_dir(&public_dir)?;
     }
+    if let Some(command) = input.test_command {
+        project.test_command = clean_command(&command)?;
+    }
+    if let Some(path) = input.health_path {
+        project.health_path = clean_health_path(&path)?;
+    }
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
     project.updated_at = now_ms();
     sqlx::query(
         "UPDATE sandbox_projects
-         SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?, visibility = ?, updated_at = ?
+         SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
+             test_command = ?, health_path = ?, visibility = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -178,6 +187,8 @@ async fn update(
     .bind(&project.build_command)
     .bind(&project.command)
     .bind(&project.public_dir)
+    .bind(&project.test_command)
+    .bind(&project.health_path)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)

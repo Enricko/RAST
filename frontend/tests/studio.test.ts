@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
-import type { DomainSetup, Release, WebDomain } from "../src/apps/studio/model";
+import { releaseState, type DomainSetup, type Release, type WebDomain } from "../src/apps/studio/model";
 
 test("Web Apps formats /app/<slug> URLs and exposes AI control commands", () => {
   assert.equal(fullDeployUrl("https://rast.example.com/", "/app/portfolio/"), "https://rast.example.com/app/portfolio/");
@@ -22,11 +22,21 @@ test("variables survive being shown and saved again", () => {
 });
 
 test("only a kept, finished deployment that is not live can be rolled back to", () => {
-  const release: Release = { number: 3, state: "ready", kind: "", mode: "static", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: 1 };
+  const release: Release = { number: 3, state: "ready", stage: "live", kind: "", mode: "static", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: 1 };
   assert.equal(canRollBack(release, 4), true);
   assert.equal(canRollBack(release, 3), false);
   assert.equal(canRollBack({ ...release, files: false }, 4), false);
   assert.equal(canRollBack({ ...release, state: "failed" }, 4), false);
+});
+
+test("a deployment says where it is, and where it stopped", () => {
+  const release: Release = { number: 5, state: "building", stage: "test", kind: "", mode: "server", command: "", publicDir: "", error: null, files: true, createdBy: "a", createdAt: 0, finishedAt: null };
+  assert.equal(releaseState(release, false), "Running the tests…");
+  assert.equal(releaseState({ ...release, state: "failed" }, false), "Failed at the tests");
+  assert.equal(releaseState({ ...release, state: "failed", stage: "" }, false), "Failed");
+  assert.equal(releaseState({ ...release, state: "ready", stage: "watch" }, true), "Live, watched for its first minutes");
+  assert.equal(releaseState({ ...release, state: "ready", stage: "live" }, true), "Live");
+  assert.equal(releaseState({ ...release, state: "ready", stage: "live" }, false), "Earlier");
 });
 
 test("a domain is read from what people paste", () => {

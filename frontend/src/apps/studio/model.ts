@@ -1,8 +1,12 @@
 export type AppStatus = "new" | "deploying" | "running" | "stopped" | "down" | "failed";
 
+/** Where a deploy is, or where it stopped; empty for older deployments. */
+export type Stage = "" | "copy" | "build" | "test" | "start" | "check" | "watch" | "live";
+
 export interface Release {
   number: number;
   state: "building" | "ready" | "failed";
+  stage: Stage;
   kind: string;
   mode: "static" | "server";
   command: string;
@@ -49,6 +53,10 @@ export interface ProjectView {
   buildCommand: string;
   command: string;
   publicDir: string;
+  /** Run after the build; empty: no tests. */
+  testCommand: string;
+  /** Empty: any answer at / means the app works. */
+  healthPath: string;
   visibility: "public" | "auth" | "private";
   deployed: boolean;
   deployedAt: number | null;
@@ -118,6 +126,36 @@ export const STATUS_LABEL: Record<AppStatus, string> = {
   down: "Down",
   failed: "Deploy failed",
 };
+
+const AT: Record<Stage, string> = {
+  "": "",
+  copy: "copying the project",
+  build: "the build",
+  test: "the tests",
+  start: "the start",
+  check: "the check that it answers",
+  watch: "its first minutes live",
+  live: "",
+};
+
+const NOW: Record<Stage, string> = {
+  "": "Building…",
+  copy: "Copying…",
+  build: "Building…",
+  test: "Running the tests…",
+  start: "Starting…",
+  check: "Checking that it answers…",
+  watch: "Building…",
+  live: "Building…",
+};
+
+/** A deployment's state as its row says it. */
+export function releaseState(r: Release, isLive: boolean): string {
+  if (r.state === "building") return NOW[r.stage];
+  if (r.state === "failed") return AT[r.stage] ? `Failed at ${AT[r.stage]}` : "Failed";
+  if (isLive) return r.stage === "watch" ? "Live, watched for its first minutes" : "Live";
+  return "Earlier";
+}
 
 /** Whether a release can be made live in place of the one that is. */
 export function canRollBack(release: Release, live: number | null): boolean {

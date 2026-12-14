@@ -103,13 +103,16 @@ pub fn check_env(env: &BTreeMap<String, String>) -> Result<(), String> {
 #[serde(tag = "do", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
     /// Run `command` once in the release's folder; what it prints goes to
-    /// the release's `build.log`: `{exit}`.
+    /// the release's `build.log`: `{exit}`. `tests`: the release's tests,
+    /// after its build, added to the same log.
     Build {
         app: String,
         release: u32,
         command: String,
         env: BTreeMap<String, String>,
         limits: Limits,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tests: bool,
     },
     /// Start the release, next to one that runs already: `{port}`, on this
     /// server's loopback address.
@@ -227,6 +230,25 @@ mod tests {
         ] {
             assert!(!valid_app(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_build_without_tests_reads_as_before() {
+        let build = |tests| Request::Build {
+            app: "3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f".into(),
+            release: 2,
+            command: "npm test".into(),
+            env: BTreeMap::new(),
+            limits: Limits::NONE,
+            tests,
+        };
+        // A worker from before tests were asked for still takes a build.
+        let plain = serde_json::to_value(build(false)).unwrap();
+        assert!(plain.get("tests").is_none(), "{plain}");
+        let tests = serde_json::to_value(build(true)).unwrap();
+        assert_eq!(tests["tests"], true);
+        let back: Request = serde_json::from_value(plain).unwrap();
+        assert_eq!(back, build(false));
     }
 
     #[test]

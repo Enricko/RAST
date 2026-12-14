@@ -40,6 +40,15 @@ const KEPT_BEFORE: usize = 1;
 const HISTORY: i64 = 30;
 /// How long a new release gets to answer its first request.
 const ANSWER_WITHIN: Duration = Duration::from_secs(90);
+/// With a health check path: the answers in a row that make a release
+/// healthy.
+const HEALTHY_IN_A_ROW: u32 = 3;
+/// How long a new release is watched once people get it; the one before
+/// it keeps running meanwhile, for a quick way back.
+const WATCH: Duration = Duration::from_secs(120);
+const WATCH_STEP: Duration = Duration::from_secs(10);
+/// Checks in a row that a watched release fails before RAST goes back.
+const WATCH_MISSES: u32 = 3;
 /// How long what runs is believed before Docker is asked again.
 const FRESH: Duration = Duration::from_secs(5);
 /// The most of a build's output that is shown.
@@ -53,6 +62,9 @@ pub struct Release {
     pub number: u32,
     /// `building`, `ready` or `failed`.
     pub state: String,
+    /// Where the deploy is, or where it stopped: `copy`, `build`, `test`,
+    /// `start`, `check`, `watch` or `live`; empty for older releases.
+    pub stage: String,
     pub kind: String,
     pub mode: String,
     pub command: String,
@@ -210,6 +222,7 @@ fn row_to_release(row: &sqlx::sqlite::SqliteRow) -> Release {
     Release {
         number: row.get::<i64, _>("number") as u32,
         state: row.get("state"),
+        stage: row.get("stage"),
         kind: row.get("kind"),
         mode: row.get("mode"),
         command: row.get("command"),
@@ -300,8 +313,8 @@ pub async fn begin(
         resolve_project_dir(state, project).await?;
     }
     let number: i64 = sqlx::query_scalar(
-        "INSERT INTO web_app_releases (project_id, number, state, created_by, created_at)
-         SELECT ?1, COALESCE(MAX(number), 0) + 1, 'building', ?2, ?3
+        "INSERT INTO web_app_releases (project_id, number, state, stage, created_by, created_at)
+         SELECT ?1, COALESCE(MAX(number), 0) + 1, 'building', 'copy', ?2, ?3
          FROM web_app_releases WHERE project_id = ?1
          RETURNING number",
     )
@@ -318,6 +331,24 @@ pub async fn begin(
         if let Err(error) = &result {
             tracing::warn!(project = %project.id, release = number, %error, "a web app's deploy failed");
             fail(&state, &project, number, error).await;
+            let stage = release(&state.db, &project.id, number)
+                .await
+                .ok()
+                .flatten()
+                .map(|one| one.stage)
+                .unwrap_or_default();
+            notify(
+                &state,
+                &project,
+                "error",
+                format!("{} was not deployed", project.name),
+                format!(
+                    "Deployment #{number} stopped at {}: {}",
+                    stage_name(&stage),
+                    first_line(error)
+                ),
+            )
+            .await;
         }
         prune(&state, &project.id).await;
         // Windows that hear of it find the app ready for the next deploy.
@@ -348,6 +379,50 @@ async fn fail(state: &AppState, project: &SandboxProject, number: u32, error: &s
     .bind(number)
     .execute(&state.db)
     .await;
+}
+
+/// Where the release's deploy is now.
+async fn set_stage(state: &AppState, id: &str, number: u32, stage: &str) {
+    let set =
+        sqlx::query("UPDATE web_app_releases SET stage = ? WHERE project_id = ? AND number = ?")
+            .bind(stage)
+            .bind(id)
+            .bind(number)
+            .execute(&state.db)
+            .await;
+    if let Err(error) = set {
+        tracing::warn!(project = id, release = number, %error, "cannot note a deploy's stage");
+    }
+}
+
+/// A stage as a notification says it.
+fn stage_name(stage: &str) -> &'static str {
+    match stage {
+        "copy" => "copying the project",
+        "build" => "the build",
+        "test" => "the tests",
+        "start" | "check" => "the check that the app answers",
+        "watch" => "the first minutes live",
+        _ => "the deploy",
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default().trim()
+}
+
+/// Tell the project's owner in RAST's notifications.
+async fn notify(
+    state: &AppState,
+    project: &SandboxProject,
+    kind: &str,
+    title: String,
+    body: String,
+) {
+    let note = crate::notifications::NewNotification::new("studio", "Web Apps", kind, title)
+        .body(body)
+        .action("studio", None);
+    let _ = crate::notifications::create(&state.db, &state.events, project.owner_id, note).await;
 }
 
 async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Result<(), String> {
@@ -396,6 +471,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     save_plan(state, project, number, &plan)
         .await
         .map_err(text)?;
+    set_stage(state, &project.id, number, "build").await;
     changed(state, project, "building");
 
     if !plan.build.is_empty() {
@@ -405,6 +481,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             command: plan.build.clone(),
             env: env.clone(),
             limits,
+            tests: false,
         };
         let built = state
             .studio
@@ -427,6 +504,37 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         }
     }
 
+    if !project.test_command.is_empty() {
+        set_stage(state, &project.id, number, "test").await;
+        changed(state, project, "testing");
+        let request = Request::Build {
+            app: project.id.clone(),
+            release: number,
+            command: project.test_command.clone(),
+            env: env.clone(),
+            limits,
+            tests: true,
+        };
+        let tested = state
+            .studio
+            .client
+            .call(&request)
+            .await
+            .map_err(|refused| refused.message)?;
+        if tested["success"] != Value::Bool(true) {
+            let why = tested["error"].as_str().unwrap_or_default().trim();
+            return Err(if why.is_empty() {
+                "the tests failed; the build log shows which".into()
+            } else {
+                format!("the tests failed: {why}")
+            });
+        }
+    }
+
+    // What people get now: it stays up while the new one is watched.
+    let before = project
+        .live_release
+        .filter(|_| project.deployed && !project.stopped);
     if plan.is_server() {
         let request = Request::Run {
             app: project.id.clone(),
@@ -435,7 +543,8 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             env,
             limits,
         };
-        start_and_check(state, &project.id, number, &request).await?;
+        set_stage(state, &project.id, number, "start").await;
+        start_and_check(state, &project.id, number, &request, &project.health_path).await?;
     } else {
         let looked = app.clone();
         let chosen = plan.public_dir.clone();
@@ -447,7 +556,13 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             .await
             .map_err(text)?;
     }
-    go_live(state, &project.id, number, plan.is_server()).await
+    if !plan.is_server() {
+        return go_live(state, &project.id, number, Live::Now).await;
+    }
+    go_live(state, &project.id, number, Live::Watched).await?;
+    let (state, project) = (state.clone(), project.clone());
+    tokio::spawn(async move { watch(&state, &project, number, before).await });
+    Ok(())
 }
 
 /// What to install when a command the app needs is not there.
@@ -523,6 +638,7 @@ async fn start_and_check(
     id: &str,
     number: u32,
     request: &Request,
+    health_path: &str,
 ) -> Result<(), String> {
     let studio = &state.studio;
     let started = studio
@@ -531,14 +647,32 @@ async fn start_and_check(
         .await
         .map_err(|refused| refused.message)?;
     studio.forget();
+    set_stage(state, id, number, "check").await;
     let port = started["port"]
         .as_u64()
         .and_then(|port| u16::try_from(port).ok());
     let since = Instant::now();
+    let needed = if health_path.is_empty() {
+        1
+    } else {
+        HEALTHY_IN_A_ROW
+    };
+    let mut in_a_row = 0;
+    let mut last_answer = None;
     let why = loop {
         if let Some(port) = port {
-            if answers(port).await {
-                return Ok(());
+            match healthy(port, health_path).await {
+                Health::Good => {
+                    in_a_row += 1;
+                    if in_a_row >= needed {
+                        return Ok(());
+                    }
+                }
+                Health::Bad(status) => {
+                    in_a_row = 0;
+                    last_answer = Some(status);
+                }
+                Health::Silent => in_a_row = 0,
             }
         }
         let runs = studio
@@ -552,11 +686,17 @@ async fn start_and_check(
             break "the app stopped right after it started".to_string();
         }
         if since.elapsed() > ANSWER_WITHIN {
-            break format!(
-                "the app did not answer within {} seconds; it must listen on 0.0.0.0 and port $PORT ({})",
-                ANSWER_WITHIN.as_secs(),
-                containers::APP_PORT
-            );
+            break match last_answer {
+                Some(status) => format!(
+                    "{health_path} answered {status} instead of 2xx or 3xx within {} seconds",
+                    ANSWER_WITHIN.as_secs()
+                ),
+                None => format!(
+                    "the app did not answer within {} seconds; it must listen on 0.0.0.0 and port $PORT ({})",
+                    ANSWER_WITHIN.as_secs(),
+                    containers::APP_PORT
+                ),
+            };
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
@@ -568,28 +708,157 @@ async fn start_and_check(
     })
 }
 
-/// Whether something speaks HTTP on the port (any answer counts: a sign-in
-/// page or a 404 is an app that works).
-async fn answers(port: u16) -> bool {
-    let ask = async {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: RAST\r\nConnection: close\r\n\r\n")
-            .await
-            .ok()?;
-        let mut start = [0u8; 5];
-        stream.read_exact(&mut start).await.ok()?;
-        (&start == b"HTTP/").then_some(())
-    };
-    tokio::time::timeout(Duration::from_secs(10), ask)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    Good,
+    /// It answered with this status, which the health check does not take.
+    Bad(u16),
+    /// No HTTP answer.
+    Silent,
 }
 
-/// The release is what people get from now on; the one before it stops.
-async fn go_live(state: &AppState, id: &str, number: u32, server: bool) -> Result<(), String> {
+/// Ask the app on its port. Without a health check path any answer at `/`
+/// counts (a sign-in page or a 404 is an app that works); with one, the
+/// path has to answer 2xx or 3xx.
+async fn healthy(port: u16, health_path: &str) -> Health {
+    let path = if health_path.is_empty() {
+        "/"
+    } else {
+        health_path
+    };
+    let ask = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: RAST\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut start = [0u8; 12];
+        stream.read_exact(&mut start).await.ok()?;
+        status_of(&start)
+    };
+    match tokio::time::timeout(Duration::from_secs(10), ask).await {
+        Ok(Some(status)) => judge(status, health_path),
+        _ => Health::Silent,
+    }
+}
+
+/// `HTTP/1.1 204` → 204.
+fn status_of(start: &[u8]) -> Option<u16> {
+    let text = std::str::from_utf8(start).ok()?;
+    let rest = text.strip_prefix("HTTP/")?;
+    let (_, code) = rest.split_once(' ')?;
+    code.get(..3)?.parse().ok()
+}
+
+fn judge(status: u16, health_path: &str) -> Health {
+    if health_path.is_empty() || (200..400).contains(&status) {
+        Health::Good
+    } else {
+        Health::Bad(status)
+    }
+}
+
+/// Watch a release that just went live, with the one before it still
+/// running; go back to that one when the new one stops answering.
+async fn watch(state: &AppState, project: &SandboxProject, number: u32, before: Option<u32>) {
+    let since = Instant::now();
+    let mut misses = 0;
+    loop {
+        tokio::time::sleep(WATCH_STEP).await;
+        // Another release went live, or it was stopped or deleted: the one
+        // who did that settled the containers.
+        let Ok(Some(now)) = get_project(&state.db, &project.id).await else {
+            return;
+        };
+        if now.live_release != Some(number) || now.stopped {
+            return;
+        }
+        // A deploy or a rollback is under way: look again after it.
+        if state.studio.is_busy(&project.id) {
+            continue;
+        }
+        if since.elapsed() >= WATCH {
+            settle(state, &project.id, number, true).await;
+            set_stage(state, &project.id, number, "live").await;
+            changed(state, project, "deployed");
+            return;
+        }
+        let good = match state.studio.port_again(&project.id, number).await {
+            Some(port) => healthy(port, &now.health_path).await == Health::Good,
+            None => false,
+        };
+        misses = if good { 0 } else { misses + 1 };
+        if misses >= WATCH_MISSES {
+            went_bad(state, &now, number, before).await;
+            return;
+        }
+    }
+}
+
+/// A watched release stopped answering: the one before it goes back.
+async fn went_bad(state: &AppState, project: &SandboxProject, number: u32, before: Option<u32>) {
+    let error = format!(
+        "stopped answering within {} minutes of going live",
+        WATCH.as_secs() / 60
+    );
+    tracing::warn!(project = %project.id, release = number, "a web app's new release stopped answering");
+    let back = match before {
+        Some(earlier) => activate(state, project, earlier).await.map(|()| earlier),
+        None => Err(AppError::conflict("no deployment before it")),
+    };
+    match back {
+        Ok(earlier) => {
+            let _ = sqlx::query(
+                "UPDATE web_app_releases SET state = 'failed', error = ?
+                 WHERE project_id = ? AND number = ?",
+            )
+            .bind(format!("{error}; #{earlier} is live again"))
+            .bind(&project.id)
+            .bind(number)
+            .execute(&state.db)
+            .await;
+            changed(state, project, "rolled-back");
+            notify(
+                state,
+                project,
+                "error",
+                format!("{} went back to deployment #{earlier}", project.name),
+                format!("Deployment #{number} {error}, so RAST made #{earlier} live again."),
+            )
+            .await;
+        }
+        Err(why) => {
+            // Nothing to go back to: it stays, and its owner hears of it.
+            settle(state, &project.id, number, true).await;
+            set_stage(state, &project.id, number, "live").await;
+            changed(state, project, "deployed");
+            notify(
+                state,
+                project,
+                "warning",
+                format!("{} is not answering", project.name),
+                format!("Deployment #{number} {error}, and RAST could not go back: {why}"),
+            )
+            .await;
+        }
+    }
+}
+
+/// How a release goes live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Live {
+    /// Pages, or a release made live again: the others stop now.
+    Now,
+    /// A server made live again (rollback, start): the others stop now.
+    Server,
+    /// A new server: the release before it keeps running while it is
+    /// watched ([`watch`]).
+    Watched,
+}
+
+/// The release is what people get from now on; the one before it stops,
+/// or keeps running while the new one is watched.
+async fn go_live(state: &AppState, id: &str, number: u32, how: Live) -> Result<(), String> {
     // Deleted, or its owner lost the right to run it, while it was built.
     let current = get_project(&state.db, id)
         .await
@@ -602,10 +871,15 @@ async fn go_live(state: &AppState, id: &str, number: u32, server: bool) -> Resul
     let switch = async {
         let mut tx = state.db.begin().await?;
         sqlx::query(
-            "UPDATE web_app_releases SET state = 'ready', error = NULL,
+            "UPDATE web_app_releases SET state = 'ready', error = NULL, stage = ?,
                     finished_at = COALESCE(finished_at, ?)
              WHERE project_id = ? AND number = ?",
         )
+        .bind(if how == Live::Watched {
+            "watch"
+        } else {
+            "live"
+        })
         .bind(now)
         .bind(id)
         .bind(number)
@@ -626,6 +900,17 @@ async fn go_live(state: &AppState, id: &str, number: u32, server: bool) -> Resul
     };
     switch.await.map_err(|e: sqlx::Error| e.to_string())?;
     state.studio.forget();
+    match how {
+        Live::Now => settle(state, id, number, false).await,
+        Live::Server => settle(state, id, number, true).await,
+        Live::Watched => {}
+    }
+    Ok(())
+}
+
+/// Keep the live release's container (a server) and stop the app's others,
+/// or stop them all (pages).
+async fn settle(state: &AppState, id: &str, number: u32, server: bool) {
     let settled = if server {
         let request = Request::Keep {
             app: id.to_string(),
@@ -640,7 +925,6 @@ async fn go_live(state: &AppState, id: &str, number: u32, server: bool) -> Resul
         // People get the new release; only the old one's container is left.
         tracing::warn!(project = id, release = number, %error, "could not settle a web app's containers");
     }
-    Ok(())
 }
 
 /// Forget the files of releases that cannot be needed again: all but the
@@ -722,7 +1006,9 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             env: env_of(state, project)?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
         };
-        if let Err(why) = start_and_check(state, &project.id, number, &request).await {
+        if let Err(why) =
+            start_and_check(state, &project.id, number, &request, &project.health_path).await
+        {
             let request = Request::Stop {
                 app: project.id.clone(),
                 release: Some(number),
@@ -732,7 +1018,8 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             return Err(AppError::conflict(why));
         }
     }
-    go_live(state, &project.id, number, server)
+    let how = if server { Live::Server } else { Live::Now };
+    go_live(state, &project.id, number, how)
         .await
         .map_err(AppError::conflict)?;
     drop(busy);
@@ -794,15 +1081,28 @@ pub async fn recover(state: &AppState) {
         Ok(rows) => rows.into_iter().collect(),
         Err(_) => return,
     };
+    // Watched when RAST stopped: what people get now stays.
+    let _ = sqlx::query("UPDATE web_app_releases SET stage = 'live' WHERE stage = 'watch'")
+        .execute(&state.db)
+        .await;
     for one in state.studio.listed(true).await {
         let wanted = live.get(&one.app).copied().flatten();
-        if wanted != Some(i64::from(one.release)) && !state.studio.is_busy(&one.app) {
-            let request = Request::Stop {
+        if state.studio.is_busy(&one.app) {
+            continue;
+        }
+        let request = if wanted == Some(i64::from(one.release)) {
+            // It may not have been told to come back with the server yet.
+            Request::Keep {
+                app: one.app.clone(),
+                release: one.release,
+            }
+        } else {
+            Request::Stop {
                 app: one.app.clone(),
                 release: Some(one.release),
-            };
-            let _ = state.studio.client.call(&request).await;
-        }
+            }
+        };
+        let _ = state.studio.client.call(&request).await;
     }
     state.studio.forget();
 }
@@ -1006,6 +1306,46 @@ mod tests {
         std::fs::write(dir.path().join("index.html"), "outside").unwrap();
         std::os::unix::fs::symlink(dir.path(), app.join("www")).unwrap();
         assert!(public_dir(&app, "www").is_err());
+    }
+
+    #[test]
+    fn a_health_check_takes_2xx_and_3xx_only() {
+        assert_eq!(status_of(b"HTTP/1.1 204 "), Some(204));
+        assert_eq!(status_of(b"HTTP/1.0 302 F"), Some(302));
+        assert_eq!(status_of(b"SSH-2.0-OpenS"), None);
+        assert_eq!(status_of(b"HTTP/1.1 2x0 "), None);
+        // Without a path, any answer means the app works, as before.
+        assert_eq!(judge(404, ""), Health::Good);
+        assert_eq!(judge(500, ""), Health::Good);
+        assert_eq!(judge(200, "/health"), Health::Good);
+        assert_eq!(judge(301, "/health"), Health::Good);
+        assert_eq!(judge(404, "/health"), Health::Bad(404));
+        assert_eq!(judge(503, "/health"), Health::Bad(503));
+    }
+
+    #[tokio::test]
+    async fn a_health_check_asks_the_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut asked = vec![0u8; 1024];
+                let read = stream.read(&mut asked).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&asked[..read]).to_string();
+                let answer = if line.starts_with("GET /health ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        assert_eq!(healthy(port, "/health").await, Health::Good);
+        assert_eq!(healthy(port, "/missing").await, Health::Bad(404));
+        assert_eq!(healthy(port, "").await, Health::Good);
     }
 
     #[test]

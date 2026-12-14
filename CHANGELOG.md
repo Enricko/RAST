@@ -27,6 +27,14 @@ this file by `scripts/changelog-section.sh`.
   domain an app keeps its cookies, so sign-ins work. They are served on a
   listener of their own, the new setting `apps_bind` (`127.0.0.1:8722`, or
   `"off"`), where nothing else of RAST answers.
+- **Checks before a web app goes live**: a deploy goes through stages (copy,
+  build, tests, start, check) and Deployments shows the one it is at or
+  stopped at. Settings → **Test command** runs the app's tests after the
+  build, and **Health check path** has to answer 2xx or 3xx three times in a
+  row before visitors get the new deployment. A new server is watched for
+  its first two minutes with the one before it still running, and RAST goes
+  back to that one by itself when the new one stops answering. A deploy that
+  fails, or goes back, is told in RAST's notifications.
 
 ### Changed
 
