@@ -20,6 +20,13 @@ this file by `scripts/changelog-section.sh`.
   **Variables**, build and app **Logs**, a `/data` folder that stays between
   deploys, and WebSockets. Apps go on when RAST restarts and come back with
   the server.
+- **Domains for web apps**, bought from any provider: Web Apps → Domains
+  shows the DNS record each needs (and the nameservers to change when a
+  Cloudflare Tunnel needs them), asks the domain's own nameservers where it
+  leads, and shows **Live** once it opens the app over HTTPS. At its own
+  domain an app keeps its cookies, so sign-ins work. They are served on a
+  listener of their own, the new setting `apps_bind` (`127.0.0.1:8722`, or
+  `"off"`), where nothing else of RAST answers.
 
 ### Changed
 

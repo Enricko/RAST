@@ -1160,6 +1160,32 @@ async fn serve(
     tracing::info!("listening on http://{}", cfg.bind);
     println!("RAST {VERSION} listening on http://{}", cfg.bind);
 
+    // Web Apps: their own domains, on a listener that serves nothing else.
+    rast::studio::domains::spawn(state.clone());
+    let apps = match cfg.apps_bind {
+        Some(bind) => match tokio::net::TcpListener::bind(bind).await {
+            Ok(listener) => {
+                tracing::info!("web apps' domains on http://{bind}");
+                state
+                    .studio
+                    .domains_listen
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let router = rast::studio::domains::router(state.clone());
+                Some(tokio::spawn(async move {
+                    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+                    if let Err(error) = axum::serve(listener, service).await {
+                        tracing::error!(%error, "web apps' domains ended");
+                    }
+                }))
+            }
+            Err(error) => {
+                tracing::warn!(%bind, %error, "web apps' domains are off: cannot listen");
+                None
+            }
+        },
+        None => None,
+    };
+
     let events = state.events.clone();
     axum::serve(
         listener,
@@ -1173,6 +1199,9 @@ async fn serve(
         events.begin_shutdown();
     })
     .await?;
+    if let Some(apps) = apps {
+        apps.abort();
+    }
 
     tracing::info!("shutting down; ending browser sessions");
     state.sessions.shutdown().await;

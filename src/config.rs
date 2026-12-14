@@ -28,6 +28,8 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/rast/rast.toml";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/rast";
 pub const DEFAULT_STORAGE_DIR: &str = "/srv/rast";
 pub const DEFAULT_BIND: &str = "127.0.0.1:8720";
+/// Web apps at domains of their own.
+pub const DEFAULT_APPS_BIND: &str = "127.0.0.1:8722";
 pub const DEFAULT_WORKER_SOCKET: &str = "/run/rast/worker.sock";
 pub const DEFAULT_SESSION_TTL_HOURS: i64 = 168;
 pub const DEFAULT_MONITOR_INTERVAL_SECS: u64 = 5;
@@ -58,6 +60,7 @@ pub enum ConfigError {
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub bind: Option<String>,
+    pub apps_bind: Option<String>,
     pub public_url: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub storage_dir: Option<PathBuf>,
@@ -101,6 +104,8 @@ pub struct FileConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// Where web apps' own domains are answered; `None` when turned off.
+    pub apps_bind: Option<SocketAddr>,
     pub public_url: Option<String>,
     pub data_dir: PathBuf,
     pub storage_dir: PathBuf,
@@ -195,6 +200,14 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_BIND.to_string());
         let bind = SocketAddr::from_str(&bind_raw)
             .map_err(|e| ConfigError::Invalid(format!("invalid bind address {bind_raw:?}: {e}")))?;
+
+        let apps_bind = match get_str(file.apps_bind, "RAST_APPS_BIND").as_deref() {
+            None => DEFAULT_APPS_BIND.parse().ok(),
+            Some("off") => None,
+            Some(raw) => Some(SocketAddr::from_str(raw).map_err(|e| {
+                ConfigError::Invalid(format!("invalid apps_bind address {raw:?}: {e}"))
+            })?),
+        };
 
         let public_url = get_str(file.public_url, "RAST_PUBLIC_URL")
             .map(|u| u.trim_end_matches('/').to_string());
@@ -375,6 +388,7 @@ impl Config {
 
         Ok(Self {
             bind,
+            apps_bind,
             public_url,
             data_dir,
             storage_dir,
@@ -556,6 +570,7 @@ pub fn to_toml_example(cfg: &Config) -> String {
     #[derive(Serialize)]
     struct Example<'a> {
         bind: String,
+        apps_bind: String,
         public_url: Option<&'a str>,
         data_dir: String,
         storage_dir: String,
@@ -582,6 +597,9 @@ pub fn to_toml_example(cfg: &Config) -> String {
     }
     let ex = Example {
         bind: cfg.bind.to_string(),
+        apps_bind: cfg
+            .apps_bind
+            .map_or_else(|| "off".into(), |bind| bind.to_string()),
         public_url: cfg.public_url.as_deref(),
         data_dir: cfg.data_dir.display().to_string(),
         storage_dir: cfg.storage_dir.display().to_string(),

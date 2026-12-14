@@ -1,11 +1,14 @@
 //! A deployed app's pages: files of a release without a server, or the way
 //! to the app's own server in its container, WebSockets included.
 
-use std::path::{Component, Path};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::{Component, Path},
+};
 
 use axum::{
     body::Body,
-    extract::Request,
+    extract::{ConnectInfo, Request},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -27,6 +30,29 @@ const HOP_BY_HOP: &[&str] = &[
     "host",
 ];
 
+/// Where an app is served.
+pub enum Site {
+    /// Under a path of RAST's own address (`/app/<slug>/`): the app shares
+    /// RAST's origin, so its cookies and RAST's are kept apart.
+    Path(String),
+    /// At a domain of its own, which is the app's to use as it likes.
+    Domain {
+        proto: &'static str,
+        /// RAST's own host: an app on a sibling name sets no cookie for it.
+        rast_host: Option<String>,
+    },
+}
+
+impl Site {
+    /// The path in front of the app's own; empty at a domain.
+    fn base(&self) -> &str {
+        match self {
+            Self::Path(base) => base,
+            Self::Domain { .. } => "",
+        }
+    }
+}
+
 /// A page for people who open an app that cannot answer now.
 pub fn notice(status: StatusCode, title: &str, text: &str) -> Response {
     let (title, text) = (html_escape(title), html_escape(text));
@@ -42,14 +68,13 @@ pub fn notice(status: StatusCode, title: &str, text: &str) -> Response {
         .into_response()
 }
 
-/// Answer a request for the project's live release. `base_prefix` is the
-/// address it is served at (`/app/<slug>/`).
+/// Answer a request for the project's live release.
 pub async fn serve_project_request(
     state: &AppState,
     project: &SandboxProject,
     subpath: &str,
     request: Request,
-    base_prefix: &str,
+    site: &Site,
 ) -> Response {
     let live = match project.live_release {
         Some(number) if project.deployed => {
@@ -81,7 +106,7 @@ pub async fn serve_project_request(
         let dir =
             containers::release_dir(&state.config.data_dir, &project.id, live.number).join("app");
         let root = dir.join(&live.public_dir);
-        return serve_static_from_dir(&dir, &root, subpath, base_prefix).await;
+        return serve_static_from_dir(&dir, &root, subpath, site.base()).await;
     }
     let stream = match state.studio.port(&project.id, live.number).await {
         Some(port) => TcpStream::connect(("127.0.0.1", port)).await.ok(),
@@ -101,11 +126,18 @@ pub async fn serve_project_request(
             "This app is not running right now. Try again in a moment.",
         );
     };
-    let proto = match state.config.public_url.as_deref() {
-        Some(url) if url.starts_with("https://") => "https",
-        _ => "http",
+    let proto = match site {
+        Site::Domain { proto, .. } => proto,
+        Site::Path(_) => match state.config.public_url.as_deref() {
+            Some(url) if url.starts_with("https://") => "https",
+            _ => "http",
+        },
     };
-    proxy(stream, subpath, request, base_prefix, proto).await
+    let visitor = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| crate::auth::client_ip(request.headers(), info.0.ip(), &state.config));
+    proxy(stream, subpath, request, site, proto, visitor).await
 }
 
 /// Serve `subpath` from `root`, a folder of the project at `project_dir`.
@@ -225,8 +257,9 @@ async fn proxy(
     stream: TcpStream,
     subpath: &str,
     mut request: Request,
-    base_prefix: &str,
+    site: &Site,
     proto: &'static str,
+    visitor: Option<IpAddr>,
 ) -> Response {
     let bad = |message: String| {
         tracing::debug!(%message, "a web app did not answer");
@@ -257,7 +290,7 @@ async fn proxy(
         })
         .flatten();
     let (parts, body) = request.into_parts();
-    let mut headers = to_app(&parts.headers);
+    let mut headers = to_app(&parts.headers, site);
     let host = parts
         .headers
         .get(header::HOST)
@@ -265,8 +298,17 @@ async fn proxy(
         .unwrap_or_else(|| HeaderValue::from_static("localhost"));
     headers.insert(header::HOST, host);
     headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
-    if let Ok(prefix) = HeaderValue::from_str(base_prefix.trim_end_matches('/')) {
-        headers.insert("x-forwarded-prefix", prefix);
+    if let Site::Path(base) = site {
+        if let Ok(prefix) = HeaderValue::from_str(base.trim_end_matches('/')) {
+            headers.insert("x-forwarded-prefix", prefix);
+        }
+    }
+    // The visitor as RAST knows them, not as the request claims.
+    for name in ["x-forwarded-for", "x-real-ip"] {
+        headers.remove(name);
+        if let Some(ip) = visitor.and_then(|ip| HeaderValue::from_str(&ip.to_string()).ok()) {
+            headers.insert(name, ip);
+        }
     }
     if from_browser.is_some() {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -303,7 +345,7 @@ async fn proxy(
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         let headers = response.headers_mut();
-        *headers = to_browser(incoming.headers(), base_prefix);
+        *headers = to_browser(incoming.headers(), site);
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         return response;
@@ -311,19 +353,19 @@ async fn proxy(
     let (parts, body) = incoming.into_parts();
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = parts.status;
-    *response.headers_mut() = to_browser(&parts.headers, base_prefix);
+    *response.headers_mut() = to_browser(&parts.headers, site);
     response
 }
 
-/// The request's headers as the app gets them: never RAST's cookies, nor
-/// what says who is signed in to RAST.
-fn to_app(from: &HeaderMap) -> HeaderMap {
+/// The request's headers as the app gets them: under RAST's address never
+/// the cookies, nor what says who is signed in to RAST.
+fn to_app(from: &HeaderMap, site: &Site) -> HeaderMap {
+    let shared = matches!(site, Site::Path(_));
     let mut to = HeaderMap::new();
     for (name, value) in from {
         let lower = name.as_str();
         if HOP_BY_HOP.contains(&lower)
-            || lower == "cookie"
-            || lower == "x-csrf-token"
+            || (shared && (lower == "cookie" || lower == "x-csrf-token"))
             || lower == "x-forwarded-prefix"
             || lower.starts_with("x-rast-")
         {
@@ -334,8 +376,47 @@ fn to_app(from: &HeaderMap) -> HeaderMap {
     to
 }
 
+/// A cookie without its `Domain` when that would send it to RAST as well
+/// (`Domain=example.com` from `shop.example.com`, RAST at
+/// `desktop.example.com`).
+fn own_cookie(cookie: &HeaderValue, rast_host: &str) -> HeaderValue {
+    let reaches_rast = |part: &str| {
+        let Some((name, domain)) = part.split_once('=') else {
+            return false;
+        };
+        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        name.trim().eq_ignore_ascii_case("domain")
+            && (rast_host == domain
+                || rast_host
+                    .strip_suffix(&domain)
+                    .is_some_and(|front| front.ends_with('.')))
+    };
+    let Ok(text) = cookie.to_str() else {
+        return cookie.clone();
+    };
+    let kept: Vec<&str> = text.split(';').filter(|part| !reaches_rast(part)).collect();
+    HeaderValue::from_str(&kept.join(";")).unwrap_or_else(|_| cookie.clone())
+}
+
 /// The app's response headers as the visitor gets them.
-fn to_browser(from: &HeaderMap, base_prefix: &str) -> HeaderMap {
+fn to_browser(from: &HeaderMap, site: &Site) -> HeaderMap {
+    let base_prefix = match site {
+        Site::Path(base) => base,
+        Site::Domain { rast_host, .. } => {
+            let mut to = HeaderMap::new();
+            for (name, value) in from {
+                if HOP_BY_HOP.contains(&name.as_str()) {
+                    continue;
+                }
+                let value = match (name, rast_host) {
+                    (&header::SET_COOKIE, Some(host)) => own_cookie(value, host),
+                    _ => value.clone(),
+                };
+                to.append(name.clone(), value);
+            }
+            return to;
+        }
+    };
     let mut to = HeaderMap::new();
     for (name, value) in from {
         let lower = name.as_str();
@@ -431,7 +512,15 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let response = proxy(stream, "/", request, "/app/demo/", "https").await;
+        let response = proxy(
+            stream,
+            "/",
+            request,
+            &Site::Path("/app/demo/".into()),
+            "https",
+            None,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let headers = response.headers();
         for name in ["set-cookie", "clear-site-data", "service-worker-allowed"] {
@@ -440,5 +529,42 @@ mod tests {
         assert_eq!(headers.get("x-app").unwrap(), "kept");
         assert_eq!(headers.get(header::LOCATION).unwrap(), "/app/demo/login");
         assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "text/plain");
+    }
+
+    #[test]
+    fn an_app_at_its_own_domain_keeps_its_cookies_to_itself() {
+        let site = Site::Domain {
+            proto: "https",
+            rast_host: Some("desktop.example.com".into()),
+        };
+        let mut headers = HeaderMap::new();
+        headers.append("cookie", HeaderValue::from_static("sid=1"));
+        headers.append("x-rast-user", HeaderValue::from_static("admin"));
+        let seen = to_app(&headers, &site);
+        assert_eq!(seen.get("cookie").unwrap(), "sid=1");
+        assert!(seen.get("x-rast-user").is_none());
+
+        let mut headers = HeaderMap::new();
+        for cookie in [
+            "a=1; Domain=.Example.com; Path=/",
+            "b=2; Domain=shop.example.com; Secure",
+            "c=3; Path=/; HttpOnly",
+        ] {
+            headers.append(header::SET_COOKIE, HeaderValue::from_static(cookie));
+        }
+        headers.append(header::LOCATION, HeaderValue::from_static("/login"));
+        headers.append("x-frame-options", HeaderValue::from_static("DENY"));
+        let sent = to_browser(&headers, &site);
+        let cookies: Vec<_> = sent.get_all(header::SET_COOKIE).iter().collect();
+        assert_eq!(
+            cookies,
+            [
+                "a=1; Path=/",
+                "b=2; Domain=shop.example.com; Secure",
+                "c=3; Path=/; HttpOnly"
+            ]
+        );
+        assert_eq!(sent.get(header::LOCATION).unwrap(), "/login");
+        assert_eq!(sent.get("x-frame-options").unwrap(), "DENY");
     }
 }

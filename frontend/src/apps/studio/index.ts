@@ -11,22 +11,27 @@ import { debounceTask, getRealtime } from "../../core/realtime";
 import { confirmDialog, contextMenu, copyText, errorMessage, modal, pickFolder } from "../../core/ui";
 import {
   canRollBack,
+  domainFrom,
+  domainSteps,
   formatEnv,
   fullDeployUrl,
   parseEnv,
   STATUS_LABEL,
   STUDIO_COMMANDS,
+  type DomainSetup,
   type ProjectView,
   type Release,
   type ViewportMode,
+  type WebDomain,
 } from "./model";
 
-export { canRollBack, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
+export { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type ProjectView, type ViewportMode };
 
-type Tab = "preview" | "deployments" | "variables" | "logs" | "settings";
+type Tab = "preview" | "deployments" | "domains" | "variables" | "logs" | "settings";
 const TABS: Array<[Tab, string]> = [
   ["preview", "Preview"],
   ["deployments", "Deployments"],
+  ["domains", "Domains"],
   ["variables", "Variables"],
   ["logs", "Logs"],
   ["settings", "Settings"],
@@ -176,7 +181,10 @@ export function mountStudio(ctx: AppContext): AppInstance {
     clear(head);
     const kind = p.live?.kind || p.detected?.kind || "";
     const url = fullDeployUrl(window.location.origin, p.deployUrl);
-    const where = p.deployed
+    const own = p.domains.find((d) => d.state === "live");
+    const where = p.deployed && own && p.visibility === "public"
+      ? h("a", { class: "st-link", href: `https://${own.domain}/`, target: "_blank", rel: "noopener noreferrer", title: `Open https://${own.domain}` }, own.domain)
+      : p.deployed
       ? h("a", { class: "st-link", href: p.deployUrl, target: "_blank", rel: "noopener noreferrer", title: `Open ${url}` }, `/app/${p.slug}`)
       : h("span", {}, p.folder);
     const title = h(
@@ -285,6 +293,9 @@ export function mountStudio(ctx: AppContext): AppInstance {
       if (tab === "variables") void renderVariables(p);
       else if (tab === "settings") renderSettings(p);
       else if (tab === "logs") renderLogs(p);
+      else if (tab === "domains") void renderDomains(p);
+    } else if (tab === "domains" && !dirty) {
+      void renderDomains(p);
     } else if (tab === "settings" && !dirty) {
       clear(body);
       renderSettings(p);
@@ -495,6 +506,159 @@ export function mountStudio(ctx: AppContext): AppInstance {
     );
   }
 
+  // ------------------------------------------------------------ domains
+
+  async function renderDomains(p: ProjectView): Promise<void> {
+    const key = shownKey;
+    let setup: DomainSetup;
+    try {
+      setup = await ctx.api.get<DomainSetup>("/api/studio/domains");
+    } catch (err) {
+      if (key === shownKey) body.replaceChildren(h("p", { class: "muted" }, errorMessage(err)));
+      return;
+    }
+    if (disposed || key !== shownKey || dirty) return;
+    const page = h("div", { class: "st-page is-wide" });
+    const top = body.scrollTop;
+    if (!setup.target) {
+      page.append(
+        h("p", { class: "muted" }, "Give this app a domain of its own, bought anywhere: GoDaddy, Hostinger, Rumahweb, Cloudflare and others. First, tell RAST once how people reach this server."),
+        setupForm(setup),
+      );
+    } else {
+      const input = text("", "shop.example.com");
+      const addBtn = h("button", { class: "btn btn-primary btn-sm", type: "submit" }, "Add domain") as HTMLButtonElement;
+      const form = h("form", { class: "row st-add" }, input, addBtn);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        act(addBtn, async () => {
+          const domain = domainFrom(input.value);
+          if (!domain) throw new Error("Write the domain, such as shop.example.com.");
+          const res = await ctx.api.post<{ project: ProjectView }>(path(p.id, "/domains"), { domain });
+          dirty = false;
+          replaceProject(res.project);
+          render();
+        });
+      });
+      page.append(form);
+      if (p.visibility !== "public") page.append(h("p", { class: "muted" }, "This app is for people signed in to RAST, so it opens at its RAST address. Its domains answer once Settings → Who can open it is Everyone with the address."));
+      if (!p.domains.length) page.append(h("p", { class: "muted" }, "Add a domain and RAST shows the DNS record it needs. Add both example.com and www.example.com to answer at both."));
+      else page.append(h("div", { class: "st-rows" }, ...p.domains.map((d) => domainRow(p, d, setup))));
+      const more = h("details", { class: "st-setup" }, h("summary", {}, "Connection of this server"), setupForm(setup));
+      page.append(more);
+    }
+    body.replaceChildren(page);
+    body.scrollTop = top;
+  }
+
+  function domainRow(p: ProjectView, d: WebDomain, setup: DomainSetup): HTMLElement {
+    const dot = d.state === "live" ? "running" : "deploying";
+    const label = { live: "Live", insecure: "Waiting for HTTPS", waiting: "Waiting for DNS" }[d.state];
+    const checkBtn = h("button", { class: "btn btn-sm", type: "button" }, iconSvg("refresh", 13), "Check now") as HTMLButtonElement;
+    const at = `/domains/${encodeURIComponent(d.domain)}`;
+    checkBtn.addEventListener("click", () => {
+      dirty = false;
+      act(checkBtn, () => change(p.id, `${at}/check`));
+    });
+    const removeBtn = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: `Remove ${d.domain}`, ariaLabel: `Remove ${d.domain}` }, iconSvg("trash", 14)) as HTMLButtonElement;
+    removeBtn.addEventListener("click", () =>
+      act(removeBtn, async () => {
+        const ok = await confirmDialog({
+          within: ctx.root,
+          title: `Remove ${d.domain}?`,
+          message: `${d.domain} stops opening ${p.name}. The app stays at /app/${p.slug}, and the record at your DNS provider stays until you delete it there.`,
+          confirmLabel: "Remove",
+          danger: true,
+        });
+        if (!ok) return;
+        const res = await ctx.api.request<{ project: ProjectView }>("DELETE", path(p.id, at));
+        dirty = false;
+        replaceProject(res.project);
+        render();
+      }),
+    );
+    const name = d.state === "waiting" ? h("strong", {}, d.domain) : h("a", { class: "st-link", href: `${d.state === "live" ? "https" : "http"}://${d.domain}/`, target: "_blank", rel: "noopener noreferrer" }, h("strong", {}, d.domain));
+    const steps = domainSteps(d, setup);
+    const checked = d.checkedAt ? ` · checked ${relativeTime(d.checkedAt)}` : "";
+    return h(
+      "div",
+      { class: "st-domain" },
+      h(
+        "div",
+        { class: "st-row" },
+        h("span", { class: `st-dot is-${dot}` }),
+        h("div", { class: "st-row-text" }, name, h("span", { class: "small muted" }, `${label}${checked}`), d.detail && d.state !== "live" ? h("span", { class: "small" }, d.detail) : null),
+        checkBtn,
+        removeBtn,
+      ),
+      steps.length
+        ? h(
+            "div",
+            { class: "st-steps" },
+            h("ol", {}, ...steps.map((step) => h("li", {}, step))),
+            h("dl", { class: "st-record" }, ...(d.record ? [copyCell("Type", d.record.kind), copyCell("Name", d.record.name), copyCell("Value", d.record.value)] : [])),
+            h("p", { class: "small muted" }, "RAST keeps checking and shows Live when it is done. A new record takes minutes; changed nameservers can take up to a day."),
+          )
+        : null,
+    );
+  }
+
+  function copyCell(label: string, value: string): HTMLElement {
+    const copy = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: `Copy ${value}`, ariaLabel: `Copy ${label}` }, iconSvg("copy", 13));
+    copy.addEventListener("click", () => void copyText(value).then((ok) => ok && ctx.toast.success(`Copied ${value}`)));
+    return h("div", {}, h("dt", {}, label), h("dd", {}, h("code", {}, value), copy));
+  }
+
+  /** How people reach this server: asked once, for every app's domains. */
+  function setupForm(setup: DomainSetup): HTMLElement {
+    const kind = choice(setup.target?.kind ?? "tunnel", [
+      ["tunnel", "Cloudflare Tunnel"],
+      ["address", "This server's public IP address"],
+      ["hostname", "A host name that leads here (CNAME)"],
+    ]);
+    const value = text(setup.target?.value ?? "");
+    const label = h("span", {});
+    const hint = h("span", { class: "small muted" });
+    const listen = setup.listen ?? "127.0.0.1:8722";
+    const once = h("p", { class: "small muted" });
+    const words = (): void => {
+      const texts: Record<string, [string, string, string, string]> = {
+        tunnel: ["Tunnel ID", "1b2c3d4e-…", "In Cloudflare: Zero Trust → Networks → Tunnels.", `Once: in the tunnel's settings, let the last rule (every other name) go to http://${listen}. Names that have a rule of their own stay as they are.`],
+        address: ["IP address", "203.0.113.9", "Ports 80 and 443 of this address reach this server.", `Once: let your web server (Caddy, nginx) get certificates and hand every other name to http://${listen}, keeping the Host header.`],
+        hostname: ["Host name", "apps.example.com", "A name whose DNS already leads to this server.", `Once: let the proxy behind that name hand every other name to http://${listen}, keeping the Host header.`],
+      };
+      const [l, example, h1, h2] = texts[kind.value]!;
+      label.textContent = l;
+      value.placeholder = example;
+      hint.textContent = h1;
+      once.textContent = h2;
+    };
+    kind.addEventListener("change", () => {
+      value.value = kind.value === setup.target?.kind ? setup.target.value : "";
+      words();
+    });
+    words();
+    const save = h("button", { class: "btn btn-sm", type: "button" }, "Save") as HTMLButtonElement;
+    if (!setup.target) save.classList.add("btn-primary");
+    save.addEventListener("click", () =>
+      act(save, async () => {
+        await ctx.api.put("/api/studio/domains", { kind: kind.value, value: value.value.trim() });
+        dirty = false;
+        ctx.toast.success("Saved.");
+        await load(true);
+      }),
+    );
+    return h(
+      "div",
+      { class: "st-form" },
+      field("People reach this server through", kind),
+      h("label", { class: "st-field" }, label, value, hint),
+      once,
+      setup.listening ? null : h("p", { class: "small st-error" }, setup.listen ? `RAST could not open ${setup.listen}: another program uses it. Choose another apps_bind in rast.toml and restart RAST.` : "Domains are turned off in rast.toml (apps_bind)."),
+      h("div", {}, save),
+    );
+  }
+
   function field(label: string, input: HTMLElement, hint = ""): HTMLElement {
     return h("label", { class: "st-field" }, h("span", {}, label), input, hint ? h("span", { class: "small muted" }, hint) : null);
   }
@@ -673,6 +837,25 @@ export function mountStudio(ctx: AppContext): AppInstance {
       case "project.rollback":
         if (typeof args.release !== "number") throw new Error("release must be a deployment's number");
         return { project: await activate(need(args.idOrSlug).id, args.release) };
+      case "project.domains":
+        return { domains: need(args.idOrSlug).domains, setup: await ctx.api.get("/api/studio/domains") };
+      case "project.addDomain":
+      case "project.checkDomain":
+      case "project.removeDomain": {
+        const found = need(args.idOrSlug);
+        const domain = domainFrom(typeof args.domain === "string" ? args.domain : "");
+        if (!domain) throw new Error("domain is needed");
+        const one = path(found.id, `/domains/${encodeURIComponent(domain)}`);
+        const res =
+          command === "project.addDomain"
+            ? await ctx.api.post<{ project: ProjectView }>(path(found.id, "/domains"), { domain })
+            : command === "project.checkDomain"
+              ? await ctx.api.post<{ project: ProjectView }>(`${one}/check`)
+              : await ctx.api.request<{ project: ProjectView }>("DELETE", one);
+        replaceProject(res.project);
+        render();
+        return { domains: res.project.domains };
+      }
       case "project.start":
       case "project.stop":
       case "project.undeploy":

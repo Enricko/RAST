@@ -20,8 +20,8 @@ use crate::{
     state::AppState,
     studio::{
         self, build_view, clean_command, clean_rel_dir, clean_slug, containers, create_project,
-        deploy, get_project_by_slug, list_projects, owned_project, package, serve, validate_mode,
-        validate_visibility, CreateProjectInput,
+        deploy, domains, get_project_by_slug, list_projects, owned_project, package, serve,
+        validate_mode, validate_visibility, CreateProjectInput,
     },
 };
 
@@ -41,6 +41,19 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
         .route("/api/studio/projects/{id}/env", get(env).put(set_env))
+        .route(
+            "/api/studio/domains",
+            get(domain_setup).put(set_domain_setup),
+        )
+        .route("/api/studio/projects/{id}/domains", post(add_domain))
+        .route(
+            "/api/studio/projects/{id}/domains/{domain}",
+            axum::routing::delete(remove_domain),
+        )
+        .route(
+            "/api/studio/projects/{id}/domains/{domain}/check",
+            post(check_domain),
+        )
         .route("/api/studio/projects/{id}/releases", get(releases))
         .route(
             "/api/studio/projects/{id}/releases/{number}/log",
@@ -330,6 +343,86 @@ async fn set_env(
     Ok(Json(json!({ "project": view })))
 }
 
+/// How domains reach this server: where they have to lead, and the listener
+/// a tunnel or proxy hands them to.
+async fn domain_setup(State(state): State<AppState>, _user: AuthUser) -> Json<Value> {
+    let listening = state
+        .studio
+        .domains_listen
+        .load(std::sync::atomic::Ordering::Relaxed);
+    Json(json!({
+        "target": domains::target(&state.db).await,
+        "listen": state.config.apps_bind.map(|bind| bind.to_string()),
+        "listening": listening,
+    }))
+}
+
+async fn set_domain_setup(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(input): Json<domains::Target>,
+) -> AppResult<Json<Value>> {
+    let target = domains::set_target(&state.db, input).await?;
+    let text = serde_json::to_string(&target).unwrap_or_default();
+    record(&state, &user, "webapp.domain.target", "", &text);
+    Ok(domain_setup(State(state), user).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainInput {
+    domain: String,
+}
+
+async fn add_domain(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<DomainInput>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    let domain = domains::add(&state, &project, &input.domain).await?;
+    record(&state, &user, "webapp.domain.add", &project.name, &domain);
+    checked(&state, project, &domain).await
+}
+
+async fn check_domain(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, domain)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    checked(&state, project, &domain).await
+}
+
+/// Check the domain now; the answer is the app as it is after that.
+async fn checked(
+    state: &AppState,
+    project: studio::SandboxProject,
+    domain: &str,
+) -> AppResult<Json<Value>> {
+    domains::check(state, &project, domain).await?;
+    let view = build_view(state, project).await?;
+    Ok(Json(json!({ "project": view })))
+}
+
+async fn remove_domain(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, domain)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    domains::remove(&state, &project, &domain).await?;
+    record(
+        &state,
+        &user,
+        "webapp.domain.remove",
+        &project.name,
+        &domain,
+    );
+    let view = build_view(&state, project).await?;
+    Ok(Json(json!({ "project": view })))
+}
+
 /// Deploy the project's folder as it is now. Plain pages are live when this
 /// answers; a build goes on (`studio.changed` tells when it is done).
 async fn deploy_now(
@@ -431,7 +524,7 @@ async fn preview_root_slash(
         Err(e) => return e.into_response(),
     };
     let base = format!("/api/studio/projects/{id}/preview/");
-    serve::serve_project_request(&state, &project, "", request, &base).await
+    serve::serve_project_request(&state, &project, "", request, &serve::Site::Path(base)).await
 }
 
 async fn preview_sub(
@@ -445,7 +538,7 @@ async fn preview_sub(
         Err(e) => return e.into_response(),
     };
     let base = format!("/api/studio/projects/{id}/preview/");
-    serve::serve_project_request(&state, &project, &path, request, &base).await
+    serve::serve_project_request(&state, &project, &path, request, &serve::Site::Path(base)).await
 }
 
 // ---------------------------------------------------------------- Public /app/<slug> routes
@@ -524,7 +617,7 @@ async fn handle_deployed(
     }
 
     let base = format!("/app/{slug}/");
-    serve::serve_project_request(state, &project, subpath, request, &base).await
+    serve::serve_project_request(state, &project, subpath, request, &serve::Site::Path(base)).await
 }
 
 async fn current_session_user(

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canRollBack, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
-import type { Release } from "../src/apps/studio/model";
+import { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
+import type { DomainSetup, Release, WebDomain } from "../src/apps/studio/model";
 
 test("Web Apps formats /app/<slug> URLs and exposes AI control commands", () => {
   assert.equal(fullDeployUrl("https://rast.example.com/", "/app/portfolio/"), "https://rast.example.com/app/portfolio/");
@@ -27,4 +27,31 @@ test("only a kept, finished deployment that is not live can be rolled back to", 
   assert.equal(canRollBack(release, 3), false);
   assert.equal(canRollBack({ ...release, files: false }, 4), false);
   assert.equal(canRollBack({ ...release, state: "failed" }, 4), false);
+});
+
+test("a domain is read from what people paste", () => {
+  assert.equal(domainFrom(" https://Shop.Example.com/cart?x=1 "), "shop.example.com");
+  assert.equal(domainFrom("example.com."), "example.com");
+  assert.equal(domainFrom("bücher.example"), "xn--bcher-kva.example");
+  assert.equal(domainFrom("  "), "");
+});
+
+test("the steps follow from where the domain's DNS is", () => {
+  const setup: DomainSetup = { target: { kind: "tunnel", value: "t" }, listen: "127.0.0.1:8722", listening: true };
+  const domain: WebDomain = {
+    domain: "shop.example.com",
+    state: "waiting",
+    detail: "",
+    dns: { zone: "example.com", nameservers: ["ns1.registrar.example"], cloudflare: false, cname: null, addresses: [] },
+    record: { kind: "CNAME", name: "shop", value: "t.cfargotunnel.com" },
+    createdAt: 0,
+    checkedAt: null,
+  };
+  const moving = domainSteps(domain, setup);
+  assert.equal(moving.length, 3);
+  assert.match(moving[1]!, /ns1\.registrar\.example/);
+  assert.equal(domainSteps({ ...domain, dns: { ...domain.dns, cloudflare: true } }, setup).length, 1);
+  const address: DomainSetup = { ...setup, target: { kind: "address", value: "203.0.113.9" } };
+  assert.match(domainSteps({ ...domain, record: { kind: "A", name: "shop", value: "203.0.113.9" } }, address)[0]!, /ns1\.registrar\.example/);
+  assert.deepEqual(domainSteps({ ...domain, state: "live" }, setup), []);
 });

@@ -335,8 +335,31 @@ Control Panel → Settings → App resources. It goes on when RAST restarts and
 comes back when the server does.
 
 Apps at `/app/<name>` share RAST's address, so RAST keeps cookies between
-them and the browser out; an app with a sign-in of its own needs an address
-of its own. Only deploy projects you trust.
+them and the browser out; an app with a sign-in of its own needs a domain of
+its own. Only deploy projects you trust.
+
+### Domains
+
+**Domains** gives an app addresses of its own, from any provider (GoDaddy,
+Hostinger, Rumahweb, Cloudflare and others).
+
+1. Once per server, say how people reach it: a Cloudflare Tunnel, its public
+   IP address, or a host name that leads to it. Then let the tunnel or proxy
+   hand every name it has no rule for to RAST's address for apps,
+   `http://127.0.0.1:8722` ([how](INSTALL.md#domains-for-web-apps)).
+2. **Add domain**. RAST looks at the domain's DNS and shows what is left to
+   do there, with the record to copy.
+3. RAST keeps checking. **Live** means that the domain opens this app over
+   HTTPS; visitors who come over HTTP are sent on to HTTPS.
+
+With a Cloudflare Tunnel the domain's DNS has to be at Cloudflare, in the
+tunnel's account: the domain stays registered where you bought it, and only
+its nameservers change. On the free plan Cloudflare's certificate covers
+`example.com` and `shop.example.com`, not `a.shop.example.com`.
+
+A domain opens the app for everyone, so it answers while **Who can open it**
+is **Everyone with the address**. Choose a domain unrelated to
+RAST's own for an app you trust less.
 
 ## Control Panel
 

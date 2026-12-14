@@ -7,7 +7,7 @@ use std::{
     io,
     os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::Duration,
 };
 
@@ -76,6 +76,10 @@ pub struct StudioManager {
     client: Client,
     running: Mutex<Running>,
     busy: Mutex<HashSet<String>>,
+    /// What only this server answers a domain's check with.
+    pub probe_answer: String,
+    /// Whether the listener for domains runs.
+    pub domains_listen: AtomicBool,
 }
 
 /// Held while a project is deployed, started or removed.
@@ -97,6 +101,8 @@ impl StudioManager {
             client: Client::new(worker_socket),
             running: Mutex::default(),
             busy: Mutex::default(),
+            probe_answer: uuid::Uuid::new_v4().simple().to_string(),
+            domains_listen: AtomicBool::new(false),
         })
     }
 

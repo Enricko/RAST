@@ -15,6 +15,30 @@ export interface Release {
   finishedAt: number | null;
 }
 
+export interface DomainRecord {
+  kind: "CNAME" | "A" | "AAAA";
+  name: string;
+  value: string;
+}
+
+export interface WebDomain {
+  domain: string;
+  /** `insecure`: leads here, its HTTPS certificate is missing. */
+  state: "waiting" | "insecure" | "live";
+  detail: string;
+  dns: { zone: string | null; nameservers: string[]; cloudflare: boolean; cname: string | null; addresses: string[] };
+  record: DomainRecord | null;
+  createdAt: number;
+  checkedAt: number | null;
+}
+
+/** Where domains lead on this server, chosen once. */
+export interface DomainSetup {
+  target: { kind: "tunnel" | "hostname" | "address"; value: string } | null;
+  listen: string | null;
+  listening: boolean;
+}
+
 export interface ProjectView {
   id: string;
   ownerId: number;
@@ -42,6 +66,7 @@ export interface ProjectView {
   latest: Release | null;
   live: Release | null;
   envNames: string[];
+  domains: WebDomain[];
 }
 
 export type ViewportMode = "desktop" | "tablet" | "mobile";
@@ -51,6 +76,38 @@ export function fullDeployUrl(origin: string, deployPath: string): string {
   const cleanOrigin = origin.replace(/\/+$/, "");
   const cleanPath = deployPath.startsWith("/") ? deployPath : `/${deployPath}`;
   return `${cleanOrigin}${cleanPath}`;
+}
+
+/** The domain in what someone typed or pasted: an address works too, and
+ * names in other scripts get their `xn--` form. */
+export function domainFrom(raw: string): string {
+  const text = raw.trim();
+  if (!text) return "";
+  try {
+    return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`).hostname.replace(/\.$/, "");
+  } catch {
+    return text;
+  }
+}
+
+/** What is left to do at the domain's providers, in order. */
+export function domainSteps(d: WebDomain, setup: DomainSetup): string[] {
+  const r = d.record;
+  if (!r || !setup.target || d.state === "live") return [];
+  const zone = d.dns.zone ?? d.domain;
+  const tunnel = setup.target.kind === "tunnel";
+  const steps: string[] = [];
+  if (tunnel && !d.dns.cloudflare) {
+    const now = d.dns.nameservers.length ? ` in place of ${d.dns.nameservers.join(" and ")}` : "";
+    steps.push(
+      `Add ${zone} to the Cloudflare account of your tunnel (Add a domain; the free plan is enough).`,
+      `Where you bought ${zone}, open its nameservers and enter the two that Cloudflare shows${now}. The domain stays registered there.`,
+    );
+  }
+  const at = tunnel ? "In Cloudflare" : d.dns.nameservers.length ? `Where ${zone} has its DNS (${d.dns.nameservers[0]})` : `Where ${zone} has its DNS`;
+  steps.push(`${at}, add the record below${tunnel ? " with its proxy on (orange cloud)" : ""}.`);
+  if (r.kind === "CNAME" && r.name === "@" && !tunnel) steps.push("Some providers take a CNAME only for names such as www. Choose ALIAS or ANAME there, or use www and forward the bare domain to it.");
+  return steps;
 }
 
 export const STATUS_LABEL: Record<AppStatus, string> = {
@@ -141,6 +198,10 @@ export const STUDIO_COMMANDS = [
   { id: "project.releases", label: "List the app's deployments and their state", params: ID },
   { id: "project.buildLog", label: "Read the build log of a deployment", params: { ...ID, release: "number?" } },
   { id: "project.rollback", label: "Make an earlier deployment live again", params: { ...ID, release: "number" } },
+  { id: "project.domains", label: "List the app's own domains, their state and the DNS record each needs", params: ID },
+  { id: "project.addDomain", label: "Give the app a domain of its own", params: { ...ID, domain: "string" } },
+  { id: "project.checkDomain", label: "Check where a domain leads now", params: { ...ID, domain: "string" } },
+  { id: "project.removeDomain", label: "Take a domain away from the app", params: { ...ID, domain: "string" } },
   { id: "project.start", label: "Start the deployed app again after a stop", params: ID },
   { id: "project.stop", label: "Stop the deployed app", params: ID },
   { id: "project.logs", label: "Read what the app's server printed last", params: ID },
