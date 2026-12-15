@@ -136,6 +136,13 @@ async fn serve_release(
         }
         let dir =
             containers::release_dir(&state.config.data_dir, &project.id, live.number).join("app");
+        // The folder RAST made, never a link in its place.
+        if !tokio::fs::symlink_metadata(&dir)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return (StatusCode::NOT_FOUND, "file not found").into_response();
+        }
         let root = dir.join(&live.public_dir);
         return serve_static_from_dir(&dir, &root, subpath, site.base()).await;
     }

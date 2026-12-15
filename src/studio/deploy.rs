@@ -1142,12 +1142,18 @@ fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether every folder between `root` and `path` is a real folder (or not
-/// there yet), not a link.
+/// Whether `root` and every folder between it and `path` is a real folder
+/// (or not there yet), not a link.
 fn plain_inside(root: &Path, path: &Path) -> io::Result<bool> {
     let Ok(relative) = path.strip_prefix(root) else {
         return Ok(false);
     };
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    }
     let mut at = root.to_path_buf();
     let parts: Vec<_> = relative.components().collect();
     for part in &parts[..parts.len().saturating_sub(1)] {
@@ -2541,6 +2547,12 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::os::unix::fs::symlink(&away, data.join("storage")).unwrap();
         assert!(keep_in_data(&app, &data, &paths).is_err());
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+        // Nor through a release's folder that is itself a link.
+        std::fs::remove_file(data.join("storage")).unwrap();
+        std::fs::remove_dir_all(&app).unwrap();
+        std::os::unix::fs::symlink(&away, &app).unwrap();
+        assert!(keep_in_data(&app, &data, &["storage".to_string()]).is_err());
         assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
     }
 

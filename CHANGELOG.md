@@ -71,6 +71,12 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A web app's build reaches only its own log** of its release's folder. A
+  build or its tests could replace the folder of the app's files with a link
+  to another folder on the server, which RAST then served as the app's pages
+  at its address, or kept its paths through. Builds now get the release's
+  `build.log` alone; RAST serves pages and keeps paths only from the folder
+  it made, never through a link in its place.
 - File Station shows the names of files in a window of 900 to about 1,000
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.
