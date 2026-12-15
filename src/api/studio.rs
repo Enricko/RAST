@@ -180,6 +180,10 @@ struct UpdateInput {
     /// Pages from before RAST Pro took this over send it: `true` is
     /// refused, as RAST Pro deploys an app when its folder changes.
     watch_folder: Option<bool>,
+    /// `""`: RAST fetches the repository itself again, instead of waiting
+    /// for the app package that hands over the files (one that is gone, say).
+    /// Only a package hands them over: anything else is refused.
+    files_from: Option<String>,
     promote: Option<String>,
     mysql: Option<bool>,
     mysql_server: Option<Place>,
@@ -253,6 +257,14 @@ async fn update(
     if let Some(branch) = input.git_branch {
         project.git_branch = studio::git::clean_branch(&branch)?;
     }
+    if let Some(from) = input.files_from {
+        if !from.is_empty() {
+            return Err(AppError::bad_request(
+                "an app package hands over an app's files when it is allowed to; here they can only stop",
+            ));
+        }
+        project.files_from.clear();
+    }
     if let Some(promote) = input.promote {
         if !matches!(promote.as_str(), "auto" | "manual") {
             return Err(AppError::bad_request("promote is auto or manual"));
@@ -284,7 +296,7 @@ async fn update(
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
              git_url = ?, git_branch = ?, promote = ?,
              mysql = ?, mysql_server = ?, mysql_database = ?, visibility = ?,
-             updated_at = ?
+             files_from = ?, updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -304,6 +316,7 @@ async fn update(
     .bind(project.mysql_server.as_str())
     .bind(&project.mysql_database)
     .bind(&project.visibility)
+    .bind(&project.files_from)
     .bind(project.updated_at)
     .bind(&project.id)
     .execute(&state.db)

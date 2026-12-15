@@ -757,7 +757,7 @@ export const SESSIONS_SWITCH_TEXT =
 
 /** The switch's explanation under each app that asks for web apps. */
 export const WEB_APPS_SWITCH_TEXT =
-  "Lets the app see the web apps on this server and deploy them, as their owners do with Deploy. It sees no variables or databases. Each deployment shows the app's name.";
+  "Lets the app see the web apps on this server and deploy them, as their owners do with Deploy. It may also hand over a web app's files, from a repository it reads for you, and make previews of an app. Files it hands over run with that app's variables and database, so allow it for an app you trust. Each deployment shows the app's name.";
 
 /** What the Apps tab and In use explain about browser sessions. */
 export const SESSIONS_INTRO_TEXT =

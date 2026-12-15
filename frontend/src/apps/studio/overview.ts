@@ -151,7 +151,10 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
   function sourceRow(p: ProjectView, live?: Release): HTMLElement {
     if (p.gitUrl) {
       const commit = live?.commit ? `, commit ${shortCommit(live.commit)}` : "";
-      return valueRow("From", h("span", {}, outLink(p.gitUrl, repositoryName(p.gitUrl)), ` (${p.gitBranch}${commit})`));
+      const parent = p.previewOf ? studio.projects().find((one) => one.id === p.previewOf) : undefined;
+      const handed = p.filesFrom ? `, handed over by ${p.filesFromName ?? "an app package"}` : "";
+      const preview = parent ? ` A preview of ${parent.name}, made by ${p.madeByName ?? "an app package"}.` : "";
+      return valueRow("From", h("span", {}, outLink(p.gitUrl, repositoryName(p.gitUrl)), ` (${p.gitBranch}${commit}${handed})${preview}`));
     }
     return valueRow("From", p.folder, smallButton("Open", () => openFolder(studio, p), { ghost: true, title: "Open the project's folder" }));
   }

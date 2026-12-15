@@ -186,6 +186,8 @@ an `app` section; the `runtime` section is optional:
   server's web apps (`/v1/webapps…`). An administrator still has to allow it.
   A RAST without host API 14 refuses the field, so a package that uses it sets
   `minRastVersion` to the first RAST with 14. See the `hostApi` 14 note below.
+  From host API 15 the same permission also hands over the files of apps from
+  Git and makes previews (see the `hostApi` 15 note).
 
 ## The server program
 
@@ -734,6 +736,32 @@ web app answers 404 `unknown_app`.
 A package that deploys an app when its folder changes asks for the
 fingerprint now and then and deploys once it changed and then stayed the same
 for a while. RAST itself deploys a web app only when someone presses Deploy.
+
+`hostApi` 15 lets the same packages bring the files of apps from Git that RAST
+cannot fetch by itself, such as a private repository the package reads with a
+key of its own, and make previews of an app (one per pull request, say). The
+permission is the same Web apps switch; its text in Control Panel says that
+files a package hands over run with that app's variables and database.
+
+| Route | Does |
+| --- | --- |
+| `PUT /v1/webapps/{id}/handover` | `{on, gitUrl?, branch?, folder?}` → `{app}`. While on, every deploy of the app (Deploy in Web Apps too) waits for this package's files instead of fetching the repository. With `gitUrl` (an `https://` address) and `branch` (`main` when left out) the app comes from that repository from now on, an app from a folder too, whose folder is kept: `{on: false, folder: true}` takes it back there. 409 `not_git` for a folder app without `gitUrl`, `claimed` when another package hands over its files, `is_preview`, `no_folder` |
+| `GET /v1/webapps/waiting` | `{waiting: [{app, release, since}]}`: the deploys that wait for this package's files, oldest first. A deploy waits 10 minutes at most, then fails |
+| `POST /v1/webapps/{id}/releases/{number}/files?commit=` | The body is a tar archive (gzip-compressed or not, at most 1 GiB as sent) of the repository's files at `commit`, the commit's full name as Git prints it → `{release}`: the deploy goes on with them as with fetched files, and the release keeps `commit`. Or JSON `{"error": "…"}`: the package cannot get them, and the deploy fails with that text. 409 `not_waiting` once the release no longer waits for this package's files; 400 `bad_commit` |
+| `POST /v1/webapps/{id}/previews` | `{key, name, branch?, variables?, visibility?}` → `{app}`: a preview of an app from Git at `/app/<slug>-<key>/` (`key`: 1–24 lowercase letters, digits or hyphens), with the app's build, start and health check settings and this package handing over its files. It gets the app's variables only with `variables: true`, and never its database, its domains, its tests or its command before it goes live (with the variables they would reach the app's database with unmerged code); it opens to people signed in to RAST (`auth`) unless `visibility` is `public` or `private`. The same key again answers the same preview. 409 `not_git`, `is_preview`, `slug_taken`, `too_many` (10 previews per app) |
+| `DELETE /v1/webapps/{id}` | `{deleted: true}`: removes a preview this package made, as Delete in Web Apps does; 403 `not_yours` for any other app, 409 `busy` while it is being deployed |
+
+An app also has `visibility`, `filesFrom` (the app id of the package that
+hands over its files), `previewOf` (the app a preview previews) and `madeBy`
+(the package that made a preview); each is `null` when it does not apply.
+The archive is unpacked with care: a path that leads outside the app fails
+the deploy, links that lead outside are left out, and so are devices, pipes
+and hard links; 400,000 files and 4 GiB unpacked at most. Deleting an app in
+Web Apps deletes its previews too, and its **Settings** names the package
+that hands over the files, with **Fetch it myself** to stop that (a package
+that is gone, say). The activity log files `webapp.handover`,
+`webapp.preview` and `webapp.delete` under the app's owner, naming the
+package.
 
 ## Window SDK v1
 
