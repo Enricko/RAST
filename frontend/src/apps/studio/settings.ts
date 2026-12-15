@@ -2,7 +2,7 @@
 // it is built, checked and started, and what stays between deployments.
 
 import { h } from "../../core/dom";
-import { hint, checkOption, panelSection, radioGroup } from "../controlpanel/panel";
+import { hint, panelSection, radioGroup } from "../controlpanel/panel";
 import { deleteApp, openFolder, packageApp, takeOffline } from "./actions";
 import { slugProblem, type ProjectView } from "./model";
 import { formRow, saveBar, selectInput, smallButton, textArea, textInput } from "./parts";
@@ -21,10 +21,10 @@ const MODES = [
 ] as const;
 
 /** What can be saved; each as the server keeps it. */
-type Values = Pick<ProjectView, "name" | "slug" | "visibility" | "gitUrl" | "gitBranch" | "watchFolder" | "mode" | "buildCommand" | "command" | "publicDir" | "testCommand" | "healthPath" | "beforeLive" | "promote" | "persist">;
+type Values = Pick<ProjectView, "name" | "slug" | "visibility" | "gitUrl" | "gitBranch" | "mode" | "buildCommand" | "command" | "publicDir" | "testCommand" | "healthPath" | "beforeLive" | "promote" | "persist">;
 
 /** Those that change nothing about what is deployed. */
-const AT_ONCE: ReadonlyArray<keyof Values> = ["name", "slug", "visibility", "watchFolder", "promote"];
+const AT_ONCE: ReadonlyArray<keyof Values> = ["name", "slug", "visibility", "promote"];
 
 const valuesOf = (p: ProjectView): Values => ({
   name: p.name,
@@ -32,7 +32,6 @@ const valuesOf = (p: ProjectView): Values => ({
   visibility: p.visibility,
   gitUrl: p.gitUrl,
   gitBranch: p.gitBranch,
-  watchFolder: p.watchFolder,
   mode: p.mode,
   buildCommand: p.buildCommand,
   command: p.command,
@@ -105,12 +104,6 @@ export function settingsTab(studio: Studio, id: string): TabPage {
 
     const gitUrl = textInput(p.gitUrl, "https://github.com/you/app.git", true);
     const gitBranch = textInput(p.gitBranch, "main", true);
-    const watch = checkOption({
-      label: "Deploy when the folder changes",
-      hint: "RAST looks at the folder every 15 seconds and deploys it, through the same checks, after 20 seconds without changes.",
-      checked: p.watchFolder,
-      onChange: changed,
-    });
 
     const mode = selectInput(p.mode, MODES);
     const build = textArea(p.buildCommand, found?.buildCommand || "Found out when it is deployed");
@@ -137,7 +130,6 @@ export function settingsTab(studio: Studio, id: string): TabPage {
       visibility: who.value() as Values["visibility"],
       gitUrl: fromGit ? gitUrl.value.trim() : p.gitUrl,
       gitBranch: fromGit ? gitBranch.value.trim() : p.gitBranch,
-      watchFolder: !fromGit && !p.onServer ? watch.input.checked : p.watchFolder,
       mode: mode.value as Values["mode"],
       buildCommand: build.value.trim(),
       command: command.value.trim(),
@@ -165,7 +157,7 @@ export function settingsTab(studio: Studio, id: string): TabPage {
         "Where it comes from",
         fromGit
           ? [formRow("Repository", gitUrl, "The https:// address of a public repository."), formRow("Branch", gitBranch, "Deploy fetches its newest commit.")]
-          : [formRow("Folder", h("div", { class: "st-path" }, h("code", {}, p.folder), smallButton("Open", () => openFolder(studio, p), { ghost: true }))), p.onServer ? null : watch.el],
+          : [formRow("Folder", h("div", { class: "st-path" }, h("code", {}, p.folder), smallButton("Open", () => openFolder(studio, p), { ghost: true })), "Deploy copies the folder as it is at that moment. RAST Pro can also deploy it each time the folder changes.")],
       ),
       fold("Build and start", p.mode !== "auto" || Boolean(p.buildCommand || p.command || p.publicDir), p.buildCommand || p.command || p.publicDir ? "Your own commands" : (found?.kind ?? "RAST finds out"), [
         hint("Leave a field empty to use what RAST finds, shown in grey. A rast.toml in the project can say the same."),

@@ -93,6 +93,10 @@ impl AppState {
         );
         // Restores the catalog check state and starts the periodic checker.
         packages.start().await;
+        // The server's ID, made at the first start (see `server_id`).
+        if let Err(error) = crate::server_id::get(&db).await {
+            tracing::warn!(%error, "cannot keep the server's ID");
+        }
         // Background maintenance: retention + session cleanup + monitor sampling.
         spawn_maintenance(
             db.clone(),
@@ -176,8 +180,6 @@ impl AppState {
             let state = state.clone();
             tokio::spawn(async move { crate::studio::deploy::recover(&state).await });
         }
-        // Web Apps from a folder: deployed again when the folder changed.
-        crate::studio::watch::spawn_folder_watcher(&state);
         crate::studio::mysql::spawn_sockets(&state);
         // phpMyAdmin goes on while RAST restarts: so does its way to the
         // server's own MySQL.

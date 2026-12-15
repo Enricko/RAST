@@ -171,6 +171,10 @@ an `app` section; the `runtime` section is optional:
   folder, owned by `rast` or root and closed to writes by group and others.
   A RAST without host API 13 refuses the field, so a package that uses it sets
   `minRastVersion` to the first RAST with 13. See the `hostApi` 13 note below.
+- `server.webApps` (RAST with host API 14): `true` asks to see and deploy the
+  server's web apps (`/v1/webapps…`). An administrator still has to allow it.
+  A RAST without host API 14 refuses the field, so a package that uses it sets
+  `minRastVersion` to the first RAST with 14. See the `hostApi` 14 note below.
 
 ## The server program
 
@@ -675,6 +679,50 @@ the app then reads `ended-by-admin`. The activity log records `hardware.session.
 and `hardware.session.end` (filed under the account), and no entry holds a URL,
 a page title or a search. See [API.md](API.md#hardware-admin) and
 [TERMINAL.md](TERMINAL.md#browser-sessions).
+
+`hostApi` 14 adds the server's ID and its web apps. `GET /v1/info` gains
+`serverId`: the server's own ID, four groups of five characters from
+Crockford's base32 (such as `7KQ2M-X9D4R-0BWTF-6HN3C`). RAST makes it once
+and keeps it in its database, so it stays the same through restarts and
+updates and comes back with a restore of the database. Administrators see it
+in Control Panel → System health → Host resources, and `sudo -u rast rast
+server-id` prints it. A package's license names the server it is for by this
+ID; RAST itself checks no license.
+
+The web apps routes are for an app whose manifest declares `server.webApps`,
+while an administrator keeps the Web apps switch on in Control Panel →
+Hardware → Apps (off by default; it goes with the package, and taking it back
+takes effect at the app's next request). The app then sees every web app on
+the server and deploys them as their owners do with Deploy. Web Apps is for
+administrators: every web app belongs to one, and a deploy for an owner who
+is no longer an active administrator answers 409 `owner_inactive`.
+
+| Route | Does |
+| --- | --- |
+| `GET /v1/webapps?userId=` | `{apps}`: every web app by name, or those of the account `userId` |
+| `GET /v1/webapps/{id}` | `{app, releases}`: the app and its newest 20 releases, newest first |
+| `POST /v1/webapps/{id}/deploy` | → `{release}`: starts a deploy as Deploy does (from the app's folder, or the newest commit of its public repository) and answers its number at once; 409 `busy` while the app is being deployed or changed, 409 `folder_gone` when its folder was removed |
+| `GET /v1/webapps/{id}/releases/{number}` | `{release}`: how that deploy goes; 404 `unknown_release` |
+| `GET /v1/webapps/{id}/folder` | `{fingerprint}`: 64 hex characters that change when the app's folder changes (file names, sizes and times; what a build makes, such as `node_modules` next to a `package.json`, is left out). It is worked out at most once in 10 seconds per app; asking sooner gets the last one. Only apps from a folder in Home or a shared folder have one: 409 `not_a_folder` for a repository or a Server folder, 409 `folder_gone` when the folder was removed, 409 `folder_unreadable` past 50,000 files |
+
+An app is `{id, name, slug, ownerId, owner, source, folder, gitUrl,
+gitBranch, onServer, deployed, deploying, stopped, liveRelease, deployedAt,
+path, createdAt, updatedAt}`. `source` is `folder` or `git`; `folder` is the
+folder as File Station names it, and `gitUrl` and `gitBranch` those of a
+repository (each `null` for the other source); `path` is its address on
+RAST, `/app/<slug>/`. Its variables, its database and its domains are not
+part of it. A release is as the Web Apps window shows it: `number`, `state`
+(`building`, `ready`, `staged` or `failed`), `stage`, `kind`, `mode`,
+`error`, `files`, `createdBy`, `createdAt`, `finishedAt`, `commit` and
+`image`. A deploy the app started shows the app's name as `createdBy`, and the
+activity log files it as `webapp.deploy` under the app's owner, naming the app.
+
+Every other app gets 403 `not_granted` from these routes; an id that names no
+web app answers 404 `unknown_app`.
+
+A package that deploys an app when its folder changes asks for the
+fingerprint now and then and deploys once it changed and then stayed the same
+for a while. RAST itself deploys a web app only when someone presses Deploy.
 
 ## Window SDK v1
 

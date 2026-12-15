@@ -16,6 +16,7 @@ pub mod containers;
 pub mod deploy;
 pub mod domains;
 pub mod dotenv;
+pub mod fingerprint;
 pub mod found;
 pub mod git;
 pub mod mysql;
@@ -24,7 +25,6 @@ pub mod plan;
 pub mod project_file;
 pub mod serve;
 pub mod tunnel;
-pub mod watch;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -84,8 +84,6 @@ pub struct SandboxProject {
     /// Empty: the app comes from its folder.
     pub git_url: String,
     pub git_branch: String,
-    /// An app from a folder is deployed by itself when the folder changed.
-    pub watch_folder: bool,
     /// `auto`: a deployment that passes its checks goes live; `manual`: it
     /// waits, staged, for Promote.
     pub promote: String,
@@ -268,7 +266,7 @@ impl SandboxProject {
     }
 }
 
-fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
+pub(crate) fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
     SandboxProject {
         id: row.get("id"),
         owner_id: row.get("owner_id"),
@@ -285,7 +283,6 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         persist: row.get("persist"),
         git_url: row.get("git_url"),
         git_branch: row.get("git_branch"),
-        watch_folder: row.get::<i64, _>("watch_folder") != 0,
         promote: row.get("promote"),
         mysql: row.get::<i64, _>("mysql") != 0,
         mysql_server: crate::server_mysql::Place::read(row.get("mysql_server")),
@@ -611,7 +608,7 @@ pub async fn end_projects_of(state: &AppState, owner_id: i64) {
     }
 }
 
-async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<AuthUser> {
+pub(crate) async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<AuthUser> {
     let row = sqlx::query(
         "SELECT id, username, display_name, role, active, quota_bytes, must_change_password FROM users WHERE id = ?",
     )

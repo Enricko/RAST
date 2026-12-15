@@ -61,6 +61,8 @@ enum Command {
     },
     /// Generate a one-shot setup token for the web setup page
     SetupToken,
+    /// Print this server's ID, the one a package's license names
+    ServerId,
     /// Create a backup archive
     Backup {
         /// Output directory (default: <data_dir>/backups)
@@ -606,6 +608,11 @@ async fn run(
                             .clone()
                             .unwrap_or_else(|| format!("http://{}", cfg.bind))
                     );
+                    Ok(ExitCode::SUCCESS)
+                }
+                Command::ServerId => {
+                    let pool = db::init(&cfg).await?;
+                    println!("{}", rast::server_id::get(&pool).await?);
                     Ok(ExitCode::SUCCESS)
                 }
                 Command::Backup { out, scope, note } => {

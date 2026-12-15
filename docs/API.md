@@ -353,6 +353,7 @@ accounts get 403. Serial numbers and GPU UUIDs are never read.
 | GET | `/api/hardware/sessions` | the running browser sessions, the limits and what a start still needs (below) |
 | DELETE | `/api/hardware/sessions/{sessionId}` | CSRF token required; ends a session and its lease: `{ended: true}`, or 404 `unknown_session`. The app reads the reason `ended-by-admin`; audited `hardware.session.end` under the administrator's name |
 | PUT | `/api/hardware/grants/{appId}/sessions` | CSRF token required; `{allowed: true\|false}`; the Browser sessions switch. Answers `{appId, key: "sessions", allowed, endedSessions}`. Taking it back ends the app's sessions in the same request. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.sessions`); audited `hardware.grant` and `hardware.revoke` |
+| PUT | `/api/hardware/grants/{appId}/webapps` | CSRF token required; `{allowed: true\|false}`; the Web apps switch: the app may see and deploy the server's web apps through host API 14. Answers `{appId, key: "webapps", allowed}`. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.webApps`); audited `hardware.grant` and `hardware.revoke` with the detail `Web apps` |
 
 Response (camelCase; trimmed):
 
@@ -550,7 +551,7 @@ runs.
               {"key": "cpu", "id": "cpu", "kind": "cpu", "label": "CPU · 6 cores", "present": true}],
   "apps": [{"appId": "browser", "packageId": "rast-browser", "name": "RAST Browser",
             "running": true, "devices": ["0000:00:02.0", "cpu"], "leases": 1,
-            "sessions": false}]
+            "sessions": false, "webApps": null}]
 }
 ```
 
@@ -560,7 +561,9 @@ last version is removed. A grant for a device that left stays listed with
 `present: false`. `sessions` is the Browser sessions switch: `null` when the
 app's manifest declares no `app.server.sessions`, otherwise `false` (the
 default) or `true`. `PUT /api/hardware/grants/{appId}/sessions` sets it; it
-goes with the package like the device grants.
+goes with the package like the device grants. `webApps` is the Web apps
+switch, the same way: `null` when the manifest has no `app.server.webApps`,
+otherwise whether it is on (`PUT /api/hardware/grants/{appId}/webapps`).
 
 `GET /api/hardware/sessions` (camelCase; trimmed):
 
@@ -881,7 +884,7 @@ installable). Manifest format: [`rast-package.schema.json`](rast-package.schema.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/system/info` | host, server, counts, database, storage (admin) |
+| GET | `/api/system/info` | host, server, counts, database, storage, and `serverId`: the server's own ID, which a package's license names (admin) |
 | GET | `/api/system/components` | component health list (admin) |
 | GET | `/api/settings` | control panel settings |
 | PATCH | `/api/settings` | `{siteName?, loginMessage?, auditRetentionDays?, trashRetentionDays?, defaultQuotaBytes?}` |

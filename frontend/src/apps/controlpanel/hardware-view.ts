@@ -163,6 +163,7 @@ function parseGrantApp(raw: unknown): HardwareGrantApp | null {
     devices: strings(e.devices),
     leases: Math.max(0, Math.round(num(e.leases))),
     sessions: typeof e.sessions === "boolean" ? e.sessions : null,
+    webApps: typeof e.webApps === "boolean" ? e.webApps : null,
   };
 }
 
@@ -753,6 +754,10 @@ export function parseSessions(raw: unknown): HardwareSessions {
 /** The switch's explanation under each app that declares sessions. */
 export const SESSIONS_SWITCH_TEXT =
   "Lets the app start a real Chrome browser on this server for each person. The app controls those browsers, their pages and sign-ins. Each browser runs as its own user inside a sandbox, on a private network that reaches the public internet only.";
+
+/** The switch's explanation under each app that asks for web apps. */
+export const WEB_APPS_SWITCH_TEXT =
+  "Lets the app see the web apps on this server and deploy them, as their owners do with Deploy. It sees no variables or databases. Each deployment shows the app's name.";
 
 /** What the Apps tab and In use explain about browser sessions. */
 export const SESSIONS_INTRO_TEXT =

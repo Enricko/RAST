@@ -466,12 +466,10 @@ Passwords and tokens in the address are refused.
 
 Submodules and Git LFS files are not fetched.
 
-An app from a folder in Home or a shared folder can be deployed again by
-itself when the folder changes: turn on **Settings → Where it comes from →
-Deploy when the folder changes**. Once the app is deployed, RAST looks at the
-folder every 15 seconds and deploys it after 20 seconds without changes,
-through the same checks. `node_modules`, `vendor`, `.git` and the other folders
-a deploy makes anew are left out.
+An app is deployed when you press **Deploy**, with what its folder or its
+branch holds at that moment. RAST Pro, an app package, can also deploy an app
+each time its folder changes, or after a push; an administrator lets it in
+Control Panel → Hardware → Apps → **Web apps**.
 
 ### Checks before it goes live
 

@@ -177,6 +177,8 @@ struct UpdateInput {
     persist: Option<Vec<String>>,
     git_url: Option<String>,
     git_branch: Option<String>,
+    /// Pages from before RAST Pro took this over send it: `true` is
+    /// refused, as RAST Pro deploys an app when its folder changes.
     watch_folder: Option<bool>,
     promote: Option<String>,
     mysql: Option<bool>,
@@ -257,14 +259,10 @@ async fn update(
         }
         project.promote = promote;
     }
-    if let Some(watch) = input.watch_folder {
-        let on_server = crate::storage::server::server_path(&project.folder).is_some();
-        if watch && (project.from_git() || on_server) {
-            return Err(AppError::bad_request(
-                "only an app from a folder in Home or a shared folder can be deployed when it changes",
-            ));
-        }
-        project.watch_folder = watch;
+    if input.watch_folder == Some(true) {
+        return Err(AppError::bad_request(
+            "RAST Pro deploys an app when its folder changes; in RAST, press Deploy",
+        ));
     }
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
@@ -284,7 +282,7 @@ async fn update(
         "UPDATE sandbox_projects
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
-             git_url = ?, git_branch = ?, watch_folder = ?, promote = ?,
+             git_url = ?, git_branch = ?, promote = ?,
              mysql = ?, mysql_server = ?, mysql_database = ?, visibility = ?,
              updated_at = ?
          WHERE id = ?",
@@ -301,7 +299,6 @@ async fn update(
     .bind(&project.persist)
     .bind(&project.git_url)
     .bind(&project.git_branch)
-    .bind(project.watch_folder)
     .bind(&project.promote)
     .bind(project.mysql)
     .bind(project.mysql_server.as_str())

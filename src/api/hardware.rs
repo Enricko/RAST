@@ -514,11 +514,21 @@ async fn list_grants(State(state): State<AppState>, _admin: AdminUser) -> Respon
         } else {
             Value::Null
         };
+        // The same for web apps (host API 14).
+        let web_apps = if declares_webapps(&app) {
+            match grants::webapps_allowed(&state.db, &app.app_id, &app.package_id).await {
+                Ok(allowed) => json!(allowed),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            Value::Null
+        };
         apps.push(json!({
             "appId": app.app_id,
             "packageId": app.package_id,
             "name": app.name,
             "sessions": sessions,
+            "webApps": web_apps,
             "running": app.status().state == "running",
             "devices": mine.iter().map(|g| g.device.clone()).collect::<Vec<_>>(),
             "leases": state.hardware.leases().count_for_app(&app.app_id),
@@ -553,6 +563,9 @@ async fn set_grant(
     };
     if key == grants::SESSIONS_PERMISSION {
         return set_sessions_grant(&state, &admin, &ip, &app, body.allowed).await;
+    }
+    if key == grants::WEBAPPS_PERMISSION {
+        return set_webapps_grant(&state, &admin, &ip, &app, body.allowed).await;
     }
     let audit_log = |action: &str, detail: String| {
         AuditLog::new(action)
@@ -664,6 +677,67 @@ fn declares_sessions(app: &crate::apphost::App) -> bool {
         .server
         .as_ref()
         .is_some_and(|server| server.sessions.is_some())
+}
+
+/// Whether the app's manifest declares `app.server.webApps`.
+pub(crate) fn declares_webapps(app: &crate::apphost::App) -> bool {
+    app.spec
+        .server
+        .as_ref()
+        .is_some_and(|server| server.web_apps)
+}
+
+/// PUT /api/hardware/grants/{appId}/webapps: the Web apps switch, which
+/// lets the app see and deploy the server's web apps through the host API.
+/// Allowing needs the manifest's `app.server.webApps` (409 `not_declared`);
+/// taking it back takes effect at the app's next request.
+async fn set_webapps_grant(
+    state: &AppState,
+    admin: &AdminUser,
+    ip: &ClientIp,
+    app: &crate::apphost::App,
+    allowed: bool,
+) -> Response {
+    let audit_log = |action: &str| {
+        AuditLog::new(action)
+            .actor(&admin.0)
+            .ip(ip.as_string())
+            .object("app", app.app_id.clone())
+            .detail("Web apps")
+            .success()
+    };
+    let key = grants::WEBAPPS_PERMISSION;
+    let had = match grants::webapps_allowed(&state.db, &app.app_id, &app.package_id).await {
+        Ok(had) => had,
+        Err(e) => return e.into_response(),
+    };
+    if allowed {
+        if !declares_webapps(app) {
+            return fail(
+                StatusCode::CONFLICT,
+                "not_declared",
+                "This app does not ask for web apps.",
+            );
+        }
+        if let Err(e) =
+            grants::allow_webapps(&state.db, &app.app_id, &app.package_id, Some(admin.0.id)).await
+        {
+            return e.into_response();
+        }
+        if !had {
+            audit::record_with_events(&state.db, &state.events, audit_log("hardware.grant")).await;
+        }
+    } else {
+        let removed = match grants::take_back_webapps(&state.db, &app.app_id).await {
+            Ok(removed) => removed,
+            Err(e) => return e.into_response(),
+        };
+        if removed {
+            audit::record_with_events(&state.db, &state.events, audit_log("hardware.revoke")).await;
+        }
+    }
+    state.hardware.publish_grants(&app.app_id);
+    Json(json!({ "appId": app.app_id, "key": key, "allowed": allowed })).into_response()
 }
 
 /// PUT /api/hardware/grants/{appId}/sessions: the Browser sessions switch.

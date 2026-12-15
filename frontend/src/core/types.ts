@@ -560,6 +560,8 @@ export interface SystemInfo {
   product: string;
   description: string;
   version: string;
+  /** The server's own ID, which a package's license names (see src/server_id.rs). */
+  serverId: string;
   host: {
     hostname: string;
     os: string;
@@ -859,6 +861,8 @@ export interface HardwareGrantApp {
   leases: number;
   /** Browser sessions: null when the app declares none (no switch), else whether an administrator allowed them. */
   sessions: boolean | null;
+  /** Web apps (host API 14): null when the app does not ask for them (no switch), else whether an administrator allowed them. */
+  webApps: boolean | null;
 }
 
 export interface HardwareGrants {

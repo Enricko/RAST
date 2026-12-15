@@ -9,6 +9,34 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **A server ID.** Each RAST server now has an ID of its own, such as
+  `7KQ2M-X9D4R-0BWTF-6HN3C`, made at its first start and kept in its
+  database: it stays the same through restarts and updates and comes back
+  with a restore of the database. A license for an app package names the
+  server it is for by this ID. Administrators find it in Control Panel →
+  System health → Host resources, with a Copy button, and
+  `sudo -u rast rast server-id` prints it.
+- **Web apps for app packages (host API 14).** A package that asks for them
+  (`server.webApps` in its manifest) and that an administrator allows, with
+  the new **Web apps** switch in Control Panel → Hardware → Apps, can list the
+  server's web apps, deploy one as **Deploy** does, follow the deploy, and read
+  a fingerprint of an app's folder to know when it changed. It never sees an
+  app's variables or database. A deploy it starts shows the package's name,
+  and the activity log records it under the app's owner. `/v1/info` also
+  gives packages the server ID
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+
+### Changed
+
+- **Deploying an app each time its folder changes moves to RAST Pro.** In
+  RAST a web app is deployed when someone presses **Deploy**; its settings
+  page says RAST Pro can also deploy it when the folder changes. An app that
+  had **Deploy when the folder changes** on waits for the Deploy button from
+  now on. The setting's database column stays, unused, so an older RAST can
+  still run on the same database.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
