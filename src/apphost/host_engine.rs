@@ -1773,7 +1773,7 @@ async fn build_image(
     let release = release_of(&state, &project, number).await?;
     usable(&release)?;
     with_files(&state, &project, number)?;
-    let (_, files) = folders(&state, &project, number);
+    let (folder, files) = folders(&state, &project, number);
     if !files.join("Dockerfile").is_file() {
         return Err(conflict("no_dockerfile", "the release has no Dockerfile"));
     }
@@ -1784,6 +1784,7 @@ async fn build_image(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the release's files: {e}"))?;
+        deploy::ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Image {
             app: project.id.clone(),
             release: number,
@@ -1849,6 +1850,8 @@ async fn build(
         let env = with_database(&state, input.env, database.as_ref())?;
         let stage = if input.tests { "test" } else { "build" };
         deploy::set_stage(&state, &project.id, number, stage).await;
+        let (folder, _) = folders(&state, &project, number);
+        deploy::ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
