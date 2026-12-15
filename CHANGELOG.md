@@ -9,6 +9,36 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.14.0] - 2026-12-15
+
+Notepad arrives for text files, like Windows Notepad, and takes the place of
+the Code Editor package. Web Apps has a new window and a terminal for each
+app, and works with the server's own MySQL, which App Center now installs and
+updates for the whole server, like PHP. Database schema v50 → v51.
+
+### Highlights
+
+- **Notepad**, built in: a double-click opens a text file in it, from
+  settings and logs to code.
+- **Web Apps** has a new window, with a page for each app, its `.env` in
+  **Variables**, and a **Terminal** for migrations.
+- **The server's own MySQL** in App Center, installed and updated like PHP,
+  for web apps and phpMyAdmin too.
+- **Domains** say where they stop on their way to the app, and RAST finds the
+  server's Cloudflare Tunnel by itself.
+- The **taskbar** fits phones, and **Users & Groups** lists every app.
+
 ### Added
 
 - **A terminal for each web app.** An app's **Terminal** tab opens a shell in
@@ -134,16 +164,19 @@ this file by `scripts/changelog-section.sh`.
 - RAST follows no link in a home folder to an account's MySQL socket and
   password file.
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. The database moves
+  from schema v50 to v51 at the first start; to go back to 0.13.4 afterwards,
+  restore the backup made before the update.
+- Code Editor has left App Center: Notepad opens single files and VS Code
+  opens projects. An installed Code Editor keeps working until an
+  administrator uninstalls it in App Center.
+- Update phpMyAdmin (5.2.3.1), RAST AI (1.22.1) and VS Code (4.150.0.6) in App
+  Center after RAST. phpMyAdmin 5.2.3.1 brings the fix under Security and
+  opens the server's MySQL; RAST AI and VS Code then open text files in
+  Notepad. Updating VS Code closes the VS Code that is running, so let its
+  work finish first.
 
 ## [0.13.4] - 2026-12-14
 
