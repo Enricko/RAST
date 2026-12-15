@@ -15070,3 +15070,83 @@ async fn host_api_14_deploys_only_apps_of_active_administrators() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "owner_inactive");
 }
+
+#[tokio::test]
+async fn host_api_16_leaves_server_folders_to_administrators() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin_id = server.user_id("admin").await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = asking_app(&server, "pro", "rast-pro", &["engine"]);
+    allow_app(&server, &admin, "pro", "engine", true).await;
+
+    // Root's folders are no folder a package names, also not to look.
+    for folder in ["/server", "/server/etc", " /server/var/lib/rast/ "] {
+        let (status, body) = host_call(
+            &server,
+            &pro,
+            "POST",
+            "/v1/engine/apps",
+            Some(json!({"name": "Root", "ownerId": admin_id, "folder": folder})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{folder}: {body}");
+        assert_eq!(body["error"]["code"], "server_folder", "{body}");
+    }
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "Mine", "ownerId": admin_id, "slug": "mine"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let app = format!("/v1/engine/apps/{id}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PATCH",
+        &app,
+        Some(json!({"folder": "/server/etc"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "server_folder", "{body}");
+
+    // One an administrator chose stays with the app the package adopted.
+    sqlx::query("UPDATE sandbox_projects SET folder = '/server/srv/site' WHERE id = ?")
+        .bind(&id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PATCH",
+        &app,
+        Some(json!({"name": "Site", "folder": "/server/srv/site"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["name"], "Site", "{body}");
+    assert_eq!(body["app"]["onServer"], true, "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PATCH",
+        &app,
+        Some(json!({"folder": "/server/srv/other"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let folder: String = sqlx::query_scalar("SELECT folder FROM sandbox_projects WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(folder, "/server/srv/site");
+}

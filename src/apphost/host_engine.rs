@@ -72,7 +72,12 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    ffi::{CString, OsStr, OsString},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::{OsStrExt, OsStringExt},
+    },
     path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::Duration,
@@ -101,6 +106,7 @@ use crate::{
     hardware::grants,
     server_mysql::Place,
     state::AppState,
+    storage::server as server_folders,
     studio::{
         self,
         containers::{self, Request},
@@ -255,6 +261,20 @@ fn not_yours() -> Refusal {
         "not_yours",
         "an app package changes only the web apps it runs: make one, or adopt it",
     )
+}
+
+/// Server folders are read as root: an administrator makes an app of one
+/// in Web Apps, and a package that adopts it keeps that folder. Refused
+/// before any lookup, so the root helper is not asked about the path.
+fn no_server_folder(folder: &str) -> Result<(), Refusal> {
+    if server_folders::server_path(folder.trim()).is_some() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "server_folder",
+            "an app package makes web apps of folders in Home or a shared folder; an administrator makes one of a Server folder in Web Apps",
+        ));
+    }
+    Ok(())
 }
 
 fn owner_inactive() -> Refusal {
@@ -594,6 +614,7 @@ async fn create_app(
     Json(input): Json<CreateInput>,
 ) -> Answer {
     allowed(&state, &app).await?;
+    no_server_folder(&input.folder)?;
     let owner = active_admin(&state, input.owner_id).await?.ok_or_else(|| {
         bad(
             "bad_owner",
@@ -702,13 +723,19 @@ async fn change_app(
         project.visibility = studio::validate_visibility(&visibility)?.to_string();
     }
     if let Some(folder) = input.folder {
-        project.folder = match folder.trim() {
-            "" => String::new(),
-            folder => {
-                let owner = owner_of(&state, &project).await?;
-                studio::project_folder(&state, &owner, folder).await?
-            }
-        };
+        // The same folder again stays, also a Server folder an
+        // administrator chose before the package adopted the app.
+        let folder = folder.trim();
+        if folder != project.folder {
+            project.folder = match folder {
+                "" => String::new(),
+                folder => {
+                    no_server_folder(folder)?;
+                    let owner = owner_of(&state, &project).await?;
+                    studio::project_folder(&state, &owner, folder).await?
+                }
+            };
+        }
     }
     if let Some(url) = input.git_url {
         project.git_url = match url.trim() {
@@ -1537,32 +1564,179 @@ fn pack(files: &FsPath, to: &FsPath) -> io::Result<()> {
     };
     let gz = flate2::write::GzEncoder::new(counted, flate2::Compression::fast());
     let mut tar = tar::Builder::new(gz);
-    tar.follow_symlinks(false);
-    let mut walk = walkdir::WalkDir::new(files)
-        .min_depth(1)
-        .sort_by_file_name()
-        .into_iter();
-    while let Some(entry) = walk.next() {
-        let entry = entry.map_err(io::Error::other)?;
-        let relative = entry
-            .path()
-            .strip_prefix(files)
-            .map_err(io::Error::other)?
-            .to_path_buf();
-        let kind = entry.file_type();
-        if kind.is_dir() && deploy::left_behind(files, &relative) {
-            walk.skip_current_dir();
-            continue;
-        }
-        if kind.is_dir() {
-            tar.append_dir(&relative, entry.path())?;
-        } else if kind.is_file() || kind.is_symlink() {
-            tar.append_path_with_name(entry.path(), &relative)?;
-        }
-    }
+    let root = open_folder(None, files.as_os_str())?;
+    pack_folder(&mut tar, files, root.as_raw_fd(), FsPath::new(""), 0)?;
     let gz = tar.into_inner()?;
     let mut counted = gz.finish()?;
     counted.flush()
+}
+
+/// How deep `pack` goes into a release's folders.
+const MAX_DEPTH: usize = 64;
+
+const FOLDER_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// A running release writes its files while RAST packs them, and may turn
+/// a file or a folder into a link meanwhile. So every folder is opened
+/// below the one before it and every file by its name in its folder, never
+/// following a link: a link goes in as a link, and nothing outside the
+/// release is read. What is gone or changed by the time it is opened is
+/// left out.
+fn pack_folder<W: Write>(
+    tar: &mut tar::Builder<W>,
+    files: &FsPath,
+    folder: RawFd,
+    relative: &FsPath,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::other(format!(
+            "the release's folders go deeper than {MAX_DEPTH}"
+        )));
+    }
+    let mut names: Vec<OsString> = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{folder}"))? {
+        names.push(entry?.file_name());
+    }
+    names.sort();
+    for name in names {
+        let path = relative.join(&name);
+        let Some(meta) = gone_is_none(stat_at(folder, &name))? else {
+            continue;
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(meta.st_mode & 0o777);
+        header.set_mtime(meta.st_mtime.max(0) as u64);
+        match meta.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if deploy::left_behind(files, &path) {
+                    continue;
+                }
+                let Some(inner) = gone_is_none(open_folder(Some(folder), &name))? else {
+                    continue;
+                };
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                tar.append_data(&mut header, &path, io::empty())?;
+                pack_folder(tar, files, inner.as_raw_fd(), &path, depth + 1)?;
+            }
+            libc::S_IFREG => {
+                let Some(file) = gone_is_none(open_file(folder, &name))? else {
+                    continue;
+                };
+                // What the name holds now, as opened.
+                let meta = std::fs::File::metadata(&file)?;
+                if !meta.is_file() {
+                    continue;
+                }
+                let size = meta.len();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(size);
+                // Exactly `size` bytes, should the file change meanwhile.
+                let body = (&file).take(size).chain(io::repeat(0)).take(size);
+                tar.append_data(&mut header, &path, body)?;
+            }
+            libc::S_IFLNK => {
+                let Some(target) = gone_is_none(link_at(folder, &name))? else {
+                    continue;
+                };
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                tar.append_link(&mut header, &path, &target)?;
+            }
+            // Pipes, sockets and devices are no files of an app.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `None` for what is gone, or became something else, by the time it is
+/// opened.
+fn gone_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR | libc::ENXIO)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn c_name(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn owned_fd(fd: libc::c_int) -> io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor nobody else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The folder `name` in `folder` (or the path `name`); a link is refused.
+fn open_folder(folder: Option<RawFd>, name: &OsStr) -> io::Result<OwnedFd> {
+    let name = c_name(name)?;
+    // SAFETY: a NUL terminated name, below a descriptor or a path.
+    owned_fd(unsafe {
+        match folder {
+            Some(folder) => libc::openat(folder, name.as_ptr(), FOLDER_FLAGS),
+            None => libc::open(name.as_ptr(), FOLDER_FLAGS),
+        }
+    })
+}
+
+/// The file `name` in `folder`, for reading; a link is refused, and a pipe
+/// does not keep it waiting.
+fn open_file(folder: RawFd, name: &OsStr) -> io::Result<std::fs::File> {
+    let name = c_name(name)?;
+    // SAFETY: a NUL terminated name below a descriptor.
+    let fd = owned_fd(unsafe {
+        libc::openat(
+            folder,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    })?;
+    Ok(std::fs::File::from(fd))
+}
+
+fn stat_at(folder: RawFd, name: &OsStr) -> io::Result<libc::stat> {
+    let name = c_name(name)?;
+    // SAFETY: a zeroed stat is a valid out-parameter.
+    let mut meta: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatat fills it from a NUL terminated name below a descriptor.
+    if unsafe { libc::fstatat(folder, name.as_ptr(), &mut meta, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(meta)
+}
+
+/// Where the link `name` in `folder` leads, as it says.
+fn link_at(folder: RawFd, name: &OsStr) -> io::Result<PathBuf> {
+    let name = c_name(name)?;
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: readlinkat writes at most the buffer's length.
+    let length = unsafe {
+        libc::readlinkat(
+            folder,
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buffer.truncate(length as usize);
+    Ok(PathBuf::from(OsString::from_vec(buffer)))
 }
 
 /// A writer that stops at a size.
@@ -2172,8 +2346,6 @@ async fn output(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
-
     use super::*;
 
     #[test]
@@ -2232,6 +2404,93 @@ mod tests {
             !names.iter().any(|name| name.starts_with("node_modules")),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn packing_follows_no_link_a_running_release_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "not the package's").unwrap();
+        let files = dir.path().join("app");
+        std::fs::create_dir_all(files.join("deep/er")).unwrap();
+        std::fs::write(files.join("deep/er/file.txt"), "inside").unwrap();
+        std::fs::write(files.join("run.sh"), "#!/bin/sh").unwrap();
+        std::fs::set_permissions(
+            files.join("run.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        // A folder and a file the release turned into links.
+        std::os::unix::fs::symlink(&outside, files.join("folder-link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), files.join("file-link")).unwrap();
+        // A pipe would keep a reader waiting.
+        let pipe = CString::new(files.join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        let to = dir.path().join("out.tar.gz");
+        pack(&files, &to).unwrap();
+        let gz = flate2::read::GzDecoder::new(std::fs::File::open(&to).unwrap());
+        let mut archive = tar::Archive::new(gz);
+        let mut found = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_string();
+            let kind = entry.header().entry_type();
+            let mode = entry.header().mode().unwrap();
+            let link = entry.link_name().unwrap().map(|to| to.to_path_buf());
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            assert!(
+                !text.contains("package's"),
+                "{name} carries what is outside"
+            );
+            found.push((name, kind, mode, link, text));
+        }
+        let names: Vec<&str> = found.iter().map(|one| one.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "deep",
+                "deep/er",
+                "deep/er/file.txt",
+                "file-link",
+                "folder-link",
+                "run.sh"
+            ]
+        );
+        let file = &found[2];
+        assert!(file.1.is_file());
+        assert_eq!(file.4, "inside");
+        for (at, to) in [(3, outside.join("secret")), (4, outside.clone())] {
+            assert!(found[at].1.is_symlink(), "{:?}", found[at]);
+            assert_eq!(found[at].3.as_deref(), Some(to.as_path()));
+        }
+        assert_eq!(found[5].2 & 0o777, 0o755);
+        // A release's folder that is itself a link is not packed.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&files, &linked).unwrap();
+        assert!(pack(&linked, &dir.path().join("other.tar.gz")).is_err());
+    }
+
+    #[test]
+    fn a_package_names_no_server_folder() {
+        for folder in [
+            "/server",
+            "/server/",
+            " /server/etc ",
+            "/server/var/lib/rast",
+        ] {
+            assert!(no_server_folder(folder).is_err(), "{folder}");
+        }
+        for folder in ["", "/home/projects/site", "/servers/x", "/shared/server"] {
+            assert!(no_server_folder(folder).is_ok(), "{folder}");
+        }
     }
 
     #[test]

@@ -775,6 +775,14 @@ a switch of its own next to Web apps; it goes with the package, and taking it
 back takes effect at the app's next request). Its web apps keep running as they
 are when the switch is turned off or the package is uninstalled.
 
+The switch hands the package the web apps: it may take over those Web Apps
+runs, with their variables, give an app a database that is on the server's
+MySQL already, as an administrator can in Web Apps, and read any folder in an
+administrator's Home or a shared folder they may open, to make an app of it. Server folders stay with
+administrators: root reads them, so a package names none, and an app of one
+that an administrator made in Web Apps keeps its folder when a package adopts
+it.
+
 RAST does each step and the package decides which steps, when, and what
 happens when one does not work. An app has releases. A release gets its files,
 may be built and tested, is started next to the live one (or is pages, which
@@ -784,9 +792,9 @@ RAST serves itself), and goes live:
 | --- | --- |
 | `GET /v1/engine/apps` | `{apps}`: the web apps this package runs |
 | `GET /v1/engine/adoptable` | `{apps}`: those it may take over: the ones Web Apps runs, and those of a package that is no longer installed |
-| `POST /v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new web app at `/app/<slug>/`. Its owner is an active administrator (400 `bad_owner`); `folder` is one the owner may read. Without `folder` and `gitUrl` the package sends the files |
+| `POST /v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new web app at `/app/<slug>/`. Its owner is an active administrator (400 `bad_owner`); `folder` is one in Home or a shared folder the owner may read (403 `server_folder` for a Server folder). Without `folder` and `gitUrl` the package sends the files |
 | `GET /v1/engine/apps/{id}` | `{app, releases, domains}`: the app, its newest 30 releases and its domains |
-| `PATCH /v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`; 409 `slug_taken` |
+| `PATCH /v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`; 409 `slug_taken`. A new `folder` is one in Home or a shared folder (403 `server_folder`); the app's own folder stays, also a Server folder an administrator chose in Web Apps |
 | `DELETE /v1/engine/apps/{id}` | `{deleted: true}`: its containers, releases, images, data, domains and database users go; its databases stay |
 | `POST /v1/engine/apps/{id}/adopt` | `{by?}` → `{app, settings, variables}`: the package runs the app from now on, and what is live stays. `settings` and `variables` are those Web Apps has for it, for the package to keep; `by` is the administrator who asked. 409 `run_by_other` while another installed package runs it |
 | `POST /v1/engine/apps/{id}/stop` | `{app}`: its address says it is stopped, and its containers stop |
@@ -801,7 +809,7 @@ RAST serves itself), and goes live:
 | `DELETE /v1/engine/apps/{id}/releases/{n}` | `{release}`: its container stops and its files and images go; its log stays. 409 `is_live` |
 | `PUT /v1/engine/apps/{id}/releases/{n}/files?commit=` | The body is a tar archive (gzip-compressed or not, at most 1 GiB as sent) → `{ok, release}`. 400 `bad_archive` for one that leads outside the release, 409 `has_files` |
 | `POST /v1/engine/apps/{id}/releases/{n}/files` | `{from: "folder" \| "git", gitUrl?, gitBranch?}` → `{ok, release, error?}`: RAST copies the app's folder, or fetches a public repository. 409 `no_folder`, `no_repository` |
-| `GET /v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most 512 MiB |
+| `GET /v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most 512 MiB. A link goes in as a link; RAST follows none, also when the running release changes its files meanwhile |
 | `POST /v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: builds its image from its `Dockerfile` |
 | `POST /v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
 | `POST /v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?}` → `{ok, release, error?}`: starts it next to the live one and waits until it answers, at `health` or with anything at `/`. `persist` names paths kept in `/data` between releases. At most 4 releases of an app run at once (409 `too_many_running`) |

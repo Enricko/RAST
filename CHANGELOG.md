@@ -57,8 +57,11 @@ this file by `scripts/changelog-section.sh`.
   can also take over an app that Web Apps runs. Web Apps shows such an app with
   the name of the package, leaves deploying and settings to it, and can **take
   it back** at any time; the app stays online when it changes hands, when the
-  switch is turned off and when the package is uninstalled. Database schema
-  v52 → v53 ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+  switch is turned off and when the package is uninstalled. The package may
+  read the folders in administrators' Home and shared folders it makes apps
+  of, as the switch's text says; Server folders stay with administrators.
+  Database schema v52 → v53
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
 
 ### Changed
 

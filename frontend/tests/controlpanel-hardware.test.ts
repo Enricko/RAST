@@ -452,6 +452,7 @@ test("an app's Run web apps switch shows only for an app that asks for the app e
   assert.deepEqual(grants.apps.map((a) => a.engine), [true, false, null, null]);
   assert.match(ENGINE_SWITCH_TEXT, /take over the apps that Web Apps runs/);
   assert.match(ENGINE_SWITCH_TEXT, /keep running/);
+  assert.match(ENGINE_SWITCH_TEXT, /read the folders it makes apps of/);
 });
 
 test("session installs read like video ones, with the page of a need that has no package", () => {
