@@ -823,6 +823,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the project's files: {e}"))?;
+        ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Image {
             app: project.id.clone(),
             release: number,
@@ -843,6 +844,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             );
         }
     } else if !plan.build.is_empty() {
+        ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
@@ -876,6 +878,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     if !tests.is_empty() {
         set_stage(state, &project.id, number, "test").await;
         changed(state, project, "testing");
+        ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
@@ -1102,6 +1105,35 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
         );
     });
     Ok(())
+}
+
+/// Ready the release's build log before a build, its tests or its image:
+/// the one file of the release's folder they get, at `/release/build.log`.
+/// RAST makes it; the Docker worker, in RAST's group, writes an image's
+/// build into it. What is in it stays, and a link or anything else in its
+/// place goes first.
+pub(crate) fn ready_log(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = folder.join("build.log");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o660)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+    };
+    let log = match open() {
+        Ok(log) if log.metadata()?.is_file() => log,
+        _ => {
+            let _ = std::fs::remove_file(&path);
+            open()?
+        }
+    };
+    if !log.metadata()?.is_file() {
+        return Err(io::Error::other("the build log is not a file"));
+    }
+    log.set_permissions(std::fs::Permissions::from_mode(0o660))
 }
 
 /// Add a line of RAST's own to the release's build log.
@@ -2680,6 +2712,41 @@ mod tests {
         std::os::unix::fs::symlink(&away, &app).unwrap();
         assert!(keep_in_data(&app, &data, &["storage".to_string()]).is_err());
         assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_build_log_is_readied_as_a_file_of_rasts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("release");
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = folder.join("build.log");
+        ready_log(&folder).unwrap();
+        let meta = std::fs::symlink_metadata(&log).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        // What RAST noted stays for the build.
+        note(&folder, "RAST: a line");
+        ready_log(&folder).unwrap();
+        assert!(std::fs::read_to_string(&log).unwrap().contains("a line"));
+        // A link in its place goes; what it led to is untouched.
+        let away = dir.path().join("away");
+        std::fs::write(&away, "not the log").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&away, &log).unwrap();
+        ready_log(&folder).unwrap();
+        assert!(!std::fs::symlink_metadata(&log)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&away).unwrap(), "not the log");
+        // So does a pipe, which would keep a reader waiting.
+        std::fs::remove_file(&log).unwrap();
+        let pipe = std::ffi::CString::new(log.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        ready_log(&folder).unwrap();
+        assert!(std::fs::symlink_metadata(&log).unwrap().is_file());
     }
 
     #[test]

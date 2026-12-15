@@ -169,33 +169,24 @@ const BUILD_LOG: &str = "build.log";
 /// Where a build or its tests find it.
 const RELEASE_LOG: &str = "/release/build.log";
 
-/// The release's build log, there before a build or its tests start, which
-/// get it alone of the release's folder: a file of the release's owner. A
-/// link or anything else in its place goes, for a new file. What is in it
-/// stays: a build starts it anew itself, and tests add to it.
+/// Whether the release's build log is as RAST readies it before a build,
+/// its tests or its image: a file of the release's owner, not a link. It is
+/// all a build gets of the release's folder, which the worker (RAST's group)
+/// only reads.
+fn log_ready(folders: &Folders, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_file() && (meta.uid(), meta.gid()) == (folders.uid, folders.gid)
+}
+
+fn log_not_ready() -> Refusal {
+    unavailable("the release's build log is not ready; deploy again")
+}
+
+/// The release's build log, checked before a build or its tests start.
 fn build_log(folders: &Folders) -> Result<(), Refusal> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = folders.release.join(BUILD_LOG);
-    let open = || {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o664)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-    };
-    let log = match open() {
-        Ok(log) if log.metadata().is_ok_and(|meta| meta.is_file()) => log,
-        _ => {
-            let _ = std::fs::remove_file(&path);
-            open().map_err(|e| unavailable(format!("cannot write the build log: {e}")))?
-        }
-    };
-    if !log.metadata().is_ok_and(|meta| meta.is_file()) {
-        return Err(unavailable("the release's build log is not a file"));
+    match std::fs::symlink_metadata(folders.release.join(BUILD_LOG)) {
+        Ok(meta) if log_ready(folders, &meta) => Ok(()),
+        _ => Err(log_not_ready()),
     }
-    std::os::unix::fs::fchown(&log, Some(folders.uid), Some(folders.gid))
-        .map_err(|e| unavailable(format!("cannot give the build log to the release: {e}")))
 }
 
 /// The app's database socket folder: RAST's own, next to its releases.
@@ -676,21 +667,21 @@ impl WebApps {
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(Refusal::new("invalid", "the release has no Dockerfile")),
         }
-        // A new log, never a link someone left in its place; the release's
-        // owner writes the tests' output after Docker's.
-        let log_path = folders.release.join("build.log");
-        let _ = std::fs::remove_file(&log_path);
+        // The log RAST readied, written anew; never a link in its place. The
+        // release's owner writes the tests' output after Docker's.
+        let log_path = folders.release.join(BUILD_LOG);
         let log = {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .write(true)
-                .create_new(true)
-                .mode(0o664)
-                .custom_flags(libc::O_NOFOLLOW)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&log_path)
-                .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?
+                .map_err(|_| log_not_ready())?
         };
-        let _ = std::os::unix::fs::fchown(&log, Some(folders.uid), Some(folders.gid));
+        if !log.metadata().is_ok_and(|meta| log_ready(&folders, &meta)) {
+            return Err(log_not_ready());
+        }
         let out = log
             .try_clone()
             .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?;
@@ -1497,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_gets_its_own_log_never_a_link() {
+    fn a_build_starts_only_with_the_log_rast_readied() {
         let dir = tempfile::tempdir().unwrap();
         let release = release_dir(dir.path(), APP, 1);
         std::fs::create_dir_all(release.join("app")).unwrap();
@@ -1510,22 +1501,27 @@ mod tests {
             uid: me.uid(),
             gid: me.gid(),
         };
-        // Made when there is none.
-        build_log(&found).unwrap();
         let log = release.join(BUILD_LOG);
-        assert!(std::fs::symlink_metadata(&log).unwrap().is_file());
-        // What a build wrote stays for its tests.
-        std::fs::write(&log, "built\n").unwrap();
-        build_log(&found).unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "built\n");
-        // A link in its place goes, and what it led to is untouched.
+        // None yet: RAST readies it, the worker makes nothing there.
+        assert!(build_log(&found).is_err());
+        assert!(std::fs::symlink_metadata(&log).is_err());
+        // A link in its place is refused, and what it leads to is untouched.
         let away = dir.path().join("away");
         std::fs::write(&away, "not the log").unwrap();
-        std::fs::remove_file(&log).unwrap();
         std::os::unix::fs::symlink(&away, &log).unwrap();
-        build_log(&found).unwrap();
-        let meta = std::fs::symlink_metadata(&log).unwrap();
-        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert!(build_log(&found).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(build_log(&found).is_err());
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, "").unwrap();
+        assert!(build_log(&found).is_ok());
+        // Someone else's file is no log of the release.
+        let other = Folders {
+            uid: me.uid() + 1,
+            ..found
+        };
+        assert!(build_log(&other).is_err());
         assert_eq!(std::fs::read_to_string(&away).unwrap(), "not the log");
     }
 
