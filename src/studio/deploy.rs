@@ -110,6 +110,9 @@ pub enum Handed {
 struct Waiting {
     package: String,
     since: i64,
+    /// The release's folder, where the files go: the deploy's own, never
+    /// one a request names.
+    folder: PathBuf,
     answer: Option<tokio::sync::oneshot::Sender<Handed>>,
 }
 
@@ -156,12 +159,13 @@ impl StudioManager {
         })
     }
 
-    /// Wait for the package's files for this release.
+    /// Wait for the package's files for this release, in its `folder`.
     fn wait_for_files(
         &self,
         id: &str,
         number: u32,
         package: &str,
+        folder: &Path,
     ) -> tokio::sync::oneshot::Receiver<Handed> {
         let (answer, receive) = tokio::sync::oneshot::channel();
         let mut waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,6 +174,7 @@ impl StudioManager {
             Waiting {
                 package: package.to_string(),
                 since: now_ms(),
+                folder: folder.to_path_buf(),
                 answer: Some(answer),
             },
         );
@@ -194,12 +199,13 @@ impl StudioManager {
         list
     }
 
-    /// Whether this release waits for this package's files.
-    pub fn waits_for(&self, id: &str, number: u32, package: &str) -> bool {
+    /// The folder of this release, while it waits for this package's files.
+    pub fn waits_for(&self, id: &str, number: u32, package: &str) -> Option<PathBuf> {
         let waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
         waiting
             .get(&(id.to_string(), number))
-            .is_some_and(|one| one.package == package && one.answer.is_some())
+            .filter(|one| one.package == package && one.answer.is_some())
+            .map(|one| one.folder.clone())
     }
 
     /// The way to answer a release that waits for this package's files;
@@ -2027,7 +2033,7 @@ async fn handed_over(state: &AppState, project: &SandboxProject, to: &Path) -> R
     );
     let answer = state
         .studio
-        .wait_for_files(&project.id, number, &project.files_from);
+        .wait_for_files(&project.id, number, &project.files_from, &folder);
     let answer = tokio::time::timeout(HANDOVER_WAIT, answer).await;
     state.studio.done_waiting(&project.id, number);
     let tar = folder.join(HANDOVER_FILE);

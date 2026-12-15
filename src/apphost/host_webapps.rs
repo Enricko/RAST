@@ -73,7 +73,7 @@ use crate::{
     hardware::grants,
     state::AppState,
     storage::server as server_folders,
-    studio::{self, containers, deploy, fingerprint, SandboxProject},
+    studio::{self, deploy, fingerprint, SandboxProject},
 };
 
 /// How many releases `GET /v1/webapps/{id}` lists.
@@ -601,9 +601,10 @@ async fn hand_over_files(
         Ok(project) => project,
         Err(response) => return *response,
     };
-    if !state.studio.waits_for(&project.id, number, &app.app_id) {
+    // The waiting deploy's own folder: what the request names only finds it.
+    let Some(folder) = state.studio.waits_for(&project.id, number, &app.app_id) else {
         return not_waiting();
-    }
+    };
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -658,7 +659,6 @@ async fn hand_over_files(
             "give the commit the files are at, as Git names it (?commit=)",
         );
     };
-    let folder = containers::release_dir(&state.config.data_dir, &project.id, number);
     let part = folder.join(format!(
         ".{}.{}",
         deploy::HANDOVER_FILE,
