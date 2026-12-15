@@ -13,7 +13,7 @@ import { debounceTask, getRealtime } from "../../core/realtime";
 import { confirmDialog, errorMessage } from "../../core/ui";
 import { renderLoadFailure } from "../../components/states";
 import { packageApp } from "./actions";
-import { appPage, isTab, type AppPage } from "./app";
+import { addedTabs, appPage, isTab, type AppPage } from "./app";
 import { createPage } from "./create";
 import { homePage } from "./home";
 import { canRollBack, domainFrom, domainTodo, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS, type DomainSetup, type ProjectView, type ViewportMode } from "./model";
@@ -170,7 +170,7 @@ export function mountStudio(ctx: AppContext): AppInstance {
    * tab, a folder that is to become an app, or the server's domains. */
   function placeOf(params: unknown): Place | null {
     const wanted = (params && typeof params === "object" ? params : {}) as Record<string, unknown>;
-    const tab = isTab(wanted.tab) ? wanted.tab : "overview";
+    const tab = isTab(wanted.tab, addedTabs(studio)) ? wanted.tab : "overview";
     if (typeof wanted.project === "string") {
       const found = byIdOrSlug(wanted.project);
       return found ? { page: "app", id: found.id, tab } : null;

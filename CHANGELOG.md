@@ -11,6 +11,14 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Tabs from app packages on each web app's page.** An app package may add
+  up to two tabs to every web app's page in Web Apps, after Settings, with
+  `app.window.webAppTabs` in its manifest; its window module fills them
+  (`webAppTabs.<name>.mount(ctx, sdk)`, with the web app in `ctx.webApp`). A
+  tab shows only to the accounts that may open the app, leaves when the
+  package is removed and opens again on the new version after an update.
+  Without such packages Web Apps keeps its eight tabs. See *Tabs on a web
+  app's page* in `docs/APP-PACKAGES.md`.
 - **A server ID.** Each RAST server now has an ID of its own, such as
   `7KQ2M-X9D4R-0BWTF-6HN3C`, made at its first start and kept in its
   database: it stays the same through restarts and updates and comes back
