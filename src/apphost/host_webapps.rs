@@ -145,7 +145,7 @@ fn not_granted() -> Response {
     )
 }
 
-async fn owner_names(state: &AppState) -> HashMap<i64, String> {
+pub(crate) async fn owner_names(state: &AppState) -> HashMap<i64, String> {
     sqlx::query_as::<_, (i64, String)>("SELECT id, username FROM users")
         .fetch_all(&state.db)
         .await
@@ -155,16 +155,22 @@ async fn owner_names(state: &AppState) -> HashMap<i64, String> {
 }
 
 /// An app as this API shows it: no variables, no database.
-fn app_json(state: &AppState, project: &SandboxProject, owner: Option<&str>) -> Value {
+pub(crate) fn app_json(state: &AppState, project: &SandboxProject, owner: Option<&str>) -> Value {
     let from_git = project.from_git();
+    let source = match (from_git, project.bare()) {
+        (true, _) => "git",
+        // Neither: the package that runs it sends its files.
+        (_, true) => "package",
+        _ => "folder",
+    };
     json!({
         "id": project.id,
         "name": project.name,
         "slug": project.slug,
         "ownerId": project.owner_id,
         "owner": owner,
-        "source": if from_git { "git" } else { "folder" },
-        "folder": (!from_git).then_some(project.folder.as_str()),
+        "source": source,
+        "folder": (source == "folder").then_some(project.folder.as_str()),
         "gitUrl": from_git.then_some(project.git_url.as_str()),
         "gitBranch": from_git.then_some(project.git_branch.as_str()),
         "onServer": !from_git && server_folders::server_path(&project.folder).is_some(),
@@ -178,9 +184,20 @@ fn app_json(state: &AppState, project: &SandboxProject, owner: Option<&str>) -> 
         "filesFrom": (!project.files_from.is_empty()).then_some(project.files_from.as_str()),
         "previewOf": (!project.preview_of.is_empty()).then_some(project.preview_of.as_str()),
         "madeBy": (!project.made_by.is_empty()).then_some(project.made_by.as_str()),
+        "runBy": (!project.run_by.is_empty()).then_some(project.run_by.as_str()),
         "createdAt": project.created_at,
         "updatedAt": project.updated_at,
     })
+}
+
+/// An app that a package runs through the app engine (host API 16) changes
+/// through that package alone.
+fn engine_app() -> Response {
+    fail(
+        StatusCode::CONFLICT,
+        "engine_app",
+        "an app package runs this web app through the app engine: it changes there",
+    )
 }
 
 async fn project_or_404(state: &AppState, id: &str) -> Result<SandboxProject, Box<Response>> {
@@ -271,6 +288,9 @@ async fn deploy_app(
         Ok(project) => project,
         Err(response) => return *response,
     };
+    if !project.in_web_apps() {
+        return engine_app();
+    }
     let owner = match studio::load_owner(&state.db, project.owner_id).await {
         Ok(owner) => owner,
         Err(AppError::Forbidden(_) | AppError::NotFound(_)) => {
@@ -349,7 +369,16 @@ async fn folder(
         Ok(project) => project,
         Err(response) => return *response,
     };
-    if project.from_git() || server_folders::server_path(&project.folder).is_some() {
+    fingerprint_answer(&state, &project).await
+}
+
+/// The answer of `…/folder`: the fingerprint of the app's folder, worked out
+/// at most once in [`FOLDER_FRESH`].
+pub(crate) async fn fingerprint_answer(state: &AppState, project: &SandboxProject) -> Response {
+    if project.from_git()
+        || project.bare()
+        || server_folders::server_path(&project.folder).is_some()
+    {
         return fail(
             StatusCode::CONFLICT,
             "not_a_folder",
@@ -363,7 +392,7 @@ async fn folder(
             return Json(json!({ "fingerprint": print })).into_response();
         }
     }
-    let dir = match studio::resolve_project_dir(&state, &project).await {
+    let dir = match studio::resolve_project_dir(state, project).await {
         Ok(dir) => dir,
         Err(AppError::Forbidden(_)) => {
             return fail(
@@ -450,6 +479,9 @@ async fn set_handover(
         Ok(project) => project,
         Err(response) => return *response,
     };
+    if !project.in_web_apps() {
+        return engine_app();
+    }
     if !project.files_from.is_empty() && project.files_from != app.app_id {
         return fail(
             StatusCode::CONFLICT,
@@ -774,6 +806,9 @@ async fn make_preview(
         Ok(project) => project,
         Err(response) => return *response,
     };
+    if !parent.in_web_apps() {
+        return engine_app();
+    }
     if !parent.preview_of.is_empty() {
         return fail(
             StatusCode::CONFLICT,

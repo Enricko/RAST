@@ -354,6 +354,7 @@ accounts get 403. Serial numbers and GPU UUIDs are never read.
 | DELETE | `/api/hardware/sessions/{sessionId}` | CSRF token required; ends a session and its lease: `{ended: true}`, or 404 `unknown_session`. The app reads the reason `ended-by-admin`; audited `hardware.session.end` under the administrator's name |
 | PUT | `/api/hardware/grants/{appId}/sessions` | CSRF token required; `{allowed: true\|false}`; the Browser sessions switch. Answers `{appId, key: "sessions", allowed, endedSessions}`. Taking it back ends the app's sessions in the same request. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.sessions`); audited `hardware.grant` and `hardware.revoke` |
 | PUT | `/api/hardware/grants/{appId}/webapps` | CSRF token required; `{allowed: true\|false}`; the Web apps switch: the app may see and deploy the server's web apps through host API 14, and from host API 15 hand over their files and make previews. Answers `{appId, key: "webapps", allowed}`. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.webApps`); audited `hardware.grant` and `hardware.revoke` with the detail `Web apps` |
+| PUT | `/api/hardware/grants/{appId}/engine` | CSRF token required; `{allowed: true\|false}`; the Run web apps switch: the app may make and run web apps through the app engine (host API 16) and take over those Web Apps runs. Answers `{appId, key: "engine", allowed}`. Taking it back leaves its web apps running. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.engine`); audited `hardware.grant` and `hardware.revoke` with the detail `Run web apps` |
 
 Response (camelCase; trimmed):
 
@@ -551,7 +552,7 @@ runs.
               {"key": "cpu", "id": "cpu", "kind": "cpu", "label": "CPU · 6 cores", "present": true}],
   "apps": [{"appId": "browser", "packageId": "rast-browser", "name": "RAST Browser",
             "running": true, "devices": ["0000:00:02.0", "cpu"], "leases": 1,
-            "sessions": false, "webApps": null}]
+            "sessions": false, "webApps": null, "engine": null}]
 }
 ```
 
@@ -564,6 +565,8 @@ default) or `true`. `PUT /api/hardware/grants/{appId}/sessions` sets it; it
 goes with the package like the device grants. `webApps` is the Web apps
 switch, the same way: `null` when the manifest has no `app.server.webApps`,
 otherwise whether it is on (`PUT /api/hardware/grants/{appId}/webapps`).
+`engine` is the Run web apps switch, for `app.server.engine` and
+`PUT /api/hardware/grants/{appId}/engine`.
 
 `GET /api/hardware/sessions` (camelCase; trimmed):
 

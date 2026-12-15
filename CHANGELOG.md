@@ -48,6 +48,17 @@ this file by `scripts/changelog-section.sh`.
   files a package hands over run with that app's variables and database.
   Database schema v51 → v52
   ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+- **An app engine for app packages (host API 16).** A package that asks for it
+  (`server.engine` in its manifest) and that an administrator allows, with the
+  new **Run web apps** switch in Control Panel → Hardware → Apps, can make and
+  run web apps through RAST: it gives each release its files, has RAST build
+  and start it in a container next to the live one, checks it, and puts it live
+  at the app's address and domains, with a database when it asks for one. It
+  can also take over an app that Web Apps runs. Web Apps shows such an app with
+  the name of the package, leaves deploying and settings to it, and can **take
+  it back** at any time; the app stays online when it changes hands, when the
+  switch is turned off and when the package is uninstalled. Database schema
+  v52 → v53 ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
 
 ### Changed
 

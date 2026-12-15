@@ -188,6 +188,10 @@ an `app` section; the `runtime` section is optional:
   `minRastVersion` to the first RAST with 14. See the `hostApi` 14 note below.
   From host API 15 the same permission also hands over the files of apps from
   Git and makes previews (see the `hostApi` 15 note).
+- `server.engine` (RAST with host API 16): `true` asks to run web apps through
+  the app engine (`/v1/engine…`). An administrator still has to allow it. A
+  RAST without host API 16 refuses the field, so a package that uses it sets
+  `minRastVersion` to the first RAST with 16. See the `hostApi` 16 note below.
 
 ## The server program
 
@@ -762,6 +766,81 @@ that hands over the files, with **Fetch it myself** to stop that (a package
 that is gone, say). The activity log files `webapp.handover`,
 `webapp.preview` and `webapp.delete` under the app's owner, naming the
 package.
+
+`hostApi` 16 adds the app engine: a package makes and runs web apps of its own
+through RAST, or takes over those that Web Apps runs. The routes are for an app
+whose manifest declares `server.engine`, while an administrator keeps the
+**Run web apps** switch on in Control Panel → Hardware → Apps (off by default,
+a switch of its own next to Web apps; it goes with the package, and taking it
+back takes effect at the app's next request). Its web apps keep running as they
+are when the switch is turned off or the package is uninstalled.
+
+RAST does each step and the package decides which steps, when, and what
+happens when one does not work. An app has releases. A release gets its files,
+may be built and tested, is started next to the live one (or is pages, which
+RAST serves itself), and goes live:
+
+| Route | Does |
+| --- | --- |
+| `GET /v1/engine/apps` | `{apps}`: the web apps this package runs |
+| `GET /v1/engine/adoptable` | `{apps}`: those it may take over: the ones Web Apps runs, and those of a package that is no longer installed |
+| `POST /v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new web app at `/app/<slug>/`. Its owner is an active administrator (400 `bad_owner`); `folder` is one the owner may read. Without `folder` and `gitUrl` the package sends the files |
+| `GET /v1/engine/apps/{id}` | `{app, releases, domains}`: the app, its newest 30 releases and its domains |
+| `PATCH /v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`; 409 `slug_taken` |
+| `DELETE /v1/engine/apps/{id}` | `{deleted: true}`: its containers, releases, images, data, domains and database users go; its databases stay |
+| `POST /v1/engine/apps/{id}/adopt` | `{by?}` → `{app, settings, variables}`: the package runs the app from now on, and what is live stays. `settings` and `variables` are those Web Apps has for it, for the package to keep; `by` is the administrator who asked. 409 `run_by_other` while another installed package runs it |
+| `POST /v1/engine/apps/{id}/stop` | `{app}`: its address says it is stopped, and its containers stop |
+| `POST /v1/engine/apps/{id}/live` | `{release, others?}` → `{app}`: people get this release from now on. `others: "keep"` leaves the other releases running, for going back quickly: send it again without `others` once this one proved itself. The others then stop, except a staged one, and this one also starts again with the server. 409 `not_ready` before it ran or its pages were found, `not_running`, `failed`, `no_files` |
+| `GET /v1/engine/apps/{id}/folder` | `{fingerprint}`, as from `/v1/webapps/{id}/folder` |
+| `GET /v1/engine/mysql?ownerId=` | the MySQL servers an app of this administrator may use, with their databases |
+| `POST /v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: adds a domain and checks it; `record: true` makes its DNS record too when RAST has a Cloudflare token (`recordMade`, or `recordError`) |
+| `POST /v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}` after a new check |
+| `DELETE /v1/engine/apps/{id}/domains/{domain}` | `{app, domains}` |
+| `POST /v1/engine/apps/{id}/releases` | `{by?, commit?, kind?}` → `{release}`: a new release, `building` and without files. `by` is who it shows as made by (the package's name when left out) |
+| `GET /v1/engine/apps/{id}/releases/{n}` | `{release}` |
+| `DELETE /v1/engine/apps/{id}/releases/{n}` | `{release}`: its container stops and its files and images go; its log stays. 409 `is_live` |
+| `PUT /v1/engine/apps/{id}/releases/{n}/files?commit=` | The body is a tar archive (gzip-compressed or not, at most 1 GiB as sent) → `{ok, release}`. 400 `bad_archive` for one that leads outside the release, 409 `has_files` |
+| `POST /v1/engine/apps/{id}/releases/{n}/files` | `{from: "folder" \| "git", gitUrl?, gitBranch?}` → `{ok, release, error?}`: RAST copies the app's folder, or fetches a public repository. 409 `no_folder`, `no_repository` |
+| `GET /v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most 512 MiB |
+| `POST /v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: builds its image from its `Dockerfile` |
+| `POST /v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
+| `POST /v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?}` → `{ok, release, error?}`: starts it next to the live one and waits until it answers, at `health` or with anything at `/`. `persist` names paths kept in `/data` between releases. At most 4 releases of an app run at once (409 `too_many_running`) |
+| `POST /v1/engine/apps/{id}/releases/{n}/pages` | `{publicDir?}` → `{ok, release, error?}`: it is pages, served from that folder of it (found as Web Apps finds it when left out) |
+| `POST /v1/engine/apps/{id}/releases/{n}/check` | `{path?}` → `{running, healthy, status}`: asks the running release once |
+| `POST /v1/engine/apps/{id}/releases/{n}/exec` | `{command, snapshot?, log?}` → `{ok, output, release}`: runs a command in the running release, after keeping a copy of `/data` with `snapshot: true`. Its output goes to the log unless `log` is `false` |
+| `POST /v1/engine/apps/{id}/releases/{n}/stage` | `{release}`: it waits at its staging address; the one staged before it stops |
+| `POST /v1/engine/apps/{id}/releases/{n}/stop` | `{release}`: its container stops; 409 `is_live` |
+| `POST /v1/engine/apps/{id}/releases/{n}/fail` | `{error}` → `{release}`: it failed, for that reason, and its container stops; 409 `is_live` |
+| `GET`, `POST /v1/engine/apps/{id}/releases/{n}/log` | its log as text; `{text}` adds lines of the package's own |
+| `GET /v1/engine/apps/{id}/releases/{n}/output?lines=` | `{lines}`: what its container printed last |
+
+Apps and releases are as in `hostApi` 14, and an app also has `runBy`: the app
+id of the package that runs it, `null` for Web Apps. An app without a folder
+and a repository has the `source` `package`. A step that ran and did not work
+answers 200 with `ok: false` and the reason; the release stays `building`
+until the package says `fail` or goes on with it. One step at a time changes
+an app: another one meanwhile gets 409 `busy`. A step goes on to its end when
+the package stops waiting for the answer; the release then tells how it went.
+A restart of RAST fails the releases that were being made. RAST removes no
+release by itself: the package removes those it no longer needs.
+
+`env` is what the app gets: RAST keeps none of it, so the package gives it at
+each `run`. With `database: {server, name?}` (`server` is `account`, the
+owner's own MySQL, or `server`, the one of the server) RAST makes the database
+and a user that may use only it, and adds the connection's variables where
+`env` has none of those names; `${NAME}` in `env` is filled in from them.
+`image` is empty for RAST's own image with App Center's runtimes,
+`dockerfile` after `image`, or one of the language images Web Apps knows.
+
+Web Apps shows an app that a package runs, names the package and leaves
+changing it to the package: deploying, its settings, variables and domains
+answer 409 there and at the `/v1/webapps` routes (`engine_app`). An
+administrator can take the app back in Web Apps: it stays online, releases
+that were being made fail, and Web Apps goes on with the settings and
+variables it has for it. The activity log files `webapp.create`,
+`webapp.adopt`, `webapp.deploy`, `webapp.stop`, `webapp.delete` and
+`webapp.domain.…` under the app's owner, naming the package, and
+`webapp.take_back` under the administrator.
 
 ## Window SDK v1
 

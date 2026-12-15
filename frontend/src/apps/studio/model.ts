@@ -118,6 +118,10 @@ export interface ProjectView {
   previewOf: string;
   madeBy: string;
   madeByName: string | null;
+  /** The app package (its app id) that runs the app through the app engine; empty: Web Apps does. */
+  runBy: string;
+  /** Its name, while it is installed. */
+  runByName: string | null;
   /** The folder is a Server folder. */
   onServer: boolean;
   /** `manual`: a deployment that passes its checks waits for Promote. */
@@ -580,7 +584,8 @@ export function formatEnv(env: Record<string, string>): string {
 
 /** Where an app comes from, as a line of text. */
 export function sourceText(p: Pick<ProjectView, "gitUrl" | "gitBranch" | "folder">): string {
-  return p.gitUrl ? repositoryName(p.gitUrl) : p.folder;
+  // Neither: an app package makes it, and sends its files.
+  return p.gitUrl ? repositoryName(p.gitUrl) : p.folder || "Files from its app package";
 }
 
 /** A repository without `https://` and `.git`. */

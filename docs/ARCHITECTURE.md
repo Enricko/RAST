@@ -164,6 +164,19 @@ web apps (never their variables or databases), starts a deploy as Deploy does
 it, and reads a fingerprint of an app's folder to deploy changed folders by
 itself, as RAST Pro does. Nothing in RAST checks a license.
 
+Host API 16 is the app engine (`src/apphost/host_engine.rs`): an app package
+that declares `app.server.engine` and that an administrator allowed
+(`app_grants` permission `engine`) runs web apps through RAST. Such an app is
+a `sandbox_projects` row whose `run_by` holds the package's app id. The engine
+offers the steps of a deploy one by one, on the same functions Web Apps'
+pipeline uses (`studio::deploy`), and the package decides their order. Every
+step holds the app (`StudioManager::hold`) and then looks again at who runs
+it, so a package and Web Apps never change one app at the same time: Web Apps'
+own routes and pipeline refuse an app with a `run_by`
+(`studio::changeable_project`, `deploy::begin_by`), and the engine refuses one
+that is not the package's. `POST /api/studio/projects/{id}/take-back` empties
+`run_by` again.
+
 ## Processes and systemd units
 
 | Unit | Command | User / groups | Purpose |

@@ -40,6 +40,8 @@ impl TestServer {
                 setup_token_required: Some(true),
                 trusted_proxies: Some(vec!["127.0.0.1/32".into()]),
                 packages_check_interval_minutes: Some(0),
+                // Not the Docker worker of the machine the tests run on.
+                worker_socket: Some(dir.path().join("worker.sock")),
                 ..Default::default()
             },
             |_| None,
@@ -9924,7 +9926,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 15);
+    assert_eq!(info["hostApi"], 16);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11832,7 +11834,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 15);
+    assert_eq!(info["hostApi"], 16);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13145,12 +13147,17 @@ async fn app_catalog_is_listed_and_installs_are_checked() {
 /// An app package with a server; `asks`: its manifest declares
 /// `app.server.webApps`.
 fn webapps_app(server: &TestServer, id: &str, package: &str, asks: bool) -> HostApp {
+    asking_app(server, id, package, if asks { &["webApps"] } else { &[] })
+}
+
+/// An app package with a server whose manifest declares these permissions.
+fn asking_app(server: &TestServer, id: &str, package: &str, asks: &[&str]) -> HostApp {
     let mut program = json!({
         "executable": "bin/run", "hostApi": 1,
         "apiPrefix": format!("/api/{id}"), "eventPrefix": format!("{id}."),
     });
-    if asks {
-        program["webApps"] = json!(true);
+    for permission in asks {
+        program[*permission] = json!(true);
     }
     let spec: rast::packages::manifest::AppSpec = serde_json::from_value(json!({
         "id": id,
@@ -13182,7 +13189,7 @@ async fn host_api_14_sees_and_deploys_web_apps_for_an_allowed_app() {
     // Host API 14, with the server's ID: the one Control Panel shows.
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 15);
+    assert_eq!(info["hostApi"], 16);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -13396,9 +13403,20 @@ async fn host_upload(
     content_type: &str,
     bytes: Vec<u8>,
 ) -> (StatusCode, Value) {
+    host_send(server, app, "POST", uri, content_type, bytes).await
+}
+
+async fn host_send(
+    server: &TestServer,
+    app: &HostApp,
+    method: &str,
+    uri: &str,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> (StatusCode, Value) {
     let host = rast::apphost::host_api::routes().with_state(server.state.clone());
     let request = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(uri)
         .extension(app.clone())
         .header(header::CONTENT_TYPE, content_type)
@@ -13983,6 +14001,998 @@ async fn host_api_15_hands_over_files_and_makes_previews() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Allows (or takes back) a permission of an app package in Control Panel.
+async fn allow_app(server: &TestServer, admin: &Session, id: &str, key: &str, allowed: bool) {
+    let (status, body) = admin_call(
+        server,
+        admin,
+        "PUT",
+        &format!("/api/hardware/grants/{id}/{key}"),
+        Some(json!({ "allowed": allowed })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["allowed"], allowed, "{body}");
+}
+
+/// What a visitor gets at this address.
+async fn visit(server: &TestServer, path: &str) -> (StatusCode, String) {
+    let (status, _, page) = server.request("GET", path, None, HeaderMap::new()).await;
+    (status, page.to_string())
+}
+
+/// A new release of `app` with these files, made by `package`; its number.
+async fn engine_release(
+    server: &TestServer,
+    package: &HostApp,
+    app: &str,
+    files: &[(&str, &str)],
+) -> u64 {
+    let (status, body) = host_call(
+        server,
+        package,
+        "POST",
+        &format!("/v1/engine/apps/{app}/releases"),
+        Some(json!({ "by": "admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["release"]["state"], "building", "{body}");
+    assert_eq!(body["release"]["createdBy"], "admin", "{body}");
+    let number = body["release"]["number"].as_u64().unwrap();
+    let (status, body) = host_send(
+        server,
+        package,
+        "PUT",
+        &format!("/v1/engine/apps/{app}/releases/{number}/files"),
+        "application/gzip",
+        site_archive(files, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    number
+}
+
+#[tokio::test]
+async fn host_api_16_runs_web_apps_for_an_allowed_package() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin_id = server.user_id("admin").await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = asking_app(&server, "pro", "rast-pro", &["engine", "webApps"]);
+    let other = asking_app(&server, "other", "pkg-other", &["engine"]);
+    let plain = asking_app(&server, "plain", "pkg-plain", &[]);
+
+    // Until an administrator allows it, a package runs nothing.
+    for app in [&pro, &other, &plain] {
+        for (method, uri) in [
+            ("GET", "/v1/engine/apps"),
+            ("GET", "/v1/engine/adoptable"),
+            ("POST", "/v1/engine/apps/any/stop"),
+        ] {
+            let (status, body) = host_call(&server, app, method, uri, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+            assert_eq!(body["error"]["code"], "not_granted", "{method} {uri}");
+        }
+    }
+    let (_, grants) = admin_call(&server, &admin, "GET", "/api/hardware/grants", None).await;
+    let engine = |grants: &Value, id: &str| -> Value {
+        grants["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["appId"] == id)
+            .map(|a| a["engine"].clone())
+            .unwrap()
+    };
+    assert_eq!(engine(&grants, "pro"), false, "{grants}");
+    assert_eq!(engine(&grants, "plain"), Value::Null, "{grants}");
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        "/api/hardware/grants/plain/engine",
+        Some(json!({"allowed": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_declared");
+    // Web apps (host API 14) is another switch: it does not open the engine.
+    allow_app(&server, &admin, "pro", "webapps", true).await;
+    let (status, _) = host_call(&server, &pro, "GET", "/v1/engine/apps", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    allow_app(&server, &admin, "pro", "engine", true).await;
+    allow_app(&server, &admin, "other", "engine", true).await;
+    let (_, grants) = admin_call(&server, &admin, "GET", "/api/hardware/grants", None).await;
+    assert_eq!(engine(&grants, "pro"), true, "{grants}");
+
+    // An app that Web Apps runs, with a variable and a live release.
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>by Web Apps</p>").unwrap();
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        "/api/studio/projects",
+        Some(json!({"name": "Site", "folder": "/site"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    let project = format!("/api/studio/projects/{id}");
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        &format!("{project}/env"),
+        Some(json!({"env": {"TOKEN": "s3cret-value"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = deploy_when_free(&server, &pro, &id).await;
+    finished_release(&server, &pro, &id, first).await;
+    assert!(visit(&server, "/app/site/").await.1.contains("by Web Apps"));
+
+    // It is Web Apps' until the package adopts it.
+    let engine_app = format!("/v1/engine/apps/{id}");
+    let (status, body) = host_call(&server, &pro, "GET", &engine_app, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "not_yours");
+    let (_, body) = host_call(&server, &pro, "GET", "/v1/engine/adoptable", None).await;
+    assert_eq!(body["apps"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["apps"][0]["id"], id.as_str());
+    assert!(!body.to_string().contains("s3cret"), "{body}");
+    let adopt = format!("{engine_app}/adopt");
+    let mut adopted = Value::Null;
+    for _ in 0..200 {
+        let (status, body) =
+            host_call(&server, &pro, "POST", &adopt, Some(json!({"by": admin_id}))).await;
+        if status == StatusCode::OK {
+            adopted = body;
+            break;
+        }
+        // The deploy has not let go of it yet.
+        assert_eq!(body["error"]["code"], "busy", "{body}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(adopted["app"]["runBy"], "pro", "{adopted}");
+    assert_eq!(adopted["settings"]["folder"], "/site", "{adopted}");
+    assert_eq!(adopted["variables"]["TOKEN"], "s3cret-value", "{adopted}");
+    // What people get is as it was.
+    assert!(visit(&server, "/app/site/").await.1.contains("by Web Apps"));
+
+    // From now on only that package changes it. Web Apps still shows it.
+    let (status, body) = admin_call(&server, &admin, "GET", &project, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["runBy"], "pro", "{body}");
+    assert_eq!(body["project"]["runByName"], pro.name.as_str(), "{body}");
+    for (method, rest, input) in [
+        ("POST", "/deploy", None),
+        ("POST", "/undeploy", None),
+        ("POST", "/stop", None),
+        ("POST", "/start", None),
+        ("POST", "/releases/1/activate", None),
+        ("POST", "/releases/1/promote", None),
+        ("PATCH", "", Some(json!({"name": "Mine"}))),
+        ("PUT", "/env", Some(json!({"env": {}}))),
+        (
+            "POST",
+            "/domains",
+            Some(json!({"domain": "shop.example.com"})),
+        ),
+        ("DELETE", "", None),
+    ] {
+        let (status, body) =
+            admin_call(&server, &admin, method, &format!("{project}{rest}"), input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {rest}: {body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(pro.name.as_str()),
+            "{method} {rest}: {body}"
+        );
+    }
+    // Host API 14 and 15 leave it alone too, for the same package as well.
+    for (method, rest, input) in [
+        ("POST", "/deploy", None),
+        ("PUT", "/handover", Some(json!({"on": false}))),
+    ] {
+        let uri = format!("/v1/webapps/{id}{rest}");
+        let (status, body) = host_call(&server, &pro, method, &uri, input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "engine_app", "{uri}");
+    }
+    // And another package neither changes it nor takes it over.
+    let (status, body) = host_call(
+        &server,
+        &other,
+        "POST",
+        &format!("{engine_app}/releases"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "not_yours");
+    let (status, body) = host_call(&server, &other, "POST", &adopt, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "run_by_other");
+    let (_, body) = host_call(&server, &other, "GET", "/v1/engine/adoptable", None).await;
+    assert_eq!(body["apps"].as_array().unwrap().len(), 0, "{body}");
+
+    // A release: its files, what it is, and live. Until then the address
+    // gives the one before it.
+    let second = engine_release(
+        &server,
+        &pro,
+        &id,
+        &[
+            ("index.html", "<p>by the package</p>"),
+            ("about.html", "us"),
+        ],
+    )
+    .await;
+    assert_eq!(second, first + 1);
+    let release = format!("{engine_app}/releases/{second}");
+    let (status, body) = host_send(
+        &server,
+        &pro,
+        "PUT",
+        &format!("{release}/files"),
+        "application/x-tar",
+        site_archive(&[("index.html", "again")], false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "has_files");
+    let live = format!("{engine_app}/live");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": second})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_ready");
+    let (status, body) = host_call(&server, &pro, "POST", &format!("{release}/pages"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["release"]["mode"], "static", "{body}");
+    assert!(visit(&server, "/app/site/").await.1.contains("by Web Apps"));
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": second})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["liveRelease"], second, "{body}");
+    assert!(visit(&server, "/app/site/")
+        .await
+        .1
+        .contains("by the package"));
+    let (_, body) = host_call(&server, &pro, "GET", &release, None).await;
+    assert_eq!(body["release"]["state"], "ready", "{body}");
+    // Its log has the package's lines between RAST's own.
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{release}/log"),
+        Some(json!({"text": "checked by the package"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = admin_call(
+        &server,
+        &admin,
+        "GET",
+        &format!("{project}/releases/{second}/log"),
+        None,
+    )
+    .await;
+    let log = body["log"].as_str().unwrap();
+    assert!(log.contains("checked by the package"), "{log}");
+    assert!(log.contains(pro.name.as_str()), "{log}");
+
+    // Back to the one before, and forward again.
+    for (number, page) in [(first, "by Web Apps"), (second, "by the package")] {
+        let (status, body) = host_call(
+            &server,
+            &pro,
+            "POST",
+            &live,
+            Some(json!({"release": number})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(visit(&server, "/app/site/").await.1.contains(page));
+    }
+    // The live one is neither removed nor failed; another one is.
+    for (method, rest, input) in [
+        ("DELETE", "", None),
+        ("POST", "/fail", Some(json!({"error": "no"}))),
+        ("POST", "/stop", None),
+    ] {
+        let (status, body) =
+            host_call(&server, &pro, method, &format!("{release}{rest}"), input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {rest}: {body}");
+        assert_eq!(body["error"]["code"], "is_live", "{method} {rest}");
+    }
+    let older = format!("{engine_app}/releases/{first}");
+    let (status, body) = host_call(&server, &pro, "DELETE", &older, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": first})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_files");
+
+    // Files that lead out are refused, and so is a release that failed.
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{engine_app}/releases"),
+        None,
+    )
+    .await;
+    let third = body["release"]["number"].as_u64().unwrap();
+    assert_eq!(body["release"]["createdBy"], pro.name.as_str(), "{body}");
+    let broken = format!("{engine_app}/releases/{third}");
+    let (status, body) = host_send(
+        &server,
+        &pro,
+        "PUT",
+        &format!("{broken}/files"),
+        "application/x-tar",
+        site_archive(&[("../outside.html", "out")], false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_archive");
+    // A server needs Docker, which is off here: said, and the package
+    // decides what that means for the release.
+    let (status, body) = host_send(
+        &server,
+        &pro,
+        "PUT",
+        &format!("{broken}/files"),
+        "application/x-tar",
+        site_archive(&[("server.js", "1")], false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{broken}/run"),
+        Some(json!({"command": "node server.js", "env": {"A": "1"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(!body["error"].as_str().unwrap().is_empty(), "{body}");
+    assert_eq!(body["release"]["state"], "building", "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{broken}/fail"),
+        Some(json!({"error": "it did not start"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["release"]["state"], "failed", "{body}");
+    assert_eq!(body["release"]["error"], "it did not start", "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": third})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "failed");
+    assert!(visit(&server, "/app/site/")
+        .await
+        .1
+        .contains("by the package"));
+
+    // Taken back in Web Apps: the app stays up, what the package left
+    // half-way ends, and the package has no more say.
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{engine_app}/releases"),
+        None,
+    )
+    .await;
+    let left = body["release"]["number"].as_u64().unwrap();
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        &format!("{project}/take-back"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["runBy"], "", "{body}");
+    assert_eq!(body["project"]["envNames"], json!(["TOKEN"]), "{body}");
+    let (_, body) = admin_call(&server, &admin, "GET", &format!("{project}/releases"), None).await;
+    assert_eq!(body["items"][0]["number"], left, "{body}");
+    assert_eq!(body["items"][0]["state"], "failed", "{body}");
+    assert!(visit(&server, "/app/site/")
+        .await
+        .1
+        .contains("by the package"));
+    let (status, body) = host_call(&server, &pro, "GET", &engine_app, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "not_yours");
+    let again = deploy_when_free(&server, &pro, &id).await;
+    let done = finished_release(&server, &pro, &id, again).await;
+    assert_eq!(done["state"], "ready", "{done}");
+    assert!(visit(&server, "/app/site/").await.1.contains("by Web Apps"));
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        &format!("{project}/take-back"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn host_api_16_makes_apps_of_its_own_and_passes_them_on() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("maya", ADMIN_PASSWORD, Role::User).await;
+    let admin_id = server.user_id("admin").await;
+    let maya_id = server.user_id("maya").await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = asking_app(&server, "pro", "rast-pro", &["engine"]);
+    let next = asking_app(&server, "next", "pkg-next", &["engine"]);
+    for id in ["pro", "next"] {
+        allow_app(&server, &admin, id, "engine", true).await;
+    }
+    // Something private in the owner's Home.
+    let home = server.state.storage.homes_root.join("admin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("index.html"), "private").unwrap();
+
+    // Its owner is an active administrator.
+    for owner in [maya_id, 999_999] {
+        let (status, body) = host_call(
+            &server,
+            &pro,
+            "POST",
+            "/v1/engine/apps",
+            Some(json!({"name": "Shop", "ownerId": owner})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_owner");
+    }
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "Shop", "ownerId": admin_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["path"], "/app/shop/", "{body}");
+    assert_eq!(body["app"]["runBy"], "pro", "{body}");
+    assert_eq!(body["app"]["folder"], Value::Null, "{body}");
+    assert_eq!(body["app"]["source"], "package", "{body}");
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let app = format!("/v1/engine/apps/{id}");
+
+    // Without a folder there is nothing to copy: not the owner's Home.
+    let (_, body) = host_call(&server, &pro, "POST", &format!("{app}/releases"), None).await;
+    let number = body["release"]["number"].as_u64().unwrap();
+    let files = format!("{app}/releases/{number}/files");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &files,
+        Some(json!({"from": "folder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_folder");
+    let (status, body) =
+        host_call(&server, &pro, "POST", &files, Some(json!({"from": "git"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_repository");
+    let (status, body) = host_call(&server, &pro, "GET", &format!("{app}/folder"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "GET",
+        &format!("/api/studio/projects/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["folder"], "", "{body}");
+    assert_eq!(body["project"]["detected"], Value::Null, "{body}");
+    let (status, page) = admin_call(
+        &server,
+        &admin,
+        "GET",
+        &format!("/api/studio/projects/{id}/preview/"),
+        None,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{page}");
+    assert!(!page.to_string().contains("private"), "{page}");
+
+    // Its name and address are the package's; an address is one app's.
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PATCH",
+        &app,
+        Some(json!({"name": "The shop", "slug": "the-shop"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["path"], "/app/the-shop/", "{body}");
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "Blog", "ownerId": admin_id})),
+    )
+    .await;
+    let blog = body["app"]["id"].as_str().unwrap().to_string();
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PATCH",
+        &format!("/v1/engine/apps/{blog}"),
+        Some(json!({"slug": "the-shop"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "slug_taken");
+
+    // Live, with its files as the package sent them.
+    let number = engine_release(&server, &pro, &id, &[("index.html", "<p>open</p>")]).await;
+    let release = format!("{app}/releases/{number}");
+    let (_, body) = host_call(&server, &pro, "POST", &format!("{release}/pages"), None).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let live = format!("{app}/live");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(visit(&server, "/app/the-shop/").await.1.contains("open"));
+    let (status, body) = host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        visit(&server, "/app/the-shop/").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &live,
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The permission taken back: the package has no more say, the app stays.
+    allow_app(&server, &admin, "pro", "engine", false).await;
+    let (status, body) = host_call(&server, &pro, "GET", &app, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "not_granted");
+    assert!(visit(&server, "/app/the-shop/").await.1.contains("open"));
+    // The package uninstalled: the one that comes next may adopt its apps.
+    let (status, body) = host_call(&server, &next, "POST", &format!("{app}/adopt"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "run_by_other");
+    server.state.apps.remove_for_tests("pro");
+    let (_, body) = host_call(&server, &next, "GET", "/v1/engine/adoptable", None).await;
+    assert_eq!(body["apps"].as_array().unwrap().len(), 2, "{body}");
+    let (status, body) = host_call(&server, &next, "POST", &format!("{app}/adopt"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["runBy"], "next", "{body}");
+    assert!(visit(&server, "/app/the-shop/").await.1.contains("open"));
+
+    // And removes them.
+    let (status, body) = host_call(&server, &next, "DELETE", &app, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        visit(&server, "/app/the-shop/").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body) = host_call(&server, &next, "GET", &app, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "unknown_app");
+}
+
+/// The releases that "run" in a [`fake_worker`]: their port, and the server
+/// that answers there.
+type Running = std::collections::BTreeMap<(String, u32), (u16, tokio::task::AbortHandle)>;
+
+/// RAST's Docker worker as far as web apps go, without Docker: it notes what
+/// it is asked, and a release that runs is a small web server in this
+/// process. `serve TEXT` answers every path with TEXT, `exit` ends at once,
+/// `sleep MS` takes that long, and any other command works when it is a
+/// build or runs in a release, except `false`.
+fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let socket = rast::studio::containers::control_socket(&server.state.config.worker_socket);
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind the worker");
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let running = std::sync::Arc::new(std::sync::Mutex::new(Running::new()));
+    let notes = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (asked, running) = (notes.clone(), running.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(read)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let app = request["app"].as_str().unwrap_or_default().to_string();
+                let release = request["release"].as_u64().map(|n| n as u32);
+                let command = request["command"].as_str().unwrap_or_default().to_string();
+                let stop = |keep: &dyn Fn(u32) -> bool| {
+                    running.lock().unwrap().retain(|(of, number), (_, task)| {
+                        let stays = *of != app || keep(*number);
+                        if !stays {
+                            task.abort();
+                        }
+                        stays
+                    });
+                };
+                if let Some(ms) = command.strip_prefix("sleep ") {
+                    let ms = ms.parse().unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                let mut answer = match request["do"].as_str().unwrap() {
+                    "run" => {
+                        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let port = web.local_addr().unwrap().port();
+                        if let Some(text) = command.strip_prefix("serve ").map(str::to_string) {
+                            let task = tokio::spawn(async move {
+                                while let Ok((mut visitor, _)) = web.accept().await {
+                                    let mut asks = [0u8; 4096];
+                                    let _ = visitor.read(&mut asks).await;
+                                    let page = format!(
+                                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                                        text.len()
+                                    );
+                                    let _ = visitor.write_all(page.as_bytes()).await;
+                                }
+                            });
+                            running
+                                .lock()
+                                .unwrap()
+                                .insert((app, release.unwrap()), (port, task.abort_handle()));
+                        }
+                        json!({ "port": port })
+                    }
+                    "list" => {
+                        let running = running.lock().unwrap();
+                        let containers: Vec<Value> = running
+                            .iter()
+                            .map(|((app, release), (port, _))| {
+                                json!({"app": app, "release": release, "running": true, "port": port})
+                            })
+                            .collect();
+                        json!({ "containers": containers })
+                    }
+                    "keep" => {
+                        let also = request["also"].as_u64().map(|n| n as u32);
+                        stop(&|number| Some(number) == release || Some(number) == also);
+                        json!({})
+                    }
+                    "stop" => {
+                        let except = request["except"].as_u64().map(|n| n as u32);
+                        stop(&|number| match release {
+                            Some(one) => number != one,
+                            None => Some(number) == except,
+                        });
+                        json!({})
+                    }
+                    "build" | "image" => {
+                        json!({"success": command != "false", "error": "it ended with 1"})
+                    }
+                    "exec" => {
+                        json!({"success": command != "false", "output": format!("ran {command}\n")})
+                    }
+                    "logs" => json!({"lines": ["its last line"]}),
+                    _ => json!({}),
+                };
+                answer["ok"] = json!(true);
+                asked.lock().unwrap().push(request);
+                let mut line = answer.to_string();
+                line.push('\n');
+                let _ = write.write_all(line.as_bytes()).await;
+            });
+        }
+    });
+    asked
+}
+
+#[tokio::test]
+async fn host_api_16_starts_servers_next_to_the_live_one() {
+    let server = TestServer::start().await;
+    let asked = fake_worker(&server);
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin_id = server.user_id("admin").await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = asking_app(&server, "pro", "rast-pro", &["engine"]);
+    allow_app(&server, &admin, "pro", "engine", true).await;
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "Shop", "ownerId": admin_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let app = format!("/v1/engine/apps/{id}");
+    let files: &[(&str, &str)] = &[("server.js", "1"), ("storage/first.txt", "kept")];
+    let ask = async |number: u64, step: &str, input: Value| -> (StatusCode, Value) {
+        let uri = format!("{app}/releases/{number}/{step}");
+        host_call(&server, &pro, "POST", &uri, Some(input)).await
+    };
+    let go_live = async |input: Value| -> (StatusCode, Value) {
+        host_call(&server, &pro, "POST", &format!("{app}/live"), Some(input)).await
+    };
+    let page = async || visit(&server, "/app/shop/").await.1;
+
+    // Built, tested and started with what the package gives it.
+    let one = engine_release(&server, &pro, &id, files).await;
+    let (status, body) = ask(one, "build", json!({"command": "make", "env": {"A": "1"}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (_, body) = ask(one, "build", json!({"command": "false", "tests": true})).await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("tests"), "{body}");
+    for (input, code) in [
+        (json!({"command": "make", "env": {"PORT": "1"}}), "bad_env"),
+        (json!({"command": "make", "image": "alpine"}), "bad_image"),
+        (json!({"command": " "}), "bad_command"),
+    ] {
+        let (status, body) = ask(one, "build", input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], code);
+    }
+    let (status, body) = go_live(json!({"release": one})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_ready");
+    let run = json!({"command": "serve one", "env": {"GREETING": "hi"}, "persist": ["storage"]});
+    let (status, body) = ask(one, "run", run).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["release"]["mode"], "server", "{body}");
+    let started = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|one| one["do"] == "run")
+        .cloned()
+        .unwrap();
+    assert_eq!(started["env"], json!({"GREETING": "hi"}), "{started}");
+    // What it keeps between releases is in the app's data folder.
+    let data = server.state.config.data_dir.join(format!("webapps/{id}"));
+    let kept = std::fs::read_to_string(data.join("data/storage/first.txt")).unwrap();
+    assert_eq!(kept, "kept");
+    let (_, body) = ask(one, "check", json!({})).await;
+    assert_eq!(body["healthy"], true, "{body}");
+    assert_eq!(visit(&server, "/app/shop/").await.0, StatusCode::NOT_FOUND);
+    let (status, body) = go_live(json!({"release": one})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(page().await.contains("one"));
+
+    // The next one starts next to it. A command runs in it, after a copy of
+    // the data, and people get it once it is live.
+    let two = engine_release(&server, &pro, &id, files).await;
+    let (_, body) = ask(two, "run", json!({"command": "serve two"})).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let migrate = json!({"command": "migrate", "snapshot": true});
+    let (status, body) = ask(two, "exec", migrate).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["output"], "ran migrate", "{body}");
+    assert!(data
+        .join(format!("snapshots/{two}/storage/first.txt"))
+        .is_file());
+    let (_, body) = ask(two, "exec", json!({"command": "false"})).await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(page().await.contains("one"));
+    let (status, body) = go_live(json!({"release": two, "others": "keep"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(page().await.contains("two"));
+    // The one before still runs: back at once, without starting it.
+    let (_, body) = ask(one, "check", json!({})).await;
+    assert_eq!(body["running"], true, "{body}");
+    let (status, body) = go_live(json!({"release": one, "others": "keep"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(page().await.contains("one"));
+    let (status, body) = go_live(json!({"release": two})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(page().await.contains("two"));
+    let (status, body) = go_live(json!({"release": one})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_running");
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("{app}/releases/{two}/output"),
+        None,
+    )
+    .await;
+    assert_eq!(body["lines"], json!(["its last line"]), "{body}");
+
+    // A package that stops waiting leaves no build behind without its lock.
+    let slow = ask(two, "exec", json!({"command": "sleep 600"}));
+    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(150), slow).await;
+    assert!(gave_up.is_err(), "it answered at once");
+    let (status, body) = ask(two, "exec", json!({"command": "next"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "busy");
+    let mut after = Value::Null;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (status, body) = ask(two, "exec", json!({"command": "next"})).await;
+        after = body;
+        if status == StatusCode::OK {
+            break;
+        }
+    }
+    assert_eq!(after["output"], "ran next", "{after}");
+    let (_, body) = admin_call(
+        &server,
+        &admin,
+        "GET",
+        &format!("/api/studio/projects/{id}/releases/{two}/log"),
+        None,
+    )
+    .await;
+    let log = body["log"].as_str().unwrap();
+    assert!(log.contains("ran sleep 600"), "{log}");
+
+    // One that ends at once does not work, and changes nothing for people.
+    let three = engine_release(&server, &pro, &id, files).await;
+    let (status, body) = ask(three, "run", json!({"command": "exit"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("stopped"),
+        "{body}"
+    );
+    let (status, body) = go_live(json!({"release": three})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_running");
+    // The same release started again, with another command, and staged: its
+    // owner sees it, everyone else the live one.
+    let (_, body) = ask(three, "run", json!({"command": "serve three"})).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = ask(three, "stage", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["release"]["state"], "staged", "{body}");
+    let (status, staged) = admin_call(
+        &server,
+        &admin,
+        "GET",
+        &format!("/api/studio/projects/{id}/staging/"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert!(staged.to_string().contains("three"), "{staged}");
+    assert!(page().await.contains("two"));
+    // A server started again leaves the staged one running, and keeps in
+    // /data what it kept before.
+    let again = json!({"command": "serve two again", "persist": ["storage"]});
+    let (_, body) = ask(two, "run", again.clone()).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let (_, body) = ask(two, "run", again).await;
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = go_live(json!({"release": two})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = ask(three, "check", json!({})).await;
+    assert_eq!(body["running"], true, "{body}");
+    assert!(page().await.contains("two again"));
+    let kept = std::fs::read_to_string(data.join("data/storage/first.txt")).unwrap();
+    assert_eq!(kept, "kept");
+
+    // At most four run at once.
+    let mut last = three;
+    for _ in 0..2 {
+        last = engine_release(&server, &pro, &id, files).await;
+        let (_, body) = ask(last, "run", json!({"command": "serve more"})).await;
+        assert_eq!(body["ok"], true, "{body}");
+    }
+    let fifth = engine_release(&server, &pro, &id, files).await;
+    let (status, body) = ask(fifth, "run", json!({"command": "serve five"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "too_many_running");
+    let (status, body) = ask(last, "stop", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = ask(fifth, "run", json!({"command": "serve five"})).await;
+    assert_eq!(body["ok"], true, "{body}");
+
+    // Taken back in Web Apps: the live one and the staged one go on, and
+    // what was half-way stops.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        &format!("/api/studio/projects/{id}/take-back"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["status"], "running", "{body}");
+    assert_eq!(body["project"]["staged"]["number"], three, "{body}");
+    assert!(page().await.contains("two again"));
+    let (status, _) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{app}/releases/{fifth}/check"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let left: Vec<u32> = rast::studio::containers::Client::new(&server.state.config.worker_socket)
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .map(|one| one.release)
+        .collect();
+    assert_eq!(left, [two as u32, three as u32]);
 }
 
 #[tokio::test]

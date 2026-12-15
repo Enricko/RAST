@@ -89,7 +89,7 @@ export function deploymentsTab(studio: Studio, id: string, release?: number): Ta
     const steps = building ? deploySteps(p, r) : null;
     return {
       id: String(r.number),
-      shows: [r, about, steps, open === r.number, data!.live, p.deployed, p.status, p.staged?.number, p.stagingUrl, p.name],
+      shows: [r, about, steps, open === r.number, data!.live, p.deployed, p.status, p.staged?.number, p.stagingUrl, p.name, p.runBy],
       make: () => rowOf(p, r, about, steps),
     };
   }
@@ -102,10 +102,11 @@ export function deploymentsTab(studio: Studio, id: string, release?: number): Ta
     if (r.state === "staged" && r.stage === "staged" && p.staged?.number === r.number) {
       actions.push(
         p.stagingUrl ? outButton(p.stagingUrl, "Look at it", { title: "Look at this deployment before it goes live" }) : null,
-        smallButton("Promote", (button) => studio.act(button, () => studio.change(p.id, `/releases/${r.number}/promote`)), { icon: "upload", primary: true, disabled: busy, title: "Make this deployment live" }),
+        p.runBy ? null : smallButton("Promote", (button) => studio.act(button, () => studio.change(p.id, `/releases/${r.number}/promote`)), { icon: "upload", primary: true, disabled: busy, title: "Make this deployment live" }),
       );
     }
-    if (canRollBack(r, p.deployed ? data!.live : null)) {
+    // An app package makes the releases of an app it runs live itself.
+    if (!p.runBy && canRollBack(r, p.deployed ? data!.live : null)) {
       actions.push(
         smallButton(
           "Roll back",
