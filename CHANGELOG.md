@@ -9,6 +9,32 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.15.0] - 2026-12-15
+
+Each RAST server now has an ID of its own, which a license for an app package
+names, and an app package that an administrator allows can deploy the
+server's web apps (host API 14). Deploying a web app each time its folder
+changes moves to RAST Pro. The database stays at schema v51.
+
+### Highlights
+
+- **A server ID** for each server: Control Panel → System health shows it,
+  and `sudo -u rast rast server-id` prints it.
+- **Web apps for app packages**: a package an administrator allows lists the
+  server's web apps and deploys them as **Deploy** does.
+- **File Station** keeps the names of files readable in a narrow window.
+
 ### Added
 
 - **A server ID.** Each RAST server now has an ID of its own, such as
@@ -37,22 +63,18 @@ this file by `scripts/changelog-section.sh`.
   now on. The setting's database column stays, unused, so an older RAST can
   still run on the same database.
 
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
-
 ### Fixed
 
 - File Station shows the names of files in a window of 900 to about 1,000
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.
+
+### Upgrade notes
+
+- Update with Control Panel → Update or `sudo rast update`. The database
+  stays at schema v51, so 0.14.0 runs on it again if you go back.
+- A web app that had **Deploy when the folder changes** on waits for
+  **Deploy** from now on.
 
 ## [0.14.0] - 2026-12-15
 
