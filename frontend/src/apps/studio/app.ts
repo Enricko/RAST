@@ -1,11 +1,14 @@
 // One app's page: its name, how it is and where it opens at the top, the next
-// thing to do beside that, and its tabs.
+// thing to do beside that, and its tabs: Web Apps' own, then the ones that
+// other apps the account may open add (see core/web-app-tabs.ts).
 
 import { copyButton } from "../../core/components";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { contextMenu } from "../../core/ui";
+import { webAppTabsOf, type WebAppTabContext, type WebAppTabDefinition, type WebAppTabInstance } from "../../core/web-app-tabs";
 import { tabStrip } from "../controlpanel/panel";
+import { onPackageAppsChanged } from "../registry";
 import { moreButton } from "./actions";
 import { databaseTab } from "./database";
 import { deploymentsTab } from "./deployments";
@@ -15,11 +18,11 @@ import { addresses, releaseState, sourceText, STATUS_LABEL, statusLine, type Pro
 import { overviewTab } from "./overview";
 import { mark, notice, outButton, outLink, redraw, smallButton, statusText } from "./parts";
 import { settingsTab } from "./settings";
-import type { Page, Studio, Tab, TabPage } from "./studio";
+import type { OwnTab, Page, Studio, Tab, TabPage } from "./studio";
 import { terminalTab } from "./terminal";
 import { variablesTab } from "./variables";
 
-const TABS: Array<{ id: Tab; label: string }> = [
+const TABS: Array<{ id: OwnTab; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "deployments", label: "Deployments" },
   { id: "domains", label: "Domains" },
@@ -30,7 +33,16 @@ const TABS: Array<{ id: Tab; label: string }> = [
   { id: "settings", label: "Settings" },
 ];
 
-export const isTab = (value: unknown): value is Tab => TABS.some((tab) => tab.id === value);
+const isOwnTab = (value: unknown): value is OwnTab => TABS.some((tab) => tab.id === value);
+
+/** The tabs that the apps this account may open add to an app's page. */
+export const addedTabs = (studio: Pick<Studio, "ctx">): WebAppTabDefinition[] => webAppTabsOf(studio.ctx.desktop.apps());
+
+/** Whether `value` names a tab: one of Web Apps' own, or one of `added`. */
+export const isTab = (value: unknown, added: readonly WebAppTabDefinition[] = []): value is Tab => isOwnTab(value) || added.some((tab) => tab.id === value);
+
+/** What tells one list of added tabs from another. */
+const tabsKey = (added: readonly WebAppTabDefinition[]): string => JSON.stringify(added.map((tab) => [tab.id, tab.title, tab.version ?? ""]));
 
 export interface AppPage extends Page {
   id: string;
@@ -45,17 +57,19 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
   let page: TabPage & { reloadPreview?(): void };
   /** The terminal stays open while another tab is shown. */
   let terminal: TabPage | null = null;
+  let added = addedTabs(studio);
 
   const head = h("header", { class: "st-head is-app" });
   const notices = h("div", { class: "st-notices" });
-  const tabs = tabStrip(TABS, first, (tab) => void studio.go({ page: "app", id, tab: tab as Tab }));
+  const strip = () => tabStrip([...TABS, ...added.map((tab) => ({ id: tab.id, label: tab.title }))], active, (tab) => void studio.go({ page: "app", id, tab: tab as Tab }));
+  let tabs = strip();
   const tabsRow = h("div", { class: "st-tabs" }, tabs.el);
   const body = h("div", { class: "st-tab", role: "tabpanel" });
   const el = h("div", { class: "st-page" }, head, notices, tabsRow, body);
   const drawHead = redraw(head);
   const drawNotices = redraw(notices);
 
-  function open(tab: Tab, of?: number): TabPage {
+  function open(tab: OwnTab, of?: number): TabPage {
     switch (tab) {
       case "overview":
         return overviewTab(studio, id);
@@ -78,14 +92,32 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
 
   function show(tab: Tab, of?: number): void {
     if (page !== terminal) page?.dispose?.();
-    active = tab;
-    page = open(tab, of);
+    // A tab that left (its app removed, or no longer open to this account) gives way to the overview.
+    const other = isOwnTab(tab) ? undefined : added.find((one) => one.id === tab);
+    const own: OwnTab = isOwnTab(tab) ? tab : "overview";
+    active = other ? (other.id as Tab) : own;
+    page = other ? addedTab(studio, id, other) : open(own, of);
     if (page === terminal) page.update?.();
-    tabs.set(tab);
+    tabs.set(active);
     tabs.el.querySelector(".is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    body.setAttribute("aria-label", TABS.find((one) => one.id === tab)!.label);
+    body.setAttribute("aria-label", other ? other.title : TABS.find((one) => one.id === own)!.label);
     body.replaceChildren(page.el, ...(page.foot ? [page.foot] : []));
   }
+
+  /** Apps installed, updated, removed or opened to this account: their tabs follow. */
+  function tabsChanged(): void {
+    const next = addedTabs(studio);
+    if (tabsKey(next) === tabsKey(added)) return;
+    const was = added.find((one) => one.id === active);
+    added = next;
+    const fresh = strip();
+    tabs.el.replaceWith(fresh.el);
+    tabs = fresh;
+    renderTop();
+    if (was && !added.some((one) => one.id === was.id)) void studio.go({ page: "app", id, tab: "overview" });
+    else if (was) show(was.id as Tab);
+  }
+  const stopTabs = [onPackageAppsChanged(tabsChanged), studio.ctx.store.subscribe(tabsChanged)];
 
   function renderTop(): void {
     const p = studio.find(id);
@@ -114,8 +146,67 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
     },
     dirty: () => page.dirty?.() ?? false,
     dispose: () => {
+      for (const stop of stopTabs) stop();
       if (page !== terminal) page.dispose?.();
       terminal?.dispose?.();
+    },
+  };
+}
+
+/**
+ * A tab another app adds: that app's window module fills it. RAST gives it
+ * the web app's id and name; what the app shows and does there is the app's,
+ * through its own API.
+ */
+export function addedTab(studio: Pick<Studio, "ctx" | "find">, id: string, tab: WebAppTabDefinition): TabPage {
+  const root = h("div", { class: "st-added", dataset: { tab: tab.id } });
+  const el = h("div", { class: "st-scroll" }, h("p", { class: "st-none" }, `Opening ${tab.title}…`));
+  const disposers: Array<() => void> = [];
+  let mounted: WebAppTabInstance | undefined;
+  let closed = false;
+  const run = (callback: () => void): void => {
+    try {
+      callback();
+    } catch (error) {
+      console.error(error);
+    }
+  };
+  const ctx: WebAppTabContext = {
+    api: studio.ctx.api,
+    toast: studio.ctx.toast,
+    webApp: { id, name: studio.find(id)?.name ?? "" },
+    root,
+    openApp: (app, params) => studio.ctx.openApp(app, params),
+    // Something the module leaves to do after the tab closed: done now.
+    onDispose: (callback) => (closed ? run(callback) : void disposers.push(callback)),
+  };
+  function mount(): void {
+    el.replaceChildren(h("p", { class: "st-none" }, `Opening ${tab.title}…`));
+    root.replaceChildren();
+    void Promise.resolve()
+      .then(() => tab.mount(ctx))
+      .then(
+        (instance) => {
+          const done = (instance ?? undefined) as WebAppTabInstance | undefined;
+          if (closed) return void run(() => done?.destroy?.());
+          mounted = done;
+          el.replaceChildren(root);
+        },
+        (error: unknown) => {
+          if (closed) return;
+          for (const callback of disposers.splice(0)) run(callback);
+          const again = smallButton("Try again", () => mount(), { icon: "refresh" });
+          el.replaceChildren(notice("error", `${tab.title} could not open.`, error instanceof Error ? error.message : String(error), [again]));
+        },
+      );
+  }
+  mount();
+  return {
+    el,
+    dispose() {
+      closed = true;
+      run(() => mounted?.destroy?.());
+      for (const callback of disposers.splice(0)) run(callback);
     },
   };
 }

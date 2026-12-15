@@ -45,6 +45,17 @@ an `app` section; the `runtime` section is optional:
   installed (not on updates); uninstalling the package takes the app's
   widgets off every desktop. A widget shows only to accounts that may open
   the app. See [Widgets](#widgets) for the module side.
+- `window.webAppTabs` (optional, a module window only; RAST 0.15 and
+  later): tabs the app adds to each web app's page in Web Apps, after Web
+  Apps' own (Overview to Settings), at most 2, each `{ name, title }`
+  (`name` as for widgets; `title` up to 24 characters). A tab's id is
+  `<app id>:<name>`, and Web Apps keeps it as the page's tab
+  (`{ project, tab: "<app id>:<name>" }`). A tab shows only to accounts that
+  may open the app; it leaves the page when the package is removed or the
+  account loses the app, and opens again on the new version after an
+  update. An older RAST lists a version with this field as unsupported in
+  App Center and keeps the one installed. See
+  [Tabs on a web app's page](#tabs-on-a-web-apps-page) for the module side.
 - Access: an app with only a window may be opened by every account unless a
   group or account rule says otherwise (it does only what the person could
   do through RAST's API); an app with a server program needs an
@@ -786,6 +797,41 @@ title (`"loading"`, `"live"`, `"stale"`, `"unavailable"`, `"denied"`,
 window, and `onDispose(callback)`. `mount` may return `{ destroy() }`, called
 when the widget leaves the desktop. Keep widgets small: a card is about 280 by
 200 pixels.
+
+### Tabs on a web app's page
+
+A tab named in `window.webAppTabs` is mounted from the same window module, each
+time someone opens it:
+
+```js
+export default {
+  mount(ctx, sdk) { /* the window */ },
+  webAppTabs: {
+    backups: {
+      async mount(ctx, sdk) {
+        const runs = await ctx.api.get(`/api/backups/apps/${ctx.webApp.id}`);
+        ctx.root.textContent = `${runs.length} backups of ${ctx.webApp.name}`;
+        return { destroy() {} };
+      },
+    },
+  },
+};
+```
+
+Web Apps draws the page, its header and the tab strip; `ctx` gives the tab
+`webApp` (`{ id, name }`: the id is the one the host API's `/v1/webapps`
+uses), its content area `root` (the page scrolls it, with Web Apps'
+padding), `api`, `toast`, `openApp(id, params?)` and `onDispose(callback)`.
+`mount` may return `{ destroy() }`, called when the tab closes: another tab,
+another web app, or the window closing. While `mount` runs the tab says it
+is opening; when it throws, the tab says so with a Try again button. The
+window module's styles are loaded before `mount`, as for the window.
+
+What the tab shows and does is the app's, through the app's own API: Web
+Apps passes nothing else and adds no rights. Keep anything a tab must not do
+for some accounts behind the app's server, which sees who asks (the
+`X-Rast-User` header); a check in the module's code is no protection, since
+anyone can change it in the browser.
 
 `frontend/scripts/build-app.mjs <entry.ts> <out dir>` bundles a window
 (`app.js` + `app.css`), pointing imports of those core modules at the SDK.

@@ -8,6 +8,7 @@ import type { AppDefinition, AppInstance } from "./app";
 import { attachCodeWindow, CODE_APP, CODE_PACKAGE } from "./code-window";
 import { setPackageAppIcon } from "./icons";
 import { sdk } from "./sdk";
+import { isWebAppTabName, MAX_WEB_APP_TABS, type WebAppTabContext, type WebAppTabDefinition, type WebAppTabInstance } from "./web-app-tabs";
 import { mountWebPage } from "./web-window";
 import type { AppWidgetDefinition, WidgetContext, WidgetInstance } from "./widgets";
 
@@ -35,6 +36,14 @@ export interface PackageWindow {
   web?: string | null;
   /** Desktop widgets the window module mounts (`default.widgets[name]`). */
   widgets?: PackageWidget[] | null;
+  /** Tabs on each web app's page that the window module mounts (`default.webAppTabs[name]`). */
+  webAppTabs?: PackageWebAppTab[] | null;
+}
+
+/** A tab as the package manifest declares it (`app.window.webAppTabs`). */
+export interface PackageWebAppTab {
+  name: string;
+  title: string;
 }
 
 /** A widget as the package manifest declares it (`app.window.widgets`). */
@@ -46,11 +55,13 @@ export interface PackageWidget {
 }
 
 type WidgetMount = (ctx: unknown, sdk: unknown) => WidgetInstance | void | Promise<WidgetInstance | void>;
+type WebAppTabMount = (ctx: unknown, sdk: unknown) => WebAppTabInstance | void | Promise<WebAppTabInstance | void>;
 
 interface WindowModule {
   default?: {
     mount?: (ctx: unknown, sdk: unknown) => AppInstance | void | Promise<AppInstance | void>;
     widgets?: Record<string, { mount?: WidgetMount } | undefined>;
+    webAppTabs?: Record<string, { mount?: WebAppTabMount } | undefined>;
   };
 }
 
@@ -111,9 +122,36 @@ export function packageWidgets(window: PackageWindow): AppWidgetDefinition[] {
     }));
 }
 
+/** The tabs a package app adds to each web app's page, mounted by its window module. */
+export function packageWebAppTabs(window: PackageWindow): WebAppTabDefinition[] {
+  if (window.web || !Array.isArray(window.webAppTabs)) return [];
+  const names = new Set<string>();
+  return window.webAppTabs
+    .filter((tab) => {
+      if (!isWebAppTabName(tab?.name) || typeof tab.title !== "string" || !tab.title.trim() || names.has(tab.name)) return false;
+      names.add(tab.name);
+      return true;
+    })
+    .slice(0, MAX_WEB_APP_TABS)
+    .map((tab) => ({
+      id: `${window.appId}:${tab.name}`,
+      appId: window.appId,
+      title: tab.title.trim().slice(0, 24),
+      version: window.version,
+      async mount(ctx: WebAppTabContext) {
+        const lent = sdk();
+        const module = await loadWindowModule(window);
+        const mount = module.default?.webAppTabs?.[tab.name]?.mount;
+        if (typeof mount !== "function") throw new Error(`${window.name} has no ${tab.title} tab to show`);
+        return mount(ctx, lent);
+      },
+    }));
+}
+
 export function packageAppDefinition(window: PackageWindow): AppDefinition {
   setPackageAppIcon(window.appId, window.icon);
   const widgets = packageWidgets(window);
+  const webAppTabs = packageWebAppTabs(window);
   return {
     id: window.appId,
     name: window.name,
@@ -125,6 +163,7 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
     ...(window.minSize ? { minSize: window.minSize } : {}),
     ...(window.opens?.length ? { opens: window.opens.slice() } : {}),
     ...(widgets.length ? { widgets } : {}),
+    ...(webAppTabs.length ? { webAppTabs } : {}),
     packageVersion: window.version,
     async mount(ctx) {
       if (window.web) return mountWebPage(ctx, window, window.web);

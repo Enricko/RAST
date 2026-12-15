@@ -145,6 +145,7 @@ pub async fn package_as_rast_app(
                 min_size: Some(WindowSize { w: 420, h: 320 }),
                 opens: Vec::new(),
                 widgets: Vec::new(),
+                web_app_tabs: Vec::new(),
             },
             server: None,
         }),

@@ -4,7 +4,14 @@
 import type { AppContext } from "../../core/app";
 import type { ProjectView } from "./model";
 
-export type Tab = "overview" | "deployments" | "domains" | "variables" | "database" | "logs" | "terminal" | "settings";
+/** Web Apps' own tabs of an app's page. */
+export type OwnTab = "overview" | "deployments" | "domains" | "variables" | "database" | "logs" | "terminal" | "settings";
+
+/**
+ * A tab of an app's page: one of Web Apps' own, or one that another app adds
+ * after them (`<app id>:<name>`, see core/web-app-tabs.ts).
+ */
+export type Tab = OwnTab | `${string}:${string}`;
 
 /** Where the window is. */
 export type Place =
