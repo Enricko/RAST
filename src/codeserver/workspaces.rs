@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 use super::{
     program::StopWhen, still_allowed, Client, Limits, Listed, Program, Refused, ShareMount, CODE,
+    PHPMYADMIN,
 };
 use crate::{
     auth::{AuthUser, Role},
@@ -358,8 +359,9 @@ async fn start_switched_on(state: &AppState, workspaces: &Workspaces, listed: &[
                 program = program.name,
                 "started a program that is switched on"
             ),
-            // The image is being built, or Docker is off: the next look.
-            Err(refused) if matches!(refused.code.as_str(), "preparing" | "off") => {}
+            // It is being set up or still starting, or Docker is off: the
+            // next look.
+            Err(refused) if refused.later() || refused.code == "off" => {}
             Err(refused) => {
                 tracing::warn!(user = owner, program = program.name, error = %refused, "could not start a program that is switched on")
             }
@@ -408,6 +410,9 @@ fn spawn_reaper(state: AppState, workspaces: Arc<Workspaces>) {
             }
             if workspaces.program().stop == StopWhen::Manual {
                 start_switched_on(&state, &workspaces, &listed).await;
+            }
+            if workspaces.program().id == PHPMYADMIN.id {
+                state.doors.close_unused(&state, &listed).await;
             }
         }
     });
@@ -509,6 +514,7 @@ pub(super) async fn lost_a_share(state: &AppState, workspace: &Listed) -> Option
 /// Stop an account's workspace at once (deactivated, deleted, lost access).
 /// Best effort: nothing to do without Docker.
 pub async fn stop_for(state: &AppState, owner: i64) {
+    state.doors.close(state, owner).await;
     for workspaces in [&state.code, &state.phones, &state.mysql, &state.phpmyadmin] {
         match workspaces.stop(owner).await {
             Ok(()) => {}

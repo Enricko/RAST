@@ -44,6 +44,16 @@
   box-shadow: var(--shadow-sm);
 }
 
+/* How much is set behind a tab. */
+.syn-tab-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  font-size: var(--font-size-xs, 11.5px);
+  font-variant-numeric: tabular-nums;
+}
+
 .syn-tab:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -227,6 +237,12 @@
 @container cp (max-width: 560px) {
   .syn-field {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* The button of a value stays beside it. */
+  .syn-field > .syn-field-value + .btn {
+    grid-row: 1 / span 2;
+    grid-column: 2;
   }
 }
 
@@ -428,16 +444,16 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 48px 12px;
+  gap: 10px;
+  padding: 28px 12px;
   color: var(--text-dim);
 }
 
 .syn-empty-icon {
   display: grid;
   place-items: center;
-  width: 72px;
-  height: 72px;
+  width: 52px;
+  height: 52px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--text) 9%, transparent);
   color: var(--text-dim);
@@ -681,4 +697,376 @@
   color: var(--text-dim);
   font-size: var(--font-size-sm, 13px);
   text-align: left;
+}
+
+/* ---- Dialogs on tabs ------------------------------------------------------ */
+
+/* The tabs and Save stay in view; only the open page scrolls. The dialog
+   keeps one height, so changing tabs does not move it. */
+.modal:has(.dialog-pages) {
+  height: 760px;
+}
+
+/* Bound the dialog by its window: a row sized by content would let it grow
+   past the window's edge, with Save out of reach. */
+.modal-backdrop:has(> .modal .dialog-pages) {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.modal-body:has(> .dialog-pages) {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.dialog-pages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dialog-pages-tabs {
+  flex: none;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dialog-pages-tabs .syn-tabs {
+  margin: 0;
+}
+
+.dialog-pages-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.dialog-pages-foot {
+  flex: none;
+  padding: 11px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+/* The open page scrolls already: no list inside it scrolls on its own. */
+.dialog-pages .checklist {
+  max-height: none;
+}
+
+.dialog-pages .identity-compact {
+  flex-wrap: nowrap;
+  padding-bottom: 16px;
+}
+
+.dialog-pages .section-note {
+  margin-bottom: 14px;
+}
+
+.group-workspace {
+  margin-top: 4px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle, var(--border));
+}
+
+.group-workspace .section-note {
+  margin: 8px 0 0 46px;
+}
+
+/* ---- Rules, one row per folder or app -------------------------------------- */
+
+.access-subsection + .access-subsection {
+  margin-top: 24px;
+}
+
+.access-subsection-title {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.rule-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.rule-search {
+  max-width: 340px;
+}
+
+.rule-list-title {
+  margin: 0 0 6px 2px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm, 12.5px);
+  font-weight: 600;
+}
+
+.rule-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+/* Inside a section's box the list needs no box of its own. */
+.rule-list.is-flush {
+  margin: 4px -14px -6px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle, var(--border));
+  border-radius: 0;
+  background: none;
+}
+
+.effective-toolbar .select {
+  width: auto;
+}
+
+.rule-list-empty {
+  margin: 0;
+  padding: 20px 12px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.rule-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 9px 12px;
+}
+
+.rule-row + .rule-row {
+  border-top: 1px solid var(--border-subtle, var(--border));
+}
+
+.rule-row-icon {
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+}
+
+.rule-row-text {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.rule-row-name {
+  color: var(--text);
+  font-weight: 560;
+  overflow-wrap: anywhere;
+}
+
+.rule-row-badged {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+.rule-row-line {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm, 12.5px);
+  line-height: 1.4;
+}
+
+.rule-row-line.prov-chips {
+  display: flex;
+  margin-top: 2px;
+}
+
+.rule-row-note {
+  margin-top: 3px;
+  color: var(--warning-strong);
+  font-size: var(--font-size-sm, 12.5px);
+  line-height: 1.4;
+}
+
+.rule-row-default,
+.rule-row-fixed {
+  color: var(--text-dim);
+  font-size: var(--font-size-sm, 12.5px);
+  white-space: nowrap;
+}
+
+.rule-row-control {
+  grid-column: 4;
+  justify-self: end;
+}
+
+.rule-select {
+  width: 158px;
+}
+
+/* Most rows inherit: the ones with a rule are the ones to see. */
+.rule-select[data-rule="inherit"] {
+  color: var(--text-dim);
+}
+
+.rule-select:not([data-rule="inherit"]) {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  font-weight: 600;
+}
+
+@container win (max-width: 560px) {
+  .dialog-pages-tabs {
+    padding: 10px 12px;
+  }
+
+  .dialog-pages-tabs .syn-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .dialog-pages-tabs .syn-tab {
+    flex: 1 0 auto;
+    padding-inline: 6px;
+  }
+
+  .dialog-pages-tabs .syn-tab-count {
+    margin-left: 3px;
+    padding-inline: 4px;
+  }
+
+  .dialog-pages-scroll {
+    padding: 14px 12px;
+  }
+
+  .dialog-pages-foot {
+    padding: 10px 12px;
+  }
+
+  .rule-search {
+    max-width: none;
+  }
+
+  /* What an app does without a rule takes the place of what it is for: the
+     name says that here, and the list stays short enough to scan. */
+  .rule-row:has(.rule-row-default) {
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+  }
+
+  .rule-row:has(.rule-row-default) :is(.rule-row-icon, .rule-row-control) {
+    grid-row: 1 / span 2;
+  }
+
+  .rule-row:has(.rule-row-default) .rule-row-control {
+    grid-column: 3;
+  }
+
+  .rule-row-text > .rule-row-about {
+    display: none;
+  }
+
+  .rule-row-default {
+    grid-column: 2;
+    grid-row: 2;
+    white-space: normal;
+  }
+
+  .rule-row {
+    column-gap: 10px;
+  }
+
+  .rule-select {
+    width: 124px;
+  }
+}
+
+/* ---- Users and groups ------------------------------------------------------ */
+
+/* Everything on these pages keeps the page's own left and right edge. */
+.users-groups-content > .banner {
+  margin: 10px 0 0;
+}
+
+.users-groups-content > .cp-toolbar {
+  margin: 12px 0;
+}
+
+.cp-table-foot .pager {
+  padding-inline: 0;
+}
+
+.user-cell-badges {
+  display: none;
+}
+
+/* A row's menu stays reachable however wide its columns are. */
+.users-table .actions-col,
+.groups-table .actions-col {
+  position: sticky;
+  right: 0;
+  background: var(--surface);
+}
+
+.users-table th.actions-col,
+.groups-table th.actions-col {
+  z-index: 2;
+  background: var(--surface-2);
+}
+
+.users-table tbody tr:hover .actions-col,
+.groups-table tbody tr:hover .actions-col {
+  background: color-mix(in srgb, var(--text) 4%, var(--surface));
+}
+
+.users-seen-inline {
+  display: none;
+}
+
+/* The last sign-in moves under the status. */
+@container cp (max-width: 1000px) {
+  .users-table .users-seen {
+    display: none;
+  }
+
+  .users-seen-inline {
+    display: block;
+    margin-top: 3px;
+    white-space: nowrap;
+  }
+}
+
+@container cp (max-width: 760px) {
+  .users-table :is(.users-groups, .quota-col) {
+    display: none;
+  }
+}
+
+@container cp (max-width: 560px) {
+  .users-table :is(.users-role, .users-status) {
+    display: none;
+  }
+
+  .user-cell-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 4px;
+  }
+
+  .users-groups-content > .cp-toolbar .search-wrap,
+  .users-groups-content > .cp-toolbar .users-search {
+    flex: 1 1 100%;
+    max-width: none;
+    width: 100%;
+  }
 }

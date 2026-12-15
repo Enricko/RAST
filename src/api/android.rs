@@ -59,7 +59,7 @@ async fn start(State(state): State<AppState>, admin: AdminUser) -> AppResult<Jso
                 "home": format!("/home/{}", user.username.to_ascii_lowercase()),
             })))
         }
-        Err(refused) if refused.code == "preparing" => Ok(Json(json!({
+        Err(refused) if refused.later() => Ok(Json(json!({
             "state": "preparing",
             "message": refused.message,
         }))),

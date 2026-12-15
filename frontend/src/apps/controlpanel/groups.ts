@@ -12,17 +12,11 @@ import { relativeTime } from "../../core/format";
 import { formField, validateRequiredText } from "../../core/forms";
 import { iconSvg } from "../../core/icons";
 import { debounceTask, getRealtime } from "../../core/realtime";
-import { hint } from "./panel";
-import type { GroupDetail, GroupInput, GroupSummary, Page, Share, User } from "../../core/types";
+import { dialogPages, hint } from "./panel";
+import { appRulesEditor, folderRulesEditor, loadAppPolicies } from "./rules-editor";
+import type { AppPolicy, GroupDetail, GroupInput, GroupSummary, Page, Share, User } from "../../core/types";
 import { contextMenu, modal } from "../../core/ui";
-import {
-  APP_RULE_OPTIONS,
-  FOLDER_RULE_OPTIONS,
-  ALWAYS_ALLOWED_APPS,
-  RULE_APPS,
-  createSaveWorkflow,
-  type TabRenderContext,
-} from "./common";
+import { createSaveWorkflow, type TabRenderContext } from "./common";
 import {
   createEntityPicker,
   isOptionalEndpointError,
@@ -274,6 +268,8 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       }
       countLabel.textContent = total === 0 ? "No groups" : `${total} group${total === 1 ? "" : "s"}`;
       pagerControl.update({ page: response.page ?? page, totalPages: pages, totalItems: total });
+      // One page needs no way to the next.
+      footer.hidden = pages <= 1;
       renderGroups(items);
     } catch (error) {
       if (token !== loadToken) return;
@@ -446,15 +442,19 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
   async function openGroupEditor(groupId: number | null): Promise<void> {
     let detail: GroupDetail | null = null;
     let shares: Share[] = [];
+    let apps: AppPolicy[] = [];
     const problems: string[] = [];
     const loads = await Promise.allSettled([
       groupId === null ? Promise.resolve(null) : ctx.api.get<GroupDetail>(`/api/groups/${groupId}`),
       ctx.api.get<Share[]>("/api/shares"),
+      loadAppPolicies(ctx),
     ]);
     if (loads[0].status === "fulfilled" && loads[0].value) detail = normalizeDetail(loads[0].value);
     else if (groupId !== null && loads[0].status === "rejected") problems.push(`Group: ${apiErrorMessage(loads[0].reason)}`);
     if (loads[1].status === "fulfilled") shares = asArray<Share>(loads[1].value);
     else problems.push(`Shared folders: ${apiErrorMessage(loads[1].reason)}`);
+    if (loads[2].status === "fulfilled") apps = loads[2].value;
+    else problems.push(`Apps: ${apiErrorMessage(loads[2].reason)}`);
     if (groupId !== null && !detail) {
       ctx.toast.error("Could not load this group");
       return;
@@ -465,13 +465,6 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       name: "",
       description: "",
     };
-    // Folder rules keep the stable share id when known (still sent by name).
-    const folderState = new Map<string, { rule: string; shareId?: string }>();
-    for (const rule of initial.folderRules) {
-      folderState.set(rule.shareName, { rule: rule.rule, shareId: rule.shareId });
-    }
-    const appState = new Map<string, string>();
-    for (const rule of initial.appRules) appState.set(rule.appId, rule.rule);
     const membersLoad = await loadGroupMembers(ctx, groupId, initial.members);
     if (membersLoad.error) problems.push(membersLoad.error);
     if (!membersLoad.complete) {
@@ -480,8 +473,15 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       );
     }
 
-    const nameInput = h("input", { class: "input", type: "text", value: initial.name, autocomplete: "off", spellcheck: false });
-    const nameField = formField({ label: "Group name", control: nameInput, required: true, hint: "Stable id: renaming keeps the group and its rules." });
+    const nameInput = h("input", {
+      class: "input",
+      type: "text",
+      value: initial.name,
+      autocomplete: "off",
+      spellcheck: false,
+      dataset: { autofocus: "" },
+    });
+    const nameField = formField({ label: "Group name", control: nameInput, required: true, hint: "Renaming keeps the group's members and rules." });
     const descriptionInput = h("input", {
       class: "input",
       type: "text",
@@ -499,7 +499,6 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       description: `@${member.username}`,
       inactive: member.active === false,
     }));
-    const memberCount = h("span", { class: "small muted" });
     let memberPicker: EntityPicker | null = null;
 
     async function fetchUsersPage(query: string, pageNumber: number, perPage: number): Promise<{ items: PickerOption[]; total: number }> {
@@ -533,7 +532,6 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       fetchPage: fetchUsersPage,
       selected: memberOptions,
       onChange: () => {
-        if (memberPicker) memberCount.textContent = `${memberPicker.selectedIds().length} selected`;
         markDirty();
       },
       searchPlaceholder: "Search users by name or username…",
@@ -541,74 +539,10 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       ariaLabel: "Group members",
       hint: "Deactivated accounts are shown with a Disabled badge when already members; they cannot be added.",
     });
-    memberCount.textContent = `${memberPicker.selectedIds().length} selected`;
 
-    // ---- folder rules
-    const folderNames = Array.from(new Set([...shareRefs.map((share) => share.shareName), ...folderState.keys()])).sort((a, b) =>
-      a.localeCompare(b),
-    );
-    const shareIds = new Map<string, string | undefined>();
-    for (const share of shareRefs) shareIds.set(share.shareName, share.shareId);
-    for (const [name, state] of folderState) if (state.shareId && !shareIds.has(name)) shareIds.set(name, state.shareId);
-    const folderBody = h("tbody");
-    for (const shareName of folderNames) {
-      const select = h(
-        "select",
-        { class: "select select-sm rule-select", ariaLabel: `Rule for shared folder ${shareName}` },
-        ...FOLDER_RULE_OPTIONS.map((option) =>
-          h("option", { value: option.value, selected: (folderState.get(shareName)?.rule ?? "inherit") === option.value }, option.label),
-        ),
-      );
-      select.addEventListener("change", () => {
-        folderState.set(shareName, { rule: select.value, shareId: shareIds.get(shareName) });
-        markDirty();
-      });
-      folderBody.appendChild(h("tr", {}, h("td", { class: "mono small" }, shareName), h("td", { class: "rule-cell" }, select)));
-    }
-    if (folderNames.length === 0) {
-      folderBody.appendChild(h("tr", {}, h("td", { colspan: 2, class: "table-empty" }, "No shared folders available.")));
-    }
-    const folderTable = h(
-      "table",
-      { class: "table rules-table" },
-      h("thead", {}, h("tr", {}, h("th", {}, "Shared folder"), h("th", { class: "rule-col" }, "Rule"))),
-      folderBody,
-    );
-
-    // ---- app rules
-    const appBody = h("tbody");
-    for (const app of RULE_APPS) {
-      if (ALWAYS_ALLOWED_APPS.has(app.id)) {
-        appState.delete(app.id);
-        appBody.appendChild(
-          h(
-            "tr",
-            {},
-            h("td", {}, app.label),
-            h("td", { class: "rule-cell" }, h("span", { class: "small muted" }, "Always allowed (admin tabs stay role-gated)")),
-          ),
-        );
-        continue;
-      }
-      const select = h(
-        "select",
-        { class: "select select-sm rule-select", ariaLabel: `Rule for ${app.label}` },
-        ...APP_RULE_OPTIONS.map((option) =>
-          h("option", { value: option.value, selected: (appState.get(app.id) ?? "inherit") === option.value }, option.label),
-        ),
-      );
-      select.addEventListener("change", () => {
-        appState.set(app.id, select.value);
-        markDirty();
-      });
-      appBody.appendChild(h("tr", {}, h("td", {}, app.label), h("td", { class: "rule-cell" }, select)));
-    }
-    const appTable = h(
-      "table",
-      { class: "table rules-table" },
-      h("thead", {}, h("tr", {}, h("th", {}, "Application"), h("th", { class: "rule-col" }, "Rule"))),
-      appBody,
-    );
+    // ---- rules
+    const folderRules = folderRulesEditor({ shares: shareRefs, rules: initial.folderRules, onChange: () => markDirty() });
+    const appRules = appRulesEditor({ apps, rules: initial.appRules, onChange: () => markDirty() });
 
     const conflictHost = h("div", { class: "cp-conflict", hidden: true });
     const availabilityHost = problems.length
@@ -647,10 +581,12 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
         nameField.setError(null);
         const nameError = validateRequiredText(nameInput.value, "Group name", 64);
         if (nameError) {
+          pages.show("general");
           nameField.setError(nameError);
           throw new Error(nameError);
         }
         if (descriptionInput.value.length > 500) {
+          pages.show("general");
           descriptionField.setError("Description must be at most 500 characters");
           throw new Error("Description must be at most 500 characters");
         }
@@ -658,16 +594,8 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
           name: nameInput.value.trim(),
           description: descriptionInput.value.trim(),
           members: memberPicker ? memberPicker.selectedIds() : [],
-          folderRules: Array.from(folderState.entries())
-            .filter(([, value]) => value.rule !== "inherit")
-            .map(([shareName, value]) => ({
-              shareName,
-              rule: value.rule as GroupDetail["folderRules"][number]["rule"],
-              ...(value.shareId ? { shareId: value.shareId } : {}),
-            })),
-          appRules: Array.from(appState.entries())
-            .filter(([, rule]) => rule !== "inherit")
-            .map(([appId, rule]) => ({ appId, rule: rule as GroupDetail["appRules"][number]["rule"] })),
+          folderRules: folderRules.collect(),
+          appRules: appRules.collect(),
           sharedWorkspace: workspaceSwitch.isChecked(),
         };
         saving = true;
@@ -692,17 +620,13 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     });
 
     function currentSignature(): string {
-      const folder = Array.from(folderState.entries())
-        .map(([shareName, value]) => [shareName, value.rule, value.shareId ?? ""] as const)
-        .sort((a, b) => a[0].localeCompare(b[0]));
-      const apps = Array.from(appState.entries()).sort(([a], [b]) => a.localeCompare(b));
       return JSON.stringify({
         name: nameInput.value.trim(),
         description: descriptionInput.value.trim(),
         members: memberPicker ? memberPicker.selectedIds().sort((a, b) => a - b) : [],
         workspace: workspaceSwitch.isChecked(),
-        folder,
-        apps,
+        folders: folderRules.collect(),
+        apps: appRules.collect(),
       });
     }
     const initialSignature = currentSignature();
@@ -719,8 +643,16 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     }
 
     function markDirty(): void {
+      paintCounts();
       workflow.markEdited();
       refreshDirty();
+    }
+
+    /** What is set on each tab, so nothing hides behind one. */
+    function paintCounts(): void {
+      pages.count("members", memberPicker?.selectedIds().length ?? 0);
+      pages.count("folders", folderRules.collect().length);
+      pages.count("apps", appRules.collect().length);
     }
 
     nameInput.addEventListener("input", markDirty);
@@ -730,65 +662,39 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       markDirty();
     });
 
-    const bodyHost = h(
-      "div",
-      { class: "col group-editor" },
-      availabilityHost,
-      conflictHost,
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "General")),
-        nameField.el,
-        descriptionField.el,
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section group-workspace" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Shared workspace")),
-        workspaceSwitch.el,
-        workspaceNote,
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h(
-          "div",
-          { class: "appearance-section-head" },
-          h("span", { class: "appearance-section-title" }, "Members"),
-          memberCount,
-        ),
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Members receive the shared-folder and application rules below. Adding a user to the group is enough to grant access — no per-user rules are needed.",
-        ),
-        memberPicker.el,
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Shared Folders")),
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Rules apply to every member. Inherit keeps the legacy share membership; No Access always wins over grants; Read & Write includes read.",
-        ),
-        folderTable,
-      ),
-      h(
-        "div",
-        { class: "appearance-section group-section" },
-        h("div", { class: "appearance-section-head" }, h("span", { class: "appearance-section-title" }, "Applications")),
-        h(
-          "p",
-          { class: "section-note muted" },
-          "Allow grants interaction with an application; for Docker and Backup Center a group allowance is read-only, for App Center it lets members install, update and uninstall, and for Terminal it gives members shells in their own sandbox (only their home folder, no network). No Access blocks the app and its live events.",
-        ),
-        appTable,
-      ),
-      workflow.el,
+    const note = (...text: string[]): HTMLElement => h("p", { class: "section-note muted" }, ...text);
+    const pages = dialogPages(
+      [
+        {
+          id: "general",
+          label: "General",
+          body: [nameField.el, descriptionField.el, h("div", { class: "group-workspace" }, workspaceSwitch.el, workspaceNote)],
+        },
+        {
+          id: "members",
+          label: "Members",
+          body: [note("Members get this group's folder and app rules. They need no rules of their own."), memberPicker.el],
+        },
+        {
+          id: "folders",
+          label: "Folders",
+          body: [
+            note("Inherit leaves a folder to its own member list and each member's other groups and rules. No Access always wins; Read & Write includes reading."),
+            folderRules.el,
+          ],
+        },
+        {
+          id: "apps",
+          label: "Apps",
+          body: [
+            note("Inherit leaves an app as it is by default, unless another group or rule decides. No Access always wins."),
+            appRules.el,
+          ],
+        },
+      ],
+      { top: [availabilityHost, conflictHost], footer: workflow.el },
     );
+    paintCounts();
 
     const deleteButton =
       groupId === null
@@ -809,7 +715,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
 
     const close = modal({
       title: groupId === null ? "Create group" : `Edit group — ${initial.name}`,
-      body: bodyHost,
+      body: pages.el,
       wide: true,
       session: ctx.dialog("group-edit", { groupId }),
       onClose: () => {

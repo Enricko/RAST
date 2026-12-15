@@ -43,6 +43,10 @@ export interface PanelContext {
   showPersonalize(): void;
   /** Change the theme from a shell control and save it to the account. */
   setTheme(preference: ThemePreference): void;
+  /** Open the connection panel from the account menu. */
+  showStatus(): void;
+  /** Full screen as the account menu offers it; null where the browser has none. */
+  fullscreen(): { label: string; icon: string; toggle(): void } | null;
   notify(message: string, kind: "info" | "success" | "warning" | "error"): void;
 }
 
@@ -473,6 +477,12 @@ export function buildUserMenu(ctx: PanelContext, onClose: () => void): HTMLEleme
     ariaLabel: "Theme preference",
     onChange: (value) => ctx.setTheme(value),
   });
+  // Phones: the tray controls that move here (`is-from-tray`, taskbar.css).
+  const fromTray = (item: HTMLButtonElement): HTMLButtonElement => {
+    item.classList.add("is-from-tray");
+    return item;
+  };
+  const fullscreen = ctx.fullscreen();
   const themeNote = h("div", { class: "small faint theme-note" }, themeDescription(store.get().themePreference, store.get().theme));
 
   const panel = h(
@@ -512,7 +522,21 @@ export function buildUserMenu(ctx: PanelContext, onClose: () => void): HTMLEleme
       onClose();
       ctx.showPersonalize();
     }),
+    fullscreen
+      ? fromTray(
+          menuItem(fullscreen.icon, fullscreen.label, () => {
+            onClose();
+            fullscreen.toggle();
+          }),
+        )
+      : null,
     h("div", { class: "menu-sep" }),
+    fromTray(
+      menuItem("wifi", "Connection status", () => {
+        onClose();
+        ctx.showStatus();
+      }),
+    ),
     canUseControlPanel
       ? menuItem("user", "Account settings", () => {
           onClose();

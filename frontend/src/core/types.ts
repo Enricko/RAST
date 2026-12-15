@@ -81,6 +81,22 @@ export interface GroupAppRule {
   rule: AppRule;
 }
 
+/** One app as the access policy sees it (GET /api/access/apps). */
+export interface AppPolicy {
+  appId: string;
+  label: string;
+  description: string;
+  /** From App Center; otherwise part of RAST. */
+  appCenter: boolean;
+  installed: boolean;
+  /** Accounts with no rule may open it. */
+  defaultAllowed: boolean;
+  alwaysAllowed: boolean;
+  adminOnly: boolean;
+  /** Allow shows status only. */
+  allowReadOnly: boolean;
+}
+
 export interface GroupSummary {
   id: number;
   name: string;

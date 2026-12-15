@@ -1,7 +1,7 @@
 //! HTTP API for Web Apps (`/api/studio/*`) and deployed apps (`/app/{slug}`).
 
 use axum::{
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post},
@@ -15,22 +15,28 @@ use serde_json::{json, Value};
 use crate::{
     audit::{self, AuditLog},
     auth::{self, session, AuthUser},
+    codeserver::{workspaces::installed_version, MYSQL},
     db::now_ms,
     error::{AppError, AppResult},
+    server_mysql::{self, Place},
     state::AppState,
     studio::{
-        self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug, containers,
-        create_project, deploy, domains, get_project_by_slug, list_projects, owned_project,
-        package, serve, validate_mode, validate_visibility, CreateProjectInput,
+        self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug,
+        create_project, deploy, domains, dotenv, get_project_by_slug, list_projects, mysql,
+        owned_project, package, serve, validate_mode, validate_visibility, CreateProjectInput,
     },
+    users,
 };
 
 /// A deploy that is done this fast (plain pages) is answered as done.
 const DEPLOY_WAIT: Duration = Duration::from_secs(4);
+/// The same for a domain's check.
+const CHECK_WAIT: Duration = Duration::from_secs(5);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/studio/projects", get(list).post(create))
+        .route("/api/studio/folder", get(folder))
         .route(
             "/api/studio/projects/{id}",
             get(get_one).patch(update).delete(remove),
@@ -41,10 +47,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
         .route("/api/studio/projects/{id}/env", get(env).put(set_env))
+        .route("/api/studio/mysql", get(mysql_servers))
         .route(
             "/api/studio/domains",
             get(domain_setup).put(set_domain_setup),
         )
+        .route("/api/studio/domains/names", get(domain_names))
         .route("/api/studio/projects/{id}/domains", post(add_domain))
         .route(
             "/api/studio/projects/{id}/domains/{domain}",
@@ -59,6 +67,7 @@ pub fn routes() -> Router<AppState> {
             post(domain_at_cloudflare),
         )
         .route("/api/studio/cloudflare", axum::routing::put(set_cloudflare))
+        .route("/api/studio/base-domain/check", post(check_base_domain))
         .route(
             "/api/studio/base-domain/cloudflare",
             post(base_domain_at_cloudflare),
@@ -129,6 +138,20 @@ async fn create(
     Ok(Json(json!({ "project": view })))
 }
 
+#[derive(Debug, Deserialize)]
+struct FolderQuery {
+    folder: String,
+}
+
+/// What RAST finds in a folder that may become an app; nothing is made.
+async fn folder(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<FolderQuery>,
+) -> AppResult<Json<studio::found::Found>> {
+    Ok(Json(studio::look_at(&state, &user, &query.folder).await?))
+}
+
 async fn get_one(
     State(state): State<AppState>,
     user: AuthUser,
@@ -157,6 +180,8 @@ struct UpdateInput {
     watch_folder: Option<bool>,
     promote: Option<String>,
     mysql: Option<bool>,
+    mysql_server: Option<Place>,
+    mysql_database: Option<String>,
     visibility: Option<String>,
 }
 
@@ -244,11 +269,15 @@ async fn update(
     if let Some(vis) = input.visibility {
         project.visibility = validate_visibility(&vis)?.into();
     }
-    // The database is made at the next deploy; off, the app no longer gets
-    // it, and it stays on the owner's server.
-    let mysql_off = input.mysql == Some(false) && project.mysql;
+    // The next deployment gets it; the live one goes on with what it has.
     if let Some(mysql) = input.mysql {
         project.mysql = mysql;
+    }
+    if let Some(place) = input.mysql_server {
+        project.mysql_server = place;
+    }
+    if let Some(name) = input.mysql_database {
+        project.mysql_database = studio::clean_database(&name)?;
     }
     project.updated_at = now_ms();
     sqlx::query(
@@ -256,7 +285,8 @@ async fn update(
          SET name = ?, slug = ?, mode = ?, build_command = ?, command = ?, public_dir = ?,
              test_command = ?, health_path = ?, before_live = ?, persist = ?,
              git_url = ?, git_branch = ?, watch_folder = ?, promote = ?,
-             mysql = ?, visibility = ?, updated_at = ?
+             mysql = ?, mysql_server = ?, mysql_database = ?, visibility = ?,
+             updated_at = ?
          WHERE id = ?",
     )
     .bind(&project.name)
@@ -274,15 +304,14 @@ async fn update(
     .bind(project.watch_folder)
     .bind(&project.promote)
     .bind(project.mysql)
+    .bind(project.mysql_server.as_str())
+    .bind(&project.mysql_database)
     .bind(&project.visibility)
     .bind(project.updated_at)
     .bind(&project.id)
     .execute(&state.db)
     .await?;
 
-    if mysql_off {
-        studio::mysql::close_socket(&state, &project.id);
-    }
     studio::changed(&state, &project, "updated");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
@@ -419,7 +448,77 @@ async fn env(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    Ok(Json(json!({ "env": deploy::env_of(&state, &project)? })))
+    // What RAST adds for the live deployment's database is shown apart: kept
+    // as the app's own, it would stay when the database changes.
+    let live = match project.live_release {
+        Some(number) => deploy::release(&state.db, &project.id, number).await?,
+        None => None,
+    };
+    let database = mysql::find(&state.db, live.and_then(|one| one.database_id)).await?;
+    let given = match &database {
+        Some(database) => mysql::given(&state, database)?,
+        None => BTreeMap::new(),
+    };
+    Ok(Json(json!({
+        "env": deploy::own_env(&state, &project)?,
+        "given": given,
+        "files": dotenv::of_app(&state, &project).await?,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ServersQuery {
+    /// For this app, on its owner's server; else for the account's own.
+    project: Option<String>,
+}
+
+/// The MySQL servers an app's database can be on, with what they have.
+async fn mysql_servers(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<ServersQuery>,
+) -> AppResult<Json<Value>> {
+    let owner = match &query.project {
+        Some(id) => owned_project(&state.db, &user, id).await?.owner_id,
+        None => user.id,
+    };
+    let owner = users::find_by_id(&state.db, owner)
+        .await?
+        .ok_or(AppError::NotFound("project owner not found"))?;
+    let installed = installed_version(&state, &MYSQL);
+    let (own, own_error) = match &installed {
+        Some(_) => listed(mysql::owners_databases(&state, &owner.username).await),
+        None => (Vec::new(), None),
+    };
+    let service = state.packages.host_copy(MYSQL.package_id).0;
+    let running = server_mysql::socket().is_some();
+    let (shared, shared_error) = match running {
+        true => listed(server_mysql::databases(&server_mysql::Who::from(&user)).await),
+        false => (Vec::new(), None),
+    };
+    Ok(Json(json!({
+        "account": {
+            "installed": installed.is_some(),
+            "version": installed,
+            "databases": own,
+            "error": own_error,
+        },
+        "server": {
+            "installed": service.is_some() || running,
+            "name": service.as_ref().map(|one| one.name.clone()),
+            "version": service.as_ref().and_then(|one| one.version.clone()),
+            "running": running,
+            "databases": shared,
+            "error": shared_error,
+        },
+    })))
+}
+
+fn listed(databases: Result<Vec<String>, String>) -> (Vec<String>, Option<String>) {
+    match databases {
+        Ok(names) => (names, None),
+        Err(error) => (Vec::new(), Some(error)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -435,12 +534,7 @@ async fn set_env(
     Json(input): Json<EnvInput>,
 ) -> AppResult<Json<Value>> {
     let project = owned_project(&state.db, &user, &id).await?;
-    containers::check_env(&input.env).map_err(AppError::bad_request)?;
-    let text = serde_json::to_string(&input.env).map_err(|e| AppError::internal(e.to_string()))?;
-    let sealed = state
-        .secrets
-        .encrypt_str(&text)
-        .map_err(|_| AppError::internal("cannot keep the app's variables"))?;
+    let sealed = studio::seal_env(&state, &input.env)?;
     sqlx::query("UPDATE sandbox_projects SET env = ?, updated_at = ? WHERE id = ?")
         .bind(sealed)
         .bind(now_ms())
@@ -462,20 +556,51 @@ async fn set_env(
     Ok(Json(json!({ "project": view })))
 }
 
-/// How domains reach this server: where they have to lead, and the listener
-/// a tunnel or proxy hands them to.
+/// How domains reach this server: where they have to lead, the tunnel RAST
+/// finds here, the listener it hands them to, and the base domain.
 async fn domain_setup(State(state): State<AppState>, _user: AuthUser) -> Json<Value> {
     let listening = state
         .studio
         .domains_listen
         .load(std::sync::atomic::Ordering::Relaxed);
+    // Looked for first: the way in follows from it.
+    let tunnel = domains::tunnel(&state).await;
+    let base = domains::base_view(&state.db).await;
     Json(json!({
         "target": domains::target(&state.db).await,
+        "chosen": domains::chosen(&state.db).await.is_some(),
+        "tunnel": tunnel,
         "listen": state.config.apps_bind.map(|bind| bind.to_string()),
         "listening": listening,
-        "baseDomain": domains::base_domain(&state.db).await,
+        "baseDomain": base.as_ref().map(|base| &base.domain),
+        "base": base,
         "cloudflare": studio::cloudflare::has_token(&state).await,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct NamesQuery {
+    /// With names for this app.
+    project: Option<String>,
+}
+
+/// The domains that can lead to this server with a record alone, and names
+/// under them that are free for an app.
+async fn domain_names(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<NamesQuery>,
+) -> AppResult<Json<Value>> {
+    let project = match &query.project {
+        Some(id) => Some(owned_project(&state.db, &user, id).await?),
+        None => None,
+    };
+    let zones = domains::zones(&state).await;
+    let names = match &project {
+        Some(project) => domains::free_names(&state, project, &zones).await?,
+        None => Vec::new(),
+    };
+    Ok(Json(json!({ "zones": zones, "names": names })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,9 +636,19 @@ async fn base_domain_at_cloudflare(
     let name = format!("*.{base}");
     let made = studio::cloudflare::make_record(&state, &name).await?;
     record(&state, &user, "webapp.domain.cloudflare", "", &name);
+    domains::check_base_soon(&state);
     let mut setup = domain_setup(State(state), user).await.0;
     setup["made"] = json!(made == studio::cloudflare::Made::Added);
     Ok(Json(setup))
+}
+
+/// Look where the names under the base domain lead now.
+async fn check_base_domain(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Value>> {
+    domains::check_base(&state).await?;
+    Ok(domain_setup(State(state), user).await)
 }
 
 /// Make the app's domain's record at Cloudflare, then check it.
@@ -538,6 +673,7 @@ async fn domain_at_cloudflare(
         &project.name,
         &domain,
     );
+    domains::check_soon(&state, &project, &domain);
     let mut answer = checked(&state, project, &domain).await?.0;
     answer["made"] = json!(made == studio::cloudflare::Made::Added);
     Ok(Json(answer))
@@ -562,23 +698,45 @@ async fn set_base_domain(
         "",
         base.as_deref().unwrap_or("none"),
     );
+    domains::setup_changed(&state);
+    domains::check_base_soon(&state);
     Ok(domain_setup(State(state), user).await)
 }
 
+/// The way in: one that is named, or `{"kind": "found"}` for the tunnel RAST
+/// finds on this server.
 async fn set_domain_setup(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(input): Json<domains::Target>,
+    Json(input): Json<Value>,
 ) -> AppResult<Json<Value>> {
-    let target = domains::set_target(&state.db, input).await?;
-    let text = serde_json::to_string(&target).unwrap_or_default();
+    let wanted = match input["kind"].as_str() {
+        Some("found") => None,
+        _ => Some(
+            serde_json::from_value::<domains::Target>(input).map_err(|_| {
+                AppError::bad_request(
+                    "say how people reach this server: a tunnel's ID, an IP address or a host name",
+                )
+            })?,
+        ),
+    };
+    let target = domains::set_target(&state.db, wanted).await?;
+    let text = match &target {
+        Some(target) => serde_json::to_string(target).unwrap_or_default(),
+        None => "found".into(),
+    };
     record(&state, &user, "webapp.domain.target", "", &text);
+    domains::setup_changed(&state);
+    domains::check_base_soon(&state);
     Ok(domain_setup(State(state), user).await)
 }
 
 #[derive(Debug, Deserialize)]
 struct DomainInput {
     domain: String,
+    /// Make its record as well, when RAST has a Cloudflare token.
+    #[serde(default)]
+    record: bool,
 }
 
 async fn add_domain(
@@ -590,7 +748,27 @@ async fn add_domain(
     let project = owned_project(&state.db, &user, &id).await?;
     let domain = domains::add(&state, &project, &input.domain).await?;
     record(&state, &user, "webapp.domain.add", &project.name, &domain);
-    checked(&state, project, &domain).await
+    let mut made = Value::Null;
+    if input.record && studio::cloudflare::has_token(&state).await {
+        // The domain is the app's either way; what went wrong is said.
+        made = match studio::cloudflare::make_record(&state, &domain).await {
+            Ok(made) => {
+                record(
+                    &state,
+                    &user,
+                    "webapp.domain.cloudflare",
+                    &project.name,
+                    &domain,
+                );
+                json!({ "made": made == studio::cloudflare::Made::Added })
+            }
+            Err(error) => json!({ "error": error.public_message() }),
+        };
+    }
+    domains::check_soon(&state, &project, &domain);
+    let mut answer = checked(&state, project, &domain).await?.0;
+    answer["record"] = made;
+    Ok(Json(answer))
 }
 
 async fn check_domain(
@@ -602,13 +780,20 @@ async fn check_domain(
     checked(&state, project, &domain).await
 }
 
-/// Check the domain now; the answer is the app as it is after that.
+/// Check the domain now; the answer is the app as it is after that. A check
+/// that takes long goes on by itself (`studio.changed` tells what it found).
 async fn checked(
     state: &AppState,
     project: studio::SandboxProject,
     domain: &str,
 ) -> AppResult<Json<Value>> {
-    domains::check(state, &project, domain).await?;
+    let check = {
+        let (state, project, domain) = (state.clone(), project.clone(), domain.to_string());
+        tokio::spawn(async move { domains::check(&state, &project, &domain).await })
+    };
+    if let Ok(done) = tokio::time::timeout(CHECK_WAIT, check).await {
+        done.map_err(|_| AppError::internal("the domain's check stopped"))??;
+    }
     let view = build_view(state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
@@ -676,6 +861,8 @@ async fn undeploy(
         .bind(&project.id)
         .execute(&state.db)
         .await?;
+    // The next deployment, or going back to this one, gives it back.
+    mysql::leave_all(&state, &project).await;
     studio::changed(&state, &project, "undeployed");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))

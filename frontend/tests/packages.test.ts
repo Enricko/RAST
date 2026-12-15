@@ -279,7 +279,7 @@ test("the server's own MySQL installs and updates like a runtime, for every acco
 
   // phpMyAdmin's page says which databases it opens.
   const phpmyadmin = pkg("phpmyadmin", { name: "phpMyAdmin", packageType: "app", versions: [choice("5.2.3")] });
-  assert.equal(worksWithNote(phpmyadmin, [newest, phpmyadmin]), "Opens the databases of the MySQL app. This server's own MySQL 8.4.13.1 is separate from it.");
+  assert.equal(worksWithNote(phpmyadmin, [newest, phpmyadmin]), "Opens the databases of your MySQL app and, for administrators, of this server's own MySQL 8.4.13.1.");
   assert.equal(worksWithNote(phpmyadmin, [pkg("mysql")]), null);
   assert.equal(worksWithNote(pkg("go"), [newest]), null);
   assert.deepEqual(statusLine(phpmyadmin), { kind: "available", text: "Not installed" });

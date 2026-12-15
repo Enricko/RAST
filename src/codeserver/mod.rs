@@ -235,10 +235,18 @@ pub fn still_allowed(mounted: &[ShareMount], allowed: &[ShareMount]) -> bool {
 /// What the worker answers: `{ok: true, …}` or `{ok: false, code, message}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
-    /// `off` (no worker), `preparing` (the image is being built),
-    /// `invalid`, `unavailable`, `busy`.
+    /// `off` (no worker), `preparing` (the image is being built), `starting`
+    /// (its container runs and does not answer yet), `invalid`,
+    /// `unavailable`, `busy`.
     pub code: String,
     pub message: String,
+}
+
+impl Refused {
+    /// Nothing went wrong: ask again in a while.
+    pub fn later(&self) -> bool {
+        matches!(self.code.as_str(), "preparing" | "starting")
+    }
 }
 
 impl std::fmt::Display for Refused {

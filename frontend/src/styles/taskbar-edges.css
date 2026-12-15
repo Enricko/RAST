@@ -198,6 +198,21 @@
   height: min(640px, calc(100 * var(--vh) - var(--taskbar-h) - 22px - var(--safe-bottom)));
 }
 
+/* On a short screen (a phone on its side) these scroll instead of running off it. */
+.desktop .user-menu,
+.desktop .status-panel,
+.desktop .clock-panel {
+  max-height: calc(100 * var(--vh) - var(--desk-top) - var(--desk-bottom) - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.desktop .user-menu > *,
+.desktop .status-panel > *,
+.desktop .clock-panel > * {
+  flex-shrink: 0;
+}
+
 .desktop .toast-center {
   right: calc(var(--desk-right) + 16px);
   bottom: calc(var(--desk-bottom) + 16px);
@@ -220,11 +235,39 @@
     right: calc(var(--desk-right) + 8px);
     bottom: calc(var(--desk-bottom) + 8px);
   }
+}
 
-  /* Phones: the first five apps along a vertical taskbar too. */
+/* A vertical app strip that does not fit fades at its top and bottom. */
+:root[data-taskbar="left"] .taskbar.is-scrollable .taskbar-apps,
+:root[data-taskbar="right"] .taskbar.is-scrollable .taskbar-apps {
+  scroll-padding: calc(var(--strip-fade) + 4px) 0;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 var(--strip-fade),
+    #000 calc(100% - var(--strip-fade)),
+    transparent
+  );
+}
+
+/* Finger-sized controls along a vertical taskbar (see taskbar.css). */
+@container rast-stage ((max-width: 820px) or ((max-width: 960px) and (max-height: 480px))) {
+  :root[data-taskbar="top"] .taskbar {
+    padding: 0 max(8px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
+  }
+
+  :root[data-taskbar="left"] .taskbar,
+  :root[data-taskbar="right"] .taskbar {
+    gap: 6px;
+    padding: 6px 0 calc(6px + var(--safe-bottom));
+  }
+
   :root[data-taskbar="left"] .taskbar-app,
-  :root[data-taskbar="right"] .taskbar-app {
-    width: 40px;
+  :root[data-taskbar="right"] .taskbar-app,
+  :root[data-taskbar="left"] .user-chip,
+  :root[data-taskbar="right"] .user-chip {
+    width: 44px;
+    height: 44px;
   }
 }
 

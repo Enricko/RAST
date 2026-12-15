@@ -82,3 +82,32 @@ export function dropIndex(centres: ReadonlyArray<number>, pointer: number): numb
   for (const centre of centres) if (pointer > centre) index += 1;
   return index;
 }
+
+/** What the taskbar gives up for its app strip (the classes of taskbar.css). */
+export interface TaskbarDensity {
+  /** The tray drops its secondary text: date, name and role (`is-tight`). */
+  tight: boolean;
+  /** App buttons are icon-only (`is-compact`). */
+  compact: boolean;
+  /** The strip still does not fit and scrolls (`is-scrollable`). */
+  scrollable: boolean;
+}
+
+/**
+ * The least the taskbar has to give up for its app buttons to fit: the tray's
+ * secondary text first, then the app names, then both; past that it scrolls.
+ * `overflows` applies a density and measures the strip.
+ */
+export function fitTaskbar(overflows: (density: TaskbarDensity) => boolean): TaskbarDensity {
+  const steps: ReadonlyArray<readonly [tight: boolean, compact: boolean]> = [
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ];
+  for (const [tight, compact] of steps) {
+    const density = { tight, compact, scrollable: false };
+    if (!overflows(density)) return density;
+  }
+  return { tight: true, compact: true, scrollable: true };
+}

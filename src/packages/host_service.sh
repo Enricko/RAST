@@ -98,6 +98,8 @@ CLIENT=mysql
 DUMP=mysqldump
 DUMP_OPTIONS=(--all-databases --single-transaction --quick --routines --triggers --events --hex-blob)
 SIGN_IN=()
+# This server's own, whatever /root/.my.cnf says about another one.
+LOCAL=(--host=localhost --protocol=socket)
 
 find_programs() {
     if command -v mariadbd >/dev/null 2>&1; then
@@ -109,7 +111,7 @@ find_programs() {
     fi
 }
 
-ask() { "$CLIENT" ${SIGN_IN[@]+"${SIGN_IN[@]}"} --connect-timeout=10 --local-infile=0 -N -B -e "$1" 2>/dev/null; }
+ask() { "$CLIENT" ${SIGN_IN[@]+"${SIGN_IN[@]}"} "${LOCAL[@]}" --connect-timeout=10 --local-infile=0 -N -B -e "$1" 2>/dev/null; }
 
 # How root signs in: by itself (or with /root/.my.cnf), else with the account
 # the distribution keeps for its own scripts.
@@ -165,7 +167,7 @@ back_up() {
         done
     ) &
     local progress=$!
-    if ! (umask 077 && "$DUMP" ${SIGN_IN[@]+"${SIGN_IN[@]}"} "${DUMP_OPTIONS[@]}" 2>"$log" | gzip -1 >"$file.part"); then
+    if ! (umask 077 && "$DUMP" ${SIGN_IN[@]+"${SIGN_IN[@]}"} "${LOCAL[@]}" "${DUMP_OPTIONS[@]}" 2>"$log" | gzip -1 >"$file.part"); then
         kill "$progress" 2>/dev/null
         rm -f "$file.part"
         said=$(last_error "$log")

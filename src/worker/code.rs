@@ -49,6 +49,10 @@ use crate::{
 
 const QUICK: Duration = Duration::from_secs(30);
 const RUN: Duration = Duration::from_secs(60);
+/// A container that runs and does not answer yet is starting for this long:
+/// MySQL's first start makes the data directory, a minute and a half on a
+/// busy disk. What takes longer has gone wrong.
+const STARTING_MINUTES: i64 = 10;
 
 pub(super) struct CodeLauncher {
     program: &'static Program,
@@ -58,6 +62,7 @@ pub(super) struct CodeLauncher {
     run_dir: PathBuf,
     /// RAST's shared folders (`<storage>/shared`).
     shared_dir: PathBuf,
+    data_dir: PathBuf,
     /// One start or stop at a time.
     busy: tokio::sync::Mutex<()>,
 }
@@ -67,12 +72,13 @@ impl CodeLauncher {
         program: &'static Program,
         sandbox: Arc<SandboxLauncher>,
         worker_socket: &Path,
-        shared_dir: PathBuf,
+        (shared_dir, data_dir): (PathBuf, PathBuf),
     ) -> Self {
         Self {
             program,
             sandbox,
             shared_dir,
+            data_dir,
             run_dir: worker_socket.with_file_name(program.id),
             busy: tokio::sync::Mutex::new(()),
         }
@@ -148,6 +154,28 @@ impl CodeLauncher {
                 Some((share, path))
             })
             .collect()
+    }
+
+    /// The folder in which RAST opens the server's own MySQL for this
+    /// account's program: it made one for an administrator's only.
+    fn server_mysql_dir(&self, owner: i64, home: &Home) -> Option<PathBuf> {
+        if !self.program.server_mysql {
+            return None;
+        }
+        let dir = crate::server_mysql::phpmyadmin::folder(&self.data_dir, owner);
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(dir = %dir.display(), %error, "phpMyAdmin starts without a way to the server's MySQL");
+                }
+                return None;
+            }
+        };
+        (meta.file_type().is_dir()
+            && (meta.uid(), meta.gid()) == (home.uid, home.gid)
+            && !dir.to_string_lossy().contains(','))
+        .then_some(dir)
     }
 
     /// passwd and group files, and the socket folder the account's
@@ -358,6 +386,7 @@ impl CodeLauncher {
                 .await;
             let dir = self.prepare_dir(owner, &home, &shares)?;
             let _ = std::fs::remove_file(&socket);
+            let server_mysql = self.server_mysql_dir(owner, &home);
             let run = run_args(RunSpec {
                 program: self.program,
                 kvm_group,
@@ -373,6 +402,7 @@ impl CodeLauncher {
                 network,
                 limits,
                 shares: &shares,
+                server_mysql: server_mysql.as_deref(),
                 image: &self.sandbox.image,
             });
             let output = self.sandbox.docker(run, RUN).await.map_err(|e| {
@@ -390,16 +420,7 @@ impl CodeLauncher {
         let waited = tokio::time::Instant::now();
         while !socket.exists() {
             if waited.elapsed() >= self.program.ready {
-                let logs = self
-                    .sandbox
-                    .docker(args(&["logs", "--tail", "5", &container]), QUICK)
-                    .await
-                    .map(|out| stderr_summary(&out))
-                    .unwrap_or_default();
-                return Err(Refusal::new(
-                    "unavailable",
-                    format!("{label} did not start: {logs}"),
-                ));
+                return Err(self.not_ready(&container).await);
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -418,6 +439,38 @@ impl CodeLauncher {
             "shares": shown(&wanted_shares),
             "restartForShares": false,
         }))
+    }
+
+    /// Why a container does not answer after [`Program::ready`]: it is still
+    /// starting, which goes on, or it ended.
+    async fn not_ready(&self, container: &str) -> Refusal {
+        let label = self.program.name;
+        let state = self
+            .sandbox
+            .docker(
+                args(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}} {{.State.StartedAt}}",
+                    container,
+                ]),
+                QUICK,
+            )
+            .await;
+        if state.is_ok_and(|out| out.success && still_starting(&out.stdout)) {
+            return Refusal::new(
+                "starting",
+                format!("{label} is still starting. The first time it can take a few minutes."),
+            );
+        }
+        let logs = self
+            .sandbox
+            .docker(args(&["logs", "--tail", "5", container]), QUICK)
+            .await
+            .map(|out| stderr_summary(&out))
+            .unwrap_or_default();
+        Refusal::new("unavailable", format!("{label} did not start: {logs}"))
     }
 
     /// [`SandboxLauncher::resize`] for this program's container.
@@ -599,7 +652,18 @@ struct RunSpec<'a> {
     limits: Limits,
     /// Shared folders and where they are on the server.
     shares: &'a [(ShareMount, PathBuf)],
+    /// [`CodeLauncher::server_mysql_dir`].
+    server_mysql: Option<&'a Path>,
     image: &'a str,
+}
+
+/// `true 2026-12-14T18:06:51.68648012Z`: it runs, since not long ago.
+fn still_starting(state: &str) -> bool {
+    let Some(("true", since)) = state.trim().split_once(' ') else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(since)
+        .is_ok_and(|since| (chrono::Utc::now() - since.to_utc()).num_minutes() < STARTING_MINUTES)
 }
 
 /// `docker run …` for a workspace: the Terminal sandbox's confinement, the
@@ -707,6 +771,10 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
             false,
         ),
     ];
+    if let Some(dir) = spec.server_mysql {
+        let target = Path::new(crate::server_mysql::phpmyadmin::MOUNT);
+        mounts.push(mount(dir, target, true));
+    }
     if program.shares {
         run.push("--label".into());
         run.push(
@@ -799,7 +867,7 @@ pub(super) fn start(
         program,
         sandbox,
         &options.socket_path,
-        cfg.shared_dir(),
+        (cfg.shared_dir(), cfg.data_dir.clone()),
     ));
     // SAFETY: geteuid never fails.
     let allowed_uid = options
@@ -869,7 +937,7 @@ async fn handle(launcher: Arc<CodeLauncher>, stream: UnixStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codeserver::{CODE, PHONE};
+    use crate::codeserver::{CODE, MYSQL, PHONE, PHPMYADMIN};
 
     fn launcher(dir: &Path) -> CodeLauncher {
         let cfg = crate::storage::tests::test_config(dir);
@@ -878,7 +946,8 @@ mod tests {
         options.socket_path = dir.join("run/worker.sock");
         let options = Arc::new(options);
         let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
-        CodeLauncher::new(&CODE, sandbox, &options.socket_path, cfg.shared_dir())
+        let dirs = (cfg.shared_dir(), cfg.data_dir.clone());
+        CodeLauncher::new(&CODE, sandbox, &options.socket_path, dirs)
     }
 
     #[test]
@@ -944,6 +1013,7 @@ mod tests {
                 network,
                 limits,
                 shares: &[],
+                server_mysql: None,
                 image: "rast-shell:123",
             })
             .into_iter()
@@ -1023,29 +1093,55 @@ mod tests {
         ));
     }
 
+    /// With a script in place of `docker`.
+    fn with_docker(dir: &Path, program: &'static Program, script: &str) -> CodeLauncher {
+        let docker = dir.join("docker");
+        std::fs::write(&docker, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = crate::storage::tests::test_config(dir);
+        let mut options = WorkerOptions::from_config(&cfg);
+        options.socket_path = dir.join("run/worker.sock");
+        options.docker_bin = docker;
+        let options = Arc::new(options);
+        let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
+        let dirs = (cfg.shared_dir(), cfg.data_dir.clone());
+        CodeLauncher::new(program, sandbox, &options.socket_path, dirs)
+    }
+
+    #[tokio::test]
+    async fn what_does_not_answer_yet_is_starting_unless_it_ended() {
+        let minutes_ago = |minutes: i64| {
+            (chrono::Utc::now() - chrono::TimeDelta::minutes(minutes))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        for (state, code) in [
+            (format!("true {}", minutes_ago(2)), "starting"),
+            (format!("true {}", minutes_ago(12)), "unavailable"),
+            (format!("false {}", minutes_ago(2)), "unavailable"),
+            (String::new(), "unavailable"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                "if [ \"$1\" = container ]; then echo '{state}'; else echo 'the disk is full' >&2; fi"
+            );
+            let mysql = with_docker(dir.path(), &MYSQL, &script);
+            let refusal = mysql.not_ready("rast-mysql-7").await;
+            assert_eq!(refusal.code, code, "{state}");
+            let says = refusal.message.contains("the disk is full");
+            assert_eq!(says, code == "unavailable", "{}", refusal.message);
+        }
+    }
+
     /// A container with 4 GB and 2 cores, as Docker says it, and what
     /// `docker update` was asked for.
     async fn resized(state: &str, memory_mb: Option<u64>, cpus: Option<u32>) -> (Value, String) {
         let dir = tempfile::tempdir().unwrap();
-        let docker = dir.path().join("docker");
         let log = dir.path().join("log");
-        std::fs::write(
-            &docker,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = container ]; then echo '{state}'; \
-                 else echo \"$*\" >> '{}'; fi\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = crate::storage::tests::test_config(dir.path());
-        let mut options = WorkerOptions::from_config(&cfg);
-        options.socket_path = dir.path().join("run/worker.sock");
-        options.docker_bin = docker;
-        let options = Arc::new(options);
-        let sandbox = Arc::new(SandboxLauncher::new(&cfg, options.clone()));
-        let code = CodeLauncher::new(&CODE, sandbox, &options.socket_path, cfg.shared_dir());
+        let script = format!(
+            "if [ \"$1\" = container ]; then echo '{state}'; else echo \"$*\" >> '{}'; fi",
+            log.display()
+        );
+        let code = with_docker(dir.path(), &CODE, &script);
         let answer = code
             .resize(
                 "rast-code-7",
@@ -1197,6 +1293,7 @@ mod tests {
                 cpus: Some(2),
             },
             shares: &shares,
+            server_mysql: None,
             image: "rast-shell:123",
         })
         .into_iter()
@@ -1296,6 +1393,7 @@ mod tests {
                 cpus: Some(6),
             },
             shares: &[],
+            server_mysql: None,
             image: "rast-shell:123",
         })
         .into_iter()
@@ -1331,6 +1429,58 @@ mod tests {
                 "/run/rast-android/phone.sock"
             ]
         );
+    }
+
+    #[test]
+    fn only_phpmyadmin_sees_the_way_to_the_servers_mysql() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut code = launcher(dir.path());
+        let made = crate::server_mysql::phpmyadmin::folder(&code.data_dir, 7);
+        std::fs::create_dir_all(&made).unwrap();
+        let meta = std::fs::metadata(&made).unwrap();
+        let home = Home {
+            name: "alice".into(),
+            path: dir.path().join("homes/alice"),
+            uid: meta.uid(),
+            gid: meta.gid(),
+        };
+        assert_eq!(code.server_mysql_dir(7, &home), None);
+        code.program = &PHPMYADMIN;
+        assert_eq!(code.server_mysql_dir(7, &home), Some(made.clone()));
+        // RAST made none: no administrator's.
+        assert_eq!(code.server_mysql_dir(8, &home), None);
+        // Someone else's folder, or a link in its place.
+        let other = Home {
+            uid: meta.uid() + 1,
+            name: home.name.clone(),
+            path: home.path.clone(),
+            gid: home.gid,
+        };
+        assert_eq!(code.server_mysql_dir(7, &other), None);
+        std::os::unix::fs::symlink(&made, made.with_file_name("9")).unwrap();
+        assert_eq!(code.server_mysql_dir(9, &home), None);
+
+        let run = run_args(RunSpec {
+            program: &PHPMYADMIN,
+            kvm_group: None,
+            container: "rast-phpmyadmin-7",
+            owner: 7,
+            version: "5.2.3.1",
+            home: &home,
+            dir: Path::new("/run/rast/phpmyadmin/7"),
+            package: Path::new("/data/packages/runtimes/phpmyadmin/5.2.3.1"),
+            runtimes: None,
+            network: true,
+            limits: Limits::NONE,
+            shares: &[],
+            server_mysql: Some(&made),
+            image: "rast-shell:123",
+        });
+        let wanted = format!(
+            "type=bind,source={},target=/run/mysqld,readonly",
+            made.display()
+        );
+        assert!(run.iter().any(|a| a.to_string_lossy() == wanted), "{run:?}");
     }
 
     #[test]

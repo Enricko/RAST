@@ -21,7 +21,9 @@
 //! `/api/android/phone/…` is the account's Android phone
 //! ([`super::PHONE`]), and `/phpmyadmin/…` the account's phpMyAdmin
 //! ([`super::PHPMYADMIN`]), passed through the same way; phpMyAdmin keeps the
-//! prefix (its links and cookies name `/phpmyadmin/`).
+//! prefix (its links and cookies name `/phpmyadmin/`). To an administrator's,
+//! opened on the server's own MySQL, RAST adds the way in
+//! ([`crate::server_mysql::phpmyadmin`]).
 
 use std::{os::unix::fs::MetadataExt, sync::Arc};
 
@@ -112,6 +114,16 @@ pub fn request_allowed(method: &Method, headers: &HeaderMap, cfg: &crate::config
     same_origin(headers, cfg)
 }
 
+/// Whether a page elsewhere had the browser ask for this: a link, picture or
+/// frame on another site, or at another name under RAST's own domain, such as
+/// a web app's. RAST's session goes along with some of these requests; the
+/// browser says where they come from, and pages cannot change that.
+fn asked_from_elsewhere(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|from| from != "same-origin" && from != "none")
+}
+
 /// `/code` → `/code/` (code-server's pages use relative addresses).
 pub async fn redirect(uri: Uri) -> Response {
     let target = match uri.query() {
@@ -131,12 +143,21 @@ pub async fn redirect_phpmyadmin(uri: Uri) -> Response {
     Redirect::permanent(&target).into_response()
 }
 
-/// `/phpmyadmin/{*rest}`, any method.
+/// `/phpmyadmin/{*rest}`, any method. It is signed in to accounts that may do
+/// everything in their MySQL, so other pages open none of its own, not even
+/// to read.
 pub async fn serve_phpmyadmin(
     State(state): State<AppState>,
     user: AuthUser,
     request: Request,
 ) -> Response {
+    if asked_from_elsewhere(request.headers()) {
+        return page(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request rejected",
+            "Open phpMyAdmin from the RAST desktop.",
+        );
+    }
     let phpmyadmin = state.phpmyadmin.clone();
     serve_from(state, phpmyadmin, user, request).await
 }
@@ -193,7 +214,11 @@ async fn serve_from(
     let result = if is_websocket(request.headers()) {
         websocket(&state, &workspaces, &user, stream, request).await
     } else {
-        http(program, stream, request).await
+        let way_in = match program.id == PHPMYADMIN.id {
+            true => state.doors.header(&user),
+            false => None,
+        };
+        http(program, stream, request, way_in).await
     };
     result.unwrap_or_else(|message| {
         tracing::debug!(user = user.id, %message, name, "a workspace did not answer");
@@ -299,7 +324,13 @@ fn to_browser(from: &HeaderMap) -> HeaderMap {
     to
 }
 
-async fn http(program: &Program, stream: UnixStream, request: Request) -> Result<Response, String> {
+/// `way_in`: phpMyAdmin's, to the server's own MySQL.
+async fn http(
+    program: &Program,
+    stream: UnixStream,
+    request: Request,
+    way_in: Option<HeaderValue>,
+) -> Result<Response, String> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| e.to_string())?;
@@ -313,6 +344,10 @@ async fn http(program: &Program, stream: UnixStream, request: Request) -> Result
         .body(body)
         .map_err(|e| e.to_string())?;
     *outgoing.headers_mut() = to_code(&parts.headers);
+    if let Some(way_in) = way_in {
+        let name = HeaderName::from_static(crate::server_mysql::phpmyadmin::HEADER);
+        outgoing.headers_mut().insert(name, way_in);
+    }
     if !outgoing.headers().contains_key(header::HOST) {
         outgoing
             .headers_mut()

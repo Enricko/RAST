@@ -377,6 +377,11 @@ listener, `apps_bind` (`127.0.0.1:8722`), which knows the apps' domains and
 nothing else: RAST's desktop and API are not behind it. Let your tunnel or
 proxy hand it every name that has no rule, once, and keep the Host header.
 
+Web Apps → **Domains** shows whether that is so. RAST finds a `cloudflared`
+that runs on this server by itself: its status page on loopback (port 20241 to
+20245, unless `--metrics` puts it elsewhere) says the tunnel's ID and rules.
+RAST only reads that page, never the tunnel's token or files.
+
 `cloudflared`: the last rule of `ingress` (names with a rule stay as they
 are), then `sudo systemctl restart cloudflared`:
 
@@ -406,16 +411,18 @@ With nginx, use a `default_server` that proxies to `http://127.0.0.1:8722`
 with `proxy_set_header Host $host` and `X-Forwarded-Proto $scheme`, and get
 the certificates with certbot.
 
-A **base domain** (Web Apps → Domains → Connection of this server, such as
-`apps.example.com`) gives every app `<name>.apps.example.com` and
-`<name>--staging.apps.example.com`. It needs one DNS record at the domain's
-provider, `*.apps` as an A record to the server's public IP address (or a
-CNAME to a name that leads to it), and nothing more in Caddy: the `ask`
-above answers for those names too, so Caddy gets each certificate when the
-name is first opened. With a Cloudflare Tunnel, add a public hostname
-`*.apps.example.com` to the tunnel instead; Cloudflare's free certificate
-does not cover two levels below the domain, so pick the base domain with
-that in mind (`example.com` itself as the base works).
+**A name for every app** (Web Apps → Domains, such as `example.com`) gives
+every app `<name>.example.com` and `<name>--staging.example.com`. It needs one
+DNS record at the domain's provider, `*`:
+
+- With a Cloudflare Tunnel, a CNAME to `<tunnel ID>.cfargotunnel.com` with its
+  proxy on. With an API token RAST adds it itself. Names that have a record of
+  their own keep it. Cloudflare's free certificate covers one level below the
+  domain, so use `example.com` itself rather than `apps.example.com`.
+- Otherwise an A record to the server's public IP address, or a CNAME to a
+  name that leads to it, and nothing more in Caddy: the `ask` above answers for
+  those names too, so Caddy gets each certificate when the name is first
+  opened.
 
 ### Other proxies
 

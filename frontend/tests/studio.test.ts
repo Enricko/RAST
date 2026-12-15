@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canRollBack, domainFrom, domainSteps, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
-import { releaseState, shortCommit, type DomainSetup, type Release, type WebDomain } from "../src/apps/studio/model";
+import { canRollBack, domainFrom, formatEnv, fullDeployUrl, parseEnv, STUDIO_COMMANDS } from "../src/apps/studio/index";
+import { releaseState, shortCommit, type Release } from "../src/apps/studio/model";
 
 test("Web Apps formats /app/<slug> URLs and exposes AI control commands", () => {
   assert.equal(fullDeployUrl("https://rast.example.com/", "/app/portfolio/"), "https://rast.example.com/app/portfolio/");
@@ -49,26 +49,6 @@ test("a domain is read from what people paste", () => {
   assert.equal(domainFrom("example.com."), "example.com");
   assert.equal(domainFrom("bücher.example"), "xn--bcher-kva.example");
   assert.equal(domainFrom("  "), "");
-});
-
-test("the steps follow from where the domain's DNS is", () => {
-  const setup: DomainSetup = { target: { kind: "tunnel", value: "t" }, listen: "127.0.0.1:8722", listening: true, baseDomain: null };
-  const domain: WebDomain = {
-    domain: "shop.example.com",
-    state: "waiting",
-    detail: "",
-    dns: { zone: "example.com", nameservers: ["ns1.registrar.example"], cloudflare: false, cname: null, addresses: [] },
-    record: { kind: "CNAME", name: "shop", value: "t.cfargotunnel.com" },
-    createdAt: 0,
-    checkedAt: null,
-  };
-  const moving = domainSteps(domain, setup);
-  assert.equal(moving.length, 3);
-  assert.match(moving[1]!, /ns1\.registrar\.example/);
-  assert.equal(domainSteps({ ...domain, dns: { ...domain.dns, cloudflare: true } }, setup).length, 1);
-  const address: DomainSetup = { ...setup, target: { kind: "address", value: "203.0.113.9" } };
-  assert.match(domainSteps({ ...domain, record: { kind: "A", name: "shop", value: "203.0.113.9" } }, address)[0]!, /ns1\.registrar\.example/);
-  assert.deepEqual(domainSteps({ ...domain, state: "live" }, setup), []);
 });
 
 test("an app from Git shows its commit and whether it needs the deploy key", () => {

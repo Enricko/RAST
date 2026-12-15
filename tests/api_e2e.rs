@@ -46,6 +46,8 @@ impl TestServer {
         )
         .expect("config");
         let state = AppState::new(cfg).await.expect("state");
+        // Not the Cloudflare Tunnel of the machine the tests run on.
+        state.studio.tunnel.only(&[]);
         let app = api::router(state.clone());
         Self {
             _dir: dir,
@@ -1626,6 +1628,162 @@ async fn effective_access_precedence_and_legacy_fallback() {
         .find(|entry| entry["appId"] == "applications")
         .unwrap();
     assert_eq!(applications["allowed"], false);
+}
+
+/// A database at `<dir>/rast.db` with the migrations up to `last` only.
+async fn database_at_schema(dir: &std::path::Path, last: u32) -> sqlx::SqlitePool {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.join("rast.db"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.expect("db");
+    let old_dir = dir.join("old-migrations");
+    std::fs::create_dir_all(&old_dir).expect("old migrations dir");
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name[..4].parse::<u32>().unwrap() <= last {
+            std::fs::copy(&path, old_dir.join(&name)).unwrap();
+        }
+    }
+    sqlx::migrate::Migrator::new(old_dir)
+        .await
+        .expect("load old migrator")
+        .run(&pool)
+        .await
+        .expect("run old migrations");
+    pool
+}
+
+/// 0051: an app that has a database keeps it, its MySQL user and the password
+/// RAST holds, and its deployments know it; one that had none gets none.
+#[tokio::test]
+async fn migration_0051_keeps_the_databases_web_apps_have() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pool = database_at_schema(dir.path(), 50).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash, role, active,
+             quota_bytes, must_change_password, created_at, updated_at)
+         VALUES (1, 'owner', 'owner', 'x', 'admin', 1, 0, 0, 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("user");
+    let shop = "0AB2c3d4-9a44-4c55-8f0e-0a1b2c3d4e5f";
+    for (id, slug, mysql, database, password) in [
+        (shop, "shop", 1, "web_shop", "sealed"),
+        // Switched off again: the database stays its own, for later.
+        ("b", "blog", 0, "web_blog", "sealed-b"),
+        // Switched on, not deployed since.
+        ("c", "new", 1, "", ""),
+        ("d", "plain", 0, "", ""),
+    ] {
+        sqlx::query(
+            "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mysql,
+                 mysql_database, mysql_password, created_at, updated_at)
+             VALUES (?, 1, ?, ?, '/x', ?, ?, ?, 1, 2)",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(slug)
+        .bind(mysql)
+        .bind(database)
+        .bind(password)
+        .execute(&pool)
+        .await
+        .expect("app");
+    }
+    for (id, number, mode) in [
+        (shop, 1, "static"),
+        (shop, 2, "server"),
+        ("b", 1, "server"),
+        ("c", 1, "server"),
+        ("d", 1, "server"),
+    ] {
+        sqlx::query(
+            "INSERT INTO web_app_releases (project_id, number, state, mode, created_by, created_at)
+             VALUES (?, ?, 'ready', ?, 'owner', 1)",
+        )
+        .bind(id)
+        .bind(number)
+        .bind(mode)
+        .execute(&pool)
+        .await
+        .expect("release");
+    }
+
+    rast::db::MIGRATOR.run(&pool).await.expect("upgrade");
+    let kept: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT project_id, server, name, user_name, password FROM web_app_databases ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let row = |id: &str, name: &str, user: &str, password: &str| {
+        let text = |one: &str| one.to_string();
+        (
+            text(id),
+            text("account"),
+            text(name),
+            text(user),
+            text(password),
+        )
+    };
+    assert_eq!(
+        kept,
+        [
+            row("b", "web_blog", "web_b", "sealed-b"),
+            row(shop, "web_shop", "web_0ab2c3d49a44", "sealed"),
+        ]
+    );
+    let releases: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT r.project_id, r.number, d.name FROM web_app_releases r
+         LEFT JOIN web_app_databases d ON d.id = r.database_id ORDER BY 1, 2",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let release =
+        |id: &str, number, name: Option<&str>| (id.to_string(), number, name.map(str::to_string));
+    assert_eq!(
+        releases,
+        [
+            release(shop, 1, None),
+            release(shop, 2, Some("web_shop")),
+            release("b", 1, None),
+            release("c", 1, None),
+            release("d", 1, None),
+        ]
+    );
+    let servers: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT mysql_server FROM sandbox_projects")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(servers, [("account".to_string(),)]);
+
+    // An app's databases go with it; a release outlives a database row.
+    sqlx::query("DELETE FROM web_app_databases WHERE name = 'web_shop'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let left: Option<i64> = sqlx::query_scalar(
+        "SELECT database_id FROM web_app_releases WHERE project_id = ? AND number = 2",
+    )
+    .bind(shop)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, None);
+    sqlx::query("DELETE FROM sandbox_projects")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM web_app_databases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 /// 0021: sign-ins to one plan (same kind, address and owner) become
@@ -3271,6 +3429,119 @@ async fn event_streams_end_when_the_server_shuts_down() {
         started.elapsed() < std::time::Duration::from_secs(2),
         "stream must end promptly on shutdown"
     );
+}
+
+/// The rule editors list every application, and a rule whose app was
+/// uninstalled never blocks saving the group or account that has it.
+#[tokio::test]
+async fn app_rule_catalogue_is_complete_and_rules_of_removed_apps_still_save() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+
+    let (status, _, _) = server
+        .request("GET", "/api/access/apps", None, alice.headers())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "administrators only");
+
+    let catalogue = || async {
+        let (status, _, body) = server
+            .request("GET", "/api/access/apps", None, admin.headers())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["items"].as_array().expect("items").clone()
+    };
+    let items = catalogue().await;
+    let find = |items: &[Value], id: &str| {
+        items
+            .iter()
+            .find(|item| item["appId"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is missing"))
+    };
+    for id in rast::access::app_ids() {
+        let item = find(&items, &id);
+        assert!(!item["label"].as_str().unwrap().is_empty(), "{id}");
+        assert!(!item["description"].as_str().unwrap().is_empty(), "{id}");
+    }
+    assert_eq!(find(&items, "controlpanel")["alwaysAllowed"], true);
+    assert_eq!(find(&items, "studio")["adminOnly"], true);
+    assert_eq!(find(&items, "mail")["defaultAllowed"], true);
+    assert_eq!(find(&items, "applications")["allowReadOnly"], true);
+    assert_eq!(find(&items, "terminal")["allowReadOnly"], false);
+    // RAST AI comes from App Center and starts uninstalled.
+    assert_eq!(find(&items, "agent")["appCenter"], true);
+    assert_eq!(find(&items, "agent")["installed"], false);
+
+    let (status, _, group) = server
+        .request(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "Writers", "appRules": [{"appId": "backup", "rule": "none"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{group}");
+    let group_id = group["id"].as_i64().unwrap();
+
+    // The rules an uninstalled App Center app leaves behind.
+    sqlx::query(
+        "INSERT INTO group_app_rules (group_id, app_id, rule) VALUES (?, 'gone-app', 'none')",
+    )
+    .bind(group_id)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO user_app_rules (user_id, app_id, rule, updated_at) VALUES (?, 'gone-app', 'allow', 1)")
+        .bind(alice.user_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let gone = find(&catalogue().await, "gone-app");
+    assert_eq!(gone["installed"], false);
+    assert_eq!(gone["label"], "gone-app");
+
+    // An editor sends every rule back.
+    let put_group = |rules: Value| {
+        let admin = &admin;
+        let server = &server;
+        async move {
+            server
+                .request(
+                    "PUT",
+                    &format!("/api/groups/{group_id}"),
+                    Some(json!({"name": "Writers", "appRules": rules})),
+                    admin.headers_with_csrf(),
+                )
+                .await
+        }
+    };
+    let (status, _, saved) = put_group(json!([
+        {"appId": "backup", "rule": "none"},
+        {"appId": "gone-app", "rule": "none"}
+    ]))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["appRules"].as_array().unwrap().len(), 2, "{saved}");
+    let (status, _, saved) = server
+        .request(
+            "PUT",
+            &format!("/api/users/{}/access-rules", alice.user_id),
+            Some(json!({"appRules": [{"appId": "gone-app", "rule": "allow"}]})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    // Cleared, it is gone; a new rule for an app nobody knows is refused.
+    let (status, _, saved) = put_group(json!([{"appId": "backup", "rule": "none"}])).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, _, refused) = put_group(json!([{"appId": "gone-app", "rule": "allow"}])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
 }
 
 #[tokio::test]
@@ -5767,6 +6038,50 @@ async fn studio_projects_are_announced_to_their_owner() {
 }
 
 #[tokio::test]
+async fn a_web_apps_terminal_is_for_administrators() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/site"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Site", "folder": "/site", "mode": "static"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().expect("project id");
+    let path = format!("/api/studio/projects/{id}/terminal");
+
+    let (status, _, _) = server.request("GET", &path, None, alice.headers()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a user");
+    let (status, _, _) = server.request("GET", &path, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "signed out");
+    // An administrator gets as far as the WebSocket handshake, which this
+    // plain request does not make. (Cross-site WebSockets:
+    // `api::terminal::same_origin`, unit tested.)
+    let (status, _, _) = server.request("GET", &path, None, admin.headers()).await;
+    assert!(
+        status.is_client_error() && status != StatusCode::FORBIDDEN,
+        "{status}"
+    );
+}
+
+#[tokio::test]
 async fn a_web_apps_checks_are_kept_and_a_failed_stage_is_told() {
     let server = TestServer::start().await;
     server
@@ -6016,12 +6331,18 @@ async fn a_web_apps_mysql_database_needs_mysql_and_a_server() {
     let id = body["project"]["id"].as_str().unwrap().to_string();
     let base = format!("/api/studio/projects/{id}");
     assert_eq!(body["project"]["mysql"], false);
-    assert!(body["project"]["mysqlUser"].is_null());
+    assert!(body["project"]["nextDatabase"].is_null());
     let (status, body) = call("PATCH", base.clone(), Some(json!({"mysql": true}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["project"]["mysql"], true);
-    let user = body["project"]["mysqlUser"].as_str().unwrap_or_default();
-    assert!(user.starts_with("web_") && user.len() <= 32, "{body}");
+    // On the owner's own server unless they choose the whole server's, and
+    // named after the app.
+    assert_eq!(
+        body["project"]["nextDatabase"],
+        json!({"server": "account", "name": "web_stored"}),
+        "{body}"
+    );
+    assert!(body["project"]["database"].is_null(), "{body}");
     assert_eq!(body["project"]["mysqlDatabase"], "", "{body}");
 
     // Pages have nothing to use it with.
@@ -6052,6 +6373,7 @@ async fn a_web_apps_mysql_database_needs_mysql_and_a_server() {
     let (status, body) = call("PATCH", base.clone(), Some(json!({"mysql": false}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["project"]["mysql"], false);
+    assert!(body["project"]["nextDatabase"].is_null(), "{body}");
 }
 
 #[tokio::test]
@@ -8834,6 +9156,204 @@ async fn a_web_app_answers_at_its_own_domain() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A page that answers as `cloudflared`'s status page does.
+async fn tunnel_page(diag: &'static str, config: &'static str) -> u16 {
+    use axum::routing::get;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new()
+        .route("/diag/tunnel", get(move || async move { diag }))
+        .route("/quicktunnel", get(|| async { r#"{"hostname":""}"# }))
+        .route("/config", get(move || async move { config }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
+#[tokio::test]
+async fn a_web_apps_domains_lead_to_the_tunnel_rast_finds() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>shop</p>").unwrap();
+    let call = |method: &'static str, path: String, body: Option<Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let setup = || "/api/studio/domains".to_string();
+    let (_, body) = call("GET", setup(), None).await;
+    assert!(
+        body["target"].is_null() && body["tunnel"].is_null(),
+        "{body}"
+    );
+
+    const ID: &str = "1b2c3d4e-0000-4000-8000-123456789abc";
+    let port = tunnel_page(
+        r#"{"tunnelID":"1b2c3d4e-0000-4000-8000-123456789abc","connections":[{"isConnected":true}]}"#,
+        r#"{"version":-1,"config":{"ingress":[
+            {"hostname":"drive.example.invalid","path":null,"service":"http://127.0.0.1:8090"},
+            {"hostname":"","path":null,"service":"http_status:404"}]}}"#,
+    )
+    .await;
+    server.state.studio.tunnel.only(&[port]);
+    let (_, body) = call("GET", setup(), None).await;
+    let tunnel = json!({"kind": "tunnel", "value": ID});
+    assert_eq!(body["target"], tunnel, "{body}");
+    assert_eq!(body["chosen"], false);
+    assert_eq!(
+        body["tunnel"],
+        json!({"id": ID, "connected": true, "others": "http_status:404", "passes": false, "dashboard": false})
+    );
+
+    // Nobody had to say it: a domain's record leads there.
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Shop", "folder": "/site"})),
+    )
+    .await;
+    let base = format!(
+        "/api/studio/projects/{}",
+        body["project"]["id"].as_str().unwrap()
+    );
+    let (status, body) = call(
+        "POST",
+        format!("{base}/domains"),
+        Some(json!({"domain": "drive.example.invalid", "record": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No token, so no record was made.
+    assert!(body["record"].is_null(), "{body}");
+    let domain = &body["project"]["domains"][0];
+    assert_eq!(domain["record"]["kind"], "CNAME");
+    assert_eq!(domain["record"]["value"], format!("{ID}.cfargotunnel.com"));
+
+    // Another way in is chosen, and given back to what RAST finds.
+    let address = json!({"kind": "address", "value": "203.0.113.9"});
+    let (_, body) = call("PUT", setup(), Some(address.clone())).await;
+    assert_eq!(body["target"], address, "{body}");
+    assert_eq!(body["chosen"], true);
+    let (status, _) = call("PUT", setup(), Some(json!({"kind": "carrier pigeon"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call("PUT", setup(), Some(json!({"kind": "found"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["target"], &body["chosen"]),
+        (&tunnel, &json!(false)),
+        "{body}"
+    );
+    // Its client is away for a while: the way in stays known.
+    server.state.studio.tunnel.only(&[]);
+    let (_, body) = call("GET", setup(), None).await;
+    assert!(body["tunnel"].is_null(), "{body}");
+    assert_eq!(body["target"], tunnel, "{body}");
+
+    let (status, body) = call("GET", format!("{}/names", setup()), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["zones"].is_array() && body["names"] == json!([]),
+        "{body}"
+    );
+    let (status, _) = call("GET", format!("{}/names?project=nobodys", setup()), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_web_app_shows_the_env_files_of_its_folder() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let site = server.state.storage.homes_root.join("admin/shop");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>shop</p>").unwrap();
+    std::fs::write(site.join(".env"), "APP_ENV=local\nAPP_DEBUG=true\n").unwrap();
+    std::fs::write(site.join(".env.example"), "APP_ENV=\nMAIL_HOST=\n").unwrap();
+    let call = |method: &'static str, path: String, body: Option<Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+            body
+        }
+    };
+
+    // Before it is an app too.
+    let body = call("GET", "/api/studio/folder?folder=/shop".into(), None).await;
+    assert_eq!(body["env"][0]["name"], ".env", "{body}");
+    assert_eq!(body["env"][0]["text"], "APP_ENV=local\nAPP_DEBUG=true\n");
+    assert_eq!(body["env"][1]["name"], ".env.example");
+
+    let body = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Shop", "folder": "/shop"})),
+    )
+    .await;
+    let base = format!(
+        "/api/studio/projects/{}",
+        body["project"]["id"].as_str().unwrap()
+    );
+    let env = || call("GET", format!("{base}/env"), None);
+    let body = env().await;
+    assert_eq!(body["env"], json!({}));
+    assert_eq!(body["files"]["from"], "folder", "{body}");
+    assert_eq!(body["files"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(body["files"]["newer"], false);
+    let body = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["live"]["number"], 1, "{body}");
+    assert_eq!(body["project"]["pending"], false, "{body}");
+    assert_eq!(env().await["files"]["newer"], false);
+    // It is the app's, not its visitors'.
+    let (status, _, _) = server
+        .request("GET", "/app/shop/.env", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Changed in the folder: the live one has the older copy until a deploy.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    std::fs::write(site.join(".env"), "APP_ENV=production\n").unwrap();
+    let body = env().await;
+    assert_eq!(body["files"]["newer"], true, "{body}");
+    assert_eq!(body["files"]["items"][0]["text"], "APP_ENV=production\n");
+    call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(env().await["files"]["newer"], false);
+
+    // Saved here: not live before the next deployment, and said so.
+    let body = call(
+        "PUT",
+        format!("{base}/env"),
+        Some(json!({"env": {"APP_DEBUG": "false"}})),
+    )
+    .await;
+    assert_eq!(body["project"]["pending"], true, "{body}");
+    let body = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["pending"], false, "{body}");
+    let body = call("PATCH", base.clone(), Some(json!({"publicDir": "www"}))).await;
+    assert_eq!(body["project"]["pending"], true, "{body}");
+    let body = call("PATCH", base.clone(), Some(json!({"publicDir": ""}))).await;
+    assert_eq!(body["project"]["pending"], false, "{body}");
+
+    // The folder is gone: the app's own variables are still there.
+    std::fs::rename(&site, site.with_file_name("elsewhere")).unwrap();
+    let body = env().await;
+    assert_eq!(body["env"]["APP_DEBUG"], "false");
+    assert_eq!(body["files"]["items"], json!([]));
+    assert!(body["files"]["problem"].is_string(), "{body}");
+}
+
 #[tokio::test]
 async fn a_web_app_waits_for_promote_at_its_staging_address() {
     let server = TestServer::start().await;
@@ -8922,16 +9442,44 @@ async fn a_web_app_waits_for_promote_at_its_staging_address() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["baseDomain"], "apps.example.invalid");
+    assert_eq!(body["base"]["state"], "waiting", "{body}");
+    // Its name is known; it is no address of the app before it leads here.
     let (_, body) = call("GET", base.clone(), None).await;
     assert_eq!(
-        body["project"]["baseUrl"],
-        "https://shop.apps.example.invalid/"
+        body["project"]["base"],
+        json!({"domain": "shop.apps.example.invalid", "state": "waiting", "taken": null})
     );
+    assert!(body["project"]["baseUrl"].is_null(), "{body}");
     assert_eq!(
         body["project"]["stagingUrl"],
-        "https://shop--staging.apps.example.invalid/"
+        format!("/api/studio/projects/{id}/staging/")
     );
     let ask = |name: &str| format!("/.well-known/rast-web-app-domain?domain={name}");
+    // The name a check asks for is answered, for that check only.
+    let check = "rast-check.apps.example.invalid".to_string();
+    let probe = || "/.well-known/rast-web-app".to_string();
+    let (status, answer) = visit(check.clone(), probe()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, server.state.studio.probe_answer);
+    assert_eq!(
+        visit(check.clone(), "/".into()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        visit("127.0.0.1:8722".into(), ask(&check)).await.0,
+        StatusCode::OK
+    );
+    for other in [
+        "other.apps.example.invalid",
+        "rast-check.example.invalid",
+        "a.rast-check.apps.example.invalid",
+    ] {
+        assert_eq!(
+            visit(other.into(), probe()).await.0,
+            StatusCode::NOT_FOUND,
+            "{other}"
+        );
+    }
     let at = || "127.0.0.1:8722".to_string();
     let staging = "shop--staging.apps.example.invalid".to_string();
     let live = "shop.apps.example.invalid".to_string();

@@ -6,21 +6,27 @@
 //! * [`deploy`]: releases, the switch to a new one, rollback, start and stop;
 //! * [`containers`]: what the Docker worker does for them;
 //! * [`domains`]: domains of their own, and the listener that answers them;
+//! * [`tunnel`]: the Cloudflare Tunnel on this server that leads there;
+//! * [`found`]: what RAST sees in a folder, before it is an app too;
+//! * [`dotenv`]: the `.env` files a project brings along;
 //! * [`serve`]: the pages and the way to an app's server.
 
 pub mod cloudflare;
 pub mod containers;
 pub mod deploy;
 pub mod domains;
+pub mod dotenv;
+pub mod found;
 pub mod git;
 pub mod mysql;
 pub mod package;
 pub mod plan;
 pub mod project_file;
 pub mod serve;
+pub mod tunnel;
 pub mod watch;
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -29,6 +35,7 @@ use crate::{
     auth::AuthUser,
     db::now_ms,
     error::{AppError, AppResult},
+    server_mysql::{usable_database, Place},
     state::AppState,
     storage::Access,
 };
@@ -51,7 +58,7 @@ const RESERVED_SLUGS: &[&str] = &[
     "robots", "ws",
 ];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxProject {
     pub id: String,
@@ -82,13 +89,12 @@ pub struct SandboxProject {
     /// `auto`: a deployment that passes its checks goes live; `manual`: it
     /// waits, staged, for Promote.
     pub promote: String,
-    /// It has a MySQL database on its owner's server ([`mysql`]).
+    /// Its next deployment gets a MySQL database ([`mysql::wanted`]).
     pub mysql: bool,
-    /// Its name, once it was made.
+    /// On whose server.
+    pub mysql_server: Place,
+    /// Its name; empty until RAST made one named after the app.
     pub mysql_database: String,
-    /// The password of the app's MySQL user, encrypted.
-    #[serde(skip)]
-    pub mysql_password: String,
     pub visibility: String,
     pub deployed: bool,
     pub deployed_at: Option<i64>,
@@ -131,13 +137,23 @@ pub struct ProjectView {
     pub staged: Option<deploy::Release>,
     /// Its address: under the base domain, else RAST's own (owner only).
     pub staging_url: Option<String>,
-    /// `https://<name>.<base domain>/`, once a base domain is chosen.
+    /// Its name under the base domain, once one is chosen.
+    pub base: Option<domains::BaseName>,
+    /// `https://<name>.<base domain>/`, when that opens it.
     pub base_url: Option<String>,
-    /// The app's MySQL user, when it has a database.
-    pub mysql_user: Option<String>,
+    /// Something was saved that the live deployment does not have.
+    pub pending: bool,
+    /// The database of the live deployment.
+    pub database: Option<mysql::Shown>,
+    /// The one its next deployment gets.
+    pub next_database: Option<mysql::Shown>,
+    /// The variable that has the live deployment show its errors to
+    /// visitors, such as `APP_DEBUG`.
+    pub shows_errors: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// What a deploy would make of a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detected {
     pub kind: String,
@@ -272,8 +288,8 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         watch_folder: row.get::<i64, _>("watch_folder") != 0,
         promote: row.get("promote"),
         mysql: row.get::<i64, _>("mysql") != 0,
+        mysql_server: crate::server_mysql::Place::read(row.get("mysql_server")),
         mysql_database: row.get("mysql_database"),
-        mysql_password: row.get("mysql_password"),
         visibility: row.get("visibility"),
         deployed: row.get::<i64, _>("deployed") != 0,
         deployed_at: row.get("deployed_at"),
@@ -363,6 +379,37 @@ pub struct CreateProjectInput {
     pub command: Option<String>,
     pub public_dir: Option<String>,
     pub visibility: Option<String>,
+    /// Its variables.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Its database, as in Settings.
+    #[serde(default)]
+    pub mysql: bool,
+    #[serde(default)]
+    pub mysql_server: Place,
+    #[serde(default)]
+    pub mysql_database: String,
+}
+
+/// An app's variables as RAST keeps them.
+pub fn seal_env(state: &AppState, env: &BTreeMap<String, String>) -> AppResult<String> {
+    containers::check_env(env).map_err(AppError::bad_request)?;
+    let text = serde_json::to_string(env).map_err(|e| AppError::internal(e.to_string()))?;
+    state
+        .secrets
+        .encrypt_str(&text)
+        .map_err(|_| AppError::internal("cannot keep the app's variables"))
+}
+
+/// The name of an app's database; empty: RAST names it after the app.
+pub fn clean_database(raw: &str) -> AppResult<String> {
+    let name = raw.trim();
+    if !name.is_empty() && !usable_database(name) {
+        return Err(AppError::bad_request(
+            "a database's name has up to 64 letters, digits, _ and -, and is none of MySQL's own",
+        ));
+    }
+    Ok(name.to_string())
 }
 
 pub async fn create_project(
@@ -414,12 +461,17 @@ pub async fn create_project(
     let build_command = clean_command(input.build_command.as_deref().unwrap_or(""))?;
     let command = clean_command(input.command.as_deref().unwrap_or(""))?;
     let public_dir = clean_rel_dir(input.public_dir.as_deref().unwrap_or(""))?;
+    let database = clean_database(&input.mysql_database)?;
+    let env = match input.env.is_empty() {
+        true => String::new(),
+        false => seal_env(state, &input.env)?,
+    };
 
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, deployed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+        "INSERT INTO sandbox_projects (id, owner_id, name, slug, folder, mode, build_command, command, public_dir, visibility, git_url, git_branch, env, mysql, mysql_server, mysql_database, deployed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&id)
     .bind(user.id)
@@ -433,6 +485,10 @@ pub async fn create_project(
     .bind(visibility)
     .bind(&git_url)
     .bind(&git_branch)
+    .bind(env)
+    .bind(input.mysql)
+    .bind(input.mysql_server.as_str())
+    .bind(database)
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -466,6 +522,30 @@ async fn project_folder(state: &AppState, user: &AuthUser, folder: &str) -> AppR
         return Err(AppError::bad_request("project folder must be a directory"));
     }
     Ok(resolved.logical.as_string())
+}
+
+/// What RAST finds in a folder `user` may make an app of.
+pub async fn look_at(state: &AppState, user: &AuthUser, folder: &str) -> AppResult<found::Found> {
+    let folder = project_folder(state, user, folder.trim()).await?;
+    // Only the root helper reads Server folders; a deploy copies them first.
+    if let Some(server) = crate::storage::server::server_path(&folder) {
+        let env = dotenv::on_server(user, &server).await?;
+        return Ok(found::Found {
+            folder,
+            ready: true,
+            mysql: found::mysql_wanted(&env),
+            env,
+            ..Default::default()
+        });
+    }
+    let dir = state
+        .storage
+        .resolve(&state.db, user, &folder, Access::Read)
+        .await?
+        .physical;
+    tokio::task::spawn_blocking(move || found::look(&dir, folder))
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))
 }
 
 /// A project's folder in Home or a shared folder.
@@ -527,6 +607,7 @@ pub async fn end_projects_of(state: &AppState, owner_id: i64) {
             project.updated_at = now;
             changed(state, &project, "undeployed");
         }
+        mysql::leave_all(state, &project).await;
     }
 }
 
@@ -564,29 +645,12 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         match resolve_project_dir(state, &project).await {
             Ok(dir) => {
                 let pages = project.mode == "static";
-                let plan = tokio::task::spawn_blocking(move || {
-                    // As a deploy would: without the Dockerfile when rast.toml
-                    // or Settings leave it out.
-                    let left_out = project_file::read(&dir)
-                        .ok()
-                        .flatten()
-                        .and_then(|file| file.dockerfile)
-                        == Some(false);
-                    plan::detect_with(&dir, !pages && !left_out)
-                })
-                .await
-                .map_err(|e| AppError::internal(e.to_string()))?;
-                let mode = if plan.is_server() { "server" } else { "static" };
-                let detected = Detected {
-                    kind: plan.kind,
-                    mode,
-                    build_command: plan.build,
-                    command: plan.command,
-                    public_dir: plan.public_dir,
-                };
+                let detected = tokio::task::spawn_blocking(move || found::detected(&dir, pages))
+                    .await
+                    .map_err(|e| AppError::internal(e.to_string()))?;
                 (Some(detected), None)
             }
-            Err(error) => (None, Some(error.to_string())),
+            Err(error) => (None, Some(error.public_message())),
         }
     };
     let latest = deploy::releases(&state.db, &project.id)
@@ -598,12 +662,13 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         None => None,
     };
     let staged = deploy::staged(&state.db, &project.id).await?;
-    let base = domains::base_domain(&state.db)
-        .await
-        .map(|base| domains::base_urls(&base, &project.slug));
-    let staging_url = staged.as_ref().map(|_| match &base {
-        Some((_, staging)) => staging.clone(),
-        None => format!("/api/studio/projects/{}/staging/", project.id),
+    let base = domains::base_name(state, &project.slug).await;
+    let opens = base.as_ref().filter(|base| base.opens());
+    let base_url = opens.map(|base| format!("https://{}/", base.domain));
+    let staging_url = staged.as_ref().map(|_| {
+        opens
+            .and_then(domains::BaseName::staging_url)
+            .unwrap_or_else(|| format!("/api/studio/projects/{}/staging/", project.id))
     });
     // Also while the release before it is being ended: the next deploy can
     // start after that.
@@ -630,9 +695,34 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
             None => "down",
         }
     };
-    let env_names = deploy::env_of(state, &project)
-        .map(|env| env.into_keys().collect())
-        .unwrap_or_default();
+    let pending = match &live {
+        Some(one) if project.deployed => deploy::pending(state, &project, one.number),
+        _ => false,
+    };
+    let env = deploy::own_env(state, &project).unwrap_or_default();
+    let env_names = env.keys().cloned().collect();
+    let shows_errors = match &live {
+        Some(one) if project.deployed && one.mode == "server" => {
+            let app = containers::release_dir(&state.config.data_dir, &project.id, one.number)
+                .join("app");
+            tokio::task::spawn_blocking(move || found::shows_errors(&env, &app))
+                .await
+                .unwrap_or_default()
+        }
+        _ => None,
+    };
+    let database = mysql::find(
+        &state.db,
+        live.as_ref()
+            .filter(|_| project.deployed)
+            .and_then(|one| one.database_id),
+    )
+    .await?;
+    let next_database = mysql::wanted(&project).map(|(server, name)| mysql::Shown {
+        server,
+        name,
+        user: None,
+    });
     Ok(ProjectView {
         status,
         deploy_url: format!("/app/{}/", project.slug),
@@ -646,8 +736,12 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         on_server,
         staged,
         staging_url,
-        base_url: base.map(|(live, _)| live),
-        mysql_user: project.mysql.then(|| mysql::user_name(&project.id)),
+        base,
+        base_url,
+        pending,
+        database: database.as_ref().map(mysql::Shown::from),
+        next_database,
+        shows_errors,
         project,
     })
 }

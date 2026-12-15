@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,7 +23,9 @@ use tokio::{
 use super::{
     changed,
     containers::{self, Client, Listed, Request},
-    get_project, load_owner, plan, project_file, resolve_project_dir, SandboxProject,
+    dotenv, get_project, load_owner,
+    mysql::Database,
+    plan, project_file, resolve_project_dir, SandboxProject,
 };
 use crate::{
     auth::AuthUser,
@@ -82,6 +84,9 @@ pub struct Release {
     pub commit: String,
     /// What it runs in ([`plan::Plan::image`]).
     pub image: String,
+    /// The database it was deployed with ([`super::mysql::find`]).
+    #[serde(skip)]
+    pub database_id: Option<i64>,
 }
 
 #[derive(Default)]
@@ -99,6 +104,9 @@ pub struct StudioManager {
     pub probe_answer: String,
     /// Whether the listener for domains runs.
     pub domains_listen: AtomicBool,
+    /// The Cloudflare Tunnel on this server.
+    pub tunnel: super::tunnel::Watch,
+    pub zones: super::domains::Zones,
 }
 
 /// Held while a project is deployed, started or removed.
@@ -122,6 +130,8 @@ impl StudioManager {
             busy: Mutex::default(),
             probe_answer: uuid::Uuid::new_v4().simple().to_string(),
             domains_listen: AtomicBool::new(false),
+            tunnel: super::tunnel::Watch::default(),
+            zones: super::domains::Zones::default(),
         })
     }
 
@@ -200,6 +210,17 @@ impl StudioManager {
     }
 
     /// Stop the app's containers; its files stay.
+    /// A shell in the release's running container, as the app runs there.
+    pub async fn terminal(
+        &self,
+        id: &str,
+        release: u32,
+        image: &str,
+        size: (u16, u16),
+    ) -> Result<crate::docker::TerminalSession, Refused> {
+        self.client.terminal(id, release, image, size).await
+    }
+
     pub async fn stop(&self, id: &str) -> Result<(), Refused> {
         let known = self.listed(true).await.iter().any(|one| one.app == id);
         let result = if known {
@@ -242,6 +263,7 @@ fn row_to_release(row: &sqlx::sqlite::SqliteRow) -> Release {
         finished_at: row.get("finished_at"),
         commit: row.get("git_commit"),
         image: row.get("image"),
+        database_id: row.get("database_id"),
     }
 }
 
@@ -265,28 +287,121 @@ pub async fn release(pool: &SqlitePool, id: &str, number: u32) -> AppResult<Opti
     Ok(row.as_ref().map(row_to_release))
 }
 
-pub fn env_of(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap<String, String>> {
-    let mut env: BTreeMap<String, String> = if project.env.is_empty() {
-        BTreeMap::new()
-    } else {
-        let text = state
-            .secrets
-            .decrypt_string(&project.env)
-            .map_err(|_| AppError::internal("cannot read the app's variables"))?;
-        serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))?
+/// The app's Variables, as people set them.
+pub fn own_env(state: &AppState, project: &SandboxProject) -> AppResult<BTreeMap<String, String>> {
+    if project.env.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let text = state
+        .secrets
+        .decrypt_string(&project.env)
+        .map_err(|_| AppError::internal("cannot read the app's variables"))?;
+    serde_json::from_str(&text).map_err(|e| AppError::internal(e.to_string()))
+}
+
+/// Everything deployment `number` with this database is given. Its own
+/// Variables go before what RAST adds.
+async fn env_of(
+    state: &AppState,
+    project: &SandboxProject,
+    number: u32,
+    database: Option<&Database>,
+) -> AppResult<BTreeMap<String, String>> {
+    let mut env = own_env(state, project)?;
+    let given = match database {
+        Some(database) => super::mysql::given(state, database)?,
+        None => BTreeMap::new(),
     };
-    // Its database, once made; its own Variables go first.
-    if super::mysql::in_use(project) {
-        let password = state
-            .secrets
-            .decrypt_string(&project.mysql_password)
-            .map_err(|_| AppError::internal("cannot read the database's password"))?;
-        let user = super::mysql::user_name(&project.id);
-        for (name, value) in super::mysql::env(&project.mysql_database, &user, &password) {
-            env.entry(name).or_insert(value);
-        }
+    if env.values().any(|value| value.contains("${")) {
+        let app = containers::release_dir(&state.config.data_dir, &project.id, number).join("app");
+        let file = tokio::task::spawn_blocking(move || project_file::text_of(&app, dotenv::MAIN))
+            .await
+            .map_err(io::Error::other)?;
+        // One that cannot be read has nothing to fill in.
+        env = dotenv::filled(&env, &given, &file.ok().flatten().unwrap_or_default());
+    }
+    for (name, value) in given {
+        env.entry(name).or_insert(value);
     }
     Ok(env)
+}
+
+const USED: &str = "used.json";
+
+/// What a release was made with, as marks that only tell whether it is still
+/// the same: people see when something they saved is not live yet.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Used {
+    variables: String,
+    settings: String,
+}
+
+impl Used {
+    fn of(state: &AppState, project: &SandboxProject) -> AppResult<Self> {
+        let mark = |what: &str, value: Value| {
+            let text = value.to_string();
+            state.secrets.hmac_hex(what, text.as_bytes())
+        };
+        Ok(Self {
+            variables: mark("webapp-variables", json!(own_env(state, project)?)),
+            settings: mark(
+                "webapp-settings",
+                json!([
+                    project.folder,
+                    project.git_url,
+                    project.git_branch,
+                    project.mode,
+                    project.build_command,
+                    project.command,
+                    project.public_dir,
+                    project.persist,
+                    super::mysql::wanted(project),
+                ]),
+            ),
+        })
+    }
+
+    fn read(folder: &Path) -> Option<Self> {
+        let text = project_file::text_of(folder, USED).ok().flatten()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    fn keep(&self, folder: &Path) -> io::Result<()> {
+        use std::io::Write;
+        // A build could have put a link in its place.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(folder.join(USED))?
+            .write_all(&serde_json::to_vec(self)?)
+    }
+}
+
+/// Whether something was saved that the release does not have: Variables, or
+/// settings that a deployment uses.
+pub fn pending(state: &AppState, project: &SandboxProject, number: u32) -> bool {
+    let folder = containers::release_dir(&state.config.data_dir, &project.id, number);
+    match (Used::read(&folder), Used::of(state, project)) {
+        (Some(then), Ok(now)) => then != now,
+        _ => false,
+    }
+}
+
+/// The release was started again, with the Variables there are now.
+fn started_again(state: &AppState, project: &SandboxProject, number: u32) {
+    let folder = containers::release_dir(&state.config.data_dir, &project.id, number);
+    let (Some(then), Ok(now)) = (Used::read(&folder), Used::of(state, project)) else {
+        return;
+    };
+    let used = Used {
+        variables: now.variables,
+        ..then
+    };
+    if let Err(error) = used.keep(&folder) {
+        tracing::warn!(project = %project.id, release = number, %error, "cannot note what a release was started with");
+    }
 }
 
 /// A release's build output so far. The folder is named by what the database
@@ -323,8 +438,6 @@ fn read_tail(path: &Path) -> io::Result<String> {
 
 // ---------------------------------------------------------------- deploy
 
-/// Start a deploy; it goes on by itself. The answer is the new release's
-/// number and the task that ends with the deploy.
 /// The app's staged deployment: the newest that passed its checks and
 /// waits for Promote, newer than the live one.
 pub async fn staged(pool: &SqlitePool, id: &str) -> AppResult<Option<Release>> {
@@ -359,6 +472,8 @@ fn pick(set: &str, written: &Option<String>) -> String {
     }
 }
 
+/// Start a deploy; it goes on by itself. The answer is the new release's
+/// number and the task that ends with the deploy.
 pub async fn begin(
     state: &AppState,
     user: &AuthUser,
@@ -487,7 +602,7 @@ async fn notify(
 }
 
 async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Result<(), String> {
-    let text = |error: AppError| error.to_string();
+    let text = |error: AppError| error.public_message();
     let base = containers::app_dir(&state.config.data_dir, &project.id);
     let folder = containers::release_dir(&state.config.data_dir, &project.id, number);
     let app = folder.join("app");
@@ -503,6 +618,10 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
         Ok(())
     };
     make().map_err(|e| format!("cannot make the release's folder: {e}"))?;
+    Used::of(state, project)
+        .map_err(text)?
+        .keep(&folder)
+        .map_err(|e| format!("cannot note what the release is made with: {e}"))?;
     copy_project(state, project, &app).await?;
 
     let (looked, kept) = (app.clone(), base.join("data"));
@@ -561,18 +680,24 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             "a command before it goes live needs an app with a server; this one is pages".into(),
         );
     }
-    let prepared;
-    let project = if project.mysql {
-        if !plan.is_server() {
-            return Err("a MySQL database needs an app with a server; this one is pages".into());
+    let database = match super::mysql::wanted(project) {
+        Some(_) if !plan.is_server() => {
+            return Err("a MySQL database needs an app with a server; this one is pages".into())
         }
-        set_stage(state, &project.id, number, "database").await;
-        prepared = super::mysql::prepare(state, project).await?;
-        &prepared
-    } else {
-        project
+        Some((place, name)) => {
+            set_stage(state, &project.id, number, "database").await;
+            changed(state, project, "database");
+            let ready = super::mysql::prepare(state, project, place, &name).await?;
+            keep_database(state, project, number, &ready)
+                .await
+                .map_err(text)?;
+            Some(ready)
+        }
+        None => None,
     };
-    let env = env_of(state, project).map_err(text)?;
+    let env = env_of(state, project, number, database.as_ref())
+        .await
+        .map_err(text)?;
     let limits = crate::resources::for_role(&state.db, crate::auth::Role::Admin).await;
     save_plan(state, project, number, &plan)
         .await
@@ -698,7 +823,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             env,
             limits,
             image: plan.image.clone(),
-            mysql: super::mysql::in_use(project),
+            database: database.as_ref().map(|one| one.place),
         };
         set_stage(state, &project.id, number, "start").await;
         start_and_check(state, &project.id, number, &request, &health).await?;
@@ -796,14 +921,17 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
     let server = staged.mode == "server";
     if server && state.studio.port_again(&project.id, number).await.is_none() {
         // RAST or the server restarted since it was staged.
+        let database = super::mysql::ready_again(state, project, staged.database_id)
+            .await
+            .map_err(AppError::conflict)?;
         let request = Request::Run {
             app: project.id.clone(),
             release: number,
             command: staged.command.clone(),
-            env: env_of(state, project)?,
+            env: env_of(state, project, number, database.as_ref()).await?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: staged.image.clone(),
-            mysql: super::mysql::in_use(project),
+            database: database.as_ref().map(|one| one.place),
         };
         if let Err(why) = start_and_check(state, &project.id, number, &request, &health).await {
             let request = Request::Stop {
@@ -815,6 +943,7 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
             state.studio.forget();
             return Err(AppError::conflict(why));
         }
+        started_again(state, project, number);
     }
     set_stage(state, &project.id, number, "promote").await;
     changed(state, project, "promoting");
@@ -1014,6 +1143,30 @@ fn missing_tool(log: &str) -> Option<String> {
     Some(format!(
         "this app needs {name}: install it in App Center, then deploy again"
     ))
+}
+
+/// The release has this database; and an app that had no name for its own
+/// yet keeps this one, also when its address changes.
+async fn keep_database(
+    state: &AppState,
+    project: &SandboxProject,
+    number: u32,
+    database: &Database,
+) -> AppResult<()> {
+    sqlx::query("UPDATE web_app_releases SET database_id = ? WHERE project_id = ? AND number = ?")
+        .bind(database.id)
+        .bind(&project.id)
+        .bind(number)
+        .execute(&state.db)
+        .await?;
+    sqlx::query(
+        "UPDATE sandbox_projects SET mysql_database = ? WHERE id = ? AND mysql_database = ''",
+    )
+    .bind(&database.name)
+    .bind(&project.id)
+    .execute(&state.db)
+    .await?;
+    Ok(())
 }
 
 async fn save_plan(
@@ -1300,11 +1453,11 @@ async fn go_live(state: &AppState, id: &str, number: u32, how: Live) -> Result<(
     // Deleted, or its owner lost the right to run it, while it was built.
     let current = get_project(&state.db, id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.public_message())?
         .ok_or("the app was deleted meanwhile")?;
     load_owner(&state.db, current.owner_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message())?;
     let now = now_ms();
     let switch = async {
         let mut tx = state.db.begin().await?;
@@ -1372,7 +1525,9 @@ async fn settle(state: &AppState, id: &str, number: u32, server: bool) {
     if let Err(error) = settled {
         // People get the new release; only the old one's container is left.
         tracing::warn!(project = id, release = number, %error, "could not settle a web app's containers");
+        return;
     }
+    super::mysql::settle(state, id).await;
 }
 
 /// Forget the files of releases that cannot be needed again: all but the
@@ -1467,14 +1622,17 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
     }
     let server = release.mode == "server";
     if server && state.studio.port_again(&project.id, number).await.is_none() {
+        let database = super::mysql::ready_again(state, project, release.database_id)
+            .await
+            .map_err(AppError::conflict)?;
         let request = Request::Run {
             app: project.id.clone(),
             release: number,
             command: release.command,
-            env: env_of(state, project)?,
+            env: env_of(state, project, number, database.as_ref()).await?,
             limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
             image: release.image.clone(),
-            mysql: super::mysql::in_use(project),
+            database: database.as_ref().map(|one| one.place),
         };
         if let Err(why) =
             start_and_check(state, &project.id, number, &request, &project.health_path).await
@@ -1488,6 +1646,7 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
             state.studio.forget();
             return Err(AppError::conflict(why));
         }
+        started_again(state, project, number);
     }
     let how = if server { Live::Server } else { Live::Now };
     go_live(state, &project.id, number, how)
@@ -1517,6 +1676,7 @@ pub async fn stop(state: &AppState, project: &SandboxProject) -> AppResult<()> {
 pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()> {
     let _busy = state.studio.hold(&project.id)?;
     state.studio.stop(&project.id).await.map_err(refused)?;
+    super::mysql::leave_all(state, project).await;
     sqlx::query("DELETE FROM sandbox_projects WHERE id = ?")
         .bind(&project.id)
         .execute(&state.db)
@@ -1526,7 +1686,6 @@ pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()>
         tracing::warn!(project = %project.id, %error, "cannot remove a deleted web app's files");
     }
     drop_images(state, &project.id, None).await;
-    super::mysql::close_socket(state, &project.id);
     changed(state, project, "deleted");
     Ok(())
 }
@@ -1593,18 +1752,18 @@ async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> 
     }
     let owner = load_owner(&state.db, project.owner_id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message())?;
     if let Some(from) = server_folders::server_path(&project.folder) {
         if !server_folders::allowed(&state.db, &owner)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.public_message())?
         {
             return Err("the project's owner may not use Server folders".into());
         }
         // Root's folders: the root helper hands RAST a copy of its own.
         server_folders::copy_for_rast(&owner, &from, to)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.public_message())?;
         let to = to.to_path_buf();
         return tokio::task::spawn_blocking(move || drop_rebuilt(&to))
             .await
@@ -1613,7 +1772,7 @@ async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> 
     }
     let from = resolve_project_dir(state, project)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message())?;
     let to = to.to_path_buf();
     tokio::task::spawn_blocking(move || copy_tree(&from, &to))
         .await
@@ -1677,10 +1836,7 @@ async fn fetch_project(
             .rev()
             .find(|line| !line.trim().is_empty())
             .unwrap_or_default();
-        return Err(git_error(
-            &serde_json::json!({ "error": said }),
-            &project.git_branch,
-        ));
+        return Err(git_error(&json!({ "error": said }), &project.git_branch));
     }
     let (source, to) = (folder.join("source"), to.to_path_buf());
     let commit_file = folder.join("source.commit");

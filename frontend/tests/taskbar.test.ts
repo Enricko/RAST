@@ -1,7 +1,7 @@
 // Taskbar ordering: pinned applications keep their slots when opened.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dropIndex, moveTo, orderRunning, taskbarSlots, type TaskbarSlot, type TaskbarWindow } from "../src/shell/taskbar-order";
+import { dropIndex, fitTaskbar, moveTo, orderRunning, taskbarSlots, type TaskbarSlot, type TaskbarWindow } from "../src/shell/taskbar-order";
 
 const PINS = ["files", "monitor", "controlpanel"];
 const allowed = () => true;
@@ -72,4 +72,19 @@ test("moving a button and finding where it lands", () => {
   assert.equal(dropIndex([20, 60, 100], 61), 2);
   assert.equal(dropIndex([20, 60, 100], 140), 3);
   assert.equal(orderRunning([{ id: "x", appId: "a" }], []).length, 1);
+});
+
+test("the taskbar gives up only what its app buttons need", () => {
+  // Widths: the strip's buttons with and without names, and the room next to
+  // a tray with and without its date and name.
+  const fit = (named: number, icons: number, room: number, roomTight: number) =>
+    fitTaskbar(({ tight, compact }) => (compact ? icons : named) > (tight ? roomTight : room));
+  assert.deepEqual(fit(500, 200, 600, 700), { tight: false, compact: false, scrollable: false });
+  // The tray's date and name go before the app names do.
+  assert.deepEqual(fit(650, 200, 600, 700), { tight: true, compact: false, scrollable: false });
+  // Where that is not enough, icon-only buttons leave the tray whole.
+  assert.deepEqual(fit(900, 200, 600, 700), { tight: false, compact: true, scrollable: false });
+  assert.deepEqual(fit(900, 650, 600, 700), { tight: true, compact: true, scrollable: false });
+  // A phone with more apps than fit: the strip scrolls.
+  assert.deepEqual(fit(900, 284, 174, 174), { tight: true, compact: true, scrollable: true });
 });

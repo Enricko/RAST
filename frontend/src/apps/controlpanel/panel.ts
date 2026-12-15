@@ -18,7 +18,7 @@ export function tabStrip(
   tabs: PanelTab[],
   active: string,
   onSelect: (id: string) => void,
-): { el: HTMLElement; set: (id: string) => void } {
+): { el: HTMLElement; set: (id: string) => void; count: (id: string, value: number) => void } {
   const buttons = new Map<string, HTMLButtonElement>();
   const el = h("div", { class: "syn-tabs", role: "tablist" });
   const set = (id: string): void => {
@@ -52,7 +52,63 @@ export function tabStrip(
     el.appendChild(button);
   });
   set(active);
-  return { el, set };
+  /** A small number after a tab's label; none at zero. */
+  const count = (id: string, value: number): void => {
+    const button = buttons.get(id);
+    if (!button) return;
+    button.querySelector(".syn-tab-count")?.remove();
+    // The space keeps the spoken name "Apps 3", not "Apps3".
+    if (value > 0) button.append(h("span", { class: "syn-tab-count" }, ` ${value}`));
+  };
+  return { el, set, count };
+}
+
+export interface DialogPage extends PanelTab {
+  body: Array<Node | null | false | undefined>;
+}
+
+export interface DialogPages {
+  el: HTMLElement;
+  show: (id: string) => void;
+  count: (id: string, value: number) => void;
+}
+
+/**
+ * A dialog's form on tabs: the tabs and the footer (Save) stay in view and
+ * only the open page scrolls. `top` sits over every page (notices).
+ */
+export function dialogPages(pages: DialogPage[], options: { top?: Array<Node | null>; footer?: Node } = {}): DialogPages {
+  const bodies = new Map(
+    pages.map((page) => [
+      page.id,
+      h(
+        "div",
+        { class: "dialog-page", role: "tabpanel", ariaLabel: page.label },
+        ...page.body.filter((node): node is Node => Boolean(node)),
+      ),
+    ]),
+  );
+  const scroll = h("div", { class: "dialog-pages-scroll" }, ...(options.top ?? []).filter((node): node is Node => Boolean(node)), ...bodies.values());
+  const show = (id: string): void => {
+    strip.set(id);
+    for (const [key, body] of bodies) body.hidden = key !== id;
+    scroll.scrollTop = 0;
+    // A narrow dialog's tabs scroll sideways: bring the open one into view.
+    strip.el.querySelector(".is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+  const strip = tabStrip(pages, pages[0]?.id ?? "", show);
+  show(pages[0]?.id ?? "");
+  return {
+    el: h(
+      "div",
+      { class: "dialog-pages" },
+      h("div", { class: "dialog-pages-tabs" }, strip.el),
+      scroll,
+      options.footer ? h("div", { class: "dialog-pages-foot" }, options.footer) : null,
+    ),
+    show,
+    count: strip.count,
+  };
 }
 
 /** A heading over a rounded box of rows. `collapsible` folds it. */
@@ -314,5 +370,5 @@ export function expandRow(options: {
 
 /** A grey message in an empty list. */
 export function emptyList(text: string): HTMLElement {
-  return h("div", { class: "syn-empty" }, h("span", { class: "syn-empty-icon" }, iconSvg("list", 28)), h("span", {}, text));
+  return h("div", { class: "syn-empty" }, h("span", { class: "syn-empty-icon" }, iconSvg("list", 22)), h("span", {}, text));
 }

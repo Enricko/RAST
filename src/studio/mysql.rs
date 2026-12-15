@@ -1,27 +1,31 @@
-//! A MySQL database for a web app, on its owner's own MySQL server (App
-//! Center's `mysql` package, [`crate::codeserver::MYSQL`]).
+//! A MySQL database for a web app, on one of two servers ([`Place`]): its
+//! owner's own (App Center's `mysql` package, [`crate::codeserver::MYSQL`]),
+//! or the one this server runs for everybody ([`crate::server_mysql`]).
 //!
-//! That server listens on a socket in the owner's home folder and on no
-//! port. The app never sees that folder: RAST makes the database and a user
-//! that may use only it, and answers on a socket of the app's own
-//! (`<data_dir>/webapps/<id>/mysql/mysqld.sock`, mounted read-only at
-//! [`SOCKET_DIR`]), which passes each connection on to the owner's server.
-//! The app signs in as its own user; root's password stays in the owner's
-//! home folder. Turning the database off, or deleting the app, keeps the
-//! database: phpMyAdmin drops it.
+//! RAST makes the database, or takes one that is there, and gives the app a
+//! MySQL user that may use only it. The app gets neither server's socket,
+//! nor anyone else's password: it finds a socket of its own at [`SOCKET`]
+//! (`<data_dir>/webapps/<id>/mysql…/mysqld.sock`, its folder mounted
+//! read-only), which passes each connection on.
+//!
+//! A deployment keeps the database it was made with, also when the app's
+//! settings name another one since; the next deployment gets that one. Once
+//! no deployment that runs has a database on the server's MySQL, the app's
+//! user there is taken back ([`settle`]). Databases always stay: phpMyAdmin
+//! drops them.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
+use serde::Serialize;
 use sqlx::{
     mysql::{MySqlConnectOptions, MySqlConnection, MySqlSslMode},
-    ConnectOptions, Connection,
+    ConnectOptions, Connection, Row, SqlitePool,
 };
-use tokio::net::{UnixListener, UnixStream};
 
 use super::{containers, SandboxProject};
 use crate::{
@@ -30,35 +34,60 @@ use crate::{
         workspaces::{account, installed_version, switch},
         MYSQL,
     },
+    db::now_ms,
+    error::{AppError, AppResult},
+    server_mysql::{
+        self, give_statements, new_password,
+        relay::{text_in_home, Address, Relay, Target},
+        shown_databases, Place, Who,
+    },
     state::AppState,
 };
 
 /// Where an app finds its database's socket.
 pub const SOCKET_DIR: &str = "/run/mysqld";
 pub const SOCKET: &str = "/run/mysqld/mysqld.sock";
-/// Connections one app may have open at once through its socket.
-const MAX_CONNECTIONS: usize = 128;
+const SOCKET_FILE: &str = "mysqld.sock";
 
-/// The app has a database that was made: it gets the socket and the names.
-pub fn in_use(project: &SandboxProject) -> bool {
-    project.mysql && !project.mysql_password.is_empty()
+/// A database an app was given, with its MySQL user there.
+#[derive(Debug, Clone)]
+pub struct Database {
+    pub id: i64,
+    pub place: Place,
+    pub name: String,
+    pub user: String,
+    /// The user's password, encrypted; empty once the user was taken back.
+    password: String,
 }
 
-/// The folder of an app's socket, mounted at [`SOCKET_DIR`].
-pub fn socket_dir(data_dir: &Path, id: &str) -> PathBuf {
-    containers::app_dir(data_dir, id).join("mysql")
+/// What people see of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    pub server: Place,
+    pub name: String,
+    /// The app's MySQL user, once there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
-/// The app's MySQL user: `web_` and the start of its id, which never
-/// changes and fits MySQL's 32 characters.
-pub fn user_name(id: &str) -> String {
-    let hex: String = id
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .take(12)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    format!("web_{hex}")
+impl From<&Database> for Shown {
+    fn from(database: &Database) -> Self {
+        Self {
+            server: database.place,
+            name: database.name.clone(),
+            user: Some(database.user.clone()),
+        }
+    }
+}
+
+/// The folder of an app's socket to the server at `place`, mounted at
+/// [`SOCKET_DIR`]. One for each: while the app moves from one to the other,
+/// the deployment before goes on with its own.
+pub fn socket_dir(data_dir: &Path, id: &str, place: Place) -> PathBuf {
+    containers::app_dir(data_dir, id).join(match place {
+        Place::Account => "mysql",
+        Place::Server => "mysql-server",
+    })
 }
 
 /// The name a new database gets: `web_` and the app's address name.
@@ -75,32 +104,35 @@ pub fn database_name(slug: &str) -> String {
     name
 }
 
-/// A name RAST puts in SQL as it is: lower-case letters, digits and `_`.
-fn plain_name(name: &str, longest: usize) -> bool {
-    (1..=longest).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-fn plain_password(password: &str) -> bool {
-    (16..=64).contains(&password.len()) && password.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-fn new_password() -> String {
-    use ring::rand::SecureRandom;
-    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    let mut bytes = [0u8; 32];
-    let _ = ring::rand::SystemRandom::new().fill(&mut bytes);
-    bytes
+/// The app's MySQL user for one database: its address name, so people know
+/// it in a list of users, and what makes it this app's and this database's
+/// only. It fits MySQL's 32 characters.
+fn user_name(project: &SandboxProject, place: Place, database: &str) -> String {
+    let whose = format!("{} {} {database}", project.id, place.as_str());
+    let mark = ring::digest::digest(&ring::digest::SHA256, whose.as_bytes());
+    let mark: String = mark.as_ref()[..3]
         .iter()
-        .map(|b| LETTERS[usize::from(*b) % LETTERS.len()] as char)
-        .collect()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut name = database_name(&project.slug);
+    name.truncate(25);
+    format!("{name}_{mark}")
 }
 
-/// What the app is given: Laravel's names, and `DATABASE_URL`. The app's own
-/// Variables go before these.
-pub fn env(database: &str, user: &str, password: &str) -> BTreeMap<String, String> {
+/// What the app's next deployment has: where, and the database's name.
+pub fn wanted(project: &SandboxProject) -> Option<(Place, String)> {
+    project.mysql.then(|| {
+        let name = match project.mysql_database.as_str() {
+            "" => database_name(&project.slug),
+            name => name.to_string(),
+        };
+        (project.mysql_server, name)
+    })
+}
+
+/// What an app with this database is given: Laravel's names, and
+/// `DATABASE_URL`. The app's own Variables go before these.
+fn names(database: &str, user: &str, password: &str) -> BTreeMap<String, String> {
     [
         ("DB_CONNECTION", "mysql".to_string()),
         ("DB_HOST", "localhost".to_string()),
@@ -118,6 +150,79 @@ pub fn env(database: &str, user: &str, password: &str) -> BTreeMap<String, Strin
     .map(|(name, value)| (name.to_string(), value))
     .collect()
 }
+
+/// The variables an app gets for `database`; none once its user was taken
+/// back.
+pub fn given(state: &AppState, database: &Database) -> AppResult<BTreeMap<String, String>> {
+    if database.password.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let password = state
+        .secrets
+        .decrypt_string(&database.password)
+        .map_err(|_| AppError::internal("cannot read the database's password"))?;
+    Ok(names(&database.name, &database.user, &password))
+}
+
+// ------------------------------------------------------------ what RAST keeps
+
+fn read(row: &sqlx::sqlite::SqliteRow) -> Database {
+    Database {
+        id: row.get("id"),
+        place: Place::read(row.get("server")),
+        name: row.get("name"),
+        user: row.get("user_name"),
+        password: row.get("password"),
+    }
+}
+
+pub async fn find(pool: &SqlitePool, id: Option<i64>) -> AppResult<Option<Database>> {
+    let row = sqlx::query("SELECT * FROM web_app_databases WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.as_ref().map(read))
+}
+
+async fn of_project(pool: &SqlitePool, id: &str) -> AppResult<Vec<Database>> {
+    let rows = sqlx::query("SELECT * FROM web_app_databases WHERE project_id = ? ORDER BY id")
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().map(read).collect())
+}
+
+/// The app's database `name` at `place`, as RAST keeps it, made now if it is
+/// new to the app.
+async fn kept(
+    state: &AppState,
+    project: &SandboxProject,
+    place: Place,
+    name: &str,
+) -> AppResult<Database> {
+    sqlx::query(
+        "INSERT INTO web_app_databases (project_id, server, name, user_name, created_at)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT (project_id, server, name) DO NOTHING",
+    )
+    .bind(&project.id)
+    .bind(place.as_str())
+    .bind(name)
+    .bind(user_name(project, place, name))
+    .bind(now_ms())
+    .execute(&state.db)
+    .await?;
+    let row = sqlx::query(
+        "SELECT * FROM web_app_databases WHERE project_id = ? AND server = ? AND name = ?",
+    )
+    .bind(&project.id)
+    .bind(place.as_str())
+    .bind(name)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(read(&row))
+}
+
+// ---------------------------------------------------------- the owner's server
 
 /// root's password, from the `[client]` file the owner's server wrote.
 fn client_password(text: &str) -> Option<String> {
@@ -143,8 +248,8 @@ fn client_password(text: &str) -> Option<String> {
     None
 }
 
-/// The owner's MySQL server, switched on and running; where its socket is,
-/// and root's password.
+/// The owner's MySQL server, switched on and running: the home folder its
+/// socket is in, and root's password.
 async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String), String> {
     if installed_version(state, &MYSQL).is_none() {
         return Err(
@@ -153,20 +258,24 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
     }
     let user = account(state, owner)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.public_message())?
         .ok_or("the app's owner can no longer sign in, so their MySQL cannot start")?;
     switch(state, &MYSQL, owner, true)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message())?;
     crate::sandbox::ready_home(&state.db, &state.storage, &user)
         .await
-        .map_err(|e| e.to_string())?;
-    let mut started = state.mysql.start(state, &user).await;
-    if started.as_ref().is_err_and(|e| e.code == "unavailable") {
-        // The first start makes the data directory and can outlast one wait
-        // on a slow disk; it goes on meanwhile.
-        started = state.mysql.start(state, &user).await;
-    }
+        .map_err(|e| e.public_message())?;
+    let started = loop {
+        match state.mysql.start(state, &user).await {
+            // The first start makes the data directory and can outlast one
+            // wait on a slow disk. The worker says when it took too long.
+            Err(refused) if refused.code == "starting" => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            answer => break answer,
+        }
+    };
     if let Err(refused) = started {
         return Err(if refused.code == "preparing" {
             "MySQL is still being set up on this server; deploy again in a few minutes".into()
@@ -175,180 +284,307 @@ async fn owners_server(state: &AppState, owner: i64) -> Result<(PathBuf, String)
         });
     }
     let home = state.storage.home_dir(&user.username.to_ascii_lowercase());
-    let file = home.join(MYSQL_CLIENT_FILE);
-    let text = tokio::fs::read_to_string(&file)
-        .await
+    let text = text_in_home(&home, MYSQL_CLIENT_FILE)
         .map_err(|_| "MySQL has not made its root password yet; deploy again in a minute")?;
     let password = client_password(&text)
         .filter(|password| !password.is_empty())
         .ok_or("MySQL's client.cnf has no password for root: put it back to deploy")?;
-    Ok((home.join(MYSQL_SOCKET), password))
+    Ok((home, password))
 }
 
-/// Root on the owner's server, waiting a little for one that just started.
-/// Over TLS although it is a socket: without it sqlx asks for the server's
-/// RSA key, which MySQL does not give on a socket, and the first sign-in
-/// after root's password was set is refused. MySQL made the certificate
-/// itself, so it is not checked; the socket in the owner's home folder is
+/// Sign in on a socket, asking again for `tries` seconds: the server may have
+/// just started. Over TLS where the server has it, although it is a socket:
+/// without it sqlx asks for the server's RSA key, which MySQL does not give
+/// on a socket, and the first sign-in after a password was set is refused.
+/// MySQL made the certificate itself, so it is not checked; the socket is
 /// what says whose server it is.
-async fn connect(socket: &Path, password: &str) -> Result<MySqlConnection, String> {
-    let options = MySqlConnectOptions::new()
-        .socket(socket)
-        .username("root")
+async fn connect(
+    socket: impl Fn() -> std::io::Result<Address>,
+    user: &str,
+    password: &str,
+    database: Option<&str>,
+    tries: u32,
+) -> Result<MySqlConnection, String> {
+    let mut options = MySqlConnectOptions::new()
+        .username(user)
         .password(password)
-        .ssl_mode(MySqlSslMode::Required)
+        .ssl_mode(MySqlSslMode::Preferred)
         .disable_statement_logging();
+    if let Some(database) = database {
+        options = options.database(database);
+    }
     let mut last = String::new();
-    for _ in 0..30 {
-        match options.connect().await {
-            Ok(connection) => return Ok(connection),
+    for left in (0..tries.max(1)).rev() {
+        // Looked up each time: a server that starts makes its socket anew.
+        match socket() {
+            Ok(at) => {
+                let signed_in = options.clone().socket(at.path());
+                match tokio::time::timeout(Duration::from_secs(10), signed_in.connect()).await {
+                    Ok(Ok(connection)) => return Ok(connection),
+                    Ok(Err(error)) => last = error.to_string(),
+                    Err(_) => last = "it does not answer".into(),
+                }
+            }
             Err(error) => last = error.to_string(),
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if left > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
-    Err(format!("cannot reach MySQL: {last}"))
+    Err(last)
 }
 
-/// Make the app's database and its user (again: each deploy sets the
-/// password RAST keeps), and open its socket. The project as it is now.
-pub async fn prepare(state: &AppState, project: &SandboxProject) -> Result<SandboxProject, String> {
-    let mut project = project.clone();
-    let (socket, root) = owners_server(state, project.owner_id).await?;
-    if project.mysql_database.is_empty() {
-        project.mysql_database = database_name(&project.slug);
+/// The databases on the owner's own server, when it runs. It is not started
+/// for this.
+pub async fn owners_databases(state: &AppState, username: &str) -> Result<Vec<String>, String> {
+    let home = state.storage.home_dir(&username.to_ascii_lowercase());
+    let text = text_in_home(&home, MYSQL_CLIENT_FILE).unwrap_or_default();
+    let Some(password) = client_password(&text).filter(|password| !password.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let socket = || Address::in_home(&home, MYSQL_SOCKET);
+    let mut connection = connect(socket, "root", &password, None, 1).await?;
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata ORDER BY 1",
+    )
+    .fetch_all(&mut connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = connection.close().await;
+    let listed: Vec<String> = rows.into_iter().map(|(name,)| name).collect();
+    Ok(shown_databases(&listed.join("\n")))
+}
+
+/// Make `name` at `place` ready for the app: the database, and the app's user
+/// with the password RAST keeps (set again each time, so it holds whatever
+/// happened to it). Opens the app's socket, and signs in there as the app
+/// will, so a deployment stops here when that fails.
+pub async fn prepare(
+    state: &AppState,
+    project: &SandboxProject,
+    place: Place,
+    name: &str,
+) -> Result<Database, String> {
+    if !server_mysql::usable_database(name) {
+        return Err(format!("{name:?} cannot be an app's database"));
     }
-    let password = match project.mysql_password.as_str() {
+    let mut database = kept(state, project, place, name)
+        .await
+        .map_err(|e| e.to_string())?;
+    let password = match database.password.as_str() {
         "" => new_password(),
         sealed => state
             .secrets
             .decrypt_string(sealed)
             .map_err(|_| "cannot read the database's password".to_string())?,
     };
-    let (database, user) = (project.mysql_database.clone(), user_name(&project.id));
-    if !plain_name(&database, 64) || !plain_name(&user, 32) || !plain_password(&password) {
-        return Err("the database's name cannot be used".into());
-    }
-    let mut connection = connect(&socket, &root).await?;
-    // Names and password are letters, digits and `_` only (checked above).
-    let statements = [
-        format!(
-            "CREATE DATABASE IF NOT EXISTS `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-        ),
-        format!("CREATE USER IF NOT EXISTS '{user}'@'localhost' IDENTIFIED BY '{password}'"),
-        format!("ALTER USER '{user}'@'localhost' IDENTIFIED BY '{password}'"),
-        format!("GRANT ALL PRIVILEGES ON `{database}`.* TO '{user}'@'localhost'"),
-    ];
-    for statement in statements {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-            .execute(&mut connection)
-            .await
-            .map_err(|e| format!("MySQL refused to make the database: {e}"))?;
-    }
-    let _ = connection.close().await;
-    let sealed = state
+    let target = match place {
+        Place::Account => {
+            let (home, root) = owners_server(state, project.owner_id).await?;
+            let socket = || Address::in_home(&home, MYSQL_SOCKET);
+            let mut connection = connect(socket, "root", &root, None, 30)
+                .await
+                .map_err(|e| format!("cannot reach MySQL: {e}"))?;
+            for statement in give_statements(name, &database.user, &password)? {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut connection)
+                    .await
+                    .map_err(|e| format!("MySQL refused to make the database: {e}"))?;
+            }
+            let _ = connection.close().await;
+            Target::Account(home)
+        }
+        Place::Server => {
+            let owner = Who::of(state, project.owner_id).await;
+            server_mysql::give(&owner, name, &database.user, &password).await?;
+            Target::Server
+        }
+    };
+    database.password = state
         .secrets
         .encrypt_str(&password)
         .map_err(|_| "cannot keep the database's password".to_string())?;
-    sqlx::query("UPDATE sandbox_projects SET mysql_database = ?, mysql_password = ? WHERE id = ?")
-        .bind(&database)
-        .bind(&sealed)
-        .bind(&project.id)
+    sqlx::query("UPDATE web_app_databases SET password = ? WHERE id = ?")
+        .bind(&database.password)
+        .bind(database.id)
         .execute(&state.db)
         .await
         .map_err(|e| e.to_string())?;
-    project.mysql_password = sealed;
-    open_socket(state, &project.id, socket)
+    open_socket(state, &project.id, place, target)
         .map_err(|e| format!("cannot open the app's database socket: {e}"))?;
-    Ok(project)
+    let socket = socket_dir(&state.config.data_dir, &project.id, place).join(SOCKET_FILE);
+    let socket = || Address::of(&socket);
+    match connect(socket, &database.user, &password, Some(name), 3).await {
+        Ok(connection) => {
+            let _ = connection.close().await;
+        }
+        Err(error) => {
+            return Err(format!(
+                "the app's user {} cannot sign in to the database {name}: {error}",
+                database.user
+            ))
+        }
+    }
+    Ok(database)
 }
 
-// ------------------------------------------------------------- the socket
+/// The database a kept deployment was made with, ready again: the app's user
+/// may have been taken back since, or the owner's server be off.
+pub async fn ready_again(
+    state: &AppState,
+    project: &SandboxProject,
+    id: Option<i64>,
+) -> Result<Option<Database>, String> {
+    let Some(database) = find(&state.db, id).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    match prepare(state, project, database.place, &database.name).await {
+        Ok(ready) => Ok(Some(ready)),
+        // The app was given it before and may still get in: its own check
+        // decides.
+        Err(error) if !database.password.is_empty() => {
+            tracing::warn!(project = %project.id, %error, "could not look after a web app's database");
+            if let Some(target) = target_of(state, project.owner_id, database.place).await {
+                let _ = open_socket(state, &project.id, database.place, target);
+            }
+            Ok(Some(database))
+        }
+        Err(error) => Err(error),
+    }
+}
 
-type Sockets = Mutex<HashMap<String, tokio::task::AbortHandle>>;
+async fn target_of(state: &AppState, owner: i64, place: Place) -> Option<Target> {
+    match place {
+        Place::Server => Some(Target::Server),
+        Place::Account => {
+            let record = crate::users::find_by_id(&state.db, owner).await.ok()??;
+            Some(Target::Account(
+                state
+                    .storage
+                    .home_dir(&record.username.to_ascii_lowercase()),
+            ))
+        }
+    }
+}
+
+// -------------------------------------------------------- what is not needed
+
+/// After the app's deployments changed: a database that none of those that
+/// run has, and the settings do not name, is left.
+pub async fn settle(state: &AppState, id: &str) {
+    let Ok(Some(project)) = super::get_project(&state.db, id).await else {
+        return;
+    };
+    let used: Result<Vec<i64>, _> = sqlx::query_scalar(
+        "SELECT DISTINCT r.database_id FROM web_app_releases r
+         JOIN sandbox_projects p ON p.id = r.project_id
+         WHERE r.project_id = ? AND r.database_id IS NOT NULL
+           AND (r.number = p.live_release OR (r.state = 'staged' AND r.files = 1))",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await;
+    let Ok(used) = used else { return };
+    let used: HashSet<i64> = used.into_iter().collect();
+    let next = wanted(&project);
+    let stays = |one: &Database| {
+        used.contains(&one.id)
+            || next
+                .as_ref()
+                .is_some_and(|(place, name)| one.place == *place && one.name == *name)
+    };
+    leave(state, &project, stays).await;
+}
+
+/// The app has no way to any database any more: it is deleted, or its owner
+/// may not run apps now.
+pub async fn leave_all(state: &AppState, project: &SandboxProject) {
+    leave(state, project, |_| false).await;
+}
+
+/// Close the app's way to every database but those that stay: its socket,
+/// and its user on the server's MySQL. (On the owner's own server the user
+/// stays, for what else the owner runs; the socket was the app's only way.)
+async fn leave(state: &AppState, project: &SandboxProject, stays: impl Fn(&Database) -> bool) {
+    let Ok(all) = of_project(&state.db, &project.id).await else {
+        return;
+    };
+    for place in [Place::Account, Place::Server] {
+        if !all.iter().any(|one| one.place == place && stays(one)) {
+            close_socket(state, &project.id, place);
+        }
+    }
+    let given = |one: &&Database| one.place == Place::Server && !one.password.is_empty();
+    let left: Vec<&Database> = all.iter().filter(given).filter(|one| !stays(one)).collect();
+    if left.is_empty() {
+        return;
+    }
+    let owner = Who::of(state, project.owner_id).await;
+    for one in left {
+        if let Err(error) = server_mysql::retire(&owner, &one.user).await {
+            tracing::warn!(project = %project.id, user = %one.user, %error, "cannot take a web app's MySQL user back");
+            continue;
+        }
+        let _ = sqlx::query("UPDATE web_app_databases SET password = '' WHERE id = ?")
+            .bind(one.id)
+            .execute(&state.db)
+            .await;
+    }
+}
+
+// ------------------------------------------------------------- the sockets
+
+type Sockets = Mutex<HashMap<(String, Place), Relay>>;
 
 fn sockets() -> &'static Sockets {
     static SOCKETS: OnceLock<Sockets> = OnceLock::new();
     SOCKETS.get_or_init(Default::default)
 }
 
-/// Answer on the app's own socket, passing each connection on to `target`
-/// (the owner's server). Nothing happens when it answers already.
-pub fn open_socket(state: &AppState, id: &str, target: PathBuf) -> std::io::Result<()> {
+/// Answer on the app's own socket for `place`. Nothing happens when it
+/// answers already.
+fn open_socket(state: &AppState, id: &str, place: Place, target: Target) -> std::io::Result<()> {
     let mut open = sockets().lock().unwrap_or_else(|e| e.into_inner());
-    if open.get(id).is_some_and(|task| !task.is_finished()) {
+    let key = (id.to_string(), place);
+    if open.get(&key).is_some_and(Relay::is_open) {
         return Ok(());
     }
-    let dir = socket_dir(&state.config.data_dir, id);
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o750)
-            .create(&dir)?;
-        let meta = std::fs::symlink_metadata(&dir)?;
-        if !meta.file_type().is_dir() {
-            return Err(std::io::Error::other("its folder is not a folder"));
-        }
-        let path = dir.join("mysqld.sock");
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
-        let task = tokio::spawn(pass_on(listener, target)).abort_handle();
-        open.insert(id.to_string(), task);
-    }
+    open.remove(&key);
+    let path = socket_dir(&state.config.data_dir, id, place).join(SOCKET_FILE);
+    open.insert(key, Relay::open(&path, 0o750, 0o660, target)?);
     Ok(())
 }
 
-async fn pass_on(listener: UnixListener, target: PathBuf) {
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let Ok((mut app, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
-        let target = target.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            // MySQL off, or starting again: the app sees the connection end.
-            if let Ok(mut server) = UnixStream::connect(&target).await {
-                let _ = tokio::io::copy_bidirectional(&mut app, &mut server).await;
-            }
-        });
-    }
-}
-
-/// Stop answering on the app's socket (its database stays).
-pub fn close_socket(state: &AppState, id: &str) {
-    let task = sockets()
+/// Stop answering there, for the connections that are open too.
+fn close_socket(state: &AppState, id: &str, place: Place) {
+    sockets()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(id);
-    if let Some(task) = task {
-        task.abort();
-    }
-    let _ = std::fs::remove_file(socket_dir(&state.config.data_dir, id).join("mysqld.sock"));
+        .remove(&(id.to_string(), place));
+    // What an earlier run of RAST left.
+    let _ = std::fs::remove_file(socket_dir(&state.config.data_dir, id, place).join(SOCKET_FILE));
 }
 
-/// After RAST starts: open the sockets of the apps that use a database.
+/// After RAST starts: open the sockets of the deployments that run.
 pub fn spawn_sockets(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT p.id, u.username FROM sandbox_projects p JOIN users u ON u.id = p.owner_id
-             WHERE p.mysql = 1 AND p.mysql_password != ''",
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT DISTINCT d.project_id, d.server, p.owner_id FROM web_app_databases d
+             JOIN sandbox_projects p ON p.id = d.project_id
+             JOIN web_app_releases r ON r.database_id = d.id
+             WHERE d.password != ''
+               AND (r.number = p.live_release OR (r.state = 'staged' AND r.files = 1))",
         )
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
-        for (id, username) in rows {
-            let home = state.storage.home_dir(&username.to_ascii_lowercase());
-            if let Err(error) = open_socket(&state, &id, home.join(MYSQL_SOCKET)) {
+        for (id, server, owner) in rows {
+            let place = Place::read(&server);
+            let Some(target) = target_of(&state, owner, place).await else {
+                continue;
+            };
+            if let Err(error) = open_socket(&state, &id, place, target) {
                 tracing::warn!(project = %id, %error, "cannot open a web app's database socket");
             }
         }
@@ -358,26 +594,141 @@ pub fn spawn_sockets(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_mysql::{plain_name, usable_database};
+
+    fn project(id: &str, slug: &str) -> SandboxProject {
+        SandboxProject {
+            id: id.into(),
+            slug: slug.into(),
+            mysql: true,
+            ..SandboxProject::default()
+        }
+    }
 
     #[test]
     fn names_are_plain_and_fit_mysql() {
-        let user = user_name("3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f");
-        assert_eq!(user, "web_3f2b8c1e9a44");
-        assert!(plain_name(&user, 32));
         assert_eq!(database_name("my-shop"), "web_my_shop");
-        assert!(plain_name(&database_name(&"a".repeat(80)), 64));
-        assert!(!plain_name("web`; DROP", 64) && !plain_name("", 64));
-        let password = new_password();
-        assert!(plain_password(&password));
-        // Too short, or with a quote in it.
-        assert!(!plain_password(&password[..5]));
-        assert!(!plain_password(&format!("{}'", &password[1..])));
+        assert!(usable_database(&database_name(&"a".repeat(80))));
+
+        let app = project("3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f", "my-shop");
+        let user = user_name(&app, Place::Server, "orders");
+        assert!(
+            user.starts_with("web_my_shop_") && user.len() == 18,
+            "{user}"
+        );
+        assert_eq!(user, user_name(&app, Place::Server, "orders"));
+        // Another database, server or app: another user, so a password or a
+        // grant never holds for two.
+        let other = project("9f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f", "my-shop");
+        for same in [
+            user_name(&app, Place::Server, "web_my_shop"),
+            user_name(&app, Place::Account, "orders"),
+            user_name(&other, Place::Server, "orders"),
+        ] {
+            assert_ne!(user, same);
+        }
+        let long = project(&app.id, &"long-name-".repeat(5)[..48]);
+        assert!(plain_name(&user_name(&long, Place::Server, "x"), 32));
+    }
+
+    /// On a slow disk the first start of the owner's server outlasts one
+    /// wait: the worker says it goes on, and the deployment waits for it.
+    #[tokio::test]
+    async fn a_deployment_waits_for_the_owners_first_start() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::config::FileConfig {
+            data_dir: Some(dir.path().join("data")),
+            storage_dir: Some(dir.path().join("storage")),
+            packages_check_interval_minutes: Some(0),
+            worker_socket: Some(dir.path().join("run/worker.sock")),
+            ..Default::default()
+        };
+        let cfg = crate::config::Config::from_parts(None, file, |_| None).unwrap();
+        let state = AppState::new(cfg).await.unwrap();
+        let password = format!("Pw-{}-A1!", uuid::Uuid::new_v4().simple());
+        let role = crate::auth::Role::User;
+        let owner = crate::users::create(
+            &state.db,
+            &state.config,
+            "alice",
+            &password,
+            role,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let home = state.storage.home_dir("alice");
+        let client = home.join(MYSQL_CLIENT_FILE);
+        std::fs::create_dir_all(client.parent().unwrap()).unwrap();
+        std::fs::write(&client, "[client]\nuser=root\npassword=made-here\n").unwrap();
+        let spec = serde_json::from_value(serde_json::json!({
+            "id": MYSQL.app_id, "window": {"entry": "ui/app.js", "sdk": 1}
+        }))
+        .unwrap();
+        let app = crate::apphost::App::for_tests_in_package(
+            MYSQL.app_id,
+            MYSQL.package_id,
+            spec,
+            dir.path().join("mysql"),
+        );
+        state.apps.insert_for_tests(app);
+
+        let socket = MYSQL.control_socket(&state.config.worker_socket);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let worker = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            for answer in [
+                r#"{"ok":false,"code":"starting","message":"MySQL is still starting."}"#,
+                r#"{"ok":true,"state":"running"}"#,
+                r#"{"ok":false,"code":"unavailable","message":"the disk is full"}"#,
+            ] {
+                let (asked, _) = worker.accept().await.unwrap();
+                let mut asked = BufReader::new(asked);
+                asked.read_line(&mut String::new()).await.unwrap();
+                let line = format!("{answer}\n");
+                asked.write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        let started = owners_server(&state, owner.id).await.unwrap();
+        assert_eq!(started, (home, "made-here".to_string()));
+        let error = owners_server(&state, owner.id).await.unwrap_err();
+        assert_eq!(error, "MySQL could not start: the disk is full");
+    }
+
+    #[test]
+    fn the_next_deployments_database_follows_the_settings() {
+        let mut app = project("3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f", "my-shop");
+        assert_eq!(
+            wanted(&app),
+            Some((Place::Account, "web_my_shop".to_string()))
+        );
+        app.mysql_server = Place::Server;
+        app.mysql_database = "orders".into();
+        assert_eq!(wanted(&app), Some((Place::Server, "orders".to_string())));
+        app.mysql = false;
+        assert_eq!(wanted(&app), None);
+    }
+
+    #[test]
+    fn each_server_has_a_socket_folder_of_its_own() {
+        let data = Path::new("/d");
+        let id = "3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f";
+        assert_eq!(
+            socket_dir(data, id, Place::Account),
+            Path::new("/d/webapps").join(id).join("mysql")
+        );
+        assert_ne!(
+            socket_dir(data, id, Place::Account),
+            socket_dir(data, id, Place::Server)
+        );
     }
 
     #[test]
     fn the_app_gets_laravels_names_and_a_url() {
         let password = new_password();
-        let env = env("web_shop", "web_abc", &password);
+        let env = names("web_shop", "web_abc", &password);
         assert_eq!(env["DB_SOCKET"], SOCKET);
         assert_eq!(env["DB_DATABASE"], "web_shop");
         assert_eq!(
@@ -387,31 +738,6 @@ mod tests {
         for name in env.keys() {
             assert!(containers::valid_env_name(name), "{name}");
         }
-    }
-
-    #[tokio::test]
-    async fn the_apps_socket_passes_each_connection_on() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let dir = tempfile::tempdir().unwrap();
-        let (front, back) = (dir.path().join("app.sock"), dir.path().join("server.sock"));
-        // No server yet: the app's connection simply ends.
-        tokio::spawn(pass_on(UnixListener::bind(&front).unwrap(), back.clone()));
-        let mut early = UnixStream::connect(&front).await.unwrap();
-        let mut nothing = Vec::new();
-        early.read_to_end(&mut nothing).await.unwrap();
-        assert!(nothing.is_empty());
-        let server = UnixListener::bind(&back).unwrap();
-        tokio::spawn(async move {
-            let (mut one, _) = server.accept().await.unwrap();
-            let mut asked = [0u8; 5];
-            one.read_exact(&mut asked).await.unwrap();
-            one.write_all(&asked).await.unwrap();
-        });
-        let mut app = UnixStream::connect(&front).await.unwrap();
-        app.write_all(b"hello").await.unwrap();
-        let mut answer = [0u8; 5];
-        app.read_exact(&mut answer).await.unwrap();
-        assert_eq!(&answer, b"hello");
     }
 
     #[test]

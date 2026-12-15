@@ -67,19 +67,39 @@ pub enum Made {
     There,
 }
 
+async fn token(state: &AppState) -> AppResult<Option<String>> {
+    let kept = get_setting(&state.db, TOKEN).await.unwrap_or_default();
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    state
+        .secrets
+        .decrypt_string(&kept)
+        .map(Some)
+        .map_err(|_| AppError::internal("cannot read the Cloudflare token"))
+}
+
+/// The names of the zones the token may see; none without a token.
+pub async fn zones(state: &AppState) -> AppResult<Vec<String>> {
+    let Some(token) = token(state).await? else {
+        return Ok(Vec::new());
+    };
+    let found =
+        blocking(move || call(&token, "GET", "/zones?status=active&per_page=50", None)).await?;
+    Ok(found["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|zone| domains::clean_domain(zone["name"].as_str()?).ok())
+        .collect())
+}
+
 /// Add the record `name` needs (a domain, or `*.<base>`) to its Cloudflare
 /// zone.
 pub async fn make_record(state: &AppState, name: &str) -> AppResult<Made> {
-    let kept = get_setting(&state.db, TOKEN)
-        .await
-        .filter(|kept| !kept.is_empty())
-        .ok_or_else(|| {
-            AppError::bad_request("give RAST a Cloudflare API token first (Domains → Cloudflare)")
-        })?;
-    let token = state
-        .secrets
-        .decrypt_string(&kept)
-        .map_err(|_| AppError::internal("cannot read the Cloudflare token"))?;
+    let token = token(state).await?.ok_or_else(|| {
+        AppError::bad_request("give RAST a Cloudflare API token first (Domains → Cloudflare)")
+    })?;
     let target = domains::target(&state.db)
         .await
         .ok_or_else(|| AppError::bad_request("tell RAST first how people reach this server"))?;
@@ -144,6 +164,11 @@ fn add(token: &str, name: &str, target: &Target) -> AppResult<Made> {
         if kind == wanted["type"]
             && content.eq_ignore_ascii_case(wanted["content"].as_str().unwrap_or_default())
         {
+            if wanted["proxied"] == true && record["proxied"] == false {
+                return Err(AppError::conflict(format!(
+                    "{name} leads to the tunnel already, but its record's proxy is off; turn it on at Cloudflare (the orange cloud)"
+                )));
+            }
             return Ok(Made::There);
         }
         return Err(AppError::conflict(format!(

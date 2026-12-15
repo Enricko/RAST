@@ -33,6 +33,7 @@ pub mod sandbox;
 pub mod secrets;
 pub mod security;
 pub mod server;
+pub mod server_mysql;
 pub mod sessions;
 pub mod state;
 pub mod storage;

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use super::{clean_command, clean_health_path, clean_rel_dir};
 
 pub const NAME: &str = "rast.toml";
-const MAX_BYTES: u64 = 64 * 1024;
+pub const MAX_BYTES: u64 = 64 * 1024;
 /// The most paths kept in `/data`.
 pub const MAX_PERSIST: usize = 20;
 
@@ -41,35 +41,43 @@ pub struct ProjectFile {
 
 /// The project's `rast.toml`, checked; `Ok(None)` when it has none.
 pub fn read(dir: &Path) -> Result<Option<ProjectFile>, String> {
+    match text_of(dir, NAME)? {
+        Some(text) => parse(&text).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The text of a file of the project's own; `Ok(None)` when it has none.
+pub fn text_of(dir: &Path, name: &str) -> Result<Option<String>, String> {
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
     // Opened without following a link, and looked at as opened: a link or
     // a pipe put in its place is never read.
     let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join(NAME));
+        .open(dir.join(name));
     let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(format!("{NAME} has to be a file of the project"))
+            return Err(format!("{name} has to be a file of the project"))
         }
-        Err(e) => return Err(format!("cannot read {NAME}: {e}")),
+        Err(e) => return Err(format!("cannot read {name}: {e}")),
     };
     let meta = file
         .metadata()
-        .map_err(|e| format!("cannot read {NAME}: {e}"))?;
+        .map_err(|e| format!("cannot read {name}: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("{NAME} has to be a file of the project"));
+        return Err(format!("{name} has to be a file of the project"));
     }
     let mut text = String::new();
     file.take(MAX_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read {NAME}: {e}"))?;
+        .map_err(|e| format!("cannot read {name}: {e}"))?;
     if text.len() as u64 > MAX_BYTES {
-        return Err(format!("{NAME} is larger than 64 KB"));
+        return Err(format!("{name} is larger than 64 KB"));
     }
-    parse(&text).map(Some)
+    Ok(Some(text))
 }
 
 pub fn parse(text: &str) -> Result<ProjectFile, String> {

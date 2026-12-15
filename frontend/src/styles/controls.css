@@ -169,6 +169,43 @@
   font-size: var(--font-size);
 }
 
+/* The windows of phpMyAdmin, MySQL and VS Code shipped with buttons that had
+   no style: the browser's grey, with the window's own text colour on it, could
+   not be read in the dark theme. Installed versions get the secondary button
+   here; newer ones use `.btn` themselves. */
+:is(.pma-store, .pma-retry, .vsc-retry, .mysql-admin, .mysql-toggle, .mysql-copy):not(.btn) {
+  appearance: none;
+  -webkit-appearance: none;
+  height: var(--control-h);
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--font-size-sm);
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+:is(.pma-store, .pma-retry, .vsc-retry, .mysql-admin, .mysql-toggle, .mysql-copy):not(.btn):hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+:is(.pma-store, .pma-retry, .vsc-retry, .mysql-admin, .mysql-toggle, .mysql-copy):not(.btn):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+:is(.pma-store, .pma-retry, .vsc-retry, .mysql-admin, .mysql-toggle, .mysql-copy):not(.btn):disabled {
+  background: transparent;
+  border-color: var(--border-subtle);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
 /* Loading state: spinner before the label, geometry unchanged. */
 .btn.is-loading {
   position: relative;
@@ -1495,6 +1532,7 @@ input[type="radio"]:disabled {
 }
 
 .accent-preview {
+  margin-top: 10px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;

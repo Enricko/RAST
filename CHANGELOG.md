@@ -11,6 +11,15 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **A terminal for each web app.** An app's **Terminal** tab opens a shell in
+  its live deployment, as the app runs there: in its folder, as RAST's service
+  account, with its variables and its database. It is for what a deployment
+  does not do by itself, such as a database migration: for Laravel, Laravel
+  for Rust, Django and Rails the tab shows the command, puts it at the prompt,
+  and can make it the **Last command** of each deployment. The session stays
+  while another tab is open, and the tab offers one in a newer deployment once
+  that is live. Only the container RAST made for the app opens one
+  ([docs/USER-GUIDE.md](docs/USER-GUIDE.md#an-apps-terminal-and-its-migrations)).
 - MySQL in App Center works like PHP: **Install** and **Update** are about the
   one MySQL of the whole server, for every account, website and service, root
   included. App Center finds the MySQL or MariaDB a server already runs and
@@ -20,13 +29,96 @@ this file by `scripts/changelog-section.sh`.
   checks that every database is there. The MySQL app, which gives an account a
   server of its own, has its own part on the page
   ([docs/MYSQL.md](docs/MYSQL.md#the-servers-own-mysql)).
+- **Web Apps and phpMyAdmin work with the server's MySQL too**, not only with
+  an account's own. An app's **Database** tab has the choice, and takes
+  a database that is there already or makes a new one; the app gets a MySQL
+  user that can use only that database. Each deployment keeps the database it
+  was made with, so rolling back brings it back. Administrators' phpMyAdmin
+  (package 5.2.3.1 or newer) switches between both servers in its window, and
+  signs in to the server's without a password to type
+  ([docs/MYSQL.md](docs/MYSQL.md#web-apps-and-phpmyadmin-on-either-mysql)).
+  Database schema v50 → v51.
+- **A web app's Variables show its `.env`.** Each variable of the project's
+  file is there with its value; one changed on the page is kept by RAST and
+  goes before the file, which stays as it is. The page also shows the other
+  `.env` files, adds the names of `.env.example` the app does not have yet,
+  fills in what visitors need where the file has settings for a developer's
+  computer (`APP_DEBUG=true`, `APP_URL=http://localhost`), hides passwords and
+  keys, and says when the `.env` changed after the last deployment. **New web
+  app** does the same before the first one.
+- **A domain says where it is on its way to the app**: its DNS at Cloudflare,
+  the DNS record, the tunnel, HTTPS. The step it waits at names the reason and
+  what to do, such as the nameservers to replace, the record to add or the rule
+  of the tunnel that sends the name elsewhere.
+- **RAST finds the Cloudflare Tunnel of the server by itself**, with its ID,
+  whether it is connected and whether it hands names to RAST, so a domain can
+  be connected without setting anything up first. It reads only the status page
+  of `cloudflared` and changes nothing there. Web Apps offers names that are
+  free for an app, connects `www` along with a domain, and with an API token
+  makes the DNS record in the same press.
 
 ### Changed
 
+- **Web Apps has a new window.** The first page lists every app with its state,
+  its address and the one thing to do next. An app has a page of its own with
+  Overview, Deployments, Domains, Variables, Database, Logs and Settings;
+  adding an app is a page that says what RAST found in the folder. Settings
+  that are seldom changed stay folded, everything fits a phone, and changes
+  that wait for a deployment show on every device.
+- An app's **Variables** hold only what you put there: the database's, which
+  RAST gives the app, are shown apart from them.
+- A web app's variable may use another one, as in a `.env`:
+  `MAIL_FROM_NAME=${APP_NAME}` gives the app the name. Pasted from a Laravel
+  `.env`, such a line reached the app as it was written.
+- phpMyAdmin goes on when an account switches its own MySQL off while
+  phpMyAdmin is open on the server's.
 - What apt installs, updates or removes shows in App Center within a minute
   (a runtime the server updated by itself, for one), instead of at the next
   catalog check. App Center's **Check for updates** also lets apt look.
 - What App Center installed or updated shows as one notification.
+- The taskbar fits phones, upright and on their side. Its controls are
+  finger-sized and the tray keeps notifications, the clock and your account, so
+  the apps get the room; the connection shows there only while it is down.
+  **Connection status** and **Full screen** are in the account menu, next to
+  the theme. Apps that do not fit scroll with a swipe (only the first five
+  showed before, so an open window could have no button).
+- On a wider screen that runs short of room, the taskbar drops the date and your
+  name before the app names.
+- The dialogs of **Users & Groups** have tabs, with a count of what is set on
+  each, and Save stays in view. Each app's row says what it is for and whether
+  it is open by default; choosing **Allow** for App Center, Terminal or the
+  server's folders says what that hands over.
+- **Users & Groups** on a phone shows each account's role and status and its
+  menu, which were off the screen.
+
+### Fixed
+
+- The buttons and messages in the windows of **phpMyAdmin**, **MySQL** and
+  **VS Code** can be read in the dark theme, also in the versions installed now.
+- **Users & Groups** lists every app in a group's and an account's rules. Mail,
+  Web Apps and the apps from App Center (VS Code, Browser, MySQL, WordCraft…)
+  were missing, so no rule could be set for them there.
+- A group or account with a rule for an app that was uninstalled can be saved
+  again. The rule stays, shows as **Not installed**, and can be cleared.
+- The account menu in the **Users** table is no longer outside the window at its
+  usual size.
+- The unread count no longer covers the bell in the taskbar.
+- The account, connection and clock panels scroll on a short screen instead of
+  running off its top.
+- An account's MySQL that takes long to start the first time, on a slow disk,
+  is said to be starting; it read "MySQL did not start" although it did. A web
+  app's deployment waits for it.
+
+### Security
+
+- phpMyAdmin (package 5.2.3.1) runs nothing that is kept in a database. It
+  took bookmarks from any open database that had phpMyAdmin's own tables, so a
+  web app could write a query there that ran as `root` once its table was
+  opened. Its saved queries, history and designer pages are off for that.
+- A link or picture on another site, or on a web app's own domain, opens no
+  page of phpMyAdmin.
+- RAST follows no link in a home folder to an account's MySQL socket and
+  password file.
 
 ### Planned
 

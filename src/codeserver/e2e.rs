@@ -14,7 +14,10 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::json;
-use tokio::net::{TcpStream, UnixListener};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpStream, UnixListener},
+};
 use tokio_tungstenite::{
     client_async,
     tungstenite::{client::IntoClientRequest, Message as Msg},
@@ -1023,6 +1026,19 @@ async fn phpmyadmin_is_the_account_s_own_below_its_own_prefix() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("sql=SELECT"));
+    // A link or picture on another site, or on a web app's own name under
+    // RAST's domain, opens none of its pages; an address typed in does.
+    for (from, opens) in [
+        ("cross-site", false),
+        ("same-site", false),
+        ("same-origin", true),
+        ("none", true),
+    ] {
+        let (status, _, body) = rig
+            .send("GET", page, Some(&boss), &[("sec-fetch-site", from)], "")
+            .await;
+        assert_eq!(status == StatusCode::OK, opens, "{from}: {status} {body}");
+    }
 
     // Others need a grant, and never reach someone else's.
     for path in [page, "/api/phpmyadmin/status", "/api/mysql/status"] {
@@ -1115,6 +1131,28 @@ async fn phpmyadmin_needs_mysql_which_stays_switched_on() {
         seen["socket"],
         "/home/boss/.local/share/rast-mysql/mysqld.sock"
     );
+
+    // Its first start can outlast a request: it goes on, and its window is
+    // told to ask again instead of that it failed.
+    let socket = MYSQL.control_socket(&rig.state.config.worker_socket);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let worker = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((asked, _)) = worker.accept().await {
+            let mut asked = BufReader::new(asked);
+            asked.read_line(&mut String::new()).await.unwrap();
+            let answer =
+                json!({"ok": false, "code": "starting", "message": "MySQL is still starting."});
+            let _ = asked.write_all(format!("{answer}\n").as_bytes()).await;
+        }
+    });
+    let (status, _, body) = rig
+        .send("POST", "/api/mysql/start", Some(&boss), &headers, "")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["state"], "preparing");
+    assert_eq!(seen["message"], "MySQL is still starting.");
 
     // Switched off: phpMyAdmin goes with it.
     let (status, _, body) = rig
