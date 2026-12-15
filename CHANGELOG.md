@@ -20,6 +20,12 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+### Fixed
+
+- File Station shows the names of files in a window of 900 to about 1,000
+  pixels with the Details pane open: the list gives up its Type column first,
+  then Date, where the names used to shrink to nothing.
+
 ## [0.14.0] - 2026-12-15
 
 Notepad arrives for text files, like Windows Notepad, and takes the place of
