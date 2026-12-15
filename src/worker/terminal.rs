@@ -52,11 +52,16 @@ const EXIT_DRAIN: Duration = Duration::from_millis(500);
 /// After a hang-up, `docker exec` gets this long to end before it is killed.
 const HANGUP_GRACE: Duration = Duration::from_secs(3);
 
-/// A shell that is running and connected to the worker's pseudo terminal.
-struct Session {
+/// A shell that runs on a pseudo terminal of the worker's.
+pub(super) struct Shell {
     _permit: OwnedSemaphorePermit,
     child: Child,
     master: AsyncFd<OwnedFd>,
+}
+
+/// A shell in the container a `container-exec` request named.
+struct Session {
+    shell: Shell,
     container: String,
     cols: u16,
     rows: u16,
@@ -64,7 +69,7 @@ struct Session {
 
 /// How a session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End {
+pub(super) enum End {
     /// The shell exited with this status.
     Exited(i32),
     /// The server closed the session or went away.
@@ -85,7 +90,7 @@ pub(super) async fn serve(
     sessions: &Arc<Semaphore>,
 ) {
     let id = request.id.clone();
-    let mut session = match prepare(&request, options, sessions).await {
+    let session = match prepare(&request, options, sessions).await {
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(
@@ -104,31 +109,41 @@ pub(super) async fn serve(
     );
     let short = session.container.chars().take(12).collect::<String>();
     if write_response(&mut writer, &accepted).await.is_err() {
-        hang_up(session.child, session.master).await;
+        session.shell.hang_up().await;
         return;
     }
     tracing::info!(container = %short, "terminal opened");
+    let end = attach(session.shell, reader, &mut writer).await;
+    tracing::info!(container = %short, ?end, "terminal closed");
+}
 
-    let end = bridge(reader, &mut writer, &session.master, &mut session.child).await;
+/// Bridge the shell and its client until one of them ends, tell the client
+/// how it ended, and hang the shell up.
+pub(super) async fn attach(
+    mut shell: Shell,
+    reader: BufReader<OwnedReadHalf>,
+    writer: &mut OwnedWriteHalf,
+) -> End {
+    let end = bridge(reader, writer, &shell.master, &mut shell.child).await;
     match end {
         End::Exited(code) => {
-            let _ = write_frame(&mut writer, &Frame::Exit(code)).await;
+            let _ = write_frame(writer, &Frame::Exit(code)).await;
         }
         End::Idle => {
             let notice = format!(
                 "\r\n[Terminal closed after {} minutes without input]\r\n",
                 EXEC_IDLE_TIMEOUT.as_secs() / 60
             );
-            let _ = write_frame(&mut writer, &Frame::Data(notice.into_bytes())).await;
-            let _ = write_frame(&mut writer, &Frame::Exit(-1)).await;
+            let _ = write_frame(writer, &Frame::Data(notice.into_bytes())).await;
+            let _ = write_frame(writer, &Frame::Exit(-1)).await;
         }
         End::Failed => {
-            let _ = write_frame(&mut writer, &Frame::Exit(-1)).await;
+            let _ = write_frame(writer, &Frame::Exit(-1)).await;
         }
         End::ClientClosed => {}
     }
-    hang_up(session.child, session.master).await;
-    tracing::info!(container = %short, ?end, "terminal closed");
+    shell.hang_up().await;
+    end
 }
 
 /// Validate, check the container and start the shell.
@@ -168,9 +183,29 @@ async fn prepare(
         .ok_or_else(|| WorkerError::command_failed("docker inspect returned another container"))?
         .to_string();
 
+    let shell = open_shell(options, &[], &container, SHELL_SCRIPT, (cols, rows), permit)?;
+    Ok(Session {
+        shell,
+        container,
+        cols,
+        rows,
+    })
+}
+
+/// Start `docker exec -i -t <extra…> <container> sh -c <script>` on a new
+/// pseudo terminal of `cols` × `rows`. `extra` are options of `docker exec`
+/// (`--user`, `--workdir`) and `script` fixed text: nothing of the client's.
+pub(super) fn open_shell(
+    options: &WorkerOptions,
+    extra: &[&str],
+    container: &str,
+    script: &str,
+    (cols, rows): (u16, u16),
+    permit: OwnedSemaphorePermit,
+) -> Result<Shell, WorkerError> {
     let (master, slave) = open_pty(cols, rows)
         .map_err(|error| WorkerError::unavailable(format!("cannot open a terminal: {error}")))?;
-    let child = spawn_shell(options, &container, slave)?;
+    let child = spawn_shell(options, extra, container, script, slave)?;
     set_nonblocking(master.as_raw_fd()).map_err(|error| {
         WorkerError::unavailable(format!("cannot configure the terminal: {error}"))
     })?;
@@ -180,13 +215,10 @@ async fn prepare(
         let (_, error) = error.into_parts();
         WorkerError::unavailable(format!("cannot watch the terminal: {error}"))
     })?;
-    Ok(Session {
+    Ok(Shell {
         _permit: permit,
         child,
         master,
-        container,
-        cols,
-        rows,
     })
 }
 
@@ -217,7 +249,9 @@ async fn inspect_container(options: &WorkerOptions, id: &str) -> Result<Value, W
 /// `docker exec -i -t` with the pseudo terminal as its controlling terminal.
 fn spawn_shell(
     options: &WorkerOptions,
+    extra: &[&str],
     container: &str,
+    script: &str,
     slave: OwnedFd,
 ) -> Result<Child, WorkerError> {
     let mut command = docker_command(options);
@@ -230,11 +264,9 @@ fn spawn_shell(
             "TERM=xterm-256color",
             "-e",
             "COLORTERM=truecolor",
-            container,
-            "sh",
-            "-c",
-            SHELL_SCRIPT,
         ])
+        .args(extra)
+        .args([container, "sh", "-c", script])
         .env("TERM", "xterm-256color");
     spawn_on_pty(command, slave).map_err(|error| {
         WorkerError::unavailable(format!(
@@ -353,15 +385,20 @@ async fn bridge(
     end
 }
 
-/// Close the terminal (a hang-up for `docker exec`), then make sure the
-/// process is gone.
-async fn hang_up(mut child: Child, master: AsyncFd<OwnedFd>) {
-    drop(master);
-    if tokio::time::timeout(HANGUP_GRACE, child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+impl Shell {
+    /// Close the terminal (a hang-up for `docker exec`), then make sure the
+    /// process is gone.
+    pub(super) async fn hang_up(self) {
+        let Shell {
+            mut child, master, ..
+        } = self;
+        drop(master);
+        if tokio::time::timeout(HANGUP_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
     }
 }

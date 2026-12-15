@@ -1,7 +1,10 @@
 //! Container terminals over WebSocket (admin only).
 //!
 //! `GET /api/docker/containers/{id}/terminal` upgrades to a WebSocket that is
-//! bridged to a `container-exec` session of the privileged worker.
+//! bridged to a `container-exec` session of the privileged worker, and
+//! `GET /api/studio/projects/{id}/terminal` to a shell in a web app's live
+//! deployment, as the app runs there (the worker's
+//! [`crate::studio::containers::Request::Terminal`]). Both speak the same.
 //!
 //! Browser → server:
 //! * first, within 10 seconds, a text message
@@ -52,6 +55,7 @@ use crate::{
     },
     error::{AppError, AppResult},
     state::AppState,
+    studio,
 };
 
 /// The browser must send its start message within this time.
@@ -62,10 +66,12 @@ const SESSION_CHECK: Duration = Duration::from_secs(60);
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/docker/containers/{id}/terminal",
-        get(container_terminal),
-    )
+    Router::new()
+        .route(
+            "/api/docker/containers/{id}/terminal",
+            get(container_terminal),
+        )
+        .route("/api/studio/projects/{id}/terminal", get(app_terminal))
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,7 +140,112 @@ pub(crate) fn same_origin(headers: &HeaderMap, cfg: &Config) -> bool {
         .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host.trim()))
 }
 
-async fn run_terminal(mut socket: WebSocket, state: AppState, user: AuthUser, id: String) {
+/// GET /api/studio/projects/{id}/terminal — WebSocket upgrade.
+pub async fn app_terminal(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> AppResult<Response> {
+    if !same_origin(&headers, &state.config) {
+        return Err(AppError::Forbidden(
+            "terminals open only from the RAST page itself",
+        ));
+    }
+    let user = admin.0;
+    let project = studio::owned_project(&state.db, &user, &id).await?;
+    Ok(upgrade
+        .max_message_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| run_app_terminal(socket, state, user, project.id)))
+}
+
+async fn run_app_terminal(mut socket: WebSocket, state: AppState, user: AuthUser, id: String) {
+    let Some(size) = started(&mut socket, &state, &user).await else {
+        return;
+    };
+    let entry = |name: &str, number: Option<u32>| {
+        let entry = AuditLog::new("webapp.terminal")
+            .actor(&user)
+            .object("webapp", name);
+        match number {
+            Some(number) => entry.detail(format!("deployment #{number}")),
+            None => entry,
+        }
+    };
+    let (name, number, opened) = match open_app(&state, &id, size).await {
+        Ok(parts) => parts,
+        Err((name, number, error)) => {
+            let message = error.public_message();
+            let failed = entry(&name, number).failure().detail(message.clone());
+            audit::record_with_events(&state.db, &state.events, failed).await;
+            refuse(&mut socket, &message).await;
+            return;
+        }
+    };
+    let opened_entry = entry(&name, Some(number)).success();
+    audit::record_with_events(&state.db, &state.events, opened_entry).await;
+    let ready = json!({"type": "ready", "container": format!("deployment #{number}")}).to_string();
+    if socket.send(Message::Text(ready.into())).await.is_err() {
+        return;
+    }
+    bridge(socket, opened, &state, &user).await;
+}
+
+type AppOpenError = (String, Option<u32>, AppError);
+
+/// The app's live deployment, and a shell in it.
+async fn open_app(
+    state: &AppState,
+    id: &str,
+    size: (u16, u16),
+) -> Result<(String, u32, TerminalSession), AppOpenError> {
+    let project = studio::get_project(&state.db, id)
+        .await
+        .map_err(|error| (String::new(), None, error))?
+        .ok_or((String::new(), None, AppError::NotFound("project not found")))?;
+    let name = project.name.clone();
+    let fail = |number: Option<u32>, error: AppError| (name.clone(), number, error);
+    let Some(number) = project.live_release.filter(|_| project.deployed) else {
+        return Err(fail(
+            None,
+            AppError::conflict("Deploy the app first: its terminal opens in the live deployment."),
+        ));
+    };
+    if project.stopped {
+        return Err(fail(
+            Some(number),
+            AppError::conflict("The app is stopped. Start it to open a terminal in it."),
+        ));
+    }
+    let live = studio::deploy::release(&state.db, &project.id, number)
+        .await
+        .map_err(|error| fail(Some(number), error))?
+        .ok_or_else(|| {
+            fail(
+                Some(number),
+                AppError::conflict("The live deployment is not known."),
+            )
+        })?;
+    if live.mode != "server" {
+        return Err(fail(
+            Some(number),
+            AppError::conflict(
+                "These are pages: no program of the app's runs, so there is no terminal.",
+            ),
+        ));
+    }
+    let session = state
+        .studio
+        .terminal(&project.id, number, &live.image, size)
+        .await
+        .map_err(|refused| fail(Some(number), AppError::conflict(refused.message)))?;
+    Ok((name, number, session))
+}
+
+/// The browser's first message, with the session's CSRF token: the size of
+/// its terminal. `None` when it did not come, and the browser was told.
+async fn started(socket: &mut WebSocket, state: &AppState, user: &AuthUser) -> Option<(u16, u16)> {
     let start = match tokio::time::timeout(START_TIMEOUT, socket.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => {
             serde_json::from_str::<ClientMessage>(text.as_str()).ok()
@@ -142,23 +253,24 @@ async fn run_terminal(mut socket: WebSocket, state: AppState, user: AuthUser, id
         _ => None,
     };
     let Some(ClientMessage::Start { csrf, cols, rows }) = start else {
-        refuse(
-            &mut socket,
-            "The terminal did not start correctly. Try again.",
-        )
-        .await;
-        return;
+        refuse(socket, "The terminal did not start correctly. Try again.").await;
+        return None;
     };
     if !csrf::verify_token(&csrf, &state.secrets, &user.session_id) {
         refuse(
-            &mut socket,
+            socket,
             "Your session could not be verified. Reload the page.",
         )
         .await;
-        return;
+        return None;
     }
-    let (cols, rows) = clamp_size(cols, rows);
+    Some(clamp_size(cols, rows))
+}
 
+async fn run_terminal(mut socket: WebSocket, state: AppState, user: AuthUser, id: String) {
+    let Some((cols, rows)) = started(&mut socket, &state, &user).await else {
+        return;
+    };
     let (container_id, name, opened) = match open(&state, &id, cols, rows).await {
         Ok(parts) => parts,
         Err((container_id, name, error)) => {

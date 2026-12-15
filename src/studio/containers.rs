@@ -21,9 +21,13 @@ use tokio::{
 
 use crate::{
     codeserver::{parse_answer, Refused},
+    docker::{exec::read_line_capped, TerminalSession},
     resources::Limits,
     server_mysql::Place,
 };
+
+/// How long the worker may take to open a terminal.
+const TERMINAL_WAIT: Duration = Duration::from_secs(30);
 
 /// The port an app listens on inside its container (`$PORT`).
 pub const APP_PORT: u16 = 8080;
@@ -188,6 +192,18 @@ pub enum Request {
         release: u32,
         lines: u32,
     },
+    /// A shell in the release's running container, as the app runs there:
+    /// after the answer, `{container}`, the same connection carries the
+    /// frames of [`crate::docker::exec`] until the shell ends.
+    Terminal {
+        app: String,
+        release: u32,
+        /// What it runs in ([`crate::studio::plan::Plan::image`]).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        image: String,
+        cols: u16,
+        rows: u16,
+    },
     /// `{containers: [Listed…]}`.
     List,
 }
@@ -228,13 +244,65 @@ impl Client {
         }
     }
 
-    async fn exchange(&self, request: &Request) -> Result<Value, Refused> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|_| Refused {
-                code: "off".into(),
-                message: "apps with a build or a server need Docker: turn it on in App Center (Docker), then deploy again".into(),
+    /// Open a shell in the release's running container
+    /// ([`Request::Terminal`]); dropping the session hangs it up.
+    pub async fn terminal(
+        &self,
+        app: &str,
+        release: u32,
+        image: &str,
+        (cols, rows): (u16, u16),
+    ) -> Result<TerminalSession, Refused> {
+        let request = Request::Terminal {
+            app: app.to_string(),
+            release,
+            image: image.to_string(),
+            cols,
+            rows,
+        };
+        let lost = |e: std::io::Error| Refused {
+            code: "unavailable".into(),
+            message: format!("lost the Docker helper: {e}"),
+        };
+        let open = async {
+            let (read, mut write) = self.connect().await?.into_split();
+            let mut line = serde_json::to_vec(&request).map_err(|e| Refused {
+                code: "invalid".into(),
+                message: e.to_string(),
             })?;
+            line.push(b'\n');
+            write.write_all(&line).await.map_err(lost)?;
+            let mut reader = BufReader::new(read);
+            let answer = read_line_capped(&mut reader, 64 * 1024)
+                .await
+                .map_err(lost)?
+                .unwrap_or_default();
+            let info = parse_answer(&String::from_utf8_lossy(&answer))?;
+            Ok(TerminalSession {
+                reader,
+                writer: write,
+                info,
+            })
+        };
+        tokio::time::timeout(TERMINAL_WAIT, open)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Refused {
+                    code: "unavailable".into(),
+                    message: "the Docker helper did not open the terminal in time".into(),
+                })
+            })
+    }
+
+    async fn connect(&self) -> Result<UnixStream, Refused> {
+        UnixStream::connect(&self.socket).await.map_err(|_| Refused {
+            code: "off".into(),
+            message: "apps with a build or a server need Docker: turn it on in App Center (Docker), then deploy again".into(),
+        })
+    }
+
+    async fn exchange(&self, request: &Request) -> Result<Value, Refused> {
+        let stream = self.connect().await?;
         let lost = |e: std::io::Error| Refused {
             code: "unavailable".into(),
             message: format!("lost the Docker helper: {e}"),

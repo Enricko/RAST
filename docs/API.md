@@ -285,6 +285,13 @@ lost admin role sends an `error` message and closes the terminal. A terminal
 without keyboard input for 60 minutes is closed. Every opening is audited as
 `docker.container.exec` (success or failure, never the typed commands).
 
+`GET /api/studio/projects/{id}/terminal` speaks the same, for a web app: a
+shell in its live deployment, as the app runs there (its user, `/app`, its
+variables and database). It is refused with an `error` message when the app
+is not deployed, is stopped, serves pages, or when its container is not the
+one RAST made for it; `ready` names the deployment (`"deployment #3"`).
+Openings are audited as `webapp.terminal`.
+
 ## Terminal
 
 Root shells on the server for administrators; shells in their own sandbox

@@ -4,7 +4,7 @@
 import type { AppContext } from "../../core/app";
 import type { ProjectView } from "./model";
 
-export type Tab = "overview" | "deployments" | "domains" | "variables" | "database" | "logs" | "settings";
+export type Tab = "overview" | "deployments" | "domains" | "variables" | "database" | "logs" | "terminal" | "settings";
 
 /** Where the window is. */
 export type Place =

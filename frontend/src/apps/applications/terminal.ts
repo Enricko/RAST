@@ -1,5 +1,6 @@
 // Interactive terminal into one container: xterm.js (loaded on first use)
-// over a WebSocket to /api/docker/containers/{id}/terminal.
+// over a WebSocket to /api/docker/containers/{id}/terminal, or to another
+// address that speaks the same (a web app's, in Web Apps).
 
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
@@ -8,6 +9,10 @@ import { copyText, errorMessage } from "../../core/ui";
 
 export interface TerminalView {
   el: HTMLElement;
+  /** End this session and open a new one. */
+  restart(): void;
+  /** Type text at the prompt, as a paste: it does not run until Enter. */
+  paste(text: string): void;
   dispose(): void;
 }
 
@@ -20,8 +25,13 @@ type Phase = "loading" | "connecting" | "ready" | "ended" | "failed";
 
 /** WebSocket address of a container's terminal, on the page's own host. */
 export function terminalUrl(location: Pick<Location, "protocol" | "host">, id: string): string {
+  return socketUrl(location, `/api/docker/containers/${encodeURIComponent(id)}/terminal`);
+}
+
+/** WebSocket address of an API path, on the page's own host. */
+export function socketUrl(location: Pick<Location, "protocol" | "host">, path: string): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${scheme}//${location.host}/api/docker/containers/${encodeURIComponent(id)}/terminal`;
+  return `${scheme}//${location.host}${path}`;
 }
 
 /** Parse a text message from the server; anything unexpected is ignored. */
@@ -81,7 +91,9 @@ export const TERMINAL_THEME = {
   brightWhite: "#ffffff",
 };
 
-export function mountTerminal(options: { ctx: AppContext; id: string; name: string }): TerminalView {
+/** `path`: the terminal's API path; a Docker container's by default.
+ * `onReady`: each time a session opens. */
+export function mountTerminal(options: { ctx: AppContext; id: string; name: string; path?: string; onReady?: () => void }): TerminalView {
   const { ctx } = options;
   let disposed = false;
   let phase: Phase = "loading";
@@ -103,11 +115,13 @@ export function mountTerminal(options: { ctx: AppContext; id: string; name: stri
   const el = h("div", { class: "dk-term-wrap" }, h("div", { class: "dk-log-toolbar dk-term-toolbar" }, status, h("div", { class: "app-toolbar-spacer" }), againButton, copyButton), notice, screen);
 
   copyButton.addEventListener("click", () => void copySelection());
-  againButton.addEventListener("click", () => {
+  againButton.addEventListener("click", () => restart());
+
+  function restart(): void {
     if (!term) return;
     term.reset();
     connect();
-  });
+  }
 
   function setPhase(next: Phase, text: string): void {
     phase = next;
@@ -193,7 +207,7 @@ export function mountTerminal(options: { ctx: AppContext; id: string; name: stri
     closeSocket();
     showNotice(null);
     setPhase("connecting", "Connecting…");
-    const ws = new WebSocket(terminalUrl(window.location, options.id));
+    const ws = new WebSocket(options.path ? socketUrl(window.location, options.path) : terminalUrl(window.location, options.id));
     ws.binaryType = "arraybuffer";
     socket = ws;
     ws.addEventListener("open", () => {
@@ -213,6 +227,7 @@ export function mountTerminal(options: { ctx: AppContext; id: string; name: stri
         setPhase("ready", `Connected to ${message.container || options.name}`);
         fitSoon();
         term.focus();
+        options.onReady?.();
       } else if (message.type === "exit") {
         term.write(`\r\n\x1b[2m${exitNotice(message.code, Date.now() - readyAt < 3000)}\x1b[0m\r\n`);
         setPhase("ended", "Session ended");
@@ -245,6 +260,12 @@ export function mountTerminal(options: { ctx: AppContext; id: string; name: stri
 
   return {
     el,
+    restart,
+    paste(text) {
+      if (!term || phase !== "ready") return;
+      term.paste(text);
+      term.focus();
+    },
     dispose: () => {
       disposed = true;
       if (fitFrame) cancelAnimationFrame(fitFrame);

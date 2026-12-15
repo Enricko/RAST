@@ -16,6 +16,7 @@ import { overviewTab } from "./overview";
 import { mark, notice, outButton, outLink, redraw, smallButton, statusText } from "./parts";
 import { settingsTab } from "./settings";
 import type { Page, Studio, Tab, TabPage } from "./studio";
+import { terminalTab } from "./terminal";
 import { variablesTab } from "./variables";
 
 const TABS: Array<{ id: Tab; label: string }> = [
@@ -25,6 +26,7 @@ const TABS: Array<{ id: Tab; label: string }> = [
   { id: "variables", label: "Variables" },
   { id: "database", label: "Database" },
   { id: "logs", label: "Logs" },
+  { id: "terminal", label: "Terminal" },
   { id: "settings", label: "Settings" },
 ];
 
@@ -41,6 +43,8 @@ export interface AppPage extends Page {
 export function appPage(studio: Studio, id: string, first: Tab, release?: number): AppPage {
   let active: Tab = first;
   let page: TabPage & { reloadPreview?(): void };
+  /** The terminal stays open while another tab is shown. */
+  let terminal: TabPage | null = null;
 
   const head = h("header", { class: "st-head is-app" });
   const notices = h("div", { class: "st-notices" });
@@ -65,15 +69,18 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
         return databaseTab(studio, id);
       case "logs":
         return logsTab(studio, id);
+      case "terminal":
+        return (terminal ??= terminalTab(studio, id));
       case "settings":
         return settingsTab(studio, id);
     }
   }
 
   function show(tab: Tab, of?: number): void {
-    page?.dispose?.();
+    if (page !== terminal) page?.dispose?.();
     active = tab;
     page = open(tab, of);
+    if (page === terminal) page.update?.();
     tabs.set(tab);
     tabs.el.querySelector(".is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     body.setAttribute("aria-label", TABS.find((one) => one.id === tab)!.label);
@@ -106,7 +113,10 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
       page.update?.();
     },
     dirty: () => page.dirty?.() ?? false,
-    dispose: () => page.dispose?.(),
+    dispose: () => {
+      if (page !== terminal) page.dispose?.();
+      terminal?.dispose?.();
+    },
   };
 }
 

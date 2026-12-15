@@ -318,7 +318,7 @@ For administrators: put a website or web app online from a folder.
    the new one works; when a build or a start fails, it simply stays.
 
 Each app has a page with tabs: **Overview**, **Deployments**, **Domains**,
-**Variables**, **Database**, **Logs** and **Settings**. What you save there is
+**Variables**, **Database**, **Logs**, **Terminal** and **Settings**. What you save there is
 used from the next deployment: the app then shows **Live, changes wait**, and
 its button becomes **Deploy changes**.
 
@@ -364,6 +364,8 @@ Dockerfile is not used either.
 - **Variables**: the project's own `.env`, and what RAST keeps besides
   ([below](#variables-and-the-projects-env)).
 - **Logs**: what the app prints.
+- **Terminal**: a shell in the live deployment, for apps with a server
+  ([below](#an-apps-terminal-and-its-migrations)).
 - **Data**: files in `$DATA_DIR` (`/data`) stay between deploys; everything
   else in the app's folder is new with each one. **Delete** removes them too.
 - **Database** gives the app a MySQL database, on the server's MySQL (the one
@@ -375,7 +377,8 @@ Dockerfile is not used either.
   these names go first. The app reaches MySQL at the socket
   `/run/mysqld/mysqld.sock` (Laravel reads `DB_SOCKET`; elsewhere use the
   socket, not a host and port), never your home folder or root's password.
-  The last command before it goes live can run migrations. Each deployment keeps
+  The last command before it goes live can run migrations, and so can the
+  app's [terminal](#an-apps-terminal-and-its-migrations). Each deployment keeps
   its database, also when you go back to it. phpMyAdmin shows the database.
   Turning it off, or deleting the app, keeps the database: drop it in
   phpMyAdmin when you no longer need it. More in
@@ -457,6 +460,28 @@ one before it live again by itself and tells you.
 the app's data. RAST first keeps a copy of `/data` (the newest two copies are
 kept, in the app's `snapshots` folder), and a deployment whose command fails
 does not go live. Only apps with a server can have one.
+
+### An app's terminal and its migrations
+
+**Terminal** opens a shell in the live deployment, as the app runs there: in
+its folder (`/app`), as RAST's service account (not root), with its variables
+and its database, and on its network alone. Run what a deployment does not do
+by itself there, such as `php artisan migrate --force`, `php artisan tinker` or
+`python manage.py createsuperuser`. What you change in the folder lasts until
+the next deployment; `/data` stays.
+
+The session stays while you look at another tab of the app, and ends when you
+leave the app's page. When a newer deployment goes live, the tab offers a
+session in it. For Laravel, Laravel for Rust, Django and Rails the tab shows
+the migration command: **Type it in** puts it at the prompt (Enter runs it),
+and **Run it each time** makes it the **Last command**, which runs in each new
+deployment once RAST has kept a copy of `/data`. Each session opened is
+audited (`webapp.terminal`), never the commands typed.
+
+The database's user and password are RAST's: it makes them with the database
+and gives them to the app (**Database** above; **Variables**, under **Set by
+RAST**). The terminal has them too, so the framework's own commands reach the
+database without a password to type.
 
 **It goes live**: **By itself** makes a deployment live once it passes the
 checks. **When I press Promote** keeps it waiting at an address of its own

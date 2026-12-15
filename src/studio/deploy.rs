@@ -210,6 +210,17 @@ impl StudioManager {
     }
 
     /// Stop the app's containers; its files stay.
+    /// A shell in the release's running container, as the app runs there.
+    pub async fn terminal(
+        &self,
+        id: &str,
+        release: u32,
+        image: &str,
+        size: (u16, u16),
+    ) -> Result<crate::docker::TerminalSession, Refused> {
+        self.client.terminal(id, release, image, size).await
+    }
+
     pub async fn stop(&self, id: &str) -> Result<(), Refused> {
         let known = self.listed(true).await.iter().any(|one| one.app == id);
         let result = if known {

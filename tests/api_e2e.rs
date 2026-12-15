@@ -6038,6 +6038,50 @@ async fn studio_projects_are_announced_to_their_owner() {
 }
 
 #[tokio::test]
+async fn a_web_apps_terminal_is_for_administrators() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/files/mkdir",
+            Some(json!({"path": "/site"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/studio/projects",
+            Some(json!({"name": "Site", "folder": "/site", "mode": "static"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["project"]["id"].as_str().expect("project id");
+    let path = format!("/api/studio/projects/{id}/terminal");
+
+    let (status, _, _) = server.request("GET", &path, None, alice.headers()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a user");
+    let (status, _, _) = server.request("GET", &path, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "signed out");
+    // An administrator gets as far as the WebSocket handshake, which this
+    // plain request does not make. (Cross-site WebSockets:
+    // `api::terminal::same_origin`, unit tested.)
+    let (status, _, _) = server.request("GET", &path, None, admin.headers()).await;
+    assert!(
+        status.is_client_error() && status != StatusCode::FORBIDDEN,
+        "{status}"
+    );
+}
+
+#[tokio::test]
 async fn a_web_apps_checks_are_kept_and_a_failed_stage_is_told() {
     let server = TestServer::start().await;
     server

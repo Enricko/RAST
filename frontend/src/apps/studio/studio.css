@@ -980,6 +980,32 @@ div.st-aside {
   background: var(--surface);
 }
 
+/* ---- Terminal ---------------------------------------------------------------------------------- */
+
+/* The terminal takes the room there is; what is under it stays in view. */
+.st-term {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.st-term > .dk-term-wrap {
+  flex: 1 0 auto;
+}
+
+.st-term .dk-term {
+  flex: 1 0 220px;
+  height: auto;
+}
+
+.st-term-below > .syn-hint {
+  margin: 8px 2px 0;
+}
+
+.st-term-below code {
+  overflow-wrap: anywhere;
+}
+
 /* ---- Deployments and domains, in rows ------------------------------------------------------- */
 
 /* In a section's box the list needs no box of its own. */

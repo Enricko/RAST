@@ -11,6 +11,15 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **A terminal for each web app.** An app's **Terminal** tab opens a shell in
+  its live deployment, as the app runs there: in its folder, as RAST's service
+  account, with its variables and its database. It is for what a deployment
+  does not do by itself, such as a database migration: for Laravel, Laravel
+  for Rust, Django and Rails the tab shows the command, puts it at the prompt,
+  and can make it the **Last command** of each deployment. The session stays
+  while another tab is open, and the tab offers one in a newer deployment once
+  that is live. Only the container RAST made for the app opens one
+  ([docs/USER-GUIDE.md](docs/USER-GUIDE.md#an-apps-terminal-and-its-migrations)).
 - MySQL in App Center works like PHP: **Install** and **Update** are about the
   one MySQL of the whole server, for every account, website and service, root
   included. App Center finds the MySQL or MariaDB a server already runs and

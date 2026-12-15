@@ -87,6 +87,17 @@ at most 64 KiB. At most 4 terminals run at once, a terminal without keyboard
 input for 60 minutes is closed, and closing the connection hangs up the shell.
 The web server bridges each session to a WebSocket (see `docs/API.md`).
 
+A web app's terminal is the Web Apps socket's `terminal` request
+(`src/worker/webapps.rs`), with the same frames after its answer. The worker
+opens it only in `rast-web-<app>-<release>` as RAST made it: its labels name
+the app, the release and this RAST's data folder, it runs as the folders'
+owner (never root) on `rast-web` with every capability dropped and
+`no-new-privileges`, without host namespaces or devices, and binds nothing but
+the release's folder, the app's `/data`, its database socket and App Center's
+runtimes (read-only). Then it runs `docker exec` with the app's user and, but
+for an image of its own, `--workdir /app`; the container's own environment
+gives the shell the app's variables.
+
 ### App package servers
 
 The server program of an app package (RAST AI, RAST Web) runs under a system
