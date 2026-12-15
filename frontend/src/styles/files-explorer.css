@@ -1086,6 +1086,21 @@
   }
 }
 
+/* A list squeezed between the navigation and Details panes keeps room for the
+   names: it lets go of Type first, then of Date and Location. */
+@container fxpanel (max-width: 600px) {
+  .fx-details .fx-col-type {
+    display: none;
+  }
+}
+
+@container fxpanel (max-width: 440px) {
+  .fx-details .fx-col-date,
+  .fx-details .fx-col-location {
+    display: none;
+  }
+}
+
 @container win (max-width: 900px) {
   .fx-body.has-detail {
     grid-template-columns: minmax(150px, 190px) minmax(0, 1fr);
