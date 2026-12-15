@@ -530,6 +530,7 @@ sudo -u rast rast user list
 sudo -u rast rast user create-admin <name> --password-stdin [--display-name NAME] [--quota-bytes N]
 sudo -u rast rast user reset-password <name> --password-stdin   # revokes that user's sessions
 sudo -u rast rast setup-token                                   # one-shot web setup token, 60 min
+sudo -u rast rast server-id                                     # this server's ID, which a package's license names
 ```
 
 ## App Center on the shell PATH

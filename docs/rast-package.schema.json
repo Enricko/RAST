@@ -653,6 +653,10 @@
                   "$ref": "#/$defs/relativePath"
                 }
               }
+            },
+            "webApps": {
+              "description": "The app asks to see and deploy the server's web apps through the host API. Needs host API 14: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
+              "type": "boolean"
             }
           }
         }

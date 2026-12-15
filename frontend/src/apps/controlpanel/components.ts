@@ -3,7 +3,7 @@
 // Refresh button or polling timer.
 
 import { apiErrorMessage } from "../../core/api";
-import { badge, card, statusBadge, usageBar } from "../../core/components";
+import { badge, card, codeValue, statusBadge, usageBar } from "../../core/components";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime, formatDuration, formatTime } from "../../core/format";
@@ -169,6 +169,7 @@ export async function renderComponentsTab(tab: TabRenderContext): Promise<(() =>
         valueRow("Server", `${info.host.hostname} · ${info.host.os}`),
         valueRow("Kernel", info.host.kernel),
         valueRow("RAST version", info.version),
+        valueRow("Server ID", codeValue(info.serverId, { copyLabel: "Copy the server ID" })),
         valueRow("Server time", formatDateTime(info.serverTime)),
       ]),
       panelSection("Resources", [

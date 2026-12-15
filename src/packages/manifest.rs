@@ -498,6 +498,13 @@ pub struct AppServer {
     /// Sessions the app starts through RAST (see [`AppSessions`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<AppSessions>,
+    /// The app asks to see and deploy the server's web apps through the
+    /// host API (14): an administrator allows it in Control Panel →
+    /// Hardware → Apps. A RAST without host API 14 refuses the field, so a
+    /// package that declares it sets `minRastVersion` to the first RAST that
+    /// has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_apps: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

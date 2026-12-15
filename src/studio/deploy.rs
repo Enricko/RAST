@@ -479,6 +479,16 @@ pub async fn begin(
     user: &AuthUser,
     project: &SandboxProject,
 ) -> AppResult<(u32, tokio::task::JoinHandle<()>)> {
+    begin_by(state, &user.username, project).await
+}
+
+/// [`begin`], with the name the release shows as the one who deployed it:
+/// an app package's name when it asked through the host API.
+pub async fn begin_by(
+    state: &AppState,
+    by: &str,
+    project: &SandboxProject,
+) -> AppResult<(u32, tokio::task::JoinHandle<()>)> {
     let busy = state.studio.hold(&project.id)?;
     // Its folder is there (a missing one is said at once, not in a log).
     if !project.from_git() && server_folders::server_path(&project.folder).is_none() {
@@ -491,7 +501,7 @@ pub async fn begin(
          RETURNING number",
     )
     .bind(&project.id)
-    .bind(&user.username)
+    .bind(by)
     .bind(now_ms())
     .fetch_one(&state.db)
     .await?;

@@ -6483,34 +6483,12 @@ async fn a_web_app_comes_from_a_public_git_repository() {
 }
 
 #[tokio::test]
-async fn a_web_apps_folder_can_be_watched() {
+async fn a_web_apps_folder_is_deployed_when_someone_asks() {
     let server = TestServer::start().await;
     server
         .create_user("admin", ADMIN_PASSWORD, Role::Admin)
         .await;
     let admin = server.login("admin", ADMIN_PASSWORD).await;
-    let (status, _, body) = server
-        .request(
-            "POST",
-            "/api/studio/projects",
-            Some(json!({"name": "Shop", "gitUrl": "https://github.com/you/shop.git"})),
-            admin.headers_with_csrf(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let id = body["project"]["id"].as_str().unwrap().to_string();
-    // An app from Git has no folder to watch.
-    let (status, _, body) = server
-        .request(
-            "PATCH",
-            &format!("/api/studio/projects/{id}"),
-            Some(json!({"watchFolder": true})),
-            admin.headers_with_csrf(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-
-    // An app from a folder: its folder can be watched.
     let site = server.state.storage.homes_root.join("admin/watched");
     std::fs::create_dir_all(&site).unwrap();
     std::fs::write(site.join("index.html"), "<p>hi</p>").unwrap();
@@ -6523,19 +6501,30 @@ async fn a_web_apps_folder_can_be_watched() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["project"]["watchFolder"], false);
+    assert!(body["project"].get("watchFolder").is_none(), "{body}");
     assert_eq!(body["project"]["onServer"], false);
-    let plain = body["project"]["id"].as_str().unwrap().to_string();
+    let id = body["project"]["id"].as_str().unwrap().to_string();
+    // RAST Pro deploys a folder that changed; a page from before asks in vain.
     let (status, _, body) = server
         .request(
             "PATCH",
-            &format!("/api/studio/projects/{plain}"),
+            &format!("/api/studio/projects/{id}"),
             Some(json!({"watchFolder": true})),
             admin.headers_with_csrf(),
         )
         .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("RAST Pro"), "{body}");
+    let (status, _, body) = server
+        .request(
+            "PATCH",
+            &format!("/api/studio/projects/{id}"),
+            Some(json!({"watchFolder": false, "name": "Still here"})),
+            admin.headers_with_csrf(),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["project"]["watchFolder"], true);
+    assert_eq!(body["project"]["name"], "Still here");
 }
 
 #[tokio::test]
@@ -9917,7 +9906,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 13);
+    assert_eq!(info["hostApi"], 14);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11825,7 +11814,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 13);
+    assert_eq!(info["hostApi"], 14);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13133,4 +13122,326 @@ async fn app_catalog_is_listed_and_installs_are_checked() {
         .await
         .unwrap();
     assert_eq!(count, 0, "nothing is created without Docker");
+}
+
+/// An app package with a server; `asks`: its manifest declares
+/// `app.server.webApps`.
+fn webapps_app(server: &TestServer, id: &str, package: &str, asks: bool) -> HostApp {
+    let mut program = json!({
+        "executable": "bin/run", "hostApi": 1,
+        "apiPrefix": format!("/api/{id}"), "eventPrefix": format!("{id}."),
+    });
+    if asks {
+        program["webApps"] = json!(true);
+    }
+    let spec: rast::packages::manifest::AppSpec = serde_json::from_value(json!({
+        "id": id,
+        "window": {"entry": "index.js", "sdk": 1},
+        "server": program,
+    }))
+    .unwrap();
+    let app = rast::apphost::App::for_tests_in_package(
+        id,
+        package,
+        spec,
+        server.state.config.data_dir.join(format!("apps/{id}")),
+    );
+    server.state.apps.insert_for_tests(app.clone());
+    app
+}
+
+#[tokio::test]
+async fn host_api_14_sees_and_deploys_web_apps_for_an_allowed_app() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin_id = server.user_id("admin").await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = webapps_app(&server, "pro", "rast-pro", true);
+    let other = webapps_app(&server, "other", "pkg-other", false);
+
+    // Host API 14, with the server's ID: the one Control Panel shows.
+    let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["hostApi"], 14);
+    let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
+    assert_eq!(status, StatusCode::OK, "{system}");
+    let id = info["serverId"].as_str().expect("serverId").to_string();
+    assert!(rast::server_id::is_valid(&id), "{id}");
+    assert_eq!(system["serverId"], id.as_str());
+
+    // A web app from a folder, with a variable.
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>one</p>").unwrap();
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        "/api/studio/projects",
+        Some(json!({"name": "Site", "folder": "/site"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let app_id = body["project"]["id"].as_str().unwrap().to_string();
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        &format!("/api/studio/projects/{app_id}/env"),
+        Some(json!({"env": {"TOKEN": "s3cret-value"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Until an administrator allows it, no app sees them.
+    for app in [&pro, &other] {
+        let (status, body) = host_call(&server, app, "GET", "/v1/webapps", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "not_granted");
+        let (status, _) = host_call(
+            &server,
+            app,
+            "POST",
+            &format!("/v1/webapps/{app_id}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // Control Panel → Hardware → Apps has the switch for the app that asks.
+    let (status, grants) = admin_call(&server, &admin, "GET", "/api/hardware/grants", None).await;
+    assert_eq!(status, StatusCode::OK, "{grants}");
+    let row = |grants: &Value, id: &str| -> Value {
+        grants["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["appId"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(row(&grants, "pro")["webApps"], false, "{grants}");
+    assert_eq!(row(&grants, "other")["webApps"], Value::Null, "{grants}");
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        "/api/hardware/grants/other/webapps",
+        Some(json!({"allowed": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_declared");
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        "/api/hardware/grants/pro/webapps",
+        Some(json!({"allowed": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, grants) = admin_call(&server, &admin, "GET", "/api/hardware/grants", None).await;
+    assert_eq!(row(&grants, "pro")["webApps"], true, "{grants}");
+    let (status, _) = host_call(&server, &other, "GET", "/v1/webapps", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // It lists and reads them, without their variables.
+    let (status, list) = host_call(&server, &pro, "GET", "/v1/webapps", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let apps = list["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 1, "{list}");
+    assert_eq!(apps[0]["id"], app_id.as_str());
+    assert_eq!(apps[0]["source"], "folder");
+    assert_eq!(apps[0]["folder"], "/site");
+    assert_eq!(apps[0]["owner"], "admin");
+    assert_eq!(apps[0]["deployed"], false);
+    assert_eq!(apps[0]["path"], "/app/site/");
+    assert!(!list.to_string().contains("s3cret"), "{list}");
+    assert!(!list.to_string().contains("TOKEN"), "{list}");
+    let (_, mine) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps?userId={admin_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(mine["apps"].as_array().unwrap().len(), 1, "{mine}");
+    let (_, none) = host_call(&server, &pro, "GET", "/v1/webapps?userId=999999", None).await;
+    assert_eq!(none["apps"].as_array().unwrap().len(), 0, "{none}");
+    let (status, one) =
+        host_call(&server, &pro, "GET", &format!("/v1/webapps/{app_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["app"]["name"], "Site");
+    assert_eq!(one["releases"].as_array().unwrap().len(), 0);
+    let (status, body) = host_call(&server, &pro, "GET", "/v1/webapps/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "unknown_app");
+
+    // The folder's fingerprint: the same folder gives the same one.
+    let (status, print) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps/{app_id}/folder"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{print}");
+    let first = print["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(first.len(), 64, "{print}");
+    let (_, again) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps/{app_id}/folder"),
+        None,
+    )
+    .await;
+    assert_eq!(again["fingerprint"], first.as_str());
+
+    // It deploys as Deploy does; the release says which app asked.
+    let (status, started) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/webapps/{app_id}/deploy"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["release"], 1);
+    let mut release = Value::Null;
+    for _ in 0..200 {
+        let (status, body) = host_call(
+            &server,
+            &pro,
+            "GET",
+            &format!("/v1/webapps/{app_id}/releases/1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        release = body["release"].clone();
+        if release["state"] != "building" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(release["state"], "ready", "{release}");
+    assert_eq!(release["createdBy"], pro.name.as_str(), "{release}");
+    let (status, _, page) = server
+        .request("GET", "/app/site/", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.to_string().contains("one"), "{page}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps/{app_id}/releases/9"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "unknown_release");
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM audit_logs WHERE action = 'webapp.deploy'")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+    assert!(detail.contains("release 1"), "{detail}");
+    assert!(detail.contains(pro.name.as_str()), "{detail}");
+
+    // Taken back: refused from the next request on.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        "/api/hardware/grants/pro/webapps",
+        Some(json!({"allowed": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = host_call(&server, &pro, "GET", "/v1/webapps", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn host_api_14_deploys_only_apps_of_active_administrators() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server
+        .create_user("second", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let second_id = server.user_id("second").await;
+    let second = server.login("second", ADMIN_PASSWORD).await;
+    rast::hardware::grants::allow_webapps(&server.state.db, "pro", "rast-pro", None)
+        .await
+        .unwrap();
+    let site = server.state.storage.homes_root.join("second/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>one</p>").unwrap();
+    let (status, body) = admin_call(
+        &server,
+        &second,
+        "POST",
+        "/api/studio/projects",
+        Some(json!({"name": "Theirs", "folder": "/site"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let app_id = body["project"]["id"].as_str().unwrap().to_string();
+    // A grant made for another package of the same app id opens nothing.
+    let impostor = webapps_app(&server, "pro", "not-rast-pro", true);
+    let (status, _) = host_call(&server, &impostor, "GET", "/v1/webapps", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let pro = webapps_app(&server, "pro", "rast-pro", true);
+
+    // A folder that was removed: nothing to deploy, and the app is free again.
+    std::fs::rename(&site, site.with_file_name("away")).unwrap();
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/webapps/{app_id}/deploy"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "folder_gone");
+    std::fs::rename(site.with_file_name("away"), &site).unwrap();
+    assert!(!server.state.studio.is_busy(&app_id));
+
+    // Its owner is demoted: its app is no one's to deploy.
+    sqlx::query("UPDATE users SET role = 'user' WHERE id = ?")
+        .bind(second_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/webapps/{app_id}/deploy"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "owner_inactive");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps/{app_id}/folder"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "owner_inactive");
 }

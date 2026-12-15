@@ -210,11 +210,13 @@ pub async fn system_info(
     let app_dirs: i64 = std::fs::read_dir(state.config.apps_dir())
         .map(|d| d.count() as i64)
         .unwrap_or(0);
+    let server_id = crate::server_id::get(&state.db).await?;
 
     Ok(Json(json!({
         "product": crate::NAME,
         "description": crate::DESCRIPTION,
         "version": crate::VERSION,
+        "serverId": server_id,
         "host": {
             "hostname": hostname(),
             "os": os_pretty_name(),

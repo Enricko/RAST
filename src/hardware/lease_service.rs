@@ -580,6 +580,12 @@ impl Hardware {
                 tracing::warn!(%error, package = package_id, "cannot read sessions grants")
             }
         }
+        match grants::webapps_apps_of_package(&self.db, package_id).await {
+            Ok(named) => ids.extend(named),
+            Err(error) => {
+                tracing::warn!(%error, package = package_id, "cannot read web apps grants")
+            }
+        }
         ids.sort();
         ids.dedup();
         for app_id in &ids {
@@ -590,6 +596,9 @@ impl Hardware {
         }
         if let Err(error) = grants::remove_sessions_of_package(&self.db, package_id).await {
             tracing::warn!(%error, package = package_id, "cannot remove sessions grants");
+        }
+        if let Err(error) = grants::remove_webapps_of_package(&self.db, package_id).await {
+            tracing::warn!(%error, package = package_id, "cannot remove web apps grants");
         }
     }
 
@@ -610,6 +619,12 @@ impl Hardware {
                 tracing::warn!(%error, app = app_id, "cannot remove the sessions grant");
                 false
             });
+        let webapps_grant = grants::take_back_webapps(&self.db, app_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, app = app_id, "cannot remove the web apps grant");
+                false
+            });
         // The leases first, so the sessions' own end does not give them
         // another reason.
         let ended = self.leases.end_app(app_id, EndReason::Revoked);
@@ -621,12 +636,20 @@ impl Hardware {
             }
             None => 0,
         };
-        if devices.is_empty() && ended.is_empty() && !sessions_grant && ended_sessions == 0 {
+        if devices.is_empty()
+            && ended.is_empty()
+            && !sessions_grant
+            && !webapps_grant
+            && ended_sessions == 0
+        {
             return;
         }
         let mut names = Vec::new();
         if sessions_grant {
             names.push("Browser sessions".to_string());
+        }
+        if webapps_grant {
+            names.push("Web apps".to_string());
         }
         for key in &devices {
             names.push(self.device_label(key).await);

@@ -44,6 +44,7 @@ import {
   sessionLine,
   REQUIREMENT_WORDS,
   SESSIONS_SWITCH_TEXT,
+  WEB_APPS_SWITCH_TEXT,
 } from "../src/apps/controlpanel/hardware-view";
 import { parseGpus } from "../src/apps/monitor/gpu";
 
@@ -419,6 +420,21 @@ test("an app's switch shows only for an app that declares sessions", () => {
   assert.deepEqual(grants.apps.map((a) => a.sessions), [true, false, null, null]);
   assert.match(SESSIONS_SWITCH_TEXT, /real Chrome browser/);
   assert.match(SESSIONS_SWITCH_TEXT, /own user inside a sandbox/);
+});
+
+test("an app's Web apps switch shows only for an app that asks for web apps", () => {
+  const grants = parseGrants({
+    devices: [],
+    apps: [
+      { appId: "pro", name: "RAST Pro", devices: [], sessions: null, webApps: true },
+      { appId: "off", name: "Off", devices: [], webApps: false },
+      { appId: "plain", name: "Plain", devices: [], webApps: null },
+      { appId: "old", name: "Old", devices: [] },
+    ],
+  });
+  assert.deepEqual(grants.apps.map((a) => a.webApps), [true, false, null, null]);
+  assert.match(WEB_APPS_SWITCH_TEXT, /deploy them/);
+  assert.match(WEB_APPS_SWITCH_TEXT, /no variables or databases/);
 });
 
 test("session installs read like video ones, with the page of a need that has no package", () => {

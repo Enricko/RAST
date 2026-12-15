@@ -81,6 +81,7 @@ import {
   systemNote,
   systemText,
   usesNvidiaDownload,
+  WEB_APPS_SWITCH_TEXT,
   type CodecRow,
 } from "./hardware-view";
 import { emptyList, hint, liveLabel, panelSection, tabStrip, toolButton, valueRow } from "./panel";
@@ -674,6 +675,9 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
                   valueRow("Browser sessions", grantSwitch(app.appId, app.name, "sessions", "browser sessions", app.sessions, sessionsOf(app.appId).length)),
                   hint(SESSIONS_SWITCH_TEXT),
                 ]),
+            ...(app.webApps === null
+              ? []
+              : [valueRow("Web apps", grantSwitch(app.appId, app.name, "webapps", "web apps", app.webApps, 0)), hint(WEB_APPS_SWITCH_TEXT)]),
           ],
           { aside: badge(app.running ? "Running" : "Stopped", app.running ? "ok" : "neutral") },
         ),

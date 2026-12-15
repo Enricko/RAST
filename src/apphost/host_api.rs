@@ -5,11 +5,12 @@
 //! `hostApi` in `/v1/info` says which (2 adds the rows marked *2*, 3 those
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
-//! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*):
+//! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
+//! marked *14*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
-//! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, localUrl, dockerEnabled, homesRoot, privatePaths}` (`privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs; `localUrl` *2*: RAST's own address on this server, such as `http://127.0.0.1:8720`) |
+//! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, localUrl, dockerEnabled, homesRoot, privatePaths}` (`privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs; `localUrl` *2*: RAST's own address on this server, such as `http://127.0.0.1:8720`; `serverId` *14*: the server's own ID, which stays the same for good, such as `7KQ2M-X9D4R-0BWTF-6HN3C`: see [`crate::server_id`]) |
 //! | GET | `/v1/users` | `{users:[{id, username, displayName, role, active, quotaBytes, groups:[id]}]}` |
 //! | GET | `/v1/users/{id}` | `{user}` (404 when gone) |
 //! | GET | `/v1/groups` | `{groups:[{id, name, workspace}]}` (`workspace` *7*: the group's shared workspace folder, like `/shared/DEVELOPER`, or null: see `docs/APP-PACKAGES.md`) |
@@ -43,6 +44,7 @@
 //! | GET | `/v1/hardware` | *12* `{granted, kinds, limits, probe, devices}`: the video-encode devices an administrator allowed this app to use, at vendor level (see [`super::host_hardware`]) |
 //! | POST, GET | `/v1/hardware/leases` | *12* POST `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, api, element, device, …}`: a lease on an encoder for the account's work (409 `full` when every fitting device is in use); GET `?since&waitSecs` → `{revision, leases, ended}`, waiting up to 60 seconds for a change (see [`super::host_hardware`]) |
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
+//! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]) |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
 //! File and command routes act as the account `userId`, with its rights.
@@ -194,6 +196,7 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::api::webstorage::host_routes())
         .merge(super::host_hardware::routes())
         .merge(super::host_sessions::routes())
+        .merge(super::host_webapps::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
@@ -271,9 +274,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>) -> Json<Value> {
     let config = &state.config;
+    let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 13,
+        "hostApi": 14,
         "rastVersion": crate::VERSION,
+        "serverId": server_id,
         "appId": app.app_id,
         "version": app.version,
         "dataDir": app.data_dir(),

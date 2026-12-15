@@ -27,6 +27,9 @@ pub const CPU_KEY: &str = "cpu";
 /// The permission of the session launcher (`docs/BROWSER-DESIGN.md` §18.2):
 /// one row per app, kept apart from the device grants above.
 pub const SESSIONS_PERMISSION: &str = "sessions";
+/// The permission of the host API's web apps routes (host API 14, see
+/// `crate::apphost::host_webapps`): one row per app, like sessions.
+pub const WEBAPPS_PERMISSION: &str = "webapps";
 
 /// One grant row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +176,82 @@ pub async fn allow_sessions(
     package_id: &str,
     granted_by: Option<i64>,
 ) -> AppResult<()> {
+    allow_named(pool, app_id, package_id, SESSIONS_PERMISSION, granted_by).await
+}
+
+/// Takes the sessions grant back; `true` when a row existed.
+pub async fn take_back_sessions(pool: &SqlitePool, app_id: &str) -> AppResult<bool> {
+    take_back_named(pool, app_id, SESSIONS_PERMISSION).await
+}
+
+/// Whether the running app (its app id, made for its package id) may start
+/// sessions.
+pub async fn sessions_allowed(
+    pool: &SqlitePool,
+    app_id: &str,
+    package_id: &str,
+) -> AppResult<bool> {
+    named_allowed(pool, app_id, package_id, SESSIONS_PERMISSION).await
+}
+
+/// The app ids that hold a sessions grant made for `package_id`.
+pub async fn sessions_apps_of_package(
+    pool: &SqlitePool,
+    package_id: &str,
+) -> AppResult<Vec<String>> {
+    named_apps_of_package(pool, package_id, SESSIONS_PERMISSION).await
+}
+
+/// Removes every sessions grant made for a package, whatever app id it
+/// names. The number removed.
+pub async fn remove_sessions_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
+    remove_named_of_package(pool, package_id, SESSIONS_PERMISSION).await
+}
+
+/// Allows the app (installed from `package_id`) to use the web apps routes
+/// of the host API (14): see and deploy the server's web apps.
+pub async fn allow_webapps(
+    pool: &SqlitePool,
+    app_id: &str,
+    package_id: &str,
+    granted_by: Option<i64>,
+) -> AppResult<()> {
+    allow_named(pool, app_id, package_id, WEBAPPS_PERMISSION, granted_by).await
+}
+
+/// Takes the web apps grant back; `true` when a row existed.
+pub async fn take_back_webapps(pool: &SqlitePool, app_id: &str) -> AppResult<bool> {
+    take_back_named(pool, app_id, WEBAPPS_PERMISSION).await
+}
+
+/// Whether the running app (its app id, made for its package id) may use
+/// the web apps routes.
+pub async fn webapps_allowed(pool: &SqlitePool, app_id: &str, package_id: &str) -> AppResult<bool> {
+    named_allowed(pool, app_id, package_id, WEBAPPS_PERMISSION).await
+}
+
+/// The app ids that hold a web apps grant made for `package_id`.
+pub async fn webapps_apps_of_package(
+    pool: &SqlitePool,
+    package_id: &str,
+) -> AppResult<Vec<String>> {
+    named_apps_of_package(pool, package_id, WEBAPPS_PERMISSION).await
+}
+
+/// Removes every web apps grant made for a package, whatever app id it
+/// names. The number removed.
+pub async fn remove_webapps_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
+    remove_named_of_package(pool, package_id, WEBAPPS_PERMISSION).await
+}
+
+/// One row per app for a permission that names no device.
+async fn allow_named(
+    pool: &SqlitePool,
+    app_id: &str,
+    package_id: &str,
+    permission: &str,
+    granted_by: Option<i64>,
+) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO app_grants (app_id, package_id, permission, granted_by, granted_at)
          VALUES (?, ?, ?, ?, ?)
@@ -183,7 +262,7 @@ pub async fn allow_sessions(
     )
     .bind(app_id)
     .bind(package_id)
-    .bind(SESSIONS_PERMISSION)
+    .bind(permission)
     .bind(granted_by)
     .bind(now_ms())
     .execute(pool)
@@ -191,55 +270,55 @@ pub async fn allow_sessions(
     Ok(())
 }
 
-/// Takes the sessions grant back; `true` when a row existed.
-pub async fn take_back_sessions(pool: &SqlitePool, app_id: &str) -> AppResult<bool> {
+async fn take_back_named(pool: &SqlitePool, app_id: &str, permission: &str) -> AppResult<bool> {
     let done = sqlx::query("DELETE FROM app_grants WHERE app_id = ? AND permission = ?")
         .bind(app_id)
-        .bind(SESSIONS_PERMISSION)
+        .bind(permission)
         .execute(pool)
         .await?;
     Ok(done.rows_affected() > 0)
 }
 
-/// Whether the running app (its app id, made for its package id) may start
-/// sessions.
-pub async fn sessions_allowed(
+async fn named_allowed(
     pool: &SqlitePool,
     app_id: &str,
     package_id: &str,
+    permission: &str,
 ) -> AppResult<bool> {
     let found: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM app_grants WHERE app_id = ? AND package_id = ? AND permission = ?",
     )
     .bind(app_id)
     .bind(package_id)
-    .bind(SESSIONS_PERMISSION)
+    .bind(permission)
     .fetch_optional(pool)
     .await?;
     Ok(found.is_some())
 }
 
-/// The app ids that hold a sessions grant made for `package_id`.
-pub async fn sessions_apps_of_package(
+async fn named_apps_of_package(
     pool: &SqlitePool,
     package_id: &str,
+    permission: &str,
 ) -> AppResult<Vec<String>> {
     let ids = sqlx::query_scalar(
         "SELECT DISTINCT app_id FROM app_grants WHERE package_id = ? AND permission = ?",
     )
     .bind(package_id)
-    .bind(SESSIONS_PERMISSION)
+    .bind(permission)
     .fetch_all(pool)
     .await?;
     Ok(ids)
 }
 
-/// Removes every sessions grant made for a package, whatever app id it
-/// names. The number removed.
-pub async fn remove_sessions_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
+async fn remove_named_of_package(
+    pool: &SqlitePool,
+    package_id: &str,
+    permission: &str,
+) -> AppResult<u64> {
     let done = sqlx::query("DELETE FROM app_grants WHERE package_id = ? AND permission = ?")
         .bind(package_id)
-        .bind(SESSIONS_PERMISSION)
+        .bind(permission)
         .execute(pool)
         .await?;
     Ok(done.rows_affected())

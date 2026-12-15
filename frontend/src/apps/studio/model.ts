@@ -109,8 +109,6 @@ export interface ProjectView {
   /** Empty: the app comes from its folder. */
   gitUrl: string;
   gitBranch: string;
-  /** An app from a folder in Home: deployed again when the folder changes. */
-  watchFolder: boolean;
   /** The folder is a Server folder. */
   onServer: boolean;
   /** `manual`: a deployment that passes its checks waits for Promote. */
