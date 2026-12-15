@@ -109,6 +109,15 @@ export interface ProjectView {
   /** Empty: the app comes from its folder. */
   gitUrl: string;
   gitBranch: string;
+  /** The app package (its app id) that hands over the repository's files on
+   * each deploy; empty: RAST fetches them itself. */
+  filesFrom: string;
+  /** Its name, while it is installed. */
+  filesFromName: string | null;
+  /** On a preview: the app it previews, and the app package that made it. */
+  previewOf: string;
+  madeBy: string;
+  madeByName: string | null;
   /** The folder is a Server folder. */
   onServer: boolean;
   /** `manual`: a deployment that passes its checks waits for Promote. */

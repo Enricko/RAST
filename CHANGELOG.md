@@ -35,6 +35,19 @@ this file by `scripts/changelog-section.sh`.
   and the activity log records it under the app's owner. `/v1/info` also
   gives packages the server ID
   ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+- **Private repositories and previews for app packages (host API 15).** With
+  the same Web apps permission, a package can bring a web app's files from a
+  repository RAST cannot fetch by itself (a private one it reads with a key of
+  its own): each deploy waits for its files, unpacks them inside the app only
+  and keeps the commit they come from. It can point an app from a folder at a
+  repository, and back. It can also make previews of an app, such as one per
+  pull request, at `/app/<app>-<key>/`, open to people signed in to RAST and
+  without the app's variables unless it asks for them, and remove the previews
+  it made. Deleting an app deletes its previews; **Settings** names the
+  package and can stop the handover. The Web apps switch's text now says that
+  files a package hands over run with that app's variables and database.
+  Database schema v51 → v52
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
 
 ### Changed
 

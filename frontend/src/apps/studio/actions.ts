@@ -48,10 +48,12 @@ export async function takeOffline(studio: Studio, p: ProjectView): Promise<void>
 
 export async function deleteApp(studio: Studio, p: ProjectView): Promise<void> {
   const database = p.database ?? p.nextDatabase;
+  const previews = studio.projects().filter((one) => one.previewOf === p.id).length;
+  const withPreviews = previews === 0 ? "" : previews === 1 ? " Its preview goes too." : ` Its ${previews} previews go too.`;
   const ok = await confirmDialog({
     within: studio.ctx.root,
     title: `Delete ${p.name}?`,
-    message: `This stops the app and deletes its deployments, its variables and what it saved in its data folder (/data). ${p.gitUrl ? "The repository" : `Your project in ${p.folder}`}${database ? ` and the database ${database.name}` : ""} ${database ? "stay as they are" : "stays as it is"}.`,
+    message: `This stops the app and deletes its deployments, its variables and what it saved in its data folder (/data).${withPreviews} ${p.gitUrl ? "The repository" : `Your project in ${p.folder}`}${database ? ` and the database ${database.name}` : ""} ${database ? "stay as they are" : "stays as it is"}.`,
     confirmLabel: "Delete",
     danger: true,
   });

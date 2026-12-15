@@ -434,7 +434,8 @@ test("an app's Web apps switch shows only for an app that asks for web apps", ()
   });
   assert.deepEqual(grants.apps.map((a) => a.webApps), [true, false, null, null]);
   assert.match(WEB_APPS_SWITCH_TEXT, /deploy them/);
-  assert.match(WEB_APPS_SWITCH_TEXT, /no variables or databases/);
+  assert.match(WEB_APPS_SWITCH_TEXT, /hand over a web app's files/);
+  assert.match(WEB_APPS_SWITCH_TEXT, /run with that app's variables and database/);
 });
 
 test("session installs read like video ones, with the page of a need that has no package", () => {

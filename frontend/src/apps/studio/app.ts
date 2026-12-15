@@ -234,7 +234,11 @@ function header(studio: Studio, p: ProjectView): HTMLElement[] {
 
   const busy = p.status === "deploying";
   const waits = p.pending && p.deployed;
-  const what = p.gitUrl ? `Fetch the newest commit of ${p.gitBranch}, build it and make it live` : "Copy the folder as it is now, build it and make it live";
+  const what = p.filesFrom
+    ? `${p.filesFromName ?? "Its app package"} hands over the newest commit of ${p.gitBranch}; RAST builds it and makes it live`
+    : p.gitUrl
+      ? `Fetch the newest commit of ${p.gitBranch}, build it and make it live`
+      : "Copy the folder as it is now, build it and make it live";
   const deploy = smallButton(busy ? "Deploying…" : waits ? "Deploy changes" : p.deployed ? "Deploy again" : "Deploy", (button) => studio.act(button, () => studio.deploy(p.id)), {
     icon: "upload",
     primary: true,

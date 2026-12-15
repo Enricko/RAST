@@ -103,6 +103,13 @@ pub struct SandboxProject {
     #[serde(skip)]
     pub env: String,
     pub package_id: Option<String>,
+    /// The app package (its app id) that hands over the app's files on each
+    /// deploy ([`deploy`]); empty: RAST copies or fetches them itself.
+    pub files_from: String,
+    /// On a preview: the web app it previews.
+    pub preview_of: String,
+    /// On a preview: the app package that made it, and may remove it.
+    pub made_by: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -148,6 +155,11 @@ pub struct ProjectView {
     /// The variable that has the live deployment show its errors to
     /// visitors, such as `APP_DEBUG`.
     pub shows_errors: Option<&'static str>,
+    /// The name of the app package that hands over the files
+    /// (`files_from`), while it is installed.
+    pub files_from_name: Option<String>,
+    /// The name of the app package that made this preview (`made_by`).
+    pub made_by_name: Option<String>,
 }
 
 /// What a deploy would make of a folder.
@@ -264,6 +276,11 @@ impl SandboxProject {
     pub fn from_git(&self) -> bool {
         !self.git_url.is_empty()
     }
+
+    /// Whether an app package hands over the app's files.
+    pub fn handed_over(&self) -> bool {
+        self.from_git() && !self.files_from.is_empty()
+    }
 }
 
 pub(crate) fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
@@ -296,6 +313,9 @@ pub(crate) fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         stopped: row.get::<i64, _>("stopped") != 0,
         env: row.get("env"),
         package_id: row.get("package_id"),
+        files_from: row.get("files_from"),
+        preview_of: row.get("preview_of"),
+        made_by: row.get("made_by"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -720,6 +740,14 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         name,
         user: None,
     });
+    let package_name = |id: &str| {
+        (!id.is_empty())
+            .then(|| state.apps.get(id))
+            .flatten()
+            .map(|app| app.name.clone())
+    };
+    let files_from_name = package_name(&project.files_from);
+    let made_by_name = package_name(&project.made_by);
     Ok(ProjectView {
         status,
         deploy_url: format!("/app/{}/", project.slug),
@@ -739,6 +767,8 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         database: database.as_ref().map(mysql::Shown::from),
         next_database,
         shows_errors,
+        files_from_name,
+        made_by_name,
         project,
     })
 }

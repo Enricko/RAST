@@ -9906,7 +9906,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 14);
+    assert_eq!(info["hostApi"], 15);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11814,7 +11814,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 14);
+    assert_eq!(info["hostApi"], 15);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13164,7 +13164,7 @@ async fn host_api_14_sees_and_deploys_web_apps_for_an_allowed_app() {
     // Host API 14, with the server's ID: the one Control Panel shows.
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 14);
+    assert_eq!(info["hostApi"], 15);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -13368,6 +13368,603 @@ async fn host_api_14_sees_and_deploys_web_apps_for_an_allowed_app() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, _) = host_call(&server, &pro, "GET", "/v1/webapps", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A host API call with a body of these bytes, of this type.
+async fn host_upload(
+    server: &TestServer,
+    app: &HostApp,
+    uri: &str,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> (StatusCode, Value) {
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .extension(app.clone())
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(bytes))
+        .expect("request");
+    let response = host.oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A tar archive of these files, gzip-compressed with `gzip`. Paths are
+/// written as they are, `..` and all, as a hostile archive would.
+fn site_archive(files: &[(&str, &str)], gzip: bool) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, body) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(body.len() as u64);
+        let name = header.as_old_mut().name.as_mut();
+        name.fill(0);
+        name[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_cksum();
+        builder.append(&header, body.as_bytes()).unwrap();
+    }
+    let plain = builder.into_inner().unwrap();
+    if !gzip {
+        return plain;
+    }
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut packed, &plain).unwrap();
+    packed.finish().unwrap()
+}
+
+/// Waits until a deploy of `app` waits for `package`'s files; its number.
+async fn waiting_release(server: &TestServer, package: &HostApp, app: &str) -> u64 {
+    for _ in 0..200 {
+        let (status, body) = host_call(server, package, "GET", "/v1/webapps/waiting", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let found = body["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["app"] == app)
+            .cloned();
+        if let Some(one) = found {
+            assert!(one["since"].as_i64().unwrap() > 0, "{one}");
+            return one["release"].as_u64().unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no deploy of {app} waits for the files");
+}
+
+/// Deploys `app` once its last deploy has let go of it; the release.
+async fn deploy_when_free(server: &TestServer, package: &HostApp, app: &str) -> u64 {
+    for _ in 0..200 {
+        let (status, body) = host_call(
+            server,
+            package,
+            "POST",
+            &format!("/v1/webapps/{app}/deploy"),
+            None,
+        )
+        .await;
+        if status == StatusCode::OK {
+            return body["release"].as_u64().unwrap();
+        }
+        assert_eq!(body["error"]["code"], "busy", "{body}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{app} stays busy");
+}
+
+/// The release once it is no longer building.
+async fn finished_release(server: &TestServer, package: &HostApp, app: &str, number: u64) -> Value {
+    for _ in 0..200 {
+        let (status, body) = host_call(
+            server,
+            package,
+            "GET",
+            &format!("/v1/webapps/{app}/releases/{number}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["release"]["state"] != "building" {
+            return body["release"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("release {number} of {app} is still building");
+}
+
+#[tokio::test]
+async fn host_api_15_hands_over_files_and_makes_previews() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = webapps_app(&server, "pro", "rast-pro", true);
+    let other = webapps_app(&server, "other", "pkg-other", true);
+    for id in ["pro", "other"] {
+        let (status, body) = admin_call(
+            &server,
+            &admin,
+            "PUT",
+            &format!("/api/hardware/grants/{id}/webapps"),
+            Some(json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // A web app from a folder, with a variable.
+    let site = server.state.storage.homes_root.join("admin/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>from the folder</p>").unwrap();
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        "/api/studio/projects",
+        Some(json!({"name": "Site", "folder": "/site"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let app_id = body["project"]["id"].as_str().unwrap().to_string();
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PUT",
+        &format!("/api/studio/projects/{app_id}/env"),
+        Some(json!({"env": {"TOKEN": "s3cret-value"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let handover = format!("/v1/webapps/{app_id}/handover");
+
+    // A folder app needs a repository to have its files handed over.
+    let (status, body) =
+        host_call(&server, &pro, "PUT", &handover, Some(json!({"on": true}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_git");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PUT",
+        &handover,
+        Some(json!({"on": true, "gitUrl": "git@github.com:acme/site.git"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_url");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PUT",
+        &handover,
+        Some(json!({"on": true, "gitUrl": "https://github.com/acme/site.git"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["source"], "git");
+    assert_eq!(body["app"]["gitUrl"], "https://github.com/acme/site.git");
+    assert_eq!(body["app"]["gitBranch"], "main");
+    assert_eq!(body["app"]["filesFrom"], "pro");
+    assert_eq!(body["app"]["previewOf"], Value::Null);
+    // Another package's files would be a second say: refused.
+    let (status, body) =
+        host_call(&server, &other, "PUT", &handover, Some(json!({"on": true}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "claimed");
+    // The Web Apps window names the package.
+    let (status, view) = admin_call(
+        &server,
+        &admin,
+        "GET",
+        &format!("/api/studio/projects/{app_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let view = if view["project"].is_null() {
+        view
+    } else {
+        view["project"].clone()
+    };
+    assert_eq!(view["filesFrom"], "pro", "{view}");
+    assert_eq!(view["filesFromName"], pro.name.as_str(), "{view}");
+
+    // A deploy waits for the files; Deploy in Web Apps too.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "POST",
+        &format!("/api/studio/projects/{app_id}/deploy"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let number = waiting_release(&server, &pro, &app_id).await;
+    assert_eq!(number, 1);
+    let (_, list) = host_call(&server, &other, "GET", "/v1/webapps/waiting", None).await;
+    assert_eq!(list["waiting"].as_array().unwrap().len(), 0, "{list}");
+    let files = format!("/v1/webapps/{app_id}/releases/{number}/files");
+    let archive = site_archive(&[("index.html", "<p>from the repository</p>")], true);
+    // Only the package it waits for, and with the commit's name.
+    let (status, body) = host_upload(
+        &server,
+        &other,
+        &format!("{files}?commit={}", "a".repeat(40)),
+        "application/gzip",
+        archive.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_waiting");
+    let (status, body) = host_upload(
+        &server,
+        &pro,
+        &format!("{files}?commit=main"),
+        "application/gzip",
+        archive.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_commit");
+    let commit = "16ee8f7".to_string() + &"0".repeat(33);
+    let (status, body) = host_upload(
+        &server,
+        &pro,
+        &format!("{files}?commit={commit}"),
+        "application/gzip",
+        archive.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["release"], 1);
+    let release = finished_release(&server, &pro, &app_id, 1).await;
+    assert_eq!(release["state"], "ready", "{release}");
+    assert_eq!(release["commit"], commit.as_str(), "{release}");
+    let (status, _, page) = server
+        .request("GET", "/app/site/", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.to_string().contains("from the repository"), "{page}");
+    // Sent once: a second time, the release no longer waits.
+    let (status, body) = host_upload(
+        &server,
+        &pro,
+        &format!("{files}?commit={commit}"),
+        "application/gzip",
+        archive.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_waiting");
+
+    // The package says why it has no files: the deploy stops with that.
+    deploy_when_free(&server, &pro, &app_id).await;
+    let number = waiting_release(&server, &pro, &app_id).await;
+    let (status, body) = host_upload(
+        &server,
+        &pro,
+        &format!("/v1/webapps/{app_id}/releases/{number}/files"),
+        "application/json",
+        json!({"error": "GitHub refused the deploy key"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let release = finished_release(&server, &pro, &app_id, number).await;
+    assert_eq!(release["state"], "failed", "{release}");
+    let error = release["error"].as_str().unwrap_or_default();
+    assert!(error.contains("GitHub refused the deploy key"), "{release}");
+
+    // An archive with a path that leads out fails the deploy; nothing lands.
+    deploy_when_free(&server, &pro, &app_id).await;
+    let number = waiting_release(&server, &pro, &app_id).await;
+    let (status, body) = host_upload(
+        &server,
+        &pro,
+        &format!("/v1/webapps/{app_id}/releases/{number}/files?commit={commit}"),
+        "application/x-tar",
+        site_archive(&[("index.html", "x"), ("../../escaped.html", "x")], false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let release = finished_release(&server, &pro, &app_id, number).await;
+    assert_eq!(release["state"], "failed", "{release}");
+    assert!(
+        release["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the app"),
+        "{release}"
+    );
+    let escaped = walkdir::WalkDir::new(&server.state.config.data_dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name() == "escaped.html");
+    assert!(!escaped, "a file landed outside the release");
+    // The live release stays the one that worked.
+    let (_, _, page) = server
+        .request("GET", "/app/site/", None, HeaderMap::new())
+        .await;
+    assert!(page.to_string().contains("from the repository"), "{page}");
+
+    // Previews: of an app from Git, at /app/<slug>-<key>/. The app's tests
+    // and its command before it goes live stay with the app.
+    let commands = |test: &str, before: &str| json!({"testCommand": test, "beforeLive": before});
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PATCH",
+        &format!("/api/studio/projects/{app_id}"),
+        Some(commands("true", "echo migrate")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let previews = format!("/v1/webapps/{app_id}/previews");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &previews,
+        Some(json!({"key": "PR 1", "name": "Site #1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_key");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &previews,
+        Some(json!({
+            "key": "pr-1", "name": "Site #1 Add a page", "branch": "feature/page",
+            "visibility": "public",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview = body["app"].clone();
+    let preview_id = preview["id"].as_str().unwrap().to_string();
+    assert_eq!(preview["slug"], "site-pr-1");
+    assert_eq!(preview["path"], "/app/site-pr-1/");
+    assert_eq!(preview["previewOf"], app_id.as_str());
+    assert_eq!(preview["madeBy"], "pro");
+    assert_eq!(preview["filesFrom"], "pro");
+    assert_eq!(preview["gitBranch"], "feature/page");
+    assert_eq!(preview["deployed"], false);
+    assert_eq!(preview["visibility"], "public");
+    // The same key again: the same preview.
+    let (status, again) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &previews,
+        Some(json!({"key": "pr-1", "name": "Site #1 Add a page"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["app"]["id"], preview_id.as_str());
+    // Its variables only when asked for.
+    let env_of = |slug: &'static str| {
+        let db = server.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT env FROM sandbox_projects WHERE slug = ?")
+                .bind(slug)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(env_of("site-pr-1").await, "");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &previews,
+        Some(json!({"key": "pr-2", "name": "Site #2", "variables": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second_id = body["app"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["app"]["visibility"], "auth", "{body}");
+    let parent_env = env_of("site").await;
+    assert!(!parent_env.is_empty());
+    assert_eq!(env_of("site-pr-2").await, parent_env);
+    let kept: (String, String) = sqlx::query_as(
+        "SELECT test_command, before_live FROM sandbox_projects WHERE slug = 'site-pr-2'",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(kept, (String::new(), String::new()));
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PATCH",
+        &format!("/api/studio/projects/{app_id}"),
+        Some(commands("", "")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A preview has none of its own, and its files come from its maker.
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/webapps/{preview_id}/previews"),
+        Some(json!({"key": "x", "name": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "is_preview");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PUT",
+        &format!("/v1/webapps/{preview_id}/handover"),
+        Some(json!({"on": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "is_preview");
+
+    // A preview deploys like its app, with the files handed over.
+    deploy_when_free(&server, &pro, &preview_id).await;
+    let number = waiting_release(&server, &pro, &preview_id).await;
+    let (status, body) = host_upload(
+        &server,
+        &pro,
+        &format!(
+            "/v1/webapps/{preview_id}/releases/{number}/files?commit={}",
+            "b".repeat(40)
+        ),
+        "application/gzip",
+        site_archive(&[("index.html", "<p>the preview</p>")], true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let release = finished_release(&server, &pro, &preview_id, number).await;
+    assert_eq!(release["state"], "ready", "{release}");
+    let (status, _, page) = server
+        .request("GET", "/app/site-pr-1/", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.to_string().contains("the preview"), "{page}");
+
+    // A package removes the previews it made, and nothing else.
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "DELETE",
+        &format!("/v1/webapps/{app_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "not_yours");
+    let (status, body) = host_call(
+        &server,
+        &other,
+        "DELETE",
+        &format!("/v1/webapps/{preview_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "DELETE",
+        &format!("/v1/webapps/{preview_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], true);
+    let (status, _, _) = server
+        .request("GET", "/app/site-pr-1/", None, HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps/{preview_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Settings stops the handover (from a package that is gone, say); only
+    // a package starts it.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PATCH",
+        &format!("/api/studio/projects/{app_id}"),
+        Some(json!({"filesFrom": "other"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "PATCH",
+        &format!("/api/studio/projects/{app_id}"),
+        Some(json!({"filesFrom": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["project"]["filesFrom"], "", "{body}");
+    assert_eq!(
+        body["project"]["gitUrl"],
+        "https://github.com/acme/site.git"
+    );
+
+    // Back to its folder: the next deploy copies it again.
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "PUT",
+        &handover,
+        Some(json!({"on": false, "folder": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["source"], "folder");
+    assert_eq!(body["app"]["folder"], "/site");
+    assert_eq!(body["app"]["filesFrom"], Value::Null);
+    let started = deploy_when_free(&server, &pro, &app_id).await;
+    let number = started;
+    let release = finished_release(&server, &pro, &app_id, number).await;
+    assert_eq!(release["state"], "ready", "{release}");
+    let (_, _, page) = server
+        .request("GET", "/app/site/", None, HeaderMap::new())
+        .await;
+    assert!(page.to_string().contains("from the folder"), "{page}");
+
+    // What the packages did is in the audit log.
+    for action in ["webapp.handover", "webapp.preview", "webapp.delete"] {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = ?")
+            .bind(action)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        assert!(count > 0, "{action}");
+    }
+
+    // Deleting the app takes its last preview along.
+    let (status, body) = admin_call(
+        &server,
+        &admin,
+        "DELETE",
+        &format!("/api/studio/projects/{app_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = host_call(
+        &server,
+        &pro,
+        "GET",
+        &format!("/v1/webapps/{second_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_projects")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 #[tokio::test]

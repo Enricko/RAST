@@ -83,6 +83,22 @@ export function settingsTab(studio: Studio, id: string): TabPage {
     reset: () => fill(),
   });
 
+  /** Who hands over the files, and the way back to RAST fetching them. */
+  function handoverRow(p: ProjectView): HTMLElement {
+    const who = p.filesFromName ?? "An app package that is no longer installed";
+    const stop = smallButton("Fetch it myself", (button) =>
+      studio.act(button, async () => {
+        const res = await ctx.api.patch<{ project: ProjectView }>(studio.path(id), { filesFrom: "" });
+        project = res.project;
+        fill();
+        studio.keep(project);
+        ctx.toast.success("RAST fetches the repository itself from the next deployment.");
+      }),
+      { ghost: true, title: "RAST fetches the repository itself, as for a public one" },
+    );
+    return formRow("Files", h("div", { class: "st-path" }, h("span", {}, `${who} hands them over`), stop), "For a public repository, RAST can fetch the files itself.");
+  }
+
   function fill(): void {
     const p = project;
     const found = p.detected;
@@ -156,7 +172,11 @@ export function settingsTab(studio: Studio, id: string): TabPage {
       panelSection(
         "Where it comes from",
         fromGit
-          ? [formRow("Repository", gitUrl, "The https:// address of a public repository."), formRow("Branch", gitBranch, "Deploy fetches its newest commit.")]
+          ? [
+              formRow("Repository", gitUrl, p.filesFrom ? `${p.filesFromName ?? "An app package"} reads this repository for RAST.` : "The https:// address of a public repository."),
+              formRow("Branch", gitBranch, p.filesFrom ? `Deploy waits for ${p.filesFromName ?? "the app package"} to hand over its newest commit.` : "Deploy fetches its newest commit."),
+              ...(p.filesFrom && !p.previewOf ? [handoverRow(p)] : []),
+            ]
           : [formRow("Folder", h("div", { class: "st-path" }, h("code", {}, p.folder), smallButton("Open", () => openFolder(studio, p), { ghost: true })), "Deploy copies the folder as it is at that moment. RAST Pro can also deploy it each time the folder changes.")],
       ),
       fold("Build and start", p.mode !== "auto" || Boolean(p.buildCommand || p.command || p.publicDir), p.buildCommand || p.command || p.publicDir ? "Your own commands" : (found?.kind ?? "RAST finds out"), [
