@@ -3,7 +3,7 @@
 import type { AppContext } from "./app";
 import { clientToStage, displayFactor, stageSize } from "./display";
 import { h } from "./dom";
-import { iconSvg } from "./icons";
+import { appIconSvg, iconSvg } from "./icons";
 
 /**
  * Ties a dialog to the window that opened it (`AppContext.dialog`): the
@@ -527,6 +527,8 @@ export function errorMessage(error: unknown): string {
 export interface ContextMenuItem {
   label: string;
   icon?: string;
+  /** An app's own coloured icon (its id) in place of `icon`, as "Open in <app>" shows it. */
+  app?: string;
   danger?: boolean;
   disabled?: boolean;
   shortcut?: string;
@@ -547,7 +549,7 @@ export function contextMenu(
   x: number,
   y: number,
   items: ContextMenuEntry[],
-  options: { ariaLabel?: string; anchor?: Element } = {},
+  options: { ariaLabel?: string; anchor?: Element; onClose?: () => void } = {},
 ): () => void {
   const menu = h("div", {
     class: "context-menu",
@@ -555,7 +557,11 @@ export function contextMenu(
     ariaLabel: options.ariaLabel ?? "Context menu",
     tabIndex: -1,
   });
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
+    options.onClose?.();
     menu.classList.add("is-closing");
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("keydown", onKey, true);
@@ -606,7 +612,8 @@ export function contextMenu(
         item.onClick();
       },
     });
-    if (item.icon) btn.appendChild(iconSvg(item.icon, 15));
+    if (item.app) btn.appendChild(appIconSvg(item.app, item.icon ?? "apps", 15));
+    else if (item.icon) btn.appendChild(iconSvg(item.icon, 15));
     const label = h("span", { class: "menu-item-label" }, item.label);
     btn.appendChild(item.hint ? h("span", { class: "menu-item-text" }, label, h("span", { class: "menu-item-hint" }, item.hint)) : label);
     if (item.shortcut) btn.appendChild(h("span", { class: "menu-item-shortcut" }, item.shortcut));

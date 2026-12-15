@@ -3,6 +3,7 @@
 import { ApiError } from "../../core/api";
 import type { AppDefinition } from "../../core/app";
 import type { FileEntry, FileListing } from "../../core/types";
+import { maybeText } from "../notepad/text";
 
 /** Friendly copy shown when a folder/share/file becomes inaccessible mid-session. */
 export const ACCESS_CHANGED_MESSAGE =
@@ -137,16 +138,35 @@ export function previewKind(entry: FileEntry): PreviewKind | null {
 }
 
 /**
+ * The `opens` rule for files of no kind File Station knows that may be text:
+ * no extension (hosts, Dockerfile, .env) or one it knows nothing about.
+ */
+export const OPENS_OTHER_TEXT = "other-text";
+
+/**
  * The apps (of those this account may open) whose window opens `entry`:
- * their `opens` names its kind or its extension.
+ * their `opens` names its kind or its extension; after them the apps that
+ * open other text, when the file may be text.
  */
 export function openersFor(apps: AppDefinition[], entry: FileEntry): AppDefinition[] {
   if (entry.kind !== "file") return [];
   const kind = previewKind(entry);
   const ext = extension(entry.name);
-  return apps.filter((app) =>
+  const named = apps.filter((app) =>
     (app.opens ?? []).some((rule) => (rule.startsWith(".") ? ext !== "" && rule.slice(1) === ext : rule === kind)),
   );
+  if (kind || !maybeText(entry.name, entry.mime)) return named;
+  return [...named, ...apps.filter((app) => !named.includes(app) && (app.opens ?? []).includes(OPENS_OTHER_TEXT))];
+}
+
+/**
+ * The app a double-click opens `entry` in: the first that opens it, as on
+ * Windows (Notepad for text); pictures and PDFs open in the preview.
+ */
+export function mainOpener(apps: AppDefinition[], entry: FileEntry): AppDefinition | undefined {
+  const kind = previewKind(entry);
+  if (kind === "image" || kind === "pdf") return undefined;
+  return openersFor(apps, entry)[0];
 }
 
 export function extension(name: string): string {

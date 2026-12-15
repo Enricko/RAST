@@ -1,0 +1,905 @@
+/* ==========================================================================
+   Notepad (apps/notepad): tabs, a File / Edit / View menu bar with the gear
+   on its right, the page, and a status bar, as in Windows Notepad. The page
+   is the text and nothing else; the status bar starts with where the file
+   lives (Home, a shared folder, or the server as root) and whether the
+   server's copy is the one shown.
+   ========================================================================== */
+
+/* The window's app root (`.app` in `.win-body`): Notepad scrolls its page only. */
+.app.np {
+  --np-size: 14px;
+  --np-font: var(--font-mono);
+  --np-tab-h: 30px;
+  position: relative;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size);
+}
+
+.np[data-font="sans"] {
+  --np-font: var(--font-sans);
+}
+
+.np[data-font="serif"] {
+  --np-font: "Source Serif 4", "Noto Serif", Georgia, "Times New Roman", serif;
+}
+
+/* ------------------------------------------------------------------ tabs */
+
+.np-tabbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  flex: none;
+  min-height: 36px;
+  padding: 5px 6px 0;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.np-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.np-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+/* Tabs as wide as Windows Notepad's, narrower only when the strip is full. */
+.np-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  width: 184px;
+  min-width: 96px;
+  height: var(--np-tab-h);
+  margin-bottom: -1px;
+  padding: 0 4px 0 12px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 7px 7px 0 0;
+  color: var(--text-dim);
+  cursor: default;
+  user-select: none;
+}
+
+.np-tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.np-tab.is-active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.np-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -3px;
+}
+
+.np-tab-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Editing as root: the name says so in the warning ink. */
+.np-tab.is-server .np-tab-name {
+  color: var(--warning-strong);
+}
+
+.np-tab-close {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--text-dim);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.np-tab.is-active .np-tab-close,
+.np-tab:hover .np-tab-close,
+.np-tab:focus-visible .np-tab-close {
+  opacity: 1;
+}
+
+.np-tab-close:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* Unsaved: a dot where the cross is, the cross back under the pointer. */
+.np-tab-dot {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  display: none;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  pointer-events: none;
+}
+
+.np-tab.is-dirty .np-tab-dot {
+  display: block;
+}
+
+.np-tab.is-dirty .np-tab-close {
+  opacity: 0;
+}
+
+.np-tab.is-dirty:hover .np-tab-dot,
+.np-tab.is-dirty:focus-visible .np-tab-dot {
+  display: none;
+}
+
+.np-tab.is-dirty:hover .np-tab-close,
+.np-tab.is-dirty:focus-visible .np-tab-close {
+  opacity: 1;
+}
+
+.np-tab.is-flash .np-tab-name {
+  animation: np-flash 1.4s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.np-newtab {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 26px;
+  margin: 0 0 3px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.np-newtab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* -------------------------------------------------------------- menu bar */
+
+.np-menubar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  height: 34px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.np-menus {
+  display: flex;
+  gap: 2px;
+}
+
+.np-menu {
+  height: 27px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: default;
+}
+
+.np-menu:hover,
+.np-menu.is-open {
+  background: var(--surface-hover);
+}
+
+.np-menu.is-open {
+  background: var(--surface-3);
+}
+
+.np-iconbtn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-width: 30px;
+  height: 27px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.np-iconbtn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.np-iconbtn.is-on {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.np-iconbtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.np-menu:focus-visible,
+.np-iconbtn:focus-visible,
+.np-newtab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* --------------------------------------------------------------- notices */
+
+.np-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  flex: none;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+
+.np-notice > svg {
+  flex: none;
+}
+
+.np-notice-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.np-notice.is-changed,
+.np-notice.is-gone {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning-strong);
+}
+
+.np-notice.is-draft {
+  background: var(--selection);
+  color: var(--text);
+}
+
+/* ------------------------------------------------------------------ page */
+
+.np-page {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.np-text {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  margin: 0;
+  padding: 12px 16px 24px;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--accent);
+  font-family: var(--np-font);
+  font-size: var(--np-size);
+  font-variant-ligatures: none;
+  line-height: 1.55;
+  tab-size: 4;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.np-text::selection {
+  background: var(--selection-strong);
+  color: inherit;
+}
+
+.np-text[readonly] {
+  caret-color: var(--text-faint);
+}
+
+/* The current match while the find card has the keyboard. */
+.np-hit {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  box-shadow: 0 0 0 1px var(--accent);
+  pointer-events: none;
+}
+
+.np.is-drop .np-page::after {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  z-index: 4;
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  pointer-events: none;
+}
+
+/* ----------------------------------------------------- reading, not text */
+
+.np-state {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  min-height: 0;
+  padding: 24px;
+  overflow: auto;
+}
+
+.np-state[data-phase="loading"] {
+  place-items: start stretch;
+  padding: 0;
+}
+
+.np-state-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 420px;
+  text-align: center;
+}
+
+.np-state-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  color: var(--text-dim);
+}
+
+.np-state[data-phase="failed"] .np-state-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.np-state-card h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.np-state-card p {
+  margin: 0;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.np-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.np-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 16px;
+  animation: np-appear 200ms ease-out 150ms both;
+}
+
+.np-skeleton span {
+  display: block;
+  height: 9px;
+  border-radius: 4px;
+  background: var(--surface-3);
+}
+
+/* ------------------------------------------------------------- find card */
+
+.np-find {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(440px, calc(100% - 28px));
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+.np-find-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.np-find-replace {
+  padding-left: 32px;
+}
+
+.np-find-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-inset);
+  color: var(--text);
+  font: inherit;
+}
+
+.np-find-input::placeholder {
+  color: var(--text-faint);
+}
+
+.np-find-input:focus {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
+.np-find-input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.np-find-input:disabled {
+  opacity: 0.55;
+}
+
+.np-find-count {
+  min-width: 56px;
+  padding: 0 2px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.np-find.is-empty .np-find-count {
+  color: var(--danger);
+}
+
+.np-find-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.np-find-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.np-find-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.np-find-toggle svg {
+  transition: rotate 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.np-find-toggle.is-open svg {
+  rotate: 90deg;
+}
+
+/* ------------------------------------------------------------ status bar */
+
+.np-status {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  height: 26px;
+  padding: 0 2px;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.np-nostatus .np-status {
+  display: none;
+}
+
+.np-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 0 10px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.np-status-item:first-child {
+  border-left: 0;
+}
+
+button.np-status-item:not(:disabled) {
+  cursor: pointer;
+}
+
+button.np-status-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+button.np-status-item:disabled {
+  color: inherit;
+  opacity: 1;
+}
+
+.np-status-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.np-status-fill {
+  flex: 1;
+}
+
+.np-status-say {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity 240ms ease-out;
+}
+
+.np-status-say.is-on {
+  opacity: 1;
+}
+
+/* Where the file is: the status bar's first word. */
+.np-place {
+  min-width: 0;
+  max-width: 40%;
+  color: var(--text);
+}
+
+.np-place-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.np-place[data-kind="server"] {
+  background: var(--warning-soft);
+  color: var(--warning-strong);
+}
+
+.np-place[data-kind="new"] {
+  color: var(--text-dim);
+}
+
+.np-live {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.np-place[data-sync="changed"] .np-live {
+  background: var(--warning);
+}
+
+.np-place[data-sync="gone"] .np-live {
+  background: var(--danger);
+}
+
+/* The server's copy changed and the page followed it. */
+.np-place.is-pulse .np-live::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border: 1.5px solid var(--ok);
+  border-radius: 50%;
+  animation: np-ring 1s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* -------------------------------------------------------------- settings */
+
+.np-pop {
+  position: absolute;
+  top: 74px;
+  right: 8px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(320px, calc(100% - 16px));
+  padding: 14px 16px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+  font-size: var(--font-size-sm);
+  animation: np-drop 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.np-pop-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.np-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.np-pop-label {
+  color: var(--text-dim);
+}
+
+.np-seg,
+.np-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.np-seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.np-seg-btn:hover {
+  color: var(--text);
+}
+
+.np-seg-btn.is-active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+}
+
+.np-seg-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.np-stepper .np-iconbtn {
+  width: 30px;
+  height: 26px;
+  color: var(--text);
+}
+
+.np-stepper .np-iconbtn:hover:not(:disabled) {
+  background: var(--surface);
+}
+
+.np-stepper-value {
+  min-width: 46px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.np-pop-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.np-pop-check input {
+  accent-color: var(--accent);
+}
+
+.np-pop-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-dim);
+}
+
+.np-pop-keys kbd {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.np-pop-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ------------------------------------------------------------ small sizes */
+
+@container win (max-width: 560px) {
+  .np-tab {
+    width: 150px;
+    min-width: 80px;
+    padding-left: 10px;
+  }
+
+  /* The open tab keeps its width; the others give way first. */
+  .np-tab.is-active {
+    flex-shrink: 0;
+  }
+
+  .np-text {
+    padding: 10px 12px 20px;
+  }
+
+  .np-find {
+    right: 8px;
+    left: 8px;
+    width: auto;
+  }
+
+  .np-find-replace {
+    padding-left: 0;
+  }
+
+  /* Before a search the count's slot goes to the Find box. */
+  .np-find-count:empty {
+    min-width: 0;
+    padding: 0;
+  }
+
+  .np-place {
+    max-width: 46%;
+  }
+
+  .np-status-item[data-wide] {
+    display: none;
+  }
+}
+
+@container win (max-width: 380px) {
+  .np-status .np-chars {
+    display: none;
+  }
+}
+
+/* ----------------------------------------------------------------- touch */
+
+@media (hover: none) and (pointer: coarse) {
+  /* Phones zoom the page into a field under 16px; at 16px they keep it still. */
+  .np-text {
+    font-size: max(16px, var(--np-size));
+  }
+
+  .np-find-input {
+    font-size: 16px;
+  }
+}
+
+@media (hover: none) {
+  /* No pointer to hover with: the open tab keeps its cross, and an unsaved
+     dot sits beside it. */
+  .np-tab.is-active .np-tab-close {
+    opacity: 1;
+  }
+
+  .np-tab.is-active.is-dirty .np-tab-dot {
+    position: static;
+    flex: none;
+    margin: 0 2px;
+  }
+}
+
+/* ---------------------------------------------------------------- motion */
+
+@keyframes np-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes np-drop {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+@keyframes np-ring {
+  from {
+    opacity: 1;
+    scale: 0.4;
+  }
+  to {
+    opacity: 0;
+    scale: 1.8;
+  }
+}
+
+@keyframes np-flash {
+  from {
+    color: var(--accent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .np-skeleton,
+  .np-pop,
+  .np-tab.is-flash .np-tab-name,
+  .np-place.is-pulse .np-live::after {
+    animation: none;
+  }
+
+  .np-find-toggle svg,
+  .np-status-say {
+    transition: none;
+  }
+}

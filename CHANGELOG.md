@@ -20,6 +20,15 @@ this file by `scripts/changelog-section.sh`.
   while another tab is open, and the tab offers one in a newer deployment once
   that is live. Only the container RAST made for the app opens one
   ([docs/USER-GUIDE.md](docs/USER-GUIDE.md#an-apps-terminal-and-its-migrations)).
+- **Notepad**, a built-in app for text files, like Windows Notepad: tabs, the
+  File, Edit and View menus, find and replace, go to line, zoom and word
+  wrap, with the file's place, the caret, line endings and encoding in the
+  status bar. It opens notes, settings, files without an extension (`hosts`,
+  `Dockerfile`, `.env`), logs up to 4 MB and code; a file in Server folders is
+  saved as root. A saved tab follows changes made elsewhere (a log stays at
+  its end) and an edited one is told; unsaved text waits in the browser and
+  comes back with the window. Whoever may open File Station may open Notepad
+  ([docs/USER-GUIDE.md](docs/USER-GUIDE.md#notepad)).
 - MySQL in App Center works like PHP: **Install** and **Update** are about the
   one MySQL of the whole server, for every account, website and service, root
   included. App Center finds the MySQL or MariaDB a server already runs and
@@ -59,6 +68,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **A double-click on a text file opens it in Notepad**, in File Station as on
+  Windows; **Preview** stays in the right-click menu and in the details pane.
+  Notepad takes the place of the Code Editor package for single files, and
+  VS Code for projects: Web Apps opens an app's folder in VS Code, and App
+  Center's Home features VS Code, the Android emulator and RAST AI.
 - **Web Apps has a new window.** The first page lists every app with its state,
   its address and the one thing to do next. An app has a page of its own with
   Overview, Deployments, Domains, Variables, Database, Logs and Settings;

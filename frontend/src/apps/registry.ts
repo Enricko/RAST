@@ -11,6 +11,7 @@ import { liveApp } from "./live";
 import { logsApp } from "./logs";
 import { mailApp } from "./mail";
 import { monitorApp } from "./monitor";
+import { notepadApp } from "./notepad";
 import { packagesApp } from "./packages";
 import { studioApp } from "./studio";
 import { terminalApp } from "./terminal";
@@ -18,6 +19,7 @@ import { terminalApp } from "./terminal";
 export const APPS: AppDefinition[] = [
   launcherApp,
   filesApp,
+  notepadApp,
   mailApp,
   applicationsApp,
   monitorApp,
@@ -71,6 +73,7 @@ export function appsForRole(isAdmin: boolean): AppDefinition[] {
 export function isAppAllowed(appId: string, permissions: Permissions | null, isAdmin: boolean): boolean {
   const app = findApp(appId);
   if (!app) return false;
+  if (app.accessOf && app.accessOf !== appId) return isAppAllowed(app.accessOf, permissions, isAdmin);
   const granted = permissions?.apps?.[appId];
   // Uninstalled in App Center: closed for everyone, administrators included.
   if (granted?.installed === false) return false;
@@ -87,6 +90,8 @@ export function appsForPermissions(permissions: Permissions | null, isAdmin: boo
 /** True when the app is read-only for this account (e.g. group `allow` grant). */
 export function isAppReadOnly(appId: string, permissions: Permissions | null, isAdmin: boolean): boolean {
   if (isAdmin) return false;
+  const accessOf = findApp(appId)?.accessOf;
+  if (accessOf && accessOf !== appId) return isAppReadOnly(accessOf, permissions, isAdmin);
   const granted = permissions?.apps?.[appId];
   return Boolean(granted?.readOnly && granted.allowed);
 }

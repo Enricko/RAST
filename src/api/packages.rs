@@ -172,7 +172,8 @@ pub struct AppPackage {
 
 pub async fn apps_state(state: &AppState) -> Vec<AppPackage> {
     let removed = access::removed_apps(&state.db).await;
-    std::iter::once(access::LAUNCHER_APP)
+    [access::LAUNCHER_APP, access::NOTEPAD_APP]
+        .into_iter()
         .chain(access::APP_IDS.iter().copied())
         .map(|id| AppPackage {
             id: id.to_string(),

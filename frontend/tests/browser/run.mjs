@@ -32,7 +32,8 @@ let failed = 0;
 try {
   for (const name of tests) {
     const script = join(out, name.replace(/\.ts$/, ".js"));
-    await build({ entryPoints: [join(here, name)], bundle: true, format: "iife", target: "es2022", outfile: script, logLevel: "warning" });
+    // A test may import a stylesheet as text, to lay its page out as RAST does.
+    await build({ entryPoints: [join(here, name)], bundle: true, format: "iife", target: "es2022", outfile: script, logLevel: "warning", loader: { ".css": "text" }, logOverride: { "ignored-bare-import": "silent" } });
     const page = join(out, name.replace(/\.ts$/, ".html"));
     writeFileSync(page, `<!doctype html><meta charset="utf-8"><title>${name}</title><body><script src="${pathToFileURL(script).href}"></script></body>`);
     const args = [

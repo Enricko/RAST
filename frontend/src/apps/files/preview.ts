@@ -32,7 +32,7 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     { class: "preview-actions" },
     actionButton("Download", () => ctx.api.download(entry.path)),
   );
-  // Apps that open this file (e.g. Code Editor for code).
+  // Apps that open this file (e.g. Notepad for text).
   for (const app of openersFor(ctx.desktop.apps(), entry)) {
     actions.appendChild(
       actionButton(`Open in ${app.name}`, () => {

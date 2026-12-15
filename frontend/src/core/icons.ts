@@ -178,6 +178,7 @@ const APP_ICONS: Record<string, string> = {
   agent: `<rect x="3" y="3" width="18" height="18" rx="5" fill="#0F8F86"/><path d="M7.4 9.2c0-1.4 1.1-2.4 2.4-2.4h4.4c1.3 0 2.4 1 2.4 2.4v3.4c0 1.4-1.1 2.4-2.4 2.4h-2.6l-2.6 2.2V15c-.9-.3-1.6-1.2-1.6-2.3z" fill="#E6FAF7"/><circle cx="10.3" cy="10.9" r="1" fill="#0F8F86"/><circle cx="13.7" cy="10.9" r="1" fill="#0F8F86"/><path d="M17.6 4.6l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3-1.3-.5 1.3-.5z" fill="#FFD66B"/>`,
   mail: `<rect x="2.8" y="3.6" width="18.4" height="16.8" rx="3.6" fill="#E4573D"/><rect x="5.2" y="7.4" width="13.6" height="9.6" rx="1.4" fill="#FFF4EF"/><path d="m5.8 8.2 6.2 4.6 6.2-4.6" fill="none" stroke="#E4573D" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="18.4" cy="6" r="2.6" fill="#2785D8" stroke="#FFFFFF" stroke-width="1.1"/>`,
   logs: `<path d="M5.4 3.6h9.2l4 4v12.8H5.4z" fill="#F3F5F7" stroke="#8C98A6" stroke-width="1.4" stroke-linejoin="round"/><path d="M14.4 3.8v4h4" fill="none" stroke="#8C98A6" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.2 10.4h7.4M8.2 13h7.4M8.2 15.6h4.6" stroke="#2785D8" stroke-width="1.3" stroke-linecap="round"/>`,
+  notepad: `<rect x="4" y="4.6" width="16" height="16.6" rx="2.4" fill="#EEF5FD" stroke="#9DBFE6" stroke-width="1"/><path d="M4 7c0-1.3 1.1-2.4 2.4-2.4h11.2C18.9 4.6 20 5.7 20 7v2H4z" fill="#2785D8"/><path d="M8.2 2.9v3.6M12 2.9v3.6M15.8 2.9v3.6" stroke="#46525F" stroke-width="1.5" stroke-linecap="round"/><path d="M7.4 12.4h9.2M7.4 15.2h9.2M7.4 18h5.4" stroke="#6FA4DC" stroke-width="1.3" stroke-linecap="round"/>`,
 };
 
 const APP_ACCENT: Record<string, string> = {
@@ -189,6 +190,7 @@ const APP_ACCENT: Record<string, string> = {
   packages: "packages",
   controlpanel: "controlpanel",
   logs: "logs",
+  notepad: "applications",
   studio: "applications",
   terminal: "terminal",
   agent: "agent",

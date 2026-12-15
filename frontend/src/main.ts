@@ -19,6 +19,7 @@ import "./styles/taskbar-edges.css";
 import "./styles/files-explorer.css";
 import "./styles/app-center.css";
 import "./styles/terminal.css";
+import "./styles/notepad.css";
 import "./styles/docker.css";
 import "./styles/launcher.css";
 import { startDisplay } from "./core/display";

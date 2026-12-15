@@ -29,6 +29,7 @@ export const LAUNCHER_GROUPS: readonly LauncherGroup[] = [
 const GROUP_OF: Record<string, LauncherGroupId> = {
   // Everyday: files, mail, documents, the web and the assistant.
   files: "everyday",
+  notepad: "everyday",
   mail: "everyday",
   wordcraft: "everyday",
   pdfcraft: "everyday",

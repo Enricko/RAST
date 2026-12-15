@@ -1474,6 +1474,8 @@ async fn optional_apps_are_uninstalled_and_installed_in_package_center() {
     let apps = body["apps"].as_array().unwrap();
     let app = |id: &str| apps.iter().find(|a| a["id"] == id).cloned().unwrap();
     assert_eq!(app("launcher")["name"], "Applications");
+    assert_eq!(app("notepad")["name"], "Notepad");
+    assert_eq!(app("notepad")["removable"], false);
     assert_eq!(app("applications")["name"], "Docker");
     assert_eq!(app("applications")["removable"], true);
     assert_eq!(app("backup")["installed"], true);
