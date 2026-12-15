@@ -50,6 +50,7 @@ import {
   isAccessError,
   joinPath,
   listingItems,
+  mainOpener,
   openersFor,
   parentPath,
   previewKind,
@@ -2776,14 +2777,20 @@ export class FileStation {
       }
     } else {
       const hasPreview = Boolean(previewKind(entry));
-      if (hasPreview) {
-        actions.appendChild(toolButton("Preview", "eye", () => openPreview(this.ctx, this.lc, entry), "primary"));
+      const apps = this.ctx.desktop.apps();
+      const main = isShortcutEntry(entry) ? undefined : mainOpener(apps, entry);
+      const others = openersFor(apps, entry).filter((app) => app !== main);
+      if (main) {
+        actions.appendChild(openInButton(main, () => this.ctx.openApp(main.id, { path: entry.path }), "primary"));
       }
-      openersFor(this.ctx.desktop.apps(), entry).forEach((app, index) => {
-        const style = index === 0 && !hasPreview ? "primary" : "ghost";
+      if (hasPreview) {
         actions.appendChild(
-          toolButton(`Open in ${app.name}`, "external", () => this.ctx.openApp(app.id, { path: entry.path }), style),
+          toolButton("Preview", "eye", () => openPreview(this.ctx, this.lc, entry), main ? "ghost" : "primary"),
         );
+      }
+      others.forEach((app, index) => {
+        const style = index === 0 && !main && !hasPreview ? "primary" : "ghost";
+        actions.appendChild(openInButton(app, () => this.ctx.openApp(app.id, { path: entry.path }), style));
       });
       actions.appendChild(toolButton("Download", "download", () => void this.downloadFile(entry.path), "ghost"));
       if (!server && isExtractable(entry.name)) {
@@ -3400,19 +3407,28 @@ export class FileStation {
     const several = this.selection.size > 1 && this.selection.has(entry.path);
     const server = this.inServer(entry.path);
     const selectedPaths = several ? this.selectedEntries().map((item) => item.path) : [entry.path];
-    // Without a preview, opening is the first app that opens the file.
-    if (entry.kind === "dir" || previewKind(entry) || openers.length === 0) {
+    // Enter opens the file as a double-click does: in its first app (Notepad
+    // for text), else in the preview. The other ways follow.
+    const kind = previewKind(entry);
+    const shortcut = isShortcutEntry(entry);
+    const main = shortcut ? undefined : mainOpener(this.ctx.desktop.apps(), entry);
+    if (main) {
+      items.push({ label: `Open in ${main.name}`, app: main.id, icon: main.icon, shortcut: "Enter", onClick: () => this.openEntry(entry) });
+      if (kind) items.push({ label: "Preview", icon: "eye", onClick: () => openPreview(this.ctx, this.lc, entry) });
+    } else {
       items.push({
-        label: entry.kind === "dir" ? "Open" : previewKind(entry) ? "Preview" : "Open",
+        label: entry.kind === "dir" || shortcut || !kind ? "Open" : "Preview",
         icon: entry.kind === "dir" ? "folder" : "eye",
         shortcut: "Enter",
         onClick: () => this.openEntry(entry),
       });
     }
     for (const app of openers) {
+      if (app === main) continue;
       items.push({
         label: `Open in ${app.name}`,
-        icon: "external",
+        app: app.id,
+        icon: app.icon,
         onClick: () => this.ctx.openApp(app.id, { path: entry.path }),
       });
     }
@@ -3588,12 +3604,12 @@ export class FileStation {
         this.updateSelectionUi();
       }
       this.pick.choose();
-    } else if (previewKind(entry)) {
-      openPreview(this.ctx, this.lc, entry);
     } else {
-      const app = openersFor(this.ctx.desktop.apps(), entry)[0];
+      // Text opens in Notepad, as on Windows; pictures and PDFs in the preview.
+      const app = mainOpener(this.ctx.desktop.apps(), entry);
       if (app) this.ctx.openApp(app.id, { path: entry.path });
-      else this.ctx.toast.info("No inline preview for this file type — use Download to open it locally.");
+      else if (previewKind(entry)) openPreview(this.ctx, this.lc, entry);
+      else this.ctx.toast.info("Download saves this file to your computer, where its own app opens it.");
     }
   }
 
@@ -4229,6 +4245,13 @@ export class FileStation {
 // ---------------------------------------------------------------------------
 // Small builders
 // ---------------------------------------------------------------------------
+
+/** "Open in <app>" with the app's own icon, as Explorer's "Open with" shows it. */
+function openInButton(app: AppDefinition, onClick: () => void, variant: "primary" | "ghost"): HTMLButtonElement {
+  const btn = toolButton(`Open in ${app.name}`, "external", onClick, variant);
+  btn.firstElementChild?.replaceWith(appIconSvg(app.id, app.icon, 15));
+  return btn;
+}
 
 function toolButton(
   label: string,

@@ -7192,6 +7192,87 @@ async fn studio_is_for_administrators_whatever_a_rule_says() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Notepad has no rules of its own: RAST AI sees it, right after File
+/// Station, while the account may open File Station, and not after a rule
+/// closes File Station.
+#[tokio::test]
+async fn notepad_goes_with_file_station_in_the_host_api() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let id = server.user_id("alice").await;
+    let host = rast::apphost::host_api::routes().with_state(server.state.clone());
+    let app = agent_app(&server).await;
+    allow_agent(&server, id).await;
+    let call = |uri: String| {
+        let host = host.clone();
+        let request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .extension(app.clone())
+            .body(Body::empty())
+            .expect("request");
+        async move {
+            let response = host.oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let listed = |body: &Value| -> Vec<String> {
+        body["apps"]
+            .as_array()
+            .expect("apps")
+            .iter()
+            .map(|a| a["id"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+
+    let (status, body) = call(format!("/v1/users/{id}/apps")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = listed(&body);
+    let files = ids.iter().position(|a| a == "files").expect("File Station");
+    assert_eq!(
+        ids.get(files + 1).map(String::as_str),
+        Some("notepad"),
+        "{ids:?}"
+    );
+    let notepad = &body["apps"][files + 1];
+    assert_eq!(notepad["name"], "Notepad");
+    assert_eq!(notepad["opens"], json!(["text"]));
+    assert_eq!(notepad["window"], "desktop");
+    let (status, one) = call(format!("/v1/users/{id}/apps/notepad")).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["allowed"], true);
+
+    // A rule that closes File Station closes Notepad.
+    sqlx::query(
+        "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at) VALUES (?, 'files', 'none', 0)",
+    )
+    .bind(id)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    rast::access::bump_generation();
+    let (status, body) = call(format!("/v1/users/{id}/apps")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = listed(&body);
+    assert!(
+        !ids.iter().any(|a| a == "files" || a == "notepad"),
+        "{ids:?}"
+    );
+    let (status, one) = call(format!("/v1/users/{id}/apps/notepad")).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["allowed"], false);
+}
+
 // ---------------------------------------------------------------------------
 // Scoped app window sessions (host API 8): Audit apphost/window-session-unbound-user
 // ---------------------------------------------------------------------------

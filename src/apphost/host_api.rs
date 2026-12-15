@@ -458,6 +458,17 @@ async fn user_apps(State(state): State<AppState>, Path(id): Path<i64>) -> AppRes
                 "commands": commands,
                 "window": if commands { "web" } else { "desktop" },
             }));
+            // Notepad goes with File Station (see access::access_app).
+            if app_id == "files" {
+                apps.push(json!({
+                    "id": access::NOTEPAD_APP,
+                    "name": access::app_label(access::NOTEPAD_APP),
+                    "description": access::app_description(access::NOTEPAD_APP),
+                    "opens": ["text"],
+                    "commands": false,
+                    "window": "desktop",
+                }));
+            }
         }
     }
     Ok(Json(json!({ "apps": apps })))
@@ -469,6 +480,7 @@ async fn user_app(
 ) -> AppResult<Json<Value>> {
     let row = load_user(&state, id).await?;
     let user = host_user(id, &row);
+    let app_id = access::access_app(&app_id).to_string();
     let installed = access::app_installed(&state.db, &app_id).await;
     let active = row.get::<i64, _>("active") != 0;
     if !active || !installed {

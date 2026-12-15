@@ -120,10 +120,17 @@ export interface AppDefinition {
   packageVersion?: string;
   /**
    * Files the app opens, offered in File Station's "Open with": a kind
-   * (`text`, `image`, `pdf`) or an extension with its dot (`.py`). The app
-   * is opened with the parameters `{ path }`.
+   * (`text`, `image`, `pdf`), an extension with its dot (`.py`), or
+   * `other-text` for files of no kind File Station knows that may be text
+   * (hosts, Dockerfile). The app is opened with the parameters `{ path }`.
    */
   opens?: string[];
+  /**
+   * Another app whose access this app has: it is open to whoever may open
+   * that one (Notepad reads and writes with File Station's API, so it goes
+   * with File Station's access and has no entry of its own).
+   */
+  accessOf?: string;
   /**
    * Desktop widgets the app offers (see core/widgets.ts): shown only while
    * the account may open the app, and put on desktops when the app is

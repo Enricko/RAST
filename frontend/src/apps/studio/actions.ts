@@ -8,14 +8,17 @@ import { revealParams } from "../files/reveal";
 import { addresses, type ProjectView } from "./model";
 import type { Studio } from "./studio";
 
-/** The folder in VS Code or the Code Editor when there is one, else in File Station. */
+/**
+ * The folder in VS Code when the account has it, else in File Station (VS
+ * Code opens Home and shared folders: a Server folder opens in File Station).
+ */
 export function openFolder(studio: Studio, p: ProjectView): void {
   const { ctx } = studio;
-  if (ctx.desktop.apps().some((app) => app.id === "code")) ctx.openApp("code", { root: p.folder });
+  if (!p.onServer && ctx.desktop.apps().some((app) => app.id === "vscode")) ctx.openApp("vscode", { root: p.folder });
   else ctx.openApp("files", { path: p.folder });
 }
 
-/** A file of the project in an editor when there is one, else in File Station. */
+/** A file of the project in Notepad (the first app that opens text), else in File Station. */
 export function openFile(studio: Studio, p: ProjectView, name: string): void {
   const { ctx } = studio;
   const path = joinPath(p.folder, name);

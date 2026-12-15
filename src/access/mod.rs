@@ -58,6 +58,22 @@ pub const SERVER_FILES: &str = "server-files";
 /// on the desktop like the others.
 pub const LAUNCHER_APP: &str = "launcher";
 
+/// Notepad: text files in tabs. It reads and writes with File Station's API
+/// as the account itself, so it has no rules of its own and is not in
+/// [`APP_IDS`]: whoever may open File Station may open Notepad
+/// ([`access_app`]).
+pub const NOTEPAD_APP: &str = "notepad";
+
+/// The policy entry that decides who may open `app_id`: File Station's for
+/// Notepad, the app's own for every other.
+pub fn access_app(app_id: &str) -> &str {
+    if app_id == NOTEPAD_APP {
+        "files"
+    } else {
+        app_id
+    }
+}
+
 /// Apps App Center can uninstall and install again. Uninstalling hides
 /// the app and closes its API for everyone (administrators included); its
 /// data, schedules and running containers stay. Every other app is built in.
@@ -99,7 +115,9 @@ fn package_apps() -> &'static RwLock<Vec<PackageApp>> {
 
 /// The installed package apps (the app host calls this whenever they change).
 pub fn set_package_apps(mut apps: Vec<PackageApp>) {
-    apps.retain(|app| !APP_IDS.contains(&app.id.as_str()) && app.id != LAUNCHER_APP);
+    apps.retain(|app| {
+        !APP_IDS.contains(&app.id.as_str()) && app.id != LAUNCHER_APP && app.id != NOTEPAD_APP
+    });
     apps.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -149,7 +167,7 @@ pub fn app_ids() -> Vec<String> {
 
 /// Ids that may be pinned to the taskbar or placed on the desktop.
 pub fn is_desktop_app(app_id: &str) -> bool {
-    app_id == LAUNCHER_APP || (is_app_id(app_id) && app_id != SERVER_FILES)
+    app_id == LAUNCHER_APP || app_id == NOTEPAD_APP || (is_app_id(app_id) && app_id != SERVER_FILES)
 }
 
 /// Removable apps that are not installed: uninstalled ones, and optional
@@ -217,6 +235,7 @@ pub fn app_label(app_id: &str) -> String {
         "files" => "File Station",
         "applications" => "Docker",
         "launcher" => "Applications",
+        NOTEPAD_APP => "Notepad",
         "monitor" => "Resource Monitor",
         "backup" => "Backup Center",
         "packages" => "App Center",
@@ -242,6 +261,7 @@ pub fn app_description(app_id: &str) -> String {
         "files" => "Browse, upload, download and organise your files.",
         "applications" => "Deploy and manage Docker containers and Compose apps.",
         "launcher" => "Every app you can open, in one folder.",
+        NOTEPAD_APP => "Read and change text files: notes, settings, logs and code.",
         "monitor" => "Live CPU, memory, disk and network metrics.",
         "backup" => "Back up and restore RAST configuration and data on a schedule.",
         "packages" => "Install and manage apps and verified runtimes.",
@@ -1489,6 +1509,8 @@ mod tests {
             app("vscode", "VS Code", true),
             // RAST AI keeps its built-in rules.
             app("agent", "RAST AI", false),
+            // Notepad is built in and goes with File Station's rules.
+            app(NOTEPAD_APP, "Another notepad", true),
         ]);
         assert!(is_app_id("zz-window-app") && is_app_id("zz-server-app"));
         assert!(is_desktop_app("zz-window-app"));
@@ -1524,6 +1546,22 @@ mod tests {
         set_package_apps(Vec::new());
         assert!(!is_app_id("zz-window-app"));
         assert_eq!(app_label("zz-window-app"), "Unknown application");
+    }
+
+    #[test]
+    fn notepad_goes_with_file_station() {
+        assert_eq!(access_app(NOTEPAD_APP), "files");
+        assert_eq!(access_app("terminal"), "terminal");
+        assert!(
+            is_desktop_app(NOTEPAD_APP),
+            "it can be pinned and put on the desktop"
+        );
+        assert!(
+            !APP_IDS.contains(&NOTEPAD_APP),
+            "it has no rules of its own"
+        );
+        assert_eq!(app_label(NOTEPAD_APP), "Notepad");
+        assert!(!app_description(NOTEPAD_APP).is_empty());
     }
 
     #[test]

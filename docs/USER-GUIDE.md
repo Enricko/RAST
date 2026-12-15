@@ -135,8 +135,10 @@ File Station works like Windows File Explorer:
 - **Upload** with the button or by dropping files on the window; large
   files upload in parts, so reverse proxies with size limits let them
   through.
-- **Open** a file in its app (double-click) or choose one with **Open
-  with**. Pictures, PDFs and text files preview in place.
+- **Open** a file with a double-click or Enter: text files open in
+  [Notepad](#notepad), as on Windows, and pictures and PDFs in the preview.
+  The right-click menu also has **Preview** for text files and **Open in …**
+  for the other apps that open the file (such as VS Code).
 - **Copy, move and rename** with the toolbar, the right-click menu or
   drag and drop; long copies run as jobs you can follow.
 - **Download** a file, or select folders or several items and download
@@ -158,6 +160,44 @@ File Station works like Windows File Explorer:
   changed as root. Changes here skip the recycle bin, and every one is in
   Activity Logs, marked "as root". RAST's own folders and the top system
   folders stay put; `/proc`, `/sys` and `/dev` are read only.
+
+## Notepad
+
+Notepad opens text files in tabs, as Windows Notepad does: notes, settings
+(`/etc`, `.env`, nginx, and files without an extension such as `hosts` or
+`Dockerfile`), logs, and quick changes to code. Double-click a text file in
+File Station, or open Notepad from Applications. Everyone who may open File
+Station may open Notepad; it reads and writes files as you.
+
+- **Tabs**: Alt+N opens a new tab and Alt+W closes one; Ctrl+O opens files,
+  and so does dropping them from File Station or your computer. A dot on a
+  tab marks unsaved changes.
+- **Save** with Ctrl+S, **Save as** with Ctrl+Shift+S and **Save all** with
+  Ctrl+Alt+S. A file keeps its own line endings (Windows CRLF or Unix LF) and
+  byte-order mark; the status bar shows both, and a click there changes them.
+- **Find and replace** with Ctrl+F and Ctrl+H, then Enter, F3 and Shift+F3,
+  with Match case, Whole words and Wrap around. **Replace all** is one step
+  for Undo (Ctrl+Z).
+- **Go to line** with Ctrl+G or a click on Ln/Col; **Time/Date** with F5;
+  **Zoom** with Ctrl+Plus, Ctrl+Minus, Ctrl+0 or Ctrl and the mouse wheel;
+  **Word wrap** and the **Status bar** in the View menu; the font, the text
+  size and spell checking under the gear. With RAST AI installed, the Edit
+  menu asks it about the file or the selected lines.
+- **Where the file lives** starts the status bar: Home, a shared folder, or
+  **Server · root** for a file in Server folders, which Notepad saves as
+  root (Activity Logs keeps each change). A click shows the file in File
+  Station.
+- **Changes made elsewhere** (RAST AI, a program writing a log, another
+  page) show at once in a tab without unsaved changes, and a log stays at
+  its end. A tab with unsaved changes says so and offers **Show theirs** or
+  **Keep mine**, and Save asks before writing over a newer file.
+- **Unsaved text stays in this browser** while you type: after a reload, or
+  when Notepad opens again, its tabs come back, as in Windows Notepad, for
+  30 days.
+- Notepad reads up to 4 MB of a file: a bigger one opens read-only with its
+  first 4 MB, and **Download** takes the whole file. For a file of binary
+  data it offers File Station and Download. A file your account may only
+  read opens read-only, and **Save as** keeps a copy of your own.
 
 ## Mail
 

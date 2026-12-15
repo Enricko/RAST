@@ -182,7 +182,7 @@ function sortByName(packages: PackageView[]): PackageView[] {
 }
 
 /** The apps Home puts in its banner, most wanted first. */
-const FEATURED = ["code-server", "android-emulator", "ai-agent", "code-editor"];
+const FEATURED = ["code-server", "android-emulator", "ai-agent"];
 
 /**
  * The package in Home's banner: an update first (so it is not missed), else
