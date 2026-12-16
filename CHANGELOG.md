@@ -79,6 +79,14 @@ this file by `scripts/changelog-section.sh`.
   and keeps paths only from the folder it made, never through a link in its
   place. The Docker worker no longer makes files in a release's folder, so a
   Dockerfile's build also works with the worker's own user, as installed.
+- **RAST stays inside a web app's folders while they change.** A deploy moves
+  kept paths into the app's `/data`, copies `/data` before the last command
+  and copies the project's folder, and others may write there meanwhile: the
+  running app, a terminal or VS Code. A folder swapped for a link at that
+  moment could lead RAST elsewhere, to put or replace a file outside the app
+  or to take one in. RAST now works through folders it holds open, never
+  through a link, and a copy that something changes meanwhile fails and says
+  what changed.
 - File Station shows the names of files in a window of 900 to about 1,000
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.

@@ -25,7 +25,7 @@ use super::{
     containers::{self, Client, Listed, Request},
     dotenv, get_project, load_owner,
     mysql::Database,
-    plan, project_file, resolve_project_dir, SandboxProject,
+    plan, project_file, resolve_project, resolve_project_dir, SandboxProject,
 };
 use crate::{
     auth::AuthUser,
@@ -33,7 +33,10 @@ use crate::{
     db::now_ms,
     error::{AppError, AppResult},
     state::AppState,
-    storage::{server as server_folders, transfer},
+    storage::{
+        open_folder::{through_a_link, OpenFolder},
+        server as server_folders, transfer,
+    },
 };
 
 /// Releases kept behind the live one, for a rollback.
@@ -1142,17 +1145,29 @@ fn note(folder: &Path, line: &str) {
 /// from the release (`/data/<path>` in its container). The first deploy
 /// moves what the project has there; later ones drop their own copy for
 /// what the app kept.
+///
+/// The live release runs meanwhile and may change its `/data`: the folders
+/// above each path are opened, and only what is in them is moved or made.
 fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
+    std::fs::create_dir_all(data)?;
+    let (app, data) = (OpenFolder::open(app)?, OpenFolder::open(data)?);
     for path in paths {
-        let in_release = app.join(path);
-        let in_data = data.join(path);
+        let (Some(above), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name())
+        else {
+            return Err(io::Error::other(format!("{path} cannot be kept")));
+        };
         // What the project or the app put there is never followed out.
-        if !plain_inside(app, &in_release)? || !plain_inside(data, &in_data)? {
-            return Err(io::Error::other(format!("{path} leads through a link")));
-        }
-        if let Some(parent) = in_data.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let open = |root: &OpenFolder| {
+            root.make_down(above).map_err(|error| {
+                if through_a_link(&error) {
+                    io::Error::other(format!("{path} leads through a link"))
+                } else {
+                    error
+                }
+            })
+        };
+        let (release, kept_in) = (open(&app)?, open(&data)?);
+        let (in_release, in_data) = (release.at(name), kept_in.at(name));
         let have = std::fs::symlink_metadata(&in_release).ok();
         let kept = std::fs::symlink_metadata(&in_data).is_ok();
         match have {
@@ -1166,38 +1181,9 @@ fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
             }
             None => {}
         }
-        if let Some(parent) = in_release.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         std::os::unix::fs::symlink(Path::new(containers::DATA_MOUNT).join(path), &in_release)?;
     }
     Ok(())
-}
-
-/// Whether `root` and every folder between it and `path` is a real folder
-/// (or not there yet), not a link.
-fn plain_inside(root: &Path, path: &Path) -> io::Result<bool> {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return Ok(false);
-    };
-    match std::fs::symlink_metadata(root) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error),
-    }
-    let mut at = root.to_path_buf();
-    let parts: Vec<_> = relative.components().collect();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        at.push(part);
-        match std::fs::symlink_metadata(&at) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
 }
 
 /// Run the release's `before_live` command in its container (database
@@ -1922,11 +1908,11 @@ async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> 
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the copy: {e}"));
     }
-    let from = resolve_project_dir(state, project)
+    let from = resolve_project(state, project)
         .await
         .map_err(|e| e.public_message())?;
     let to = to.to_path_buf();
-    tokio::task::spawn_blocking(move || copy_tree(&from, &to))
+    tokio::task::spawn_blocking(move || copy_folder(&from.open_folder()?, &to))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot copy the project: {e}"))
@@ -2275,43 +2261,66 @@ fn open_to_image(app: &Path) -> io::Result<()> {
 
 /// Copy a project: files and folders, and links that stay inside it.
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    copy_folder(&OpenFolder::open(from)?, to)
+}
+
+/// The same from an open folder. Others may change what is in it meanwhile:
+/// each folder is opened from `from` down, so nothing outside it is read.
+fn copy_folder(from: &OpenFolder, to: &Path) -> io::Result<()> {
     std::fs::create_dir(to)?;
     let mut count = 0usize;
-    let mut walk = walkdir::WalkDir::new(from)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter();
-    while let Some(entry) = walk.next() {
-        let entry = entry?;
-        let relative = entry
-            .path()
-            .strip_prefix(from)
-            .map_err(io::Error::other)?
-            .to_path_buf();
-        let kind = entry.file_type();
-        if kind.is_dir() && left_behind(from, &relative) {
-            walk.skip_current_dir();
-            continue;
-        }
-        count += 1;
-        if count > MAX_FILES {
-            return Err(io::Error::other(format!(
-                "it has more than {MAX_FILES} files"
-            )));
-        }
-        let target = to.join(&relative);
-        if kind.is_dir() {
-            std::fs::create_dir(&target)?;
-        } else if kind.is_symlink() {
-            let link = std::fs::read_link(entry.path())?;
-            if stays_inside(&relative, &link) {
-                std::os::unix::fs::symlink(link, &target)?;
+    let mut folders = vec![PathBuf::new()];
+    while let Some(above) = folders.pop() {
+        let folder = from
+            .down(&above)
+            .map_err(|e| changed_meanwhile(&above, e))?;
+        for entry in std::fs::read_dir(folder.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let relative = above.join(&name);
+            let kind = entry
+                .file_type()
+                .map_err(|e| changed_meanwhile(&relative, e))?;
+            if kind.is_dir() && left_behind(&from.path(), &relative) {
+                continue;
             }
-        } else if kind.is_file() {
-            copy_file(entry.path(), &target)?;
+            count += 1;
+            if count > MAX_FILES {
+                return Err(io::Error::other(format!(
+                    "it has more than {MAX_FILES} files"
+                )));
+            }
+            let target = to.join(&relative);
+            if kind.is_dir() {
+                std::fs::create_dir(&target)?;
+                folders.push(relative);
+            } else if kind.is_symlink() {
+                let link = std::fs::read_link(folder.at(&name))
+                    .map_err(|e| changed_meanwhile(&relative, e))?;
+                if stays_inside(&relative, &link) {
+                    std::os::unix::fs::symlink(link, &target)?;
+                }
+            } else if kind.is_file() {
+                copy_file(&folder.at(&name), &target)
+                    .map_err(|e| changed_meanwhile(&relative, e))?;
+            }
         }
     }
     Ok(())
+}
+
+/// Why something could not be copied that was in the folder a moment ago: it
+/// is gone, or something else now (`InvalidInput`: a link that is none).
+fn changed_meanwhile(relative: &Path, error: io::Error) -> io::Error {
+    use io::ErrorKind::{InvalidInput, NotFound};
+    if matches!(error.kind(), NotFound | InvalidInput) || through_a_link(&error) {
+        io::Error::other(format!(
+            "{} changed while it was copied; try again",
+            relative.display()
+        ))
+    } else {
+        error
+    }
 }
 
 /// Whether a relative link at `at` leads to a place in the same tree.
@@ -2365,6 +2374,7 @@ pub async fn disk_used(state: &AppState, id: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::open_folder::tests::Swapping;
 
     /// A tar archive with these entries: (path, kind, contents or link).
     fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
@@ -2586,6 +2596,55 @@ mod tests {
         std::os::unix::fs::symlink(&away, &app).unwrap();
         assert!(keep_in_data(&app, &data, &["storage".to_string()]).is_err());
         assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    /// A folder with a folder `x` in it that someone keeps swapping for a link
+    /// to `away`, and `away` itself.
+    fn swapped(dir: &Path) -> (PathBuf, PathBuf, Swapping) {
+        let (folder, away) = (dir.join("folder"), dir.join("away"));
+        std::fs::create_dir_all(folder.join("x")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(&away, folder.join("y")).unwrap();
+        let swapping = Swapping::start(&folder.join("x"), &folder.join("y"));
+        (folder, away, swapping)
+    }
+
+    #[test]
+    fn what_is_kept_stays_in_data_while_the_app_swaps_its_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, away, swapping) = swapped(dir.path());
+        for number in 0..500 {
+            let app = dir.path().join(number.to_string());
+            std::fs::create_dir_all(app.join("x")).unwrap();
+            // Every other one is not in the project: RAST makes the folder.
+            if number % 2 == 0 {
+                std::fs::write(app.join(format!("x/{number}")), "").unwrap();
+            }
+            if let Err(error) = keep_in_data(&app, &data, &[format!("x/{number}")]) {
+                assert_eq!(
+                    error.to_string(),
+                    format!("x/{number} leads through a link")
+                );
+            }
+        }
+        drop(swapping);
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_copy_reads_nothing_outside_while_its_folders_are_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, away, _swapping) = swapped(dir.path());
+        std::fs::write(away.join("secret"), "").unwrap();
+        for number in 0..500 {
+            let to = dir.path().join(number.to_string());
+            if let Err(error) = copy_tree(&from, &to) {
+                assert!(error.to_string().contains("changed while"), "{error}");
+            }
+            for name in ["x/secret", "y/secret"] {
+                assert!(std::fs::symlink_metadata(to.join(name)).is_err());
+            }
+        }
     }
 
     #[test]

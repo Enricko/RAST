@@ -22,6 +22,7 @@
 pub mod chunked;
 pub mod extract;
 pub mod links;
+pub mod open_folder;
 pub mod ops;
 pub mod quota;
 pub mod safe_path;
