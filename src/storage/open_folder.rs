@@ -58,6 +58,14 @@ impl OpenFolder {
         self.walk(path, true)
     }
 
+    /// The folder that `path` leads to now, through links that stay in this
+    /// one.
+    pub fn follow(&self, path: &Path) -> io::Result<Self> {
+        let here = std::fs::canonicalize(self.path())?;
+        let there = std::fs::canonicalize(self.path().join(path))?;
+        self.down(there.strip_prefix(&here).map_err(io::Error::other)?)
+    }
+
     fn walk(&self, path: &Path, make: bool) -> io::Result<Self> {
         let mut folder = Self(self.0.try_clone()?);
         for part in path.components() {
@@ -198,6 +206,10 @@ pub(crate) mod tests {
             let refused = open.make_down(Path::new(path)).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{path}");
         }
+        symlink("a", root.join("inside")).unwrap();
+        assert!(open.follow(Path::new("inside/b")).is_ok());
+        assert!(open.follow(Path::new("")).is_ok());
+        assert!(open.follow(Path::new("link/b")).is_err());
         let missing = open.down(Path::new("a/new")).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         open.make_down(Path::new("a/new/deep")).unwrap();

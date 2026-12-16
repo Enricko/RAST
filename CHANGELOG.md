@@ -87,6 +87,10 @@ this file by `scripts/changelog-section.sh`.
   or to take one in. RAST now works through folders it holds open, never
   through a link, and a copy that something changes meanwhile fails and says
   what changed.
+- **Packaging a web app takes only its own pages**, also while they change: a
+  public folder that is a link to another place is refused. The version given
+  for it names the package's folder and is checked first; one such as
+  `../../../webapps` emptied another folder of RAST's.
 - File Station shows the names of files in a window of 900 to about 1,000
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.
