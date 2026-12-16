@@ -30,6 +30,9 @@ pub const SESSIONS_PERMISSION: &str = "sessions";
 /// The permission of the host API's web apps routes (host API 14, see
 /// `crate::apphost::host_webapps`): one row per app, like sessions.
 pub const WEBAPPS_PERMISSION: &str = "webapps";
+/// The permission of the app engine (host API 16, see
+/// `crate::apphost::host_engine`): one row per app, like web apps.
+pub const ENGINE_PERMISSION: &str = "engine";
 
 /// One grant row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +245,39 @@ pub async fn webapps_apps_of_package(
 /// names. The number removed.
 pub async fn remove_webapps_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
     remove_named_of_package(pool, package_id, WEBAPPS_PERMISSION).await
+}
+
+/// Allows the app (installed from `package_id`) to run web apps through the
+/// app engine (host API 16).
+pub async fn allow_engine(
+    pool: &SqlitePool,
+    app_id: &str,
+    package_id: &str,
+    granted_by: Option<i64>,
+) -> AppResult<()> {
+    allow_named(pool, app_id, package_id, ENGINE_PERMISSION, granted_by).await
+}
+
+/// Takes the app engine grant back; `true` when a row existed.
+pub async fn take_back_engine(pool: &SqlitePool, app_id: &str) -> AppResult<bool> {
+    take_back_named(pool, app_id, ENGINE_PERMISSION).await
+}
+
+/// Whether the running app (its app id, made for its package id) may use
+/// the app engine.
+pub async fn engine_allowed(pool: &SqlitePool, app_id: &str, package_id: &str) -> AppResult<bool> {
+    named_allowed(pool, app_id, package_id, ENGINE_PERMISSION).await
+}
+
+/// The app ids that hold an app engine grant made for `package_id`.
+pub async fn engine_apps_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<Vec<String>> {
+    named_apps_of_package(pool, package_id, ENGINE_PERMISSION).await
+}
+
+/// Removes every app engine grant made for a package, whatever app id it
+/// names. The number removed.
+pub async fn remove_engine_of_package(pool: &SqlitePool, package_id: &str) -> AppResult<u64> {
+    remove_named_of_package(pool, package_id, ENGINE_PERMISSION).await
 }
 
 /// One row per app for a permission that names no device.

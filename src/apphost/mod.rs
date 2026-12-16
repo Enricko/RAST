@@ -27,6 +27,7 @@
 //! `package.changed`).
 
 pub mod host_api;
+pub mod host_engine;
 pub mod host_hardware;
 pub mod host_sessions;
 pub mod host_webapps;

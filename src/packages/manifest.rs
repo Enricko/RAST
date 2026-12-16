@@ -526,6 +526,13 @@ pub struct AppServer {
     /// has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web_apps: bool,
+    /// The app asks to run web apps through the app engine (host API 16):
+    /// build and start them in containers, serve them at their addresses
+    /// and domains, and give them databases. An administrator allows it in
+    /// Control Panel → Hardware → Apps; a RAST without host API 16 refuses
+    /// the field, as for `webApps`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub engine: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

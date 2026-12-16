@@ -63,6 +63,21 @@ export async function deleteApp(studio: Studio, p: ProjectView): Promise<void> {
   studio.ctx.toast.success(`${p.name} is deleted.`);
 }
 
+/** Web Apps runs the app again, instead of the app package that runs it. */
+export async function takeBack(studio: Studio, p: ProjectView): Promise<void> {
+  const who = p.runByName ?? "the app package";
+  const next = p.folder || p.gitUrl ? "Its next deployment uses the settings and variables Web Apps has for it." : "It has no folder here: what is live keeps running, and a new deployment needs a web app made from a folder or a repository.";
+  const ok = await confirmDialog({
+    within: studio.ctx.root,
+    title: `Take ${p.name} back?`,
+    message: `Web Apps runs it again and ${who} has no more say in it. It stays online as it is now. ${next}`,
+    confirmLabel: "Take back",
+  });
+  if (!ok) return;
+  await studio.change(p.id, "/take-back");
+  studio.ctx.toast.success(`Web Apps runs ${p.name} again.`);
+}
+
 /** The "⋯" button of an app. */
 export function moreButton(studio: Studio, current: () => ProjectView | undefined): HTMLButtonElement {
   const button = h("button", { class: "btn btn-ghost btn-icon btn-sm", type: "button", title: "More", ariaLabel: "More" }, iconSvg("more", 16));
@@ -82,12 +97,14 @@ export function moreButton(studio: Studio, current: () => ProjectView | undefine
         { label: "Copy the address", icon: "copy", onClick: () => void copyText(address.url).then((ok) => ok && ctx.toast.success(`Copied ${address.url}`)) },
       );
     }
-    items.push(
-      p.gitUrl
-        ? { label: "Open the repository", icon: "external", onClick: () => void window.open(p.gitUrl, "_blank", "noopener") }
-        : { label: "Open the folder", icon: "folder", onClick: () => openFolder(studio, p) },
-      "separator",
-    );
+    if (p.gitUrl) items.push({ label: "Open the repository", icon: "external", onClick: () => void window.open(p.gitUrl, "_blank", "noopener") }, "separator");
+    else if (p.folder) items.push({ label: "Open the folder", icon: "folder", onClick: () => openFolder(studio, p) }, "separator");
+    if (p.runBy) {
+      // Everything else is done in the app that runs it.
+      items.push({ label: "Take it back…", icon: "restore", disabled: busy, onClick: () => studio.act(null, () => takeBack(studio, p)) });
+      contextMenu(at.left, at.bottom, items, { ariaLabel: `${p.name}: actions`, anchor: button });
+      return;
+    }
     if (p.deployed) {
       items.push(
         live

@@ -9,7 +9,7 @@ import { contextMenu } from "../../core/ui";
 import { webAppTabsOf, type WebAppTabContext, type WebAppTabDefinition, type WebAppTabInstance } from "../../core/web-app-tabs";
 import { tabStrip } from "../controlpanel/panel";
 import { onPackageAppsChanged } from "../registry";
-import { moreButton } from "./actions";
+import { moreButton, takeBack } from "./actions";
 import { databaseTab } from "./database";
 import { deploymentsTab } from "./deployments";
 import { domainsTab } from "./domains";
@@ -32,6 +32,9 @@ const TABS: Array<{ id: OwnTab; label: string }> = [
   { id: "terminal", label: "Terminal" },
   { id: "settings", label: "Settings" },
 ];
+
+/** What Web Apps shows of an app that an app package runs: its settings are that app's. */
+const SHOWN_TABS: readonly OwnTab[] = ["overview", "deployments", "logs", "terminal"];
 
 const isOwnTab = (value: unknown): value is OwnTab => TABS.some((tab) => tab.id === value);
 
@@ -58,10 +61,12 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
   /** The terminal stays open while another tab is shown. */
   let terminal: TabPage | null = null;
   let added = addedTabs(studio);
+  let elsewhere = Boolean(studio.find(id)?.runBy);
 
   const head = h("header", { class: "st-head is-app" });
   const notices = h("div", { class: "st-notices" });
-  const strip = () => tabStrip([...TABS, ...added.map((tab) => ({ id: tab.id, label: tab.title }))], active, (tab) => void studio.go({ page: "app", id, tab: tab as Tab }));
+  const own = () => (elsewhere ? TABS.filter((tab) => SHOWN_TABS.includes(tab.id)) : TABS);
+  const strip = () => tabStrip([...own(), ...added.map((tab) => ({ id: tab.id, label: tab.title }))], active, (tab) => void studio.go({ page: "app", id, tab: tab as Tab }));
   let tabs = strip();
   const tabsRow = h("div", { class: "st-tabs" }, tabs.el);
   const body = h("div", { class: "st-tab", role: "tabpanel" });
@@ -122,9 +127,17 @@ export function appPage(studio: Studio, id: string, first: Tab, release?: number
   function renderTop(): void {
     const p = studio.find(id);
     if (!p) return;
+    if (elsewhere !== Boolean(p.runBy)) {
+      // An app package adopted it, or Web Apps took it back.
+      elsewhere = Boolean(p.runBy);
+      const fresh = strip();
+      tabs.el.replaceWith(fresh.el);
+      tabs = fresh;
+      if (isOwnTab(active) && !own().some((tab) => tab.id === active)) void studio.go({ page: "app", id, tab: "overview" });
+    }
     const address = addresses(p, window.location.origin)[0];
-    drawHead([p.name, p.status, statusLine(p), address, p.deployed, p.pending, p.gitUrl, p.gitBranch, p.folder, studio.projects().length > 1], () => header(studio, p));
-    drawNotices([p.name, p.status, p.latest, p.staged, p.stagingUrl, p.deployed, p.liveRelease, p.folder, p.folderError], () => noticesOf(studio, p));
+    drawHead([p.name, p.status, statusLine(p), address, p.deployed, p.pending, p.gitUrl, p.gitBranch, p.folder, p.runBy, studio.projects().length > 1], () => header(studio, p));
+    drawNotices([p.name, p.status, p.latest, p.staged, p.stagingUrl, p.deployed, p.liveRelease, p.folder, p.folderError, p.runBy, p.runByName], () => noticesOf(studio, p));
     tabs.count("domains", p.domains.length);
   }
 
@@ -247,17 +260,29 @@ function header(studio: Studio, p: ProjectView): HTMLElement[] {
   });
   const start = p.status === "stopped" || p.status === "down" ? smallButton("Start", (button) => studio.act(button, () => studio.change(p.id, "/start")), { icon: "play" }) : null;
   const open = p.status === "running" && address ? outButton(address.url, "Open") : null;
+  const actions = p.runBy ? [open] : [start, open, deploy];
   return [
     back,
     mark(p.name),
     h("div", { class: "st-head-main" }, h("h2", { class: "st-title" }, name), line),
-    h("div", { class: "st-head-actions" }, start, open, deploy, moreButton(studio, () => studio.find(p.id))),
+    h("div", { class: "st-head-actions" }, ...actions, moreButton(studio, () => studio.find(p.id))),
   ];
 }
 
 function noticesOf(studio: Studio, p: ProjectView): HTMLElement[] {
   const out: HTMLElement[] = [];
   const log = (release: number): HTMLElement => smallButton("See its log", () => void studio.go({ page: "app", id: p.id, tab: "deployments", release }));
+  if (p.runBy) {
+    const who = p.runByName ?? "An app package that is no longer installed";
+    const opens = studio.ctx.desktop.apps().some((app) => app.id === p.runBy);
+    out.push(
+      notice("info", `${who} runs this app.`, p.runByName ? "It is deployed and set up there. Here you see how it is." : "It stays online as it is. Take it back to deploy it here again.", [
+        opens ? smallButton(`Open ${who}`, () => studio.ctx.openApp(p.runBy), { primary: true }) : null,
+        smallButton("Take it back…", (button) => studio.act(button, () => takeBack(studio, p)), { title: "Web Apps runs this app again" }),
+      ]),
+    );
+    return out;
+  }
   if (p.folderError) out.push(notice("error", `RAST cannot read the project folder ${p.folder}.`, p.folderError));
   const failed = p.latest?.state === "failed" ? p.latest : null;
   // Without a live deployment the overview is all about the failed one.

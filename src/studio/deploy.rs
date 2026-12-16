@@ -121,7 +121,7 @@ struct Waiting {
 
 /// What the web server knows of the running apps.
 pub struct StudioManager {
-    client: Client,
+    pub(crate) client: Client,
     running: Mutex<Running>,
     busy: Mutex<HashSet<String>>,
     /// Releases waiting for an app package's files, by app and number.
@@ -136,7 +136,7 @@ pub struct StudioManager {
 }
 
 /// Held while a project is deployed, started or removed.
-struct Busy {
+pub(crate) struct Busy {
     manager: Arc<StudioManager>,
     id: String,
 }
@@ -232,7 +232,7 @@ impl StudioManager {
         busy.contains(id)
     }
 
-    fn hold(self: &Arc<Self>, id: &str) -> AppResult<Busy> {
+    pub(crate) fn hold(self: &Arc<Self>, id: &str) -> AppResult<Busy> {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         if !busy.insert(id.to_string()) {
             return Err(AppError::conflict(
@@ -266,7 +266,7 @@ impl StudioManager {
         running.listed.clone()
     }
 
-    fn forget(&self) {
+    pub(crate) fn forget(&self) {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         running.asked = None;
     }
@@ -280,6 +280,16 @@ impl StudioManager {
                 .and_then(|one| one.port)
         };
         find(self.listed(false).await)
+    }
+
+    /// The releases of the app whose containers run now.
+    pub(crate) async fn running_releases(&self, id: &str) -> Vec<u32> {
+        self.listed(true)
+            .await
+            .into_iter()
+            .filter(|one| one.app == id && one.running)
+            .map(|one| one.release)
+            .collect()
     }
 
     /// The port after a connection to the known one failed: Docker gives a
@@ -546,7 +556,7 @@ pub async fn staged(pool: &SqlitePool, id: &str) -> AppResult<Option<Release>> {
 }
 
 /// The staged deployment's number, when it is a server that runs.
-async fn staged_server(state: &AppState, id: &str) -> Option<u32> {
+pub(crate) async fn staged_server(state: &AppState, id: &str) -> Option<u32> {
     staged(&state.db, id)
         .await
         .ok()
@@ -582,6 +592,7 @@ pub async fn begin_by(
     project: &SandboxProject,
 ) -> AppResult<(u32, tokio::task::JoinHandle<()>)> {
     let busy = state.studio.hold(&project.id)?;
+    in_web_apps(state, project).await?;
     // Its folder is there (a missing one is said at once, not in a log).
     if !project.from_git() && server_folders::server_path(&project.folder).is_none() {
         resolve_project_dir(state, project).await?;
@@ -657,7 +668,7 @@ async fn fail(state: &AppState, project: &SandboxProject, number: u32, error: &s
 }
 
 /// Where the release's deploy is now.
-async fn set_stage(state: &AppState, id: &str, number: u32, stage: &str) {
+pub(crate) async fn set_stage(state: &AppState, id: &str, number: u32, stage: &str) {
     let set =
         sqlx::query("UPDATE web_app_releases SET stage = ? WHERE project_id = ? AND number = ?")
             .bind(stage)
@@ -1009,6 +1020,7 @@ async fn stage(state: &AppState, project: &SandboxProject, number: u32) -> Resul
 /// is.
 pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) -> AppResult<()> {
     let busy = state.studio.hold(&project.id)?;
+    in_web_apps(state, project).await?;
     let staged = staged(&state.db, &project.id)
         .await?
         .filter(|one| one.number == number)
@@ -1128,7 +1140,7 @@ pub(crate) fn ready_log(folder: &Path) -> io::Result<()> {
 }
 
 /// Add a line of RAST's own to the release's build log.
-fn note(folder: &Path, line: &str) {
+pub(crate) fn note(folder: &Path, line: &str) {
     let log = folder.join("build.log");
     let file = std::fs::OpenOptions::new()
         .append(true)
@@ -1148,7 +1160,7 @@ fn note(folder: &Path, line: &str) {
 ///
 /// The live release runs meanwhile and may change its `/data`: the folders
 /// above each path are opened, and only what is in them is moved or made.
-fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
+pub(crate) fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
     std::fs::create_dir_all(data)?;
     let (app, data) = (OpenFolder::open(app)?, OpenFolder::open(data)?);
     for path in paths {
@@ -1168,6 +1180,11 @@ fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
         };
         let (release, kept_in) = (open(&app)?, open(&data)?);
         let (in_release, in_data) = (release.at(name), kept_in.at(name));
+        let link = Path::new(containers::DATA_MOUNT).join(path);
+        if std::fs::read_link(&in_release).is_ok_and(|to| to == link) {
+            // From an earlier start of this release: nothing to move.
+            std::fs::remove_file(&in_release)?;
+        }
         let have = std::fs::symlink_metadata(&in_release).ok();
         let kept = std::fs::symlink_metadata(&in_data).is_ok();
         match have {
@@ -1181,7 +1198,7 @@ fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
             }
             None => {}
         }
-        std::os::unix::fs::symlink(Path::new(containers::DATA_MOUNT).join(path), &in_release)?;
+        std::os::unix::fs::symlink(link, &in_release)?;
     }
     Ok(())
 }
@@ -1231,7 +1248,7 @@ async fn run_before_live(
 }
 
 /// Copy the data folder to `snapshots/<number>`; only the newest few stay.
-fn snapshot(data: &Path, snapshots: &Path, number: u32) -> io::Result<()> {
+pub(crate) fn snapshot(data: &Path, snapshots: &Path, number: u32) -> io::Result<()> {
     std::fs::create_dir_all(snapshots)?;
     let to = snapshots.join(number.to_string());
     if std::fs::symlink_metadata(&to).is_ok() {
@@ -1270,7 +1287,7 @@ fn missing_tool(log: &str) -> Option<String> {
 
 /// The release has this database; and an app that had no name for its own
 /// yet keeps this one, also when its address changes.
-async fn keep_database(
+pub(crate) async fn keep_database(
     state: &AppState,
     project: &SandboxProject,
     number: u32,
@@ -1316,7 +1333,7 @@ async fn save_plan(
 
 /// The folder with a release's pages: the chosen one, or where the build put
 /// them.
-fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
+pub(crate) fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
     let dir = match chosen {
         "" if app.join("index.html").is_file() && !app.join("package.json").is_file() => "",
         "" => plan::built_dir(app)
@@ -1341,7 +1358,7 @@ fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
 
 /// Start a release's container and wait for its first answer. The live one
 /// goes on meanwhile.
-async fn start_and_check(
+pub(crate) async fn start_and_check(
     state: &AppState,
     id: &str,
     number: u32,
@@ -1417,7 +1434,7 @@ async fn start_and_check(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Health {
+pub(crate) enum Health {
     Good,
     /// It answered with this status, which the health check does not take.
     Bad(u16),
@@ -1428,7 +1445,7 @@ enum Health {
 /// Ask the app on its port. Without a health check path any answer at `/`
 /// counts (a sign-in page or a 404 is an app that works); with one, the
 /// path has to answer 2xx or 3xx.
-async fn healthy(port: u16, health_path: &str) -> Health {
+pub(crate) async fn healthy(port: u16, health_path: &str) -> Health {
     let path = if health_path.is_empty() {
         "/"
     } else {
@@ -1560,7 +1577,7 @@ async fn went_bad(state: &AppState, project: &SandboxProject, number: u32, befor
 
 /// How a release goes live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Live {
+pub(crate) enum Live {
     /// Pages, or a release made live again: the others stop now.
     Now,
     /// A server made live again (rollback, start): the others stop now.
@@ -1572,7 +1589,12 @@ enum Live {
 
 /// The release is what people get from now on; the one before it stops,
 /// or keeps running while the new one is watched.
-async fn go_live(state: &AppState, id: &str, number: u32, how: Live) -> Result<(), String> {
+pub(crate) async fn go_live(
+    state: &AppState,
+    id: &str,
+    number: u32,
+    how: Live,
+) -> Result<(), String> {
     // Deleted, or its owner lost the right to run it, while it was built.
     let current = get_project(&state.db, id)
         .await
@@ -1711,7 +1733,7 @@ async fn prune(state: &AppState, id: &str) {
 }
 
 /// Remove the images a release's Dockerfile made, or all of the app's.
-async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
+pub(crate) async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
     let request = Request::DropImages {
         app: id.to_string(),
         release,
@@ -1721,7 +1743,7 @@ async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
     }
 }
 
-async fn remove_tree(path: PathBuf) -> io::Result<()> {
+pub(crate) async fn remove_tree(path: PathBuf) -> io::Result<()> {
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
@@ -1735,6 +1757,7 @@ async fn remove_tree(path: PathBuf) -> io::Result<()> {
 /// Make a kept release live (again): a rollback, or a start after a stop.
 pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -> AppResult<()> {
     let busy = state.studio.hold(&project.id)?;
+    in_web_apps(state, project).await?;
     let release = release(&state.db, &project.id, number)
         .await?
         .ok_or(AppError::NotFound("this app has no such release"))?;
@@ -1780,9 +1803,107 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
     Ok(())
 }
 
+/// Who runs the app now: an app package's id (through the app engine), empty
+/// when Web Apps does, or nothing when there is no such app any more.
+pub(crate) async fn runs_it(pool: &SqlitePool, id: &str) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT run_by FROM sandbox_projects WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+/// Web Apps deploys and starts only the apps it runs. Asked while the app is
+/// held: a package may have adopted it since it was looked up.
+async fn in_web_apps(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    match runs_it(&state.db, &project.id).await? {
+        Some(by) if by.is_empty() => Ok(()),
+        Some(by) => Err(super::run_elsewhere(state, &by)),
+        None => Err(AppError::NotFound("project not found")),
+    }
+}
+
+/// Whoever ran the app when it was looked up still runs it. Asked while the
+/// app is held: a package may have adopted it, or Web Apps taken it back.
+async fn same_hands(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    match runs_it(&state.db, &project.id).await? {
+        Some(by) if by == project.run_by => Ok(()),
+        Some(_) => Err(AppError::conflict(
+            "the app changed hands meanwhile; look at it again",
+        )),
+        None => Err(AppError::NotFound("project not found")),
+    }
+}
+
+/// Releases nobody goes on with, as the app changes hands: they failed, for
+/// this reason, and what runs of them stops. The live one and the one that
+/// waits for Promote stay. The caller holds the app.
+pub(crate) async fn end_unfinished(state: &AppState, project: &SandboxProject, why: &str) {
+    let ended = sqlx::query(
+        "UPDATE web_app_releases SET state = 'failed', error = ?, finished_at = ?
+         WHERE project_id = ? AND state = 'building'",
+    )
+    .bind(why)
+    .bind(now_ms())
+    .bind(&project.id)
+    .execute(&state.db)
+    .await;
+    if let Err(error) = ended {
+        tracing::warn!(project = %project.id, %error, "cannot end a web app's unfinished releases");
+    }
+    let live = project
+        .live_release
+        .filter(|_| project.deployed && !project.stopped);
+    let staged = staged_server(state, &project.id).await;
+    for number in state.studio.running_releases(&project.id).await {
+        if Some(number) == live || Some(number) == staged {
+            continue;
+        }
+        let request = Request::Stop {
+            app: project.id.clone(),
+            release: Some(number),
+            except: None,
+        };
+        if let Err(error) = state.studio.client.call(&request).await {
+            tracing::warn!(project = %project.id, release = number, %error, "cannot stop a web app's release");
+        }
+    }
+    state.studio.forget();
+}
+
+/// Web Apps runs the app again, instead of the app package that runs it
+/// through the app engine. What people get stays as it is; the settings and
+/// variables are those Web Apps kept.
+pub async fn take_back(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    let busy = state.studio.hold(&project.id)?;
+    let taken = sqlx::query(
+        "UPDATE sandbox_projects SET run_by = '', updated_at = ? WHERE id = ? AND run_by = ?",
+    )
+    .bind(now_ms())
+    .bind(&project.id)
+    .bind(&project.run_by)
+    .execute(&state.db)
+    .await?;
+    if taken.rows_affected() == 0 {
+        return Err(AppError::conflict(
+            "the app changed meanwhile; look at it again",
+        ));
+    }
+    end_unfinished(
+        state,
+        project,
+        "Web Apps took the app back before this was done",
+    )
+    .await;
+    drop(busy);
+    Ok(())
+}
+
 /// Stop the deployed app; `/app/<name>` says so until it is started again.
 pub async fn stop(state: &AppState, project: &SandboxProject) -> AppResult<()> {
     let busy = state.studio.hold(&project.id)?;
+    same_hands(state, project).await?;
     sqlx::query("UPDATE sandbox_projects SET stopped = 1, updated_at = ? WHERE id = ?")
         .bind(now_ms())
         .bind(&project.id)
@@ -1810,6 +1931,7 @@ pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()>
 
 async fn remove_one(state: &AppState, project: &SandboxProject) -> AppResult<()> {
     let _busy = state.studio.hold(&project.id)?;
+    same_hands(state, project).await?;
     state.studio.stop(&project.id).await.map_err(refused)?;
     super::mysql::leave_all(state, project).await;
     sqlx::query("DELETE FROM sandbox_projects WHERE id = ?")
@@ -1881,7 +2003,11 @@ pub async fn recover(state: &AppState) {
 
 // ---------------------------------------------------------------- copying
 
-async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> Result<(), String> {
+pub(crate) async fn copy_project(
+    state: &AppState,
+    project: &SandboxProject,
+    to: &Path,
+) -> Result<(), String> {
     if project.handed_over() {
         return handed_over(state, project, to).await;
     }
@@ -2110,7 +2236,7 @@ async fn handed_over(state: &AppState, project: &SandboxProject, to: &Path) -> R
 /// nothing being unpacked can lead elsewhere; then the links that stay
 /// inside, where every folder above them is a real one. Paths that lead
 /// out are refused; devices, pipes and hard links are left out.
-fn unpack_handover(tar: &Path, into: &Path) -> io::Result<()> {
+pub(crate) fn unpack_handover(tar: &Path, into: &Path) -> io::Result<()> {
     use std::io::{Read, Seek};
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -2240,7 +2366,7 @@ fn drop_rebuilt(root: &Path) -> io::Result<()> {
 /// Let everyone in the image read the project's files. `COPY` makes them
 /// root's there and keeps their modes, and the app runs as another user; on
 /// this server the release's own folder still keeps others out.
-fn open_to_image(app: &Path) -> io::Result<()> {
+pub(crate) fn open_to_image(app: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for entry in walkdir::WalkDir::new(app).follow_links(false) {
         let entry = entry?;
@@ -2260,7 +2386,7 @@ fn open_to_image(app: &Path) -> io::Result<()> {
 }
 
 /// Copy a project: files and folders, and links that stay inside it.
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     copy_folder(&OpenFolder::open(from)?, to)
 }
 

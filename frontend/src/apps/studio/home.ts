@@ -70,6 +70,8 @@ function row(studio: Studio, p: ProjectView): HTMLElement {
 /** The one thing to do next with an app. */
 function nextAction(studio: Studio, p: ProjectView): HTMLElement | null {
   const [address] = addresses(p, window.location.origin);
+  // The app package that runs it starts and deploys it.
+  if (p.runBy && p.status !== "running") return null;
   switch (p.status) {
     case "running":
       return address ? outButton(address.url, "Open") : null;

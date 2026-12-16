@@ -21,9 +21,10 @@ use crate::{
     server_mysql::{self, Place},
     state::AppState,
     studio::{
-        self, build_view, clean_command, clean_health_path, clean_rel_dir, clean_slug,
-        create_project, deploy, domains, dotenv, get_project_by_slug, list_projects, mysql,
-        owned_project, package, serve, validate_mode, validate_visibility, CreateProjectInput,
+        self, build_view, changeable_project, clean_command, clean_health_path, clean_rel_dir,
+        clean_slug, create_project, deploy, domains, dotenv, get_project_by_slug, list_projects,
+        mysql, owned_project, package, serve, validate_mode, validate_visibility,
+        CreateProjectInput,
     },
     users,
 };
@@ -43,6 +44,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/studio/projects/{id}/start", post(start))
         .route("/api/studio/projects/{id}/stop", post(stop))
+        .route("/api/studio/projects/{id}/take-back", post(take_back))
         .route("/api/studio/projects/{id}/logs", get(logs))
         .route("/api/studio/projects/{id}/deploy", post(deploy_now))
         .route("/api/studio/projects/{id}/undeploy", post(undeploy))
@@ -197,7 +199,7 @@ async fn update(
     Path(id): Path<String>,
     Json(input): Json<UpdateInput>,
 ) -> AppResult<Json<Value>> {
-    let mut project = owned_project(&state.db, &user, &id).await?;
+    let mut project = changeable_project(&state, &user, &id).await?;
     if let Some(name) = input.name {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > 80 {
@@ -332,7 +334,7 @@ async fn remove(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     deploy::remove(&state, &project).await?;
     record(&state, &user, "webapp.delete", &project.name, "");
     Ok(Json(json!({ "deleted": true })))
@@ -344,7 +346,7 @@ async fn start(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     let number = project
         .live_release
         .filter(|_| project.deployed)
@@ -358,7 +360,7 @@ async fn activate(
     user: AuthUser,
     Path((id, number)): Path<(String, u32)>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     activated(&state, &user, project, number, "webapp.rollback").await
 }
 
@@ -388,7 +390,7 @@ async fn promote(
     user: AuthUser,
     Path((id, number)): Path<(String, u32)>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     deploy::promote(&state, &project, number).await?;
     record(
         &state,
@@ -407,10 +409,38 @@ async fn stop(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     deploy::stop(&state, &project).await?;
     record(&state, &user, "webapp.stop", &project.name, "");
     let project = owned_project(&state.db, &user, &id).await?;
+    let view = build_view(&state, project).await?;
+    Ok(Json(json!({ "project": view })))
+}
+
+/// Web Apps runs the app again, instead of the app package that runs it.
+async fn take_back(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let project = owned_project(&state.db, &user, &id).await?;
+    if project.in_web_apps() {
+        return Err(AppError::conflict("Web Apps runs this app already"));
+    }
+    let from = state
+        .apps
+        .get(&project.run_by)
+        .map_or_else(|| project.run_by.clone(), |app| app.name.clone());
+    deploy::take_back(&state, &project).await?;
+    record(
+        &state,
+        &user,
+        "webapp.take_back",
+        &project.name,
+        &format!("Web Apps runs it again, instead of {from}"),
+    );
+    let project = owned_project(&state.db, &user, &id).await?;
+    studio::changed(&state, &project, "taken_back");
     let view = build_view(&state, project).await?;
     Ok(Json(json!({ "project": view })))
 }
@@ -495,18 +525,24 @@ async fn mysql_servers(
     let owner = users::find_by_id(&state.db, owner)
         .await?
         .ok_or(AppError::NotFound("project owner not found"))?;
-    let installed = installed_version(&state, &MYSQL);
+    Ok(Json(mysql_choices(&state, &owner.username, &user).await))
+}
+
+/// The MySQL servers an app of `owner` may use, with the databases there:
+/// the owner's own server, and the server's, as `asker` may see it.
+pub(crate) async fn mysql_choices(state: &AppState, owner: &str, asker: &AuthUser) -> Value {
+    let installed = installed_version(state, &MYSQL);
     let (own, own_error) = match &installed {
-        Some(_) => listed(mysql::owners_databases(&state, &owner.username).await),
+        Some(_) => listed(mysql::owners_databases(state, owner).await),
         None => (Vec::new(), None),
     };
     let service = state.packages.host_copy(MYSQL.package_id).0;
     let running = server_mysql::socket().is_some();
     let (shared, shared_error) = match running {
-        true => listed(server_mysql::databases(&server_mysql::Who::from(&user)).await),
+        true => listed(server_mysql::databases(&server_mysql::Who::from(asker)).await),
         false => (Vec::new(), None),
     };
-    Ok(Json(json!({
+    json!({
         "account": {
             "installed": installed.is_some(),
             "version": installed,
@@ -521,7 +557,7 @@ async fn mysql_servers(
             "databases": shared,
             "error": shared_error,
         },
-    })))
+    })
 }
 
 fn listed(databases: Result<Vec<String>, String>) -> (Vec<String>, Option<String>) {
@@ -543,7 +579,7 @@ async fn set_env(
     Path(id): Path<String>,
     Json(input): Json<EnvInput>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     let sealed = studio::seal_env(&state, &input.env)?;
     sqlx::query("UPDATE sandbox_projects SET env = ?, updated_at = ? WHERE id = ?")
         .bind(sealed)
@@ -667,7 +703,7 @@ async fn domain_at_cloudflare(
     user: AuthUser,
     Path((id, domain)): Path<(String, String)>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     if !domains::of_project(&state.db, &project.id)
         .await?
         .iter()
@@ -755,7 +791,7 @@ async fn add_domain(
     Path(id): Path<String>,
     Json(input): Json<DomainInput>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     let domain = domains::add(&state, &project, &input.domain).await?;
     record(&state, &user, "webapp.domain.add", &project.name, &domain);
     let mut made = Value::Null;
@@ -813,7 +849,7 @@ async fn remove_domain(
     user: AuthUser,
     Path((id, domain)): Path<(String, String)>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     domains::remove(&state, &project, &domain).await?;
     record(
         &state,
@@ -833,7 +869,7 @@ async fn deploy_now(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     let (number, task) = deploy::begin(&state, &user, &project).await?;
     record(
         &state,
@@ -853,7 +889,7 @@ async fn undeploy(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let mut project = owned_project(&state.db, &user, &id).await?;
+    let mut project = changeable_project(&state, &user, &id).await?;
     if state.studio.is_busy(&project.id) {
         return Err(AppError::Conflict(
             "this app is being deployed; wait until that is done".into(),
@@ -890,7 +926,7 @@ async fn package_app(
     Path(id): Path<String>,
     body: Option<Json<PackageInput>>,
 ) -> AppResult<Json<Value>> {
-    let project = owned_project(&state.db, &user, &id).await?;
+    let project = changeable_project(&state, &user, &id).await?;
     let ver = body.and_then(|Json(b)| b.version);
     let result = package::package_as_rast_app(&state, &user, &project, ver.as_deref()).await?;
     let _ = crate::notifications::create(

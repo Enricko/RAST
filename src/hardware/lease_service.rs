@@ -586,6 +586,12 @@ impl Hardware {
                 tracing::warn!(%error, package = package_id, "cannot read web apps grants")
             }
         }
+        match grants::engine_apps_of_package(&self.db, package_id).await {
+            Ok(named) => ids.extend(named),
+            Err(error) => {
+                tracing::warn!(%error, package = package_id, "cannot read app engine grants")
+            }
+        }
         ids.sort();
         ids.dedup();
         for app_id in &ids {
@@ -599,6 +605,9 @@ impl Hardware {
         }
         if let Err(error) = grants::remove_webapps_of_package(&self.db, package_id).await {
             tracing::warn!(%error, package = package_id, "cannot remove web apps grants");
+        }
+        if let Err(error) = grants::remove_engine_of_package(&self.db, package_id).await {
+            tracing::warn!(%error, package = package_id, "cannot remove app engine grants");
         }
     }
 
@@ -625,6 +634,14 @@ impl Hardware {
                 tracing::warn!(%error, app = app_id, "cannot remove the web apps grant");
                 false
             });
+        // The apps it ran keep running: the package that comes next may
+        // adopt them, and Web Apps may take them back.
+        let engine_grant = grants::take_back_engine(&self.db, app_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, app = app_id, "cannot remove the app engine grant");
+                false
+            });
         // The leases first, so the sessions' own end does not give them
         // another reason.
         let ended = self.leases.end_app(app_id, EndReason::Revoked);
@@ -640,6 +657,7 @@ impl Hardware {
             && ended.is_empty()
             && !sessions_grant
             && !webapps_grant
+            && !engine_grant
             && ended_sessions == 0
         {
             return;
@@ -650,6 +668,9 @@ impl Hardware {
         }
         if webapps_grant {
             names.push("Web apps".to_string());
+        }
+        if engine_grant {
+            names.push("Run web apps".to_string());
         }
         for key in &devices {
             names.push(self.device_label(key).await);

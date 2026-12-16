@@ -60,12 +60,12 @@ export function terminalTab(studio: Studio, id: string): TabPage {
           icon: "terminal",
           title: "Nothing runs yet",
           text: "The terminal opens in the live deployment, once the app is deployed.",
-          action: p.status === "deploying" ? null : smallButton("Deploy", (button) => studio.act(button, () => studio.deploy(p.id)), { icon: "upload", primary: true }),
+          action: p.status === "deploying" || p.runBy ? null : smallButton("Deploy", (button) => studio.act(button, () => studio.deploy(p.id)), { icon: "upload", primary: true }),
         });
       case "pages":
         return emptyPage({ icon: "terminal", title: "These are pages", text: "RAST serves this app's pages itself. Apps with a server of their own have a terminal here." });
       case "stopped":
-        return emptyPage({ icon: "terminal", title: p.status === "down" ? `${p.name} ended by itself` : `${p.name} is stopped`, text: "Start it to open a terminal in it.", action: start(p) });
+        return emptyPage({ icon: "terminal", title: p.status === "down" ? `${p.name} ended by itself` : `${p.name} is stopped`, text: p.runBy ? `${p.runByName ?? "The app package"} starts it; the terminal opens in it then.` : "Start it to open a terminal in it.", action: p.runBy ? null : start(p) });
     }
   }
 
@@ -74,7 +74,7 @@ export function terminalTab(studio: Studio, id: string): TabPage {
     if (why === "stopped") {
       // Start answers once the app runs: a new session can open in it then.
       const again = smallButton("Start", (button) => studio.act(button, async () => (await studio.change(p.id, "/start"), term?.restart())), { icon: "play", primary: true, title: "Start the app and open a new session in it" });
-      return [notice("warning", `${p.name} is stopped.`, "Start opens a new session in it too.", [again])];
+      return p.runBy ? [notice("warning", `${p.name} is stopped.`, `${p.runByName ?? "The app package"} starts it.`)] : [notice("warning", `${p.name} is stopped.`, "Start opens a new session in it too.", [again])];
     }
     if (why === "pages") return [notice("info", "The live deployment is pages.", "No program of the app's runs in it, so no new session opens.")];
     const live = p.liveRelease;
