@@ -8928,6 +8928,17 @@ async fn a_web_app_is_packaged_from_its_own_pages() {
         .create_user("admin", ADMIN_PASSWORD, Role::Admin)
         .await;
     let session = server.login("admin", ADMIN_PASSWORD).await;
+    let admin_id = server.user_id("admin").await;
+    let pro = engine_provider(&server, &session).await;
+    let admin_user = rast::auth::AuthUser {
+        id: admin_id,
+        username: "admin".into(),
+        display_name: "Admin".into(),
+        role: Role::Admin,
+        session_id: "test".into(),
+        quota_bytes: 0,
+        must_change_password: false,
+    };
     let home = server.state.storage.homes_root.join("admin");
     let site = home.join("site");
     for (file, text) in [
@@ -8941,25 +8952,29 @@ async fn a_web_app_is_packaged_from_its_own_pages() {
     }
     std::os::unix::fs::symlink("pages", site.join("www")).unwrap();
     std::os::unix::fs::symlink("../other", site.join("away")).unwrap();
-    let call = |method: &'static str, path: String, body: Option<serde_json::Value>| {
-        let (server, session) = (&server, &session);
-        async move {
-            let (status, _, body) = server
-                .request(method, &path, body, session.headers_with_csrf())
-                .await;
-            (status, body)
-        }
-    };
-    let (_, body) = call(
+
+    let (status, body) = host_call(
+        &server,
+        &pro,
         "POST",
-        "/api/studio/projects".into(),
-        Some(json!({"name": "Site", "folder": "/site", "mode": "static"})),
+        "/v1/engine/apps",
+        Some(json!({
+            "name": "Site",
+            "ownerId": admin_id,
+            "folder": "/site",
+            "visibility": "public",
+        })),
     )
     .await;
-    let base = format!(
-        "/api/studio/projects/{}",
-        body["project"]["id"].as_str().unwrap()
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/engine/apps/{id}");
+    let mut project = rast::studio::get_project(&server.state.db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    project.mode = "static".into();
+
     let packages = server.state.config.packages_dir().join("runtimes");
     let packaged = |version: &str, file: &str| {
         let web = packages.join("custom-site").join(version).join("web");
@@ -8967,9 +8982,11 @@ async fn a_web_app_is_packaged_from_its_own_pages() {
     };
 
     // The project's folder; then a public folder, also by a link inside it.
-    let (status, body) = call("POST", format!("{base}/package"), None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["package"]["version"], "1.0.0", "{body}");
+    let body =
+        rast::studio::package::package_as_rast_app(&server.state, &admin_user, &project, None)
+            .await
+            .expect("package 1.0.0");
+    assert_eq!(body["version"], "1.0.0", "{body}");
     assert_eq!(packaged("1.0.0", "index.html").unwrap(), "source");
     assert_eq!(packaged("1.0.0", "pages/css/a.css").unwrap(), "a{}");
     assert_eq!(packaged("1.0.0", "www/index.html"), None);
@@ -8978,47 +8995,91 @@ async fn a_web_app_is_packaged_from_its_own_pages() {
         ("www", Some("pages")),
         ("away", None),
     ] {
-        let (status, body) = call("PATCH", base.clone(), Some(json!({"publicDir": dir}))).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        project.public_dir = dir.into();
         let version = format!("2.0-{dir}");
-        let (status, body) = call(
-            "POST",
-            format!("{base}/package"),
-            Some(json!({"version": version})),
+        let res = rast::studio::package::package_as_rast_app(
+            &server.state,
+            &admin_user,
+            &project,
+            Some(&version),
         )
         .await;
-        let expected = match pages {
-            Some(_) => StatusCode::OK,
-            None => StatusCode::BAD_REQUEST,
-        };
-        assert_eq!(status, expected, "{dir}: {body}");
+        match pages {
+            Some(_) => assert!(res.is_ok(), "{dir}: {res:?}"),
+            None => assert!(
+                matches!(res, Err(rast::error::AppError::BadRequest(_))),
+                "{dir}: {res:?}"
+            ),
+        }
         assert_eq!(packaged(&version, "index.html").as_deref(), pages, "{dir}");
     }
 
     // Once deployed, the pages of its live release.
-    call("PATCH", base.clone(), Some(json!({"publicDir": "www"}))).await;
-    let (_, body) = call("POST", format!("{base}/deploy"), None).await;
-    assert_eq!(body["project"]["liveRelease"], 1, "{body}");
-    std::fs::write(site.join("pages/index.html"), "edited").unwrap();
-    let (status, body) = call(
+    let (status, body) = host_call(&server, &pro, "POST", &format!("{base}/releases"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let number = body["release"]["number"].as_u64().unwrap();
+    let release = format!("{base}/releases/{number}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
         "POST",
-        format!("{base}/package"),
-        Some(json!({"version": "3.0.0"})),
+        &format!("{release}/files"),
+        Some(json!({"from": "folder"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{release}/pages"),
+        Some(json!({"publicDir": "www"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{base}/live"),
+        Some(json!({"release": number})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["app"]["liveRelease"], 1, "{body}");
+
+    std::fs::write(site.join("pages/index.html"), "edited").unwrap();
+    let project = rast::studio::get_project(&server.state.db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let body = rast::studio::package::package_as_rast_app(
+        &server.state,
+        &admin_user,
+        &project,
+        Some("3.0.0"),
+    )
+    .await
+    .expect("package 3.0.0");
+    assert_eq!(body["version"], "3.0.0", "{body}");
     assert_eq!(packaged("3.0.0", "index.html").unwrap(), "pages");
 
     // A version names a folder of the package's own.
     let kept = server.state.config.data_dir.join("webapps");
     for version in ["../../../webapps", kept.to_str().unwrap(), ".."] {
-        let (status, body) = call(
-            "POST",
-            format!("{base}/package"),
-            Some(json!({"version": version})),
+        let res = rast::studio::package::package_as_rast_app(
+            &server.state,
+            &admin_user,
+            &project,
+            Some(version),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{version}: {body}");
+        assert!(
+            matches!(res, Err(rast::error::AppError::BadRequest(_))),
+            "{version}: {res:?}"
+        );
     }
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
 }
