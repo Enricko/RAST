@@ -57,6 +57,9 @@ pub const PROBE_PATH: &str = "/.well-known/rast-web-app";
 /// `ask`): `?domain=` is an app's (200) or not (404).
 pub const ASK_PATH: &str = "/.well-known/rast-web-app-domain";
 const TARGET: &str = "webapps.domainTarget";
+/// All ways visitors can reach this server simultaneously (Cloudflare Tunnel,
+/// Public IP forwarding, and/or a Hostname / DDNS).
+const WAYS: &str = "webapps.domainWays";
 /// The tunnel RAST found last: it stays known while its client restarts.
 const FOUND: &str = "webapps.foundTunnel";
 const BASE: &str = "webapps.baseDomain";
@@ -106,6 +109,114 @@ pub struct Record {
     pub value: String,
 }
 
+/// One concrete DNS option for a domain (Cloudflare Tunnel, Public IP, or Hostname).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordOption {
+    /// `"tunnel"`, `"address"`, or `"hostname"`.
+    pub via: &'static str,
+    pub kind: &'static str,
+    pub name: String,
+    pub value: String,
+    pub proxied: bool,
+}
+
+/// Multiple simultaneous ways visitors can reach this server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ways {
+    pub tunnel: Option<String>,
+    pub address: Option<IpAddr>,
+    pub hostname: Option<String>,
+}
+
+/// Patch for [`Ways`]: `Some(Some(v))` sets, `Some(None)` clears, `None` leaves as is.
+#[derive(Debug, Clone, Default)]
+pub struct WaysPatch {
+    pub tunnel: Option<Option<String>>,
+    pub address: Option<Option<IpAddr>>,
+    pub hostname: Option<Option<String>>,
+}
+
+impl Ways {
+    pub fn from_target(target: Option<&Target>) -> Self {
+        let mut out = Self::default();
+        if let Some(target) = target {
+            match target {
+                Target::Tunnel(id) => out.tunnel = Some(id.clone()),
+                Target::Address(ip) => out.address = Some(*ip),
+                Target::Hostname(host) => out.hostname = Some(host.clone()),
+            }
+        }
+        out
+    }
+
+    /// A non-Cloudflare direct way (Public IP first, then Hostname).
+    pub fn direct_target(&self) -> Option<Target> {
+        if let Some(ip) = self.address {
+            return Some(Target::Address(ip));
+        }
+        self.hostname.clone().map(Target::Hostname)
+    }
+
+    /// Best target for a domain given whether its DNS is at Cloudflare and the
+    /// server's primary target.
+    pub fn for_domain(&self, cloudflare_dns: bool, primary: Option<&Target>) -> Option<Target> {
+        if !cloudflare_dns {
+            if let Some(direct) = self.direct_target() {
+                return Some(direct);
+            }
+        }
+        if cloudflare_dns {
+            if let Some(id) = &self.tunnel {
+                if matches!(primary, None | Some(Target::Tunnel(_))) {
+                    return Some(Target::Tunnel(id.clone()));
+                }
+            }
+        }
+        primary
+            .cloned()
+            .or_else(|| self.direct_target())
+            .or_else(|| self.tunnel.clone().map(Target::Tunnel))
+    }
+
+    /// Every DNS record option available on this server for `domain`.
+    pub fn records_for(&self, domain: &str, zone: Option<&str>) -> Vec<RecordOption> {
+        let mut out = Vec::new();
+        if let Some(id) = &self.tunnel {
+            let rec = Target::Tunnel(id.clone()).record(domain, zone);
+            out.push(RecordOption {
+                via: "tunnel",
+                kind: rec.kind,
+                name: rec.name,
+                value: rec.value,
+                proxied: true,
+            });
+        }
+        if let Some(ip) = self.address {
+            let rec = Target::Address(ip).record(domain, zone);
+            out.push(RecordOption {
+                via: "address",
+                kind: rec.kind,
+                name: rec.name,
+                value: rec.value,
+                proxied: false,
+            });
+        }
+        if let Some(host) = &self.hostname {
+            let rec = Target::Hostname(host.clone()).record(domain, zone);
+            out.push(RecordOption {
+                via: "hostname",
+                kind: rec.kind,
+                name: rec.name,
+                value: rec.value,
+                proxied: false,
+            });
+        }
+        out
+    }
+}
+
 impl Target {
     pub fn checked(self) -> AppResult<Self> {
         match self {
@@ -150,14 +261,109 @@ pub async fn chosen(pool: &SqlitePool) -> Option<Target> {
     serde_json::from_str(&get_setting(pool, TARGET).await?).ok()
 }
 
-/// Where domains have to lead: what was chosen, else the tunnel RAST found.
+/// Where domains have to lead: what was chosen, else the tunnel RAST found,
+/// else any configured direct way.
 pub async fn target(pool: &SqlitePool) -> Option<Target> {
     if let Some(chosen) = chosen(pool).await {
         return Some(chosen);
     }
-    Target::Tunnel(get_setting(pool, FOUND).await?)
-        .checked()
-        .ok()
+    if let Some(found) = get_setting(pool, FOUND).await {
+        if let Ok(target) = Target::Tunnel(found).checked() {
+            return Some(target);
+        }
+    }
+    let stored = stored_ways(pool).await;
+    stored
+        .direct_target()
+        .or_else(|| stored.tunnel.map(Target::Tunnel))
+}
+
+async fn stored_ways(pool: &SqlitePool) -> Ways {
+    get_setting(pool, WAYS)
+        .await
+        .and_then(|text| serde_json::from_str::<Ways>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Every way visitors can reach this server right now (Cloudflare Tunnel +
+/// Public IP forwarding + Hostname / DDNS).
+pub async fn ways(pool: &SqlitePool) -> Ways {
+    let mut all = stored_ways(pool).await;
+    if let Some(chosen) = chosen(pool).await {
+        match chosen {
+            Target::Tunnel(id) => {
+                if all.tunnel.is_none() {
+                    all.tunnel = Some(id);
+                }
+            }
+            Target::Address(ip) => {
+                if all.address.is_none() {
+                    all.address = Some(ip);
+                }
+            }
+            Target::Hostname(host) => {
+                if all.hostname.is_none() {
+                    all.hostname = Some(host);
+                }
+            }
+        }
+    }
+    if all.tunnel.is_none() {
+        if let Some(found) = get_setting(pool, FOUND).await {
+            if let Ok(Target::Tunnel(id)) = Target::Tunnel(found).checked() {
+                all.tunnel = Some(id);
+            }
+        }
+    }
+    all
+}
+
+/// Update one or more ways visitors reach this server simultaneously.
+pub async fn set_ways(pool: &SqlitePool, patch: WaysPatch) -> AppResult<Ways> {
+    let mut current = stored_ways(pool).await;
+    if let Some(tunnel) = patch.tunnel {
+        current.tunnel = match tunnel {
+            Some(id) => match Target::Tunnel(id).checked()? {
+                Target::Tunnel(clean) => Some(clean),
+                _ => None,
+            },
+            None => None,
+        };
+    }
+    if let Some(address) = patch.address {
+        current.address = address;
+    }
+    if let Some(hostname) = patch.hostname {
+        current.hostname = match hostname {
+            Some(name) => match Target::Hostname(name).checked()? {
+                Target::Hostname(clean) => Some(clean),
+                _ => None,
+            },
+            None => None,
+        };
+    }
+    let text = serde_json::to_string(&current).map_err(|e| AppError::internal(e.to_string()))?;
+    set_setting(pool, WAYS, &text).await?;
+    // Keep legacy `chosen` consistent when a previously chosen address/hostname
+    // was cleared or replaced.
+    if let Some(old) = chosen(pool).await {
+        match old {
+            Target::Address(_) if current.address.is_none() => {
+                let _ = set_target(pool, None).await;
+            }
+            Target::Address(_) if current.address.is_some() => {
+                let _ = set_target(pool, current.address.map(Target::Address)).await;
+            }
+            Target::Hostname(_) if current.hostname.is_none() => {
+                let _ = set_target(pool, None).await;
+            }
+            Target::Hostname(_) if current.hostname.is_some() => {
+                let _ = set_target(pool, current.hostname.clone().map(Target::Hostname)).await;
+            }
+            _ => {}
+        }
+    }
+    Ok(ways(pool).await)
 }
 
 /// The Cloudflare Tunnel that runs on this server now.
@@ -231,9 +437,12 @@ pub async fn base_view(pool: &SqlitePool) -> Option<Domain> {
         .await
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let record = target(pool)
-        .await
+    let base_record_target = target(pool).await;
+    let all_ways = ways(pool).await;
+    let record = base_record_target
+        .as_ref()
         .map(|target| target.record(&format!("*.{base}"), check.dns.zone.as_deref()));
+    let records = all_ways.records_for(&format!("*.{base}"), check.dns.zone.as_deref());
     Some(Domain {
         domain: base,
         project_id: String::new(),
@@ -244,6 +453,7 @@ pub async fn base_view(pool: &SqlitePool) -> Option<Domain> {
         detail: check.detail,
         dns: check.dns,
         record,
+        records,
         created_at: check.changed_at,
         changed_at: check.changed_at,
         checked_at: (check.checked_at > 0).then_some(check.checked_at),
@@ -426,6 +636,10 @@ pub struct Domain {
     pub dns: Dns,
     /// What to make at the DNS provider, once [`target`] is known.
     pub record: Option<Record>,
+    /// All DNS record options available on this server (Cloudflare Tunnel,
+    /// Public IP forwarding, Hostname).
+    #[serde(default)]
+    pub records: Vec<RecordOption>,
     pub created_at: i64,
     #[serde(skip)]
     pub changed_at: i64,
@@ -463,11 +677,17 @@ fn rast_host(config: &Config) -> Option<String> {
     Some(url.host()?.to_ascii_lowercase())
 }
 
-fn row_to_domain(row: &sqlx::sqlite::SqliteRow, target: Option<&Target>) -> Domain {
+fn row_to_domain(
+    row: &sqlx::sqlite::SqliteRow,
+    target: Option<&Target>,
+    all_ways: &Ways,
+) -> Domain {
     let domain: String = row.get("domain");
     let dns: Dns = serde_json::from_str(row.get("dns")).unwrap_or_default();
+    let best = all_ways.for_domain(dns.cloudflare, target);
     Domain {
-        record: target.map(|target| target.record(&domain, dns.zone.as_deref())),
+        record: best.map(|t| t.record(&domain, dns.zone.as_deref())),
+        records: all_ways.records_for(&domain, dns.zone.as_deref()),
         domain,
         project_id: row.get("project_id"),
         state: row.get("state"),
@@ -481,6 +701,7 @@ fn row_to_domain(row: &sqlx::sqlite::SqliteRow, target: Option<&Target>) -> Doma
 
 pub async fn of_project(pool: &SqlitePool, project: &str) -> AppResult<Vec<Domain>> {
     let target = target(pool).await;
+    let all_ways = ways(pool).await;
     let rows =
         sqlx::query("SELECT * FROM web_app_domains WHERE project_id = ? ORDER BY created_at")
             .bind(project)
@@ -488,7 +709,7 @@ pub async fn of_project(pool: &SqlitePool, project: &str) -> AppResult<Vec<Domai
             .await?;
     Ok(rows
         .iter()
-        .map(|row| row_to_domain(row, target.as_ref()))
+        .map(|row| row_to_domain(row, target.as_ref(), &all_ways))
         .collect())
 }
 
@@ -497,7 +718,8 @@ async fn find(pool: &SqlitePool, domain: &str) -> AppResult<Option<Domain>> {
         .bind(domain)
         .fetch_optional(pool)
         .await?;
-    Ok(row.as_ref().map(|row| row_to_domain(row, None)))
+    let empty = Ways::default();
+    Ok(row.as_ref().map(|row| row_to_domain(row, None, &empty)))
 }
 
 pub async fn add(state: &AppState, project: &SandboxProject, raw: &str) -> AppResult<String> {
@@ -663,8 +885,9 @@ async fn round(state: &AppState, all: bool) -> AppResult<()> {
     let rows = sqlx::query("SELECT * FROM web_app_domains")
         .fetch_all(&state.db)
         .await?;
+    let empty = Ways::default();
     for row in &rows {
-        let domain = row_to_domain(row, None);
+        let domain = row_to_domain(row, None, &empty);
         if !due(&domain, now_ms()) && !(all && domain.state != "live") {
             continue;
         }
@@ -695,6 +918,9 @@ struct Look {
 /// The way visitors are meant to take, as RAST knows it.
 struct Way {
     target: Option<Target>,
+    /// All active ways on this server (so non-Cloudflare domains can use
+    /// Public IP / Hostname even when a Cloudflare Tunnel also runs here).
+    ways: Ways,
     /// The tunnel they come through, when it runs here.
     tunnel: Option<Tunnel>,
     /// RAST's listener for apps runs.
@@ -723,9 +949,11 @@ enum Met {
 async fn look(state: &AppState, name: &str, shown: &str, before: &Domain) -> Look {
     let found = tunnel(state).await;
     let target = target(&state.db).await;
+    let all_ways = ways(&state.db).await;
     let way = Way {
         // Another tunnel than the chosen one says nothing about the way.
-        tunnel: found.filter(|it| target == Some(Target::Tunnel(it.id.clone()))),
+        tunnel: found.filter(|it| all_ways.tunnel.as_deref() == Some(it.id.as_str())),
+        ways: all_ways,
         target,
         listening: state
             .studio
@@ -808,14 +1036,17 @@ fn judge(name: &str, shown: &str, dns: &Dns, met: &Met, way: &Way) -> (&'static 
             format!("DNS does not know {domain}. Is it spelled right, and registered?"),
         );
     }
-    let to_tunnel = matches!(way.target, Some(Target::Tunnel(_)));
+    let effective_target = way.ways.for_domain(dns.cloudflare, way.target.as_ref());
+    let to_tunnel = matches!(effective_target, Some(Target::Tunnel(_)));
     if to_tunnel && !dns.cloudflare {
         return waiting(
             Stop::Nameservers,
-            format!("The DNS of {zone} is not at Cloudflare, and the tunnel needs it there."),
+            format!("The DNS of {zone} is not at Cloudflare. Add a Public IP or Hostname way in, or move {zone}'s DNS to Cloudflare for the tunnel."),
         );
     }
-    let wanted = way.target.as_ref().map(|target| target.record(name, None));
+    let wanted = effective_target
+        .as_ref()
+        .map(|target| target.record(name, None));
     let said = match met {
         Met::Other(found) => match found.elsewhere(name) {
             Some(host) => format!("sends visitors to {host}"),
@@ -851,18 +1082,20 @@ fn judge(name: &str, shown: &str, dns: &Dns, met: &Met, way: &Way) -> (&'static 
             format!("{shown} leads to {to}, not to this server."),
         );
     }
-    if let Some(tunnel) = &way.tunnel {
-        if let Some(service) = tunnel.elsewhere(name) {
-            return waiting(
-                Stop::Rule,
-                format!("The tunnel has a rule of its own for {shown}: it goes to {service}."),
-            );
-        }
-        if !tunnel.connected {
-            return waiting(
-                Stop::Tunnel,
-                "The tunnel on this server is not connected to Cloudflare now.".into(),
-            );
+    if to_tunnel {
+        if let Some(tunnel) = &way.tunnel {
+            if let Some(service) = tunnel.elsewhere(name) {
+                return waiting(
+                    Stop::Rule,
+                    format!("The tunnel has a rule of its own for {shown}: it goes to {service}."),
+                );
+            }
+            if !tunnel.connected {
+                return waiting(
+                    Stop::Tunnel,
+                    "The tunnel on this server is not connected to Cloudflare now.".into(),
+                );
+            }
         }
     }
     if !way.listening {
@@ -871,7 +1104,7 @@ fn judge(name: &str, shown: &str, dns: &Dns, met: &Met, way: &Way) -> (&'static 
             "RAST does not listen for the apps' domains on this server.".into(),
         );
     }
-    match &way.tunnel {
+    match way.tunnel.as_ref().filter(|_| to_tunnel) {
         Some(tunnel) if !tunnel.passes => waiting(
             Stop::Tunnel,
             match tunnel.others.as_str() {
@@ -1383,7 +1616,8 @@ pub async fn zones(state: &AppState) -> Vec<String> {
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
-    let live = rows.iter().map(|row| row_to_domain(row, None));
+    let empty_ways = Ways::default();
+    let live = rows.iter().map(|row| row_to_domain(row, None, &empty_ways));
     let base = base_view(&state.db).await.filter(|it| it.state == "live");
     found.extend(live.chain(base).filter_map(|it| it.dns.zone));
     match super::cloudflare::zones(state).await {
@@ -1710,6 +1944,7 @@ mod tests {
             detail: String::new(),
             dns: Dns::default(),
             record: None,
+            records: Vec::new(),
             created_at: 0,
             changed_at: 0,
             checked_at: None,
@@ -1770,8 +2005,10 @@ mod tests {
     }
 
     fn through_tunnel() -> Way {
+        let target = Some(Target::Tunnel(ID.into()));
         Way {
-            target: Some(Target::Tunnel(ID.into())),
+            ways: Ways::from_target(target.as_ref()),
+            target,
             tunnel: Some(Tunnel {
                 id: ID.into(),
                 connected: true,
@@ -1878,10 +2115,14 @@ mod tests {
     #[test]
     fn a_check_says_where_the_way_to_an_address_stops() {
         let shop = "shop.example.com";
-        let way = |listening| Way {
-            target: Some(Target::Address("203.0.113.9".parse().unwrap())),
-            tunnel: None,
-            listening,
+        let way = |listening| {
+            let target = Some(Target::Address("203.0.113.9".parse().unwrap()));
+            Way {
+                ways: Ways::from_target(target.as_ref()),
+                target,
+                tunnel: None,
+                listening,
+            }
         };
         let met = answered(404, None);
         let (_, at, why) = judged(shop, &dns(false), &met, &way(true));
@@ -1905,10 +2146,25 @@ mod tests {
         // No way in yet: what DNS says is still said.
         let unknown = Way {
             target: None,
+            ways: Ways::default(),
             tunnel: None,
             listening: true,
         };
         assert_eq!(judged(shop, &dns(false), &met, &unknown).1, Stop::Record);
+
+        // Multi-way: Cloudflare Tunnel AND Public IP active together ->
+        // non-Cloudflare domains (e.g. Hostinger/GoDaddy) use Public IP directly
+        // instead of asking to move nameservers to Cloudflare.
+        let mut both = through_tunnel();
+        both.ways.address = Some("203.0.113.9".parse().unwrap());
+        let (_, at, why) = judged(shop, &dns(false), &Met::Nowhere, &both);
+        assert_eq!(at, Stop::Record, "{why}");
+        let recs = both.ways.records_for(shop, Some("example.com"));
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].via, "tunnel");
+        assert_eq!(recs[1].via, "address");
+        assert_eq!(recs[1].kind, "A");
+        assert_eq!(recs[1].value, "203.0.113.9");
     }
 
     #[test]

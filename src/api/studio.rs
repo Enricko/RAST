@@ -141,6 +141,7 @@ async fn domain_setup_json(state: &AppState) -> Value {
     let base = domains::base_view(&state.db).await;
     json!({
         "target": domains::target(&state.db).await,
+        "ways": domains::ways(&state.db).await,
         "chosen": domains::chosen(&state.db).await.is_some(),
         "tunnel": tunnel,
         "listen": state.config.apps_bind.map(|bind| bind.to_string()),
@@ -248,13 +249,48 @@ async fn set_base_domain(
     Ok(Json(domain_setup_json(&state).await))
 }
 
-/// The way in: one that is named, or `{"kind": "found"}` for the tunnel RAST
-/// finds on this server.
+/// Configure how visitors reach this server: either a single legacy target
+/// (`{"kind": "found" | "tunnel" | "address" | "hostname", "value": ...}`) or
+/// multiple simultaneous ways (`{"ways": {"address": "203.0.113.9", "hostname": "", "tunnel": "..."}}`).
 async fn set_domain_setup(
     State(state): State<AppState>,
     AdminUser(user): AdminUser,
     Json(input): Json<Value>,
 ) -> AppResult<Json<Value>> {
+    if let Some(ways_obj) = input.get("ways").and_then(|v| v.as_object()) {
+        let mut patch = domains::WaysPatch::default();
+        if let Some(addr_val) = ways_obj.get("address") {
+            let parsed = match addr_val.as_str().map(str::trim) {
+                None | Some("") => None,
+                Some(raw) => Some(raw.parse::<std::net::IpAddr>().map_err(|_| {
+                    AppError::bad_request("write a valid IPv4 or IPv6 public address")
+                })?),
+            };
+            patch.address = Some(parsed);
+        }
+        if let Some(host_val) = ways_obj.get("hostname") {
+            let parsed = host_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            patch.hostname = Some(parsed);
+        }
+        if let Some(tunnel_val) = ways_obj.get("tunnel") {
+            let parsed = tunnel_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "found")
+                .map(str::to_string);
+            patch.tunnel = Some(parsed);
+        }
+        let saved = domains::set_ways(&state.db, patch).await?;
+        let text = serde_json::to_string(&saved).unwrap_or_default();
+        record(&state, &user, "webapp.domain.target", "", &text);
+        domains::setup_changed(&state);
+        domains::check_base_soon(&state);
+        return Ok(Json(domain_setup_json(&state).await));
+    }
     let wanted = match input["kind"].as_str() {
         Some("found") => None,
         _ => Some(
