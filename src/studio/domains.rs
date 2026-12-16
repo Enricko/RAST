@@ -366,6 +366,111 @@ pub async fn set_ways(pool: &SqlitePool, patch: WaysPatch) -> AppResult<Ways> {
     Ok(ways(pool).await)
 }
 
+/// Per-app public access controls for each address (RAST path `/app/<slug>`,
+/// base-domain name `<slug>.<base>`, and each connected custom domain).
+/// All addresses are public by default; turning one off closes that address
+/// (returning 404) without affecting the others or RAST's internal preview.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressAccess {
+    #[serde(default = "default_true")]
+    pub path: bool,
+    #[serde(default = "default_true")]
+    pub base: bool,
+    #[serde(default)]
+    pub disabled_domains: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AddressAccess {
+    fn default() -> Self {
+        Self {
+            path: true,
+            base: true,
+            disabled_domains: Vec::new(),
+        }
+    }
+}
+
+impl AddressAccess {
+    pub fn domain_public(&self, domain: &str) -> bool {
+        let lower = domain.trim().to_ascii_lowercase();
+        !self.disabled_domains.iter().any(|d| d == &lower)
+    }
+}
+
+/// Patch for one or more per-address public toggles.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressAccessPatch {
+    pub path: Option<bool>,
+    pub base: Option<bool>,
+    pub domain: Option<String>,
+    pub public: Option<bool>,
+}
+
+fn access_key(project_id: &str) -> String {
+    format!("webapps.addressAccess.{project_id}")
+}
+
+/// Per-address public toggles for `project_id` (defaults to all open).
+pub async fn address_access(pool: &SqlitePool, project_id: &str) -> AddressAccess {
+    get_setting(pool, &access_key(project_id))
+        .await
+        .and_then(|text| serde_json::from_str::<AddressAccess>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Update one or more per-address public toggles for `project_id`.
+pub async fn set_address_access(
+    pool: &SqlitePool,
+    project_id: &str,
+    patch: AddressAccessPatch,
+) -> AppResult<AddressAccess> {
+    let mut current = address_access(pool, project_id).await;
+    if let Some(path) = patch.path {
+        current.path = path;
+    }
+    if let Some(base) = patch.base {
+        current.base = base;
+    }
+    if let Some(domain) = patch.domain {
+        let clean = clean_domain(&domain)?;
+        let open = patch.public.ok_or_else(|| {
+            AppError::bad_request("domain access update requires public: true or false")
+        })?;
+        current.disabled_domains.retain(|d| d != &clean);
+        if !open {
+            current.disabled_domains.push(clean);
+            current.disabled_domains.sort();
+            current.disabled_domains.dedup();
+        }
+    }
+    let key = access_key(project_id);
+    if current == AddressAccess::default() {
+        let _ = sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(&key)
+            .execute(pool)
+            .await;
+    } else {
+        let text =
+            serde_json::to_string(&current).map_err(|e| AppError::internal(e.to_string()))?;
+        set_setting(pool, &key, &text).await?;
+    }
+    Ok(current)
+}
+
+/// Remove stored per-address access settings when a project is deleted.
+pub async fn clear_address_access(pool: &SqlitePool, project_id: &str) {
+    let _ = sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(access_key(project_id))
+        .execute(pool)
+        .await;
+}
+
 /// The Cloudflare Tunnel that runs on this server now.
 pub async fn tunnel(state: &AppState) -> Option<Tunnel> {
     let found = state.studio.tunnel.now(state.config.apps_bind).await;
@@ -769,6 +874,20 @@ pub async fn remove(state: &AppState, project: &SandboxProject, domain: &str) ->
         .await?;
     if gone.rows_affected() == 0 {
         return Err(AppError::NotFound("this app has no such domain"));
+    }
+    let mut access = address_access(&state.db, &project.id).await;
+    let lower = domain.trim().to_ascii_lowercase();
+    if access.disabled_domains.iter().any(|d| d == &lower) {
+        access.disabled_domains.retain(|d| d != &lower);
+        let key = access_key(&project.id);
+        if access == AddressAccess::default() {
+            let _ = sqlx::query("DELETE FROM settings WHERE key = ?")
+                .bind(&key)
+                .execute(&state.db)
+                .await;
+        } else if let Ok(text) = serde_json::to_string(&access) {
+            let _ = set_setting(&state.db, &key, &text).await;
+        }
     }
     changed(state, project, "domains");
     Ok(())
@@ -1800,6 +1919,12 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
         Ok(_) => return unknown(),
         Err(e) => return e.into_response(),
     }
+    if !address_access(&state.db, &project.id)
+        .await
+        .domain_public(&domain.domain)
+    {
+        return unknown();
+    }
     if project.visibility != "public" {
         // RAST's sign-in lives at RAST's own address.
         return serve::notice(
@@ -1863,6 +1988,9 @@ async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Resp
         Ok(true) => {}
         Ok(false) => return unknown(),
         Err(e) => return e.into_response(),
+    }
+    if !staged && !address_access(&state.db, &project.id).await.base {
+        return unknown();
     }
     if project.visibility != "public" {
         return serve::notice(

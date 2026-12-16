@@ -434,6 +434,14 @@ async fn handle_deployed(
         Err(e) => return e.into_response(),
     }
 
+    if !domains::address_access(&state.db, &project.id).await.path {
+        return serve::notice(
+            StatusCode::NOT_FOUND,
+            "Nothing here yet",
+            "This address is closed for this app.",
+        );
+    }
+
     if project.visibility != "public" {
         let session_user = current_session_user(state, request.headers()).await;
         match (project.visibility.as_str(), session_user) {

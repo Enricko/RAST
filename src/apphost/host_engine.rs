@@ -92,7 +92,7 @@ use axum::{
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Extension, Json, Router,
 };
 use futures::StreamExt;
@@ -149,6 +149,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/engine/apps/{id}/env", get(env_files))
         .route("/v1/engine/apps/{id}/disk", get(disk))
         .route("/v1/engine/apps/{id}/limits", post(set_limits))
+        .route("/v1/engine/apps/{id}/addresses", put(set_address_access))
         .route("/v1/engine/apps/{id}/domains", post(add_domain))
         .route(
             "/v1/engine/apps/{id}/domains/{domain}",
@@ -725,6 +726,7 @@ async fn as_it_runs(
         "baseUrl": opens.map(|base| format!("https://{}/", base.domain)),
         "database": database.as_ref().map(mysql::Shown::from),
         "host": Host::read(),
+        "addressAccess": studio::domains::address_access(&state.db, &project.id).await,
     }))
 }
 
@@ -833,6 +835,34 @@ async fn set_limits(
         },
     }))
     .into_response())
+}
+
+/// PUT …/addresses: toggle public access independently per address
+/// (`{path?, base?, domain?, public?}`).
+async fn set_address_access(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<String>,
+    Json(patch): Json<studio::domains::AddressAccessPatch>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    owner_of(&state, &project).await?;
+    let updated = studio::domains::set_address_access(&state.db, &project.id, patch).await?;
+    record(
+        &state,
+        &project,
+        None,
+        "webapp.addresses",
+        format!(
+            "path={}, base={}, disabled={}",
+            updated.path,
+            updated.base,
+            updated.disabled_domains.join(",")
+        ),
+    )
+    .await;
+    studio::changed(&state, &project, "domains");
+    Ok(Json(json!({ "addressAccess": updated })).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -954,6 +984,7 @@ async fn delete_app(
         Err(AppError::Conflict(message)) => return Err(conflict("busy", &message)),
         Err(error) => return Err(error.into()),
     }
+    studio::domains::clear_address_access(&state.db, &project.id).await;
     record(
         &state,
         &project,
