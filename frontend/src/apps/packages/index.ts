@@ -234,6 +234,12 @@ class PackageCenterApp {
     this.ctx.onReopen((params) => {
       this.applyParams(params);
       this.render();
+      if (this.selectedId) {
+        const wanted = this.selectedId;
+        void this.loadDetail(wanted).then(() => {
+          if (!this.disposed && this.selectedId === wanted) this.render();
+        });
+      }
     });
     // Dialogs that were open (a reload, another device) open again.
     this.ctx.onDialog("github-import", () => this.openImport());
@@ -299,6 +305,12 @@ class PackageCenterApp {
       }
       this.applyParams(params);
       this.render();
+      if (this.selectedId && !this.detail) {
+        const wanted = this.selectedId;
+        void this.loadDetail(wanted).then(() => {
+          if (!this.disposed && this.selectedId === wanted) this.render();
+        });
+      }
     });
     this.applyAccess();
     if (this.denied) return;
@@ -334,6 +346,7 @@ class PackageCenterApp {
       this.selectedId = wanted.package;
       this.selectedApp = null;
       this.detail = null;
+      this.detailError = null;
     }
     // `{ query }`: search the store (Applications' "Search App Center").
     if (typeof wanted.query === "string" && wanted.query.trim()) {
