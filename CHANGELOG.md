@@ -62,6 +62,13 @@ this file by `scripts/changelog-section.sh`.
   of, as the switch's text says; Server folders stay with administrators.
   Database schema v52 → v53
   ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+- **What RAST knows of an engine app (host API 17).** A package that runs web
+  apps through the engine also learns whether the live release is running, where
+  RAST shows the live and the staged release, the app's name under the base
+  domain, its live database, the variables RAST adds for it with the project's
+  `.env` files, and what the app uses on disk. It can make the Cloudflare
+  record of a domain the app has already, and read a release's small files
+  alone to tell what a project is. See `docs/APP-PACKAGES.md`.
 
 ### Changed
 
@@ -85,6 +92,9 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A web app's build log keeps its beginning.** A build started the log over,
+  so it no longer said which repository and commit the files came from. The
+  build's output now follows it, under a line of its own.
 - **A web app's build reaches only its own log** of its release's folder. A
   build or its tests could replace the folder of the app's files with a link
   to another folder on the server, which RAST then served as the app's pages

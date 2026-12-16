@@ -378,7 +378,9 @@ printf '%s at %s
 ' "$RAST_GIT_BRANCH" "$commit"
 "#;
 
-/// What a release's tests print first in its build log.
+/// What a release's build and its tests print first in its build log, after
+/// where its files came from.
+pub const BUILD_HEADER: &str = "== RAST: build ==";
 pub const TESTS_HEADER: &str = "== RAST: tests ==";
 
 /// `docker run …` for a release or its build.
@@ -516,16 +518,16 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     } else {
         ""
     };
-    run.push(if spec.build && spec.tests {
+    run.push(if spec.build {
+        // Its output goes where RAST reads it while it runs, after what the
+        // log says already: where the files came from, the build's own.
+        let header = if spec.tests {
+            TESTS_HEADER
+        } else {
+            BUILD_HEADER
+        };
         format!(
-            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{TESTS_HEADER}'\nset -e\n{tools}{}",
-            spec.command
-        )
-        .into()
-    } else if spec.build {
-        // Its output goes where RAST reads it while it runs.
-        format!(
-            "exec >/release/build.log 2>&1\nset -e\n{tools}{}",
+            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{header}'\nset -e\n{tools}{}",
             spec.command
         )
         .into()
@@ -667,20 +669,24 @@ impl WebApps {
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(Refusal::new("invalid", "the release has no Dockerfile")),
         }
-        // The log RAST readied, written anew; never a link in its place. The
-        // release's owner writes the tests' output after Docker's.
+        // The log RAST readied, after what it says already; never a link in
+        // its place. The release's owner writes the tests' output after
+        // Docker's.
         let log_path = folders.release.join(BUILD_LOG);
-        let log = {
+        let mut log = {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
+                .append(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&log_path)
                 .map_err(|_| log_not_ready())?
         };
         if !log.metadata().is_ok_and(|meta| log_ready(&folders, &meta)) {
             return Err(log_not_ready());
+        }
+        {
+            use std::io::Write as _;
+            let _ = writeln!(log, "\n{BUILD_HEADER}");
         }
         let out = log
             .try_clone()
@@ -1474,7 +1480,9 @@ mod tests {
         // A build reaches neither the app's data nor a port.
         let build = run(true, false);
         assert!(!build.contains("--publish") && !build.contains("target=/data"));
-        assert!(build.contains("--rm") && build.contains("exec >/release/build.log"));
+        assert!(build.contains("--rm"));
+        // After what the log says already: where the files came from.
+        assert!(build.contains("exec >>/release/build.log") && build.contains(BUILD_HEADER));
         // Of the release's folder only its log, which RAST reads and serves.
         assert!(
             build.contains("source=/d/webapps/x/releases/2/build.log,target=/release/build.log ")
@@ -1485,6 +1493,7 @@ mod tests {
         let tests = run(true, true);
         assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
         assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
+        assert!(!tests.contains(BUILD_HEADER));
     }
 
     #[test]

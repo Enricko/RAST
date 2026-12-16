@@ -1,4 +1,4 @@
-//! Host API 16: the app engine. An app package that asks for it
+//! Host API 16 and 17: the app engine. An app package that asks for it
 //! (`app.server.engine` in its manifest) and that an administrator allowed
 //! (Control Panel → Hardware → Apps → Run web apps; `app_grants` permission
 //! `engine`, bound to the app id and the package id of the signed install)
@@ -23,7 +23,9 @@
 //! | GET | `/v1/engine/apps` | `{apps:[app]}`: the apps this package runs |
 //! | GET | `/v1/engine/adoptable` | `{apps:[app]}`: the apps it may adopt: those Web Apps runs, and those of a package that is no longer installed |
 //! | POST | `/v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new app of an active administrator, at `/app/<slug>/`; `folder` as File Station names it, one the owner may read |
-//! | GET | `/v1/engine/apps/{id}` | `{app, releases:[release], domains:[domain]}` (the newest 30 releases first) |
+//! | GET | `/v1/engine/apps/{id}` | `{app, releases:[release], domains:[domain], now}` (the newest 30 releases first). `now` (17) is what RAST knows of the app as it runs: `running` (whether the live release answers; null while nothing is live), `previewUrl` and `stagingUrl` (the live and the staged release for administrators, in a window of RAST's), `base` and `baseUrl` (its name under the server's base domain: `{domain, state, taken}`), `database` (the live release's: `{server, name, user}`) |
+//! | GET | `/v1/engine/apps/{id}/env` | (17) `{given, files}`: the variables RAST adds for the live release's database, and the `.env` files of its folder, or of the release its repository's files are in, as Web Apps shows them |
+//! | GET | `/v1/engine/apps/{id}/disk` | (17) `{bytes}`: what its releases and data use |
 //! | PATCH | `/v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}` |
 //! | DELETE | `/v1/engine/apps/{id}` | `{deleted: true}`: its containers, releases, images, data and domains go, and its database users; its databases stay |
 //! | POST | `/v1/engine/apps/{id}/adopt` | `{by?}` → `{app, settings, variables}`: the package runs the app from now on; `settings` are those Web Apps kept (build, start, pages, tests, health check, before live, kept paths, promote, folder, repository, database) and `variables` its variables, for the package to keep. 409 `run_by_other` while another installed package runs it |
@@ -33,13 +35,14 @@
 //! | GET | `/v1/engine/mysql?ownerId=` | the MySQL servers and databases an app of this administrator may use, as Web Apps lists them |
 //! | POST | `/v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: as Add domain in Web Apps; `record: true` makes its record at Cloudflare too (`recordError` when that did not work) |
 //! | POST | `/v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}`, after a check |
+//! | POST | `/v1/engine/apps/{id}/domains/{domain}/record` | (17) `{app, domains, recordMade}`: its record at Cloudflare, for a domain the app has already; 409 `no_token` without a Cloudflare token |
 //! | DELETE | `/v1/engine/apps/{id}/domains/{domain}` | `{app, domains}` |
 //! | POST | `/v1/engine/apps/{id}/releases` | `{by?, commit?, kind?}` → `{release}`: a new release, `building`, with an empty folder; `by` is who it shows as made by (the package's name when left out) |
 //! | GET | `/v1/engine/apps/{id}/releases/{n}` | `{release}` |
 //! | DELETE | `/v1/engine/apps/{id}/releases/{n}` | `{release}`: its container stops and its files and images go; its log and its row stay. Not the live one |
 //! | PUT | `/v1/engine/apps/{id}/releases/{n}/files?commit=` | a tar archive, gzip-compressed or not, at most [`host_webapps::MAX_UPLOAD`] → `{release}`: the release's files, unpacked inside it only |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/files` | `{from: "folder" \| "git", gitUrl?, gitBranch?}` → `{ok, release, error?}`: RAST copies the app's folder, or fetches a public repository (the app's own when left out), as Web Apps does |
-//! | GET | `/v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most [`MAX_ARCHIVE`] |
+//! | GET | `/v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most [`MAX_ARCHIVE`]. `?small=` (17): files larger than so many bytes come empty, for telling what a project is |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: its image from the Dockerfile in its files |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?}` → `{ok, release, error?}`: starts it next to the live one, and waits until it answers (at `health`, or anything at `/`); `persist`: paths kept in `/data` between releases. At most [`MAX_RUNNING`] releases of an app run at once |
@@ -142,6 +145,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/engine/apps/{id}/stop", post(stop_app))
         .route("/v1/engine/apps/{id}/live", post(make_live))
         .route("/v1/engine/apps/{id}/folder", get(folder))
+        .route("/v1/engine/apps/{id}/env", get(env_files))
+        .route("/v1/engine/apps/{id}/disk", get(disk))
         .route("/v1/engine/apps/{id}/domains", post(add_domain))
         .route(
             "/v1/engine/apps/{id}/domains/{domain}",
@@ -150,6 +155,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/engine/apps/{id}/domains/{domain}/check",
             post(check_domain),
+        )
+        .route(
+            "/v1/engine/apps/{id}/domains/{domain}/record",
+            post(domain_record),
         )
         .route("/v1/engine/apps/{id}/releases", post(new_release))
         .route(
@@ -670,12 +679,85 @@ async fn get_app(
     let project = engine_app(&state, &app, &id).await?;
     let releases = deploy::releases(&state.db, &project.id).await?;
     let domains = studio::domains::of_project(&state.db, &project.id).await?;
+    let now = as_it_runs(&state, &project, &releases).await?;
     Ok(Json(json!({
         "app": app_json(&state, &project).await,
         "releases": releases.into_iter().take(RELEASES_SHOWN).collect::<Vec<_>>(),
         "domains": domains,
+        "now": now,
     }))
     .into_response())
+}
+
+/// What RAST alone knows of the app as it runs (`now` of `GET
+/// /v1/engine/apps/{id}`).
+async fn as_it_runs(
+    state: &AppState,
+    project: &SandboxProject,
+    releases: &[deploy::Release],
+) -> Result<Value, Refusal> {
+    let live = releases
+        .iter()
+        .find(|one| project.deployed && project.live_release == Some(one.number));
+    let running = match live {
+        Some(_) if project.stopped => None,
+        Some(one) if one.mode == "server" => {
+            Some(state.studio.port(&project.id, one.number).await.is_some())
+        }
+        Some(_) => Some(true),
+        None => None,
+    };
+    let database = mysql::find(&state.db, live.and_then(|one| one.database_id)).await?;
+    let base = studio::domains::base_name(state, &project.slug).await;
+    let opens = base.as_ref().filter(|base| base.opens());
+    let staging_url = releases.iter().find(|one| one.state == "staged").map(|_| {
+        opens
+            .and_then(studio::domains::BaseName::staging_url)
+            .unwrap_or_else(|| format!("/api/studio/projects/{}/staging/", project.id))
+    });
+    Ok(json!({
+        "running": running,
+        "previewUrl": format!("/api/studio/projects/{}/preview/", project.id),
+        "stagingUrl": staging_url,
+        "base": base,
+        "baseUrl": opens.map(|base| format!("https://{}/", base.domain)),
+        "database": database.as_ref().map(mysql::Shown::from),
+    }))
+}
+
+/// GET …/env: what the app gets besides the package's variables.
+async fn env_files(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<String>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    let live = match project.live_release {
+        Some(number) => deploy::release(&state.db, &project.id, number).await?,
+        None => None,
+    };
+    let database = mysql::find(&state.db, live.and_then(|one| one.database_id)).await?;
+    let given = match &database {
+        Some(database) => mysql::given(&state, database)?,
+        None => BTreeMap::new(),
+    };
+    let files = dotenv::of_app(&state, &project).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "given": given, "files": files })),
+    )
+        .into_response())
+}
+
+/// GET …/disk: what its releases and data use.
+async fn disk(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<String>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    let bytes = deploy::disk_used(&state, &project.id).await;
+    Ok(Json(json!({ "bytes": bytes })).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1124,6 +1206,48 @@ async fn check_domain(
     domains_answer(&state, &project, json!({})).await
 }
 
+/// POST …/domains/{domain}/record: its record at Cloudflare, also for a
+/// domain added before RAST had a token.
+async fn domain_record(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, domain)): Path<(String, String)>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    owner_of(&state, &project).await?;
+    let its_own = studio::domains::of_project(&state.db, &project.id)
+        .await?
+        .iter()
+        .any(|one| one.domain == domain);
+    if !its_own {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            "unknown_domain",
+            "this app has no such domain",
+        ));
+    }
+    if !studio::cloudflare::has_token(&state).await {
+        return Err(conflict(
+            "no_token",
+            "RAST has no Cloudflare API token yet: an administrator adds one under Domains",
+        ));
+    }
+    let made = studio::cloudflare::make_record(&state, &domain).await?;
+    record(
+        &state,
+        &project,
+        None,
+        "webapp.domain.cloudflare",
+        format!("{domain}, by the app {}", app.name),
+    )
+    .await;
+    studio::domains::check_soon(&state, &project, &domain);
+    check_now(&state, &project, &domain).await?;
+    studio::changed(&state, &project, "domain");
+    let extra = json!({ "recordMade": made == studio::cloudflare::Made::Added });
+    domains_answer(&state, &project, extra).await
+}
+
 async fn remove_domain(
     State(state): State<AppState>,
     Extension(app): Extension<Arc<App>>,
@@ -1494,12 +1618,19 @@ async fn copy_files(
     step(&state, &project, number, result).await
 }
 
+#[derive(Debug, Deserialize)]
+struct FilesQuery {
+    /// Files larger than this come empty.
+    small: Option<u64>,
+}
+
 /// GET …/files: the release's files as a tar.gz, without what a build
 /// makes.
 async fn download_files(
     State(state): State<AppState>,
     Extension(app): Extension<Arc<App>>,
     Path((id, number)): Path<(String, u32)>,
+    Query(query): Query<FilesQuery>,
 ) -> Answer {
     let project = engine_app(&state, &app, &id).await?;
     release_of(&state, &project, number).await?;
@@ -1511,7 +1642,8 @@ async fn download_files(
     ));
     let packed = {
         let part = part.clone();
-        tokio::task::spawn_blocking(move || pack(&files, &part))
+        let most = query.small.unwrap_or(u64::MAX);
+        tokio::task::spawn_blocking(move || pack(&files, &part, most))
             .await
             .map_err(|e| AppError::internal(e.to_string()))?
     };
@@ -1548,9 +1680,10 @@ async fn download_files(
         .into_response())
 }
 
-/// A tar.gz of `files` in `to`: links stay links, and what a build makes is
-/// left out. `FileTooLarge` past [`MAX_ARCHIVE`].
-fn pack(files: &FsPath, to: &FsPath) -> io::Result<()> {
+/// A tar.gz of `files` in `to`: links stay links, what a build makes is left
+/// out, and files larger than `most` bytes are there but empty.
+/// `FileTooLarge` past [`MAX_ARCHIVE`].
+fn pack(files: &FsPath, to: &FsPath, most: u64) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let out = std::fs::OpenOptions::new()
         .write(true)
@@ -1565,7 +1698,7 @@ fn pack(files: &FsPath, to: &FsPath) -> io::Result<()> {
     let gz = flate2::write::GzEncoder::new(counted, flate2::Compression::fast());
     let mut tar = tar::Builder::new(gz);
     let root = open_folder(None, files.as_os_str())?;
-    pack_folder(&mut tar, files, root.as_raw_fd(), FsPath::new(""), 0)?;
+    pack_folder(&mut tar, files, most, root.as_raw_fd(), FsPath::new(""), 0)?;
     let gz = tar.into_inner()?;
     let mut counted = gz.finish()?;
     counted.flush()
@@ -1586,6 +1719,7 @@ const FOLDER_FLAGS: libc::c_int =
 fn pack_folder<W: Write>(
     tar: &mut tar::Builder<W>,
     files: &FsPath,
+    most: u64,
     folder: RawFd,
     relative: &FsPath,
     depth: usize,
@@ -1619,7 +1753,7 @@ fn pack_folder<W: Write>(
                 header.set_entry_type(tar::EntryType::Directory);
                 header.set_size(0);
                 tar.append_data(&mut header, &path, io::empty())?;
-                pack_folder(tar, files, inner.as_raw_fd(), &path, depth + 1)?;
+                pack_folder(tar, files, most, inner.as_raw_fd(), &path, depth + 1)?;
             }
             libc::S_IFREG => {
                 let Some(file) = gone_is_none(open_file(folder, &name))? else {
@@ -1630,7 +1764,7 @@ fn pack_folder<W: Write>(
                 if !meta.is_file() {
                     continue;
                 }
-                let size = meta.len();
+                let size = if meta.len() > most { 0 } else { meta.len() };
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_size(size);
                 // Exactly `size` bytes, should the file change meanwhile.
@@ -2371,6 +2505,26 @@ mod tests {
     }
 
     #[test]
+    fn large_files_come_empty_when_only_small_ones_are_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("app");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("package.json"), "{}").unwrap();
+        std::fs::write(files.join("video.mp4"), "x".repeat(5000)).unwrap();
+        let to = dir.path().join("out.tar.gz");
+        pack(&files, &to, 1000).unwrap();
+        let gz = flate2::read::GzDecoder::new(std::fs::File::open(&to).unwrap());
+        let mut sizes = BTreeMap::new();
+        for entry in tar::Archive::new(gz).entries().unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.path().unwrap().to_string_lossy().to_string();
+            sizes.insert(name, entry.size());
+        }
+        assert_eq!(sizes["package.json"], 2);
+        assert_eq!(sizes["video.mp4"], 0);
+    }
+
+    #[test]
     fn a_release_is_packed_without_what_a_build_makes() {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("app");
@@ -2381,7 +2535,7 @@ mod tests {
         std::fs::write(files.join("node_modules/left/big.js"), "y").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", files.join("link")).unwrap();
         let to = dir.path().join("out.tar.gz");
-        pack(&files, &to).unwrap();
+        pack(&files, &to, u64::MAX).unwrap();
         let mut names = Vec::new();
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(&to).unwrap());
         let mut archive = tar::Archive::new(gz);
@@ -2432,7 +2586,7 @@ mod tests {
         // SAFETY: a NUL terminated path.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
         let to = dir.path().join("out.tar.gz");
-        pack(&files, &to).unwrap();
+        pack(&files, &to, u64::MAX).unwrap();
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(&to).unwrap());
         let mut archive = tar::Archive::new(gz);
         let mut found = Vec::new();
@@ -2478,7 +2632,7 @@ mod tests {
         // A release's folder that is itself a link is not packed.
         let linked = dir.path().join("linked");
         std::os::unix::fs::symlink(&files, &linked).unwrap();
-        assert!(pack(&linked, &dir.path().join("other.tar.gz")).is_err());
+        assert!(pack(&linked, &dir.path().join("other.tar.gz"), u64::MAX).is_err());
     }
 
     #[test]

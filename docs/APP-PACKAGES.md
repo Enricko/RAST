@@ -793,23 +793,26 @@ RAST serves itself), and goes live:
 | `GET /v1/engine/apps` | `{apps}`: the web apps this package runs |
 | `GET /v1/engine/adoptable` | `{apps}`: those it may take over: the ones Web Apps runs, and those of a package that is no longer installed |
 | `POST /v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new web app at `/app/<slug>/`. Its owner is an active administrator (400 `bad_owner`); `folder` is one in Home or a shared folder the owner may read (403 `server_folder` for a Server folder). Without `folder` and `gitUrl` the package sends the files |
-| `GET /v1/engine/apps/{id}` | `{app, releases, domains}`: the app, its newest 30 releases and its domains |
+| `GET /v1/engine/apps/{id}` | `{app, releases, domains, now}`: the app, its newest 30 releases and its domains; `now` from `hostApi` 17, see below |
 | `PATCH /v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`; 409 `slug_taken`. A new `folder` is one in Home or a shared folder (403 `server_folder`); the app's own folder stays, also a Server folder an administrator chose in Web Apps |
 | `DELETE /v1/engine/apps/{id}` | `{deleted: true}`: its containers, releases, images, data, domains and database users go; its databases stay |
 | `POST /v1/engine/apps/{id}/adopt` | `{by?}` → `{app, settings, variables}`: the package runs the app from now on, and what is live stays. `settings` and `variables` are those Web Apps has for it, for the package to keep; `by` is the administrator who asked. 409 `run_by_other` while another installed package runs it |
 | `POST /v1/engine/apps/{id}/stop` | `{app}`: its address says it is stopped, and its containers stop |
 | `POST /v1/engine/apps/{id}/live` | `{release, others?}` → `{app}`: people get this release from now on. `others: "keep"` leaves the other releases running, for going back quickly: send it again without `others` once this one proved itself. The others then stop, except a staged one, and this one also starts again with the server. 409 `not_ready` before it ran or its pages were found, `not_running`, `failed`, `no_files` |
 | `GET /v1/engine/apps/{id}/folder` | `{fingerprint}`, as from `/v1/webapps/{id}/folder` |
+| `GET /v1/engine/apps/{id}/env` | (`hostApi` 17) `{given, files}`: the variables RAST adds for the live release's database, and the project's `.env` files, as Web Apps shows them |
+| `GET /v1/engine/apps/{id}/disk` | (`hostApi` 17) `{bytes}`: what its releases and its data use |
 | `GET /v1/engine/mysql?ownerId=` | the MySQL servers an app of this administrator may use, with their databases |
 | `POST /v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: adds a domain and checks it; `record: true` makes its DNS record too when RAST has a Cloudflare token (`recordMade`, or `recordError`) |
 | `POST /v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}` after a new check |
+| `POST /v1/engine/apps/{id}/domains/{domain}/record` | (`hostApi` 17) `{app, domains, recordMade}`: makes the DNS record of a domain the app has already, at Cloudflare. 404 `unknown_domain`, 409 `no_token` while RAST has no Cloudflare token |
 | `DELETE /v1/engine/apps/{id}/domains/{domain}` | `{app, domains}` |
 | `POST /v1/engine/apps/{id}/releases` | `{by?, commit?, kind?}` → `{release}`: a new release, `building` and without files. `by` is who it shows as made by (the package's name when left out) |
 | `GET /v1/engine/apps/{id}/releases/{n}` | `{release}` |
 | `DELETE /v1/engine/apps/{id}/releases/{n}` | `{release}`: its container stops and its files and images go; its log stays. 409 `is_live` |
 | `PUT /v1/engine/apps/{id}/releases/{n}/files?commit=` | The body is a tar archive (gzip-compressed or not, at most 1 GiB as sent) → `{ok, release}`. 400 `bad_archive` for one that leads outside the release, 409 `has_files` |
 | `POST /v1/engine/apps/{id}/releases/{n}/files` | `{from: "folder" \| "git", gitUrl?, gitBranch?}` → `{ok, release, error?}`: RAST copies the app's folder, or fetches a public repository. 409 `no_folder`, `no_repository` |
-| `GET /v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most 512 MiB. A link goes in as a link; RAST follows none, also when the running release changes its files meanwhile |
+| `GET /v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most 512 MiB. A link goes in as a link; RAST follows none, also when the running release changes its files meanwhile. `?small=<bytes>` (`hostApi` 17): larger files are there but empty, for telling what a project is without fetching its pictures and videos |
 | `POST /v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: builds its image from its `Dockerfile` |
 | `POST /v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
 | `POST /v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?}` → `{ok, release, error?}`: starts it next to the live one and waits until it answers, at `health` or with anything at `/`. `persist` names paths kept in `/data` between releases. At most 4 releases of an app run at once (409 `too_many_running`) |
@@ -839,6 +842,16 @@ and a user that may use only it, and adds the connection's variables where
 `env` has none of those names; `${NAME}` in `env` is filled in from them.
 `image` is empty for RAST's own image with App Center's runtimes,
 `dockerfile` after `image`, or one of the language images Web Apps knows.
+
+`now` (`hostApi` 17) is what RAST knows of the app as it runs: `running`
+(whether the live release is there to answer; `null` while nothing is live or
+the app is stopped), `previewUrl` and `stagingUrl` (where RAST shows
+administrators the live and the staged release, also in a frame of the
+package's window; `null` without one), `base` and `baseUrl` (the app's name
+under the server's base domain, `{domain, state, taken}`, and its address once
+it opens the app) and `database` (the live release's, `{server, name, user}`).
+From `hostApi` 17 a release's log also keeps what it said before its build:
+where its files came from and the package's own lines.
 
 Web Apps shows an app that a package runs, names the package and leaves
 changing it to the package: deploying, its settings, variables and domains

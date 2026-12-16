@@ -9926,7 +9926,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 16);
+    assert_eq!(info["hostApi"], 17);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11834,7 +11834,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 16);
+    assert_eq!(info["hostApi"], 17);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13189,7 +13189,7 @@ async fn host_api_14_sees_and_deploys_web_apps_for_an_allowed_app() {
     // Host API 14, with the server's ID: the one Control Panel shows.
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 16);
+    assert_eq!(info["hostApi"], 17);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -14754,6 +14754,104 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
         }
     });
     asked
+}
+
+#[tokio::test]
+async fn host_api_17_says_what_rast_knows_of_an_app_as_it_runs() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin_id = server.user_id("admin").await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let pro = asking_app(&server, "pro", "rast-pro", &["engine"]);
+    let other = asking_app(&server, "other", "pkg-other", &["engine"]);
+    for id in ["pro", "other"] {
+        allow_app(&server, &admin, id, "engine", true).await;
+    }
+    let folder = server.state.storage.homes_root.join("admin/shop");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("index.html"), "<p>shop</p>").unwrap();
+    std::fs::write(folder.join(".env"), "MAIL_HOST=smtp.example.com\n").unwrap();
+    std::fs::write(folder.join("logo.svg"), "x".repeat(5000)).unwrap();
+    let (_, body) = host_call(
+        &server,
+        &pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "Shop", "ownerId": admin_id, "folder": "/shop"})),
+    )
+    .await;
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let app = format!("/v1/engine/apps/{id}");
+    let get = |path: String| {
+        let (server, pro) = (&server, &pro);
+        async move { host_call(server, pro, "GET", &path, None).await }
+    };
+
+    // Nothing is live yet.
+    let (status, body) = get(app.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["now"]["running"], Value::Null, "{body}");
+    assert_eq!(body["now"]["database"], Value::Null, "{body}");
+    assert_eq!(body["now"]["stagingUrl"], Value::Null, "{body}");
+    assert_eq!(
+        body["now"]["previewUrl"],
+        format!("/api/studio/projects/{id}/preview/")
+    );
+
+    // Its folder's .env, and no variables of a database.
+    let (status, body) = get(format!("{app}/env")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["given"], json!({}), "{body}");
+    assert_eq!(body["files"]["from"], "folder", "{body}");
+    assert_eq!(body["files"]["items"][0]["name"], ".env", "{body}");
+    assert!(body.to_string().contains("smtp.example.com"), "{body}");
+
+    let (_, body) = host_call(&server, &pro, "POST", &format!("{app}/releases"), None).await;
+    let number = body["release"]["number"].as_u64().unwrap();
+    let release = format!("{app}/releases/{number}");
+    for (step, input) in [("files", json!({"from": "folder"})), ("pages", json!({}))] {
+        let path = format!("{release}/{step}");
+        let (status, body) = host_call(&server, &pro, "POST", &path, Some(input)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+    }
+    let live = json!({"release": number});
+    host_call(&server, &pro, "POST", &format!("{app}/live"), Some(live)).await;
+    let (_, body) = get(app.clone()).await;
+    assert_eq!(body["now"]["running"], true, "{body}");
+    let (_, body) = get(format!("{app}/disk")).await;
+    assert!(body["bytes"].as_u64().unwrap() > 5000, "{body}");
+    host_call(&server, &pro, "POST", &format!("{app}/stop"), None).await;
+    let (_, body) = get(app.clone()).await;
+    assert_eq!(body["now"]["running"], Value::Null, "{body}");
+
+    // A record waits for a Cloudflare token, and is for its own domains.
+    let record = |domain: &str| format!("{app}/domains/{domain}/record");
+    let (status, body) = host_call(&server, &pro, "POST", &record("shop.example.com"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "unknown_domain");
+    let domain = json!({"domain": "shop.example.com"});
+    host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("{app}/domains"),
+        Some(domain),
+    )
+    .await;
+    let (status, body) = host_call(&server, &pro, "POST", &record("shop.example.com"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_token");
+
+    // Another package hears none of it.
+    for path in ["env", "disk"] {
+        let uri = format!("{app}/{path}");
+        let (status, body) = host_call(&server, &other, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "not_yours", "{path}");
+    }
 }
 
 #[tokio::test]
