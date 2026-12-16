@@ -197,7 +197,6 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::api::webstorage::host_routes())
         .merge(super::host_hardware::routes())
         .merge(super::host_sessions::routes())
-        .merge(super::host_webapps::routes())
         .merge(super::host_engine::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
@@ -278,7 +277,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 16,
+        "hostApi": 17,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,

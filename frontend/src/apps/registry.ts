@@ -13,7 +13,6 @@ import { mailApp } from "./mail";
 import { monitorApp } from "./monitor";
 import { notepadApp } from "./notepad";
 import { packagesApp } from "./packages";
-import { studioApp } from "./studio";
 import { terminalApp } from "./terminal";
 
 export const APPS: AppDefinition[] = [
@@ -28,7 +27,6 @@ export const APPS: AppDefinition[] = [
   controlPanelApp,
   logsApp,
   terminalApp,
-  studioApp,
 ];
 
 // Windows that open only from elsewhere (never listed on the desktop, in the

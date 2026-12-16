@@ -57,8 +57,6 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
         || crate::codeserver::proxy::is_phpmyadmin_path(path)
     {
         Some(crate::codeserver::PHPMYADMIN.app_id)
-    } else if path == "/api/studio" || path.starts_with("/api/studio/") {
-        Some("studio")
     } else if path == "/api/ai" || path.starts_with("/api/ai/") {
         Some("agent")
     } else if path == "/api/mail" || path.starts_with("/api/mail/") {
