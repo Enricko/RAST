@@ -110,6 +110,10 @@ pub struct SandboxProject {
     pub preview_of: String,
     /// On a preview: the app package that made it, and may remove it.
     pub made_by: String,
+    /// The app package (its app id) that runs the app through the app
+    /// engine (host API 16, [`crate::apphost::host_engine`]); empty: Web
+    /// Apps runs it.
+    pub run_by: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -160,6 +164,9 @@ pub struct ProjectView {
     pub files_from_name: Option<String>,
     /// The name of the app package that made this preview (`made_by`).
     pub made_by_name: Option<String>,
+    /// The name of the app package that runs the app (`run_by`), while it is
+    /// installed.
+    pub run_by_name: Option<String>,
 }
 
 /// What a deploy would make of a folder.
@@ -281,6 +288,18 @@ impl SandboxProject {
     pub fn handed_over(&self) -> bool {
         self.from_git() && !self.files_from.is_empty()
     }
+
+    /// Whether Web Apps runs the app, not an app package through the app
+    /// engine.
+    pub fn in_web_apps(&self) -> bool {
+        self.run_by.is_empty()
+    }
+
+    /// Neither a folder nor a repository: an app package made it through the
+    /// app engine and sends its files.
+    pub fn bare(&self) -> bool {
+        self.folder.is_empty() && !self.from_git()
+    }
 }
 
 pub(crate) fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
@@ -316,6 +335,7 @@ pub(crate) fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> SandboxProject {
         files_from: row.get("files_from"),
         preview_of: row.get("preview_of"),
         made_by: row.get("made_by"),
+        run_by: row.get("run_by"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -365,6 +385,32 @@ pub async fn get_project_by_slug(
     Ok(row.as_ref().map(row_to_project))
 }
 
+/// The refusal for an app that an app package runs: Web Apps shows it, and
+/// changes it once it is taken back.
+pub(crate) fn run_elsewhere(state: &AppState, by: &str) -> AppError {
+    let name = state
+        .apps
+        .get(by)
+        .map_or_else(|| "An app package".to_string(), |app| app.name.clone());
+    AppError::conflict(format!(
+        "{name} runs this app: change it there, or take it back first"
+    ))
+}
+
+/// An app of the account (or any, for an administrator) that Web Apps runs,
+/// to change it: one that an app package runs is refused.
+pub async fn changeable_project(
+    state: &AppState,
+    user: &AuthUser,
+    id: &str,
+) -> AppResult<SandboxProject> {
+    let project = owned_project(&state.db, user, id).await?;
+    if !project.in_web_apps() {
+        return Err(run_elsewhere(state, &project.run_by));
+    }
+    Ok(project)
+}
+
 pub async fn owned_project(
     pool: &SqlitePool,
     user: &AuthUser,
@@ -406,6 +452,9 @@ pub struct CreateProjectInput {
     pub mysql_server: Place,
     #[serde(default)]
     pub mysql_database: String,
+    /// It may have neither a folder nor a repository (app engine only).
+    #[serde(skip)]
+    pub bare: bool,
 }
 
 /// An app's variables as RAST keeps them.
@@ -467,6 +516,8 @@ pub async fn create_project(
             let branch = git::clean_branch(input.git_branch.as_deref().unwrap_or("main"))?;
             (String::new(), git::clean_url(url)?, branch)
         }
+        // Never the folder that an empty path names: that is all of Home.
+        _ if input.bare && input.folder.trim().is_empty() => Default::default(),
         _ => (
             project_folder(state, user, input.folder.trim()).await?,
             String::new(),
@@ -518,7 +569,11 @@ pub async fn create_project(
 
 /// The project's folder as RAST keeps it: in Home, a shared folder or (for
 /// accounts that have them) Server folders.
-async fn project_folder(state: &AppState, user: &AuthUser, folder: &str) -> AppResult<String> {
+pub(crate) async fn project_folder(
+    state: &AppState,
+    user: &AuthUser,
+    folder: &str,
+) -> AppResult<String> {
     if let Some(server) = crate::storage::server::target(&state.db, user, folder).await? {
         if server == "/" {
             return Err(AppError::bad_request(
@@ -570,6 +625,11 @@ pub async fn resolve_project_dir(state: &AppState, project: &SandboxProject) -> 
     if project.from_git() {
         return Err(AppError::bad_request(
             "this app comes from a Git repository, not a folder",
+        ));
+    }
+    if project.bare() {
+        return Err(AppError::bad_request(
+            "this app has no folder: an app package sent its files",
         ));
     }
     let owner = load_owner(&state.db, project.owner_id).await?;
@@ -656,7 +716,7 @@ pub(crate) async fn load_owner(pool: &SqlitePool, user_id: i64) -> AppResult<Aut
 
 pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<ProjectView> {
     let on_server = crate::storage::server::server_path(&project.folder).is_some();
-    let (detected, folder_error) = if on_server || project.from_git() {
+    let (detected, folder_error) = if on_server || project.from_git() || project.bare() {
         (None, None)
     } else {
         match resolve_project_dir(state, &project).await {
@@ -748,6 +808,7 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
     };
     let files_from_name = package_name(&project.files_from);
     let made_by_name = package_name(&project.made_by);
+    let run_by_name = package_name(&project.run_by);
     Ok(ProjectView {
         status,
         deploy_url: format!("/app/{}/", project.slug),
@@ -769,6 +830,7 @@ pub async fn build_view(state: &AppState, project: SandboxProject) -> AppResult<
         shows_errors,
         files_from_name,
         made_by_name,
+        run_by_name,
         project,
     })
 }

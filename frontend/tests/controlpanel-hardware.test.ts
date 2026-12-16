@@ -44,6 +44,7 @@ import {
   sessionLine,
   REQUIREMENT_WORDS,
   SESSIONS_SWITCH_TEXT,
+  ENGINE_SWITCH_TEXT,
   WEB_APPS_SWITCH_TEXT,
 } from "../src/apps/controlpanel/hardware-view";
 import { parseGpus } from "../src/apps/monitor/gpu";
@@ -436,6 +437,22 @@ test("an app's Web apps switch shows only for an app that asks for web apps", ()
   assert.match(WEB_APPS_SWITCH_TEXT, /deploy them/);
   assert.match(WEB_APPS_SWITCH_TEXT, /hand over a web app's files/);
   assert.match(WEB_APPS_SWITCH_TEXT, /run with that app's variables and database/);
+});
+
+test("an app's Run web apps switch shows only for an app that asks for the app engine", () => {
+  const grants = parseGrants({
+    devices: [],
+    apps: [
+      { appId: "pro", name: "RAST Pro", devices: [], webApps: true, engine: true },
+      { appId: "off", name: "Off", devices: [], engine: false },
+      { appId: "plain", name: "Plain", devices: [], webApps: true, engine: null },
+      { appId: "old", name: "Old", devices: [], webApps: true },
+    ],
+  });
+  assert.deepEqual(grants.apps.map((a) => a.engine), [true, false, null, null]);
+  assert.match(ENGINE_SWITCH_TEXT, /take over the apps that Web Apps runs/);
+  assert.match(ENGINE_SWITCH_TEXT, /keep running/);
+  assert.match(ENGINE_SWITCH_TEXT, /read the folders it makes apps of/);
 });
 
 test("session installs read like video ones, with the page of a need that has no package", () => {

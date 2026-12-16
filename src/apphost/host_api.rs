@@ -6,7 +6,7 @@
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
 //! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
-//! marked *14*):
+//! marked *14*, 15 those marked *15*, 16 those marked *16*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -44,7 +44,8 @@
 //! | GET | `/v1/hardware` | *12* `{granted, kinds, limits, probe, devices}`: the video-encode devices an administrator allowed this app to use, at vendor level (see [`super::host_hardware`]) |
 //! | POST, GET | `/v1/hardware/leases` | *12* POST `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, api, element, device, …}`: a lease on an encoder for the account's work (409 `full` when every fitting device is in use); GET `?since&waitSecs` → `{revision, leases, ended}`, waiting up to 60 seconds for a change (see [`super::host_hardware`]) |
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
-//! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]) |
+//! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]). *15* hand over the files of an app from a repository, and make previews |
+//! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
 //! File and command routes act as the account `userId`, with its rights.
@@ -197,6 +198,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::host_hardware::routes())
         .merge(super::host_sessions::routes())
         .merge(super::host_webapps::routes())
+        .merge(super::host_engine::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
@@ -276,7 +278,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 15,
+        "hostApi": 16,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,

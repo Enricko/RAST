@@ -100,7 +100,7 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
   // ---------------------------------------------------------- facts
 
   function renderHints(p: ProjectView): void {
-    const name = p.status === "running" && p.visibility === "public" ? p.showsErrors : null;
+    const name = p.status === "running" && p.visibility === "public" && !p.runBy ? p.showsErrors : null;
     drawHints(name, () => [
       name
         ? notice("warning", `${name} is on, so errors show visitors the app's code and settings.`, "Passwords can be among them. Turn it off for an app that everyone can open.", [
@@ -120,7 +120,8 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
   function factsOf(p: ProjectView): HTMLElement[] {
     const live = p.deployed ? p.live : null;
     const open = addresses(p, window.location.origin);
-    const to = (tab: "domains" | "settings" | "deployments" | "database" | "variables", label: string): HTMLElement => smallButton(label, () => void studio.go({ page: "app", id, tab }), { ghost: true });
+    // The app package that runs an app has its settings; Web Apps has its deployments.
+    const to = (tab: "domains" | "settings" | "deployments" | "database" | "variables", label: string): HTMLElement | null => (p.runBy && tab !== "deployments" ? null : smallButton(label, () => void studio.go({ page: "app", id, tab }), { ghost: true }));
     const sections: HTMLElement[] = [];
     const waiting = p.domains.filter((d) => d.state !== "live");
     if (open.length) {
@@ -156,11 +157,12 @@ export function overviewTab(studio: Studio, id: string): TabPage & { reloadPrevi
       const preview = parent ? ` A preview of ${parent.name}, made by ${p.madeByName ?? "an app package"}.` : "";
       return valueRow("From", h("span", {}, outLink(p.gitUrl, repositoryName(p.gitUrl)), ` (${p.gitBranch}${commit}${handed})${preview}`));
     }
+    if (!p.folder) return valueRow("From", `Files that ${p.runByName ?? "an app package"} sent`);
     return valueRow("From", p.folder, smallButton("Open", () => openFolder(studio, p), { ghost: true, title: "Open the project's folder" }));
   }
 
   /** Before the first deployment: what RAST will do. */
-  function foundSection(p: ProjectView, change: HTMLElement): HTMLElement {
+  function foundSection(p: ProjectView, change: HTMLElement | null): HTMLElement {
     const found = p.detected;
     const next = p.nextDatabase;
     return panelSection(p.latest ? "The project" : "Ready to deploy", [

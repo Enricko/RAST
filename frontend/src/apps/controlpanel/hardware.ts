@@ -81,6 +81,7 @@ import {
   systemNote,
   systemText,
   usesNvidiaDownload,
+  ENGINE_SWITCH_TEXT,
   WEB_APPS_SWITCH_TEXT,
   type CodecRow,
 } from "./hardware-view";
@@ -678,6 +679,9 @@ export async function renderHardwareTab(tab: TabRenderContext): Promise<() => vo
             ...(app.webApps === null
               ? []
               : [valueRow("Web apps", grantSwitch(app.appId, app.name, "webapps", "web apps", app.webApps, 0)), hint(WEB_APPS_SWITCH_TEXT)]),
+            ...(app.engine === null
+              ? []
+              : [valueRow("Run web apps", grantSwitch(app.appId, app.name, "engine", "running web apps", app.engine, 0)), hint(ENGINE_SWITCH_TEXT)]),
           ],
           { aside: badge(app.running ? "Running" : "Stopped", app.running ? "ok" : "neutral") },
         ),
