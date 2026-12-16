@@ -197,7 +197,6 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::api::webstorage::host_routes())
         .merge(super::host_hardware::routes())
         .merge(super::host_sessions::routes())
-        .merge(super::host_webapps::routes())
         .merge(super::host_engine::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))

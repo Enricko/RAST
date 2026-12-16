@@ -38,7 +38,8 @@ const GROUP_OF: Record<string, LauncherGroupId> = {
   agent: "everyday",
   // Developer tools.
   terminal: "developer",
-  studio: "developer",
+  // RAST Deploy, RAST Pro's app for web apps.
+  deploy: "developer",
   vscode: "developer",
   code: "developer",
   android: "developer",

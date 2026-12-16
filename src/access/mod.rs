@@ -41,7 +41,6 @@ pub const APP_IDS: &[&str] = &[
     "logs",
     "controlpanel",
     "terminal",
-    "studio",
     "agent",
     "mail",
 ];
@@ -242,7 +241,6 @@ pub fn app_label(app_id: &str) -> String {
         "logs" => "Activity Logs",
         "controlpanel" => "Control Panel",
         "terminal" => "Terminal",
-        "studio" => "Web Apps",
         "agent" => "RAST AI",
         "mail" => "Mail",
         SERVER_FILES => "Server folders (root)",
@@ -269,9 +267,6 @@ pub fn app_description(app_id: &str) -> String {
         "controlpanel" => "Profile, users, shared folders, storage and system settings.",
         "terminal" => {
             "Shells: root on this server for administrators, a private sandbox for others."
-        }
-        "studio" => {
-            "Deploy websites and web apps from a folder: build, run, roll back, at /app/<name> or packaged as RAST apps."
         }
         "mail" => "Email on the server's domain: your own address and the shared ones you hold.",
         SERVER_FILES => {
@@ -321,7 +316,7 @@ fn app_default_read_only(_app_id: &str) -> bool {
 /// administrator. An Android phone is a virtual machine on the server's
 /// `/dev/kvm` with a network.
 pub fn app_admin_only(app_id: &str) -> bool {
-    app_id == "studio" || app_id == crate::codeserver::PHONE.app_id
+    app_id == crate::codeserver::PHONE.app_id
 }
 
 /// Admin-only surfaces whose group grant is a full grant rather than
@@ -1240,7 +1235,9 @@ pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
         "user.changed" | "settings.changed" | "group.changed" | "mail.admin"
         | "security.changed" => Some("controlpanel"),
         "mail.changed" => Some("mail"),
-        "studio.changed" => Some("studio"),
+        // Web apps of the app engine: sent to their owner and administrators
+        // only, as published.
+        "studio.changed" => None,
         "terminal.changed" => Some("terminal"),
         "ai.delta" | "ai.message" | "ai.conversation" | "ai.config" => Some("agent"),
         "job.queued" | "job.start" | "job.progress" | "job.done" | "job.failed"
@@ -1468,12 +1465,11 @@ mod tests {
             Some("controlpanel")
         );
         assert_eq!(event_app("session.changed", &serde_json::json!({})), None);
-        for (kind, app) in [
-            ("studio.changed", "studio"),
-            ("terminal.changed", "terminal"),
-        ] {
-            assert_eq!(event_app(kind, &serde_json::json!({})), Some(app), "{kind}");
-        }
+        assert_eq!(event_app("studio.changed", &serde_json::json!({})), None);
+        assert_eq!(
+            event_app("terminal.changed", &serde_json::json!({})),
+            Some("terminal")
+        );
     }
 
     #[test]
