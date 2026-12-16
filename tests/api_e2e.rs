@@ -9136,6 +9136,108 @@ async fn a_web_app_is_served_from_its_releases() {
     assert_eq!(left, 0);
 }
 
+#[tokio::test]
+async fn a_web_app_is_packaged_from_its_own_pages() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let session = server.login("admin", ADMIN_PASSWORD).await;
+    let home = server.state.storage.homes_root.join("admin");
+    let site = home.join("site");
+    for (file, text) in [
+        ("site/index.html", "source"),
+        ("site/pages/index.html", "pages"),
+        ("site/pages/css/a.css", "a{}"),
+        ("other/index.html", "other"),
+    ] {
+        std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        std::fs::write(home.join(file), text).unwrap();
+    }
+    std::os::unix::fs::symlink("pages", site.join("www")).unwrap();
+    std::os::unix::fs::symlink("../other", site.join("away")).unwrap();
+    let call = |method: &'static str, path: String, body: Option<serde_json::Value>| {
+        let (server, session) = (&server, &session);
+        async move {
+            let (status, _, body) = server
+                .request(method, &path, body, session.headers_with_csrf())
+                .await;
+            (status, body)
+        }
+    };
+    let (_, body) = call(
+        "POST",
+        "/api/studio/projects".into(),
+        Some(json!({"name": "Site", "folder": "/site", "mode": "static"})),
+    )
+    .await;
+    let base = format!(
+        "/api/studio/projects/{}",
+        body["project"]["id"].as_str().unwrap()
+    );
+    let packages = server.state.config.packages_dir().join("runtimes");
+    let packaged = |version: &str, file: &str| {
+        let web = packages.join("custom-site").join(version).join("web");
+        std::fs::read_to_string(web.join(file)).ok()
+    };
+
+    // The project's folder; then a public folder, also by a link inside it.
+    let (status, body) = call("POST", format!("{base}/package"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["package"]["version"], "1.0.0", "{body}");
+    assert_eq!(packaged("1.0.0", "index.html").unwrap(), "source");
+    assert_eq!(packaged("1.0.0", "pages/css/a.css").unwrap(), "a{}");
+    assert_eq!(packaged("1.0.0", "www/index.html"), None);
+    for (dir, pages) in [
+        ("pages", Some("pages")),
+        ("www", Some("pages")),
+        ("away", None),
+    ] {
+        let (status, body) = call("PATCH", base.clone(), Some(json!({"publicDir": dir}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let version = format!("2.0-{dir}");
+        let (status, body) = call(
+            "POST",
+            format!("{base}/package"),
+            Some(json!({"version": version})),
+        )
+        .await;
+        let expected = match pages {
+            Some(_) => StatusCode::OK,
+            None => StatusCode::BAD_REQUEST,
+        };
+        assert_eq!(status, expected, "{dir}: {body}");
+        assert_eq!(packaged(&version, "index.html").as_deref(), pages, "{dir}");
+    }
+
+    // Once deployed, the pages of its live release.
+    call("PATCH", base.clone(), Some(json!({"publicDir": "www"}))).await;
+    let (_, body) = call("POST", format!("{base}/deploy"), None).await;
+    assert_eq!(body["project"]["liveRelease"], 1, "{body}");
+    std::fs::write(site.join("pages/index.html"), "edited").unwrap();
+    let (status, body) = call(
+        "POST",
+        format!("{base}/package"),
+        Some(json!({"version": "3.0.0"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(packaged("3.0.0", "index.html").unwrap(), "pages");
+
+    // A version names a folder of the package's own.
+    let kept = server.state.config.data_dir.join("webapps");
+    for version in ["../../../webapps", kept.to_str().unwrap(), ".."] {
+        let (status, body) = call(
+            "POST",
+            format!("{base}/package"),
+            Some(json!({"version": version})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{version}: {body}");
+    }
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_app_answers_at_its_own_domain() {
     use tower::ServiceExt;

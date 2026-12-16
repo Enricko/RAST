@@ -37,7 +37,7 @@ use crate::{
     error::{AppError, AppResult},
     server_mysql::{usable_database, Place},
     state::AppState,
-    storage::Access,
+    storage::{Access, ResolvedPath},
 };
 
 pub use deploy::StudioManager;
@@ -620,8 +620,16 @@ pub async fn look_at(state: &AppState, user: &AuthUser, folder: &str) -> AppResu
         .map_err(|e| AppError::internal(e.to_string()))
 }
 
-/// A project's folder in Home or a shared folder.
+/// Where a project's folder in Home or a shared folder is.
 pub async fn resolve_project_dir(state: &AppState, project: &SandboxProject) -> AppResult<PathBuf> {
+    Ok(resolve_project(state, project).await?.physical)
+}
+
+/// A project's folder in Home or a shared folder.
+pub async fn resolve_project(
+    state: &AppState,
+    project: &SandboxProject,
+) -> AppResult<ResolvedPath> {
     if project.from_git() {
         return Err(AppError::bad_request(
             "this app comes from a Git repository, not a folder",
@@ -640,7 +648,7 @@ pub async fn resolve_project_dir(state: &AppState, project: &SandboxProject) -> 
     if !resolved.physical.is_dir() {
         return Err(AppError::NotFound("project folder no longer exists"));
     }
-    Ok(resolved.physical)
+    Ok(resolved)
 }
 
 /// Whether a project of this owner may run, deploy and be served: Web Apps
