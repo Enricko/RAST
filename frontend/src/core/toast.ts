@@ -15,7 +15,7 @@ export interface ToastOptions {
   /** Optional app to open when the user clicks the notification in history. */
   actionApp?: string;
   actionParams?: unknown;
-  /** Persist to the server Notification Center (default true for app/system toasts). */
+  /** Persist to the server Notification Center (default false — toasts are ephemeral UI feedback; use `ctx.notify` for real notifications). */
   persist?: boolean;
   /** Show popup even when Do Not Disturb is active. */
   forcePopup?: boolean;
@@ -49,6 +49,11 @@ interface ToastRecord {
 
 const PRIORITY: Record<ToastKind, number> = { error: 0, warning: 1, success: 2, info: 3 };
 const HOVER_PAUSE = true;
+
+/** Whether a toast should also be recorded in the persistent Notification Center. */
+export function shouldPersistToast(options: Pick<ToastOptions, "persist"> = {}): boolean {
+  return options.persist === true;
+}
 
 export class ToastCenter {
   private readonly container: HTMLElement;
@@ -106,7 +111,7 @@ export class ToastCenter {
     const appId = options.appId ?? "system";
     const appName = options.appName ?? (appId === "system" ? "RAST" : appId);
 
-    if (options.persist !== false && this.sink) {
+    if (shouldPersistToast(options) && this.sink) {
       this.sink({
         appId,
         appName,
