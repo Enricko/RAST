@@ -107,6 +107,7 @@ use crate::{
     db::now_ms,
     error::AppError,
     hardware::grants,
+    resources::{Host, Limits, MIN_WEB_APP_MEMORY_MB},
     server_mysql::Place,
     state::AppState,
     storage::server as server_folders,
@@ -147,6 +148,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/engine/apps/{id}/folder", get(folder))
         .route("/v1/engine/apps/{id}/env", get(env_files))
         .route("/v1/engine/apps/{id}/disk", get(disk))
+        .route("/v1/engine/apps/{id}/limits", post(set_limits))
         .route("/v1/engine/apps/{id}/domains", post(add_domain))
         .route(
             "/v1/engine/apps/{id}/domains/{domain}",
@@ -722,6 +724,7 @@ async fn as_it_runs(
         "base": base,
         "baseUrl": opens.map(|base| format!("https://{}/", base.domain)),
         "database": database.as_ref().map(mysql::Shown::from),
+        "host": Host::read(),
     }))
 }
 
@@ -758,6 +761,78 @@ async fn disk(
     let project = engine_app(&state, &app, &id).await?;
     let bytes = deploy::disk_used(&state, &project.id).await;
     Ok(Json(json!({ "bytes": bytes })).into_response())
+}
+
+fn check_app_limits(limits: Limits, host: Host) -> Result<Limits, Refusal> {
+    let max_mb = host.memory_mb.max(MIN_WEB_APP_MEMORY_MB);
+    if let Some(mb) = limits.memory_mb {
+        if !(MIN_WEB_APP_MEMORY_MB..=max_mb).contains(&mb) {
+            return Err(bad(
+                "bad_limits",
+                &format!(
+                    "memory limit must be between {MIN_WEB_APP_MEMORY_MB} MB and {max_mb} MB, or no limit"
+                ),
+            ));
+        }
+    }
+    let max_cpus = host.cpus.max(1);
+    if let Some(cpus) = limits.cpus {
+        if !(1..=max_cpus).contains(&cpus) {
+            return Err(bad(
+                "bad_limits",
+                &format!("CPU limit must be between 1 and {max_cpus} cores, or no limit"),
+            ));
+        }
+    }
+    Ok(limits)
+}
+
+/// POST …/limits: apply memory and CPU limits to any running release
+/// container(s) of this app right away (`{memoryMb, cpus}`; null = no limit).
+async fn set_limits(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<String>,
+    Json(input): Json<Limits>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    let host = Host::read();
+    let limits = check_app_limits(input, host)?;
+    owner_of(&state, &project).await?;
+    let running = state.studio.running_releases(&project.id).await;
+    let mut applied_running = false;
+    let mut memory_mode = "now".to_string();
+    for number in running {
+        let request = Request::Resize {
+            app: project.id.clone(),
+            release: number,
+            limits,
+        };
+        let reply = state
+            .studio
+            .client
+            .call(&request)
+            .await
+            .map_err(|refused| refuse(StatusCode::BAD_GATEWAY, &refused.code, &refused.message))?;
+        if reply["running"] == Value::Bool(true) {
+            applied_running = true;
+        }
+        if reply["memory"].as_str() == Some("next-start") {
+            memory_mode = "next-start".to_string();
+        }
+    }
+    record(&state, &project, None, "webapp.limits", limits.describe()).await;
+    studio::changed(&state, &project, "limits");
+    Ok(Json(json!({
+        "ok": true,
+        "limits": limits,
+        "host": host,
+        "applied": {
+            "running": applied_running,
+            "memory": memory_mode,
+        },
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1957,6 +2032,8 @@ struct BuildInput {
     database: Option<DatabaseInput>,
     #[serde(default)]
     tests: bool,
+    #[serde(default)]
+    limits: Option<Limits>,
 }
 
 /// POST …/build: a command once in the release's folder.
@@ -1970,6 +2047,10 @@ async fn build(
     let command = clean_command(&input.command, true)?;
     let image = clean_image(&input.image)?;
     check_env(&input.env)?;
+    let limits = match input.limits {
+        Some(chosen) => check_app_limits(chosen, Host::read())?,
+        None => crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+    };
     let wanted = match &input.database {
         Some(database) => Some((database.server, database_name(&project, database)?)),
         None => None,
@@ -1991,7 +2072,7 @@ async fn build(
             release: number,
             command,
             env,
-            limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+            limits,
             tests: input.tests,
             image,
         };
@@ -2035,6 +2116,8 @@ struct RunInput {
     persist: Vec<String>,
     #[serde(default)]
     health: String,
+    #[serde(default)]
+    limits: Option<Limits>,
 }
 
 /// POST …/run: start the release next to the live one, and wait for its
@@ -2049,6 +2132,10 @@ async fn run(
     let image = clean_image(&input.image)?;
     let command = clean_command(&input.command, image != plan::DOCKERFILE)?;
     check_env(&input.env)?;
+    let limits = match input.limits {
+        Some(chosen) => check_app_limits(chosen, Host::read())?,
+        None => crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+    };
     let persist = project_file::clean_persist(&input.persist)
         .map_err(|message| bad("bad_persist", &message))?;
     let health = studio::clean_health_path(&input.health)
@@ -2122,7 +2209,7 @@ async fn run(
             release: number,
             command,
             env,
-            limits: crate::resources::for_role(&state.db, crate::auth::Role::Admin).await,
+            limits,
             image,
             database: database.as_ref().map(|one| one.place),
         };

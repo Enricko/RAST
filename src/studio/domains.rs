@@ -15,7 +15,7 @@
 
 use std::{
     collections::BTreeSet,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -743,7 +743,22 @@ async fn look(state: &AppState, name: &str, shown: &str, before: &Domain) -> Loo
             dns: before.dns.clone(),
         };
     };
-    let met = visit(name, &dns.addresses, &state.studio.probe_answer).await;
+    let mut met = visit(name, &dns.addresses, &state.studio.probe_answer).await;
+    if !matches!(met, Met::Here) && !is_reserved_domain(name) {
+        let (fresh_ips, fresh_cname) = doh_addresses(name).await;
+        if !fresh_ips.is_empty() && fresh_ips != dns.addresses {
+            let fresh_met = visit(name, &fresh_ips, &state.studio.probe_answer).await;
+            if matches!(fresh_met, Met::Here | Met::Plain | Met::NoCertificate)
+                || dns.addresses.is_empty()
+            {
+                dns.addresses = fresh_ips;
+                if fresh_cname.is_some() {
+                    dns.cname = fresh_cname;
+                }
+                met = fresh_met;
+            }
+        }
+    }
     let (state, stop, detail) = judge(name, shown, &dns, &met, &way);
     dns.stop = stop;
     dns.rule = match stop {
@@ -995,13 +1010,7 @@ async fn probe(domain: &str, at: &[IpAddr], port: u16, tls: bool) -> Result<Foun
     Err(last)
 }
 
-async fn ask_over(stream: TcpStream, domain: &str, tls: bool) -> Result<Found, Miss> {
-    let other = |e: String| Miss::Other(e);
-    if !tls {
-        return fetch(stream, domain, PROBE_PATH, MAX_PROBE)
-            .await
-            .map_err(other);
-    }
+fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -1009,12 +1018,23 @@ async fn ask_over(stream: TcpStream, domain: &str, tls: bool) -> Result<Found, M
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|e| other(e.to_string()))?
+    .map_err(|e| e.to_string())?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+async fn ask_over(stream: TcpStream, domain: &str, tls: bool) -> Result<Found, Miss> {
+    let other = |e: String| Miss::Other(e);
+    if !tls {
+        return fetch(stream, domain, PROBE_PATH, MAX_PROBE)
+            .await
+            .map_err(other);
+    }
+    let connector = tls_connector().map_err(other)?;
     let name = rustls_pki_types::ServerName::try_from(domain.to_string())
         .map_err(|e| other(e.to_string()))?;
-    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+    let stream = connector
         .connect(name, stream)
         .await
         .map_err(|_| Miss::Certificate)?;
@@ -1043,7 +1063,10 @@ where
     let request = hyper::Request::get(path)
         .header(header::HOST, host)
         .header(header::USER_AGENT, "RAST")
-        .header(header::ACCEPT, "text/plain, application/json")
+        .header(
+            header::ACCEPT,
+            "application/dns-json, text/plain, application/json",
+        )
         .body(Body::empty())
         .map_err(|e| e.to_string())?;
     let answer = sender
@@ -1204,8 +1227,129 @@ async fn look_up(domain: &str) -> Option<Dns> {
         found.addresses = ips;
         found.cname = found.cname.or(cname);
     }
+    // Local resolvers and transparent ISP port-53 caches can hold a negative
+    // NXDOMAIN answer for up to 30 minutes after a record is added; DNS over
+    // HTTPS bypasses port 53 so a new record is seen right away.
+    if found.addresses.is_empty() && !is_reserved_domain(domain) {
+        let (ips, cname) = doh_addresses(domain).await;
+        if !ips.is_empty() || cname.is_some() {
+            found.addresses = ips;
+            found.cname = found.cname.or(cname);
+        }
+    }
     found.addresses.truncate(8);
     Some(found)
+}
+
+const MAX_DOH: usize = 16 * 1024;
+
+/// Names reserved for tests or local networks: never sent to public DoH.
+fn is_reserved_domain(domain: &str) -> bool {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    !lower.contains('.')
+        || lower == "localhost"
+        || [
+            ".invalid",
+            ".test",
+            ".localhost",
+            ".local",
+            ".example",
+            ".internal",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Ask public DNS-over-HTTPS (Cloudflare `1.1.1.1`, fallback Google `8.8.8.8`)
+/// over TLS port 443, bypassing local negative caches and port-53 proxies.
+async fn doh_addresses(domain: &str) -> (Vec<IpAddr>, Option<String>) {
+    const PROVIDERS: [(IpAddr, &str, &str); 2] = [
+        (
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            "cloudflare-dns.com",
+            "/dns-query",
+        ),
+        (
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            "dns.google",
+            "/resolve",
+        ),
+    ];
+    for (ip, host, prefix) in PROVIDERS {
+        let (four, six) = tokio::join!(
+            doh_query(ip, host, prefix, domain, "A"),
+            doh_query(ip, host, prefix, domain, "AAAA"),
+        );
+        if four.is_none() && six.is_none() {
+            continue;
+        }
+        let mut ips = Vec::new();
+        let mut cname = None;
+        for reply in [four, six].into_iter().flatten() {
+            let (parsed_ips, parsed_cname) = parse_doh_answers(&reply);
+            for addr in parsed_ips {
+                if !ips.contains(&addr) {
+                    ips.push(addr);
+                }
+            }
+            if cname.is_none() {
+                cname = parsed_cname;
+            }
+        }
+        return (ips, cname);
+    }
+    (Vec::new(), None)
+}
+
+async fn doh_query(
+    ip: IpAddr,
+    host: &str,
+    path_prefix: &str,
+    domain: &str,
+    qtype: &str,
+) -> Option<serde_json::Value> {
+    let stream = timeout(CONNECT, TcpStream::connect(SocketAddr::new(ip, 443)))
+        .await
+        .ok()?
+        .ok()?;
+    let connector = tls_connector().ok()?;
+    let server_name = rustls_pki_types::ServerName::try_from(host.to_string()).ok()?;
+    let tls = timeout(CONNECT, connector.connect(server_name, stream))
+        .await
+        .ok()?
+        .ok()?;
+    let path = format!("{path_prefix}?name={domain}&type={qtype}");
+    let found = timeout(STEP, fetch(tls, host, &path, MAX_DOH))
+        .await
+        .ok()?
+        .ok()?;
+    if found.status != 200 {
+        return None;
+    }
+    serde_json::from_str(&found.text).ok()
+}
+
+fn parse_doh_answers(reply: &serde_json::Value) -> (Vec<IpAddr>, Option<String>) {
+    let mut ips = Vec::new();
+    let mut cname = None;
+    for answer in reply["Answer"].as_array().into_iter().flatten() {
+        let kind = answer["type"].as_u64().unwrap_or(0);
+        let data = answer["data"].as_str().unwrap_or_default().trim();
+        match kind {
+            1 | 28 => {
+                if let Ok(ip) = data.parse::<IpAddr>() {
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+            5 if cname.is_none() && !data.is_empty() => {
+                cname = Some(data.trim_end_matches('.').to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    (ips, cname)
 }
 
 // ---------------------------------------------------------------- names
@@ -1783,6 +1927,28 @@ mod tests {
         assert_eq!(levels_below("example.com", "example.com"), Some(0));
         assert_eq!(levels_below(deep, "example.com"), Some(2));
         assert_eq!(levels_below("myexample.com", "example.com"), None);
+    }
+
+    #[test]
+    fn doh_answers_parse_ips_and_cnames_and_skip_reserved_domains() {
+        let reply = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                {"name": "app.runrast.com", "type": 5, "TTL": 300, "data": "abc.cfargotunnel.com."},
+                {"name": "abc.cfargotunnel.com", "type": 1, "TTL": 300, "data": "104.21.1.8"},
+                {"name": "abc.cfargotunnel.com", "type": 28, "TTL": 300, "data": "2606:4700:3031::6815:108"}
+            ]
+        });
+        let (ips, cname) = parse_doh_answers(&reply);
+        assert_eq!(cname.as_deref(), Some("abc.cfargotunnel.com"));
+        assert_eq!(ips.len(), 2);
+        assert!(ips.contains(&"104.21.1.8".parse::<IpAddr>().unwrap()));
+        assert!(ips.contains(&"2606:4700:3031::6815:108".parse::<IpAddr>().unwrap()));
+
+        assert!(is_reserved_domain("shop.example.invalid"));
+        assert!(is_reserved_domain("app.local"));
+        assert!(is_reserved_domain("localhost"));
+        assert!(!is_reserved_domain("web-cetaphil.runrast.com"));
     }
 
     /// `cargo test -- --ignored --nocapture real_domains`: needs the internet.

@@ -39,7 +39,7 @@ use super::{
 use crate::{
     config::Config,
     docker::exec::{clamp_size, read_line_capped, MAX_EXEC_SESSIONS},
-    resources::{Host, Limits},
+    resources::{Host, Limits, MIN_WEB_APP_MEMORY_MB},
     server_mysql::Place,
     studio::{
         containers::{
@@ -850,7 +850,7 @@ impl WebApps {
                 .as_ref()
                 .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
             env: env.keys().map(String::as_str).collect(),
-            limits: limits.on(Host::read()),
+            limits: limits.on_with_min(Host::read(), MIN_WEB_APP_MEMORY_MB),
             image: &image,
             flavor,
             command,
@@ -1112,6 +1112,122 @@ impl WebApps {
         Ok(output.stdout.lines().filter_map(parse_listed).collect())
     }
 
+    /// Apply updated memory and CPU limits to a running release container in
+    /// place (`docker update`). If lowering memory fails while the container is
+    /// running, CPU changes are still applied and `"memory": "next-start"` is
+    /// reported.
+    async fn resize_release(
+        &self,
+        app: &str,
+        release: u32,
+        limits: Limits,
+    ) -> Result<Value, Refusal> {
+        if !valid_app(app) {
+            return Err(Refusal::new("invalid", "not a web app"));
+        }
+        let host = Host::read();
+        let limits = limits.on_with_min(host, MIN_WEB_APP_MEMORY_MB);
+        let name = container(app, release);
+        let failed = |why: String| {
+            Refusal::new(
+                "unavailable",
+                format!("could not change the web app's limits: {why}"),
+            )
+        };
+        let format = "{{.State.Running}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}";
+        let seen = self
+            .sandbox
+            .docker(
+                args(&["container", "inspect", "--format", format, &name]),
+                QUICK,
+            )
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let mut parts = seen.stdout.split_whitespace();
+        if !seen.success || parts.next() != Some("true") {
+            return Ok(json!({"running": false, "memory": "now"}));
+        }
+        let mut number = || parts.next().and_then(|text| text.parse::<u64>().ok());
+        let (Some(current_memory), Some(current_cpus)) = (number(), number()) else {
+            return Err(failed("Docker's answer cannot be read".into()));
+        };
+
+        let mut mem_args: Vec<OsString> = Vec::new();
+        let mut lowering_mem = false;
+        match limits.memory_mb {
+            Some(mb) => {
+                let wanted = mb * 1024 * 1024;
+                if wanted != current_memory {
+                    lowering_mem = current_memory == 0 || wanted < current_memory;
+                    let size = format!("{mb}m");
+                    mem_args.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+            }
+            None => {
+                // Docker refuses `--memory 0` on a running container; raise to
+                // the host's full RAM now and omit `--memory` on the next start.
+                let wanted = host.memory_mb * 1024 * 1024;
+                if current_memory != 0 && current_memory < wanted {
+                    let size = format!("{}m", host.memory_mb);
+                    mem_args.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+            }
+        }
+
+        let mut cpu_args: Vec<OsString> = Vec::new();
+        match limits.cpus {
+            Some(cpus) => {
+                let wanted = u64::from(cpus) * 1_000_000_000;
+                if current_cpus != wanted {
+                    cpu_args.extend(args(&["--cpus", &cpus.to_string()]));
+                }
+            }
+            None => {
+                if current_cpus != 0 {
+                    cpu_args.extend(args(&["--cpus", "0"]));
+                }
+            }
+        }
+
+        let mut memory_mode = "now";
+        if !mem_args.is_empty() || !cpu_args.is_empty() {
+            let mut update = args(&["update"]);
+            update.extend(mem_args.iter().cloned());
+            update.extend(cpu_args.iter().cloned());
+            update.push(name.clone().into());
+            let output = self
+                .sandbox
+                .docker(update, QUICK)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            if !output.success {
+                if lowering_mem {
+                    memory_mode = "next-start";
+                    if !cpu_args.is_empty() {
+                        let mut cpu_only = args(&["update"]);
+                        cpu_only.extend(cpu_args);
+                        cpu_only.push(name.clone().into());
+                        let retry = self
+                            .sandbox
+                            .docker(cpu_only, QUICK)
+                            .await
+                            .map_err(|e| failed(e.to_string()))?;
+                        if !retry.success {
+                            return Err(failed(stderr_summary(&retry)));
+                        }
+                    }
+                } else {
+                    return Err(failed(stderr_summary(&output)));
+                }
+            }
+            tracing::info!(%app, release, limits = %limits.describe(), memory_mode, "changed a web app's limits");
+        }
+        Ok(json!({
+            "running": true,
+            "memory": memory_mode,
+        }))
+    }
+
     async fn end(&self, name: &str) {
         let grace = STOP_GRACE.to_string();
         let _ = self
@@ -1296,6 +1412,11 @@ impl WebApps {
                 }
                 Ok(json!({"lines": in_order(&output.stdout, &output.stderr, lines as usize)}))
             }
+            Request::Resize {
+                app,
+                release,
+                limits,
+            } => self.resize_release(&app, release, limits).await,
             Request::List => Ok(json!({"containers": self.list().await?})),
             Request::Terminal { .. } => Err(Refusal::new(
                 "invalid",

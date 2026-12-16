@@ -204,6 +204,13 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Change the memory and CPU limits of a running release container in
+    /// place (`docker update`): `{running, memory}`.
+    Resize {
+        app: String,
+        release: u32,
+        limits: Limits,
+    },
     /// `{containers: [Listed…]}`.
     List,
 }
