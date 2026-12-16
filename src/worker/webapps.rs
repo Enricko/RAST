@@ -164,6 +164,31 @@ fn folders(data_dir: &Path, app: &str, release: u32) -> Result<Folders, Refusal>
     Ok(Folders { uid, gid, ..found })
 }
 
+/// The release's build log, as a build or its tests write it.
+const BUILD_LOG: &str = "build.log";
+/// Where a build or its tests find it.
+const RELEASE_LOG: &str = "/release/build.log";
+
+/// Whether the release's build log is as RAST readies it before a build,
+/// its tests or its image: a file of the release's owner, not a link. It is
+/// all a build gets of the release's folder, which the worker (RAST's group)
+/// only reads.
+fn log_ready(folders: &Folders, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_file() && (meta.uid(), meta.gid()) == (folders.uid, folders.gid)
+}
+
+fn log_not_ready() -> Refusal {
+    unavailable("the release's build log is not ready; deploy again")
+}
+
+/// The release's build log, checked before a build or its tests start.
+fn build_log(folders: &Folders) -> Result<(), Refusal> {
+    match std::fs::symlink_metadata(folders.release.join(BUILD_LOG)) {
+        Ok(meta) if log_ready(folders, &meta) => Ok(()),
+        _ => Err(log_not_ready()),
+    }
+}
+
 /// The app's database socket folder: RAST's own, next to its releases.
 fn database_dir(
     data_dir: &Path,
@@ -448,7 +473,13 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     }
     if spec.build {
         mounts.push(mount(&folders.cache, Path::new("/cache"), false));
-        mounts.push(mount(&folders.release, Path::new("/release"), false));
+        // Of the release's folder only its log: RAST reads that folder and
+        // serves pages from it, so what a build runs has no say over it.
+        mounts.push(mount(
+            &folders.release.join(BUILD_LOG),
+            Path::new(RELEASE_LOG),
+            false,
+        ));
     } else {
         mounts.push(mount(&folders.data, Path::new(DATA_MOUNT), false));
         if let Some(dir) = spec.database {
@@ -636,21 +667,21 @@ impl WebApps {
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(Refusal::new("invalid", "the release has no Dockerfile")),
         }
-        // A new log, never a link someone left in its place; the release's
-        // owner writes the tests' output after Docker's.
-        let log_path = folders.release.join("build.log");
-        let _ = std::fs::remove_file(&log_path);
+        // The log RAST readied, written anew; never a link in its place. The
+        // release's owner writes the tests' output after Docker's.
+        let log_path = folders.release.join(BUILD_LOG);
         let log = {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .write(true)
-                .create_new(true)
-                .mode(0o664)
-                .custom_flags(libc::O_NOFOLLOW)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&log_path)
-                .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?
+                .map_err(|_| log_not_ready())?
         };
-        let _ = std::os::unix::fs::fchown(&log, Some(folders.uid), Some(folders.gid));
+        if !log.metadata().is_ok_and(|meta| log_ready(&folders, &meta)) {
+            return Err(log_not_ready());
+        }
         let out = log
             .try_clone()
             .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?;
@@ -788,6 +819,9 @@ impl WebApps {
         }
         check_env(env).map_err(|why| Refusal::new("invalid", why))?;
         let folders = folders(&self.data_dir, app, release)?;
+        if build {
+            build_log(&folders)?;
+        }
         let socket_dir = database
             .filter(|_| !build)
             .map(|place| database_dir(&self.data_dir, app, place, &folders))
@@ -1441,10 +1475,54 @@ mod tests {
         let build = run(true, false);
         assert!(!build.contains("--publish") && !build.contains("target=/data"));
         assert!(build.contains("--rm") && build.contains("exec >/release/build.log"));
+        // Of the release's folder only its log, which RAST reads and serves.
+        assert!(
+            build.contains("source=/d/webapps/x/releases/2/build.log,target=/release/build.log ")
+                && !build.contains("target=/release "),
+            "{build}"
+        );
         // Tests run like a build, after it in the same log, without the data.
         let tests = run(true, true);
         assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
         assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
+    }
+
+    #[test]
+    fn a_build_starts_only_with_the_log_rast_readied() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_dir(dir.path(), APP, 1);
+        std::fs::create_dir_all(release.join("app")).unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap();
+        let found = Folders {
+            app: release.join("app"),
+            release: release.clone(),
+            data: dir.path().join("data"),
+            cache: dir.path().join("cache"),
+            uid: me.uid(),
+            gid: me.gid(),
+        };
+        let log = release.join(BUILD_LOG);
+        // None yet: RAST readies it, the worker makes nothing there.
+        assert!(build_log(&found).is_err());
+        assert!(std::fs::symlink_metadata(&log).is_err());
+        // A link in its place is refused, and what it leads to is untouched.
+        let away = dir.path().join("away");
+        std::fs::write(&away, "not the log").unwrap();
+        std::os::unix::fs::symlink(&away, &log).unwrap();
+        assert!(build_log(&found).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(build_log(&found).is_err());
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, "").unwrap();
+        assert!(build_log(&found).is_ok());
+        // Someone else's file is no log of the release.
+        let other = Folders {
+            uid: me.uid() + 1,
+            ..found
+        };
+        assert!(build_log(&other).is_err());
+        assert_eq!(std::fs::read_to_string(&away).unwrap(), "not the log");
     }
 
     #[test]
@@ -1497,7 +1575,11 @@ mod tests {
         let named = run(built, "node server.js", false, false);
         assert!(named.ends_with("rast-web-x:2 /bin/sh -c node server.js"));
         let tests = run(built, "npm test", true, true);
-        assert!(tests.contains("target=/release") && !tests.contains("target=/app"));
+        assert!(tests.contains("target=/release/build.log") && !tests.contains("target=/app"));
+        assert!(
+            !tests.contains("target=/release "),
+            "the release's folder: {tests}"
+        );
         assert!(tests.contains("/bin/sh -c exec >>/release/build.log"));
         // A language's image keeps its PATH and gets no Composer.
         let ruby = run(Flavor::Language, "bundle install", true, false);

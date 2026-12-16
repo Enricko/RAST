@@ -9066,6 +9066,24 @@ async fn a_web_app_is_served_from_its_releases() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(page("/app/site/").await.1.contains("one"));
 
+    // A release's folder that something replaced with a link serves nothing.
+    let release = rast::studio::containers::release_dir(
+        &server.state.config.data_dir,
+        base.rsplit('/').next().unwrap(),
+        1,
+    );
+    let outside = server.state.config.data_dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("index.html"), "<p>outside</p>").unwrap();
+    std::fs::rename(release.join("app"), release.join("app.kept")).unwrap();
+    std::os::unix::fs::symlink(&outside, release.join("app")).unwrap();
+    let (status, served) = page("/app/site/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{served}");
+    assert!(!served.contains("outside"), "{served}");
+    std::fs::remove_file(release.join("app")).unwrap();
+    std::fs::rename(release.join("app.kept"), release.join("app")).unwrap();
+    assert!(page("/app/site/").await.1.contains("one"));
+
     let (status, _) = call("GET", format!("{base}/releases/1/log"), None).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call("GET", format!("{base}/releases/99/log"), None).await;
