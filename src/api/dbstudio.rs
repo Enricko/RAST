@@ -41,9 +41,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/dbstudio/stop", post(stop_mine))
 }
 
-/// Whether this version of the `rast-db` package runs for one account.
+/// Whether this version of the `rast-db` package runs for one account:
+/// [`DB_STUDIO_SINCE`] and later, previews of it included (a preview is
+/// installed by hand to try it before its release).
 pub fn runs_for_accounts(version: &str) -> bool {
-    Version::parse(version) >= Version::parse(DB_STUDIO_SINCE)
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    Version::parse(core) >= Version::parse(DB_STUDIO_SINCE)
 }
 
 async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
@@ -120,5 +123,8 @@ mod tests {
         assert!(runs_for_accounts("0.4.0"));
         assert!(runs_for_accounts("0.4.1"));
         assert!(runs_for_accounts("1.0.0"));
+        assert!(runs_for_accounts("0.4.0-preview.1"));
+        assert!(!runs_for_accounts("0.3.1-preview.1"));
+        assert!(!runs_for_accounts("not a version"));
     }
 }
