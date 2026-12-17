@@ -20,6 +20,30 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
+## [0.14.1] - 2026-12-17
+
+PostgreSQL joins App Center's Developer tools, built from postgresql.org's
+own source, and each new official release arrives as an update. The database
+schema stays at v51.
+
+### Added
+
+- **PostgreSQL in Developer tools.** App Center lists PostgreSQL with the
+  other runtimes, in a new **Databases** group: its versions (19, 18, 17, 16)
+  install side by side and their commands (`psql`, `pg_dump`, `pg_restore`,
+  `initdb`, `pg_ctl`, `postgres`, …) work in terminals like any runtime's. A
+  PostgreSQL the server already has from its package manager shows as the
+  *System* version and keeps its own commands for services and root scripts.
+  The official catalog builds PostgreSQL from postgresql.org's source, checks
+  it against the SHA-256 postgresql.org publishes, and offers a newer official
+  release as an update.
+- **Runtimes their own repository releases.** The catalog tool (`rast
+  catalog`) takes a runtime from a repository's `<id>-v<version>` releases,
+  as it takes app packages: `packages.<id>.runtime` in `catalog.config.json`
+  holds the manifests' runtime section (`{version}` and `{major}` filled in
+  per version), `requires` what its artifacts need, and each version joins
+  the channel whose id it starts with.
+
 ## [0.14.0] - 2026-12-15
 
 Notepad arrives for text files, like Windows Notepad, and takes the place of
