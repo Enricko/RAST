@@ -74,6 +74,7 @@ test("developer tools are grouped into languages and build tools", () => {
   assert.equal(toolCategory(pkg("flutter")), "languages");
   assert.equal(toolCategory(pkg("composer")), "build");
   assert.equal(toolCategory(pkg("gradle")), "build");
+  assert.equal(toolCategory(pkg("postgresql")), "databases");
   assert.equal(toolCategory(pkg("something-new")), "other");
 });
 
@@ -169,6 +170,5 @@ test("server components get their own marks", () => {
   assert.equal(componentIcon("ufw"), "shield");
   assert.equal(componentIcon("intel-microcode"), "cpu");
   assert.equal(componentIcon("libreoffice"), "file");
-  assert.equal(componentIcon("postgresql"), "database");
   assert.equal(componentIcon("other"), "box");
 });

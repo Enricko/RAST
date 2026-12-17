@@ -69,9 +69,25 @@ this file by `scripts/changelog-section.sh`.
   `.env` files, and what the app uses on disk. It can make the Cloudflare
   record of a domain the app has already, and read a release's small files
   alone to tell what a project is. See `docs/APP-PACKAGES.md`.
+- **PostgreSQL in Developer tools.** App Center lists PostgreSQL with the
+  other runtimes, in a new **Databases** group: its versions install side by
+  side and their commands (`psql`, `pg_dump`, `pg_restore`, `initdb`,
+  `pg_ctl`, `postgres`, …) work in terminals like any runtime's. A PostgreSQL
+  the server already has from its package manager shows as the *System*
+  version, and a newer official release is offered as an update. The
+  official catalog builds PostgreSQL from postgresql.org's source.
+- **Runtimes their own repository releases.** The catalog tool (`rast
+  catalog`) takes a runtime from a repository's `<id>-v<version>` releases,
+  as it takes app packages: `packages.<id>.runtime` in `catalog.config.json`
+  holds the manifests' runtime section (`{version}` and `{major}` filled in
+  per version), `requires` what its artifacts need, and each version joins
+  the channel whose id it starts with.
 
 ### Changed
 
+- **PostgreSQL leaves App Center's Server page.** It is a developer tool now
+  (see Added). A PostgreSQL installed from the Server page stays installed
+  and keeps running; App Center shows it as the System version.
 - **Deploying an app each time its folder changes moves to RAST Pro.** In
   RAST a web app is deployed when someone presses **Deploy**; its settings
   page says RAST Pro can also deploy it when the folder changes. An app that
