@@ -119,6 +119,27 @@ this file by `scripts/changelog-section.sh`.
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.
 
+## [0.14.2] - 2026-12-17
+
+RAST DB Studio works for every account given the app: each one gets
+databases of its own, kept apart from the server's. The database schema stays
+at v51.
+
+### Added
+
+- **My databases in RAST DB Studio.** RAST runs RAST DB Studio (package
+  `rast-db` 0.4.0 and later) for one account at a time, in its own container
+  with the account's home folder, as it runs MySQL and phpMyAdmin for an
+  account: `POST /api/dbstudio/start` and `/stop`, `GET /api/dbstudio/status`,
+  and the account's own server below `/api/dbstudio/mine/`. Its connections,
+  SQLite files and backups stay in the account's home folder, its MySQL from
+  App Center is connected by itself, and only the account reaches it. An
+  administrator gives the app in a group's (or one account's) application
+  rules, and the window closes for an account the app is taken from. Accounts
+  other than administrators' reach no network from it; This server's
+  databases (`/api/db`) stay with administrators. See
+  [docs/MYSQL.md](docs/MYSQL.md#rast-db-studio-for-each-account).
+
 ## [0.14.1] - 2026-12-17
 
 PostgreSQL joins App Center's Developer tools, built from postgresql.org's
