@@ -59,6 +59,9 @@ pub struct AppState {
     pub mysql: Arc<crate::codeserver::Workspaces>,
     /// phpMyAdmin for them (the phpmyadmin package), run the same way.
     pub phpmyadmin: Arc<crate::codeserver::Workspaces>,
+    /// RAST DB Studio for each account's own databases
+    /// ([`crate::codeserver::DB_STUDIO`]).
+    pub dbstudio: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -162,6 +165,10 @@ impl AppState {
             ),
             phpmyadmin: crate::codeserver::Workspaces::new(
                 &crate::codeserver::PHPMYADMIN,
+                &config_worker_socket,
+            ),
+            dbstudio: crate::codeserver::Workspaces::new(
+                &crate::codeserver::DB_STUDIO,
                 &config_worker_socket,
             ),
         };
