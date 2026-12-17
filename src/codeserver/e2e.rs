@@ -62,6 +62,7 @@ async fn echo(request: Request) -> impl IntoResponse {
         "uri": parts.uri.to_string(),
         "cookie": header("cookie"),
         "authorization": header("authorization"),
+        "csrf": header("x-csrf-token"),
         "body": String::from_utf8_lossy(&body),
     });
     (
@@ -1063,7 +1064,7 @@ async fn db_studio_is_the_account_s_own_below_its_own_prefix() {
     let rows = "/api/dbstudio/mine/echo?table=customers";
 
     let (status, _, _) = rig.send("GET", rows, Some(&boss), &[], "").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::CONFLICT);
     rig.install_package(DB_STUDIO.app_id, DB_STUDIO.package_id);
     rig.stand_in(&DB_STUDIO, boss_id);
     rig.stand_in(&DB_STUDIO, alice_id);
@@ -1094,6 +1095,11 @@ async fn db_studio_is_the_account_s_own_below_its_own_prefix() {
             allowed,
             "{extra:?}: {status} {body}"
         );
+        if allowed {
+            // The session's token stays with RAST.
+            let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(seen["csrf"], "");
+        }
     }
     let (status, _, _) = rig
         .send(

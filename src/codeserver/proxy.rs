@@ -179,6 +179,9 @@ pub async fn serve_db_studio(
             "Open RAST DB Studio from the RAST desktop.",
         );
     }
+    if let Err(refused) = crate::api::dbstudio::open_to(&state, &user).await {
+        return refused.into_response();
+    }
     let dbstudio = state.dbstudio.clone();
     serve_from(state, dbstudio, user, request).await
 }
@@ -292,6 +295,8 @@ fn to_code(from: &HeaderMap) -> HeaderMap {
         let lower = name.as_str();
         if HOP_BY_HOP.contains(&lower)
             || lower == "authorization"
+            // RAST's own: the program has no use for the session's token.
+            || lower == "x-csrf-token"
             || lower == "forwarded"
             || lower.starts_with("x-forwarded-")
             || lower.starts_with("x-rast-")
