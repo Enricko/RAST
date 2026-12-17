@@ -142,6 +142,14 @@ pub const PROBES: &[Probe] = &[
         args: &["--version"],
         extra: &["/opt/maven/bin"],
     },
+    // apt's `psql` is postgresql-common's wrapper: it runs the newest client
+    // the server has (`psql (PostgreSQL) 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)`).
+    Probe {
+        id: "postgresql",
+        command: "psql",
+        args: &["--version"],
+        extra: &[],
+    },
 ];
 
 /// The command a terminal uses for this package (`python3` for Python).
@@ -401,7 +409,7 @@ fn install_root(real: &Path) -> PathBuf {
 /// `Python 3.14.4`, `PHP 8.5.4 (cli)`, `PHP 8.3.6-1ubuntu1 (cli)`,
 /// `rustc 1.99.1 (…)`, `openjdk 25 2026-09-16`, `Composer version 2.9.5 …`,
 /// `Ubuntu clang version 20.1.2`, `info: kotlinc-jvm 2.4.21 (JRE …)`,
-/// `Gradle 9.9.1` or `Apache Maven 3.10.1 (…)`.
+/// `Gradle 9.9.1`, `Apache Maven 3.10.1 (…)` or `psql (PostgreSQL) 18.7 (…)`.
 pub fn parse_version(id: &str, output: &str) -> Option<String> {
     // A first feature release of Java has no dots: `openjdk 25 2026-09-16`.
     if id == "java" {
@@ -654,6 +662,12 @@ mod tests {
                 "openjdk 25.0.5.0.3 2026-10-24\nOpenJDK Runtime Environment",
                 Some("25.0.5.0"),
             ),
+            (
+                "postgresql",
+                "psql (PostgreSQL) 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)\n",
+                Some("18.7"),
+            ),
+            ("postgresql", "psql (PostgreSQL) 19.1\n", Some("19.1")),
             ("go", "go: unknown command", None),
             ("python", "", None),
         ];

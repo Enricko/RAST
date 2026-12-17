@@ -496,6 +496,17 @@ struct PackageConfig {
     /// taken from the first. RAST AI: default [`RAST_REPO`].
     #[serde(default)]
     release_repos: Vec<String>,
+    /// A runtime its own repository builds and releases (`<id>-v<version>`
+    /// in `releaseRepos`, like an app package): its manifests' `runtime`
+    /// section, where `{version}` and `{major}` stand for the version and
+    /// its first number. Each version belongs to the channel whose id it
+    /// starts with (`18` takes 18.1, 18.2, …).
+    #[serde(default)]
+    runtime: Option<Value>,
+    /// What the artifacts of a released runtime need (`glibc`, `notes`),
+    /// as the manifests' `requires`.
+    #[serde(default)]
+    requires: Option<Value>,
     channels: Vec<Value>,
 }
 
@@ -2142,6 +2153,77 @@ fn discover_app(
     app_plan_from_releases(cfg, id, package, &releases, held)
 }
 
+/// A runtime its own repository builds and releases (see
+/// [`PackageConfig::runtime`]): `<id>-v<version>` releases, as for an app
+/// package, sorted into the channels the configuration names.
+fn discover_released_runtime(
+    cfg: &Config,
+    id: &str,
+    package: &PackageConfig,
+    held: &BTreeSet<String>,
+    token: Option<&str>,
+) -> Result<Vec<PlanItem>, String> {
+    if package.app.is_some() {
+        return Err(format!(
+            "catalog.config.json packages.{id} has both an app and a runtime section"
+        ));
+    }
+    if channel_ids(package).is_empty() {
+        return Err(format!(
+            "catalog.config.json packages.{id}.channels names no channel"
+        ));
+    }
+    let template = package.runtime.as_ref().ok_or("no runtime section")?;
+    released_spec(template, "0.0")
+        .map_err(|error| format!("catalog.config.json packages.{id}.runtime: {error}"))?;
+    let mut releases = Vec::new();
+    for repo in app_repos(id, package)? {
+        releases.extend(github_stable_releases(&repo, token)?);
+    }
+    app_plan_from_releases(cfg, id, package, &releases, held)
+}
+
+/// The configured channel a released runtime's version belongs to: the
+/// longest channel id that is the version or starts it (`18` for 18.1).
+fn released_channel(package: &PackageConfig, version: &str) -> Option<String> {
+    channel_ids(package)
+        .into_iter()
+        .filter(|channel| {
+            version == channel
+                || version
+                    .strip_prefix(channel.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .max_by_key(String::len)
+}
+
+/// A released runtime's `runtime` section for one version: the template
+/// with `{version}` and `{major}` filled in, checked as a manifest would be.
+fn released_spec(template: &Value, version: &str) -> Result<manifest::RuntimeSpec, String> {
+    let major = version.split(['.', '+', '-']).next().unwrap_or(version);
+    let text = template
+        .to_string()
+        .replace("{version}", version)
+        .replace("{major}", major);
+    let spec: manifest::RuntimeSpec =
+        serde_json::from_str(&text).map_err(|error| format!("not a runtime section: {error}"))?;
+    if spec.executables.is_empty() {
+        return Err("it names no executables".into());
+    }
+    if spec.checks.is_empty() {
+        return Err("it has no version checks".into());
+    }
+    for check in &spec.checks {
+        if !spec.executables.iter().any(|e| e.name == check.executable) {
+            return Err(format!(
+                "a check uses unknown executable {:?}",
+                check.executable
+            ));
+        }
+    }
+    Ok(spec)
+}
+
 /// The repositories an app package's releases come from (RAST AI's
 /// default: RAST's own).
 fn app_repos(id: &str, package: &PackageConfig) -> Result<Vec<String>, String> {
@@ -2201,7 +2283,18 @@ fn app_plan_from_releases(
         }
     }
     sort_items_desc(&mut found);
-    found.truncate(package.keep_patches.max(1) as usize);
+    let keep = package.keep_patches.max(1) as usize;
+    if package.runtime.is_some() {
+        // A released runtime keeps that many of each channel.
+        let mut kept: BTreeMap<String, usize> = BTreeMap::new();
+        found.retain(|item| {
+            let count = kept.entry(item.channel.clone()).or_default();
+            *count += 1;
+            *count <= keep
+        });
+    } else {
+        found.truncate(keep);
+    }
     Ok(found)
 }
 
@@ -2222,6 +2315,16 @@ fn app_plan_from_release(
         Some(parsed) if !parsed.is_prerelease() => {}
         _ => return Ok(None),
     }
+    // The verifier checks what the source names: the app section's files,
+    // or a released runtime's executables and version checks.
+    let (channel, source) = match &package.runtime {
+        Some(runtime) => match released_channel(package, version) {
+            Some(channel) => (channel, json!({ "released": runtime })),
+            // A line the catalog does not offer (any more).
+            None => return Ok(None),
+        },
+        None => ("stable".to_string(), json!({ "app": package.app })),
+    };
     let assets = release
         .get("assets")
         .and_then(Value::as_array)
@@ -2274,7 +2377,7 @@ fn app_plan_from_release(
     Ok(Some(PlanItem {
         package: id.to_string(),
         version: version.to_string(),
-        channel: "stable".into(),
+        channel,
         kind: "upstream".into(),
         revision: 1,
         release_date: release
@@ -2282,8 +2385,7 @@ fn app_plan_from_release(
             .and_then(Value::as_str)
             .map(|stamp| truncate_chars(stamp, 10)),
         sums_url: Some(sums_url),
-        // The verifier checks the files the app section names.
-        source: Some(json!({ "app": package.app })),
+        source: Some(source),
         targets,
         attestations: package.github_attestations,
         ..PlanItem::default()
@@ -3797,6 +3899,9 @@ fn cmd_discover(
             "cmake" => discover_cmake(&cfg, package, &held, token.as_deref())?,
             "gradle" => discover_gradle(&cfg, package, &held)?,
             "maven" => discover_maven(&cfg, package, &held)?,
+            released if package.runtime.is_some() => {
+                discover_released_runtime(&cfg, released, package, &held, token.as_deref())?
+            }
             app if package.app.is_some() => {
                 discover_app(&cfg, app, package, &held, token.as_deref())?
             }
@@ -4701,7 +4806,7 @@ fn verify_item(
             expected_sha256[0] = Some(expected);
             verification = "SHA-256 from the Adoptium API equals the GitHub release asset digest and the published .sha256.txt; downloaded and re-hashed in CI; java/javac/jar/jshell version checks run on the native runner".into();
         }
-        name if matches!(name, "bun" | "deno") || app_item(item) => {
+        name if matches!(name, "bun" | "deno") || app_item(item) || released_item(item) => {
             let url = info.sums_url.as_deref().ok_or_else(|| {
                 format!(
                     "{} {} has no checksums URL in the plan",
@@ -4729,6 +4834,8 @@ fn verify_item(
                 "Built by RAST's ai-agent workflow; SHA-256 from the release SHA256SUMS, equal to the GitHub asset digest; build-provenance attestation verified with gh attestation verify; window files and the server's --version checked on the native runner".into()
             } else if app_item(item) {
                 "Built by its repository's release workflow; SHA-256 from the release SHA256SUMS, equal to the GitHub asset digest; build-provenance attestation verified with gh attestation verify; window files checked on the native runner".into()
+            } else if released_item(item) {
+                "Built from the official source by its repository's release workflow; SHA-256 from the release SHA256SUMS, equal to the GitHub asset digest; build-provenance attestation verified with gh attestation verify; version checks run on the native runner".into()
             } else {
                 "SHA-256 from the release SHASUMS256.txt, equal to the GitHub asset digest; downloaded and re-hashed in CI".into()
             };
@@ -4944,7 +5051,7 @@ fn verify_item(
             match item.package.as_str() {
                 "python" => verify_attestation(&archive_path, PBS_REPO)?,
                 "clang" if item.attestations => verify_attestation(&archive_path, CLANG_REPO)?,
-                _ if app_item(item) && item.attestations => {
+                _ if (app_item(item) || released_item(item)) && item.attestations => {
                     let repo =
                         info.source
                             .as_deref()
@@ -5122,7 +5229,14 @@ fn verify_item(
             optional.insert((*name).to_string());
         }
     }
-    let spec = runtime_spec(&item.package, &item.version, &bundled, &optional)?;
+    let spec = match item
+        .source
+        .as_ref()
+        .and_then(|source| source.get("released"))
+    {
+        Some(template) => released_spec(template, &item.version)?,
+        None => runtime_spec(&item.package, &item.version, &bundled, &optional)?,
+    };
     if let Some(phar) = phar_path_for(&item.package) {
         // Executables of a phar package are wrappers around the verified phar.
         install::write_phar_wrappers(&root, &spec.executables, phar)?;
@@ -5826,7 +5940,9 @@ fn base_manifest(cfg: &Config, item: &PlanItem) -> Result<Value, String> {
             .unwrap_or(&cfg.min_rast_version)),
     );
     if let Some(channel) = channel_of(&item.package, &item.version)
-        .or_else(|| package.app.is_some().then(|| item.channel.clone()))
+        .or_else(|| {
+            (package.app.is_some() || package.runtime.is_some()).then(|| item.channel.clone())
+        })
         .filter(|value| !value.is_empty())
     {
         manifest.insert("channel".into(), json!(channel));
@@ -5891,11 +6007,16 @@ fn build_manifest(
         .as_object()
         .cloned()
         .ok_or("the generated manifest is not a JSON object")?;
-    let app = package_config(cfg, &item.package)?.app.clone();
+    let config = package_config(cfg, &item.package)?;
+    let app = config.app.clone();
+    let released = config.runtime.clone();
     if let Some(app) = &app {
         manifest.insert("app".into(), app.clone());
     } else {
-        let mut spec = runtime_spec(&item.package, &item.version, &bundled, &optional)?;
+        let mut spec = match &released {
+            Some(template) => released_spec(template, &item.version)?,
+            None => runtime_spec(&item.package, &item.version, &bundled, &optional)?,
+        };
         let extensions: BTreeSet<String> = ok
             .iter()
             .flat_map(|result| result.extensions.iter().cloned())
@@ -5986,8 +6107,13 @@ fn build_manifest(
                 )
             })?;
             let mut provenance = Map::new();
-            // An app package is built by RAST's own workflow.
-            let kind = if app.is_some() { "built" } else { "upstream" };
+            // An app package or a released runtime is built by RAST's own
+            // workflow.
+            let kind = if app.is_some() || released.is_some() {
+                "built"
+            } else {
+                "upstream"
+            };
             provenance.insert("kind".into(), json!(kind));
             provenance.insert("source".into(), json!(source));
             provenance.insert("verification".into(), json!(verification));
@@ -5995,6 +6121,7 @@ fn build_manifest(
                 provenance.insert("buildUrl".into(), json!(run_url));
             }
             let requires = match item.package.as_str() {
+                _ if released.is_some() => config.requires.clone().unwrap_or_else(|| json!({})),
                 "python" => json!({
                     "glibc": "2.17",
                     "notes": format!(
@@ -6378,6 +6505,15 @@ fn app_item(item: &PlanItem) -> bool {
         .as_ref()
         .and_then(|source| source.get("app"))
         .is_some_and(|app| !app.is_null())
+}
+
+/// The plan item is a version of a runtime its own repository releases (its
+/// source holds the runtime section the verifier checks).
+fn released_item(item: &PlanItem) -> bool {
+    item.source
+        .as_ref()
+        .and_then(|source| source.get("released"))
+        .is_some_and(|runtime| !runtime.is_null())
 }
 
 fn channel_for_item(item: &PlanItem) -> String {
@@ -9469,6 +9605,105 @@ hash = "41920025e43c858e777177468698a88fc270bcceb6ba61059aac1dfee4da1d37"
             entries.iter().find(|(id, _)| id == "bun").unwrap().1["type"],
             "runtime"
         );
+    }
+
+    #[test]
+    fn a_released_runtime_comes_from_its_own_releases_by_channel() {
+        let mut cfg = ai_agent_config();
+        let package: PackageConfig = serde_json::from_value(json!({
+            "name": "PostgreSQL", "description": "SQL database", "homepage": "https://www.postgresql.org",
+            "license": "PostgreSQL", "keepPatches": 1, "githubAttestations": true,
+            "minRastVersion": "0.14.1",
+            "releaseRepos": ["Enricko/rast-packages"],
+            "runtime": {
+                "executables": [
+                    {"name": "psql", "path": "bin/psql"},
+                    {"name": "postgres", "path": "bin/postgres"}
+                ],
+                "checks": [
+                    {"executable": "psql", "args": ["--version"], "expect": "psql (PostgreSQL) {version}"},
+                    {"executable": "postgres", "args": ["--version"], "expect": "(PostgreSQL) {major}."}
+                ]
+            },
+            "requires": {"glibc": "2.39", "notes": "Built from the official source."},
+            "channels": [
+                {"id": "18", "label": "PostgreSQL 18", "status": "latest"},
+                {"id": "17", "label": "PostgreSQL 17", "status": "supported"}
+            ]
+        }))
+        .unwrap();
+        cfg.packages
+            .entries
+            .push(("postgresql".into(), package.clone()));
+        let release = |version: &str| {
+            let text = ai_agent_release(&format!("postgresql-v{version}"), version)
+                .to_string()
+                .replace("ai-agent-", "postgresql-");
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let releases = [
+            release("18.2"),
+            release("18.1"),
+            release("17.8"),
+            // A line the configuration does not offer.
+            release("16.12"),
+            ai_agent_release("ai-agent-v1.7.0", "1.7.0"),
+        ];
+        let items =
+            app_plan_from_releases(&cfg, "postgresql", &package, &releases, &BTreeSet::new())
+                .unwrap();
+        let found: Vec<(&str, &str)> = items
+            .iter()
+            .map(|item| (item.version.as_str(), item.channel.as_str()))
+            .collect();
+        // keepPatches 1 of each channel.
+        assert_eq!(found, [("18.2", "18"), ("17.8", "17")]);
+        let item = &items[0];
+        assert!(released_item(item) && !app_item(item));
+        assert!(item.attestations);
+        assert_eq!(
+            item.targets["linux-x86_64"].file.as_deref(),
+            Some("postgresql-18.2-linux-x86_64.tar.gz")
+        );
+        let (manifest, _) = build_manifest(&cfg, item, &outcomes_for(item), None).unwrap();
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest["type"], "runtime");
+        assert_eq!(manifest["channel"], "18");
+        assert_eq!(manifest["minRastVersion"], "0.14.1");
+        assert!(manifest.get("app").is_none());
+        assert_eq!(manifest["runtime"]["executables"][0]["path"], "bin/psql");
+        assert_eq!(
+            manifest["runtime"]["checks"][0]["expect"],
+            "psql (PostgreSQL) 18.2"
+        );
+        assert_eq!(
+            manifest["runtime"]["checks"][1]["expect"],
+            "(PostgreSQL) 18."
+        );
+        assert_eq!(manifest["artifacts"][0]["provenance"]["kind"], "built");
+        assert_eq!(manifest["artifacts"][0]["requires"]["glibc"], "2.39");
+        let parsed = manifest::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        manifest::validate(&parsed).unwrap();
+        let entries = package_entries(&cfg).unwrap();
+        let entry = &entries.iter().find(|(id, _)| id == "postgresql").unwrap().1;
+        assert_eq!(entry["type"], "runtime");
+
+        // A runtime section that names no checks is refused up front.
+        assert!(released_spec(
+            &json!({"executables": [{"name": "psql", "path": "bin/psql"}], "checks": []}),
+            "18.1"
+        )
+        .unwrap_err()
+        .contains("no version checks"));
+        assert!(released_spec(
+            &json!({"executables": [{"name": "psql", "path": "bin/psql"}],
+                    "checks": [{"executable": "pg_dump", "args": [], "expect": "x"}]}),
+            "18.1"
+        )
+        .unwrap_err()
+        .contains("unknown executable"));
+        assert_eq!(released_channel(&package, "17.8").as_deref(), Some("17"));
+        assert_eq!(released_channel(&package, "180.1"), None);
     }
 
     #[test]

@@ -845,7 +845,7 @@ class PackageCenterApp {
     content.appendChild(
       this.pageHead(
         "Developer tools",
-        "Languages, SDKs and build tools from the verified catalog. Versions install side by side; terminals run the default one.",
+        "Languages, SDKs, build tools and databases from the verified catalog. Versions install side by side; terminals run the default one.",
       ),
     );
     const groups = TOOL_CATEGORIES.map((c) => ({ ...c, items: s.tools.filter((p) => toolCategory(p) === c.id) })).filter((g) => g.items.length > 0);
