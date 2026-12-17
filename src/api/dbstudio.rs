@@ -65,8 +65,12 @@ async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json
     })))
 }
 
-async fn start_mine(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
-    let Some(version) = installed_version(&state, &DB_STUDIO) else {
+/// Whether `user` may have a RAST DB Studio of its own now: the installed
+/// version runs for accounts and its window is among the account's apps (a
+/// version for administrators only is theirs). Asked at start and again for
+/// every request to it, so a rollback or a changed window closes it at once.
+pub async fn open_to(state: &AppState, user: &AuthUser) -> AppResult<()> {
+    let Some(version) = installed_version(state, &DB_STUDIO) else {
         return Err(AppError::conflict(not_installed(&DB_STUDIO)));
     };
     if !runs_for_accounts(&version) {
@@ -74,15 +78,19 @@ async fn start_mine(State(state): State<AppState>, user: AuthUser) -> AppResult<
             "this RAST DB Studio opens this server's databases only; update it in App Center",
         ));
     }
-    // As its window: a version for administrators only is theirs.
     let Some(app) = state.apps.get(DB_STUDIO.app_id) else {
         return Err(AppError::conflict(not_installed(&DB_STUDIO)));
     };
-    if !crate::apphost::proxy::may_open(&state, &user, &app).await? {
+    if !crate::apphost::proxy::may_open(state, user, &app).await? {
         return Err(AppError::Forbidden(
             "RAST DB Studio is not among this account's apps; ask an administrator",
         ));
     }
+    Ok(())
+}
+
+async fn start_mine(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    open_to(&state, &user).await?;
     match start(&state, &state.dbstudio, &user, "dbstudio.start").await? {
         Ok(version) => Ok(Json(json!({
             "state": "running",
