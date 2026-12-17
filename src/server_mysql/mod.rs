@@ -287,7 +287,10 @@ pub async fn provision_postgres_db_studio(who: &Who, password: &str) -> Result<(
     let script = r#"set -e
 command -v psql >/dev/null 2>&1 || exit 66
 [ -n "${RAST_PG_PASS:-}" ] || exit 64
-runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres <<SQL
+# The distribution's socket folder: an official psql on PATH looks in /tmp.
+socket_dir=
+[ -d /var/run/postgresql ] && socket_dir="-h /var/run/postgresql"
+runuser -u postgres -- psql $socket_dir -v ON_ERROR_STOP=1 -d postgres <<SQL
 SELECT set_config('rast.pass', '${RAST_PG_PASS}', false);
 DO \$\$
 BEGIN

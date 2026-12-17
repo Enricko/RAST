@@ -56,11 +56,10 @@ pub fn owner_of(name: &str) -> Option<&'static str> {
         "cmake" | "ctest" | "cpack" => Some("cmake"),
         "gradle" => Some("gradle"),
         "mvn" => Some("maven"),
-        "psql" | "pg_dump" | "pg_dumpall" | "pg_restore" | "pg_isready" | "createdb" | "dropdb"
-        | "createuser" | "dropuser" | "initdb" | "pg_ctl" | "postgres" | "pg_basebackup"
-        | "pg_upgrade" | "pgbench" | "vacuumdb" | "reindexdb" | "clusterdb" | "pg_config" => {
-            Some("postgresql")
-        }
+        // PostgreSQL's commands are left out on purpose: the official build
+        // looks for a local server's socket in /tmp, Debian's and Ubuntu's in
+        // /var/run/postgresql, so services and root scripts that run `psql`
+        // for the server's own PostgreSQL keep the distribution's commands.
         _ => None,
     }
 }
@@ -388,8 +387,7 @@ mod tests {
         assert_eq!(owner_of("python3.123"), None);
         assert_eq!(owner_of("pip3.9"), Some("python"));
         assert_eq!(owner_of("sudo"), None);
-        assert_eq!(owner_of("pg_dump"), Some("postgresql"));
-        assert_eq!(owner_of("psql"), Some("postgresql"));
+        assert_eq!(owner_of("psql"), None);
     }
 
     #[test]
