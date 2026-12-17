@@ -262,6 +262,64 @@ pub async fn retire(who: &Who, account: &str) -> Result<(), String> {
     run(who, &retire_statements(account)?, "").await.map(|_| ())
 }
 
+/// Provision a dedicated loopback administrator account (`rast_db_studio@127.0.0.1`)
+/// for RAST DB Studio with a freshly generated password.
+pub async fn provision_db_studio(who: &Who, password: &str) -> Result<(), String> {
+    const ACCOUNT: &str = "rast_db_studio";
+    if !plain_password(password) {
+        return Err("invalid generated password".into());
+    }
+    let statements = vec![
+        format!("CREATE USER IF NOT EXISTS '{ACCOUNT}'@'127.0.0.1' IDENTIFIED BY '{password}'"),
+        format!("ALTER USER '{ACCOUNT}'@'127.0.0.1' IDENTIFIED BY '{password}' ACCOUNT UNLOCK"),
+        format!("GRANT ALL PRIVILEGES ON *.* TO '{ACCOUNT}'@'127.0.0.1' WITH GRANT OPTION"),
+        "FLUSH PRIVILEGES".to_string(),
+    ];
+    run(who, &statements, password).await.map(|_| ())
+}
+
+/// Provision a dedicated loopback superuser role (`rast_db_studio`) on this server's
+/// PostgreSQL instance with a freshly generated password.
+pub async fn provision_postgres_db_studio(who: &Who, password: &str) -> Result<(), String> {
+    if !plain_password(password) {
+        return Err("invalid generated password".into());
+    }
+    let script = r#"set -e
+command -v psql >/dev/null 2>&1 || exit 66
+[ -n "${RAST_PG_PASS:-}" ] || exit 64
+runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres <<SQL
+SELECT set_config('rast.pass', '${RAST_PG_PASS}', false);
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rast_db_studio') THEN
+    EXECUTE format('CREATE ROLE rast_db_studio WITH LOGIN SUPERUSER PASSWORD %L', current_setting('rast.pass'));
+  ELSE
+    EXECUTE format('ALTER ROLE rast_db_studio WITH LOGIN SUPERUSER PASSWORD %L', current_setting('rast.pass'));
+  END IF;
+END \$\$;
+SQL
+"#;
+    let env = BTreeMap::from([("RAST_PG_PASS".to_string(), password.to_string())]);
+    let ran = TerminalClient::default()
+        .run_with(who.id, &who.name, script, TIMEOUT_SECS, None, &env)
+        .await
+        .map_err(|error| match error {
+            TerminalError::Off => "RAST sets up local PostgreSQL access through its root helper: turn Terminal on first".to_string(),
+            other => format!("RAST's root helper could not be asked: {other}"),
+        })?;
+    if ran.timed_out {
+        return Err("PostgreSQL took too long to answer; try again".into());
+    }
+    match ran.exit_code {
+        Some(0) => Ok(()),
+        Some(NO_CLIENT) => Err("psql is not installed on this server".into()),
+        _ => Err(format!(
+            "the server's PostgreSQL refused: {}",
+            refusal(&ran.stderr, password)
+        )),
+    }
+}
+
 /// The databases it has, without MySQL's own.
 pub async fn databases(who: &Who) -> Result<Vec<String>, String> {
     let list = ["SELECT schema_name FROM information_schema.schemata ORDER BY 1".to_string()];

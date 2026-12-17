@@ -179,6 +179,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/events", post(events))
         .route("/v1/notifications", post(notifications_push))
         .route("/v1/audit", post(audit_entry))
+        .route("/v1/db/local", post(db_local_provision))
         .route("/v1/files/list", post(files_list))
         .route("/v1/files/read", post(files_read))
         .route("/v1/files/search", post(files_search))
@@ -626,6 +627,104 @@ async fn audit_entry(
     }
     audit::record_with_events(&state.db, &state.events, log).await;
     Ok(Json(json!({ "recorded": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbLocalBody {
+    user_id: i64,
+}
+
+/// Provision dedicated loopback credentials for this server's local MySQL and
+/// PostgreSQL services so RAST DB Studio (`app_id == "db"`, `package_id == "rast-db"`)
+/// opens ready to browse and create databases immediately without manual setup.
+async fn db_local_provision(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Json(body): Json<DbLocalBody>,
+) -> AppResult<Json<Value>> {
+    if app.app_id != "db" || app.package_id != "rast-db" {
+        return Err(AppError::Forbidden(
+            "only RAST DB Studio may request local server database connections",
+        ));
+    }
+    let actor = crate::users::find_by_id(&state.db, body.user_id)
+        .await?
+        .filter(|u| u.active && u.role == Role::Admin)
+        .ok_or(AppError::Forbidden(
+            "an active administrator is required for local server databases",
+        ))?;
+    let who = crate::server_mysql::Who::of(&state, actor.id).await;
+
+    let mut servers: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+
+    // 1. Local MySQL / MariaDB (127.0.0.1:3306)
+    let mysql_up = crate::server_mysql::socket().is_some()
+        || tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::TcpStream::connect(("127.0.0.1", 3306)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+    if mysql_up {
+        let password = crate::server_mysql::new_password();
+        match crate::server_mysql::provision_db_studio(&who, &password).await {
+            Ok(()) => {
+                servers.push(json!({
+                    "id": "local-mysql",
+                    "name": "This Server's MySQL",
+                    "engine": "mysql",
+                    "host": "127.0.0.1",
+                    "port": 3306,
+                    "username": "rast_db_studio",
+                    "password": password,
+                    "database": "",
+                }));
+            }
+            Err(err) => {
+                errors.push(json!({ "engine": "mysql", "error": err }));
+            }
+        }
+    }
+
+    // 2. Local PostgreSQL (127.0.0.1:5432)
+    let pg_up = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        tokio::net::TcpStream::connect(("127.0.0.1", 5432)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+    if pg_up {
+        let password = crate::server_mysql::new_password();
+        match crate::server_mysql::provision_postgres_db_studio(&who, &password).await {
+            Ok(()) => {
+                servers.push(json!({
+                    "id": "local-postgres",
+                    "name": "This Server's PostgreSQL",
+                    "engine": "postgres",
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "username": "rast_db_studio",
+                    "password": password,
+                    "database": "postgres",
+                }));
+            }
+            Err(err) => {
+                errors.push(json!({ "engine": "postgres", "error": err }));
+            }
+        }
+    }
+
+    let mut log = AuditLog::new("db.local_provision").detail(format!(
+        "Provisioned {} local server database connection(s) for RAST DB Studio",
+        servers.len()
+    ));
+    log.user_id = Some(actor.id);
+    log.username = actor.username.clone();
+    audit::record_with_events(&state.db, &state.events, log).await;
+
+    Ok(Json(json!({ "servers": servers, "errors": errors })))
 }
 
 #[derive(Deserialize)]
