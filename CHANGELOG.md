@@ -140,6 +140,12 @@ at v51.
   databases (`/api/db`) stay with administrators. See
   [docs/MYSQL.md](docs/MYSQL.md#rast-db-studio-for-each-account).
 
+### Fixed
+
+- An app from App Center given to someone who is signed in shows in their
+  Start menu at once, and one taken away goes at once; before, it waited for
+  the page to be loaded again.
+
 ## [0.14.1] - 2026-12-17
 
 PostgreSQL joins App Center's Developer tools, built from postgresql.org's
