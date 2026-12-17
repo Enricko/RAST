@@ -11,6 +11,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Windows & macOS desktop shortcuts, Window Switcher HUD, and Task View.**
+  Switch open windows with `Shift+Tab`, `Alt+Tab`, `Alt+\``, or `Alt+Q`, open
+  Task View / Mission Control with `Ctrl+Alt+Tab` or `Ctrl+↑`, toggle Show
+  Desktop with `Alt+D`, snap windows to halves or quarters (`Alt+Shift+Arrow`,
+  `Ctrl+Alt+Arrow`, `Ctrl+Alt+U/I/J/K/Enter`), and launch taskbar apps with
+  `Alt+1–9`, bridged cleanly across same-origin app iframes.
+
 - **Tabs from app packages on each web app's page.** An app package may add
   up to two tabs to every web app's page in Web Apps, after Settings, with
   `app.window.webAppTabs` in its manifest; its window module fills them

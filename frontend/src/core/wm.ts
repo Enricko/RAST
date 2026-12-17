@@ -469,6 +469,38 @@ export class WindowManager {
     return this.records.get(this.focusedId)?.appId ?? null;
   }
 
+  focusedWindowId(): string | null {
+    return this.focusedId;
+  }
+
+  /** Restore a minimized window (if needed) and bring it to front. */
+  activate(id: string): void {
+    const record = this.records.get(id);
+    if (!record) return;
+    if (record.minimized) this.restore(id);
+    this.focus(id);
+  }
+
+  /** Restore a maximized or snapped window back to floating; returns true if it changed state. */
+  restoreFloating(id: string): boolean {
+    const record = this.records.get(id);
+    if (!record || this.isMobile) return false;
+    if (record.maximized) {
+      this.toggleMaximize(id);
+      return true;
+    }
+    if (record.snap) {
+      const prev = record.prevRect;
+      this.unsnap(record);
+      if (prev) this.setRect(record, prev);
+      record.prevRect = null;
+      record.resizeCallbacks.forEach((cb) => cb());
+      this.emitChange();
+      return true;
+    }
+    return false;
+  }
+
   focus(id: string): void {
     const record = this.records.get(id);
     if (!record) return;
