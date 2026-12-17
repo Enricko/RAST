@@ -169,5 +169,6 @@ test("server components get their own marks", () => {
   assert.equal(componentIcon("ufw"), "shield");
   assert.equal(componentIcon("intel-microcode"), "cpu");
   assert.equal(componentIcon("libreoffice"), "file");
+  assert.equal(componentIcon("postgresql"), "database");
   assert.equal(componentIcon("other"), "box");
 });

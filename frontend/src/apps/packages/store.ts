@@ -230,5 +230,6 @@ export function componentIcon(id: string): string {
   if (id === "fail2ban") return "shieldAlert";
   if (id.endsWith("microcode")) return "cpu";
   if (id === "libreoffice") return "file";
+  if (id === "postgresql") return "database";
   return "box";
 }
