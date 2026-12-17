@@ -1,8 +1,8 @@
 // Resource Monitor -> Uptime & Alerts page:
-// Shows the main RAST server's live uptime, boot time, and built-in system
-// alert rules (`/api/alerts`), and integrates live server shutdown/recovery
-// watch, Dead Man's Switch heartbeat, endpoint monitors, incident timeline,
-// and alert channels when an uptime service is active at `/api/pro/uptime`.
+// Strictly for the MAIN RAST SERVER itself — live OS uptime, boot time,
+// built-in RAST system alert rules (`/api/alerts`), and (when active)
+// main server shutdown/recovery watch, Dead Man's Switch heartbeat,
+// main RAST server health probe, server incident history, and alert channels.
 
 import { apiErrorMessage } from "../../core/api";
 import type { AppContext } from "../../core/app";
@@ -46,6 +46,7 @@ interface UptimeMonitor {
   id: string;
   name: string;
   kind: "http" | "tcp";
+  scope?: "app" | "server";
   target: string;
   paused: boolean;
   status: string;
@@ -67,6 +68,7 @@ interface UptimeChannel {
 
 interface UptimeIncident {
   id: string;
+  sourceKind?: string;
   severity: string;
   title: string;
   detail: string;
@@ -109,7 +111,6 @@ interface UptimeOverview {
   monitors: UptimeMonitor[];
   channels: UptimeChannel[];
   incidents: UptimeIncident[];
-  imported?: number;
 }
 
 const CHANNEL_LABELS: Record<string, string> = {
@@ -137,6 +138,17 @@ function fmtRelative(unixSec: number | null | undefined): string {
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
   return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function isServerMonitor(m: UptimeMonitor): boolean {
+  if (m.scope === "server") return true;
+  const mainHealth = `${window.location.origin}/healthz`.toLowerCase();
+  const target = m.target.trim().replace(/\/+$/, "").toLowerCase();
+  return target === mainHealth;
+}
+
+function isServerIncident(inc: UptimeIncident): boolean {
+  return inc.sourceKind === "server";
 }
 
 function renderBars(history: readonly UptimeHistoryPoint[]): HTMLElement {
@@ -246,8 +258,12 @@ export class UptimeMonitorView {
     const comps = this.snapshot?.components ?? this.fallbackComponents ?? [];
     const activeAlerts = this.alerts?.active ?? [];
     const up = this.uptime;
+    const serverMonitors = up ? up.monitors.filter(isServerMonitor) : [];
+    const serverIncidents = up ? up.incidents.filter(isServerIncident) : [];
+    const openServerIncidents = serverIncidents.filter((i) => i.resolvedAt == null).length;
+    const mainProbe = serverMonitors[0] ?? null;
 
-    // 4 top summary tiles
+    // 4 top summary tiles (strictly Main RAST Server)
     const mainTile = h(
       "div",
       { class: "mon-upt-tile" },
@@ -279,7 +295,7 @@ export class UptimeMonitorView {
           { class: "mon-upt-tile-sub" },
           this.alerts
             ? this.alerts.settings.enabled
-              ? "Threshold monitoring on"
+              ? "Threshold rules active"
               : "Threshold rules paused"
             : "Host health active",
         ),
@@ -287,28 +303,43 @@ export class UptimeMonitorView {
     );
 
     const okComps = comps.filter((c) => c.status === "ok").length;
-    const monitorsTile = up
+    const probeTile = up
       ? h(
           "div",
           { class: "mon-upt-tile" },
           h(
             "span",
-            { class: `mon-upt-tile-icon ${up.summary.down > 0 ? "is-crit" : "is-ok"}`, ariaHidden: true },
-            iconSvg("network", 20),
+            {
+              class: `mon-upt-tile-icon ${mainProbe?.status === "down" ? "is-crit" : mainProbe?.status === "up" ? "is-ok" : ""}`,
+              ariaHidden: true,
+            },
+            iconSvg("activity", 20),
           ),
           h(
             "div",
             { class: "mon-upt-tile-text" },
-            h("div", { class: "mon-upt-tile-label" }, "Monitors"),
-            h("div", { class: "mon-upt-tile-val" }, `${up.summary.up} / ${up.summary.totalMonitors} up`),
+            h("div", { class: "mon-upt-tile-label" }, "RAST Health Probe"),
+            h(
+              "div",
+              { class: "mon-upt-tile-val" },
+              mainProbe
+                ? mainProbe.status === "up"
+                  ? "Healthy"
+                  : mainProbe.status === "down"
+                    ? "Down"
+                    : mainProbe.status === "paused"
+                      ? "Paused"
+                      : "Checking…"
+                : "Not added",
+            ),
             h(
               "div",
               { class: "mon-upt-tile-sub" },
-              up.summary.down > 0
-                ? `${up.summary.down} down right now`
-                : up.summary.avgLatencyMs != null
-                  ? `Avg latency ${up.summary.avgLatencyMs} ms`
-                  : "All endpoints healthy",
+              mainProbe
+                ? [mainProbe.uptimePct != null ? `${mainProbe.uptimePct}%` : null, mainProbe.lastLatencyMs != null ? `${mainProbe.lastLatencyMs} ms` : null]
+                    .filter(Boolean)
+                    .join(" · ") || mainProbe.target
+                : "Enable /healthz check below",
             ),
           ),
         )
@@ -335,18 +366,18 @@ export class UptimeMonitorView {
           { class: "mon-upt-tile" },
           h(
             "span",
-            { class: `mon-upt-tile-icon ${up.summary.openIncidents > 0 ? "is-crit" : ""}`, ariaHidden: true },
+            { class: `mon-upt-tile-icon ${openServerIncidents > 0 ? "is-crit" : ""}`, ariaHidden: true },
             iconSvg("check", 20),
           ),
           h(
             "div",
             { class: "mon-upt-tile-text" },
-            h("div", { class: "mon-upt-tile-label" }, "Incidents & Channels"),
-            h("div", { class: "mon-upt-tile-val" }, `${up.summary.openIncidents} open`),
+            h("div", { class: "mon-upt-tile-label" }, "Server Incidents"),
+            h("div", { class: "mon-upt-tile-val" }, `${openServerIncidents} open`),
             h(
               "div",
               { class: "mon-upt-tile-sub" },
-              `${up.summary.enabledChannels} alert ${up.summary.enabledChannels === 1 ? "channel" : "channels"} active`,
+              `${serverIncidents.length} total · ${up.summary.enabledChannels} alert ${up.summary.enabledChannels === 1 ? "channel" : "channels"}`,
             ),
           ),
         )
@@ -367,13 +398,13 @@ export class UptimeMonitorView {
           ),
         );
 
-    const tiles = h("div", { class: "mon-upt-tiles" }, mainTile, sysAlertsTile, monitorsTile, channelsTile);
+    const tiles = h("div", { class: "mon-upt-tiles" }, mainTile, sysAlertsTile, probeTile, channelsTile);
 
     const sections: HTMLElement[] = [tiles];
     if (up) {
       sections.push(this.renderServerWatchCard(up));
-      sections.push(this.renderMonitorsCard(up));
-      sections.push(h("div", { class: "mon-upt-grid-2" }, this.renderIncidentsCard(up), this.renderChannelsCard(up)));
+      sections.push(this.renderServerProbeCard(serverMonitors));
+      sections.push(h("div", { class: "mon-upt-grid-2" }, this.renderServerIncidentsCard(serverIncidents), this.renderChannelsCard(up)));
     }
     if (this.alerts) {
       sections.push(this.renderSystemAlertsCard(this.alerts));
@@ -411,7 +442,7 @@ export class UptimeMonitorView {
     });
 
     const hbStatus = !cfg.heartbeatUrl
-      ? "Not configured (optional — alerts on power loss or internet cut)"
+      ? "Not configured (optional — alerts on sudden power loss or internet cut)"
       : server.lastHeartbeatError
         ? `Error: ${server.lastHeartbeatError}`
         : server.lastHeartbeatOkAt
@@ -509,9 +540,9 @@ export class UptimeMonitorView {
     );
   }
 
-  private renderMonitorsCard(up: UptimeOverview): HTMLElement {
+  private renderServerProbeCard(serverMonitors: UptimeMonitor[]): HTMLElement {
     const mainHealthUrl = `${window.location.origin}/healthz`;
-    const hasMainMonitor = up.monitors.some(
+    const hasMainMonitor = serverMonitors.some(
       (m) => m.target.trim().replace(/\/+$/, "").toLowerCase() === mainHealthUrl.toLowerCase(),
     );
 
@@ -524,46 +555,45 @@ export class UptimeMonitorView {
           this.uptime = await this.ctx.api.post<UptimeOverview>(`${PRO_UPTIME_API}/monitors`, {
             name: `Main RAST Server (${window.location.host})`,
             kind: "http",
+            scope: "server",
             target: mainHealthUrl,
             intervalSecs: 60,
             retries: 2,
           });
-          this.ctx.toast.success("Main RAST Server added to uptime monitors.");
+          this.ctx.toast.success("Main RAST Server health probe enabled.");
           this.render();
         }),
       );
     }
 
-    const importBtn = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "Import Main RAST & Deploy apps");
-    importBtn.addEventListener("click", () =>
-      void this.runAction(importBtn, async () => {
-        const res = await this.ctx.api.post<UptimeOverview>(`${PRO_UPTIME_API}/monitors/import-apps`, {
-          mainUrl: mainHealthUrl,
-          mainName: `Main RAST Server (${window.location.host})`,
-        });
-        this.uptime = res;
-        const count = res.imported ?? 0;
-        this.ctx.toast.success(
-          count ? `Imported ${count} monitor${count === 1 ? "" : "s"}.` : "Main RAST Server and all live apps are already monitored.",
-        );
-        this.render();
-      }),
-    );
-
-    const openDeployBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Manage in RAST Deploy");
-    openDeployBtn.addEventListener("click", () => this.ctx.openApp("deploy", { page: "uptime" }));
-
-    const list = up.monitors.length
+    const list = serverMonitors.length
       ? h(
           "div",
           { class: "mon-upt-list" },
-          ...up.monitors.map((m) => {
+          ...serverMonitors.map((m) => {
             const tone = m.status === "up" ? "is-up" : m.status === "down" ? "is-down" : m.status === "degraded" ? "is-warn" : "is-paused";
             const label = m.status === "up" ? "Up" : m.status === "down" ? "Down" : m.status === "paused" ? "Paused" : m.status === "degraded" ? "Retrying" : "Checking…";
             const checkBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Check now");
             checkBtn.addEventListener("click", () =>
               void this.runAction(checkBtn, async () => {
                 this.uptime = await this.ctx.api.post<UptimeOverview>(`${PRO_UPTIME_API}/monitors/${encodeURIComponent(m.id)}/check`, {});
+                this.render();
+              }),
+            );
+            const pauseBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, m.paused ? "Resume" : "Pause");
+            pauseBtn.addEventListener("click", () =>
+              void this.runAction(pauseBtn, async () => {
+                this.uptime = await this.ctx.api.patch<UptimeOverview>(`${PRO_UPTIME_API}/monitors/${encodeURIComponent(m.id)}`, {
+                  paused: !m.paused,
+                });
+                this.render();
+              }),
+            );
+            const delBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Remove");
+            delBtn.addEventListener("click", () =>
+              void this.runAction(delBtn, async () => {
+                this.uptime = await this.ctx.api.request<UptimeOverview>("DELETE", `${PRO_UPTIME_API}/monitors/${encodeURIComponent(m.id)}`);
+                this.ctx.toast.success(`Removed "${m.name}".`);
                 this.render();
               }),
             );
@@ -586,6 +616,8 @@ export class UptimeMonitorView {
                   m.uptimePct != null ? h("span", { class: "mon-upt-pill" }, `${m.uptimePct}%`) : null,
                   m.lastLatencyMs != null ? h("span", { class: "mon-upt-pill" }, `${m.lastLatencyMs} ms`) : null,
                   checkBtn,
+                  pauseBtn,
+                  delBtn,
                 ),
               ),
               renderBars(m.history),
@@ -596,7 +628,7 @@ export class UptimeMonitorView {
       : h(
           "div",
           { class: "mon-empty small muted" },
-          'No endpoint monitors yet. Click "+ Monitor Main RAST Server" or "Import Main RAST & Deploy apps" above.',
+          `Enable an HTTP health probe for ${mainHealthUrl} to track public reachability and response latency of RAST itself.`,
         );
 
     return h(
@@ -605,28 +637,28 @@ export class UptimeMonitorView {
       h(
         "div",
         { class: "mon-card-head" },
-        h("h3", {}, `Endpoint Monitors (${up.monitors.length})`),
-        h("div", { class: "mon-upt-actions" }, addMainBtn, importBtn, openDeployBtn),
+        h("h3", {}, "Main RAST Server Health Probe"),
+        h("div", { class: "mon-upt-actions" }, addMainBtn),
       ),
       h("div", { class: "mon-card-body" }, list),
     );
   }
 
-  private renderIncidentsCard(up: UptimeOverview): HTMLElement {
-    const clearBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", disabled: up.incidents.length === 0 }, "Clear");
+  private renderServerIncidentsCard(serverIncidents: UptimeIncident[]): HTMLElement {
+    const clearBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button", disabled: serverIncidents.length === 0 }, "Clear");
     clearBtn.addEventListener("click", () =>
       void this.runAction(clearBtn, async () => {
-        this.uptime = await this.ctx.api.request<UptimeOverview>("DELETE", `${PRO_UPTIME_API}/incidents`);
-        this.ctx.toast.success("Incident history cleared.");
+        this.uptime = await this.ctx.api.request<UptimeOverview>("DELETE", `${PRO_UPTIME_API}/incidents?scope=server`);
+        this.ctx.toast.success("Server incident history cleared.");
         this.render();
       }),
     );
 
-    const body = up.incidents.length
+    const body = serverIncidents.length
       ? h(
           "div",
           { class: "mon-upt-list" },
-          ...up.incidents.slice(0, 12).map((inc) => {
+          ...serverIncidents.slice(0, 15).map((inc) => {
             const tone = inc.severity === "error" ? "is-down" : inc.severity === "warning" ? "is-warn" : "is-up";
             return h(
               "div",
@@ -646,12 +678,12 @@ export class UptimeMonitorView {
             );
           }),
         )
-      : h("div", { class: "mon-empty small muted" }, "No incidents recorded yet.");
+      : h("div", { class: "mon-empty small muted" }, "No server incidents recorded yet.");
 
     return h(
       "section",
       { class: "mon-card" },
-      h("div", { class: "mon-card-head" }, h("h3", {}, `Recent Incidents (${up.incidents.length})`), clearBtn),
+      h("div", { class: "mon-card-head" }, h("h3", {}, `Server Incidents (${serverIncidents.length})`), clearBtn),
       h("div", { class: "mon-card-body" }, body),
     );
   }
@@ -688,6 +720,14 @@ export class UptimeMonitorView {
                 this.render();
               }),
             );
+            const delBtn = h("button", { class: "btn btn-ghost btn-sm", type: "button" }, "Remove");
+            delBtn.addEventListener("click", () =>
+              void this.runAction(delBtn, async () => {
+                this.uptime = await this.ctx.api.request<UptimeOverview>("DELETE", `${PRO_UPTIME_API}/channels/${encodeURIComponent(ch.id)}`);
+                this.ctx.toast.success(`Removed channel "${ch.name}".`);
+                this.render();
+              }),
+            );
             const detail =
               ch.kind === "telegram"
                 ? `Telegram · Chat ${ch.chatId}`
@@ -703,7 +743,7 @@ export class UptimeMonitorView {
                 h("span", { class: `mon-upt-dot ${ch.enabled ? "is-up" : "is-paused"} is-top` }),
                 h("div", { class: "mon-upt-row-text" }, h("strong", {}, ch.name), h("span", { class: "small muted" }, detail)),
               ),
-              h("div", { class: "mon-upt-actions" }, testBtn, toggleBtn),
+              h("div", { class: "mon-upt-actions" }, testBtn, toggleBtn, delBtn),
             );
           }),
         )
