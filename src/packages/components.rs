@@ -178,31 +178,6 @@ const COMPONENTS: &[Component] = &[Component {
     core: ("amd64-microcode", "amd64-microcode"),
     applies: amd_cpu,
     security_part: Some("policy"),
-}, Component {
-    id: "postgresql",
-    name: "PostgreSQL",
-    summary: "Relational SQL database server for apps and services",
-    about: "Installs the server's own PostgreSQL database server and client tools (psql, pg_dump, pg_restore) from the operating system's signed package sources, listening locally on port 5432. Browse tables and run SQL with RAST DB Studio.",
-    used_by: "RAST DB Studio, web apps, and server services",
-    parts: &[
-        Part {
-            id: "postgresql",
-            label: "PostgreSQL server: relational SQL database engine",
-            package: "postgresql",
-            headless: None,
-            marker: "/var/lib/dpkg/info/postgresql.list",
-        },
-        Part {
-            id: "postgresql-client",
-            label: "PostgreSQL client: psql, pg_dump and pg_restore tools",
-            package: "postgresql-client",
-            headless: None,
-            marker: "/usr/bin/psql",
-        },
-    ],
-    core: ("postgresql", "postgresql"),
-    applies: always,
-    security_part: None,
 }];
 
 /// The job installing component `id` right now.
