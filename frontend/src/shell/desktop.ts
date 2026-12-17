@@ -2066,6 +2066,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       accessRefreshTimer = window.setTimeout(() => {
         accessRefreshTimer = undefined;
         void refreshAccess();
+        // Package apps given or taken away show or go at once.
+        void refreshPackageApps();
       }, 250);
     }),
   );
@@ -2080,6 +2082,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       accessRefreshTimer = window.setTimeout(() => {
         accessRefreshTimer = undefined;
         void refreshAccess();
+        // A new role opens or closes administrators' package apps.
+        void refreshPackageApps();
       }, 250);
     }),
   );
