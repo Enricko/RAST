@@ -1,9 +1,10 @@
 //! The programs RAST runs for one account in a container of its own, next to
 //! its Terminal sandbox: VS Code ([`CODE`]), an Android phone ([`PHONE`]), a
-//! MySQL server ([`MYSQL`]) and phpMyAdmin ([`PHPMYADMIN`]). All come from
-//! App Center, work on the account's home folder, listen on a Unix socket
-//! only and are served by RAST to the signed-in account. What differs is
-//! written down here; everything else is shared.
+//! MySQL server ([`MYSQL`]), phpMyAdmin ([`PHPMYADMIN`]) and RAST DB Studio
+//! ([`DB_STUDIO`]). All come from App Center, work on the account's home
+//! folder, listen on a Unix socket only and are served by RAST to the
+//! signed-in account. What differs is written down here; everything else is
+//! shared.
 
 use std::{
     path::{Path, PathBuf},
@@ -226,6 +227,47 @@ pub static PHPMYADMIN: Program = Program {
     ready: READY,
 };
 
+/// RAST DB Studio (the `rast-db` package) for the account's own databases:
+/// its MySQL server, its SQLite files and, for administrators, servers
+/// elsewhere. It runs as the account and keeps its connections in the home
+/// folder ([`DB_STUDIO_DIR`]), so what one person saves stays theirs, and
+/// RAST serves it at `/api/dbstudio/mine/` while its window is open. The
+/// server's own databases are the package's app server, for administrators
+/// (`/api/db`).
+pub static DB_STUDIO: Program = Program {
+    name: "RAST DB Studio",
+    id: "dbstudio",
+    app_id: "db",
+    package_id: "rast-db",
+    program: "bin/rast-db",
+    package_mount: "/opt/rast-db",
+    socket_mount: "/run/rast-db",
+    socket_name: "http.sock",
+    url_prefix: "/api/dbstudio/mine",
+    limits: Limits::NONE,
+    adjustable: true,
+    pids: None,
+    tmp_mb: None,
+    max_running: MAX_RUNNING,
+    stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
+    kvm: false,
+    shares: false,
+    server_mysql: false,
+    launch: Launch::Serve,
+    keep_prefix: false,
+    // A backup it writes is finished or removed.
+    stop_grace: Some(5),
+    ready: READY,
+};
+
+/// The first version of the `rast-db` package that runs for one account
+/// ([`DB_STUDIO`]); an older one is the app server only.
+pub const DB_STUDIO_SINCE: &str = "0.4.0";
+
+/// RAST DB Studio keeps the account's connections, history and backups here,
+/// below the home folder.
+pub const DB_STUDIO_DIR: &str = ".local/share/rast-db";
+
 /// The account's MySQL server keeps its files here, below the home folder:
 /// `data/`, its log, and the password of its `root`
 /// ([`MYSQL_CLIENT_FILE`]).
@@ -325,6 +367,7 @@ mod tests {
             (&PHONE, "android"),
             (&MYSQL, "mysql"),
             (&PHPMYADMIN, "phpmyadmin"),
+            (&DB_STUDIO, "dbstudio"),
         ] {
             assert_eq!(program.container(7), format!("rast-{id}-7"));
             assert_eq!(program.label_user(), format!("rast.{id}.user"));
@@ -361,7 +404,7 @@ mod tests {
         assert!(matches!(PHPMYADMIN.stop, StopWhen::WindowClosed(_)));
         assert!(PHPMYADMIN.keep_prefix && !MYSQL.keep_prefix && !CODE.keep_prefix);
         assert!(MYSQL.stop_grace.is_some() && CODE.stop_grace.is_none());
-        for program in [&CODE, &PHONE, &MYSQL, &PHPMYADMIN] {
+        for program in [&CODE, &PHONE, &MYSQL, &PHPMYADMIN, &DB_STUDIO] {
             assert!(
                 program.ready < super::super::START_TIMEOUT,
                 "{}",
@@ -377,5 +420,20 @@ mod tests {
             assert!(!crate::access::app_default_allowed(app));
             assert!(!crate::access::app_admin_only(app));
         }
+    }
+
+    #[test]
+    fn db_studio_runs_for_one_account_while_its_window_is_open() {
+        assert_eq!(
+            DB_STUDIO.args("/home/alice"),
+            ["serve", "/run/rast-db/http.sock"]
+        );
+        assert!(matches!(DB_STUDIO.stop, StopWhen::WindowClosed(_)));
+        assert!(!DB_STUDIO.keep_prefix && !DB_STUDIO.server_mysql && !DB_STUDIO.kvm);
+        assert!(DB_STUDIO.adjustable);
+        // The window is the package's app: one grant opens both of its parts.
+        assert_eq!(DB_STUDIO.app_id, "db");
+        assert_eq!(DB_STUDIO.package_id, "rast-db");
+        assert!(!crate::access::app_admin_only(DB_STUDIO.app_id));
     }
 }

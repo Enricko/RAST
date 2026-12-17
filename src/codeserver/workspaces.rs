@@ -375,7 +375,13 @@ async fn start_switched_on(state: &AppState, workspaces: &Workspaces, listed: &[
 /// app), or when the package is gone; and start what accounts have switched
 /// on ([`StopWhen::Manual`]).
 pub fn spawn_reapers(state: &AppState) {
-    for workspaces in [&state.code, &state.phones, &state.mysql, &state.phpmyadmin] {
+    for workspaces in [
+        &state.code,
+        &state.phones,
+        &state.mysql,
+        &state.phpmyadmin,
+        &state.dbstudio,
+    ] {
         spawn_reaper(state.clone(), workspaces.clone());
     }
 }
@@ -515,7 +521,13 @@ pub(super) async fn lost_a_share(state: &AppState, workspace: &Listed) -> Option
 /// Best effort: nothing to do without Docker.
 pub async fn stop_for(state: &AppState, owner: i64) {
     state.doors.close(state, owner).await;
-    for workspaces in [&state.code, &state.phones, &state.mysql, &state.phpmyadmin] {
+    for workspaces in [
+        &state.code,
+        &state.phones,
+        &state.mysql,
+        &state.phpmyadmin,
+        &state.dbstudio,
+    ] {
         match workspaces.stop(owner).await {
             Ok(()) => {}
             Err(refused) if refused.code == "off" => {}

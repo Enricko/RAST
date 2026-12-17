@@ -98,6 +98,7 @@ pub const HOST_API_SEGMENTS: &[&str] = &[
     "notifications",
     "appfiles",
     "appweb",
+    "dbstudio",
 ];
 /// Ids that collide with API path segments (`/api/packages/<id>`).
 pub const RESERVED_IDS: &[&str] = &["check", "consumers", "github", "host", "catalog", "bin"];

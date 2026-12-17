@@ -195,7 +195,20 @@ The rest of this page is about the two apps.
 - Changing root's password in phpMyAdmin makes `client.cnf` wrong: the
   person puts the new one there too.
 
-## API
+## RAST DB Studio for each account
+
+**RAST DB Studio** (package `rast-db` 0.4.0 and later, app id `db`) runs the
+same way for each account given the app: `bin/rast-db serve <socket>` in a
+container with the person's home folder (program `dbstudio` in
+`src/codeserver/program.rs`), stopped when its window closes. Its part of the
+window is **My databases**: connections kept in `~/.local/share/rast-db`,
+the account's MySQL connected by itself over its socket, SQLite files and
+saved backups in the home folder, and `mysqldump` and `pg_dump` from App
+Center's runtimes. Administrators also have **This server**, the package's
+app server (`/api/db`), for the server's own databases. Everyone else gets
+the app when an administrator allows **RAST DB Studio** in a group's (or one
+account's) application rules, and reaches no network from it.
+
 
 | Method | Path | What |
 | --- | --- | --- |
@@ -206,3 +219,7 @@ The rest of this page is about the two apps.
 | POST | `/api/phpmyadmin/start` `{server?}` | `account` (the default): switch MySQL on, start both; `server`: start phpMyAdmin with a way to the server's MySQL → `{state:"running", version, server, url:"/phpmyadmin/index.php?server=1"}` (`2` for the server's), or `{state:"preparing", message}`; 409 without that MySQL, 403 without access to it. Audited as `phpmyadmin.start`, and `phpmyadmin.server` for the server's |
 | POST | `/api/phpmyadmin/stop` | stop the caller's phpMyAdmin → `{}` |
 | any | `/phpmyadmin/…` | the caller's phpMyAdmin |
+| GET | `/api/dbstudio/status` | `{installed, version, mine, running, mysql:{installed, allowed, on}}`: `mine` when the installed RAST DB Studio runs for accounts |
+| POST | `/api/dbstudio/start` | start the caller's RAST DB Studio → `{state:"running", version, url:"/api/dbstudio/mine"}`, or `{state:"preparing", message}`; 409 before `rast-db` 0.4.0. Audited as `dbstudio.start` |
+| POST | `/api/dbstudio/stop` | stop it → `{}` |
+| any | `/api/dbstudio/mine/…` | the caller's RAST DB Studio (its own API, below the prefix); changes need the CSRF token |

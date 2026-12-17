@@ -23,7 +23,8 @@
 //! ([`super::PHPMYADMIN`]), passed through the same way; phpMyAdmin keeps the
 //! prefix (its links and cookies name `/phpmyadmin/`). To an administrator's,
 //! opened on the server's own MySQL, RAST adds the way in
-//! ([`crate::server_mysql::phpmyadmin`]).
+//! ([`crate::server_mysql::phpmyadmin`]). `/api/dbstudio/mine/…` is the
+//! account's RAST DB Studio ([`super::DB_STUDIO`]), with the prefix removed.
 
 use std::{os::unix::fs::MetadataExt, sync::Arc};
 
@@ -160,6 +161,26 @@ pub async fn serve_phpmyadmin(
     }
     let phpmyadmin = state.phpmyadmin.clone();
     serve_from(state, phpmyadmin, user, request).await
+}
+
+/// `/api/dbstudio/mine/{*rest}`, any method: the account's RAST DB Studio.
+/// It is signed in to the account's databases, so other pages open none of
+/// it, not even to read; changes carry RAST's CSRF token, as any of RAST's
+/// own requests (it is not a [`is_program_path`]).
+pub async fn serve_db_studio(
+    State(state): State<AppState>,
+    user: AuthUser,
+    request: Request,
+) -> Response {
+    if asked_from_elsewhere(request.headers()) {
+        return page(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request rejected",
+            "Open RAST DB Studio from the RAST desktop.",
+        );
+    }
+    let dbstudio = state.dbstudio.clone();
+    serve_from(state, dbstudio, user, request).await
 }
 
 /// `/code/{*rest}`, any method, WebSockets included.
