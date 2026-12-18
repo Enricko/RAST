@@ -38,9 +38,11 @@ use super::{
 };
 use crate::{
     codeserver::{
-        decode_shares, encode_shares, limits::Host, program::ADB_SOCKET, still_allowed,
-        valid_share_name, valid_version, Limits, Program, Request, ShareMount, SHARED_MOUNT,
-        WORKSPACE_FILE, WORKSPACE_MOUNT,
+        decode_shares, encode_shares,
+        limits::Host,
+        program::{Launch, ADB_SOCKET},
+        still_allowed, valid_share_name, valid_version, Limits, Program, Request, ShareMount,
+        SHARED_MOUNT, WORKSPACE_FILE, WORKSPACE_MOUNT,
     },
     config::Config,
     sandbox::valid_name,
@@ -666,6 +668,31 @@ fn still_starting(state: &str) -> bool {
         .is_ok_and(|since| (chrono::Utc::now() - since.to_utc()).num_minutes() < STARTING_MINUTES)
 }
 
+/// What VS Code's container runs before code-server, with App Center's
+/// command folder and then code-server's command line as arguments: each
+/// SDK that runs from a per-user mirror (Flutter) makes its mirror and links
+/// its command in `~/.cache/rast-sdk/bin`, first on PATH
+/// ([`crate::packages::install::SDK_BIN`]). The Dart and Flutter extensions
+/// then find the SDK in the mirror, where it can write, rather than in the
+/// shared read-only folder (they follow the command's links, and put that
+/// SDK's `bin` first in every terminal). The links are made again at each
+/// start, so they follow App Center's default versions.
+const SDK_PREPARE: &str = r#"packages=$1
+shift
+links=${XDG_CACHE_HOME:-$HOME/.cache}/rast-sdk/bin
+rm -rf -- "$links"
+for command in "$packages"/*; do
+    case $(readlink -- "$command") in
+    */.rast-mirror/*)
+        grep -q RAST_SDK_PREPARE -- "$command" 2>/dev/null || continue
+        RAST_SDK_PREPARE=1 timeout 20 "$command" >/dev/null ||
+            echo "RAST: ${command##*/} runs without its mirror in $links" >&2
+        ;;
+    esac
+done
+exec "$@"
+"#;
+
 /// `docker run …` for a workspace: the Terminal sandbox's confinement, the
 /// package read-only, code-server on a socket with its own sign-in off (RAST
 /// signs the account in, see `crate::codeserver::proxy`).
@@ -807,6 +834,8 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
     // profile script does not set PATH for them: App Center's runtimes come
     // first, the programs the person installed for themselves last.
     let mut path = OsString::from("PATH=");
+    // The SDKs' mirrors, made as code-server starts ([`SDK_PREPARE`]).
+    let mut prepare_sdks = None;
     if let Some((bin, runtimes)) = spec.runtimes {
         mounts.push(mount(bin, bin, true));
         mounts.push(mount(runtimes, runtimes, true));
@@ -815,6 +844,11 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         run.push("-e".into());
         run.push(env);
         if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
+            if program.launch == Launch::CodeServer {
+                path.push(home_target.join(crate::packages::install::SDK_BIN));
+                path.push(":");
+                prepare_sdks = Some(bin);
+            }
             path.push(bin);
             path.push(":");
         }
@@ -830,6 +864,10 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         run.push(value);
     }
     run.push(spec.image.into());
+    if let Some(bin) = prepare_sdks {
+        run.extend(args(&["/bin/sh", "-c", SDK_PREPARE, "rast-sdk"]));
+        run.push(bin.into());
+    }
     run.push(
         Path::new(program.package_mount)
             .join(program.program)
@@ -1088,9 +1126,21 @@ mod tests {
             chosen,
         );
         assert!(run.contains(
-            &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
+            &"PATH=/home/alice/.cache/rast-sdk/bin:/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
                 .to_string()
         ));
+        // The SDKs' mirrors are made before code-server starts.
+        let image = run.iter().position(|a| a == "rast-shell:123").unwrap();
+        assert_eq!(run[image + 1..image + 3], ["/bin/sh", "-c"]);
+        assert_eq!(run[image + 3], SDK_PREPARE);
+        assert_eq!(
+            run[image + 4..image + 7],
+            [
+                "rast-sdk",
+                "/data/packages/bin",
+                "/opt/code-server/code-server/bin/code-server"
+            ]
+        );
     }
 
     /// With a script in place of `docker`.

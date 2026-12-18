@@ -115,6 +115,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Flutter in VS Code runs without a line in `~/.bashrc`.** The Dart and
+  Flutter extensions followed the `flutter` command to App Center's shared,
+  read-only folder and put its `bin` first in every terminal, so `flutter
+  run` stopped at "Read-only file system". VS Code now prepares each
+  person's own copy of the SDK as it starts and finds Flutter there first,
+  in its terminals and in the extensions. Flutter installed before this
+  version gets the new launcher when RAST starts.
 - **A web app's build log keeps its beginning.** A build started the log over,
   so it no longer said which repository and commit the files came from. The
   build's output now follows it, under a line of its own.
