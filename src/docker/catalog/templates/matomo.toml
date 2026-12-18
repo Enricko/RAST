@@ -1,0 +1,67 @@
+id = "matomo"
+name = "Matomo"
+category = "Analytics"
+summary = "Full-featured, self-hosted web analytics platform you own completely."
+description = "Matomo gives you detailed visitor reports, goals, ecommerce tracking and tag management while keeping all analytics data on your server. This installs Matomo with its own MariaDB database."
+website = "https://matomo.org"
+color = "#3152a0"
+monogram = "Mt"
+images = ["matomo:5-apache", "mariadb:11.8"]
+notes = [
+  "Open Matomo to walk through its setup wizard. The database connection details are prefilled from the container environment.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8084"
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[[fields]]
+key = "DB_ROOT_PASSWORD"
+label = "Database root password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  matomo:
+    image: matomo:5-apache
+    restart: unless-stopped
+    depends_on:
+      - db
+    ports:
+      - "${HTTP_PORT}:80"
+    environment:
+      MATOMO_DATABASE_HOST: db
+      MATOMO_DATABASE_USERNAME: matomo
+      MATOMO_DATABASE_PASSWORD: ${DB_PASSWORD}
+      MATOMO_DATABASE_DBNAME: matomo
+      PHP_MEMORY_LIMIT: 512M
+    volumes:
+      - html:/var/www/html
+  db:
+    image: mariadb:11.8
+    restart: unless-stopped
+    command: --max-allowed-packet=64MB
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MARIADB_DATABASE: matomo
+      MARIADB_USER: matomo
+      MARIADB_PASSWORD: ${DB_PASSWORD}
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - db:/var/lib/mysql
+volumes:
+  html: {}
+  db: {}
+'''

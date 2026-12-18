@@ -1,0 +1,71 @@
+id = "strapi"
+name = "Strapi"
+category = "Websites"
+summary = "Open-source headless CMS for building customizable content APIs."
+description = "Strapi lets you model content types in an admin panel and serve them over REST or GraphQL APIs. This installs a ready-to-run Strapi project backed by SQLite."
+website = "https://strapi.io"
+color = "#4945ff"
+monogram = "Sr"
+images = ["naskio/strapi:latest"]
+notes = [
+  "The first start bootstraps a Strapi project into its volume and builds the admin panel, which can take several minutes.",
+  "Open /admin once the build finishes to create your first administrator account.",
+  "Uses the community-maintained naskio/strapi image because Strapi does not publish an official prebuilt Docker image.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/admin"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "1337"
+
+[[fields]]
+key = "APP_KEYS"
+label = "Application keys"
+kind = "secret"
+
+[[fields]]
+key = "API_TOKEN_SALT"
+label = "API token salt"
+kind = "secret"
+
+[[fields]]
+key = "ADMIN_JWT_SECRET"
+label = "Admin JWT secret"
+kind = "secret"
+
+[[fields]]
+key = "TRANSFER_TOKEN_SALT"
+label = "Transfer token salt"
+kind = "secret"
+
+[[fields]]
+key = "JWT_SECRET"
+label = "User JWT secret"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  strapi:
+    image: naskio/strapi:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:1337"
+    environment:
+      NODE_ENV: development
+      DATABASE_CLIENT: sqlite
+      APP_KEYS: ${APP_KEYS}
+      API_TOKEN_SALT: ${API_TOKEN_SALT}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
+      TRANSFER_TOKEN_SALT: ${TRANSFER_TOKEN_SALT}
+      JWT_SECRET: ${JWT_SECRET}
+    volumes:
+      - app:/srv/app
+volumes:
+  app: {}
+'''

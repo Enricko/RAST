@@ -25,10 +25,11 @@ path = "/"
 [[fields]]
 key = "HTTP_PORT"          # read in the Compose file as ${HTTP_PORT}
 label = "Web port"
-kind = "port"              # port | text | username | password | secret | hosts | timezone
+kind = "port"              # port | text | username | password | secret | host | hosts | timezone
 default = "8080"
 # help = "..."             # hint under the field
 # prefill = "hostname"     # or "timezone": filled in by the browser
+# format = "hex64"         # secret only: alphanumeric (default) | alphanumeric64 | hex64 | base64-32
 
 [compose]
 text = '''

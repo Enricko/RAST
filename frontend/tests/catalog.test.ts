@@ -140,3 +140,18 @@ test("installed apps are found by their main image", () => {
   assert.deepEqual(installedProjects(template(), containers), ["rast-cloud"]);
   assert.deepEqual(installedProjects(template({ images: ["jellyfin/jellyfin:12"] }), containers), []);
 });
+
+test("single host fields prefill hostname and reject spaces", () => {
+  const t = template({
+    fields: [
+      { key: "HTTP_PORT", label: "Web port", kind: "port", default: "5678" },
+      { key: "SITE_HOST", label: "Server address", kind: "host", prefill: "hostname", default: "localhost" },
+    ],
+  });
+  assert.equal(initialValues(t, { hostname: "nas.local", timezone: "UTC", used: new Set() }).SITE_HOST, "nas.local");
+  assert.equal(initialValues(t, { hostname: "", timezone: "UTC", used: new Set() }).SITE_HOST, "localhost");
+  assert.deepEqual(installErrors(t, { HTTP_PORT: "5678", SITE_HOST: "nas.local" }, new Set()), []);
+  assert.deepEqual(installErrors(t, { HTTP_PORT: "5678", SITE_HOST: "nas.local 10.0.0.2" }, new Set()).map((e) => e.key), ["SITE_HOST"]);
+  assert.deepEqual(installErrors(t, { HTTP_PORT: "5678", SITE_HOST: "nas/evil" }, new Set()).map((e) => e.key), ["SITE_HOST"]);
+  assert.deepEqual(installErrors(t, { HTTP_PORT: "5678", SITE_HOST: "" }, new Set()).map((e) => e.key), ["SITE_HOST"]);
+});

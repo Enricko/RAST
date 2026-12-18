@@ -1,0 +1,44 @@
+id = "flowise"
+name = "Flowise"
+category = "AI & automation"
+summary = "Drag-and-drop visual builder for LLM apps and AI agents."
+description = "Flowise lets you assemble chatflows, RAG pipelines and multi-step AI agents in the browser and expose them as APIs or embeddable widgets. Data is kept in its built-in SQLite database."
+website = "https://flowiseai.com"
+color = "#3b82f6"
+monogram = "Fw"
+images = ["flowiseai/flowise:latest"]
+notes = [
+  "Open Flowise to create your workspace account and start building chatflows and agents.",
+  "Chatflows, credentials and uploaded files are stored in the app's own data volume.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "3003"
+
+[compose]
+text = '''
+services:
+  flowise:
+    image: flowiseai/flowise:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:3000"
+    environment:
+      PORT: "3000"
+      DATABASE_PATH: /root/.flowise
+      APIKEY_PATH: /root/.flowise
+      SECRETKEY_PATH: /root/.flowise
+      LOG_PATH: /root/.flowise/logs
+      BLOB_STORAGE_PATH: /root/.flowise/storage
+    volumes:
+      - data:/root/.flowise
+volumes:
+  data: {}
+'''

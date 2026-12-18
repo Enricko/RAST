@@ -39,6 +39,12 @@ lists packages released long ago again. The database stays as it is.
 
 ### Added
 
+- **Docker app catalog templates.** Added 14 curated one-click templates to
+  Docker's App catalog: 9Router, Open WebUI, n8n, Ollama, LiteLLM Proxy,
+  Flowise, Vaultwarden, Ghost, PocketBase, Directus, Strapi, Umami, Plausible
+  Analytics and Matomo (alongside WordPress and the existing templates), with
+  single-host field prefill (`host`) and format-specific server secret
+  generation (`hex64`, `base64-32`, `alphanumeric64`).
 - **Pictures and files in a terminal.** A copied picture pasted into a
   shell of Terminal or a terminal of VS Code, with the paste key or Ctrl+V,
   and files dropped on it from the computer, are uploaded to

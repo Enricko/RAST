@@ -1,0 +1,41 @@
+id = "pocketbase"
+name = "PocketBase"
+category = "Development"
+summary = "Open-source backend in one container: SQLite, auth, files and realtime API."
+description = "PocketBase gives your web and mobile apps a ready-made backend with an embedded SQLite database, realtime subscriptions, user authentication, file storage and an admin UI."
+website = "https://pocketbase.io"
+color = "#b83280"
+monogram = "Pb"
+images = ["ghcr.io/muchobien/pocketbase:latest"]
+notes = [
+  "On the first start PocketBase prints a one-time superuser setup URL in its container logs; open Containers -> Logs to copy it, or visit /_/.",
+  "Uses the community-maintained ghcr.io/muchobien/pocketbase image because PocketBase does not publish an official Docker image.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/_/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8090"
+
+[compose]
+text = '''
+services:
+  pocketbase:
+    image: ghcr.io/muchobien/pocketbase:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:8090"
+    volumes:
+      - data:/pb_data
+      - public:/pb_public
+      - hooks:/pb_hooks
+volumes:
+  data: {}
+  public: {}
+  hooks: {}
+'''

@@ -1,0 +1,44 @@
+id = "open-webui"
+name = "Open WebUI"
+category = "AI & automation"
+summary = "Chat with local and cloud AI models from a clean web interface."
+description = "Open WebUI is a self-hosted chat workspace for Ollama and OpenAI-compatible APIs, with multi-user accounts, document RAG, model presets and conversation history."
+website = "https://openwebui.com"
+color = "#1f2937"
+monogram = "Ow"
+images = ["ghcr.io/open-webui/open-webui:main"]
+notes = [
+  "The first account you create when you open Open WebUI becomes the administrator.",
+  "Connect Ollama, 9Router, LiteLLM or any OpenAI-compatible API under Admin Settings -> Connections.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "3080"
+
+[[fields]]
+key = "SECRET_KEY"
+label = "Session signing key"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:8080"
+    environment:
+      WEBUI_SECRET_KEY: ${SECRET_KEY}
+    volumes:
+      - data:/app/backend/data
+volumes:
+  data: {}
+'''
