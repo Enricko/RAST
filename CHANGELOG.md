@@ -122,6 +122,15 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **`flutter run` from VS Code connects to the app on the Android
+  Emulator's phone.** It installed and started the app, then kept saying
+  "Connection refused" for the app's VM service, so hot reload and
+  debugging stayed off: the phone's adb runs in the Android Emulator's
+  container, where `adb forward` opened its ports. VS Code now listens on
+  each port adb forwards too and takes it to the phone through adb's socket
+  file in the home folder (a small relay on code-server's own Node, from
+  VS Code's next start).
+
 - **A click inside VS Code brings its window forward.** Windows that show a
   page in a frame (VS Code, phpMyAdmin, DB Studio, the Android Emulator,
   app web pages, mail messages, file previews) stayed behind another window
