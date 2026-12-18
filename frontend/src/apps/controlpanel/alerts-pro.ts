@@ -1,6 +1,6 @@
 // Control Panel → Alerts, the tabs RAST Pro brings: Channels (Discord,
 // Telegram, WhatsApp, Slack, Teams, Google Chat, email, webhooks), Live
-// status (one chat message RAST Pro edits every few minutes), Uptime (this
+// status (one chat message RAST Pro edits as often as every 10 seconds), Uptime (this
 // server going down and coming back, websites and ports) and History.
 //
 // RAST Pro does the sending and checks its license: this page only shows
@@ -144,7 +144,8 @@ interface Overview {
   monitors: Monitor[];
   channels: Channel[];
   incidents: Incident[];
-  live?: { config: { enabled: boolean; intervalMins: number }; cards: Record<string, LiveCard>; channels: string[] };
+  /** `intervalSecs` from RAST Pro 0.8.0; its previews said `intervalMins`. */
+  live?: { config: { enabled: boolean; intervalSecs?: number; intervalMins?: number }; cards: Record<string, LiveCard>; channels: string[] };
   deliveries?: Record<string, Delivery>;
   kinds?: Array<{ kind: Kind; label: string; canEdit: boolean }>;
   publicUrl?: string | null;
@@ -517,7 +518,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       rules: checkOption({ label: "The rules of the Rules tab (disks, CPU, memory, containers)", checked: channel?.events.rules ?? true }),
     };
     const canLive = kind === "discord" || kind === "telegram";
-    const live = checkOption({ label: "Keep a live status card here", hint: "One message that RAST Pro edits every few minutes. Turn it on in the Live status tab.", checked: channel?.live ?? false });
+    const live = checkOption({ label: "Keep a live status card here", hint: "One message that RAST Pro keeps up to date, as often as every 10 seconds. Turn it on in the Live status tab.", checked: channel?.live ?? false });
     const result = h("div", { role: "status" });
 
     const fields: Node[] = [textField("Name", name)];
@@ -729,8 +730,23 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       label: "Keep a live status card in chat",
       hint: "One message in Discord or Telegram that RAST Pro edits in place: whether this server is up, its uptime, CPU, memory and disk, your websites and ports, and the alerts on now. In Discord its “updated” time counts up by itself.",
     });
-    const every = numberField({ label: "Edit it every", value: live.config.intervalMins, min: 1, max: 5, unit: "minutes (1–5)" });
-    const read = () => ({ enabled: on.input.checked, intervalMins: every.value() });
+    const current = live.config.intervalSecs ?? (live.config.intervalMins ?? 1) * 60;
+    const choices = [10, 15, 30, 60, 120, 300];
+    if (!choices.includes(current)) choices.push(current);
+    choices.sort((a, b) => a - b);
+    const everySelect = selectInput(
+      choices.map((secs) => ({ value: String(secs), label: secs < 60 ? `${secs} seconds` : secs % 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : secs === 60 ? "1 minute" : `${secs / 60} minutes` })),
+      String(current),
+    );
+    const every = {
+      el: textField("Edit it every", everySelect),
+      input: everySelect,
+      setDisabled: (off: boolean) => {
+        everySelect.disabled = off;
+        every.el.classList.toggle("is-disabled", off);
+      },
+    };
+    const read = () => ({ enabled: on.input.checked, intervalSecs: Number(everySelect.value) });
     let baseline = "";
     const bar = applyBar({
       onReset: () => draw(true),
@@ -747,7 +763,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       bar.setDirty(dirty);
     };
     on.input.addEventListener("change", changed);
-    every.input.addEventListener("input", changed);
+    every.input.addEventListener("change", changed);
     every.setDisabled(!on.input.checked);
 
     const rows = editable.map((channel) => {
