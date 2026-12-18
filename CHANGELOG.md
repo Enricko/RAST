@@ -9,106 +9,6 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
-### Added
-
-- **VS Code looks the same in every browser of an account.** Open editors,
-  the layout, recent and trusted folders and what extensions keep in the
-  window are kept with the account's VS Code settings in its home folder,
-  not in each browser (code-server's remote storage, used when the
-  installed code-server offers it). Each VS Code starts this way after its
-  next restart; what a browser kept before stays in that browser.
-
-- **Host API 18: RAST's own alerts for app packages.** `GET /v1/alerts`
-  gives a package's server the alerts Control Panel → Alerts has on now and
-  the ones that started or ended since the last time it asked, so a package
-  can pass them on (RAST Pro sends them to Discord, Telegram, WhatsApp and
-  other chats). See docs/APP-PACKAGES.md.
-
-- **Global Desktop Command Palette & custom keybindings.** Press
-  `Ctrl+Shift+P`, `Alt+K`, `Ctrl+K` on the desktop, or click the taskbar search
-  button to fuzzy-search open windows, launch apps, snap/arrange windows, toggle
-  themes, or enter Full Screen with Windows Keyboard Lock. Press `?` to record
-  custom shortcut bindings saved per browser.
-- **Windows & macOS desktop shortcuts, Window Switcher HUD, and Task View.**
-  Switch open windows with `Shift+Tab`, `Alt+Tab`, `Alt+\``, or `Alt+Q`, open
-  Task View / Mission Control with `Ctrl+Alt+Tab` or `Ctrl+↑`, toggle Show
-  Desktop with `Alt+D`, snap windows to halves or quarters (`Alt+Shift+Arrow`,
-  `Ctrl+Alt+Arrow`, `Ctrl+Alt+U/I/J/K/Enter`), and launch taskbar apps with
-  `Alt+1–9`, bridged cleanly across same-origin app iframes.
-
-- **Tabs from app packages on each web app's page.** An app package may add
-  up to two tabs to every web app's page in Web Apps, after Settings, with
-  `app.window.webAppTabs` in its manifest; its window module fills them
-  (`webAppTabs.<name>.mount(ctx, sdk)`, with the web app in `ctx.webApp`). A
-  tab shows only to the accounts that may open the app, leaves when the
-  package is removed and opens again on the new version after an update.
-  Without such packages Web Apps keeps its eight tabs. See *Tabs on a web
-  app's page* in `docs/APP-PACKAGES.md`.
-- **A server ID.** Each RAST server now has an ID of its own, such as
-  `7KQ2M-X9D4R-0BWTF-6HN3C`, made at its first start and kept in its
-  database: it stays the same through restarts and updates and comes back
-  with a restore of the database. A license for an app package names the
-  server it is for by this ID. Administrators find it in Control Panel →
-  System health → Host resources, with a Copy button, and
-  `sudo -u rast rast server-id` prints it.
-- **Web apps for app packages (host API 14).** A package that asks for them
-  (`server.webApps` in its manifest) and that an administrator allows, with
-  the new **Web apps** switch in Control Panel → Hardware → Apps, can list the
-  server's web apps, deploy one as **Deploy** does, follow the deploy, and read
-  a fingerprint of an app's folder to know when it changed. It never sees an
-  app's variables or database. A deploy it starts shows the package's name,
-  and the activity log records it under the app's owner. `/v1/info` also
-  gives packages the server ID
-  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
-- **Private repositories and previews for app packages (host API 15).** With
-  the same Web apps permission, a package can bring a web app's files from a
-  repository RAST cannot fetch by itself (a private one it reads with a key of
-  its own): each deploy waits for its files, unpacks them inside the app only
-  and keeps the commit they come from. It can point an app from a folder at a
-  repository, and back. It can also make previews of an app, such as one per
-  pull request, at `/app/<app>-<key>/`, open to people signed in to RAST and
-  without the app's variables unless it asks for them, and remove the previews
-  it made. Deleting an app deletes its previews; **Settings** names the
-  package and can stop the handover. The Web apps switch's text now says that
-  files a package hands over run with that app's variables and database.
-  Database schema v51 → v52
-  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
-- **An app engine for app packages (host API 16).** A package that asks for it
-  (`server.engine` in its manifest) and that an administrator allows, with the
-  new **Run web apps** switch in Control Panel → Hardware → Apps, can make and
-  run web apps through RAST: it gives each release its files, has RAST build
-  and start it in a container next to the live one, checks it, and puts it live
-  at the app's address and domains, with a database when it asks for one. It
-  can also take over an app that Web Apps runs. Web Apps shows such an app with
-  the name of the package, leaves deploying and settings to it, and can **take
-  it back** at any time; the app stays online when it changes hands, when the
-  switch is turned off and when the package is uninstalled. The package may
-  read the folders in administrators' Home and shared folders it makes apps
-  of, as the switch's text says; Server folders stay with administrators.
-  Database schema v52 → v53
-  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
-- **What RAST knows of an engine app (host API 17).** A package that runs web
-  apps through the engine also learns whether the live release is running, where
-  RAST shows the live and the staged release, the app's name under the base
-  domain, its live database, the variables RAST adds for it with the project's
-  `.env` files, and what the app uses on disk. It can make the Cloudflare
-  record of a domain the app has already, and read a release's small files
-  alone to tell what a project is. See `docs/APP-PACKAGES.md`.
-
-### Changed
-
-- **Control Panel → Alerts → Rules: no Webhook part.** Alerts go to every
-  administrator's notifications and, when turned on, by email. Discord,
-  Telegram, WhatsApp, Slack, Teams, Google Chat and webhooks are the
-  Channels tab, with RAST Pro, so one alert reaches a chat once. A webhook
-  saved by an earlier version stays unused.
-- **Deploying an app each time its folder changes moves to RAST Pro.** In
-  RAST a web app is deployed when someone presses **Deploy**; its settings
-  page says RAST Pro can also deploy it when the folder changes. An app that
-  had **Deploy when the folder changes** on waits for the Deploy button from
-  now on. The setting's database column stays, unused, so an older RAST can
-  still run on the same database.
-
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
@@ -120,14 +20,150 @@ this file by `scripts/changelog-section.sh`.
 - Static musl builds are **not** planned for 0.1.x (see
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
-### Fixed
+## [0.15.0] - 2026-12-18
 
-- **VS Code's Dart extension uses the account's own Flutter.** It still
-  found the shared, read-only Flutter folder and put it first in every
-  terminal, so `flutter run` stopped on "Read-only file system": VS Code
-  takes its extensions' PATH from a login shell, whose profile put App
-  Center's commands before the account's Flutter. VS Code's container now
-  keeps its own order there too (from VS Code's next start).
+Web Apps becomes RAST Deploy, an app of RAST Pro, while RAST keeps the engine
+that builds, runs and serves web apps, and web apps already online keep
+running. Control Panel → Alerts gets tabs for RAST Pro's chat alerts, web apps
+stay online while RAST itself restarts, and VS Code looks the same in every
+browser of an account, runs Flutter from each person's own copy and reaches the
+Android Emulator's phone for hot reload. Database schema v51 → v53.
+
+### Highlights
+
+- **Web apps with RAST Deploy**: deploying, settings, domains and databases
+  move to RAST Deploy; RAST keeps the engine (host APIs 14 to 17), and web
+  apps already online keep running.
+- **Alerts in chats** with RAST Pro: Discord, Telegram, WhatsApp, Slack, Teams,
+  Google Chat, email and webhooks, a live status card, uptime and history, in
+  Control Panel → Alerts. RAST's own rules reach them through host API 18.
+- **Web apps stay online while RAST restarts**, with the new `rast-domains`
+  service.
+- **VS Code**: the same in every browser of an account, Flutter from each
+  person's own copy without a line in `~/.bashrc`, and hot reload on the
+  Android Emulator's phone.
+- **A command palette** on the desktop (`Ctrl+Shift+P`), and a click inside
+  VS Code or any window that shows a page brings it forward.
+
+### Added
+
+- **Control Panel → Alerts: tabs for RAST Pro's chat alerts.** Alerts has a
+  tab strip: **Rules**, RAST's own, and with RAST Pro **Channels** (Discord,
+  Telegram, WhatsApp through Fonnte, the WhatsApp Cloud API, CallMeBot or
+  WAHA, Slack, Microsoft Teams, Google Chat, email over SMTP and webhooks,
+  each tested before saving), **Live status** (one Discord or Telegram
+  message, drawn as a picture, that RAST Pro updates every 10 seconds to 5
+  minutes and keeps at the bottom of the chat, one per chat), **Uptime** and
+  **History**. The RAST Pro tabs open with a license that has alerts in it.
+
+- **Host API 18: RAST's own alerts for app packages.** `GET /v1/alerts`
+  gives a package's server the alerts Control Panel → Alerts has on now and
+  the ones that started or ended since the last time it asked, so a package
+  can pass them on (RAST Pro sends them to Discord, Telegram, WhatsApp and
+  other chats). See docs/APP-PACKAGES.md.
+
+- **Web apps stay online while RAST itself restarts or is stopped.** A new
+  service, `rast-domains`, answers at the web apps' addresses and domains and
+  keeps their MySQL sockets open whenever `rast serve` is down, and lets go
+  when it is back. An app package may ask to outlive RAST too
+  (`app.server.outlivesRast`), so RAST Pro's uptime watch tells a stopped
+  RAST from a server that is off.
+
+- **VS Code looks the same in every browser of an account.** Open editors,
+  the layout, recent and trusted folders and what extensions keep in the
+  window are kept with the account's VS Code settings in its home folder,
+  not in each browser (code-server's remote storage, used when the
+  installed code-server offers it). Each VS Code starts this way after its
+  next restart; what a browser kept before stays in that browser.
+
+- **Global Desktop Command Palette & custom keybindings.** Press
+  `Ctrl+Shift+P`, `Alt+K`, `Ctrl+K` on the desktop, or click the taskbar search
+  button to fuzzy-search open windows, launch apps, snap/arrange windows, toggle
+  themes, or enter Full Screen with Windows Keyboard Lock. Press `?` to record
+  custom shortcut bindings saved per browser.
+
+- **Resource Monitor → Uptime & Alerts** shows this server's uptime, boot
+  time and RAST's alert rules, and with RAST Pro its shutdown watch,
+  heartbeat and incident history.
+
+- **A server ID.** Each RAST server now has an ID of its own, such as
+  `7KQ2M-X9D4R-0BWTF-6HN3C`, made at its first start and kept in its
+  database: it stays the same through restarts and updates and comes back
+  with a restore of the database. A license for an app package names the
+  server it is for by this ID. Administrators find it in Control Panel →
+  System health → Host resources, with a Copy button, and
+  `sudo -u rast rast server-id` prints it.
+
+- **Web apps for app packages (host API 14).** A package that asks for them
+  (`server.webApps` in its manifest) and that an administrator allows, with
+  the new **Web apps** switch in Control Panel → Hardware → Apps, can list the
+  server's web apps, deploy one as **Deploy** does, follow the deploy, and read
+  a fingerprint of an app's folder to know when it changed. It never sees an
+  app's variables or database. A deploy it starts shows the package's name,
+  and the activity log records it under the app's owner. `/v1/info` also
+  gives packages the server ID
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+
+- **Private repositories and previews for app packages (host API 15).** With
+  the same Web apps permission, a package can bring a web app's files from a
+  repository RAST cannot fetch by itself (a private one it reads with a key of
+  its own): each deploy waits for its files, unpacks them inside the app only
+  and keeps the commit they come from. It can point an app from a folder at a
+  repository, and back. It can also make previews of an app, such as one per
+  pull request, at `/app/<app>-<key>/`, open to people signed in to RAST and
+  without the app's variables unless it asks for them, and remove the previews
+  it made. Deleting an app deletes its previews. The Web apps switch's text
+  says that files a package hands over run with that app's variables and
+  database.
+  Database schema v51 → v52
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+
+- **An app engine for app packages (host API 16).** A package that asks for it
+  (`server.engine` in its manifest) and that an administrator allows, with the
+  new **Run web apps** switch in Control Panel → Hardware → Apps, can make and
+  run web apps through RAST: it gives each release its files, has RAST build
+  and start it in a container next to the live one, checks it, and puts it live
+  at the app's address and domains, with a database when it asks for one. It
+  can also take over a web app made with an earlier RAST, with its settings
+  and variables; the app stays online when it changes hands, when the switch
+  is turned off and when the package is uninstalled. The package may
+  read the folders in administrators' Home and shared folders it makes apps
+  of, as the switch's text says; Server folders stay with administrators.
+  Database schema v52 → v53
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+
+- **What RAST knows of an engine app (host API 17).** A package that runs web
+  apps through the engine also learns whether the live release is running, where
+  RAST shows the live and the staged release, the app's name under the base
+  domain, its live database, the variables RAST adds for it with the project's
+  `.env` files, and what the app uses on disk. It can make the Cloudflare
+  record of a domain the app has already, and read a release's small files
+  alone to tell what a project is. See `docs/APP-PACKAGES.md`.
+
+- **More ways to reach an engine app.** An app answers through a Cloudflare
+  Tunnel, the server's public IP and a host name at once, with public access
+  set for each address (its path, the base domain, custom domains). Domain
+  checks fall back to DNS over HTTPS, each app may have CPU and memory limits
+  for its container, and an app served under a path gets its root-absolute
+  links rewritten to that path.
+
+### Changed
+
+- **Web Apps is RAST Deploy now, an app of RAST Pro.** The Web Apps window
+  and its API leave RAST; RAST keeps the engine that builds, runs and serves
+  web apps (host APIs 14 to 17), and RAST Deploy drives it, with deploys on
+  every change of a folder or a repository, private repositories and
+  previews. Web apps made with an earlier RAST keep running at their
+  addresses and domains, with their databases, and RAST Deploy takes each one
+  over with its settings and variables.
+
+- **Control Panel → Alerts → Rules: no Webhook part.** Alerts go to every
+  administrator's notifications and, when turned on, by email. Discord,
+  Telegram, WhatsApp, Slack, Teams, Google Chat and webhooks are the
+  Channels tab, with RAST Pro, so one alert reaches a chat once. A webhook
+  saved by an earlier version stays unused.
+
+### Fixed
 
 - **`flutter run` from VS Code connects to the app on the Android
   Emulator's phone.** It installed and started the app, then kept saying
@@ -147,16 +183,18 @@ this file by `scripts/changelog-section.sh`.
   account's other browser, the taskbar's menu) takes the focus from a frame
   in another window, so keys go to the window in front and a click back in
   the frame brings its window forward again.
+
 - **Flutter in VS Code runs without a line in `~/.bashrc`.** The Dart and
   Flutter extensions followed the `flutter` command to App Center's shared,
   read-only folder and put its `bin` first in every terminal, so `flutter
   run` stopped at "Read-only file system". VS Code now prepares each
-  person's own copy of the SDK as it starts and finds Flutter there first,
-  in its terminals and in the extensions. Flutter installed before this
-  version gets the new launcher when RAST starts.
+  person's own copy of the SDK as it starts and keeps it first on PATH, also
+  in the login shell VS Code takes its extensions' PATH from. Flutter
+  installed before this version gets the new launcher when RAST starts.
 - **A web app's build log keeps its beginning.** A build started the log over,
   so it no longer said which repository and commit the files came from. The
   build's output now follows it, under a line of its own.
+
 - **A web app's build reaches only its own log** of its release's folder. A
   build or its tests could replace the folder of the app's files with a link
   to another folder on the server, which RAST then served as the app's pages
@@ -165,6 +203,7 @@ this file by `scripts/changelog-section.sh`.
   and keeps paths only from the folder it made, never through a link in its
   place. The Docker worker no longer makes files in a release's folder, so a
   Dockerfile's build also works with the worker's own user, as installed.
+
 - **RAST stays inside a web app's folders while they change.** A deploy moves
   kept paths into the app's `/data`, copies `/data` before the last command
   and copies the project's folder, and others may write there meanwhile: the
@@ -173,13 +212,41 @@ this file by `scripts/changelog-section.sh`.
   or to take one in. RAST now works through folders it holds open, never
   through a link, and a copy that something changes meanwhile fails and says
   what changed.
+
 - **Packaging a web app takes only its own pages**, also while they change: a
   public folder that is a link to another place is refused. The version given
   for it names the package's folder and is checked first; one such as
   `../../../webapps` emptied another folder of RAST's.
+
 - File Station shows the names of files in a window of 900 to about 1,000
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.
+
+- Notification Center keeps the notifications only: short pop-up messages
+  stay out of it.
+
+- App Center opens a package's page when it is asked to while its window is
+  already open.
+
+- App Center offers a newer catalog version as an update for runtimes that
+  are installed for the whole server too.
+
+### Upgrade notes
+
+- Update with Control Panel → Update or `sudo rast update`. The database moves
+  from schema v51 to v53 at the first start; to go back to 0.14.x afterwards,
+  restore the backup made before the update.
+- Web apps made with Web Apps keep running at their addresses and domains,
+  with their databases, also after restarts. To deploy or change them,
+  install **RAST Deploy** in App Center, open it with a RAST Pro license and
+  press **Take over** on each app.
+- `rast-domains`, which keeps web apps online while RAST restarts, comes with
+  the installer. On a server installed before, run the installer once more:
+  it upgrades in place, keeps `/etc/rast` and `/var/lib/rast`, and adds and
+  starts the service. `rast update` replaces the program only.
+- VS Code's changes reach each VS Code when it next starts. A VS Code with
+  **Keep running** on goes on as it is until it is stopped once.
+- RAST Pro 0.8.0 (alerts in chats) needs RAST 0.15.0 for host API 18.
 
 ## [0.14.2] - 2026-12-17
 
