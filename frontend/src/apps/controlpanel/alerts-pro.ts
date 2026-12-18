@@ -86,6 +86,8 @@ interface LiveCard {
   postedAt: number;
   updatedAt: number;
   error: string | null;
+  /** Discord with a bot token: why the channel could not be read. */
+  watchError?: string | null;
 }
 
 interface Monitor {
@@ -511,7 +513,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       ],
       channel?.security ?? "starttls",
     );
-    const clearSecret = checkOption({ label: "Forget the secret" });
+    const clearSecret = checkOption({ label: kind === "discord" ? "Forget the bot token" : "Forget the secret" });
     const events = {
       server: checkOption({ label: "This server goes down and comes back", checked: channel?.events.server ?? true }),
       monitors: checkOption({ label: "Websites and ports go down and come back", checked: channel?.events.monitors ?? true }),
@@ -530,6 +532,13 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
           textField("Webhook URL", target, { note: "In Discord: the channel's settings → Integrations → Webhooks → New Webhook → Copy Webhook URL." }),
           textField("Mention", mention, { note: "Optional: @here, @everyone or a role as <@&role ID>, for alerts that are down or failing." }),
         );
+        secret.placeholder = kept("token") || "Optional";
+        fields.push(
+          textField("Bot token", secret, {
+            note: "Optional: keeps the live status card below every message, also the ones people write. A webhook only posts, so RAST Pro reads the channel with a bot. At discord.com/developers/applications: New Application → Bot → Reset Token, and copy the token here. Then OAuth2 → URL Generator: tick bot, then View Channels and Read Message History, and open the link to add the bot to your server.",
+          }),
+        );
+        if (channel?.hasSecret) fields.push(clearSecret.el);
         break;
       case "telegram":
         secret.placeholder = kept("token") || "123456789:AA…";
@@ -629,7 +638,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       };
       if (["discord", "slack", "teams", "googlechat", "webhook", "email"].includes(kind) || (kind === "whatsapp" && provider === "waha")) input.target = target.value.trim();
       if (secret.value.trim()) input.secret = secret.value.trim();
-      if (kind === "webhook" && clearSecret.input.checked) input.clearSecret = true;
+      if ((kind === "webhook" || kind === "discord") && clearSecret.input.checked) input.clearSecret = true;
       if (kind === "telegram") input.chatId = chatId.value.trim();
       if (kind === "whatsapp" || kind === "email") input.to = to.value;
       if (kind === "whatsapp") {
@@ -775,7 +784,17 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       if (!channel.enabled) state = hint("This channel is off.");
       else if (!channel.live) state = hint("No card here.");
       else if (card?.error) state = hint(badge("Failed", "error"), " ", card.error);
-      else if (card?.messageId) state = hint(badge("Live", "ok"), " Posted ", ago(card.postedAt), ", edited ", ago(card.updatedAt));
+      else if (card?.messageId) {
+        const placement =
+          channel.kind === "discord" && channel.hasSecret
+            ? card.watchError
+              ? hint(badge("Bot", "error"), " ", card.watchError)
+              : hint("Stays below every message: the bot reads the channel.")
+            : channel.kind === "discord"
+              ? hint("Moves below RAST Pro's alerts. To keep it below every message, also the ones people write, add a bot token to this channel.")
+              : hint("Moves below RAST Pro's alerts.");
+        state = h("div", {}, hint(badge("Live", "ok"), " Posted ", ago(card.postedAt), ", edited ", ago(card.updatedAt)), placement);
+      }
       else state = hint(live.config.enabled ? "The card is posted at the next update." : "The card is posted when the live card is on.");
       return h("div", { class: "apro-live-row" }, pick.el, h("div", { class: "syn-indent" }, state));
     });
