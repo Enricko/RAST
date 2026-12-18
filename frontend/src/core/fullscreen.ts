@@ -41,12 +41,30 @@ type KeyboardLockNavigator = Navigator & {
   };
 };
 
-/** Lock OS/browser system keys (Alt+Tab, Win+D, Win+Arrows, etc.) while full screen. */
+/** Keys whose shortcuts copy, paste, cut, select all and undo. A Mac's
+ * browser runs ⌘C, ⌘V and the rest from its Edit menu, which a locked key
+ * never reaches: they stay unlocked, so copy and paste work in full screen. */
+export const EDITING_KEYS: readonly string[] = ["KeyA", "KeyC", "KeyV", "KeyX", "KeyZ"];
+
+/** The keys full screen locks: those of system and browser shortcuts (Alt+Tab,
+ * the Windows key, Win+D and Win+arrows, Ctrl+W, ⌘Q, F5, Esc …), every key
+ * but the editing ones (and Insert, Shift+Insert's paste). */
+export const LOCKED_KEYS: readonly string[] = [
+  ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").map((letter) => `Key${letter}`),
+  ..."0123456789".split("").map((digit) => `Digit${digit}`),
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+  "Escape", "Tab", "Space", "Enter", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+  "Backquote", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash",
+  "MetaLeft", "MetaRight", "AltLeft", "AltRight", "ContextMenu",
+].filter((code) => !EDITING_KEYS.includes(code));
+
+/** Lock the system and browser shortcuts' keys while full screen (Chromium);
+ * copy and paste stay the browser's. */
 export async function lockFullscreenKeys(): Promise<void> {
   const kb = typeof navigator !== "undefined" ? (navigator as KeyboardLockNavigator).keyboard : undefined;
   try {
-    // Calling lock() with no arguments locks all available system keys in Chromium.
-    await kb?.lock?.();
+    await kb?.lock?.([...LOCKED_KEYS]);
   } catch {
     /* unsupported or non-HTTPS */
   }

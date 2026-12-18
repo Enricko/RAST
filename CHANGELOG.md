@@ -9,7 +9,27 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Pictures and files in a terminal.** A copied picture pasted into a
+  shell of Terminal or a terminal of VS Code, with the paste key or Ctrl+V,
+  and files dropped on it from the computer, are uploaded to
+  `.cache/rast-paste/` in the home folder and typed as their paths, the way
+  a computer's own terminal types a dropped file's path; Claude Code shows
+  such a path as the picture. Files dragged from File Station or the desktop
+  are typed as the paths the shell finds them at (the server's own for
+  administrators, `/home/<name>` in a sandbox and in VS Code), and dropped on
+  VS Code's editor they open there. Ctrl+V with anything other than a
+  picture on the clipboard stays the program's own key. `POST
+  /api/terminal/paths` gives the Terminal those paths.
+
 ### Fixed
+
+- **Copy and paste in full screen on a Mac.** Full screen locked every key
+  for the desktop, and a Mac's browser runs ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z from its
+  Edit menu, which a locked key never reaches. Full screen now locks the keys
+  of system and browser shortcuts (Alt+Tab, the Windows key, ⌘W, ⌘Q, Esc,
+  F5 …) and leaves those five to the browser.
 
 - **Catalog: packages released long ago stay listed.** `rast catalog
   discover` read only the 30 newest releases of a repository that releases

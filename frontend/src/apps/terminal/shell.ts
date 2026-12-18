@@ -5,6 +5,8 @@
 
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
+import { detectPlatform } from "../../core/os-key";
+import { CTRL_V, pasteKey, TerminalPaste } from "../../core/terminal-paste";
 import { copyText, errorMessage } from "../../core/ui";
 import { shortcutFor, themeColors, type TerminalPrefs, type TerminalShortcut } from "./prefs";
 
@@ -168,6 +170,22 @@ export function mountShell(options: ShellOptions): ShellView {
   let prefs = options.prefs;
   let theme = options.theme;
   const encoder = new TextEncoder();
+  const platform = detectPlatform();
+  // Files pasted or dropped here are typed as the paths the shell finds them at.
+  const files = new TerminalPaste(ctx.api, ctx.toast, {
+    type(text) {
+      if (phase !== "ready" || !term) return;
+      term.paste(text);
+      term.focus();
+    },
+    // Terminal bytes go as binary: text messages are the server's own.
+    sendCtrlV: () => send(encoder.encode(CTRL_V)),
+    async shellPaths(paths) {
+      const answer = await ctx.api.post<{ paths?: Array<string | null> }>("/api/terminal/paths", { paths });
+      return paths.map((_, index) => answer.paths?.[index] ?? null);
+    },
+    outOfReach: "The shell got the paths it can open; a sandbox opens your home folder only.",
+  });
 
   const screen = h("div", { class: "term-screen", ariaLabel: "Terminal" });
   const overlayTitle = h("p", { class: "term-overlay-title" });
@@ -244,6 +262,7 @@ export function mountShell(options: ShellOptions): ShellView {
     },
     detach() {
       disposed = true;
+      files.dispose();
       window.clearTimeout(retryTimer);
       if (fitFrame) cancelAnimationFrame(fitFrame);
       observer?.disconnect();
@@ -279,6 +298,11 @@ export function mountShell(options: ShellOptions): ShellView {
 
   async function pasteFromClipboard(): Promise<void> {
     if (phase !== "ready") return;
+    // A copied picture is typed as its path.
+    if (await files.pastePictures()) {
+      term?.focus();
+      return;
+    }
     let text = "";
     try {
       text = await navigator.clipboard.readText();
@@ -341,6 +365,15 @@ export function mountShell(options: ShellOptions): ShellView {
         if (text.trim()) void copyText(text);
       });
       term.attachCustomKeyEventHandler((event) => {
+        // Plain Ctrl+V: a copied picture's path, else ^V for the program.
+        if (pasteKey({ ...pick(event), type: "keydown" }, platform) === "ctrl-v") {
+          if (event.type === "keydown") {
+            // On a Mac it is not the paste key: the clipboard is read.
+            if (platform === "mac") event.preventDefault();
+            files.ctrlV();
+          }
+          return false;
+        }
         const shortcut = shortcutFor(event);
         if (!shortcut) return true;
         // Ctrl+Shift+V: the browser's own paste lands in the terminal (no
@@ -352,6 +385,31 @@ export function mountShell(options: ShellOptions): ShellView {
         else if (shortcut === "selectAll") term?.selectAll();
         else options.onShortcut?.(shortcut);
         return false;
+      });
+      // Before xterm's own paste: files become paths, a Ctrl+V gets its answer.
+      screen.addEventListener(
+        "paste",
+        (event) => {
+          if (phase === "ready" && files.paste(event)) event.stopPropagation();
+        },
+        true,
+      );
+      el.addEventListener("dragover", (event) => {
+        if (phase !== "ready" || !event.dataTransfer || !files.accepts(event.dataTransfer)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "copy";
+        el.classList.add("is-drop");
+      });
+      el.addEventListener("dragleave", (event) => {
+        if (!(event.relatedTarget instanceof Node) || !el.contains(event.relatedTarget)) el.classList.remove("is-drop");
+      });
+      el.addEventListener("drop", (event) => {
+        el.classList.remove("is-drop");
+        if (phase !== "ready" || !files.accepts(event.dataTransfer)) return;
+        event.stopPropagation();
+        files.drop(event);
+        term?.focus();
       });
       screen.addEventListener("contextmenu", (event) => {
         if (!options.onContextMenu) return;
@@ -453,4 +511,10 @@ export function mountShell(options: ShellOptions): ShellView {
   setPhase("loading");
   void start();
   return view;
+}
+
+/** The fields of a key event that say which key it is. */
+function pick(event: KeyboardEvent): Pick<KeyboardEvent, "type" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "code" | "key"> {
+  const { type, ctrlKey, metaKey, shiftKey, altKey, code, key } = event;
+  return { type, ctrlKey, metaKey, shiftKey, altKey, code, key };
 }

@@ -7,9 +7,13 @@
 //   device comes back to it;
 // * administrators get a "Keep running" switch in the title bar: their
 //   code-server, and what runs in its terminals, goes on when no window is
-//   open (`POST /api/code/keep`).
+//   open (`POST /api/code/keep`);
+// * files pasted or dropped on its terminals are typed as their paths, and
+//   files from File Station dropped on its editor open there
+//   (code-terminals.ts).
 
 import type { AppContext } from "./app";
+import { followCodeTerminals } from "./code-terminals";
 import { switchControl } from "./components";
 import { errorMessage } from "./ui";
 
@@ -48,10 +52,39 @@ export function folderOfAddress(address: string): string | null {
 export function attachCodeWindow(ctx: AppContext): void {
   let closed = false;
 
+  // Its terminals take pasted and dropped files (the frame may come later).
+  let followed: HTMLIFrameElement | null = null;
+  let stopTerminals: (() => void) | null = null;
+  const followTerminals = (frame: HTMLIFrameElement | null): void => {
+    if (!frame || frame === followed) return;
+    stopTerminals?.();
+    followed = frame;
+    stopTerminals = followCodeTerminals(ctx, frame, {
+      username: () => ctx.store.get().user?.username ?? "",
+      openFiles: (paths) => void openFiles(paths),
+    });
+  };
+
+  /** Files dropped on VS Code's editor open in it; folders stay where they are. */
+  async function openFiles(paths: string[]): Promise<void> {
+    for (const path of paths.slice(0, 20)) {
+      try {
+        const entry = await ctx.api.get<{ kind?: string }>(`/api/files/stat?path=${encodeURIComponent(path)}`);
+        if (closed) return;
+        if (entry.kind === "dir") ctx.toast.info("Folders open with File > Open Folder; drop them on a terminal to type their path.");
+        else ctx.openApp(CODE_APP, { path });
+      } catch (error) {
+        if (closed) return;
+        ctx.toast.error(errorMessage(error));
+      }
+    }
+  }
+
   // The folder VS Code shows is where the window is.
   let remembered: string | null = null;
   const follow = (): void => {
     const frame = ctx.root.querySelector<HTMLIFrameElement>(FRAME);
+    followTerminals(frame);
     let address = "";
     try {
       address = frame?.contentWindow?.location.href ?? "";
@@ -104,8 +137,11 @@ export function attachCodeWindow(ctx: AppContext): void {
   const unsubscribe = ctx.events.on("code.changed", () => void refresh());
   void refresh();
 
+  followTerminals(ctx.root.querySelector<HTMLIFrameElement>(FRAME));
+
   ctx.onDispose(() => {
     closed = true;
+    stopTerminals?.();
     clearInterval(timer);
     unsubscribe();
     ctx.window.setTitleTools?.(null);

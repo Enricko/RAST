@@ -303,7 +303,11 @@ from App Center.
 
 Shells in the browser, in tabs that survive a reload, with copy and paste
 (Ctrl+Shift+C / Ctrl+Shift+V or right-click) and settings for text size,
-colours and cursor under the gear.
+colours and cursor under the gear. A pasted picture or a file dropped on a
+shell, in Terminal and in VS Code's terminals, is uploaded to
+`.cache/rast-paste/` in your home folder and typed as its path (Claude Code
+shows it as the picture); files dragged from File Station are typed as their
+own paths.
 
 - **Administrators** get root shells once the root helper is on
   (`sudo rast terminal enable` on the server).
