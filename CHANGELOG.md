@@ -37,6 +37,14 @@ this file by `scripts/changelog-section.sh`.
   older dropped out of the catalog (PdfCraft, after the Android Emulator's
   0.2.1). It now reads every page, up to 1,000 releases.
 
+### Fixed
+
+- **Web apps with a Dockerfile that takes long to build.** RAST waited 90
+  seconds for the image of a release's Dockerfile, its base image's download
+  included, and failed the release with "the Docker helper did not answer in
+  time" while the build went on. It now waits as long as a build may take
+  (30 minutes).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
