@@ -56,6 +56,15 @@ At most 8 shells can be open on the server at once.
 - **Copy and paste**: select text and use **Copy** in the toolbar,
   Ctrl+Shift+C, or right-click → Copy. Paste with **Paste**, Ctrl+Shift+V or
   right-click → Paste. Plain Ctrl+C stays the shell's interrupt.
+- **Pictures and files**: a copied picture (a screenshot) pasted with the
+  paste key or Ctrl+V, and files dropped on the shell from your computer,
+  are uploaded to `.cache/rast-paste/` in your home folder and typed as
+  their paths, as a computer's own terminal types a dropped file's path.
+  Claude Code shows such a path as the picture. Files dragged from File
+  Station or the desktop are typed as their own paths. Ctrl+V with no
+  picture on the clipboard stays the program's own key (vim, the shell). On
+  a Mac, Ctrl+V reads the clipboard with your browser's permission; ⌘V
+  needs none. VS Code's terminals do the same.
 - **Text size**: Ctrl+= and Ctrl+- (Ctrl+0 goes back to 13 px), or the gear.
 - **Settings** (gear): text size, colours (dark, light or the desktop's),
   cursor shape and copy on select. They are kept per browser.

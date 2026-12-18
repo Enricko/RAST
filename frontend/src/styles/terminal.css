@@ -239,6 +239,12 @@
   padding: 8px 4px 4px 12px;
 }
 
+/* Files dragged over a shell: dropping types their paths. */
+.term-shell.is-drop {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
 .term-screen,
 .term-screen .xterm {
   height: 100%;

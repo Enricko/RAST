@@ -740,6 +740,7 @@ async fn terminal_is_for_administrators_and_off_until_enabled() {
         ("GET", "/api/terminal"),
         ("GET", "/api/terminal/ws"),
         ("DELETE", "/api/terminal/sessions/0123456789abcdef"),
+        ("POST", "/api/terminal/paths"),
     ] {
         let (status, _, _) = server.request(method, path, None, alice.headers()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} for a user");
@@ -759,6 +760,52 @@ async fn terminal_is_for_administrators_and_off_until_enabled() {
     assert_eq!(body["reason"], "off");
     assert_eq!(body["enableCommand"], "sudo rast terminal enable");
     // (Cross-site WebSockets: `api::terminal::same_origin`, unit tested.)
+
+    // Files pasted or dropped on a terminal are typed as their paths:
+    // administrators' shells run on the server, so they get its own paths.
+    assert_eq!(
+        upload_status(&server, &admin, "/", "notes.txt").await,
+        StatusCode::OK
+    );
+    create_share(&server, &admin, "Team").await;
+    assert_eq!(
+        upload_status(&server, &admin, "/shared/Team", "a b.txt").await,
+        StatusCode::OK
+    );
+    let paths = json!({"paths": ["/notes.txt", "/shared/Team/a b.txt", "/missing.txt", "/server/etc/hostname"]});
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/terminal/paths",
+            Some(paths.clone()),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let home = server.state.storage.homes_root.join("admin");
+    assert_eq!(
+        body["paths"][0],
+        home.join("notes.txt").display().to_string()
+    );
+    let shared = body["paths"][1].as_str().unwrap();
+    assert!(
+        shared.starts_with(&server.state.storage.shared_root.display().to_string())
+            && shared.ends_with("/a b.txt"),
+        "{shared}"
+    );
+    // Missing, and Server folders without the root helper: out of reach.
+    assert_eq!(body["paths"][2], Value::Null);
+    assert_eq!(body["paths"][3], Value::Null);
+    let many = json!({"paths": vec!["/notes.txt"; 65]});
+    let (status, _, _) = server
+        .request(
+            "POST",
+            "/api/terminal/paths",
+            Some(many),
+            admin.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // An administrator grants Terminal to alice: she gets a sandbox, which
     // needs Docker (not running here).
@@ -780,6 +827,35 @@ async fn terminal_is_for_administrators_and_off_until_enabled() {
     assert_eq!(body["available"], false);
     assert_eq!(body["reason"], "docker");
     assert_eq!(body.get("enableCommand"), None);
+
+    // Her sandbox has her home folder only, at /home/alice.
+    assert_eq!(
+        upload_status(&server, &alice, "/", "hello.txt").await,
+        StatusCode::OK
+    );
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/terminal/paths",
+            Some(paths),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"], json!([null, null, null, null]));
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/terminal/paths",
+            Some(json!({"paths": ["/hello.txt", "/"]})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["paths"],
+        json!(["/home/alice/hello.txt", "/home/alice"])
+    );
 }
 
 #[tokio::test]
