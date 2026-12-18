@@ -7,6 +7,13 @@
 //! * `POST /api/terminal/setup` — sandboxes: build the image the first time
 //!   (in the background; `GET /api/terminal` reports its progress).
 //! * `DELETE /api/terminal/sessions/{id}` — end one of the caller's shells.
+//! * `POST /api/terminal/paths` — `{"paths":["/notes.txt", …]}` (RAST
+//!   paths, as File Station shows them) → `{"paths":["…"|null, …]}`: where
+//!   the caller's shells find each one, so files pasted or dropped on a
+//!   terminal are typed as their paths. Administrators' shells run on the
+//!   server: the server's own path (Server folders included). A sandbox has
+//!   the home folder only, at `/home/<name>`; `null` for anything else, or
+//!   for a path the account cannot read.
 //! * `GET /api/terminal/ws` — WebSocket: the first text message
 //!   `{"type":"start","csrf":"…","cols":N,"rows":N,"session":"<id>"?}` opens
 //!   a new shell or (with `session`) shows an open one again. Then binary
@@ -45,6 +52,7 @@ use crate::{
     error::{AppError, AppResult},
     sandbox,
     state::AppState,
+    storage::{self, Access},
     terminal::{valid_session_id, HostSession, TerminalClient, TerminalError, MAX_SESSIONS},
 };
 
@@ -59,6 +67,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/terminal", get(overview))
         .route("/api/terminal/setup", post(setup))
         .route("/api/terminal/sessions/{id}", delete(close_session))
+        .route("/api/terminal/paths", post(shell_paths))
         .route("/api/terminal/ws", get(socket))
 }
 
@@ -105,6 +114,60 @@ async fn require_access(state: &AppState, user: &AuthUser) -> AppResult<Mode> {
         ));
     }
     Ok(mode)
+}
+
+/// The most paths one `POST /api/terminal/paths` turns.
+const MAX_PATHS: usize = 64;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathsRequest {
+    paths: Vec<String>,
+}
+
+/// POST /api/terminal/paths — where the caller's shells find RAST paths.
+async fn shell_paths(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<PathsRequest>,
+) -> AppResult<Json<Value>> {
+    let mode = require_access(&state, &user).await?;
+    if body.paths.len() > MAX_PATHS {
+        return Err(AppError::bad_request(format!(
+            "at most {MAX_PATHS} paths at a time"
+        )));
+    }
+    let mut found = Vec::with_capacity(body.paths.len());
+    for path in &body.paths {
+        found.push(shell_path(&state, &user, mode, path).await);
+    }
+    Ok(Json(json!({ "paths": found })))
+}
+
+/// Where a shell of `mode` finds the RAST path `path`; `None` when it has no
+/// way to it, or the account cannot read it.
+async fn shell_path(state: &AppState, user: &AuthUser, mode: Mode, path: &str) -> Option<String> {
+    if mode == Mode::Root {
+        if let Ok(Some(server)) = storage::server::target(&state.db, user, path).await {
+            return Some(server);
+        }
+    }
+    let resolved = state
+        .storage
+        .resolve(&state.db, user, path, Access::Read)
+        .await
+        .ok()?;
+    match mode {
+        Mode::Root => resolved.physical.to_str().map(str::to_string),
+        Mode::Sandbox => resolved.in_home.then(|| {
+            let mut inside = format!("/home/{}", user.username.to_ascii_lowercase());
+            for part in resolved.logical.relative_segments() {
+                inside.push('/');
+                inside.push_str(part);
+            }
+            inside
+        }),
+    }
 }
 
 /// Sandboxes are containers: refused while Docker is turned off.
