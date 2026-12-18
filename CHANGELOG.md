@@ -90,6 +90,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Control Panel → Alerts → Rules: no Webhook part.** Alerts go to every
+  administrator's notifications and, when turned on, by email. Discord,
+  Telegram, WhatsApp, Slack, Teams, Google Chat and webhooks are the
+  Channels tab, with RAST Pro, so one alert reaches a chat once. A webhook
+  saved by an earlier version stays unused.
 - **Deploying an app each time its folder changes moves to RAST Pro.** In
   RAST a web app is deployed when someone presses **Deploy**; its settings
   page says RAST Pro can also deploy it when the folder changes. An app that

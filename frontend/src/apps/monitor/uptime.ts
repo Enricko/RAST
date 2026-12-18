@@ -30,7 +30,6 @@ interface AlertsView {
     disk: { enabled: boolean; percent: number; minutes: number };
     containers: { enabled: boolean; minutes: number };
     email: { enabled: boolean; to: string[] };
-    webhook: { enabled: boolean; url: string };
   };
   active: ActiveAlert[];
 }
@@ -393,7 +392,7 @@ export class UptimeMonitorView {
             h(
               "div",
               { class: "mon-upt-tile-val" },
-              this.alerts?.settings.email.enabled || this.alerts?.settings.webhook.enabled ? "Connected" : "In-app",
+              this.alerts?.settings.email.enabled ? "Connected" : "In-app",
             ),
             h("div", { class: "mon-upt-tile-sub" }, "RAST Notification Center"),
           ),

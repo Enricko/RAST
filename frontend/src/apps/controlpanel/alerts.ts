@@ -1,9 +1,9 @@
 // Control Panel → Alerts (administrators). The Rules tab: what is firing
 // now, the rules (disk full, CPU or memory high for a while, a container
-// stopped), and where alerts go besides the bell: email through RAST's Mail
-// and a webhook. Ends with Reset / Apply; follows `alerts.changed` live.
-// The other tabs come with RAST Pro (see alerts-pro.ts): chat channels, a
-// live status card, uptime and history.
+// stopped), and where alerts go besides the bell: email through RAST's Mail.
+// Ends with Reset / Apply; follows `alerts.changed` live. The other tabs come
+// with RAST Pro (see alerts-pro.ts): chat channels and webhooks, a live status
+// card, uptime and history.
 
 import { apiErrorMessage } from "../../core/api";
 import { badge, banner } from "../../core/components";
@@ -38,7 +38,6 @@ export interface AlertSettings {
   cooldownMinutes: number;
   notifyResolved: boolean;
   email: { enabled: boolean; to: string[] };
-  webhook: { enabled: boolean; url: string };
 }
 
 interface Outcome {
@@ -58,7 +57,7 @@ interface ActiveAlert {
 interface AlertsView {
   settings: AlertSettings;
   active: ActiveAlert[];
-  delivery: { email: Outcome | null; webhook: Outcome | null };
+  delivery: { email: Outcome | null };
   mail: { domain: string | null; sending: boolean; from: string | null };
   docker: boolean;
   tickSecs: number;
@@ -170,7 +169,7 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
   // ---- Rules --------------------------------------------------------------
   const master = checkOption({
     label: "Turn on alerts",
-    hint: "Every administrator gets a notification here. Email and a webhook below are optional.",
+    hint: "Every administrator gets a notification here. Email below is optional.",
   });
   const disk = thresholdRule("A disk fills up", "Each disk on its own. Read-only disks are left out.", view.settings.disk, 0, "Wait");
   const cpu = thresholdRule("CPU stays high", "The average over each check, so a short spike does not count.", view.settings.cpu, 1, "For at least");
@@ -193,12 +192,6 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
   const mailNote = h("div", {});
   const emailResult = h("div", {});
 
-  // ---- Webhook ------------------------------------------------------------
-  const webhook = checkOption({ label: "Post alerts to a webhook" });
-  const webhookUrl = h("input", { class: "input", type: "url", spellcheck: false, autocomplete: "off", placeholder: "https://hooks.slack.com/services/…" }) as HTMLInputElement;
-  const webhookField = h("label", { class: "syn-field" }, h("span", { class: "syn-field-label" }, "Address"), h("span", { class: "syn-field-control" }, webhookUrl));
-  const webhookResult = h("div", {});
-
   const read = (): AlertSettings => ({
     enabled: master.input.checked,
     cpu: cpu.read(),
@@ -208,7 +201,6 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
     cooldownMinutes: cooldown.value(),
     notifyResolved: resolved.input.checked,
     email: { enabled: email.input.checked, to: lines(recipients.value) },
-    webhook: { enabled: webhook.input.checked, url: webhookUrl.value.trim() },
   });
 
   const testButton = toolButton("Send a test alert", () => void sendTest(), { icon: "bell" });
@@ -224,8 +216,6 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
     resolved.input.disabled = !on;
     email.input.disabled = !on;
     recipients.disabled = !on || !email.input.checked;
-    webhook.input.disabled = !on;
-    webhookUrl.disabled = !on || !webhook.input.checked;
     // A test with alerts off would not match what happens for real.
     testButton.disabled = !on || testing;
     testButton.title = on ? "" : "Turn on alerts to send a test.";
@@ -264,7 +254,6 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
       );
     }
     emptyOr(emailResult, outcomeLine(view.delivery.email));
-    emptyOr(webhookResult, outcomeLine(view.delivery.webhook));
   };
 
   let baseline = "";
@@ -282,8 +271,6 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
     resolved.input.checked = s.notifyResolved;
     email.input.checked = s.email.enabled;
     recipients.value = s.email.to.join("\n");
-    webhook.input.checked = s.webhook.enabled;
-    webhookUrl.value = s.webhook.url;
     sync();
     baseline = JSON.stringify(read());
     bar.setDirty(false);
@@ -307,16 +294,13 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
     testing = true;
     sync();
     try {
-      const report = await ctx.api.post<{ email: Outcome | null; webhook: Outcome | null }>("/api/alerts/test", read());
-      const failed = [report.email, report.webhook].filter((o): o is Outcome => Boolean(o && !o.ok));
-      if (failed.length) {
-        ctx.toast.error(failed.map((o) => o.detail).join(" · "));
-      } else if (report.email || report.webhook) {
-        ctx.toast.success(
-          `Test alert sent${report.email ? " by email" : ""}${report.email && report.webhook ? " and" : ""}${report.webhook ? " to the webhook" : ""}. Check that it arrived.`,
-        );
+      const report = await ctx.api.post<{ email: Outcome | null }>("/api/alerts/test", read());
+      if (report.email && !report.email.ok) {
+        ctx.toast.error(report.email.detail);
+      } else if (report.email) {
+        ctx.toast.success("Test alert sent by email. Check that it arrived.");
       } else {
-        ctx.toast.success("Test alert sent to your notifications. Turn on email or a webhook to test those too.");
+        ctx.toast.success("Test alert sent to your notifications. Turn on email to test it too.");
       }
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
@@ -351,17 +335,7 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
     resolved.el,
   ]);
   const emailSection = panelSection("Email", [email.el, h("div", { class: "syn-indent" }, recipientsField, mailNote), emailResult]);
-  const webhookSection = panelSection("Webhook", [
-    webhook.el,
-    h(
-      "div",
-      { class: "syn-indent" },
-      webhookField,
-      hint("RAST posts JSON for each alert. Slack, Mattermost and Discord incoming webhooks show it as a message; other services get the fields one by one."),
-    ),
-    webhookResult,
-  ]);
-  for (const section of [rulesSection, quietSection, emailSection, webhookSection]) {
+  for (const section of [rulesSection, quietSection, emailSection]) {
     section.addEventListener("input", changed);
     section.addEventListener("change", changed);
   }
@@ -371,10 +345,9 @@ async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise
     rulesSection,
     quietSection,
     emailSection,
-    webhookSection,
     toolbar(testButton, h("span", { class: "small muted" }, "Uses the settings on this page, saved or not.")),
     hint(
-      "Discord, Telegram, WhatsApp, Slack, Teams, Google Chat and a live status card in your chat: the ",
+      "Discord, Telegram, WhatsApp, Slack, Teams, Google Chat, webhooks and a live status card in your chat: the ",
       h("button", { class: "apro-inline-link", type: "button", onClick: () => tab.open?.("alerts", "channels") }, "Channels"),
       " tab, with RAST Pro.",
     ),
