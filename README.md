@@ -62,7 +62,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 | **Resource Monitor** | Live and 30-day CPU, memory, swap, disk, network, process and container metrics, per core, per disk and per interface. |
 | **Docker** *(optional)* | Deploy and manage Docker Compose stacks through an isolated worker. |
 | **Backup Center** *(optional)* | Database and configuration backups, optional full-server rollback snapshots, schedules, retention and restore. |
-| **Web Apps** | For administrators: deploy websites and web apps from a folder. RAST builds them, runs each in a container of its own at `/app/<name>`, and rolls back to the deployment before; they can also be packaged as RAST apps. |
+| **Web apps** | With RAST Deploy, an app of RAST Pro: deploy websites and web apps from a folder or a Git repository. RAST's engine builds them, runs each in a container of its own at `/app/<name>`, rolls back to the deployment before, and keeps them online while RAST itself restarts. |
 | **Activity Logs** | Who did what, when, and with what result — for every action. |
 | **Control Panel** | Profile and 2-factor sign-in, appearance, users and groups, shared folders, storage, mail, **Network**, **Security** (sign-in policy, firewall, iptables, fail2ban, Auto Block, certificates, CPU mitigations), components, **Update** and settings. |
 

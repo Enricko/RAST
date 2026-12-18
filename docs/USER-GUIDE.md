@@ -14,7 +14,7 @@ settings that are yours. Server owners set RAST up with
 - [WordCraft and PdfCraft](#wordcraft-and-pdfcraft)
 - [Terminal](#terminal)
 - [Resource Monitor, Docker, Backup Center and Activity Logs](#resource-monitor-docker-backup-center-and-activity-logs)
-- [Web Apps](#web-apps)
+- [Web apps with RAST Deploy](#web-apps-with-rast-deploy)
 - [Control Panel](#control-panel)
 
 ## Getting started
@@ -345,7 +345,15 @@ See [Terminal](TERMINAL.md) for the details.
 Docker and Backup Center are optional; App Center installs and removes
 them.
 
-## Web Apps
+## Web apps with RAST Deploy
+
+Web Apps is **RAST Deploy** now, an app of RAST Pro: install it in App Center
+and open it with a RAST Pro license. RAST itself keeps the engine that builds,
+runs and serves web apps, and RAST Deploy drives it. Web apps made with an
+earlier RAST keep running at their addresses and domains, with their
+databases; RAST Deploy lists them and **Take over** brings each one into its
+window, with its settings and variables. The rest of this section describes
+that window.
 
 For administrators: put a website or web app online from a folder.
 
