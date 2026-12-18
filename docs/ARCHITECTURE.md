@@ -183,11 +183,30 @@ that is not the package's. `POST /api/studio/projects/{id}/take-back` empties
 | --- | --- | --- | --- |
 | `rast.service` | `/usr/local/bin/rast serve` | `rast:rast` | HTTP API, embedded UI, SQLite, file storage, background jobs, backup scheduling, SSE event stream |
 | `rast-worker.service` | `/usr/local/bin/rast worker` | `rast-worker`, primary group `rast`, supplementary group `docker` | Privileged Docker operations for the Applications app |
+| `rast-domains.service` | `/usr/local/bin/rast domains` | `rast:rast` | The deployed web apps' domains alone (`apps_bind`), open while `rast.service` restarts or is stopped |
 
-Both units are installed from [`deploy/`](../deploy):
-[`rast.service`](../deploy/rast.service) and
-[`rast-worker.service`](../deploy/rast-worker.service). The worker is optional
-and only installed when Docker is present (or requested explicitly).
+The units are installed from [`deploy/`](../deploy):
+[`rast.service`](../deploy/rast.service),
+[`rast-worker.service`](../deploy/rast-worker.service) and
+[`rast-domains.service`](../deploy/rast-domains.service). The worker is
+optional and only installed when Docker is present (or requested explicitly).
+
+`rast serve` and `rast domains` both listen on `apps_bind`'s port
+(`SO_REUSEPORT`, `studio::domains::listen`): the kernel hands new visitors to
+whichever runs, so a stopped or restarting server does not take the apps'
+domains with it. `rast domains` runs the same router
+(`studio::domains::router` on a `studio::serve::Front`: database, settings and
+the worker client), opens the database without migrating it (the server does
+that), reads the block list again every 10 seconds, and answers a domain's
+check with the answer kept in `settings` (`webapps.probeAnswer`), as the
+server does. Apps in their containers keep running either way: the worker
+runs them, not the server.
+
+An app package whose manifest sets `app.server.outlivesRast` (an uptime watch)
+runs in a unit without `BindsTo=rast.service`: RAST leaves it running when it
+stops, and its next start replaces it with one that has a new token. A root
+helper older than the field cannot read the request, so RAST starts that app
+bound to RAST until `rast-terminal.service` restarts.
 
 `rast.service` is the only unit with `[Install] WantedBy=multi-user.target` in
 the default profile; the worker has `Wants=docker.service` (not `Requires`) so

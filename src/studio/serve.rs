@@ -16,8 +16,28 @@ use axum::{
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
-use super::{containers, deploy, SandboxProject};
-use crate::state::AppState;
+use super::{containers, deploy, SandboxProject, StudioManager};
+use crate::{config::Config, state::AppState};
+
+/// What serving a deployed app takes. RAST's server has it, and so has
+/// `rast domains`, which keeps the apps' domains open while RAST restarts
+/// or is stopped.
+#[derive(Clone)]
+pub struct Front {
+    pub db: sqlx::SqlitePool,
+    pub config: std::sync::Arc<Config>,
+    pub studio: std::sync::Arc<StudioManager>,
+}
+
+impl From<&AppState> for Front {
+    fn from(state: &AppState) -> Self {
+        Self {
+            db: state.db.clone(),
+            config: state.config.clone(),
+            studio: state.studio.clone(),
+        }
+    }
+}
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -71,7 +91,7 @@ pub fn notice(status: StatusCode, title: &str, text: &str) -> Response {
 
 /// Answer a request for the project's live release.
 pub async fn serve_project_request(
-    state: &AppState,
+    state: &Front,
     project: &SandboxProject,
     subpath: &str,
     request: Request,
@@ -99,7 +119,7 @@ pub async fn serve_project_request(
 /// Answer a request for the project's staged deployment: the newest that
 /// passed its checks and waits for Promote.
 pub async fn serve_staged_request(
-    state: &AppState,
+    state: &Front,
     project: &SandboxProject,
     subpath: &str,
     request: Request,
@@ -117,7 +137,7 @@ pub async fn serve_staged_request(
 }
 
 async fn serve_release(
-    state: &AppState,
+    state: &Front,
     project: &SandboxProject,
     live: &deploy::Release,
     subpath: &str,

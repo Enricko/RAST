@@ -1073,6 +1073,7 @@ impl Apps {
                 env,
                 sessions,
                 limits,
+                outlives_rast,
             } => self.start(&Start {
                 app: &app,
                 package: &package,
@@ -1085,6 +1086,7 @@ impl Apps {
                 env: &env,
                 sessions,
                 limits,
+                outlives_rast,
             }),
             AppAction::Stop { app } => self.stop(app.as_str()),
             AppAction::Status {} => self.status(),
@@ -1346,10 +1348,12 @@ impl Apps {
             "--service-type=exec".into(),
             "--expand-environment=no".into(),
         ];
-        let mut properties = vec![
-            format!("User={user}"),
-            format!("Group={user}"),
-            format!("BindsTo={}", self.settings.peer_unit),
+        let mut properties = vec![format!("User={user}"), format!("Group={user}")];
+        // Stopped with RAST, unless it watches over RAST.
+        if !start.outlives_rast {
+            properties.push(format!("BindsTo={}", self.settings.peer_unit));
+        }
+        properties.extend([
             format!("After={}", self.settings.peer_unit),
             "Restart=always".into(),
             "RestartSec=1s".into(),
@@ -1411,7 +1415,7 @@ impl Apps {
                 "LoadCredential=rast-app-token:{}",
                 shown(&secrets.join("token"))
             ),
-        ];
+        ]);
         if start.sessions {
             // `-`: a missing folder is skipped; `start` makes it first.
             properties.push(format!("BindPaths=-{}", shown(&app_dir.join("sessions"))));
@@ -1701,6 +1705,8 @@ pub struct Start<'a> {
     pub sessions: bool,
     /// What administrators chose for it ([`crate::resources`]).
     pub limits: crate::resources::Limits,
+    /// Runs on while RAST is stopped: no `BindsTo=` RAST's unit.
+    pub outlives_rast: bool,
 }
 
 /// What [`Apps::unit_argv`] needs besides the request.
@@ -2470,6 +2476,7 @@ pub(crate) mod tests {
             ),
             sessions: false,
             limits: crate::resources::Limits::NONE,
+            outlives_rast: false,
         }
     }
 
@@ -2584,6 +2591,25 @@ pub(crate) mod tests {
         expected.push("--".into());
         expected.push("/var/lib/rast/packages/runtimes/ai-agent/1.20.0/bin/rast-ai-agent".into());
         assert_eq!(argv, expected);
+        // An app that outlives RAST: the same unit without the binding.
+        let watching = Start {
+            outlives_rast: true,
+            ..start_action("agent")
+        };
+        let unbound = apps.unit_argv(&UnitSpec {
+            start: &watching,
+            user: "rast-app-agent",
+            version_dir: Path::new("/var/lib/rast/packages/runtimes/ai-agent/1.20.0"),
+            exe: Path::new("/var/lib/rast/packages/runtimes/ai-agent/1.20.0/bin/rast-ai-agent"),
+        });
+        let at = expected
+            .iter()
+            .position(|arg| arg == "BindsTo=rast.service")
+            .unwrap();
+        let mut without = expected.clone();
+        without.drain(at - 1..=at); // "-p" and the property
+        assert_eq!(unbound, without);
+        assert!(unbound.contains(&"After=rast.service".to_string()));
         // The secrets are in no argument.
         let joined = argv.join("\n");
         for secret in [
@@ -2826,6 +2852,7 @@ pub(crate) mod tests {
             env: s.env.clone(),
             sessions: s.sessions,
             limits: s.limits,
+            outlives_rast: s.outlives_rast,
         };
         // Not prepared: refused before anything runs.
         let error = apps.serve(to_action(&start)).unwrap_err();
@@ -3395,6 +3422,7 @@ while True:
             .unwrap(),
             sessions: false,
             limits: crate::resources::Limits::NONE,
+            outlives_rast: false,
         };
         let started = apps.serve(action(&token)).unwrap();
         assert_eq!(started["unit"], "rast-app-hwtest.service");

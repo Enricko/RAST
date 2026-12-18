@@ -104,6 +104,9 @@ enum Command {
     /// Internal: privileged administrative worker (Docker operations)
     #[command(hide = true)]
     Worker,
+    /// Internal: the web apps' domains alone, open while RAST is stopped
+    #[command(hide = true)]
+    Domains,
     /// Hardware detection (no server needed)
     #[command(hide = true)]
     Hardware {
@@ -675,6 +678,7 @@ async fn run(
                     cmd: PackagesCommand::Path { cmd },
                 } => packages_path(&cfg, cmd),
                 Command::Worker => rast::worker::run(cfg).await,
+                Command::Domains => rast::studio::domains::run(cfg).await,
                 Command::Terminal { cmd } => terminal_command(&cfg, cmd).await,
                 Command::Serve { .. }
                 | Command::Version
@@ -1170,14 +1174,15 @@ async fn serve(
     // Web Apps: their own domains, on a listener that serves nothing else.
     rast::studio::domains::spawn(state.clone());
     let apps = match cfg.apps_bind {
-        Some(bind) => match tokio::net::TcpListener::bind(bind).await {
+        // Shared with `rast domains` when it runs (rast-domains.service).
+        Some(bind) => match rast::studio::domains::listen(bind) {
             Ok(listener) => {
                 tracing::info!("web apps' domains on http://{bind}");
                 state
                     .studio
                     .domains_listen
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                let router = rast::studio::domains::router(state.clone());
+                let router = rast::studio::domains::router((&state).into());
                 Some(tokio::spawn(async move {
                     let service = router.into_make_service_with_connect_info::<SocketAddr>();
                     if let Err(error) = axum::serve(listener, service).await {

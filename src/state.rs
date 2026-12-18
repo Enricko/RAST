@@ -134,6 +134,8 @@ impl AppState {
             hardware.clone(),
             config.data_dir.clone(),
         );
+        // Shared with `rast domains`, which answers on the same port.
+        let probe_answer = crate::studio::domains::shared_probe_answer(&db).await;
         let state = Self {
             config,
             db,
@@ -145,7 +147,7 @@ impl AppState {
             docker,
             packages,
             apps,
-            studio: crate::studio::StudioManager::new(&config_worker_socket),
+            studio: crate::studio::StudioManager::new(&config_worker_socket, probe_answer),
             started_at: now_ms(),
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),

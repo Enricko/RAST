@@ -12,6 +12,10 @@
 //! nameservers where it leads and fetches [`PROBE_PATH`] from there. Only
 //! this server knows the answer ([`StudioManager::probe_answer`]). When that
 //! fails, [`judge`] says where the way to the app stops.
+//!
+//! The listener runs twice on one port: in RAST's server, and in `rast
+//! domains` ([`run`], unit `rast-domains.service`), which has nothing else
+//! to do. While RAST restarts or is stopped, the apps stay open there.
 
 use std::{
     collections::BTreeSet,
@@ -43,7 +47,12 @@ use tokio::{
     time::timeout,
 };
 
-use super::{changed, get_project, owner_may_run, serve, tunnel::Tunnel, SandboxProject};
+use super::{
+    changed, get_project, owner_may_run,
+    serve::{self, Front},
+    tunnel::Tunnel,
+    SandboxProject,
+};
 use crate::{
     config::Config,
     db::{get_setting, now_ms, set_setting},
@@ -598,6 +607,86 @@ pub async fn check_base(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
+/// What this server answers a domain's check with. Kept in the database so
+/// RAST's server and `rast domains`, which share the port, answer the same.
+pub async fn shared_probe_answer(pool: &SqlitePool) -> String {
+    const KEY: &str = "webapps.probeAnswer";
+    if let Some(answer) = get_setting(pool, KEY).await.filter(|it| !it.is_empty()) {
+        return answer;
+    }
+    let made = uuid::Uuid::new_v4().simple().to_string();
+    // The first of the two to start makes it; the other reads it.
+    let _ = sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO NOTHING",
+    )
+    .bind(KEY)
+    .bind(&made)
+    .bind(now_ms())
+    .execute(pool)
+    .await;
+    get_setting(pool, KEY)
+        .await
+        .filter(|it| !it.is_empty())
+        .unwrap_or(made)
+}
+
+/// The apps' listener, on a port RAST's server and `rast domains` share:
+/// new visitors go to whichever of the two runs.
+pub fn listen(bind: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if bind.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_reuseport(true)?;
+    socket.bind(bind)?;
+    socket.listen(1024)
+}
+
+/// `rast domains`: only the apps' domains, on the port RAST's server uses
+/// for them too, so the apps stay open while RAST restarts or is stopped.
+/// It reads RAST's database (RAST's server keeps it up to date) and asks
+/// the Docker worker where each app runs.
+pub async fn run(cfg: Config) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let Some(bind) = cfg.apps_bind else {
+        println!("rast domains: apps_bind is off in rast.toml, so there is nothing to serve");
+        return Ok(std::process::ExitCode::SUCCESS);
+    };
+    let db = crate::db::open_existing(&cfg.db_path(), 4).await?;
+    let probe = shared_probe_answer(&db).await;
+    let front = Front {
+        studio: super::StudioManager::new(&cfg.worker_socket, probe),
+        config: Arc::new(cfg),
+        db: db.clone(),
+    };
+    // Blocked addresses stay blocked here: the list is read again often.
+    crate::security::autoblock::load(&db).await;
+    let lists = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            crate::security::autoblock::load(&lists).await;
+        }
+    });
+    let listener = listen(bind)?;
+    tracing::info!("web apps' domains on http://{bind} (rast domains)");
+    let service = router(front).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
+        .with_graceful_shutdown(async {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("signal handler");
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        })
+        .await?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 /// Tell administrators that the way to the apps' domains changed.
 pub fn setup_changed(state: &AppState) {
     state
@@ -674,14 +763,12 @@ async fn under_base(pool: &SqlitePool, host: &str) -> AppResult<Option<(SandboxP
 
 /// Whether the app answers at that name now: it is live, or it has a
 /// staged deployment.
-async fn answers(state: &AppState, project: &SandboxProject, staged: bool) -> AppResult<bool> {
-    if !owner_may_run(&state.db, project.owner_id).await? {
+async fn answers(pool: &SqlitePool, project: &SandboxProject, staged: bool) -> AppResult<bool> {
+    if !owner_may_run(pool, project.owner_id).await? {
         return Ok(false);
     }
     if staged {
-        return Ok(super::deploy::staged(&state.db, &project.id)
-            .await?
-            .is_some());
+        return Ok(super::deploy::staged(pool, &project.id).await?.is_some());
     }
     Ok(project.deployed)
 }
@@ -1829,14 +1916,14 @@ pub async fn free_names(
 // ---------------------------------------------------------------- serving
 
 /// The listener for domains: no route of RAST's own.
-pub fn router(state: AppState) -> Router {
+pub fn router(front: Front) -> Router {
     Router::new()
         .fallback(serve_domain)
         .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::security::autoblock::guard,
+            front.clone(),
+            crate::security::autoblock::front_guard,
         ))
-        .with_state(state)
+        .with_state(front)
 }
 
 /// The name in a request's Host, without its port.
@@ -1864,7 +1951,7 @@ fn came_by(headers: &HeaderMap, peer: Option<IpAddr>, config: &Config) -> Option
     }
 }
 
-async fn serve_domain(State(state): State<AppState>, request: Request) -> Response {
+async fn serve_domain(State(state): State<Front>, request: Request) -> Response {
     let unknown = || {
         serve::notice(
             StatusCode::NOT_FOUND,
@@ -1888,7 +1975,7 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
                 return Ok(true);
             }
             match under_base(&state.db, &name).await? {
-                Some((project, staged)) => answers(&state, &project, staged).await,
+                Some((project, staged)) => answers(&state.db, &project, staged).await,
                 None => Ok(false),
             }
         };
@@ -1958,7 +2045,7 @@ async fn serve_domain(State(state): State<AppState>, request: Request) -> Respon
     serve::serve_project_request(&state, &project, &path, request, &site).await
 }
 
-fn probe_answer(state: &AppState) -> Response {
+fn probe_answer(state: &Front) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
         state.studio.probe_answer.clone(),
@@ -1968,7 +2055,7 @@ fn probe_answer(state: &AppState) -> Response {
 
 /// A name under the base domain: the app's live deployment, or its staged
 /// one. The proxy in front of RAST gives these names their certificates.
-async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Response {
+async fn serve_base_name(state: &Front, host: &str, request: Request) -> Response {
     let unknown = || {
         serve::notice(
             StatusCode::NOT_FOUND,
@@ -1984,7 +2071,7 @@ async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Resp
         Ok(None) => return unknown(),
         Err(e) => return e.into_response(),
     };
-    match answers(state, &project, staged).await {
+    match answers(&state.db, &project, staged).await {
         Ok(true) => {}
         Ok(false) => return unknown(),
         Err(e) => return e.into_response(),
@@ -2018,6 +2105,31 @@ async fn serve_base_name(state: &AppState, host: &str, request: Request) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_server_and_rast_domains_share_the_port_and_the_probe_answer() {
+        // Two listeners on one port: either answers while the other stops.
+        let first = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bound = first.local_addr().unwrap();
+        let second = listen(bound).unwrap();
+        drop(first);
+        let accept = tokio::spawn(async move { second.accept().await.map(|_| ()) });
+        TcpStream::connect(bound).await.unwrap();
+        accept.await.unwrap().unwrap();
+
+        // The answer is made once and read by the other program.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("rast.db");
+        let pool = crate::db::connect(&path, 2).await.unwrap();
+        let made = shared_probe_answer(&pool).await;
+        assert_eq!(made.len(), 32);
+        let other = crate::db::open_existing(&path, 2).await.unwrap();
+        assert_eq!(shared_probe_answer(&other).await, made);
+        // `rast domains` opens only a database the server made.
+        assert!(crate::db::open_existing(&folder.path().join("none.db"), 1)
+            .await
+            .is_err());
+    }
 
     const ID: &str = "1b2c3d4e-0000-4000-8000-123456789abc";
 

@@ -43,6 +43,31 @@ pub async fn connect(path: &Path, max_connections: u32) -> AppResult<SqlitePool>
     connect_with(path, max_connections, &MIGRATOR).await
 }
 
+/// Open RAST's database as another program next to the server (`rast
+/// domains`): it must be there already, and the server migrates it.
+pub async fn open_existing(path: &Path, max_connections: u32) -> AppResult<SqlitePool> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(10))
+        .foreign_keys(true)
+        .pragma("temp_store", "MEMORY");
+    SqlitePoolOptions::new()
+        .max_connections(max_connections.max(1))
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(opts)
+        .await
+        .map_err(|e| {
+            crate::error::AppError::internal(format!(
+                "cannot open database {}: {e}",
+                path.display()
+            ))
+        })
+}
+
 /// [`connect`], applying `migrator`'s migrations (another program's
 /// database, such as RAST AI's `agent.db`).
 pub async fn connect_with(

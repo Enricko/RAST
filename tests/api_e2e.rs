@@ -9108,7 +9108,7 @@ async fn a_web_app_answers_at_its_own_domain() {
         }
     };
     let visit = |host: &'static str, path: &'static str| {
-        let router = rast::studio::domains::router(server.state.clone());
+        let router = rast::studio::domains::router((&server.state).into());
         async move {
             let request = axum::http::Request::get(path)
                 .header("host", host)
@@ -9441,7 +9441,7 @@ async fn a_web_app_waits_for_promote_at_its_staging_address() {
         }
     };
     let visit = |host: String, path: String| {
-        let router = rast::studio::domains::router(server.state.clone());
+        let router = rast::studio::domains::router((&server.state).into());
         async move {
             let request = axum::http::Request::get(path)
                 .header("host", host)
