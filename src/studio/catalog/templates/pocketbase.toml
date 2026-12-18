@@ -1,0 +1,24 @@
+id = "pocketbase"
+name = "PocketBase"
+category = "Development"
+summary = "Open-source backend in one container: SQLite, auth, files and realtime API."
+description = "PocketBase provides an embedded SQLite database, realtime subscriptions, authentication, file storage and an admin dashboard, with all data persisted in /data."
+website = "https://pocketbase.io"
+color = "#b83280"
+monogram = "Pb"
+image = "ghcr.io/muchobien/pocketbase:latest"
+memoryMb = 256
+healthPath = "/api/health"
+openPath = "/_/"
+notes = [
+  "On the first start PocketBase prints a one-time superuser setup link in the app's logs; copy it from Logs or open /_/.",
+  "Database, public assets, hooks and migrations live under /data.",
+]
+
+[dockerfile]
+text = '''
+FROM ghcr.io/muchobien/pocketbase:latest
+EXPOSE 8090
+ENTRYPOINT []
+CMD ["/usr/local/bin/pocketbase", "serve", "--http=0.0.0.0:8090", "--dir=/data/pb_data", "--publicDir=/data/pb_public", "--hooksDir=/data/pb_hooks", "--migrationsDir=/data/pb_migrations"]
+'''

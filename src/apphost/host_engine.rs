@@ -1,4 +1,4 @@
-//! Host API 16 and 17: the app engine. An app package that asks for it
+//! Host API 16, 17 and 19: the app engine. An app package that asks for it
 //! (`app.server.engine` in its manifest) and that an administrator allowed
 //! (Control Panel → Hardware → Apps → Run web apps; `app_grants` permission
 //! `engine`, bound to the app id and the package id of the signed install)
@@ -54,6 +54,9 @@
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/fail` | `{error}` → `{release}`: it failed, for that reason; its container stops |
 //! | GET | `/v1/engine/apps/{id}/releases/{n}/log` | its log, as text |
 //! | POST | `/v1/engine/apps/{id}/releases/{n}/log` | `{text}` → `{release}`: lines of the package's own added to its log |
+//! | GET | `/v1/engine/catalog` | (19) `{templates:[template]}`: curated Web App Catalog templates compiled into RAST (9Router, WordPress, Ghost, n8n, …), each with its fields, database requirement, memory recommendation and Dockerfile |
+//! | GET | `/v1/engine/catalog/{id}` | (19) `{template}`: one Web App Catalog template by id (404 `unknown_template`) |
+//! | POST | `/v1/engine/apps/{id}/releases/{n}/template` | (19) `{template, values?, baseUrl?}` → `{ok, release, template, image, env, secretKeys, database, healthPath, memoryMb, openPath, notes}`: validates `values`, generates server-side secrets, unpacks the template's `Dockerfile` and helper files into the release, and returns the rendered run config for the regular `image` → `run` → `live` steps |
 //! | GET | `/v1/engine/apps/{id}/releases/{n}/output?lines=` | `{lines}`: what its container printed last |
 //!
 //! `env` is what the app gets, at most what Web Apps allows. With
@@ -112,7 +115,7 @@ use crate::{
     state::AppState,
     storage::server as server_folders,
     studio::{
-        self,
+        self, catalog,
         containers::{self, Request},
         deploy, dotenv, git, mysql, plan, project_file, SandboxProject,
     },
@@ -138,6 +141,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/engine/apps", get(list_apps).post(create_app))
         .route("/v1/engine/adoptable", get(adoptable))
         .route("/v1/engine/mysql", get(mysql_servers))
+        .route("/v1/engine/catalog", get(catalog_list))
+        .route("/v1/engine/catalog/{id}", get(catalog_get))
         .route(
             "/v1/engine/apps/{id}",
             get(get_app).patch(change_app).delete(delete_app),
@@ -171,6 +176,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/engine/apps/{id}/releases/{number}/files",
             get(download_files).put(upload_files).post(copy_files),
+        )
+        .route(
+            "/v1/engine/apps/{id}/releases/{number}/template",
+            post(apply_template),
         )
         .route(
             "/v1/engine/apps/{id}/releases/{number}/image",
@@ -2597,6 +2606,140 @@ async fn output(
     let lines = query.lines.unwrap_or(200).clamp(1, MAX_LINES);
     let lines = state.studio.logs(&project.id, number, lines).await;
     Ok(Json(json!({ "lines": lines })).into_response())
+}
+
+// --------------------------------------------------------- Web App Catalog (19)
+
+async fn catalog_list(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+) -> Answer {
+    allowed(&state, &app).await?;
+    let templates: Vec<Value> = catalog::templates().iter().map(|t| t.to_json()).collect();
+    Ok(Json(json!({ "templates": templates })).into_response())
+}
+
+async fn catalog_get(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path(id): Path<String>,
+) -> Answer {
+    allowed(&state, &app).await?;
+    let Some(template) = catalog::find(&id) else {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            "unknown_template",
+            "no catalog template has this id",
+        ));
+    };
+    Ok(Json(json!({ "template": template.to_json() })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TemplateInput {
+    template: String,
+    #[serde(default)]
+    values: BTreeMap<String, String>,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+/// POST /v1/engine/apps/{id}/releases/{number}/template: validate form values,
+/// generate secrets, unpack the template's Dockerfile and helper files into the
+/// release, and return the rendered environment and run metadata for the
+/// package's `image` → `run` → `live` steps.
+async fn apply_template(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Path((id, number)): Path<(String, u32)>,
+    Json(input): Json<TemplateInput>,
+) -> Answer {
+    let project = engine_app(&state, &app, &id).await?;
+    let Some(template) = catalog::find(input.template.trim()) else {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            "unknown_template",
+            "no catalog template has this id",
+        ));
+    };
+    let raw_base = match input
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(given) => given.to_string(),
+        None => {
+            let root = state
+                .config
+                .public_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| super::host_api::local_url(state.config.bind));
+            format!("{}/app/{}", root.trim_end_matches('/'), project.slug)
+        }
+    };
+    let base = catalog::BaseUrl::parse(&raw_base).map_err(|msg| bad("bad_base_url", &msg))?;
+    let rendered = catalog::render(template, &input.values, &base, &project.slug)
+        .map_err(|msg| bad("bad_values", &msg))?;
+
+    let busy = hold(&state, &project).await?;
+    owner_of(&state, &project).await?;
+    let release = release_of(&state, &project, number).await?;
+    usable(&release)?;
+    if release.state != "building" {
+        return Err(conflict(
+            "not_building",
+            "template files go only to a release that is being made",
+        ));
+    }
+    let (folder, files) = folders(&state, &project, number);
+    if has_files(&files) {
+        return Err(conflict("has_files", "this release has its files already"));
+    }
+    deploy::set_stage(&state, &project.id, number, "copy").await;
+    let staged = {
+        let dest = files.clone();
+        tokio::task::spawn_blocking(move || catalog::stage_into(template, &dest))
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?
+    };
+    if let Err(error) = staged {
+        let _ = tokio::fs::remove_dir_all(&files).await;
+        drop(busy);
+        return Err(AppError::internal(error).into());
+    }
+    deploy::note(
+        &folder,
+        &format!(
+            "== RAST: source ==\ntemplate {} ({}), staged by {}",
+            template.name, template.id, app.name
+        ),
+    );
+    drop(busy);
+    let release = release_of(&state, &project, number).await?;
+    studio::changed(&state, &project, "engine");
+    Ok(Json(json!({
+        "ok": true,
+        "release": release,
+        "template": {
+            "id": template.id,
+            "name": template.name,
+            "image": template.image,
+        },
+        "image": plan::DOCKERFILE,
+        "env": rendered.env,
+        "secretKeys": rendered.secret_keys,
+        "database": template.database.map(catalog::DatabaseKind::as_str),
+        "healthPath": template.health_path,
+        "memoryMb": template.memory_mb,
+        "openPath": template.open_path,
+        "notes": template.notes,
+    }))
+    .into_response())
 }
 
 #[cfg(test)]

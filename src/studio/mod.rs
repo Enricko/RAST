@@ -11,6 +11,7 @@
 //! * [`dotenv`]: the `.env` files a project brings along;
 //! * [`serve`]: the pages and the way to an app's server.
 
+pub mod catalog;
 pub mod cloudflare;
 pub mod containers;
 pub mod deploy;

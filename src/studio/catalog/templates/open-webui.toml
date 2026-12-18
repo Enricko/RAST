@@ -1,0 +1,32 @@
+id = "open-webui"
+name = "Open WebUI"
+category = "AI & automation"
+summary = "Chat with local and cloud AI models from a clean web workspace."
+description = "Open WebUI is a self-hosted chat interface for Ollama, 9Router, LiteLLM and OpenAI-compatible APIs, with multi-user accounts, document RAG and conversation history saved in /data."
+website = "https://openwebui.com"
+color = "#1f2937"
+monogram = "Ow"
+image = "ghcr.io/open-webui/open-webui:main"
+memoryMb = 1536
+healthPath = "/health"
+openPath = "/"
+notes = [
+  "The first account you create when you open Open WebUI becomes the administrator.",
+  "Connect Ollama, 9Router, LiteLLM or any OpenAI-compatible API under Admin Settings -> Connections.",
+]
+
+[[fields]]
+key = "SECRET_KEY"
+label = "Session signing key"
+kind = "secret"
+
+[env]
+WEBUI_SECRET_KEY = "${SECRET_KEY}"
+ENABLE_OLLAMA_API = "false"
+
+[dockerfile]
+text = '''
+FROM ghcr.io/open-webui/open-webui:main
+RUN chmod -R a+rX /app && mkdir -p /app/backend/data && chmod -R a+rwX /app/backend/data
+EXPOSE 8080
+'''

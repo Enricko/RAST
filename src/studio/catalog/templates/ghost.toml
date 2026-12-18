@@ -1,0 +1,56 @@
+id = "ghost"
+name = "Ghost"
+category = "Websites"
+summary = "Publish a fast blog, newsletter or membership site with RAST MySQL."
+description = "Ghost is a modern publishing platform with themes, newsletters and member subscriptions. This runs Ghost on RAST's managed MySQL database with your themes, uploads and media persisted in /data."
+website = "https://ghost.org"
+color = "#15171a"
+monogram = "Gh"
+image = "ghost:5-alpine"
+database = "mysql"
+memoryMb = 768
+healthPath = ""
+openPath = "/ghost/"
+notes = [
+  "Open /ghost/ to create your owner account and configure your publication.",
+  "Set a custom domain or base domain in RAST Deploy so Ghost links and newsletters use your public URL.",
+]
+
+[env]
+url = "{{BASE_URL}}"
+server__host = "0.0.0.0"
+server__port = "2368"
+paths__contentPath = "/data/content"
+database__client = "mysql"
+database__connection__socketPath = "${DB_SOCKET}"
+database__connection__user = "${DB_USERNAME}"
+database__connection__password = "${DB_PASSWORD}"
+database__connection__database = "${DB_DATABASE}"
+
+[dockerfile]
+text = '''
+FROM ghost:5-alpine
+RUN chmod -R a+rwX /var/lib/ghost
+COPY entrypoint.sh /usr/local/bin/rast-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/rast-entrypoint.sh
+EXPOSE 2368
+ENTRYPOINT ["/usr/local/bin/rast-entrypoint.sh"]
+CMD ["node", "current/index.js"]
+'''
+
+[[files]]
+path = "entrypoint.sh"
+executable = true
+content = '''
+#!/bin/sh
+set -e
+mkdir -p /data/content
+for dir in apps data files images logs media public settings themes; do
+  mkdir -p "/data/content/$dir"
+done
+if [ -d /var/lib/ghost/content.orig/themes ] && [ ! -e /data/content/.seeded ]; then
+  cp -rn /var/lib/ghost/content.orig/themes/. /data/content/themes/ 2>/dev/null || true
+  touch /data/content/.seeded
+fi
+exec "$@"
+'''

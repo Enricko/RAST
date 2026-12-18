@@ -1,0 +1,28 @@
+id = "uptime-kuma"
+name = "Uptime Kuma"
+category = "Monitoring"
+summary = "Watch your websites and services with status pages and alerts."
+description = "Uptime Kuma monitors HTTP, TCP, DNS and keyword checks on a schedule, publishes public status pages and sends notifications to email, Telegram, Discord and webhooks. Stores its SQLite database in /data."
+website = "https://uptime.kuma.pet"
+color = "#5cdd8b"
+monogram = "Uk"
+image = "louislam/uptime-kuma:2"
+memoryMb = 512
+healthPath = ""
+openPath = "/"
+notes = [
+  "Open Uptime Kuma, choose the built-in SQLite database and create your administrator account.",
+]
+
+[env]
+UPTIME_KUMA_HOST = "0.0.0.0"
+UPTIME_KUMA_PORT = "3001"
+UPTIME_KUMA_DATA_DIR = "/data/"
+
+[dockerfile]
+text = '''
+FROM louislam/uptime-kuma:2
+EXPOSE 3001
+ENTRYPOINT []
+CMD ["node", "server/server.js"]
+'''

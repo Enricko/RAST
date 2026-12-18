@@ -1,0 +1,41 @@
+id = "9router"
+name = "9Router"
+category = "AI & automation"
+summary = "Route AI coding tools and API calls across providers behind one domain."
+description = "9Router is a self-hosted AI gateway and OpenAI/Anthropic-compatible proxy. Connect multiple AI providers, manage fallbacks and quotas, and reach it over your RAST Deploy domain with HTTPS."
+website = "https://github.com/decolua/9router"
+color = "#4f46e5"
+monogram = "9R"
+image = "decolua/9router:latest"
+memoryMb = 512
+healthPath = ""
+openPath = "/"
+notes = [
+  "Sign in to the dashboard with the initial password you set here, then connect your AI providers and create API keys.",
+  "All router data, SQLite databases and provider settings persist in /data across redeploys.",
+]
+
+[[fields]]
+key = "INITIAL_PASSWORD"
+label = "Dashboard password"
+kind = "password"
+help = "Initial password for signing in to 9Router. Keep a copy: RAST Deploy stores it encrypted."
+
+[[fields]]
+key = "JWT_SECRET"
+label = "Session signing key"
+kind = "secret"
+
+[env]
+HOSTNAME = "0.0.0.0"
+INITIAL_PASSWORD = "${INITIAL_PASSWORD}"
+JWT_SECRET = "${JWT_SECRET}"
+
+[dockerfile]
+text = '''
+FROM decolua/9router:latest
+RUN chmod -R a+rX /app && mkdir -p /app/.next/cache && chmod -R a+rwX /app/.next
+EXPOSE 20128
+ENTRYPOINT []
+CMD ["node", "custom-server.js"]
+'''

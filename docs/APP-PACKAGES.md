@@ -884,6 +884,25 @@ The numbers start over when RAST starts again, and `epoch` (when it started,
 in milliseconds) changes then. RAST checks the rules every 30 seconds; tests
 from Control Panel are not events. Every package's server may ask.
 
+`hostApi` 19 adds the **Web App Catalog** to the app engine (`app.server.engine`
+with the `engine` grant) so packages such as RAST Deploy can offer curated
+one-click web app templates (9Router, WordPress, Ghost, Matomo, n8n, Open
+WebUI, PocketBase, Vaultwarden, Flowise, Directus, Strapi, Uptime Kuma and
+Gitea) that run inside RAST's sandboxed Web Apps engine (non-root, `/data`
+persistence, RAST domains/HTTPS, and optional RAST-managed MySQL over
+`/run/mysqld/mysqld.sock`):
+
+- `GET /v1/engine/catalog` → `{templates: […]}`: every compiled-in template
+  with its metadata, visible and secret fields, database requirement,
+  recommended memory limit, health/open paths, notes and Dockerfile preview.
+- `GET /v1/engine/catalog/{id}` → `{template}` (404 `unknown_template`).
+- `POST /v1/engine/apps/{id}/releases/{n}/template` with
+  `{template, values?, baseUrl?}` → validates `values`, generates server-side
+  secrets, unpacks the template's `Dockerfile` and helper files into release
+  `n`, and returns `{ok, release, template, image: "dockerfile", env,
+  secretKeys, database, healthPath, memoryMb, openPath, notes}` ready for the
+  regular `image` → `run` → `live` engine steps.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
