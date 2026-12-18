@@ -1,7 +1,9 @@
-// Control Panel → Alerts (administrators): what is firing now, the rules
-// (disk full, CPU or memory high for a while, a container stopped), and where
-// alerts go besides the bell: email through RAST's Mail and a webhook.
-// Ends with Reset / Apply; follows `alerts.changed` live.
+// Control Panel → Alerts (administrators). The Rules tab: what is firing
+// now, the rules (disk full, CPU or memory high for a while, a container
+// stopped), and where alerts go besides the bell: email through RAST's Mail
+// and a webhook. Ends with Reset / Apply; follows `alerts.changed` live.
+// The other tabs come with RAST Pro (see alerts-pro.ts): chat channels, a
+// live status card, uptime and history.
 
 import { apiErrorMessage } from "../../core/api";
 import { badge, banner } from "../../core/components";
@@ -10,7 +12,16 @@ import { formatDateTime, relativeTime } from "../../core/format";
 import { getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
 import { lines } from "./alert-lists";
-import { applyBar, checkOption, emptyList, hint, numberField, panelSection, toolButton, toolbar } from "./panel";
+import { renderAlertsPro, type ProTab } from "./alerts-pro";
+import { applyBar, checkOption, emptyList, hint, numberField, panelSection, tabStrip, toolButton, toolbar } from "./panel";
+
+const ALERT_TABS: Array<{ id: "rules" | ProTab; label: string }> = [
+  { id: "rules", label: "Rules" },
+  { id: "channels", label: "Channels" },
+  { id: "live", label: "Live status" },
+  { id: "uptime", label: "Uptime" },
+  { id: "history", label: "History" },
+];
 
 interface Threshold {
   enabled: boolean;
@@ -80,9 +91,43 @@ function thresholdRule(label: string, hintText: string, rule: Threshold, minMinu
 
 export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
-  let view = await ctx.api.get<AlertsView>("/api/alerts");
   host.replaceChildren();
   actions.replaceChildren();
+  let current = ALERT_TABS.some((t) => t.id === tab.section) ? (tab.section as "rules" | ProTab) : "rules";
+  const content = h("div", { class: "syn-body" });
+  let stop: () => void = () => {};
+  let shown = 0;
+  const show = async (): Promise<void> => {
+    stop();
+    stop = () => {};
+    const turn = ++shown;
+    content.replaceChildren();
+    if (current === "rules") {
+      const next = await renderRules(tab, content);
+      if (turn === shown) stop = next;
+      else next();
+    } else {
+      stop = renderAlertsPro(tab, current, content);
+    }
+  };
+  const strip = tabStrip(ALERT_TABS, current, (id) => {
+    current = id as "rules" | ProTab;
+    strip.set(id);
+    ctx.saveState({ tab: "alerts", section: id });
+    void show();
+  });
+  host.append(h("div", { class: "syn-page" }, strip.el, content));
+  await show();
+  return () => {
+    shown += 1;
+    stop();
+  };
+}
+
+/** The Rules tab, free with RAST. */
+async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise<() => void> {
+  const { ctx } = tab;
+  let view = await ctx.api.get<AlertsView>("/api/alerts");
   const realtime = getRealtime(ctx.events);
 
   // ---- Now ----------------------------------------------------------------
@@ -321,23 +366,20 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     section.addEventListener("change", changed);
   }
 
-  host.append(
-    h(
-      "div",
-      { class: "syn-page" },
-      h(
-        "div",
-        { class: "syn-body" },
-        panelSection("Now", [activeBox], { aside: h("span", { class: "small muted" }, `checked every ${view.tickSecs} seconds`) }),
-        rulesSection,
-        quietSection,
-        emailSection,
-        webhookSection,
-        toolbar(testButton, h("span", { class: "small muted" }, "Uses the settings on this page, saved or not.")),
-        h("div", { class: "syn-spacer" }),
-        bar.el,
-      ),
+  content.append(
+    panelSection("Now", [activeBox], { aside: h("span", { class: "small muted" }, `checked every ${view.tickSecs} seconds`) }),
+    rulesSection,
+    quietSection,
+    emailSection,
+    webhookSection,
+    toolbar(testButton, h("span", { class: "small muted" }, "Uses the settings on this page, saved or not.")),
+    hint(
+      "Discord, Telegram, WhatsApp, Slack, Teams, Google Chat and a live status card in your chat: the ",
+      h("button", { class: "apro-inline-link", type: "button", onClick: () => tab.open?.("alerts", "channels") }, "Channels"),
+      " tab, with RAST Pro.",
     ),
+    h("div", { class: "syn-spacer" }),
+    bar.el,
   );
   fill(view);
 

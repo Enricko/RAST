@@ -120,7 +120,7 @@ export function pageDescription(id: string, isAdmin: boolean): string {
     case "hardware":
       return "Video encoders, who uses them and which apps may";
     case "alerts":
-      return "Email and webhook alerts when a disk fills, CPU or memory stays high, or a container stops";
+      return "Rules for disks, CPU, memory and containers, and where alerts go: email, webhooks and, with RAST Pro, chats";
     case "update":
       return "RAST version and updates";
     case "settings":
