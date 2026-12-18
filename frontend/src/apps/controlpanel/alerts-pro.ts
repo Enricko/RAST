@@ -728,7 +728,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
     const editable = ov.channels.filter((c) => c.canEdit);
     const on = checkOption({
       label: "Keep a live status card in chat",
-      hint: "One message in Discord or Telegram that RAST Pro edits in place: whether this server is up, its uptime, CPU, memory and disk, your websites and ports, and the alerts on now. In Discord its “updated” time counts up by itself.",
+      hint: "A picture in Discord or Telegram that RAST Pro keeps up to date: whether this server is up, its uptime, CPU, memory and disk, your websites and ports with their last checks, and the alerts on now. It moves below each alert RAST Pro sends to that chat, so it stays the newest message there.",
     });
     const current = live.config.intervalSecs ?? (live.config.intervalMins ?? 1) * 60;
     const choices = [10, 15, 30, 60, 120, 300];
@@ -780,14 +780,11 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
       return h("div", { class: "apro-live-row" }, pick.el, h("div", { class: "syn-indent" }, state));
     });
     const refresh = toolButton("Update the cards now", () => void change(() => ctx.api.post<Overview>(`${API}/live/refresh`, {}), "The cards are up to date"), { icon: "refresh", disabled: !live.config.enabled });
-    const repost = toolButton(
-      "Post new cards",
-      () =>
-        void confirmDialog({ title: "Post new cards?", message: "Each chat gets a new card at the bottom. The old ones stay where they are and stop changing.", confirmLabel: "Post new cards", within: ctx.root }).then((yes) => {
-          if (yes) void change(() => ctx.api.post<Overview>(`${API}/live/repost`, {}), "New cards posted");
-        }),
-      { icon: "send", disabled: !live.config.enabled },
-    );
+    // Messages people write push the card up: this brings it back down.
+    const repost = toolButton("Move to the bottom", () => void change(() => ctx.api.post<Overview>(`${API}/live/repost`, {}), "The cards are at the bottom of their chats"), {
+      icon: "send",
+      disabled: !live.config.enabled,
+    });
     return [
       panelSection("Live status card", [on.el, h("div", { class: "syn-indent" }, every.el)]),
       panelSection(
