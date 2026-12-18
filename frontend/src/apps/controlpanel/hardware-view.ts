@@ -164,6 +164,7 @@ function parseGrantApp(raw: unknown): HardwareGrantApp | null {
     leases: Math.max(0, Math.round(num(e.leases))),
     sessions: typeof e.sessions === "boolean" ? e.sessions : null,
     webApps: typeof e.webApps === "boolean" ? e.webApps : null,
+    engine: typeof e.engine === "boolean" ? e.engine : null,
   };
 }
 
@@ -757,7 +758,11 @@ export const SESSIONS_SWITCH_TEXT =
 
 /** The switch's explanation under each app that asks for web apps. */
 export const WEB_APPS_SWITCH_TEXT =
-  "Lets the app see the web apps on this server and deploy them, as their owners do with Deploy. It sees no variables or databases. Each deployment shows the app's name.";
+  "Lets the app see the web apps on this server and deploy them, as their owners do with Deploy. It may also hand over a web app's files, from a repository it reads for you, and make previews of an app. Files it hands over run with that app's variables and database, so allow it for an app you trust. Each deployment shows the app's name.";
+
+/** The switch's explanation under each app that asks for the app engine. */
+export const ENGINE_SWITCH_TEXT =
+  "Lets the app make and run web apps on this server: it builds and starts them in containers, gives them domains and databases, also ones already on the server's MySQL, and decides what goes live. It may take over the apps that Web Apps runs, with their variables, and read the folders it makes apps of: any folder in an administrator's Home or a shared folder they may open. Allow it for an app you trust. Turned off, its web apps keep running as they are.";
 
 /** What the Apps tab and In use explain about browser sessions. */
 export const SESSIONS_INTRO_TEXT =

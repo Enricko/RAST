@@ -9,34 +9,41 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
-
-## [0.15.0] - 2026-12-15
-
-Each RAST server now has an ID of its own, which a license for an app package
-names, and an app package that an administrator allows can deploy the
-server's web apps (host API 14). Deploying a web app each time its folder
-changes moves to RAST Pro. The database stays at schema v51.
-
-### Highlights
-
-- **A server ID** for each server: Control Panel → System health shows it,
-  and `sudo -u rast rast server-id` prints it.
-- **Web apps for app packages**: a package an administrator allows lists the
-  server's web apps and deploys them as **Deploy** does.
-- **File Station** keeps the names of files readable in a narrow window.
-
 ### Added
 
+- **VS Code looks the same in every browser of an account.** Open editors,
+  the layout, recent and trusted folders and what extensions keep in the
+  window are kept with the account's VS Code settings in its home folder,
+  not in each browser (code-server's remote storage, used when the
+  installed code-server offers it). Each VS Code starts this way after its
+  next restart; what a browser kept before stays in that browser.
+
+- **Host API 18: RAST's own alerts for app packages.** `GET /v1/alerts`
+  gives a package's server the alerts Control Panel → Alerts has on now and
+  the ones that started or ended since the last time it asked, so a package
+  can pass them on (RAST Pro sends them to Discord, Telegram, WhatsApp and
+  other chats). See docs/APP-PACKAGES.md.
+
+- **Global Desktop Command Palette & custom keybindings.** Press
+  `Ctrl+Shift+P`, `Alt+K`, `Ctrl+K` on the desktop, or click the taskbar search
+  button to fuzzy-search open windows, launch apps, snap/arrange windows, toggle
+  themes, or enter Full Screen with Windows Keyboard Lock. Press `?` to record
+  custom shortcut bindings saved per browser.
+- **Windows & macOS desktop shortcuts, Window Switcher HUD, and Task View.**
+  Switch open windows with `Shift+Tab`, `Alt+Tab`, `Alt+\``, or `Alt+Q`, open
+  Task View / Mission Control with `Ctrl+Alt+Tab` or `Ctrl+↑`, toggle Show
+  Desktop with `Alt+D`, snap windows to halves or quarters (`Alt+Shift+Arrow`,
+  `Ctrl+Alt+Arrow`, `Ctrl+Alt+U/I/J/K/Enter`), and launch taskbar apps with
+  `Alt+1–9`, bridged cleanly across same-origin app iframes.
+
+- **Tabs from app packages on each web app's page.** An app package may add
+  up to two tabs to every web app's page in Web Apps, after Settings, with
+  `app.window.webAppTabs` in its manifest; its window module fills them
+  (`webAppTabs.<name>.mount(ctx, sdk)`, with the web app in `ctx.webApp`). A
+  tab shows only to the accounts that may open the app, leaves when the
+  package is removed and opens again on the new version after an update.
+  Without such packages Web Apps keeps its eight tabs. See *Tabs on a web
+  app's page* in `docs/APP-PACKAGES.md`.
 - **A server ID.** Each RAST server now has an ID of its own, such as
   `7KQ2M-X9D4R-0BWTF-6HN3C`, made at its first start and kept in its
   database: it stays the same through restarts and updates and comes back
@@ -53,9 +60,48 @@ changes moves to RAST Pro. The database stays at schema v51.
   and the activity log records it under the app's owner. `/v1/info` also
   gives packages the server ID
   ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+- **Private repositories and previews for app packages (host API 15).** With
+  the same Web apps permission, a package can bring a web app's files from a
+  repository RAST cannot fetch by itself (a private one it reads with a key of
+  its own): each deploy waits for its files, unpacks them inside the app only
+  and keeps the commit they come from. It can point an app from a folder at a
+  repository, and back. It can also make previews of an app, such as one per
+  pull request, at `/app/<app>-<key>/`, open to people signed in to RAST and
+  without the app's variables unless it asks for them, and remove the previews
+  it made. Deleting an app deletes its previews; **Settings** names the
+  package and can stop the handover. The Web apps switch's text now says that
+  files a package hands over run with that app's variables and database.
+  Database schema v51 → v52
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+- **An app engine for app packages (host API 16).** A package that asks for it
+  (`server.engine` in its manifest) and that an administrator allows, with the
+  new **Run web apps** switch in Control Panel → Hardware → Apps, can make and
+  run web apps through RAST: it gives each release its files, has RAST build
+  and start it in a container next to the live one, checks it, and puts it live
+  at the app's address and domains, with a database when it asks for one. It
+  can also take over an app that Web Apps runs. Web Apps shows such an app with
+  the name of the package, leaves deploying and settings to it, and can **take
+  it back** at any time; the app stays online when it changes hands, when the
+  switch is turned off and when the package is uninstalled. The package may
+  read the folders in administrators' Home and shared folders it makes apps
+  of, as the switch's text says; Server folders stay with administrators.
+  Database schema v52 → v53
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#host-api-v1)).
+- **What RAST knows of an engine app (host API 17).** A package that runs web
+  apps through the engine also learns whether the live release is running, where
+  RAST shows the live and the staged release, the app's name under the base
+  domain, its live database, the variables RAST adds for it with the project's
+  `.env` files, and what the app uses on disk. It can make the Cloudflare
+  record of a domain the app has already, and read a release's small files
+  alone to tell what a project is. See `docs/APP-PACKAGES.md`.
 
 ### Changed
 
+- **Control Panel → Alerts → Rules: no Webhook part.** Alerts go to every
+  administrator's notifications and, when turned on, by email. Discord,
+  Telegram, WhatsApp, Slack, Teams, Google Chat and webhooks are the
+  Channels tab, with RAST Pro, so one alert reaches a chat once. A webhook
+  saved by an earlier version stays unused.
 - **Deploying an app each time its folder changes moves to RAST Pro.** In
   RAST a web app is deployed when someone presses **Deploy**; its settings
   page says RAST Pro can also deploy it when the folder changes. An app that
@@ -63,18 +109,128 @@ changes moves to RAST Pro. The database stays at schema v51.
   now on. The setting's database column stays, unused, so an older RAST can
   still run on the same database.
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
 ### Fixed
 
+- **VS Code's Dart extension uses the account's own Flutter.** It still
+  found the shared, read-only Flutter folder and put it first in every
+  terminal, so `flutter run` stopped on "Read-only file system": VS Code
+  takes its extensions' PATH from a login shell, whose profile put App
+  Center's commands before the account's Flutter. VS Code's container now
+  keeps its own order there too (from VS Code's next start).
+
+- **`flutter run` from VS Code connects to the app on the Android
+  Emulator's phone.** It installed and started the app, then kept saying
+  "Connection refused" for the app's VM service, so hot reload and
+  debugging stayed off: the phone's adb runs in the Android Emulator's
+  container, where `adb forward` opened its ports. VS Code now listens on
+  each port adb forwards too and takes it to the phone through adb's socket
+  file in the home folder (a small relay on code-server's own Node, from
+  VS Code's next start).
+
+- **A click inside VS Code brings its window forward.** Windows that show a
+  page in a frame (VS Code, phpMyAdmin, DB Studio, the Android Emulator,
+  app web pages, mail messages, file previews) stayed behind another window
+  when clicked inside, also when the click went from one such window
+  straight into another. The desktop now follows which frame has the focus,
+  and a window that comes forward without a click in it (from the same
+  account's other browser, the taskbar's menu) takes the focus from a frame
+  in another window, so keys go to the window in front and a click back in
+  the frame brings its window forward again.
+- **Flutter in VS Code runs without a line in `~/.bashrc`.** The Dart and
+  Flutter extensions followed the `flutter` command to App Center's shared,
+  read-only folder and put its `bin` first in every terminal, so `flutter
+  run` stopped at "Read-only file system". VS Code now prepares each
+  person's own copy of the SDK as it starts and finds Flutter there first,
+  in its terminals and in the extensions. Flutter installed before this
+  version gets the new launcher when RAST starts.
+- **A web app's build log keeps its beginning.** A build started the log over,
+  so it no longer said which repository and commit the files came from. The
+  build's output now follows it, under a line of its own.
+- **A web app's build reaches only its own log** of its release's folder. A
+  build or its tests could replace the folder of the app's files with a link
+  to another folder on the server, which RAST then served as the app's pages
+  at its address, or kept its paths through. Builds now get the release's
+  `build.log` alone, which RAST readies before each build; RAST serves pages
+  and keeps paths only from the folder it made, never through a link in its
+  place. The Docker worker no longer makes files in a release's folder, so a
+  Dockerfile's build also works with the worker's own user, as installed.
+- **RAST stays inside a web app's folders while they change.** A deploy moves
+  kept paths into the app's `/data`, copies `/data` before the last command
+  and copies the project's folder, and others may write there meanwhile: the
+  running app, a terminal or VS Code. A folder swapped for a link at that
+  moment could lead RAST elsewhere, to put or replace a file outside the app
+  or to take one in. RAST now works through folders it holds open, never
+  through a link, and a copy that something changes meanwhile fails and says
+  what changed.
+- **Packaging a web app takes only its own pages**, also while they change: a
+  public folder that is a link to another place is refused. The version given
+  for it names the package's folder and is checked first; one such as
+  `../../../webapps` emptied another folder of RAST's.
 - File Station shows the names of files in a window of 900 to about 1,000
   pixels with the Details pane open: the list gives up its Type column first,
   then Date, where the names used to shrink to nothing.
 
-### Upgrade notes
+## [0.14.2] - 2026-12-17
 
-- Update with Control Panel → Update or `sudo rast update`. The database
-  stays at schema v51, so 0.14.0 runs on it again if you go back.
-- A web app that had **Deploy when the folder changes** on waits for
-  **Deploy** from now on.
+RAST DB Studio works for every account given the app: each one gets
+databases of its own, kept apart from the server's. The database schema stays
+at v51.
+
+### Added
+
+- **My databases in RAST DB Studio.** RAST runs RAST DB Studio (package
+  `rast-db` 0.4.0 and later) for one account at a time, in its own container
+  with the account's home folder, as it runs MySQL and phpMyAdmin for an
+  account: `POST /api/dbstudio/start` and `/stop`, `GET /api/dbstudio/status`,
+  and the account's own server below `/api/dbstudio/mine/`. Its connections,
+  SQLite files and backups stay in the account's home folder, its MySQL from
+  App Center is connected by itself, and only the account reaches it. An
+  administrator gives the app in a group's (or one account's) application
+  rules, and the window closes for an account the app is taken from. Accounts
+  other than administrators' reach no network from it; This server's
+  databases (`/api/db`) stay with administrators. See
+  [docs/MYSQL.md](docs/MYSQL.md#rast-db-studio-for-each-account).
+
+### Fixed
+
+- An app from App Center given to someone who is signed in shows in their
+  Start menu at once, and one taken away goes at once; before, it waited for
+  the page to be loaded again.
+
+## [0.14.1] - 2026-12-17
+
+PostgreSQL joins App Center's Developer tools, built from postgresql.org's
+own source, and each new official release arrives as an update. The database
+schema stays at v51.
+
+### Added
+
+- **PostgreSQL in Developer tools.** App Center lists PostgreSQL with the
+  other runtimes, in a new **Databases** group: its versions (19, 18, 17, 16)
+  install side by side and their commands (`psql`, `pg_dump`, `pg_restore`,
+  `initdb`, `pg_ctl`, `postgres`, …) work in terminals like any runtime's. A
+  PostgreSQL the server already has from its package manager shows as the
+  *System* version and keeps its own commands for services and root scripts.
+  The official catalog builds PostgreSQL from postgresql.org's source, checks
+  it against the SHA-256 postgresql.org publishes, and offers a newer official
+  release as an update.
+- **Runtimes their own repository releases.** The catalog tool (`rast
+  catalog`) takes a runtime from a repository's `<id>-v<version>` releases,
+  as it takes app packages: `packages.<id>.runtime` in `catalog.config.json`
+  holds the manifests' runtime section (`{version}` and `{major}` filled in
+  per version), `requires` what its artifacts need, and each version joins
+  the channel whose id it starts with.
 
 ## [0.14.0] - 2026-12-15
 

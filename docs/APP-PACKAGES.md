@@ -45,6 +45,17 @@ an `app` section; the `runtime` section is optional:
   installed (not on updates); uninstalling the package takes the app's
   widgets off every desktop. A widget shows only to accounts that may open
   the app. See [Widgets](#widgets) for the module side.
+- `window.webAppTabs` (optional, a module window only; RAST 0.15 and
+  later): tabs the app adds to each web app's page in Web Apps, after Web
+  Apps' own (Overview to Settings), at most 2, each `{ name, title }`
+  (`name` as for widgets; `title` up to 24 characters). A tab's id is
+  `<app id>:<name>`, and Web Apps keeps it as the page's tab
+  (`{ project, tab: "<app id>:<name>" }`). A tab shows only to accounts that
+  may open the app; it leaves the page when the package is removed or the
+  account loses the app, and opens again on the new version after an
+  update. An older RAST lists a version with this field as unsupported in
+  App Center and keeps the one installed. See
+  [Tabs on a web app's page](#tabs-on-a-web-apps-page) for the module side.
 - Access: an app with only a window may be opened by every account unless a
   group or account rule says otherwise (it does only what the person could
   do through RAST's API); an app with a server program needs an
@@ -175,6 +186,12 @@ an `app` section; the `runtime` section is optional:
   server's web apps (`/v1/webapps…`). An administrator still has to allow it.
   A RAST without host API 14 refuses the field, so a package that uses it sets
   `minRastVersion` to the first RAST with 14. See the `hostApi` 14 note below.
+  From host API 15 the same permission also hands over the files of apps from
+  Git and makes previews (see the `hostApi` 15 note).
+- `server.engine` (RAST with host API 16): `true` asks to run web apps through
+  the app engine (`/v1/engine…`). An administrator still has to allow it. A
+  RAST without host API 16 refuses the field, so a package that uses it sets
+  `minRastVersion` to the first RAST with 16. See the `hostApi` 16 note below.
 
 ## The server program
 
@@ -724,6 +741,149 @@ A package that deploys an app when its folder changes asks for the
 fingerprint now and then and deploys once it changed and then stayed the same
 for a while. RAST itself deploys a web app only when someone presses Deploy.
 
+`hostApi` 15 lets the same packages bring the files of apps from Git that RAST
+cannot fetch by itself, such as a private repository the package reads with a
+key of its own, and make previews of an app (one per pull request, say). The
+permission is the same Web apps switch; its text in Control Panel says that
+files a package hands over run with that app's variables and database.
+
+| Route | Does |
+| --- | --- |
+| `PUT /v1/webapps/{id}/handover` | `{on, gitUrl?, branch?, folder?}` → `{app}`. While on, every deploy of the app (Deploy in Web Apps too) waits for this package's files instead of fetching the repository. With `gitUrl` (an `https://` address) and `branch` (`main` when left out) the app comes from that repository from now on, an app from a folder too, whose folder is kept: `{on: false, folder: true}` takes it back there. 409 `not_git` for a folder app without `gitUrl`, `claimed` when another package hands over its files, `is_preview`, `no_folder` |
+| `GET /v1/webapps/waiting` | `{waiting: [{app, release, since}]}`: the deploys that wait for this package's files, oldest first. A deploy waits 10 minutes at most, then fails |
+| `POST /v1/webapps/{id}/releases/{number}/files?commit=` | The body is a tar archive (gzip-compressed or not, at most 1 GiB as sent) of the repository's files at `commit`, the commit's full name as Git prints it → `{release}`: the deploy goes on with them as with fetched files, and the release keeps `commit`. Or JSON `{"error": "…"}`: the package cannot get them, and the deploy fails with that text. 409 `not_waiting` once the release no longer waits for this package's files; 400 `bad_commit` |
+| `POST /v1/webapps/{id}/previews` | `{key, name, branch?, variables?, visibility?}` → `{app}`: a preview of an app from Git at `/app/<slug>-<key>/` (`key`: 1–24 lowercase letters, digits or hyphens), with the app's build, start and health check settings and this package handing over its files. It gets the app's variables only with `variables: true`, and never its database, its domains, its tests or its command before it goes live (with the variables they would reach the app's database with unmerged code); it opens to people signed in to RAST (`auth`) unless `visibility` is `public` or `private`. The same key again answers the same preview. 409 `not_git`, `is_preview`, `slug_taken`, `too_many` (10 previews per app) |
+| `DELETE /v1/webapps/{id}` | `{deleted: true}`: removes a preview this package made, as Delete in Web Apps does; 403 `not_yours` for any other app, 409 `busy` while it is being deployed |
+
+An app also has `visibility`, `filesFrom` (the app id of the package that
+hands over its files), `previewOf` (the app a preview previews) and `madeBy`
+(the package that made a preview); each is `null` when it does not apply.
+The archive is unpacked with care: a path that leads outside the app fails
+the deploy, links that lead outside are left out, and so are devices, pipes
+and hard links; 400,000 files and 4 GiB unpacked at most. Deleting an app in
+Web Apps deletes its previews too, and its **Settings** names the package
+that hands over the files, with **Fetch it myself** to stop that (a package
+that is gone, say). The activity log files `webapp.handover`,
+`webapp.preview` and `webapp.delete` under the app's owner, naming the
+package.
+
+`hostApi` 16 adds the app engine: a package makes and runs web apps of its own
+through RAST, or takes over those that Web Apps runs. The routes are for an app
+whose manifest declares `server.engine`, while an administrator keeps the
+**Run web apps** switch on in Control Panel → Hardware → Apps (off by default,
+a switch of its own next to Web apps; it goes with the package, and taking it
+back takes effect at the app's next request). Its web apps keep running as they
+are when the switch is turned off or the package is uninstalled.
+
+The switch hands the package the web apps: it may take over those Web Apps
+runs, with their variables, give an app a database that is on the server's
+MySQL already, as an administrator can in Web Apps, and read any folder in an
+administrator's Home or a shared folder they may open, to make an app of it. Server folders stay with
+administrators: root reads them, so a package names none, and an app of one
+that an administrator made in Web Apps keeps its folder when a package adopts
+it.
+
+RAST does each step and the package decides which steps, when, and what
+happens when one does not work. An app has releases. A release gets its files,
+may be built and tested, is started next to the live one (or is pages, which
+RAST serves itself), and goes live:
+
+| Route | Does |
+| --- | --- |
+| `GET /v1/engine/apps` | `{apps}`: the web apps this package runs |
+| `GET /v1/engine/adoptable` | `{apps}`: those it may take over: the ones Web Apps runs, and those of a package that is no longer installed |
+| `POST /v1/engine/apps` | `{name, ownerId, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`: a new web app at `/app/<slug>/`. Its owner is an active administrator (400 `bad_owner`); `folder` is one in Home or a shared folder the owner may read (403 `server_folder` for a Server folder). Without `folder` and `gitUrl` the package sends the files |
+| `GET /v1/engine/apps/{id}` | `{app, releases, domains, now}`: the app, its newest 30 releases and its domains; `now` from `hostApi` 17, see below |
+| `PATCH /v1/engine/apps/{id}` | `{name?, slug?, visibility?, folder?, gitUrl?, gitBranch?}` → `{app}`; 409 `slug_taken`. A new `folder` is one in Home or a shared folder (403 `server_folder`); the app's own folder stays, also a Server folder an administrator chose in Web Apps |
+| `DELETE /v1/engine/apps/{id}` | `{deleted: true}`: its containers, releases, images, data, domains and database users go; its databases stay |
+| `POST /v1/engine/apps/{id}/adopt` | `{by?}` → `{app, settings, variables}`: the package runs the app from now on, and what is live stays. `settings` and `variables` are those Web Apps has for it, for the package to keep; `by` is the administrator who asked. 409 `run_by_other` while another installed package runs it |
+| `POST /v1/engine/apps/{id}/stop` | `{app}`: its address says it is stopped, and its containers stop |
+| `POST /v1/engine/apps/{id}/live` | `{release, others?}` → `{app}`: people get this release from now on. `others: "keep"` leaves the other releases running, for going back quickly: send it again without `others` once this one proved itself. The others then stop, except a staged one, and this one also starts again with the server. 409 `not_ready` before it ran or its pages were found, `not_running`, `failed`, `no_files` |
+| `GET /v1/engine/apps/{id}/folder` | `{fingerprint}`, as from `/v1/webapps/{id}/folder` |
+| `GET /v1/engine/apps/{id}/env` | (`hostApi` 17) `{given, files}`: the variables RAST adds for the live release's database, and the project's `.env` files, as Web Apps shows them |
+| `GET /v1/engine/apps/{id}/disk` | (`hostApi` 17) `{bytes}`: what its releases and its data use |
+| `GET /v1/engine/mysql?ownerId=` | the MySQL servers an app of this administrator may use, with their databases |
+| `POST /v1/engine/apps/{id}/domains` | `{domain, record?}` → `{app, domains}`: adds a domain and checks it; `record: true` makes its DNS record too when RAST has a Cloudflare token (`recordMade`, or `recordError`) |
+| `POST /v1/engine/apps/{id}/domains/{domain}/check` | `{app, domains}` after a new check |
+| `POST /v1/engine/apps/{id}/domains/{domain}/record` | (`hostApi` 17) `{app, domains, recordMade}`: makes the DNS record of a domain the app has already, at Cloudflare. 404 `unknown_domain`, 409 `no_token` while RAST has no Cloudflare token |
+| `DELETE /v1/engine/apps/{id}/domains/{domain}` | `{app, domains}` |
+| `POST /v1/engine/apps/{id}/releases` | `{by?, commit?, kind?}` → `{release}`: a new release, `building` and without files. `by` is who it shows as made by (the package's name when left out) |
+| `GET /v1/engine/apps/{id}/releases/{n}` | `{release}` |
+| `DELETE /v1/engine/apps/{id}/releases/{n}` | `{release}`: its container stops and its files and images go; its log stays. 409 `is_live` |
+| `PUT /v1/engine/apps/{id}/releases/{n}/files?commit=` | The body is a tar archive (gzip-compressed or not, at most 1 GiB as sent) → `{ok, release}`. 400 `bad_archive` for one that leads outside the release, 409 `has_files` |
+| `POST /v1/engine/apps/{id}/releases/{n}/files` | `{from: "folder" \| "git", gitUrl?, gitBranch?}` → `{ok, release, error?}`: RAST copies the app's folder, or fetches a public repository. 409 `no_folder`, `no_repository` |
+| `GET /v1/engine/apps/{id}/releases/{n}/files` | its files as a tar.gz, without what a build makes (such as `node_modules`), at most 512 MiB. A link goes in as a link; RAST follows none, also when the running release changes its files meanwhile. `?small=<bytes>` (`hostApi` 17): larger files are there but empty, for telling what a project is without fetching its pictures and videos |
+| `POST /v1/engine/apps/{id}/releases/{n}/image` | `{ok, release, error?}`: builds its image from its `Dockerfile` |
+| `POST /v1/engine/apps/{id}/releases/{n}/build` | `{command, image?, env?, database?, tests?}` → `{ok, release, error?}`: runs `command` once in its folder; what it prints goes to its log |
+| `POST /v1/engine/apps/{id}/releases/{n}/run` | `{command, image?, env?, database?, persist?, health?}` → `{ok, release, error?}`: starts it next to the live one and waits until it answers, at `health` or with anything at `/`. `persist` names paths kept in `/data` between releases. At most 4 releases of an app run at once (409 `too_many_running`) |
+| `POST /v1/engine/apps/{id}/releases/{n}/pages` | `{publicDir?}` → `{ok, release, error?}`: it is pages, served from that folder of it (found as Web Apps finds it when left out) |
+| `POST /v1/engine/apps/{id}/releases/{n}/check` | `{path?}` → `{running, healthy, status}`: asks the running release once |
+| `POST /v1/engine/apps/{id}/releases/{n}/exec` | `{command, snapshot?, log?}` → `{ok, output, release}`: runs a command in the running release, after keeping a copy of `/data` with `snapshot: true`. Its output goes to the log unless `log` is `false` |
+| `POST /v1/engine/apps/{id}/releases/{n}/stage` | `{release}`: it waits at its staging address; the one staged before it stops |
+| `POST /v1/engine/apps/{id}/releases/{n}/stop` | `{release}`: its container stops; 409 `is_live` |
+| `POST /v1/engine/apps/{id}/releases/{n}/fail` | `{error}` → `{release}`: it failed, for that reason, and its container stops; 409 `is_live` |
+| `GET`, `POST /v1/engine/apps/{id}/releases/{n}/log` | its log as text; `{text}` adds lines of the package's own |
+| `GET /v1/engine/apps/{id}/releases/{n}/output?lines=` | `{lines}`: what its container printed last |
+
+Apps and releases are as in `hostApi` 14, and an app also has `runBy`: the app
+id of the package that runs it, `null` for Web Apps. An app without a folder
+and a repository has the `source` `package`. A step that ran and did not work
+answers 200 with `ok: false` and the reason; the release stays `building`
+until the package says `fail` or goes on with it. One step at a time changes
+an app: another one meanwhile gets 409 `busy`. A step goes on to its end when
+the package stops waiting for the answer; the release then tells how it went.
+A restart of RAST fails the releases that were being made. RAST removes no
+release by itself: the package removes those it no longer needs.
+
+`env` is what the app gets: RAST keeps none of it, so the package gives it at
+each `run`. With `database: {server, name?}` (`server` is `account`, the
+owner's own MySQL, or `server`, the one of the server) RAST makes the database
+and a user that may use only it, and adds the connection's variables where
+`env` has none of those names; `${NAME}` in `env` is filled in from them.
+`image` is empty for RAST's own image with App Center's runtimes,
+`dockerfile` after `image`, or one of the language images Web Apps knows.
+
+`now` (`hostApi` 17) is what RAST knows of the app as it runs: `running`
+(whether the live release is there to answer; `null` while nothing is live or
+the app is stopped), `previewUrl` and `stagingUrl` (where RAST shows
+administrators the live and the staged release, also in a frame of the
+package's window; `null` without one), `base` and `baseUrl` (the app's name
+under the server's base domain, `{domain, state, taken}`, and its address once
+it opens the app) and `database` (the live release's, `{server, name, user}`).
+From `hostApi` 17 a release's log also keeps what it said before its build:
+where its files came from and the package's own lines.
+
+Web Apps shows an app that a package runs, names the package and leaves
+changing it to the package: deploying, its settings, variables and domains
+answer 409 there and at the `/v1/webapps` routes (`engine_app`). An
+administrator can take the app back in Web Apps: it stays online, releases
+that were being made fail, and Web Apps goes on with the settings and
+variables it has for it. The activity log files `webapp.create`,
+`webapp.adopt`, `webapp.deploy`, `webapp.stop`, `webapp.delete` and
+`webapp.domain.…` under the app's owner, naming the package, and
+`webapp.take_back` under the administrator.
+
+`hostApi` 18 tells packages about RAST's own alerts, the ones Control Panel →
+Alerts sets (disks, CPU, memory and containers), for a package that passes
+them on, such as to a chat. `GET /v1/alerts?after=<seq>` answers
+
+```json
+{
+  "epoch": 1797571200000,
+  "seq": 42,
+  "enabled": true,
+  "active": [{ "key": "disk:/", "title": "Disk / is 96% full", "severity": "error", "since": 1797572404000, "notified": true }],
+  "events": [{ "seq": 42, "key": "disk:/", "kind": "firing", "severity": "error", "title": "Disk / is 96% full", "body": "4.0 GB free of 100 GB.", "at": 1797572404000 }]
+}
+```
+
+`active` are the alerts on now; `events` the ones that started (`firing`) or
+ended (`resolved`) after the event numbered `after`: every event RAST keeps
+(the last 200) without it. A package asks again with the `seq` it was given.
+The numbers start over when RAST starts again, and `epoch` (when it started,
+in milliseconds) changes then. RAST checks the rules every 30 seconds; tests
+from Control Panel are not events. Every package's server may ask.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
@@ -786,6 +946,41 @@ title (`"loading"`, `"live"`, `"stale"`, `"unavailable"`, `"denied"`,
 window, and `onDispose(callback)`. `mount` may return `{ destroy() }`, called
 when the widget leaves the desktop. Keep widgets small: a card is about 280 by
 200 pixels.
+
+### Tabs on a web app's page
+
+A tab named in `window.webAppTabs` is mounted from the same window module, each
+time someone opens it:
+
+```js
+export default {
+  mount(ctx, sdk) { /* the window */ },
+  webAppTabs: {
+    backups: {
+      async mount(ctx, sdk) {
+        const runs = await ctx.api.get(`/api/backups/apps/${ctx.webApp.id}`);
+        ctx.root.textContent = `${runs.length} backups of ${ctx.webApp.name}`;
+        return { destroy() {} };
+      },
+    },
+  },
+};
+```
+
+Web Apps draws the page, its header and the tab strip; `ctx` gives the tab
+`webApp` (`{ id, name }`: the id is the one the host API's `/v1/webapps`
+uses), its content area `root` (the page scrolls it, with Web Apps'
+padding), `api`, `toast`, `openApp(id, params?)` and `onDispose(callback)`.
+`mount` may return `{ destroy() }`, called when the tab closes: another tab,
+another web app, or the window closing. While `mount` runs the tab says it
+is opening; when it throws, the tab says so with a Try again button. The
+window module's styles are loaded before `mount`, as for the window.
+
+What the tab shows and does is the app's, through the app's own API: Web
+Apps passes nothing else and adds no rights. Keep anything a tab must not do
+for some accounts behind the app's server, which sees who asks (the
+`X-Rast-User` header); a check in the module's code is no protection, since
+anyone can change it in the browser.
 
 `frontend/scripts/build-app.mjs <entry.ts> <out dir>` bundles a window
 (`app.js` + `app.css`), pointing imports of those core modules at the SDK.

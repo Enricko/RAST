@@ -38,3 +38,11 @@ test("WebBridge relays <app>:notify / rastNotify messages safely to host", () =>
     persist: false,
   });
 });
+
+test("ToastCenter keeps normal toasts ephemeral unless persist is explicitly true", async () => {
+  const { shouldPersistToast } = await import("../src/core/toast");
+  assert.equal(shouldPersistToast(), false);
+  assert.equal(shouldPersistToast({}), false);
+  assert.equal(shouldPersistToast({ persist: false }), false);
+  assert.equal(shouldPersistToast({ persist: true }), true);
+});

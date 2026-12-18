@@ -7,7 +7,8 @@ import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHand
 import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
-import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, onFullscreenChange, toggleFullscreen } from "../core/fullscreen";
+import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, lockFullscreenKeys, onFullscreenChange, toggleFullscreen, unlockFullscreenKeys } from "../core/fullscreen";
+import { bridgeSameOriginIframes, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
 import { detectPlatform, startMenuHint, watchOsKeyTap } from "../core/os-key";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { MeResponse, Settings } from "../core/types";
@@ -33,6 +34,8 @@ import { WindowManager, type SnapPlace, type WindowInfo, type WindowPlacement } 
 import { sameRect } from "../core/snap";
 import { setFavicon } from "./brand";
 import { forcePasswordChange, forceTwoFactorSetup, showAboutDialog, showShortcutsDialog } from "./dialogs";
+import { createCommandPalette } from "./command-palette";
+import { createWindowSwitcher } from "./window-switcher";
 import {
   buildClockPanel,
   buildNotificationsPanel,
@@ -955,8 +958,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     );
   }
 
+  let customBindings: CustomKeybindings = loadCustomKeybindings();
+
   function showShortcuts(): void {
-    showShortcutsDialog();
+    showShortcutsDialog({
+      onChange: () => {
+        customBindings = loadCustomKeybindings();
+      },
+      onToggleFullscreen: () => switchFullscreen(),
+      fullscreenSupported: fullscreenSupported(),
+    });
   }
 
   function showAbout(): void {
@@ -1048,7 +1059,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       { label: "Personalize…", icon: "wallpaper", onClick: () => showPersonalize() },
       { label: "Display settings…", icon: "monitor", onClick: () => openDisplaySettings() },
       { label: "Widgets…", icon: "activity", onClick: () => widgets.openCatalog() },
-      { label: "Show desktop", icon: "monitor", onClick: () => wm.minimizeAll(), disabled: wm.list().length === 0 },
+      { label: "Task View", icon: "sessions", shortcut: "Ctrl+Alt+Tab", onClick: () => switcher.toggleTaskView(true) },
+      { label: "Show desktop", icon: "monitor", shortcut: "Alt+D", onClick: () => toggleShowDesktop(), disabled: wm.list().length === 0 },
       ...fullscreenMenuItem(),
       "separator",
       { label: "Open Control Panel", icon: "control", onClick: () => openAccount("profile") },
@@ -1199,8 +1211,24 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   );
   if (!options.solo) void notifications.refresh();
 
+  const paletteButton = h(
+    "button",
+    {
+      class: "tray-button taskbar-palette-btn",
+      type: "button",
+      ariaLabel: "Command Palette",
+      onClick: () => {
+        closePanel();
+        commandPalette.toggle();
+      },
+    },
+    iconSvg("search", 16),
+  );
+  paletteButton.dataset.tip = "Command Palette (Ctrl+Shift+P / Alt+K)";
+
   taskbar.append(
     startButton,
+    paletteButton,
     taskbarApps,
     h("div", { class: "taskbar-tray" }, connectionButton, notificationButton, themeButton, fullscreenButton, clockButton, userButton),
   );
@@ -2066,6 +2094,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       accessRefreshTimer = window.setTimeout(() => {
         accessRefreshTimer = undefined;
         void refreshAccess();
+        // Package apps given or taken away show or go at once.
+        void refreshPackageApps();
       }, 250);
     }),
   );
@@ -2080,6 +2110,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       accessRefreshTimer = window.setTimeout(() => {
         accessRefreshTimer = undefined;
         void refreshAccess();
+        // A new role opens or closes administrators' package apps.
+        void refreshPackageApps();
       }, 250);
     }),
   );
@@ -2104,8 +2136,186 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     return Boolean(el.closest("input, textarea, select, [contenteditable='true']"));
   };
 
+  const isInTerminal = (target: EventTarget | null): boolean => {
+    const el = target as HTMLElement | null;
+    if (!el) return false;
+    return Boolean(el.closest(".xterm, .terminal-stage"));
+  };
+
+  const isInOverlay = (target: EventTarget | null): boolean => {
+    const el = target as HTMLElement | null;
+    if (!el) return Boolean(panel);
+    return Boolean(panel || el.closest(".menu-panel, .context-menu, .modal-backdrop, .snap-flyout"));
+  };
+
+  // Smart Show Desktop toggle (Win+D / Alt+D):
+  // remembers the visible windows and restores them on the next toggle.
+  let desktopRestoreIds: string[] = [];
+  let desktopRestoreFocus: string | null = null;
+  function toggleShowDesktop(): void {
+    const all = wm.list();
+    if (all.length === 0) return;
+    const visible = all.filter((w) => !w.minimized);
+    if (visible.length > 0) {
+      desktopRestoreIds = visible.map((w) => w.id);
+      desktopRestoreFocus = wm.focusedWindowId();
+      wm.minimizeAll();
+      return;
+    }
+    const existing = new Set(all.map((w) => w.id));
+    const toRestore = desktopRestoreIds.filter((id) => existing.has(id));
+    const ids = toRestore.length > 0 ? toRestore : all.map((w) => w.id);
+    for (const id of ids) wm.activate(id);
+    if (desktopRestoreFocus && existing.has(desktopRestoreFocus)) {
+      wm.activate(desktopRestoreFocus);
+    }
+    desktopRestoreIds = [];
+    desktopRestoreFocus = null;
+  }
+
+  const switcher = createWindowSwitcher({
+    host: desktop,
+    wm,
+    onShowDesktop: () => toggleShowDesktop(),
+    onOpenStart: () => toggleStartPanel(startButton),
+  });
+  disposers.push(() => switcher.destroy());
+
+  const commandPalette = createCommandPalette({
+    host: desktop,
+    wm,
+    visibleApps,
+    openApp: (appId, params) => openApp(appId, params),
+    actions: {
+      showDesktop: () => toggleShowDesktop(),
+      openTaskView: () => switcher.toggleTaskView(true),
+      toggleFullscreen: () => switchFullscreen(),
+      isFullscreen: () => isFullscreen(),
+      fullscreenSupported: () => fullscreenSupported(),
+      toggleTheme: () => themeButton.click(),
+      showShortcuts: () => showShortcuts(),
+      showPersonalize: () => showPersonalize(),
+      showDisplay: () => openDisplaySettings(),
+      showAbout: () => showAbout(),
+    },
+  });
+  disposers.push(() => commandPalette.destroy());
+
+  function runDesktopAction(action: DesktopShortcutAction): void {
+    switch (action.kind) {
+      case "command-palette":
+        closePanel();
+        if (switcher.isOpen()) switcher.close(false);
+        commandPalette.toggle();
+        return;
+      case "switch-next":
+        closePanel();
+        switcher.step(1, action.holdKey);
+        return;
+      case "switch-prev":
+        closePanel();
+        switcher.step(-1, action.holdKey);
+        return;
+      case "task-view":
+        closePanel();
+        switcher.toggleTaskView();
+        return;
+      case "show-desktop":
+        closePanel();
+        if (switcher.isOpen()) switcher.close(false);
+        toggleShowDesktop();
+        return;
+      case "start-menu":
+        if (switcher.isOpen()) switcher.close(false);
+        toggleStartPanel(startButton);
+        return;
+      case "close-window": {
+        const id = wm.focusedWindowId();
+        if (id) wm.close(id);
+        return;
+      }
+      case "minimize-window": {
+        const id = wm.focusedWindowId();
+        if (id) wm.minimize(id);
+        return;
+      }
+      case "toggle-maximize": {
+        const id = wm.focusedWindowId();
+        if (id) wm.toggleMaximize(id);
+        return;
+      }
+      case "snap-left": {
+        const id = wm.focusedWindowId();
+        if (id) wm.snapTo(id, { x: 0, y: 0, w: 0.5, h: 1 }, { layout: "halves" });
+        return;
+      }
+      case "snap-right": {
+        const id = wm.focusedWindowId();
+        if (id) wm.snapTo(id, { x: 0.5, y: 0, w: 0.5, h: 1 }, { layout: "halves" });
+        return;
+      }
+      case "snap-up": {
+        const id = wm.focusedWindowId();
+        if (!id) return;
+        const win = wm.list().find((w) => w.id === id);
+        if (win && !win.maximized) wm.toggleMaximize(id);
+        return;
+      }
+      case "snap-down": {
+        const id = wm.focusedWindowId();
+        if (!id) return;
+        if (!wm.restoreFloating(id)) wm.minimize(id);
+        return;
+      }
+      case "snap-top-left": {
+        const id = wm.focusedWindowId();
+        if (id) wm.snapTo(id, { x: 0, y: 0, w: 0.5, h: 0.5 }, { layout: "quarters" });
+        return;
+      }
+      case "snap-top-right": {
+        const id = wm.focusedWindowId();
+        if (id) wm.snapTo(id, { x: 0.5, y: 0, w: 0.5, h: 0.5 }, { layout: "quarters" });
+        return;
+      }
+      case "snap-bottom-left": {
+        const id = wm.focusedWindowId();
+        if (id) wm.snapTo(id, { x: 0, y: 0.5, w: 0.5, h: 0.5 }, { layout: "quarters" });
+        return;
+      }
+      case "snap-bottom-right": {
+        const id = wm.focusedWindowId();
+        if (id) wm.snapTo(id, { x: 0.5, y: 0.5, w: 0.5, h: 0.5 }, { layout: "quarters" });
+        return;
+      }
+      case "taskbar-slot": {
+        const buttons = taskbarApps.querySelectorAll<HTMLButtonElement>(".taskbar-app");
+        buttons[action.index]?.click();
+        return;
+      }
+    }
+  }
+
+  if (fullscreenSupported()) {
+    disposers.push(
+      onFullscreenChange(() => {
+        if (isFullscreen()) void lockFullscreenKeys();
+        else unlockFullscreenKeys();
+      }),
+    );
+  }
+
+  let altConsumed = false;
+
   const onKeyDown = (event: KeyboardEvent): void => {
     if (dialogOpen()) return;
+    if (commandPalette.isOpen()) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        commandPalette.close();
+      }
+      return;
+    }
+    if (switcher.handleKeyDown(event)) return;
     if (event.key === "Escape") {
       if (panel) {
         closePanel();
@@ -2113,8 +2323,25 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       }
       return;
     }
+    // Desktop-level Ctrl+K opens Command Palette when not inside an input, terminal, or app that owns Ctrl+K (e.g. RAST DB Studio).
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.code === "KeyK" || event.key.toLowerCase() === "k") &&
+      !isEditable(event.target) &&
+      !isInOverlay(event.target) &&
+      !isInTerminal(event.target) &&
+      !(event.target instanceof Element && event.target.closest(".rdb"))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      runDesktopAction({ kind: "command-palette" });
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.code === "Space") {
       event.preventDefault();
+      if (switcher.isOpen()) switcher.close(false);
       toggleStartPanel(startButton);
       return;
     }
@@ -2123,14 +2350,50 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       switchFullscreen();
       return;
     }
+    const action = matchDesktopShortcut(
+      event,
+      platform,
+      {
+        editable: isEditable(event.target),
+        inOverlay: isInOverlay(event.target),
+        switcherOpen: switcher.isOpen(),
+        inTerminal: isInTerminal(event.target),
+      },
+      customBindings,
+    );
+    if (action) {
+      if (event.altKey) altConsumed = true;
+      event.preventDefault();
+      event.stopPropagation();
+      runDesktopAction(action);
+      return;
+    }
     if (isEditable(event.target)) return;
     if (event.key === "?" || ((event.ctrlKey || event.metaKey) && event.key === "/")) {
       event.preventDefault();
       showShortcuts();
     }
   };
-  document.addEventListener("keydown", onKeyDown);
-  disposers.push(() => document.removeEventListener("keydown", onKeyDown));
+
+  const onKeyUp = (event: KeyboardEvent): void => {
+    if (switcher.handleKeyUp(event)) {
+      if (event.key === "Alt") altConsumed = false;
+      return;
+    }
+    // Prevent Windows Chrome/Edge from focusing the browser menu bar after an Alt+* desktop shortcut.
+    if (event.key === "Alt" && altConsumed) {
+      altConsumed = false;
+      event.preventDefault();
+    }
+  };
+
+  window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("keyup", onKeyUp, true);
+  disposers.push(() => {
+    window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("keyup", onKeyUp, true);
+  });
+  disposers.push(bridgeSameOriginIframes(windowsLayer, { onKeyDown, onKeyUp }));
   // Tap ⌘ Cmd (Mac) / the Windows key: open or close the start menu.
   disposers.push(
     watchOsKeyTap(() => {
@@ -2165,7 +2428,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       event.clientY,
       [
         { label: "Open start menu", icon: "logo", shortcut: startMenuHint().short, onClick: () => toggleStartPanel(startButton) },
-        { label: "Show desktop", icon: "monitor", onClick: () => wm.minimizeAll(), disabled: wm.list().length === 0 },
+        { label: "Command Palette", icon: "search", shortcut: "Ctrl+Shift+P", onClick: () => commandPalette.open() },
+        { label: "Task View", icon: "sessions", shortcut: "Ctrl+Alt+Tab", onClick: () => switcher.toggleTaskView(true) },
+      { label: "Show desktop", icon: "monitor", shortcut: "Alt+D", onClick: () => toggleShowDesktop(), disabled: wm.list().length === 0 },
         ...fullscreenMenuItem(),
         "separator",
         ...TASKBAR_POSITIONS.map((position) => ({

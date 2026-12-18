@@ -2927,6 +2927,7 @@ mod tests {
                 env: AppEnv::default(),
                 sessions: false,
                 limits: crate::resources::Limits::NONE,
+                outlives_rast: false,
             })
             .await
             .unwrap();

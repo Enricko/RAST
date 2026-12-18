@@ -57,8 +57,9 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
         || crate::codeserver::proxy::is_phpmyadmin_path(path)
     {
         Some(crate::codeserver::PHPMYADMIN.app_id)
-    } else if path == "/api/studio" || path.starts_with("/api/studio/") {
-        Some("studio")
+    } else if path == "/api/dbstudio" || path.starts_with("/api/dbstudio/") {
+        // RAST DB Studio for the account's own databases: the package's app.
+        Some(crate::codeserver::DB_STUDIO.app_id)
     } else if path == "/api/ai" || path.starts_with("/api/ai/") {
         Some("agent")
     } else if path == "/api/mail" || path.starts_with("/api/mail/") {
@@ -147,5 +148,9 @@ mod tests {
         assert_eq!(app_for_path("/code/"), Some("vscode"));
         assert_eq!(app_for_path("/code/stable-1/static/a.js"), Some("vscode"));
         assert_eq!(app_for_path("/codex"), None);
+        // RAST DB Studio for the account: the package's app.
+        assert_eq!(app_for_path("/api/dbstudio/status"), Some("db"));
+        assert_eq!(app_for_path("/api/dbstudio/mine/connections"), Some("db"));
+        assert_eq!(app_for_path("/api/dbstudiox"), None);
     }
 }

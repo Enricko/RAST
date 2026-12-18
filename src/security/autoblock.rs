@@ -148,15 +148,35 @@ pub fn is_blocked(ip: IpAddr) -> bool {
 
 /// Middleware: answer a blocked address with 403 before anything else runs.
 pub async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    match refusal(&request, &state.config) {
+        Some(refused) => refused,
+        None => next.run(request).await,
+    }
+}
+
+/// [`guard`] for the apps' domains, also in `rast domains`.
+pub async fn front_guard(
+    State(front): State<crate::studio::serve::Front>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match refusal(&request, &front.config) {
+        Some(refused) => refused,
+        None => next.run(request).await,
+    }
+}
+
+/// The answer to a visitor whose address is blocked.
+fn refusal(request: &Request, config: &crate::config::Config) -> Option<Response> {
     let peer = request
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
     if let Some(peer) = peer {
-        let ip = crate::auth::client_ip(request.headers(), peer, &state.config);
+        let ip = crate::auth::client_ip(request.headers(), peer, config);
         if is_blocked(ip) {
             let api = request.uri().path().starts_with("/api/");
-            return if api {
+            return Some(if api {
                 (
                     StatusCode::FORBIDDEN,
                     Json(json!({
@@ -174,10 +194,10 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
                     "This address is blocked by the server's administrator.\n",
                 )
                     .into_response()
-            };
+            });
         }
     }
-    next.run(request).await
+    None
 }
 
 async fn save(state: &AppState, key: &str, entries: &[Entry]) -> AppResult<()> {

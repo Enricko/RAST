@@ -1,0 +1,225 @@
+/* Control Panel → Alerts, RAST Pro's tabs: the page before a license, the
+   platform picker and the forms of channels. */
+
+.apro-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 8px 0;
+}
+
+.apro-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 520px;
+  margin: 28px auto;
+  text-align: center;
+}
+
+.apro-gate :is(button, a):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.apro-gate-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+}
+
+.apro-gate-title {
+  margin: 4px 0 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.apro-gate-text,
+.apro-gate-keep {
+  margin: 0;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+
+.apro-gate-keep {
+  font-size: var(--font-size-sm, 13px);
+}
+
+.apro-gate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+}
+
+.apro-gate-list li {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  line-height: 1.45;
+}
+
+.apro-gate-list svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--success, #16a34a);
+}
+
+.apro-gate-server {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm, 13px);
+}
+
+.apro-gate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.apro-gate-actions a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+.apro-platforms {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 2px 16px;
+  padding: 4px 0;
+}
+
+.apro-platform {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 6px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.apro-platform.is-on {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.apro-platform .syn-radio {
+  margin-top: 2px;
+}
+
+.apro-platform-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.apro-platform-text .syn-hint {
+  margin: 0;
+}
+
+.apro-platform-name {
+  font-weight: 500;
+}
+
+.apro-divider {
+  height: 1px;
+  margin: 8px 0;
+  background: var(--border);
+}
+
+.apro-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0 8px;
+}
+
+.syn-field-control.apro-control {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.apro-control > .input,
+.apro-control > .apro-note {
+  width: 100%;
+  max-width: 460px;
+  box-sizing: border-box;
+}
+
+.apro-control > .apro-note {
+  margin: 0;
+}
+
+.apro-subhead {
+  margin: 10px 0 2px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm, 13px);
+  font-weight: 600;
+}
+
+.apro-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.apro-grow {
+  flex: 1;
+}
+
+.apro-remove {
+  color: var(--danger);
+}
+
+.apro-delivery,
+.apro-error {
+  overflow-wrap: anywhere;
+}
+
+.apro-live-row {
+  padding: 4px 0;
+}
+
+.apro-inline-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text, var(--accent));
+  font: inherit;
+  cursor: pointer;
+}
+
+.apro-inline-link:hover {
+  text-decoration: underline;
+}
+
+/* A field with a line of help under its box: the label lines up with the box. */
+.apro-field > .syn-field-label {
+  padding-top: 7px;
+}
+
+.apro-note {
+  text-align: left;
+}
+
+.apro-note > .btn {
+  width: auto;
+  margin-left: -8px;
+}

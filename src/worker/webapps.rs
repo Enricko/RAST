@@ -39,7 +39,7 @@ use super::{
 use crate::{
     config::Config,
     docker::exec::{clamp_size, read_line_capped, MAX_EXEC_SESSIONS},
-    resources::{Host, Limits},
+    resources::{Host, Limits, MIN_WEB_APP_MEMORY_MB},
     server_mysql::Place,
     studio::{
         containers::{
@@ -162,6 +162,31 @@ fn folders(data_dir: &Path, app: &str, release: u32) -> Result<Folders, Refusal>
     }
     let (uid, gid) = owner.unwrap_or_default();
     Ok(Folders { uid, gid, ..found })
+}
+
+/// The release's build log, as a build or its tests write it.
+const BUILD_LOG: &str = "build.log";
+/// Where a build or its tests find it.
+const RELEASE_LOG: &str = "/release/build.log";
+
+/// Whether the release's build log is as RAST readies it before a build,
+/// its tests or its image: a file of the release's owner, not a link. It is
+/// all a build gets of the release's folder, which the worker (RAST's group)
+/// only reads.
+fn log_ready(folders: &Folders, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_file() && (meta.uid(), meta.gid()) == (folders.uid, folders.gid)
+}
+
+fn log_not_ready() -> Refusal {
+    unavailable("the release's build log is not ready; deploy again")
+}
+
+/// The release's build log, checked before a build or its tests start.
+fn build_log(folders: &Folders) -> Result<(), Refusal> {
+    match std::fs::symlink_metadata(folders.release.join(BUILD_LOG)) {
+        Ok(meta) if log_ready(folders, &meta) => Ok(()),
+        _ => Err(log_not_ready()),
+    }
 }
 
 /// The app's database socket folder: RAST's own, next to its releases.
@@ -353,7 +378,9 @@ printf '%s at %s
 ' "$RAST_GIT_BRANCH" "$commit"
 "#;
 
-/// What a release's tests print first in its build log.
+/// What a release's build and its tests print first in its build log, after
+/// where its files came from.
+pub const BUILD_HEADER: &str = "== RAST: build ==";
 pub const TESTS_HEADER: &str = "== RAST: tests ==";
 
 /// `docker run …` for a release or its build.
@@ -448,7 +475,13 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     }
     if spec.build {
         mounts.push(mount(&folders.cache, Path::new("/cache"), false));
-        mounts.push(mount(&folders.release, Path::new("/release"), false));
+        // Of the release's folder only its log: RAST reads that folder and
+        // serves pages from it, so what a build runs has no say over it.
+        mounts.push(mount(
+            &folders.release.join(BUILD_LOG),
+            Path::new(RELEASE_LOG),
+            false,
+        ));
     } else {
         mounts.push(mount(&folders.data, Path::new(DATA_MOUNT), false));
         if let Some(dir) = spec.database {
@@ -485,16 +518,16 @@ fn run_args(spec: Spec<'_>) -> Vec<OsString> {
     } else {
         ""
     };
-    run.push(if spec.build && spec.tests {
+    run.push(if spec.build {
+        // Its output goes where RAST reads it while it runs, after what the
+        // log says already: where the files came from, the build's own.
+        let header = if spec.tests {
+            TESTS_HEADER
+        } else {
+            BUILD_HEADER
+        };
         format!(
-            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{TESTS_HEADER}'\nset -e\n{tools}{}",
-            spec.command
-        )
-        .into()
-    } else if spec.build {
-        // Its output goes where RAST reads it while it runs.
-        format!(
-            "exec >/release/build.log 2>&1\nset -e\n{tools}{}",
+            "exec >>/release/build.log 2>&1\nprintf '\\n%s\\n' '{header}'\nset -e\n{tools}{}",
             spec.command
         )
         .into()
@@ -636,21 +669,25 @@ impl WebApps {
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(Refusal::new("invalid", "the release has no Dockerfile")),
         }
-        // A new log, never a link someone left in its place; the release's
-        // owner writes the tests' output after Docker's.
-        let log_path = folders.release.join("build.log");
-        let _ = std::fs::remove_file(&log_path);
-        let log = {
+        // The log RAST readied, after what it says already; never a link in
+        // its place. The release's owner writes the tests' output after
+        // Docker's.
+        let log_path = folders.release.join(BUILD_LOG);
+        let mut log = {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o664)
-                .custom_flags(libc::O_NOFOLLOW)
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&log_path)
-                .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?
+                .map_err(|_| log_not_ready())?
         };
-        let _ = std::os::unix::fs::fchown(&log, Some(folders.uid), Some(folders.gid));
+        if !log.metadata().is_ok_and(|meta| log_ready(&folders, &meta)) {
+            return Err(log_not_ready());
+        }
+        {
+            use std::io::Write as _;
+            let _ = writeln!(log, "\n{BUILD_HEADER}");
+        }
         let out = log
             .try_clone()
             .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?;
@@ -788,6 +825,9 @@ impl WebApps {
         }
         check_env(env).map_err(|why| Refusal::new("invalid", why))?;
         let folders = folders(&self.data_dir, app, release)?;
+        if build {
+            build_log(&folders)?;
+        }
         let socket_dir = database
             .filter(|_| !build)
             .map(|place| database_dir(&self.data_dir, app, place, &folders))
@@ -810,7 +850,7 @@ impl WebApps {
                 .as_ref()
                 .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
             env: env.keys().map(String::as_str).collect(),
-            limits: limits.on(Host::read()),
+            limits: limits.on_with_min(Host::read(), MIN_WEB_APP_MEMORY_MB),
             image: &image,
             flavor,
             command,
@@ -1072,6 +1112,122 @@ impl WebApps {
         Ok(output.stdout.lines().filter_map(parse_listed).collect())
     }
 
+    /// Apply updated memory and CPU limits to a running release container in
+    /// place (`docker update`). If lowering memory fails while the container is
+    /// running, CPU changes are still applied and `"memory": "next-start"` is
+    /// reported.
+    async fn resize_release(
+        &self,
+        app: &str,
+        release: u32,
+        limits: Limits,
+    ) -> Result<Value, Refusal> {
+        if !valid_app(app) {
+            return Err(Refusal::new("invalid", "not a web app"));
+        }
+        let host = Host::read();
+        let limits = limits.on_with_min(host, MIN_WEB_APP_MEMORY_MB);
+        let name = container(app, release);
+        let failed = |why: String| {
+            Refusal::new(
+                "unavailable",
+                format!("could not change the web app's limits: {why}"),
+            )
+        };
+        let format = "{{.State.Running}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}";
+        let seen = self
+            .sandbox
+            .docker(
+                args(&["container", "inspect", "--format", format, &name]),
+                QUICK,
+            )
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let mut parts = seen.stdout.split_whitespace();
+        if !seen.success || parts.next() != Some("true") {
+            return Ok(json!({"running": false, "memory": "now"}));
+        }
+        let mut number = || parts.next().and_then(|text| text.parse::<u64>().ok());
+        let (Some(current_memory), Some(current_cpus)) = (number(), number()) else {
+            return Err(failed("Docker's answer cannot be read".into()));
+        };
+
+        let mut mem_args: Vec<OsString> = Vec::new();
+        let mut lowering_mem = false;
+        match limits.memory_mb {
+            Some(mb) => {
+                let wanted = mb * 1024 * 1024;
+                if wanted != current_memory {
+                    lowering_mem = current_memory == 0 || wanted < current_memory;
+                    let size = format!("{mb}m");
+                    mem_args.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+            }
+            None => {
+                // Docker refuses `--memory 0` on a running container; raise to
+                // the host's full RAM now and omit `--memory` on the next start.
+                let wanted = host.memory_mb * 1024 * 1024;
+                if current_memory != 0 && current_memory < wanted {
+                    let size = format!("{}m", host.memory_mb);
+                    mem_args.extend(args(&["--memory", &size, "--memory-swap", &size]));
+                }
+            }
+        }
+
+        let mut cpu_args: Vec<OsString> = Vec::new();
+        match limits.cpus {
+            Some(cpus) => {
+                let wanted = u64::from(cpus) * 1_000_000_000;
+                if current_cpus != wanted {
+                    cpu_args.extend(args(&["--cpus", &cpus.to_string()]));
+                }
+            }
+            None => {
+                if current_cpus != 0 {
+                    cpu_args.extend(args(&["--cpus", "0"]));
+                }
+            }
+        }
+
+        let mut memory_mode = "now";
+        if !mem_args.is_empty() || !cpu_args.is_empty() {
+            let mut update = args(&["update"]);
+            update.extend(mem_args.iter().cloned());
+            update.extend(cpu_args.iter().cloned());
+            update.push(name.clone().into());
+            let output = self
+                .sandbox
+                .docker(update, QUICK)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            if !output.success {
+                if lowering_mem {
+                    memory_mode = "next-start";
+                    if !cpu_args.is_empty() {
+                        let mut cpu_only = args(&["update"]);
+                        cpu_only.extend(cpu_args);
+                        cpu_only.push(name.clone().into());
+                        let retry = self
+                            .sandbox
+                            .docker(cpu_only, QUICK)
+                            .await
+                            .map_err(|e| failed(e.to_string()))?;
+                        if !retry.success {
+                            return Err(failed(stderr_summary(&retry)));
+                        }
+                    }
+                } else {
+                    return Err(failed(stderr_summary(&output)));
+                }
+            }
+            tracing::info!(%app, release, limits = %limits.describe(), memory_mode, "changed a web app's limits");
+        }
+        Ok(json!({
+            "running": true,
+            "memory": memory_mode,
+        }))
+    }
+
     async fn end(&self, name: &str) {
         let grace = STOP_GRACE.to_string();
         let _ = self
@@ -1256,6 +1412,11 @@ impl WebApps {
                 }
                 Ok(json!({"lines": in_order(&output.stdout, &output.stderr, lines as usize)}))
             }
+            Request::Resize {
+                app,
+                release,
+                limits,
+            } => self.resize_release(&app, release, limits).await,
             Request::List => Ok(json!({"containers": self.list().await?})),
             Request::Terminal { .. } => Err(Refusal::new(
                 "invalid",
@@ -1440,11 +1601,58 @@ mod tests {
         // A build reaches neither the app's data nor a port.
         let build = run(true, false);
         assert!(!build.contains("--publish") && !build.contains("target=/data"));
-        assert!(build.contains("--rm") && build.contains("exec >/release/build.log"));
+        assert!(build.contains("--rm"));
+        // After what the log says already: where the files came from.
+        assert!(build.contains("exec >>/release/build.log") && build.contains(BUILD_HEADER));
+        // Of the release's folder only its log, which RAST reads and serves.
+        assert!(
+            build.contains("source=/d/webapps/x/releases/2/build.log,target=/release/build.log ")
+                && !build.contains("target=/release "),
+            "{build}"
+        );
         // Tests run like a build, after it in the same log, without the data.
         let tests = run(true, true);
         assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
         assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
+        assert!(!tests.contains(BUILD_HEADER));
+    }
+
+    #[test]
+    fn a_build_starts_only_with_the_log_rast_readied() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_dir(dir.path(), APP, 1);
+        std::fs::create_dir_all(release.join("app")).unwrap();
+        let me = std::fs::metadata(dir.path()).unwrap();
+        let found = Folders {
+            app: release.join("app"),
+            release: release.clone(),
+            data: dir.path().join("data"),
+            cache: dir.path().join("cache"),
+            uid: me.uid(),
+            gid: me.gid(),
+        };
+        let log = release.join(BUILD_LOG);
+        // None yet: RAST readies it, the worker makes nothing there.
+        assert!(build_log(&found).is_err());
+        assert!(std::fs::symlink_metadata(&log).is_err());
+        // A link in its place is refused, and what it leads to is untouched.
+        let away = dir.path().join("away");
+        std::fs::write(&away, "not the log").unwrap();
+        std::os::unix::fs::symlink(&away, &log).unwrap();
+        assert!(build_log(&found).is_err());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(build_log(&found).is_err());
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, "").unwrap();
+        assert!(build_log(&found).is_ok());
+        // Someone else's file is no log of the release.
+        let other = Folders {
+            uid: me.uid() + 1,
+            ..found
+        };
+        assert!(build_log(&other).is_err());
+        assert_eq!(std::fs::read_to_string(&away).unwrap(), "not the log");
     }
 
     #[test]
@@ -1497,7 +1705,11 @@ mod tests {
         let named = run(built, "node server.js", false, false);
         assert!(named.ends_with("rast-web-x:2 /bin/sh -c node server.js"));
         let tests = run(built, "npm test", true, true);
-        assert!(tests.contains("target=/release") && !tests.contains("target=/app"));
+        assert!(tests.contains("target=/release/build.log") && !tests.contains("target=/app"));
+        assert!(
+            !tests.contains("target=/release "),
+            "the release's folder: {tests}"
+        );
         assert!(tests.contains("/bin/sh -c exec >>/release/build.log"));
         // A language's image keeps its PATH and gets no Composer.
         let ruby = run(Flavor::Language, "bundle install", true, false);

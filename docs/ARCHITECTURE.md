@@ -164,17 +164,54 @@ web apps (never their variables or databases), starts a deploy as Deploy does
 it, and reads a fingerprint of an app's folder to deploy changed folders by
 itself, as RAST Pro does. Nothing in RAST checks a license.
 
+Host API 16 is the app engine (`src/apphost/host_engine.rs`): an app package
+that declares `app.server.engine` and that an administrator allowed
+(`app_grants` permission `engine`) runs web apps through RAST. Such an app is
+a `sandbox_projects` row whose `run_by` holds the package's app id. The engine
+offers the steps of a deploy one by one, on the same functions Web Apps'
+pipeline uses (`studio::deploy`), and the package decides their order. Every
+step holds the app (`StudioManager::hold`) and then looks again at who runs
+it, so a package and Web Apps never change one app at the same time: Web Apps'
+own routes and pipeline refuse an app with a `run_by`
+(`studio::changeable_project`, `deploy::begin_by`), and the engine refuses one
+that is not the package's. `POST /api/studio/projects/{id}/take-back` empties
+`run_by` again.
+
 ## Processes and systemd units
 
 | Unit | Command | User / groups | Purpose |
 | --- | --- | --- | --- |
 | `rast.service` | `/usr/local/bin/rast serve` | `rast:rast` | HTTP API, embedded UI, SQLite, file storage, background jobs, backup scheduling, SSE event stream |
 | `rast-worker.service` | `/usr/local/bin/rast worker` | `rast-worker`, primary group `rast`, supplementary group `docker` | Privileged Docker operations for the Applications app |
+| `rast-domains.service` | `/usr/local/bin/rast domains` | `rast:rast` | The deployed web apps' domains alone (`apps_bind`), open while `rast.service` restarts or is stopped |
 
-Both units are installed from [`deploy/`](../deploy):
-[`rast.service`](../deploy/rast.service) and
-[`rast-worker.service`](../deploy/rast-worker.service). The worker is optional
-and only installed when Docker is present (or requested explicitly).
+The units are installed from [`deploy/`](../deploy):
+[`rast.service`](../deploy/rast.service),
+[`rast-worker.service`](../deploy/rast-worker.service) and
+[`rast-domains.service`](../deploy/rast-domains.service). The worker is
+optional and only installed when Docker is present (or requested explicitly).
+
+`rast serve` and `rast domains` both listen on `apps_bind`'s port
+(`SO_REUSEPORT`, `studio::domains::listen`): the kernel hands new visitors to
+whichever runs, so a stopped or restarting server does not take the apps'
+domains with it. `rast domains` runs the same router
+(`studio::domains::router` on a `studio::serve::Front`: database, settings and
+the worker client), opens the database without migrating it (the server does
+that), reads the block list again every 10 seconds, and answers a domain's
+check with the answer kept in `settings` (`webapps.probeAnswer`), as the
+server does. Apps in their containers keep running either way: the worker
+runs them, not the server. Their database sockets
+(`<data_dir>/webapps/<id>/mysql*/mysqld.sock`) are the server's relays; while
+the server does not answer on `bind`, `rast domains` opens them in their place
+(`studio::mysql::stand_in`), and lets go once the server has opened its own
+again. A relay that closes removes its socket file only while the file is
+still its own.
+
+An app package whose manifest sets `app.server.outlivesRast` (an uptime watch)
+runs in a unit without `BindsTo=rast.service`: RAST leaves it running when it
+stops, and its next start replaces it with one that has a new token. A root
+helper older than the field cannot read the request, so RAST starts that app
+bound to RAST until `rast-terminal.service` restarts.
 
 `rast.service` is the only unit with `[Install] WantedBy=multi-user.target` in
 the default profile; the worker has `Wants=docker.service` (not `Requires`) so

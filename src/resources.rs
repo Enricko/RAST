@@ -20,8 +20,10 @@ use sqlx::SqlitePool;
 
 use crate::{auth::Role, error::AppResult};
 
-/// The least memory that can be chosen for an app, in MiB.
+/// The least memory that can be chosen for a desktop app, in MiB.
 pub const MIN_MEMORY_MB: u64 = 1024;
+/// The least memory that can be chosen for a deployed web app, in MiB.
+pub const MIN_WEB_APP_MEMORY_MB: u64 = 128;
 /// Counted as the server's memory when it cannot be read: a choice is kept
 /// as it is.
 const UNKNOWN_MEMORY_MB: u64 = 64 * 1024;
@@ -81,11 +83,17 @@ impl Limits {
     /// These limits on this server: Docker refuses more cores than there are,
     /// and more memory than there is would be no limit.
     pub fn on(self, host: Host) -> Self {
+        self.on_with_min(host, MIN_MEMORY_MB)
+    }
+
+    /// Same as [`Self::on`], with a caller-chosen floor (e.g. deployed web
+    /// apps may run with 128 MiB).
+    pub fn on_with_min(self, host: Host, min_memory_mb: u64) -> Self {
         Self {
             memory_mb: self.memory_mb.map(|memory| {
                 memory
-                    .min(host.memory_mb.max(MIN_MEMORY_MB))
-                    .max(MIN_MEMORY_MB)
+                    .min(host.memory_mb.max(min_memory_mb))
+                    .max(min_memory_mb)
             }),
             cpus: self.cpus.map(|cpus| cpus.clamp(1, host.cpus.max(1))),
         }

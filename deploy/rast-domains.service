@@ -1,0 +1,57 @@
+# RAST web apps' domains, apart from the server.
+#
+# `rast domains` serves only the deployed web apps' domains (RAST's
+# `apps_bind` port), sharing that port with `rast serve`. While RAST restarts,
+# updates or is stopped, visitors keep reaching the apps here. It reads RAST's
+# database and asks rast-worker.service where each app's container listens.
+[Unit]
+Description=RAST web apps' domains (open while RAST restarts)
+Documentation=https://github.com/Enricko/rast/blob/main/docs/ARCHITECTURE.md
+Documentation=https://github.com/Enricko/rast/blob/main/docs/OPERATIONS.md
+After=network-online.target rast-worker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rast domains
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+KillSignal=SIGTERM
+User=rast
+Group=rast
+WorkingDirectory=/var/lib/rast
+Environment=RAST_CONFIG=/etc/rast/rast.toml
+EnvironmentFile=-/etc/rast/rast.env
+UMask=0027
+MemoryHigh=256M
+MemoryMax=512M
+LimitNOFILE=65536
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+# SQLite's WAL needs to write its shared-memory file next to the database.
+ReadWritePaths=/var/lib/rast
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

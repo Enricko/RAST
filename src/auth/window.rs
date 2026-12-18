@@ -31,7 +31,8 @@ pub const WINDOW_APPS: &[&str] = &["files", "mail", "monitor", "logs"];
 pub const SENSITIVE_APPS: &[&str] = &[
     "controlpanel",
     "terminal",
-    "studio",
+    // RAST Pro's RAST Deploy: it deploys and runs web apps, as Web Apps did.
+    "deploy",
     "backup",
     "packages",
     "applications",

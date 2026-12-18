@@ -250,7 +250,12 @@ pub async fn set_app_resources(
     )
     .await;
     let mut applied = state.code.apply_limits(&state).await.unwrap_or_default();
-    for others in [&state.phones, &state.mysql, &state.phpmyadmin] {
+    for others in [
+        &state.phones,
+        &state.mysql,
+        &state.phpmyadmin,
+        &state.dbstudio,
+    ] {
         let more = others.apply_limits(&state).await.unwrap_or_default();
         applied.now += more.now;
         applied.later += more.later;

@@ -934,15 +934,10 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
     }
   }
 
-  // A click inside the frame stays in the frame: bring the window forward
-  // when the frame takes the focus.
-  const onBlur = () => {
-    if (document.activeElement === frame) ctx.window.focus();
-  };
-  globalThis.addEventListener("blur", onBlur);
+  // A click inside the frame brings the window forward: the window manager
+  // follows which frame has the focus (see frame-focus.ts).
   return {
     destroy() {
-      globalThis.removeEventListener("blur", onBlur);
       globalThis.removeEventListener("pagehide", leaving);
       globalThis.removeEventListener("message", onMessage);
       void storage.flush(true);

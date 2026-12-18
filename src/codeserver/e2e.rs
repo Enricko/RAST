@@ -24,7 +24,7 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 
-use super::{Program, APP_ID, CODE, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
+use super::{Program, APP_ID, CODE, DB_STUDIO, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
 use crate::{
     api,
     apphost::App,
@@ -62,6 +62,7 @@ async fn echo(request: Request) -> impl IntoResponse {
         "uri": parts.uri.to_string(),
         "cookie": header("cookie"),
         "authorization": header("authorization"),
+        "csrf": header("x-csrf-token"),
         "body": String::from_utf8_lossy(&body),
     });
     (
@@ -1052,6 +1053,88 @@ async fn phpmyadmin_is_the_account_s_own_below_its_own_prefix() {
     let (status, _, _) = rig.send("GET", page, None, &[], "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(rig.state.code.open_sockets(boss_id), 0);
+}
+
+#[tokio::test]
+async fn db_studio_is_the_account_s_own_below_its_own_prefix() {
+    use super::program::StopWhen;
+    let rig = Rig::start().await;
+    let (boss, token, boss_id) = rig.login_with_csrf("boss").await;
+    let (alice, alice_id) = rig.login("alice").await;
+    let rows = "/api/dbstudio/mine/echo?table=customers";
+
+    let (status, _, _) = rig.send("GET", rows, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    rig.install_package(DB_STUDIO.app_id, DB_STUDIO.package_id);
+    rig.stand_in(&DB_STUDIO, boss_id);
+    rig.stand_in(&DB_STUDIO, alice_id);
+
+    // It sees the path without RAST's prefix, and none of RAST's cookies or
+    // headers; it can set none of them and be framed by RAST only.
+    let (status, headers, body) = rig.send("GET", rows, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/echo?table=customers");
+    assert_eq!(seen["cookie"], "theme=dark");
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(headers.get(header::SET_COOKIE).is_none());
+
+    // A change carries RAST's CSRF token and comes from RAST's own page.
+    let post = "/api/dbstudio/mine/echo";
+    let sql = r#"{"sql":"UPDATE customers SET name = 'Ana'"}"#;
+    for (extra, allowed) in [
+        (None, false),
+        (Some(("origin", "http://evil.example")), false),
+        (Some(("origin", "https://rast.test")), true),
+    ] {
+        let mut sent = vec![("x-csrf-token", token.as_str())];
+        sent.extend(extra);
+        let (status, _, body) = rig.send("POST", post, Some(&boss), &sent, sql).await;
+        assert_eq!(
+            status == StatusCode::OK,
+            allowed,
+            "{extra:?}: {status} {body}"
+        );
+        if allowed {
+            // The session's token stays with RAST.
+            let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(seen["csrf"], "");
+        }
+    }
+    let (status, _, _) = rig
+        .send(
+            "POST",
+            post,
+            Some(&boss),
+            &[("origin", "https://rast.test")],
+            sql,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // A link or picture elsewhere reads none of it.
+    for (from, opens) in [
+        ("cross-site", false),
+        ("same-site", false),
+        ("same-origin", true),
+    ] {
+        let (status, _, body) = rig
+            .send("GET", rows, Some(&boss), &[("sec-fetch-site", from)], "")
+            .await;
+        assert_eq!(status == StatusCode::OK, opens, "{from}: {status} {body}");
+    }
+
+    // Others need a grant, and never reach someone else's.
+    for path in [rows, "/api/dbstudio/status"] {
+        let (status, _, body) = rig.send("GET", path, Some(&alice), &[], "").await;
+        // 403, or 400 here: see `others_need_a_grant_…`.
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+            "{path}: {status} {body}"
+        );
+    }
+    let (status, _, _) = rig.send("GET", rows, None, &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(matches!(DB_STUDIO.stop, StopWhen::WindowClosed(_)));
 }
 
 #[tokio::test]

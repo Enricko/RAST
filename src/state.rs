@@ -59,6 +59,9 @@ pub struct AppState {
     pub mysql: Arc<crate::codeserver::Workspaces>,
     /// phpMyAdmin for them (the phpmyadmin package), run the same way.
     pub phpmyadmin: Arc<crate::codeserver::Workspaces>,
+    /// RAST DB Studio for each account's own databases
+    /// ([`crate::codeserver::DB_STUDIO`]).
+    pub dbstudio: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -131,6 +134,8 @@ impl AppState {
             hardware.clone(),
             config.data_dir.clone(),
         );
+        // Shared with `rast domains`, which answers on the same port.
+        let probe_answer = crate::studio::domains::shared_probe_answer(&db).await;
         let state = Self {
             config,
             db,
@@ -142,7 +147,7 @@ impl AppState {
             docker,
             packages,
             apps,
-            studio: crate::studio::StudioManager::new(&config_worker_socket),
+            studio: crate::studio::StudioManager::new(&config_worker_socket, probe_answer),
             started_at: now_ms(),
             login_ip_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(300))),
             login_user_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(900))),
@@ -166,6 +171,10 @@ impl AppState {
             ),
             phpmyadmin: crate::codeserver::Workspaces::new(
                 &crate::codeserver::PHPMYADMIN,
+                &config_worker_socket,
+            ),
+            dbstudio: crate::codeserver::Workspaces::new(
+                &crate::codeserver::DB_STUDIO,
                 &config_worker_socket,
             ),
         };

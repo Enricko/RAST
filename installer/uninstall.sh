@@ -28,7 +28,7 @@ UNIT_DIR="/etc/systemd/system"
 RUNTIME_DIR="/run/rast"
 MAIN_DROPIN_DIR="/etc/systemd/system/rast.service.d"
 WORKER_DROPIN_DIR="/etc/systemd/system/rast-worker.service.d"
-UNITS="rast.service rast-worker.service"
+UNITS="rast.service rast-worker.service rast-domains.service"
 LINK_UNITS="rast-packages-links.path rast-packages-links.service"
 # Terminal app helper (`rast terminal enable`); only removed when RAST wrote it.
 TERMINAL_UNIT="rast-terminal.service"
@@ -382,6 +382,10 @@ fi
 remove_file "$MAIN_DROPIN_DIR/10-rast-paths.conf"
 if [ -d "$MAIN_DROPIN_DIR" ] && [ "$DRY_RUN" -eq 0 ]; then
     run rmdir "$MAIN_DROPIN_DIR" 2>/dev/null || true
+fi
+remove_file "/etc/systemd/system/rast-domains.service.d/10-rast-paths.conf"
+if [ -d "/etc/systemd/system/rast-domains.service.d" ] && [ "$DRY_RUN" -eq 0 ]; then
+    run rmdir "/etc/systemd/system/rast-domains.service.d" 2>/dev/null || true
 fi
 remove_file "$WORKER_DROPIN_DIR/10-rast-paths.conf"
 remove_file "$WORKER_DROPIN_DIR/20-peer-uid.conf"

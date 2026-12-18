@@ -453,6 +453,7 @@ impl PackageManager {
     pub async fn start(self: &Arc<Self>) {
         self.recover_displaced().await;
         self.separate_imported_shims().await;
+        self.refresh_mirror_launchers().await;
         let me = self.clone();
         tokio::spawn(async move { me.refresh_system().await });
         self.watch_host();
@@ -608,6 +609,44 @@ impl PackageManager {
                 }
             }
         });
+    }
+
+    /// Write again the launchers of installed SDKs that run from per-user
+    /// mirrors (Flutter) when this RAST makes them differently, so versions
+    /// installed before get what the launcher does now.
+    async fn refresh_mirror_launchers(&self) {
+        let Ok(versions) = store::versions(&self.db, None).await else {
+            return;
+        };
+        for row in versions {
+            let Some(mirror) = row.manifest.runtime.mirror.clone() else {
+                continue;
+            };
+            let root = self.layout.version_dir(&row.package_id, &row.version);
+            if !root.is_dir() {
+                continue;
+            }
+            let executables = row.manifest.runtime.executables.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                install::refresh_mirror_launchers(&root, &executables, &mirror)
+            })
+            .await;
+            match written {
+                Ok(Ok(true)) => tracing::info!(
+                    package = %row.package_id,
+                    version = %row.version,
+                    "wrote this RAST's launchers for the SDK's per-user mirrors"
+                ),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    package = %row.package_id,
+                    version = %row.version,
+                    %error,
+                    "cannot write the launchers for the SDK's per-user mirrors"
+                ),
+                Err(error) => tracing::warn!(%error, "launcher refresh task failed"),
+            }
+        }
     }
 
     /// Settle replacements interrupted by a stop: keep whichever tree the
@@ -1526,15 +1565,16 @@ impl PackageManager {
                         && !c.prerelease
                         && version::compare(&c.version, sv) == std::cmp::Ordering::Greater
                 };
-                // The system's own release line first. A line the catalog no
-                // longer carries (Maven 3.9, Node.js 20) moves to the newest
-                // verified version instead of being stuck without an offer.
+                // The system's own release line first; if that line has no
+                // newer patch (or the catalog no longer carries it) and no App
+                // Center version is installed yet, offer the newest verified
+                // version across channels (e.g. PostgreSQL 18.7 system -> 19.0).
                 let candidate = versions
                     .iter()
                     .filter(newer)
                     .find(|c| &c.channel == sch)
                     .or_else(|| {
-                        if channel_ids.contains(sch) {
+                        if !installed.is_empty() && channel_ids.contains(sch) {
                             return None;
                         }
                         versions
@@ -1852,15 +1892,22 @@ impl PackageManager {
                             .and_then(|s| s.version)
                             .map(|v| system::channel_of(&v, &channel_ids))
                     });
+                let sys_ver = self.system_install(id).and_then(|s| s.version);
                 let usable = |m: &&Manifest| {
                     host::incompatibility(m, &self.host).is_none() && !m.is_prerelease()
                 };
-                // The release line in use; the newest verified version when
-                // the catalog does not carry that line.
+                // The release line in use (when it has a version newer than a
+                // system-only install), else the newest verified version.
                 pkg.versions
                     .iter()
                     .filter(usable)
-                    .find(|m| channel.as_ref().is_none_or(|c| &m.channel() == c))
+                    .find(|m| {
+                        channel.as_ref().is_none_or(|c| &m.channel() == c)
+                            && (!installed.is_empty()
+                                || sys_ver.as_deref().is_none_or(|sv| {
+                                    version::compare(&m.version, sv) == std::cmp::Ordering::Greater
+                                }))
+                    })
                     .or_else(|| {
                         pkg.versions
                             .iter()

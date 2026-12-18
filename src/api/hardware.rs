@@ -523,12 +523,22 @@ async fn list_grants(State(state): State<AppState>, _admin: AdminUser) -> Respon
         } else {
             Value::Null
         };
+        // And for running web apps through the app engine (host API 16).
+        let engine = if declares_engine(&app) {
+            match grants::engine_allowed(&state.db, &app.app_id, &app.package_id).await {
+                Ok(allowed) => json!(allowed),
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            Value::Null
+        };
         apps.push(json!({
             "appId": app.app_id,
             "packageId": app.package_id,
             "name": app.name,
             "sessions": sessions,
             "webApps": web_apps,
+            "engine": engine,
             "running": app.status().state == "running",
             "devices": mine.iter().map(|g| g.device.clone()).collect::<Vec<_>>(),
             "leases": state.hardware.leases().count_for_app(&app.app_id),
@@ -564,8 +574,8 @@ async fn set_grant(
     if key == grants::SESSIONS_PERMISSION {
         return set_sessions_grant(&state, &admin, &ip, &app, body.allowed).await;
     }
-    if key == grants::WEBAPPS_PERMISSION {
-        return set_webapps_grant(&state, &admin, &ip, &app, body.allowed).await;
+    if key == grants::WEBAPPS_PERMISSION || key == grants::ENGINE_PERMISSION {
+        return set_app_grant(&state, &admin, &ip, &app, &key, body.allowed).await;
     }
     let audit_log = |action: &str, detail: String| {
         AuditLog::new(action)
@@ -687,48 +697,76 @@ pub(crate) fn declares_webapps(app: &crate::apphost::App) -> bool {
         .is_some_and(|server| server.web_apps)
 }
 
-/// PUT /api/hardware/grants/{appId}/webapps: the Web apps switch, which
-/// lets the app see and deploy the server's web apps through the host API.
-/// Allowing needs the manifest's `app.server.webApps` (409 `not_declared`);
-/// taking it back takes effect at the app's next request.
-async fn set_webapps_grant(
+/// Whether the app's manifest declares `app.server.engine`.
+pub(crate) fn declares_engine(app: &crate::apphost::App) -> bool {
+    app.spec.server.as_ref().is_some_and(|server| server.engine)
+}
+
+/// PUT /api/hardware/grants/{appId}/webapps and …/engine: the Web apps
+/// switch, which lets the app see and deploy the server's web apps through
+/// the host API (14), and the Run web apps switch, which lets it run web
+/// apps through the app engine (16). Allowing needs the manifest's
+/// `app.server.webApps` or `app.server.engine` (409 `not_declared`); taking
+/// it back takes effect at the app's next request, and the web apps it runs
+/// keep running.
+async fn set_app_grant(
     state: &AppState,
     admin: &AdminUser,
     ip: &ClientIp,
     app: &crate::apphost::App,
+    key: &str,
     allowed: bool,
 ) -> Response {
+    let engine = key == grants::ENGINE_PERMISSION;
+    let (label, declares, asks) = if engine {
+        ("Run web apps", declares_engine(app), "to run web apps")
+    } else {
+        ("Web apps", declares_webapps(app), "for web apps")
+    };
     let audit_log = |action: &str| {
         AuditLog::new(action)
             .actor(&admin.0)
             .ip(ip.as_string())
             .object("app", app.app_id.clone())
-            .detail("Web apps")
+            .detail(label)
             .success()
     };
-    let key = grants::WEBAPPS_PERMISSION;
-    let had = match grants::webapps_allowed(&state.db, &app.app_id, &app.package_id).await {
+    let had = if engine {
+        grants::engine_allowed(&state.db, &app.app_id, &app.package_id).await
+    } else {
+        grants::webapps_allowed(&state.db, &app.app_id, &app.package_id).await
+    };
+    let had = match had {
         Ok(had) => had,
         Err(e) => return e.into_response(),
     };
     if allowed {
-        if !declares_webapps(app) {
+        if !declares {
             return fail(
                 StatusCode::CONFLICT,
                 "not_declared",
-                "This app does not ask for web apps.",
+                &format!("This app does not ask {asks}."),
             );
         }
-        if let Err(e) =
-            grants::allow_webapps(&state.db, &app.app_id, &app.package_id, Some(admin.0.id)).await
-        {
+        let by = Some(admin.0.id);
+        let made = if engine {
+            grants::allow_engine(&state.db, &app.app_id, &app.package_id, by).await
+        } else {
+            grants::allow_webapps(&state.db, &app.app_id, &app.package_id, by).await
+        };
+        if let Err(e) = made {
             return e.into_response();
         }
         if !had {
             audit::record_with_events(&state.db, &state.events, audit_log("hardware.grant")).await;
         }
     } else {
-        let removed = match grants::take_back_webapps(&state.db, &app.app_id).await {
+        let removed = if engine {
+            grants::take_back_engine(&state.db, &app.app_id).await
+        } else {
+            grants::take_back_webapps(&state.db, &app.app_id).await
+        };
+        let removed = match removed {
             Ok(removed) => removed,
             Err(e) => return e.into_response(),
         };

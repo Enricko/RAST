@@ -657,6 +657,10 @@
             "webApps": {
               "description": "The app asks to see and deploy the server's web apps through the host API. Needs host API 14: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
               "type": "boolean"
+            },
+            "engine": {
+              "description": "The app asks to run web apps through the app engine of the host API: make them, build and start them in containers, put them live and give them databases and domains. Needs host API 16: a RAST that does not know the field refuses the manifest, so a package using it sets minRastVersion to the first RAST that does. An administrator must also allow it in Control Panel.",
+              "type": "boolean"
             }
           }
         }

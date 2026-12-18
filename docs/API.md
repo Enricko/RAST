@@ -353,7 +353,8 @@ accounts get 403. Serial numbers and GPU UUIDs are never read.
 | GET | `/api/hardware/sessions` | the running browser sessions, the limits and what a start still needs (below) |
 | DELETE | `/api/hardware/sessions/{sessionId}` | CSRF token required; ends a session and its lease: `{ended: true}`, or 404 `unknown_session`. The app reads the reason `ended-by-admin`; audited `hardware.session.end` under the administrator's name |
 | PUT | `/api/hardware/grants/{appId}/sessions` | CSRF token required; `{allowed: true\|false}`; the Browser sessions switch. Answers `{appId, key: "sessions", allowed, endedSessions}`. Taking it back ends the app's sessions in the same request. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.sessions`); audited `hardware.grant` and `hardware.revoke` |
-| PUT | `/api/hardware/grants/{appId}/webapps` | CSRF token required; `{allowed: true\|false}`; the Web apps switch: the app may see and deploy the server's web apps through host API 14. Answers `{appId, key: "webapps", allowed}`. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.webApps`); audited `hardware.grant` and `hardware.revoke` with the detail `Web apps` |
+| PUT | `/api/hardware/grants/{appId}/webapps` | CSRF token required; `{allowed: true\|false}`; the Web apps switch: the app may see and deploy the server's web apps through host API 14, and from host API 15 hand over their files and make previews. Answers `{appId, key: "webapps", allowed}`. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.webApps`); audited `hardware.grant` and `hardware.revoke` with the detail `Web apps` |
+| PUT | `/api/hardware/grants/{appId}/engine` | CSRF token required; `{allowed: true\|false}`; the Run web apps switch: the app may make and run web apps through the app engine (host API 16) and take over those Web Apps runs. Answers `{appId, key: "engine", allowed}`. Taking it back leaves its web apps running. 400 `bad_request`, 404 `unknown_app`, 409 `not_declared` (only with `allowed: true`: the app's manifest has no `app.server.engine`); audited `hardware.grant` and `hardware.revoke` with the detail `Run web apps` |
 
 Response (camelCase; trimmed):
 
@@ -551,7 +552,7 @@ runs.
               {"key": "cpu", "id": "cpu", "kind": "cpu", "label": "CPU · 6 cores", "present": true}],
   "apps": [{"appId": "browser", "packageId": "rast-browser", "name": "RAST Browser",
             "running": true, "devices": ["0000:00:02.0", "cpu"], "leases": 1,
-            "sessions": false, "webApps": null}]
+            "sessions": false, "webApps": null, "engine": null}]
 }
 ```
 
@@ -564,6 +565,8 @@ default) or `true`. `PUT /api/hardware/grants/{appId}/sessions` sets it; it
 goes with the package like the device grants. `webApps` is the Web apps
 switch, the same way: `null` when the manifest has no `app.server.webApps`,
 otherwise whether it is on (`PUT /api/hardware/grants/{appId}/webapps`).
+`engine` is the Run web apps switch, for `app.server.engine` and
+`PUT /api/hardware/grants/{appId}/engine`.
 
 `GET /api/hardware/sessions` (camelCase; trimmed):
 
@@ -782,24 +785,21 @@ Each event has `event: <kind>`, `data: {...}`; include `id` for `Last-Event-ID`.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/alerts` | `{settings, active:[{key, title, severity, since, notified}], delivery:{email, webhook}, mail:{domain, sending, from}, docker, tickSecs}`; `email` and `webhook` are the last attempt `{at, ok, detail}` or `null` |
-| PUT | `/api/alerts` | the whole `settings` object (below); answers like `GET`. Audited as `alerts.update` without addresses or the webhook URL |
-| POST | `/api/alerts/test` | a `settings` object, saved or not: sends one test alert to the caller's notifications and to the email and webhook it turns on. Answers `{email, webhook}`, each `{at, ok, detail}` or `null`. Audited as `alerts.test`. One test per 10 seconds (`429` with `Retry-After` otherwise) |
+| GET | `/api/alerts` | `{settings, active:[{key, title, severity, since, notified}], delivery:{email}, mail:{domain, sending, from}, docker, tickSecs}`; `email` is the last attempt `{at, ok, detail}` or `null` |
+| PUT | `/api/alerts` | the whole `settings` object (below); answers like `GET`. Audited as `alerts.update` without addresses |
+| POST | `/api/alerts/test` | a `settings` object, saved or not: sends one test alert to the caller's notifications and to the email it turns on. Answers `{email}`, `{at, ok, detail}` or `null`. Audited as `alerts.test`. One test per 10 seconds (`429` with `Retry-After` otherwise) |
 
 `settings`: `{enabled, cpu:{enabled, percent, minutes}, memory:{…},
 disk:{…}, containers:{enabled, minutes, ignore:[name]}, cooldownMinutes,
-notifyResolved, email:{enabled, to:[address]}, webhook:{enabled, url}}`.
+notifyResolved, email:{enabled, to:[address]}}`; other fields, such as the
+`webhook` an earlier RAST saved, are left out.
 `percent` is 10–99; `minutes` is 1–1440 for CPU and memory and 0–1440 for
 disks and containers; `cooldownMinutes` is 5–10080; at most 10 recipients and
 100 ignored containers. Email goes through RAST's Mail from the personal
 address of the administrator who last saved the settings (a copy stays in
-their Sent folder; the audit action is `alerts.email`). A webhook gets one
-`POST` per check with JSON `{text, content, count, alerts:[{state, severity,
-key, title, message}], server, url, at}` plus the first alert's `state,
-severity, key, title, message` at the top (`state` is `firing`, `resolved` or
-`test`; `text` and `content` hold one line per alert), with no redirects, a 10
-second timeout, and two more tries after 2 and 5 seconds when it cannot be
-reached or answers `5xx` or `429`. The rules' memory is kept in the settings
+their Sent folder; the audit action is `alerts.email`). Chat apps and
+webhooks are RAST Pro's Channels, which read these alerts over host API 18
+(`GET /v1/alerts`, see APP-PACKAGES.md). The rules' memory is kept in the settings
 table (`alerts.state`) across restarts. With the container rule on, Docker not
 answering for the rule's minutes is an alert with key `docker`. Changes and
 alert state publish `alerts.changed` (Admin).

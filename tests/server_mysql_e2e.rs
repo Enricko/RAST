@@ -17,7 +17,6 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
-    time::Duration,
 };
 
 use axum::{
@@ -388,22 +387,63 @@ impl Server {
         (parts.status, parts.headers, value)
     }
 
-    /// The app's deployment, once it ended.
-    async fn deployed(&self, id: &str, session: &HeaderMap) -> Value {
-        let path = format!("/api/studio/projects/{id}");
+    /// Calls the host API as `package`.
+    async fn host(
+        &self,
+        package: &Arc<rast::apphost::App>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let router = rast::apphost::host_api::routes().with_state(self.state.clone());
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(package.clone());
+        let body = match body {
+            Some(value) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = router.oneshot(request.body(body).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn engine_provider(&self, admin: &HeaderMap) -> Arc<rast::apphost::App> {
+        let spec: manifest::AppSpec = serde_json::from_value(json!({
+            "id": "pro",
+            "window": {"entry": "index.js", "sdk": 1},
+            "server": {
+                "executable": "bin/run",
+                "hostApi": 1,
+                "apiPrefix": "/api/pro",
+                "eventPrefix": "pro.",
+                "engine": true,
+            },
+        }))
+        .unwrap();
+        let app = rast::apphost::App::for_tests_in_package(
+            "pro",
+            "rast-pro",
+            spec,
+            self.state.config.data_dir.join("apps/pro"),
+        );
+        self.state.apps.insert_for_tests(app.clone());
         let (status, _, body) = self
-            .ask("POST", &format!("{path}/deploy"), None, session)
+            .ask(
+                "PUT",
+                "/api/hardware/grants/pro/engine",
+                Some(json!({"allowed": true})),
+                admin,
+            )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        for _ in 0..600 {
-            let (_, _, body) = self.ask("GET", &path, None, session).await;
-            let project = body.get("project").cloned().unwrap_or(body);
-            if !matches!(project["latest"]["state"].as_str(), Some("building") | None) {
-                return project;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("the deployment did not end");
+        app
     }
 
     async fn install_phpmyadmin(&self, version: &str) {
@@ -458,50 +498,93 @@ impl Server {
 async fn a_web_app_uses_a_database_on_the_servers_mysql() {
     let server = Server::start().await;
     let outside = Outside::get();
-    let (_, boss) = server.account("shopkeeper", Role::Admin).await;
+    let (boss_id, boss) = server.account("shopkeeper", Role::Admin).await;
+    let pro = server.engine_provider(&boss).await;
     let folder = server.state.storage.home_dir("shopkeeper").join("shop");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("server.js"), "// answers").unwrap();
 
-    let new = json!({"name": "Shop", "folder": "/shop", "mode": "server"});
-    let (_, _, body) = server
-        .ask("POST", "/api/studio/projects", Some(new), &boss)
+    let (status, body) = server
+        .host(
+            &pro,
+            "POST",
+            "/v1/engine/apps",
+            Some(json!({"name": "Shop", "ownerId": boss_id, "folder": "/shop"})),
+        )
         .await;
-    let id = body["project"]["id"].as_str().unwrap().to_string();
-    let path = format!("/api/studio/projects/{id}");
-    let set = |change: Value| {
-        let (server, path, boss) = (&server, &path, &boss);
-        async move {
-            let (status, _, body) = server.ask("PATCH", path, Some(change), boss).await;
-            (status, body)
-        }
-    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["app"]["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/engine/apps/{id}");
 
     // Both servers, and what the server's has: none of MySQL's own.
-    let servers = format!("/api/studio/mysql?project={id}");
-    let (status, _, body) = server.ask("GET", &servers, None, &boss).await;
+    let servers = format!("/v1/engine/mysql?ownerId={boss_id}");
+    let (status, body) = server.host(&pro, "GET", &servers, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["account"]["installed"], false, "{body}");
     assert_eq!(body["server"]["running"], true, "{body}");
     assert_eq!(body["server"]["databases"], json!(["orders"]), "{body}");
 
+    let make_release = || async {
+        let (status, body) = server
+            .host(&pro, "POST", &format!("{path}/releases"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let n = body["release"]["number"].as_u64().unwrap();
+        let (status, body) = server
+            .host(
+                &pro,
+                "POST",
+                &format!("{path}/releases/{n}/files"),
+                Some(json!({"from": "folder"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+        n
+    };
+    let run_release = |n: u64, database: Value, env: Value| {
+        let (server, pro, path) = (&server, &pro, &path);
+        async move {
+            server
+                .host(
+                    pro,
+                    "POST",
+                    &format!("{path}/releases/{n}/run"),
+                    Some(json!({"command": "node server.js", "env": env, "database": database})),
+                )
+                .await
+        }
+    };
+
+    let first = make_release().await;
     for bad in ["mysql", "a b", "x`; DROP DATABASE y"] {
-        let (status, body) = set(json!({"mysqlDatabase": bad})).await;
+        let (status, body) =
+            run_release(first, json!({"server": "server", "name": bad}), json!({})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
-    let change = json!({"command": "node server.js", "mysql": true, "mysqlServer": "server", "mysqlDatabase": "orders"});
-    let (status, body) = set(change).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let on_server = |name: &str| json!({"server": "server", "name": name});
-    assert_eq!(body["project"]["nextDatabase"], on_server("orders"));
-    assert!(body["project"]["database"].is_null(), "{body}");
 
     // The root helper makes the app's user, which may use this one only; the
     // password is in no command line.
-    let project = server.deployed(&id, &boss).await;
-    assert_eq!(project["latest"]["state"], "ready", "{project}");
-    let account = project["database"]["user"].as_str().unwrap().to_string();
-    assert!(account.starts_with("web_shop_"), "{project}");
+    let (status, body) = run_release(
+        first,
+        json!({"server": "server", "name": "orders"}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = server
+        .host(
+            &pro,
+            "POST",
+            &format!("{path}/live"),
+            Some(json!({"release": first})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, app) = server.host(&pro, "GET", &path, None).await;
+    let account = app["now"]["database"]["user"].as_str().unwrap().to_string();
+    assert!(account.starts_with("web_shop_"), "{app}");
     let password = outside.password_of(&account).expect("a password");
     let sql = outside.sql_for("shopkeeper").join("\n");
     assert!(sql.contains(&format!(
@@ -522,28 +605,33 @@ async fn a_web_app_uses_a_database_on_the_servers_mysql() {
         studio::mysql::socket_dir(server.state.data_dir(), &id, Place::Server).join("mysqld.sock");
     assert!(answers(&socket));
 
-    // What RAST adds is shown beside the app's own Variables, not as one of
-    // them: saved as its own, it would outlive the database.
-    let (_, _, body) = server.ask("GET", &format!("{path}/env"), None, &boss).await;
-    assert_eq!(body["env"], json!({}), "{body}");
+    // What RAST adds is shown beside the app's own .env files.
+    let (status, body) = server.host(&pro, "GET", &format!("{path}/env"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["given"]["DB_DATABASE"], "orders", "{body}");
-    assert_eq!(project["envNames"], json!([]), "{project}");
 
     // The next deployment gets another database, and the app's own value of a
     // name RAST would set. The one before keeps its own.
-    let own = json!({"env": {"DB_HOST": "127.0.0.1"}});
-    let (status, _, body) = server
-        .ask("PUT", &format!("{path}/env"), Some(own), &boss)
+    let second_release = make_release().await;
+    let (status, body) = run_release(
+        second_release,
+        json!({"server": "server"}),
+        json!({"DB_HOST": "127.0.0.1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = server
+        .host(
+            &pro,
+            "POST",
+            &format!("{path}/live"),
+            Some(json!({"release": second_release})),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, body) = set(json!({"mysqlDatabase": ""})).await;
-    assert_eq!(body["project"]["database"]["name"], "orders", "{body}");
-    assert_eq!(body["project"]["nextDatabase"], on_server("web_shop"));
-    let project = server.deployed(&id, &boss).await;
-    assert_eq!(project["latest"]["state"], "ready", "{project}");
-    assert_eq!(project["database"]["name"], "web_shop", "{project}");
-    // It keeps that name, also when the app's address changes.
-    assert_eq!(project["mysqlDatabase"], "web_shop", "{project}");
+    let (_, app) = server.host(&pro, "GET", &path, None).await;
+    assert_eq!(app["now"]["database"]["name"], "web_shop", "{app}");
     let run = server.worker.last_run();
     assert_eq!(run["env"]["DB_DATABASE"], "web_shop", "{run}");
     assert_eq!(run["env"]["DB_HOST"], "127.0.0.1", "{run}");
@@ -561,14 +649,39 @@ async fn a_web_app_uses_a_database_on_the_servers_mysql() {
     assert!(answers(&socket), "the second one's way");
 
     // Back to the first deployment: its database and user again.
-    let (status, _, body) = server
-        .ask("POST", &format!("{path}/stop"), None, &boss)
+    let (status, body) = server
+        .host(&pro, "POST", &format!("{path}/stop"), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _, body) = server
-        .ask("POST", &format!("{path}/releases/1/activate"), None, &boss)
+    let (status, body) = run_release(
+        first,
+        json!({"server": "server", "name": "orders"}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let before_live = outside.sql_for("shopkeeper").len();
+    let (status, body) = server
+        .host(
+            &pro,
+            "POST",
+            &format!("{path}/live"),
+            Some(json!({"release": first})),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let settled = outside
+        .sql_for("shopkeeper")
+        .split_off(before_live)
+        .join("\n");
+    assert!(
+        settled.contains(&format!(
+            "ALTER USER IF EXISTS '{second}'@'localhost' ACCOUNT LOCK"
+        )),
+        "{settled}"
+    );
+    assert!(!settled.contains("DROP DATABASE"), "{settled}");
     let run = server.worker.last_run();
     assert_eq!(run["release"], 1, "{run}");
     assert_eq!(run["env"]["DB_DATABASE"], "orders", "{run}");
@@ -577,28 +690,33 @@ async fn a_web_app_uses_a_database_on_the_servers_mysql() {
     assert_eq!(run["env"]["DB_PASSWORD"], again.as_str());
     assert_ne!(again, password, "a new password each time it is given");
 
-    // What MySQL says about a refusal reaches the person, the password in
+    // What MySQL says about a refusal reaches the caller, the password in
     // the statement does not.
     *locked(&outside.refuse) = Some(format!("ERROR 1819 (HY000): not '{again}'\n"));
-    let (_, body) = set(json!({"mysqlDatabase": "orders"})).await;
-    assert_eq!(body["project"]["nextDatabase"], on_server("orders"));
-    let project = server.deployed(&id, &boss).await;
-    let error = project["latest"]["error"].as_str().unwrap();
+    let third = make_release().await;
+    let (status, body) = run_release(
+        third,
+        json!({"server": "server", "name": "orders"}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    let error = body["error"].as_str().unwrap();
     assert!(
         error.contains("ERROR 1819") && !error.contains(&again),
         "{error}"
     );
-    assert_eq!(project["live"]["number"], 1, "{project}");
+    let (_, app) = server.host(&pro, "GET", &path, None).await;
+    assert_eq!(app["app"]["liveRelease"], first, "{app}");
 
-    // Deleted: both users go, the databases stay, nothing answers any more.
+    // Deleted: the live user goes, the databases stay, nothing answers any more.
     let before = outside.sql_for("shopkeeper").len();
-    let (status, _, body) = server.ask("DELETE", &path, None, &boss).await;
+    let (status, body) = server.host(&pro, "DELETE", &path, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let left = outside.sql_for("shopkeeper").split_off(before).join("\n");
-    for user in [&account, &second] {
-        let lock = format!("ALTER USER IF EXISTS '{user}'@'localhost' ACCOUNT LOCK");
-        assert!(left.contains(&lock), "{left}");
-    }
+    let lock = format!("ALTER USER IF EXISTS '{account}'@'localhost' ACCOUNT LOCK");
+    assert!(left.contains(&lock), "{left}");
     assert!(!left.contains("DROP DATABASE"), "{left}");
     assert!(!socket.exists());
 }

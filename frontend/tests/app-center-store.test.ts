@@ -74,6 +74,7 @@ test("developer tools are grouped into languages and build tools", () => {
   assert.equal(toolCategory(pkg("flutter")), "languages");
   assert.equal(toolCategory(pkg("composer")), "build");
   assert.equal(toolCategory(pkg("gradle")), "build");
+  assert.equal(toolCategory(pkg("postgresql")), "databases");
   assert.equal(toolCategory(pkg("something-new")), "other");
 });
 

@@ -34,10 +34,38 @@ export function isFullscreen(doc: Document = document): boolean {
   return Boolean(d.fullscreenElement || d.webkitFullscreenElement);
 }
 
+type KeyboardLockNavigator = Navigator & {
+  keyboard?: {
+    lock?: (keyCodes?: string[]) => Promise<void>;
+    unlock?: () => void;
+  };
+};
+
+/** Lock OS/browser system keys (Alt+Tab, Win+D, Win+Arrows, etc.) while full screen. */
+export async function lockFullscreenKeys(): Promise<void> {
+  const kb = typeof navigator !== "undefined" ? (navigator as KeyboardLockNavigator).keyboard : undefined;
+  try {
+    // Calling lock() with no arguments locks all available system keys in Chromium.
+    await kb?.lock?.();
+  } catch {
+    /* unsupported or non-HTTPS */
+  }
+}
+
+export function unlockFullscreenKeys(): void {
+  const kb = typeof navigator !== "undefined" ? (navigator as KeyboardLockNavigator).keyboard : undefined;
+  try {
+    kb?.unlock?.();
+  } catch {
+    /* optional */
+  }
+}
+
 /** Enter or leave full screen (call it from a click or key press). */
 export async function toggleFullscreen(doc: Document = document): Promise<void> {
   const d = doc as FullscreenDocument;
   if (isFullscreen(doc)) {
+    unlockFullscreenKeys();
     if (d.exitFullscreen) await d.exitFullscreen();
     else await d.webkitExitFullscreen?.();
     return;
@@ -45,6 +73,7 @@ export async function toggleFullscreen(doc: Document = document): Promise<void> 
   const root = doc.documentElement as FullscreenElement;
   if (root.requestFullscreen) await root.requestFullscreen({ navigationUI: "hide" });
   else await root.webkitRequestFullscreen?.();
+  await lockFullscreenKeys();
 }
 
 /** Call `listener` whenever the page enters or leaves full screen. */

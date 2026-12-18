@@ -13,7 +13,6 @@ import { mailApp } from "./mail";
 import { monitorApp } from "./monitor";
 import { notepadApp } from "./notepad";
 import { packagesApp } from "./packages";
-import { studioApp } from "./studio";
 import { terminalApp } from "./terminal";
 
 export const APPS: AppDefinition[] = [
@@ -28,7 +27,6 @@ export const APPS: AppDefinition[] = [
   controlPanelApp,
   logsApp,
   terminalApp,
-  studioApp,
 ];
 
 // Windows that open only from elsewhere (never listed on the desktop, in the
@@ -39,13 +37,32 @@ const WINDOW_APPS: AppDefinition[] = [liveApp];
 // Package Center apps (see core/package-apps.ts): they join the built-in
 // apps, and one with a built-in app's id takes its place.
 let packageApps: AppDefinition[] = [];
+const packageAppsListeners = new Set<() => void>();
 
 /** Set the Package Center apps; true when the list changed. */
 export function setPackageApps(apps: AppDefinition[]): boolean {
   const key = (list: AppDefinition[]) => list.map((app) => `${app.id}@${app.packageVersion ?? ""}`).join(",");
   if (key(apps) === key(packageApps)) return false;
   packageApps = apps.slice();
+  for (const listener of [...packageAppsListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.error(error);
+    }
+  }
   return true;
+}
+
+/**
+ * Run `listener` after the Package Center apps changed (one installed,
+ * updated or removed); returns a function that stops it.
+ */
+export function onPackageAppsChanged(listener: () => void): () => void {
+  packageAppsListeners.add(listener);
+  return () => {
+    packageAppsListeners.delete(listener);
+  };
 }
 
 /** Every app the desktop knows: built-in ones and Package Center ones. */

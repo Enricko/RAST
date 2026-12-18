@@ -863,6 +863,8 @@ export interface HardwareGrantApp {
   sessions: boolean | null;
   /** Web apps (host API 14): null when the app does not ask for them (no switch), else whether an administrator allowed them. */
   webApps: boolean | null;
+  /** Run web apps (the app engine, host API 16): null when the app does not ask for it (no switch), else whether an administrator allowed it. */
+  engine: boolean | null;
 }
 
 export interface HardwareGrants {

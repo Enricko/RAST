@@ -2,6 +2,15 @@
 // the desktop wallpaper picker.
 
 import { apiErrorMessage } from "../core/api";
+import {
+  bindingFromEvent,
+  CUSTOMIZABLE_ACTIONS,
+  formatBinding,
+  loadCustomKeybindings,
+  resetCustomKeybindings,
+  saveCustomKeybindings,
+  type CustomKeybindings,
+} from "../core/desktop-shortcuts";
 import { h } from "../core/dom";
 import { formField, passwordField, validatePassword } from "../core/forms";
 import { iconSvg } from "../core/icons";
@@ -347,48 +356,203 @@ export function forceTwoFactorSetup(
     });
 }
 
-const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
-  { keys: ["Ctrl", "Space"], label: "Open the start menu and application search" },
+const SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ keys: string[]; label: string }> }> = [
   {
-    keys: [osKeyLabel()],
-    label: "Tap to open or close the start menu (⌘ Cmd on a Mac, the Windows key on Windows)",
+    title: "Window switching (Windows & macOS)",
+    items: [
+      { keys: ["Shift", "Tab"], label: "Switch windows (hold Shift, tap Tab, release to open)" },
+      { keys: ["Ctrl", "Shift", "P"], label: "Open Global Command Palette (also Alt+K, or Ctrl+K on desktop)" },
+      { keys: ["Alt", "Tab"], label: "Switch windows (or Alt+` / Alt+Q in any browser; Shift reverses)" },
+      { keys: ["Ctrl", "Alt", "Tab"], label: "Open Task View / Mission Control (also Ctrl+↑ or Win+Tab)" },
+      { keys: ["Alt", "D"], label: "Show desktop / restore windows (also Win+D / Win+M)" },
+      { keys: ["Alt", "1–9"], label: "Switch to or launch the 1st–9th taskbar app (also Win+1–9)" },
+      { keys: ["Alt", "W"], label: "Close the focused window (also Alt+F4)" },
+      { keys: ["Alt", "M"], label: "Minimize the focused window" },
+    ],
   },
-  { keys: ["?"], label: "Show this keyboard shortcuts dialog" },
-  { keys: ["Ctrl", "Shift", "F"], label: "Full screen on or off (Esc also leaves it)" },
-  { keys: ["Esc"], label: "Close menus, dialogs and popovers" },
-  { keys: ["↑", "↓", "←", "→"], label: "Move between desktop icons or search results" },
-  { keys: ["Alt", "↑ ↓ ← →"], label: "Move the selected desktop icon (or drag it)" },
-  { keys: ["Delete"], label: "Remove the selected icon from the desktop" },
-  { keys: ["Enter"], label: "Open the selected application" },
-  { keys: ["Tab"], label: "Move focus between controls" },
-  { keys: ["Double-click"], label: "Maximize or restore a window title bar" },
-  { keys: ["Right-click"], label: "Open the desktop, icon or taskbar context menu" },
+  {
+    title: "Window snapping",
+    items: [
+      { keys: ["Alt", "Shift", "← / →"], label: "Snap window to left or right half (also Ctrl+Alt+← / → or Win+← / →)" },
+      { keys: ["Alt", "Shift", "↑ / ↓"], label: "Maximize window, or restore / minimize it (also Win+↑ / ↓)" },
+      { keys: ["Ctrl", "Alt", "U / I / J / K"], label: "Snap window to top-left, top-right, bottom-left or bottom-right quarter" },
+      { keys: ["Ctrl", "Alt", "Enter"], label: "Maximize or restore the focused window" },
+      { keys: ["Double-click"], label: "Maximize or restore a window title bar" },
+    ],
+  },
+  {
+    title: "Desktop & menus",
+    items: [
+      { keys: ["Ctrl", "Space"], label: "Open the start menu and application search (also Alt+Space)" },
+      {
+        keys: [osKeyLabel()],
+        label: "Tap to open or close the start menu (⌘ Cmd on a Mac, the Windows key on Windows)",
+      },
+      { keys: ["Ctrl", "Shift", "F"], label: "Full screen on or off (Esc also leaves it)" },
+      { keys: ["?"], label: "Show this keyboard shortcuts dialog" },
+      { keys: ["Esc"], label: "Close menus, dialogs, Task View and popovers" },
+      { keys: ["Alt", "↑ ↓ ← →"], label: "Move the selected desktop icon or taskbar button" },
+    ],
+  },
 ];
 
-export function showShortcutsDialog(): void {
-  const list = h("div", { class: "shortcut-list" });
-  for (const shortcut of SHORTCUTS) {
-    list.appendChild(
-      h(
-        "div",
-        { class: "shortcut-row" },
-        h("span", { class: "shortcut-keys" }, ...shortcut.keys.map((key) => h("kbd", {}, key))),
-        h("span", { class: "shortcut-label" }, shortcut.label),
-      ),
+export function showShortcutsDialog(options?: {
+  onChange?: () => void;
+  onToggleFullscreen?: () => void;
+  fullscreenSupported?: boolean;
+}): void {
+  let bindings: CustomKeybindings = loadCustomKeybindings();
+  let recordingId: string | null = null;
+  let stopCapture: (() => void) | null = null;
+
+  const customList = h("div", { class: "shortcut-list shortcut-custom-list" });
+  const renderCustom = (): void => {
+    customList.replaceChildren(
+      ...CUSTOMIZABLE_ACTIONS.map((def) => {
+        const bound = bindings[def.id];
+        const isRec = recordingId === def.id;
+        const recBtn = h(
+          "button",
+          {
+            class: `btn btn-sm${isRec ? " btn-primary" : ""}`,
+            type: "button",
+            onClick: () => {
+              stopCapture?.();
+              if (isRec) {
+                recordingId = null;
+                renderCustom();
+                return;
+              }
+              recordingId = def.id;
+              renderCustom();
+              const onKey = (ev: KeyboardEvent): void => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (ev.key === "Escape") {
+                  recordingId = null;
+                  stopCapture?.();
+                  renderCustom();
+                  return;
+                }
+                const parsed = bindingFromEvent(ev);
+                if (!parsed) return;
+                bindings = { ...bindings, [def.id]: parsed };
+                saveCustomKeybindings(bindings);
+                recordingId = null;
+                stopCapture?.();
+                options?.onChange?.();
+                renderCustom();
+              };
+              window.addEventListener("keydown", onKey, true);
+              stopCapture = () => {
+                window.removeEventListener("keydown", onKey, true);
+                stopCapture = null;
+              };
+            },
+          },
+          isRec ? "Press keys… (Esc)" : bound ? formatBinding(bound) : "Set key",
+        );
+        const clearBtn = bound
+          ? h(
+              "button",
+              {
+                class: "btn btn-sm btn-ghost",
+                type: "button",
+                title: "Reset to default",
+                onClick: () => {
+                  const next = { ...bindings };
+                  delete next[def.id];
+                  bindings = next;
+                  saveCustomKeybindings(bindings);
+                  options?.onChange?.();
+                  renderCustom();
+                },
+              },
+              "×",
+            )
+          : null;
+        return h(
+          "div",
+          { class: "shortcut-row shortcut-custom-row" },
+          h("span", { class: "shortcut-label" }, def.label, h("span", { class: "muted small" }, ` (${def.defaultHint})`)),
+          h("span", { class: "shortcut-custom-actions" }, recBtn, clearBtn),
+        );
+      }),
     );
-  }
+  };
+  renderCustom();
+
+  const sections = SHORTCUT_GROUPS.map((group) => {
+    const list = h("div", { class: "shortcut-list" });
+    for (const shortcut of group.items) {
+      list.appendChild(
+        h(
+          "div",
+          { class: "shortcut-row" },
+          h("span", { class: "shortcut-keys" }, ...shortcut.keys.map((key) => h("kbd", {}, key))),
+          h("span", { class: "shortcut-label" }, shortcut.label),
+        ),
+      );
+    }
+    return h("section", { class: "shortcut-section" }, h("h4", { class: "shortcut-section-title" }, group.title), list);
+  });
+
+  const resetAllBtn = h(
+    "button",
+    {
+      class: "btn btn-sm btn-ghost",
+      type: "button",
+      onClick: () => {
+        stopCapture?.();
+        recordingId = null;
+        bindings = {};
+        resetCustomKeybindings();
+        options?.onChange?.();
+        renderCustom();
+      },
+    },
+    "Reset defaults",
+  );
+
+  const fsTip =
+    options?.fullscreenSupported && options.onToggleFullscreen
+      ? h(
+          "div",
+          { class: "shortcut-fs-tip" },
+          h(
+            "span",
+            { class: "muted small" },
+            "On Windows, browsers intercept Alt+Tab outside Full Screen. Use Ctrl+Shift+P / Alt+K / Alt+Q anywhere, or enter Full Screen to lock OS keys.",
+          ),
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              onClick: () => options.onToggleFullscreen?.(),
+            },
+            "Toggle Full Screen",
+          ),
+        )
+      : null;
+
   modal({
-    title: "Keyboard shortcuts",
+    title: "Keyboard shortcuts & custom keybindings",
     body: h(
       "div",
       {},
+      fsTip,
       h(
-        "p",
-        { class: "muted" },
-        "RAST is designed to be fully usable from the keyboard. On Windows and Linux use Ctrl where macOS uses Cmd.",
+        "section",
+        { class: "shortcut-section" },
+        h("div", { class: "shortcut-section-head" }, h("h4", { class: "shortcut-section-title" }, "Custom keybindings"), resetAllBtn),
+        customList,
       ),
-      list,
+      ...sections,
     ),
+    onClose: () => {
+      stopCapture?.();
+    },
   });
 }
 

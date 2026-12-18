@@ -234,6 +234,12 @@ class PackageCenterApp {
     this.ctx.onReopen((params) => {
       this.applyParams(params);
       this.render();
+      if (this.selectedId) {
+        const wanted = this.selectedId;
+        void this.loadDetail(wanted).then(() => {
+          if (!this.disposed && this.selectedId === wanted) this.render();
+        });
+      }
     });
     // Dialogs that were open (a reload, another device) open again.
     this.ctx.onDialog("github-import", () => this.openImport());
@@ -299,6 +305,12 @@ class PackageCenterApp {
       }
       this.applyParams(params);
       this.render();
+      if (this.selectedId && !this.detail) {
+        const wanted = this.selectedId;
+        void this.loadDetail(wanted).then(() => {
+          if (!this.disposed && this.selectedId === wanted) this.render();
+        });
+      }
     });
     this.applyAccess();
     if (this.denied) return;
@@ -334,6 +346,7 @@ class PackageCenterApp {
       this.selectedId = wanted.package;
       this.selectedApp = null;
       this.detail = null;
+      this.detailError = null;
     }
     // `{ query }`: search the store (Applications' "Search App Center").
     if (typeof wanted.query === "string" && wanted.query.trim()) {
@@ -845,7 +858,7 @@ class PackageCenterApp {
     content.appendChild(
       this.pageHead(
         "Developer tools",
-        "Languages, SDKs and build tools from the verified catalog. Versions install side by side; terminals run the default one.",
+        "Languages, SDKs, build tools and databases from the verified catalog. Versions install side by side; terminals run the default one.",
       ),
     );
     const groups = TOOL_CATEGORIES.map((c) => ({ ...c, items: s.tools.filter((p) => toolCategory(p) === c.id) })).filter((g) => g.items.length > 0);

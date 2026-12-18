@@ -15,6 +15,7 @@ pub mod apps;
 pub mod auth;
 pub mod backup;
 pub mod code;
+pub mod dbstudio;
 pub mod desktop;
 pub mod desktop_requests;
 pub mod docker;
@@ -73,6 +74,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(code::routes())
         .merge(android::routes())
         .merge(mysql::routes())
+        .merge(dbstudio::routes())
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
@@ -119,6 +121,11 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route(
             "/phpmyadmin/{*rest}",
             axum::routing::any(crate::codeserver::proxy::serve_phpmyadmin),
+        )
+        // The account's own RAST DB Studio (`crate::codeserver::DB_STUDIO`).
+        .route(
+            "/api/dbstudio/mine/{*rest}",
+            axum::routing::any(crate::codeserver::proxy::serve_db_studio),
         )
         // Package Center apps: their windows, and their APIs (any
         // `/api/<segment>` RAST does not answer itself).

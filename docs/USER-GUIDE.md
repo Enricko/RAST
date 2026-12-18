@@ -648,7 +648,8 @@ disk filling up, CPU or memory staying high, or a Docker container that was
 running and has stopped, keeps restarting or reports itself unhealthy. Every
 administrator gets a notification; alerts can also go by email (through
 RAST's Mail, so Mail needs a domain and, for outside addresses, sending set
-up) and to a webhook such as a Slack, Mattermost or Discord incoming webhook.
+up). With RAST Pro, the **Channels** tab sends them on to Discord, Telegram,
+WhatsApp, Slack, Teams, Google Chat and any webhook.
 Set the thresholds, how long a problem must last, containers to ignore and a
 cooldown on the page, and use **Send a test alert** to check that messages
 arrive. Each problem sends one message when it starts and, if you like, one

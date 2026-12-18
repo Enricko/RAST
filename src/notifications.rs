@@ -420,7 +420,6 @@ pub async fn notify_job_outcome(
         k if k.starts_with("docker") || k.starts_with("app.") => {
             ("applications", "Docker", "Application task")
         }
-        k if k.starts_with("studio") => ("studio", "Web Apps", "Web Apps"),
         _ => ("system", "RAST", "Background task"),
     };
 

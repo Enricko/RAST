@@ -6,6 +6,7 @@ import type { Store } from "./store";
 import type { ToastCenter, ToastKind } from "./toast";
 import type { WindowHandle } from "./wm";
 import type { DialogSession } from "./ui";
+import type { WebAppTabDefinition } from "./web-app-tabs";
 import type { AppWidgetDefinition } from "./widgets";
 
 /** Drag-and-drop type carried by app tiles (Applications folder, desktop icons). */
@@ -137,5 +138,10 @@ export interface AppDefinition {
    * installed when they say `addOnInstall`.
    */
   widgets?: AppWidgetDefinition[];
+  /**
+   * Tabs the app adds to each web app's page in Web Apps (see
+   * core/web-app-tabs.ts): shown only while the account may open the app.
+   */
+  webAppTabs?: WebAppTabDefinition[];
   mount(ctx: AppContext): AppInstance | void | Promise<AppInstance | void>;
 }

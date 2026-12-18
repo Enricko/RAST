@@ -11,8 +11,8 @@
 //! * when turned on: one email per check to the listed addresses, sent from
 //!   an administrator's own address through RAST's Mail (so it needs a mail
 //!   domain, and Mail's sending for addresses on other domains);
-//! * when turned on: a JSON `POST` per alert to a webhook (Slack, Discord or
-//!   anything that takes JSON).
+//! * with RAST Pro: its Channels (chat apps and webhooks), which read these
+//!   alerts over the host API.
 //!
 //! Each alert sends one message when it starts and one when it ends, and the
 //! cooldown keeps an alert that comes and goes from sending again within
@@ -22,6 +22,7 @@ pub mod deliver;
 pub mod rules;
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -60,8 +61,10 @@ pub const TICK: Duration = Duration::from_secs(30);
 pub const STARTUP_GRACE: Duration = Duration::from_secs(60);
 
 pub const MAX_RECIPIENTS: usize = 10;
+/// How many recent alert events the host API keeps for app packages
+/// (`GET /v1/alerts`).
+pub const MAX_LOGGED: usize = 200;
 pub const MAX_IGNORED: usize = 100;
-const MAX_URL: usize = 2048;
 
 /// One "over N % for M minutes" rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,14 +116,6 @@ pub struct Email {
     pub to: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Webhook {
-    pub enabled: bool,
-    /// `http(s)://…`; a token in the address stays out of logs and audit.
-    pub url: String,
-}
-
 /// Everything Control Panel → Alerts sets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -137,7 +132,6 @@ pub struct Settings {
     /// Also say when an alert is over.
     pub notify_resolved: bool,
     pub email: Email,
-    pub webhook: Webhook,
 }
 
 impl Default for Settings {
@@ -155,7 +149,6 @@ impl Default for Settings {
             cooldown_minutes: 60,
             notify_resolved: true,
             email: Email::default(),
-            webhook: Webhook::default(),
         }
     }
 }
@@ -235,20 +228,10 @@ impl Settings {
             ));
         }
         self.email.to = to;
-
-        self.webhook.url = self.webhook.url.trim().to_string();
-        if !self.webhook.url.is_empty() {
-            check_webhook_url(&self.webhook.url)?;
-        } else if self.webhook.enabled {
-            return Err(AppError::bad_request(
-                "enter the webhook's address, or turn the webhook off",
-            ));
-        }
         Ok(self)
     }
 
-    /// A line for the activity log (no addresses or webhook URL: the URL
-    /// often carries a token).
+    /// A line for the activity log (no addresses).
     pub fn summary(&self) -> String {
         if !self.enabled {
             return "alerts off".to_string();
@@ -261,7 +244,7 @@ impl Settings {
             }
         };
         format!(
-            "{}, {}, {}, {}; email {}; webhook {}",
+            "{}, {}, {}, {}; email {}",
             rule("CPU", self.cpu.enabled),
             rule("memory", self.memory.enabled),
             rule("disks", self.disk.enabled),
@@ -271,27 +254,8 @@ impl Settings {
             } else {
                 "off".to_string()
             },
-            if self.webhook.enabled { "on" } else { "off" },
         )
     }
-}
-
-/// `http://` or `https://`, a host, no spaces or user name.
-fn check_webhook_url(url: &str) -> AppResult<()> {
-    let bad = || AppError::bad_request("enter the webhook's whole address, starting with https://");
-    if url.len() > MAX_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(bad());
-    }
-    let uri: ureq::http::Uri = url.parse().map_err(|_| bad())?;
-    match uri.scheme_str() {
-        Some("https" | "http") => {}
-        _ => return Err(bad()),
-    }
-    let authority = uri.authority().ok_or_else(bad)?;
-    if authority.host().is_empty() || authority.as_str().contains('@') {
-        return Err(bad());
-    }
-    Ok(())
 }
 
 /// The saved settings (the defaults until an administrator saves).
@@ -335,11 +299,55 @@ pub struct Outcome {
     pub detail: String,
 }
 
+/// An alert that started or ended, numbered for app packages that follow
+/// them (`GET /v1/alerts`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Logged {
+    pub seq: u64,
+    pub key: String,
+    pub kind: Kind,
+    pub severity: &'static str,
+    pub title: String,
+    pub body: String,
+    /// When it happened (ms).
+    pub at: i64,
+}
+
+/// The recent alert events. `epoch` changes when RAST starts again (the
+/// numbers start over then).
+#[derive(Debug)]
+struct EventLog {
+    epoch: i64,
+    last: u64,
+    items: VecDeque<Logged>,
+}
+
+impl Default for EventLog {
+    fn default() -> Self {
+        Self {
+            epoch: db::now_ms(),
+            last: 0,
+            items: VecDeque::new(),
+        }
+    }
+}
+
+/// What `GET /v1/alerts` answers: the events after a number.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Since {
+    pub epoch: i64,
+    /// The newest event's number (0 before the first).
+    pub seq: u64,
+    pub events: Vec<Logged>,
+}
+
 #[derive(Debug, Default)]
 struct Shared {
     engine: Mutex<Engine>,
+    log: Mutex<EventLog>,
     last_email: Mutex<Option<Outcome>>,
-    last_webhook: Mutex<Option<Outcome>>,
     /// The memory as last saved, to save only what changed.
     saved: Mutex<Option<String>>,
     last_test: Mutex<Option<Instant>>,
@@ -367,6 +375,44 @@ impl Runtime {
 
     pub fn active(&self) -> Vec<Active> {
         lock(&self.shared.engine).active()
+    }
+
+    /// Keep `events` (real alerts, not tests) for app packages that follow
+    /// them.
+    pub fn record(&self, events: &[Event], at: i64) {
+        let mut log = lock(&self.shared.log);
+        for event in events.iter().filter(|e| e.kind != Kind::Test) {
+            log.last += 1;
+            let item = Logged {
+                seq: log.last,
+                key: event.key.clone(),
+                kind: event.kind,
+                severity: event.severity,
+                title: event.title.clone(),
+                body: event.body.clone(),
+                at,
+            };
+            log.items.push_back(item);
+            while log.items.len() > MAX_LOGGED {
+                log.items.pop_front();
+            }
+        }
+    }
+
+    /// The events numbered after `after` (all that are kept without it).
+    pub fn since(&self, after: Option<u64>) -> Since {
+        let log = lock(&self.shared.log);
+        let after = after.unwrap_or(0);
+        Since {
+            epoch: log.epoch,
+            seq: log.last,
+            events: log
+                .items
+                .iter()
+                .filter(|item| item.seq > after)
+                .cloned()
+                .collect(),
+        }
     }
 
     pub fn evaluate(&self, settings: &Settings, obs: &Observation) -> Vec<Event> {
@@ -418,16 +464,8 @@ impl Runtime {
         *lock(&self.shared.last_email) = Some(outcome);
     }
 
-    pub fn note_webhook(&self, outcome: Outcome) {
-        *lock(&self.shared.last_webhook) = Some(outcome);
-    }
-
     pub fn last_email(&self) -> Option<Outcome> {
         lock(&self.shared.last_email).clone()
-    }
-
-    pub fn last_webhook(&self) -> Option<Outcome> {
-        lock(&self.shared.last_webhook).clone()
     }
 }
 
@@ -466,6 +504,7 @@ pub async fn check(state: &AppState) -> Vec<Event> {
     };
     let before = state.alerts.active().len();
     let events = state.alerts.evaluate(&settings, &obs);
+    state.alerts.record(&events, obs.now);
     if !events.is_empty() {
         deliver::deliver(state, &settings, &events, deliver::Audience::Admins).await;
     }
@@ -572,7 +611,7 @@ mod tests {
         assert_eq!((s.disk.percent, s.disk.minutes), (90, 0));
         assert_eq!(s.containers.minutes, 1);
         assert_eq!(s.cooldown_minutes, 60);
-        assert!(!s.email.enabled && !s.webhook.enabled);
+        assert!(!s.email.enabled);
         assert_eq!(s.clone().normalize().unwrap(), s);
     }
 
@@ -585,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_checks_ranges_addresses_and_urls() {
+    fn normalize_checks_ranges_and_addresses() {
         let mut s = Settings::default();
         s.cpu.percent = 100;
         assert!(s.normalize().is_err());
@@ -621,32 +660,6 @@ mod tests {
         let mut s = Settings::default();
         s.email.to = (0..11).map(|i| format!("a{i}@example.test")).collect();
         assert!(s.normalize().is_err());
-
-        for url in [
-            "ftp://example.test/hook",
-            "example.test/hook",
-            "https://user:pw@example.test/hook",
-            "https://exa mple.test/",
-            "https:///nohost",
-        ] {
-            let mut s = Settings::default();
-            s.webhook.url = url.into();
-            assert!(s.normalize().is_err(), "{url}");
-        }
-        let mut s = Settings::default();
-        s.webhook.enabled = true;
-        assert!(
-            s.clone().normalize().is_err(),
-            "webhook on needs an address"
-        );
-        s.webhook.url = " https://hooks.example.test/services/T0/B0/x ".into();
-        assert_eq!(
-            s.normalize().unwrap().webhook.url,
-            "https://hooks.example.test/services/T0/B0/x"
-        );
-        let mut s = Settings::default();
-        s.webhook.url = "http://192.0.2.10:8080/alert".into();
-        assert!(s.normalize().is_ok(), "a webhook on the local network");
     }
 
     #[test]
@@ -663,18 +676,56 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_leaves_addresses_and_urls_out() {
+    fn the_summary_leaves_addresses_out() {
         let mut s = Settings::default();
         s.email.enabled = true;
         s.email.to = vec!["ops@example.test".into()];
-        s.webhook.enabled = true;
-        s.webhook.url = "https://hooks.example.test/secret-token".into();
         let summary = s.summary();
         assert_eq!(
             summary,
-            "CPU, memory, disks, containers; email on (1 address(es)); webhook on"
+            "CPU, memory, disks, containers; email on (1 address(es))"
         );
         assert!(!summary.contains("example.test"));
+    }
+
+    #[test]
+    fn events_are_numbered_for_app_packages() {
+        let runtime = Runtime::default();
+        let start = runtime.since(None);
+        assert_eq!((start.seq, start.events.len()), (0, 0));
+        let event = |key: &str, kind: Kind| Event {
+            key: key.into(),
+            kind,
+            severity: "error",
+            title: format!("{key} title"),
+            body: "body".into(),
+            app: "monitor",
+        };
+        runtime.record(
+            &[
+                event("disk:/", Kind::Firing),
+                event("test", Kind::Test),
+                event("cpu", Kind::Firing),
+            ],
+            1_000,
+        );
+        let all = runtime.since(None);
+        assert_eq!(all.seq, 2, "tests are not kept");
+        assert_eq!(all.events[0].key, "disk:/");
+        assert_eq!(all.events[1].seq, 2);
+        assert_eq!(all.epoch, start.epoch);
+        let after = runtime.since(Some(1));
+        assert_eq!(after.events.len(), 1);
+        assert_eq!(after.events[0].key, "cpu");
+        assert!(runtime.since(Some(2)).events.is_empty());
+
+        for n in 0..(MAX_LOGGED + 10) {
+            runtime.record(&[event(&format!("c{n}"), Kind::Resolved)], 2_000);
+        }
+        let kept = runtime.since(None);
+        assert_eq!(kept.events.len(), MAX_LOGGED);
+        assert_eq!(kept.seq, (MAX_LOGGED + 12) as u64);
+        assert_eq!(kept.events.last().unwrap().seq, kept.seq);
     }
 
     #[test]

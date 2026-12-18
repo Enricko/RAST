@@ -47,14 +47,16 @@ export function viewLabel(view: StoreView): string {
 }
 
 /** Developer tool groups (chips on the Developer tools page). */
-export type ToolCategory = "languages" | "build" | "other";
+export type ToolCategory = "languages" | "build" | "databases" | "other";
 
 export const TOOL_CATEGORIES: Array<{ id: ToolCategory; label: string }> = [
   { id: "languages", label: "Languages and SDKs" },
   { id: "build", label: "Build tools and package managers" },
+  { id: "databases", label: "Databases" },
   { id: "other", label: "Other" },
 ];
 
+const DATABASES = new Set(["postgresql", "sqlite", "redis", "valkey", "mariadb", "mongodb"]);
 const BUILD_TOOLS = new Set(["composer", "cmake", "gradle", "maven", "make", "ninja", "meson", "pnpm", "yarn", "poetry", "uv"]);
 const LANGUAGES = new Set([
   "python",
@@ -82,6 +84,7 @@ const LANGUAGES = new Set([
 
 export function toolCategory(p: Pick<PackageView, "id" | "official">): ToolCategory {
   if (BUILD_TOOLS.has(p.id)) return "build";
+  if (DATABASES.has(p.id)) return "databases";
   if (LANGUAGES.has(p.id)) return "languages";
   return "other";
 }

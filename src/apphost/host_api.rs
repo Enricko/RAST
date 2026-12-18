@@ -6,7 +6,8 @@
 //! marked *3*, 4 those marked *4*, 5 those marked *5*, 6 those marked *6*, 7 those
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
 //! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
-//! marked *14*):
+//! marked *14*, 15 those marked *15*, 16 those marked *16*, 17 those marked
+//! *17*, 18 those marked *18*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -44,7 +45,9 @@
 //! | GET | `/v1/hardware` | *12* `{granted, kinds, limits, probe, devices}`: the video-encode devices an administrator allowed this app to use, at vendor level (see [`super::host_hardware`]) |
 //! | POST, GET | `/v1/hardware/leases` | *12* POST `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, api, element, device, …}`: a lease on an encoder for the account's work (409 `full` when every fitting device is in use); GET `?since&waitSecs` → `{revision, leases, ended}`, waiting up to 60 seconds for a change (see [`super::host_hardware`]) |
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
-//! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]) |
+//! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]). *15* hand over the files of an app from a repository, and make previews |
+//! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
+//! | GET | `/v1/alerts?after=` | *18* `{epoch, seq, enabled, active, events}`: RAST's own alerts (Control Panel → Alerts: disks, CPU, memory, containers). `active`: those on now (`{key, title, severity, since, notified}`); `events`: those that started or ended since the event numbered `after` (all RAST keeps, the last 200, without it), each `{seq, key, kind: "firing" \| "resolved", severity, title, body, at}`; `seq`: the newest number. The numbers start over when RAST starts again, and `epoch` (RAST's start, ms) then changes. For a package that passes them on, such as to a chat |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
 //! File and command routes act as the account `userId`, with its rights.
@@ -175,9 +178,11 @@ pub fn routes() -> Router<AppState> {
             )),
         )
         .route("/v1/groups", get(groups))
+        .route("/v1/alerts", get(alerts))
         .route("/v1/events", post(events))
         .route("/v1/notifications", post(notifications_push))
         .route("/v1/audit", post(audit_entry))
+        .route("/v1/db/local", post(db_local_provision))
         .route("/v1/files/list", post(files_list))
         .route("/v1/files/read", post(files_read))
         .route("/v1/files/search", post(files_search))
@@ -196,7 +201,7 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::api::webstorage::host_routes())
         .merge(super::host_hardware::routes())
         .merge(super::host_sessions::routes())
-        .merge(super::host_webapps::routes())
+        .merge(super::host_engine::routes())
         .route("/v1/migrate/ai", get(super::migrate::dump))
         .route("/v1/migrate/ai/decrypt", post(super::migrate::decrypt))
         .route("/v1/migrate/ai/done", post(super::migrate::done))
@@ -276,7 +281,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 14,
+        "hostApi": 18,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,
@@ -403,6 +408,25 @@ async fn groups(State(state): State<AppState>) -> AppResult<Json<Value>> {
         })
         .collect();
     Ok(Json(json!({ "groups": groups })))
+}
+
+#[derive(Deserialize)]
+struct AlertsQuery {
+    after: Option<u64>,
+}
+
+/// GET /v1/alerts — RAST's own alerts: those on now, and the events after
+/// a number.
+async fn alerts(State(state): State<AppState>, Query(query): Query<AlertsQuery>) -> Json<Value> {
+    let since = state.alerts.since(query.after);
+    let enabled = crate::alerts::load(&state.db).await.enabled;
+    Json(json!({
+        "epoch": since.epoch,
+        "seq": since.seq,
+        "enabled": enabled,
+        "active": state.alerts.active(),
+        "events": since.events,
+    }))
 }
 
 /// The account, as RAST's own checks see it (active accounts only).
@@ -625,6 +649,104 @@ async fn audit_entry(
     }
     audit::record_with_events(&state.db, &state.events, log).await;
     Ok(Json(json!({ "recorded": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DbLocalBody {
+    user_id: i64,
+}
+
+/// Provision dedicated loopback credentials for this server's local MySQL and
+/// PostgreSQL services so RAST DB Studio (`app_id == "db"`, `package_id == "rast-db"`)
+/// opens ready to browse and create databases immediately without manual setup.
+async fn db_local_provision(
+    State(state): State<AppState>,
+    Extension(app): Extension<Arc<App>>,
+    Json(body): Json<DbLocalBody>,
+) -> AppResult<Json<Value>> {
+    if app.app_id != "db" || app.package_id != "rast-db" {
+        return Err(AppError::Forbidden(
+            "only RAST DB Studio may request local server database connections",
+        ));
+    }
+    let actor = crate::users::find_by_id(&state.db, body.user_id)
+        .await?
+        .filter(|u| u.active && u.role == Role::Admin)
+        .ok_or(AppError::Forbidden(
+            "an active administrator is required for local server databases",
+        ))?;
+    let who = crate::server_mysql::Who::of(&state, actor.id).await;
+
+    let mut servers: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+
+    // 1. Local MySQL / MariaDB (127.0.0.1:3306)
+    let mysql_up = crate::server_mysql::socket().is_some()
+        || tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::TcpStream::connect(("127.0.0.1", 3306)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+    if mysql_up {
+        let password = crate::server_mysql::new_password();
+        match crate::server_mysql::provision_db_studio(&who, &password).await {
+            Ok(()) => {
+                servers.push(json!({
+                    "id": "local-mysql",
+                    "name": "This Server's MySQL",
+                    "engine": "mysql",
+                    "host": "127.0.0.1",
+                    "port": 3306,
+                    "username": "rast_db_studio",
+                    "password": password,
+                    "database": "",
+                }));
+            }
+            Err(err) => {
+                errors.push(json!({ "engine": "mysql", "error": err }));
+            }
+        }
+    }
+
+    // 2. Local PostgreSQL (127.0.0.1:5432)
+    let pg_up = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        tokio::net::TcpStream::connect(("127.0.0.1", 5432)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+    if pg_up {
+        let password = crate::server_mysql::new_password();
+        match crate::server_mysql::provision_postgres_db_studio(&who, &password).await {
+            Ok(()) => {
+                servers.push(json!({
+                    "id": "local-postgres",
+                    "name": "This Server's PostgreSQL",
+                    "engine": "postgres",
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "username": "rast_db_studio",
+                    "password": password,
+                    "database": "postgres",
+                }));
+            }
+            Err(err) => {
+                errors.push(json!({ "engine": "postgres", "error": err }));
+            }
+        }
+    }
+
+    let mut log = AuditLog::new("db.local_provision").detail(format!(
+        "Provisioned {} local server database connection(s) for RAST DB Studio",
+        servers.len()
+    ));
+    log.user_id = Some(actor.id);
+    log.username = actor.username.clone();
+    audit::record_with_events(&state.db, &state.events, log).await;
+
+    Ok(Json(json!({ "servers": servers, "errors": errors })))
 }
 
 #[derive(Deserialize)]

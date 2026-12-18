@@ -25,6 +25,7 @@ import { createLiveIndicator, type LiveIndicator } from "../../components/live";
 import { banner, renderLoadFailure } from "../../components/states";
 import { gpuAiLine, gpuCardView, gpuSeriesValue, parseGpuHistory, parseGpus } from "./gpu";
 import { LineChart, ringGauge, type ChartSeries } from "./chart";
+import { UptimeMonitorView } from "./uptime";
 import {
   CHART_POINTS,
   RANGES,
@@ -57,7 +58,7 @@ interface DockerChangedEvent {
   available?: boolean;
 }
 
-type PageId = "overview" | "cpu" | "memory" | "storage" | "network" | "processes" | "containers" | "gpus" | "health";
+type PageId = "overview" | "cpu" | "memory" | "storage" | "network" | "processes" | "containers" | "gpus" | "health" | "uptime";
 type Metric = "cpu" | "mem" | "net" | "io";
 
 const PAGES: ReadonlyArray<{ id: PageId; label: string; icon: string; charts: boolean }> = [
@@ -70,6 +71,7 @@ const PAGES: ReadonlyArray<{ id: PageId; label: string; icon: string; charts: bo
   { id: "containers", label: "Containers", icon: "docker", charts: false },
   { id: "gpus", label: "GPUs", icon: "gpu", charts: false },
   { id: "health", label: "Health", icon: "activity", charts: false },
+  { id: "uptime", label: "Uptime & Alerts", icon: "bell", charts: false },
 ];
 
 /** How each metric's history is read into chart series. */
@@ -139,6 +141,7 @@ class MonitorApp {
   private charts: PageChart[] = [];
   /** The page's live parts, refreshed on every render. */
   private pageLive: HTMLElement | null = null;
+  private uptimeView: UptimeMonitorView | null = null;
   private readonly gpuSeries = new Map<string, number[]>();
 
   constructor(ctx: AppContext) {
@@ -188,6 +191,8 @@ class MonitorApp {
 
     this.lc.add(() => {
       this.disposed = true;
+      this.uptimeView?.dispose();
+      this.uptimeView = null;
       this.unsubMonitor?.();
       this.unsubMonitor = null;
       this.monitorController?.abort();
@@ -300,6 +305,10 @@ class MonitorApp {
       return;
     }
     this.subscribe();
+    this.ctx.onReopen?.((raw) => {
+      const next = raw && typeof raw === "object" ? (raw as { page?: unknown }).page : undefined;
+      if (typeof next === "string" && PAGES.some((p) => p.id === next)) this.go(next as PageId);
+    });
     this.lc.setInterval(() => this.tick(), 1000);
     await this.refreshSnapshot();
     this.buildLayout();
@@ -702,6 +711,8 @@ class MonitorApp {
 
   /** Rebuild the page's frame and charts; numbers fill in from renderPageLive. */
   private buildPage(): void {
+    this.uptimeView?.dispose();
+    this.uptimeView = null;
     this.charts = [];
     clear(this.pageBody);
     this.buildPageHead();
@@ -756,6 +767,10 @@ class MonitorApp {
         chartsHost.classList.add("is-wide");
         addChart("net", "Throughput, all interfaces", netSeries(), speed);
         break;
+      case "uptime":
+        this.uptimeView = new UptimeMonitorView(this.ctx, this.lastGood, this.fallbackComponents ?? []);
+        this.pageBody.append(this.uptimeView.el);
+        break;
       default:
         this.pageBody.append(this.pageLive);
     }
@@ -800,6 +815,9 @@ class MonitorApp {
       case "health":
         parts = [this.healthPart(snapshot.components ?? this.fallbackComponents ?? [])];
         break;
+      case "uptime":
+        this.uptimeView?.updateHost(snapshot, this.fallbackComponents ?? []);
+        return;
     }
     host.replaceChildren(...parts.filter((p): p is HTMLElement => p !== null));
   }
@@ -1365,6 +1383,8 @@ function pageSubtitle(page: PageId): string {
       return "Load, video engine and memory";
     case "health":
       return "RAST's own services";
+    case "uptime":
+      return "Main server uptime, shutdown & recovery watch, and alert rules";
   }
 }
 

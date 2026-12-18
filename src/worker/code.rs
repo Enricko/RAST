@@ -38,9 +38,11 @@ use super::{
 };
 use crate::{
     codeserver::{
-        decode_shares, encode_shares, limits::Host, program::ADB_SOCKET, still_allowed,
-        valid_share_name, valid_version, Limits, Program, Request, ShareMount, SHARED_MOUNT,
-        WORKSPACE_FILE, WORKSPACE_MOUNT,
+        decode_shares, encode_shares,
+        limits::Host,
+        program::{Launch, ADB_SOCKET},
+        still_allowed, valid_share_name, valid_version, Limits, Program, Request, ShareMount,
+        SHARED_MOUNT, WORKSPACE_FILE, WORKSPACE_MOUNT,
     },
     config::Config,
     sandbox::valid_name,
@@ -396,6 +398,9 @@ impl CodeLauncher {
                 home: &home,
                 dir: &dir,
                 package: &package,
+                remote_storage: self.program.launch == Launch::CodeServer
+                    && keeps_state_on_the_server(&package).await,
+                adb_relay: self.program.launch == Launch::CodeServer && has_node(&package).await,
                 runtimes: runtimes
                     .as_ref()
                     .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
@@ -647,6 +652,11 @@ struct RunSpec<'a> {
     /// The account's folder in the worker's run folder.
     dir: &'a Path,
     package: &'a Path,
+    /// VS Code keeps what it remembers of its window on the server
+    /// ([`keeps_state_on_the_server`]).
+    remote_storage: bool,
+    /// adb's forwards reach VS Code ([`ADB_RELAY`], on code-server's Node).
+    adb_relay: bool,
     runtimes: Option<(&'a Path, &'a Path)>,
     network: bool,
     limits: Limits,
@@ -657,6 +667,34 @@ struct RunSpec<'a> {
     image: &'a str,
 }
 
+/// Whether this code-server keeps VS Code's workbench state (open editors,
+/// layout, recent folders, trusted folders, what extensions keep in the
+/// window) in its user data folder in the person's home, rather than in each
+/// browser: `--enable-remote-storage`, which older versions refuse as an
+/// unknown option. Then every browser of the account shows the same VS Code.
+async fn keeps_state_on_the_server(package: &Path) -> bool {
+    tokio::fs::read_to_string(package.join("code-server/out/node/cli.js"))
+        .await
+        .is_ok_and(|cli| cli.contains("\"enable-remote-storage\""))
+}
+
+/// The Node that comes with code-server, in its package.
+const CODE_SERVER_NODE: &str = "code-server/lib/node";
+
+/// Whether this code-server's package has its own Node, for [`ADB_RELAY`].
+async fn has_node(package: &Path) -> bool {
+    tokio::fs::metadata(package.join(CODE_SERVER_NODE))
+        .await
+        .is_ok_and(|node| node.is_file())
+}
+
+/// adb's forwards, where VS Code is: the phone's adb server runs in the
+/// Android Emulator's container, so `adb forward tcp:X …` (`flutter run`'s
+/// connection to the app, a debugger) listens on 127.0.0.1:X there; this
+/// listens on each such port in VS Code's container too and takes each
+/// connection to the phone through adb's socket file in the home folder.
+const ADB_RELAY: &str = include_str!("adb_relay.js");
+
 /// `true 2026-12-14T18:06:51.68648012Z`: it runs, since not long ago.
 fn still_starting(state: &str) -> bool {
     let Some(("true", since)) = state.trim().split_once(' ') else {
@@ -665,6 +703,42 @@ fn still_starting(state: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(since)
         .is_ok_and(|since| (chrono::Utc::now() - since.to_utc()).num_minutes() < STARTING_MINUTES)
 }
+
+/// What VS Code's container runs before code-server, with App Center's
+/// command folder (or nothing), the Node that runs [`ADB_RELAY`] (or
+/// nothing), the relay and then code-server's command line as arguments.
+///
+/// Each SDK that runs from a per-user mirror (Flutter) makes its mirror and links
+/// its command in `~/.cache/rast-sdk/bin`, first on PATH
+/// ([`crate::packages::install::SDK_BIN`]). The Dart and Flutter extensions
+/// then find the SDK in the mirror, where it can write, rather than in the
+/// shared read-only folder (they follow the command's links, and put that
+/// SDK's `bin` first in every terminal). The links are made again at each
+/// start, so they follow App Center's default versions.
+///
+/// The relay runs beside code-server for as long as the container does.
+const CODE_START: &str = r#"packages=$1
+node=$2
+relay=$3
+shift 3
+if [ -n "$packages" ]; then
+    links=${XDG_CACHE_HOME:-$HOME/.cache}/rast-sdk/bin
+    rm -rf -- "$links"
+    for command in "$packages"/*; do
+        case $(readlink -- "$command") in
+        */.rast-mirror/*)
+            grep -q RAST_SDK_PREPARE -- "$command" 2>/dev/null || continue
+            RAST_SDK_PREPARE=1 timeout 20 "$command" >/dev/null ||
+                echo "RAST: ${command##*/} runs without its mirror in $links" >&2
+            ;;
+        esac
+    done
+fi
+if [ -n "$node" ]; then
+    "$node" -e "$relay" </dev/null &
+fi
+exec "$@"
+"#;
 
 /// `docker run …` for a workspace: the Terminal sandbox's confinement, the
 /// package read-only, code-server on a socket with its own sign-in off (RAST
@@ -805,16 +879,24 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
     }
     // VS Code's terminals and tasks are not login shells, so the image's
     // profile script does not set PATH for them: App Center's runtimes come
-    // first, the programs the person installed for themselves last.
+    // first, the programs the person installed for themselves last. Nor is
+    // RAST_PACKAGES_BIN set, with which that script would put App Center's
+    // commands before the SDKs' mirrors in a login shell, and VS Code takes
+    // its extensions' PATH from one: the Dart extension then followed
+    // `flutter`'s link from App Center's commands to the shared, read-only
+    // SDK and put that first in every terminal.
     let mut path = OsString::from("PATH=");
+    // The SDKs' mirrors, made as code-server starts ([`CODE_START`]).
+    let mut prepare_sdks = None;
     if let Some((bin, runtimes)) = spec.runtimes {
         mounts.push(mount(bin, bin, true));
         mounts.push(mount(runtimes, runtimes, true));
-        let mut env = OsString::from("RAST_PACKAGES_BIN=");
-        env.push(bin);
-        run.push("-e".into());
-        run.push(env);
         if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
+            if program.launch == Launch::CodeServer {
+                path.push(home_target.join(crate::packages::install::SDK_BIN));
+                path.push(":");
+                prepare_sdks = Some(bin);
+            }
             path.push(bin);
             path.push(":");
         }
@@ -830,17 +912,32 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
         run.push(value);
     }
     run.push(spec.image.into());
+    if prepare_sdks.is_some() || spec.adb_relay {
+        run.extend(args(&["/bin/sh", "-c", CODE_START, "rast-code"]));
+        run.push(prepare_sdks.map(OsString::from).unwrap_or_default());
+        if spec.adb_relay {
+            run.push(
+                Path::new(program.package_mount)
+                    .join(CODE_SERVER_NODE)
+                    .into(),
+            );
+            run.push(ADB_RELAY.into());
+        } else {
+            run.extend([OsString::new(), OsString::new()]);
+        }
+    }
     run.push(
         Path::new(program.package_mount)
             .join(program.program)
             .into(),
     );
-    run.extend(
-        program
-            .args(&home_target.display().to_string())
-            .into_iter()
-            .map(OsString::from),
-    );
+    let mut program_args = program.args(&home_target.display().to_string());
+    if spec.remote_storage {
+        // Before the folder, the last argument.
+        let at = program_args.len().saturating_sub(1);
+        program_args.insert(at, "--enable-remote-storage".to_string());
+    }
+    run.extend(program_args.into_iter().map(OsString::from));
     run
 }
 
@@ -975,6 +1072,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn remote_storage_only_where_code_server_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!keeps_state_on_the_server(dir.path()).await, "no package");
+        let cli = dir.path().join("code-server/out/node");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::write(cli.join("cli.js"), r#""disable-update-check": {"#).unwrap();
+        assert!(!keeps_state_on_the_server(dir.path()).await, "older");
+        std::fs::write(
+            cli.join("cli.js"),
+            r#""enable-remote-storage": { type: "boolean" },"#,
+        )
+        .unwrap();
+        assert!(keeps_state_on_the_server(dir.path()).await);
+    }
+
     #[test]
     fn the_container_is_confined_and_runs_code_server_on_its_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -999,7 +1112,7 @@ mod tests {
             memory_mb: Some(3072),
             cpus: Some(2),
         };
-        let build = |network, runtimes, limits| {
+        let build = |network, runtimes, limits, remote_storage, adb_relay| {
             run_args(RunSpec {
                 program: &CODE,
                 kvm_group: None,
@@ -1009,6 +1122,8 @@ mod tests {
                 home: &home,
                 dir: &made,
                 package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
+                remote_storage,
+                adb_relay,
                 runtimes,
                 network,
                 limits,
@@ -1020,7 +1135,7 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
         };
-        let run = build(false, None, chosen);
+        let run = build(false, None, chosen, false, false);
         // Programs the person installed for themselves are on PATH, last.
         assert!(run.contains(
             &"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
@@ -1069,12 +1184,17 @@ mod tests {
             ]
         );
         // No limit chosen: none on memory or cores either.
-        let run = build(false, None, Limits::NONE);
+        let run = build(false, None, Limits::NONE, false, false);
         for flag in ["--memory", "--memory-swap", "--cpus", "--pids-limit"] {
             assert!(!run.iter().any(|a| a == flag), "{flag}: {run:?}");
         }
+        // A code-server that can keeps VS Code's state on the server, the
+        // same in every browser.
+        let run = build(false, None, chosen, true, false);
+        let end = &run[run.len() - 2..];
+        assert_eq!(end, ["--enable-remote-storage", "/home/alice"]);
         // Administrators' workspaces reach the network (extensions).
-        let run = build(true, None, chosen);
+        let run = build(true, None, chosen, false, false);
         let network = run.iter().position(|a| a == "--network").unwrap();
         assert_eq!(run[network + 1], "bridge");
         // App Center's runtimes come first on PATH (VS Code's terminals are
@@ -1086,11 +1206,81 @@ mod tests {
                 Path::new("/data/packages/runtimes"),
             )),
             chosen,
+            false,
+            false,
         );
         assert!(run.contains(
-            &"PATH=/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
+            &"PATH=/home/alice/.cache/rast-sdk/bin:/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
                 .to_string()
         ));
+        // A login shell (where VS Code takes its extensions' PATH from) keeps
+        // that order: the image's profile script would put App Center's
+        // commands first again.
+        assert!(
+            !run.iter().any(|a| a.starts_with("RAST_PACKAGES_BIN=")),
+            "{run:?}"
+        );
+        // The SDKs' mirrors are made before code-server starts.
+        let image = run.iter().position(|a| a == "rast-shell:123").unwrap();
+        assert_eq!(run[image + 1..image + 3], ["/bin/sh", "-c"]);
+        assert_eq!(run[image + 3], CODE_START);
+        assert_eq!(
+            run[image + 4..image + 8],
+            ["rast-code", "/data/packages/bin", "", "",]
+        );
+        assert_eq!(
+            run[image + 8],
+            "/opt/code-server/code-server/bin/code-server"
+        );
+        // adb's forwards reach VS Code: the relay starts on code-server's
+        // Node, with or without App Center's runtimes.
+        let image_of = |run: &[String]| run.iter().position(|a| a == "rast-shell:123").unwrap();
+        let run = build(false, None, chosen, false, true);
+        let image = image_of(&run);
+        assert_eq!(run[image + 3], CODE_START);
+        assert_eq!(run[image + 4..image + 6], ["rast-code", ""]);
+        assert_eq!(run[image + 6], "/opt/code-server/code-server/lib/node");
+        assert_eq!(run[image + 7], ADB_RELAY);
+        assert_eq!(
+            run[image + 8],
+            "/opt/code-server/code-server/bin/code-server"
+        );
+        let run = build(
+            false,
+            Some((
+                Path::new("/data/packages/bin"),
+                Path::new("/data/packages/runtimes"),
+            )),
+            chosen,
+            false,
+            true,
+        );
+        let image = image_of(&run);
+        assert_eq!(
+            run[image + 4..image + 7],
+            [
+                "rast-code",
+                "/data/packages/bin",
+                "/opt/code-server/code-server/lib/node"
+            ]
+        );
+        assert_eq!(run[image + 7], ADB_RELAY);
+        assert_eq!(
+            run[image + 8],
+            "/opt/code-server/code-server/bin/code-server"
+        );
+    }
+
+    /// code-server's Node is where [`ADB_RELAY`] runs; a package without one
+    /// starts VS Code without it.
+    #[tokio::test]
+    async fn adb_relay_only_where_code_server_has_node() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_node(dir.path()).await);
+        std::fs::create_dir_all(dir.path().join("code-server/lib")).unwrap();
+        std::fs::write(dir.path().join(CODE_SERVER_NODE), "").unwrap();
+        assert!(has_node(dir.path()).await);
+        assert!(ADB_RELAY.contains("host:list-forward"));
     }
 
     /// With a script in place of `docker`.
@@ -1286,6 +1476,8 @@ mod tests {
             home: &home,
             dir: &made,
             package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
+            remote_storage: false,
+            adb_relay: false,
             runtimes: None,
             network: false,
             limits: Limits {
@@ -1386,6 +1578,8 @@ mod tests {
             home: &home,
             dir: Path::new("/run/rast/android/7"),
             package: Path::new("/data/packages/runtimes/android-emulator/0.1.0"),
+            remote_storage: false,
+            adb_relay: false,
             runtimes: None,
             network: true,
             limits: Limits {
@@ -1469,6 +1663,8 @@ mod tests {
             home: &home,
             dir: Path::new("/run/rast/phpmyadmin/7"),
             package: Path::new("/data/packages/runtimes/phpmyadmin/5.2.3.1"),
+            remote_storage: false,
+            adb_relay: false,
             runtimes: None,
             network: true,
             limits: Limits::NONE,

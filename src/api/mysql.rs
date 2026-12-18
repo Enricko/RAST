@@ -73,7 +73,7 @@ fn connection(user: &AuthUser) -> Value {
 }
 
 /// Whether the account's program runs now; `None` without Docker.
-async fn running(workspaces: &Workspaces, owner: i64) -> Option<bool> {
+pub(super) async fn running(workspaces: &Workspaces, owner: i64) -> Option<bool> {
     let listed = workspaces.client().list().await.ok()?;
     Some(
         listed
@@ -95,7 +95,7 @@ async fn mysql_status(State(state): State<AppState>, user: AuthUser) -> AppResul
 
 /// Start the account's program and say how it went: `Err`, with its message,
 /// while the server prepares the container image or the program starts.
-async fn start(
+pub(super) async fn start(
     state: &AppState,
     workspaces: &Workspaces,
     user: &AuthUser,
@@ -122,7 +122,7 @@ async fn start(
     }
 }
 
-fn preparing(message: String) -> Json<Value> {
+pub(super) fn preparing(message: String) -> Json<Value> {
     Json(json!({"state": "preparing", "message": message}))
 }
 

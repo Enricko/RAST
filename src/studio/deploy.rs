@@ -25,7 +25,7 @@ use super::{
     containers::{self, Client, Listed, Request},
     dotenv, get_project, load_owner,
     mysql::Database,
-    plan, project_file, resolve_project_dir, SandboxProject,
+    plan, project_file, resolve_project, resolve_project_dir, SandboxProject,
 };
 use crate::{
     auth::AuthUser,
@@ -33,7 +33,10 @@ use crate::{
     db::now_ms,
     error::{AppError, AppResult},
     state::AppState,
-    storage::{server as server_folders, transfer},
+    storage::{
+        open_folder::{through_a_link, OpenFolder},
+        server as server_folders, transfer,
+    },
 };
 
 /// Releases kept behind the live one, for a rollback.
@@ -95,11 +98,34 @@ struct Running {
     listed: Vec<Listed>,
 }
 
+/// What an app package hands over to a release that waits for it
+/// ([`SandboxProject::files_from`]).
+#[derive(Debug)]
+pub enum Handed {
+    /// The files are in the release's folder ([`HANDOVER_FILE`]), at this
+    /// commit.
+    Files { commit: String },
+    /// The package could not get them: what it says.
+    Refused(String),
+}
+
+/// A release that waits for an app package's files.
+struct Waiting {
+    package: String,
+    since: i64,
+    /// The release's folder, where the files go: the deploy's own, never
+    /// one a request names.
+    folder: PathBuf,
+    answer: Option<tokio::sync::oneshot::Sender<Handed>>,
+}
+
 /// What the web server knows of the running apps.
 pub struct StudioManager {
-    client: Client,
+    pub(crate) client: Client,
     running: Mutex<Running>,
     busy: Mutex<HashSet<String>>,
+    /// Releases waiting for an app package's files, by app and number.
+    handovers: Mutex<HashMap<(String, u32), Waiting>>,
     /// What only this server answers a domain's check with.
     pub probe_answer: String,
     /// Whether the listener for domains runs.
@@ -110,7 +136,7 @@ pub struct StudioManager {
 }
 
 /// Held while a project is deployed, started or removed.
-struct Busy {
+pub(crate) struct Busy {
     manager: Arc<StudioManager>,
     id: String,
 }
@@ -123,16 +149,82 @@ impl Drop for Busy {
 }
 
 impl StudioManager {
-    pub fn new(worker_socket: &Path) -> Arc<Self> {
+    pub fn new(worker_socket: &Path, probe_answer: String) -> Arc<Self> {
         Arc::new(Self {
             client: Client::new(worker_socket),
             running: Mutex::default(),
             busy: Mutex::default(),
-            probe_answer: uuid::Uuid::new_v4().simple().to_string(),
+            handovers: Mutex::default(),
+            probe_answer,
             domains_listen: AtomicBool::new(false),
             tunnel: super::tunnel::Watch::default(),
             zones: super::domains::Zones::default(),
         })
+    }
+
+    /// Wait for the package's files for this release, in its `folder`.
+    fn wait_for_files(
+        &self,
+        id: &str,
+        number: u32,
+        package: &str,
+        folder: &Path,
+    ) -> tokio::sync::oneshot::Receiver<Handed> {
+        let (answer, receive) = tokio::sync::oneshot::channel();
+        let mut waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.insert(
+            (id.to_string(), number),
+            Waiting {
+                package: package.to_string(),
+                since: now_ms(),
+                folder: folder.to_path_buf(),
+                answer: Some(answer),
+            },
+        );
+        receive
+    }
+
+    fn done_waiting(&self, id: &str, number: u32) {
+        let mut waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.remove(&(id.to_string(), number));
+    }
+
+    /// The releases that wait for this app package's files, oldest first:
+    /// the app, the release's number and since when.
+    pub fn waiting_for(&self, package: &str) -> Vec<(String, u32, i64)> {
+        let waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<(String, u32, i64)> = waiting
+            .iter()
+            .filter(|(_, one)| one.package == package && one.answer.is_some())
+            .map(|((id, number), one)| (id.clone(), *number, one.since))
+            .collect();
+        list.sort_by_key(|(_, number, since)| (*since, *number));
+        list
+    }
+
+    /// The folder of this release, while it waits for this package's files.
+    pub fn waits_for(&self, id: &str, number: u32, package: &str) -> Option<PathBuf> {
+        let waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
+        waiting
+            .get(&(id.to_string(), number))
+            .filter(|one| one.package == package && one.answer.is_some())
+            .map(|one| one.folder.clone())
+    }
+
+    /// The way to answer a release that waits for this package's files;
+    /// `None` once it no longer waits for them, or waits for another one's.
+    /// Taken once: a second answer for the same release finds nothing.
+    pub fn take_answer(
+        &self,
+        id: &str,
+        number: u32,
+        package: &str,
+    ) -> Option<tokio::sync::oneshot::Sender<Handed>> {
+        let mut waiting = self.handovers.lock().unwrap_or_else(|e| e.into_inner());
+        match waiting.get_mut(&(id.to_string(), number)) {
+            Some(one) if one.package == package => one.answer.take(),
+            _ => None,
+        }
     }
 
     pub fn is_busy(&self, id: &str) -> bool {
@@ -140,7 +232,7 @@ impl StudioManager {
         busy.contains(id)
     }
 
-    fn hold(self: &Arc<Self>, id: &str) -> AppResult<Busy> {
+    pub(crate) fn hold(self: &Arc<Self>, id: &str) -> AppResult<Busy> {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         if !busy.insert(id.to_string()) {
             return Err(AppError::conflict(
@@ -174,7 +266,7 @@ impl StudioManager {
         running.listed.clone()
     }
 
-    fn forget(&self) {
+    pub(crate) fn forget(&self) {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         running.asked = None;
     }
@@ -188,6 +280,16 @@ impl StudioManager {
                 .and_then(|one| one.port)
         };
         find(self.listed(false).await)
+    }
+
+    /// The releases of the app whose containers run now.
+    pub(crate) async fn running_releases(&self, id: &str) -> Vec<u32> {
+        self.listed(true)
+            .await
+            .into_iter()
+            .filter(|one| one.app == id && one.running)
+            .map(|one| one.release)
+            .collect()
     }
 
     /// The port after a connection to the known one failed: Docker gives a
@@ -454,7 +556,7 @@ pub async fn staged(pool: &SqlitePool, id: &str) -> AppResult<Option<Release>> {
 }
 
 /// The staged deployment's number, when it is a server that runs.
-async fn staged_server(state: &AppState, id: &str) -> Option<u32> {
+pub(crate) async fn staged_server(state: &AppState, id: &str) -> Option<u32> {
     staged(&state.db, id)
         .await
         .ok()
@@ -490,6 +592,7 @@ pub async fn begin_by(
     project: &SandboxProject,
 ) -> AppResult<(u32, tokio::task::JoinHandle<()>)> {
     let busy = state.studio.hold(&project.id)?;
+    in_web_apps(state, project).await?;
     // Its folder is there (a missing one is said at once, not in a log).
     if !project.from_git() && server_folders::server_path(&project.folder).is_none() {
         resolve_project_dir(state, project).await?;
@@ -565,7 +668,7 @@ async fn fail(state: &AppState, project: &SandboxProject, number: u32, error: &s
 }
 
 /// Where the release's deploy is now.
-async fn set_stage(state: &AppState, id: &str, number: u32, stage: &str) {
+pub(crate) async fn set_stage(state: &AppState, id: &str, number: u32, stage: &str) {
     let set =
         sqlx::query("UPDATE web_app_releases SET stage = ? WHERE project_id = ? AND number = ?")
             .bind(stage)
@@ -723,6 +826,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the project's files: {e}"))?;
+        ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Image {
             app: project.id.clone(),
             release: number,
@@ -743,6 +847,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             );
         }
     } else if !plan.build.is_empty() {
+        ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
@@ -776,6 +881,7 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
     if !tests.is_empty() {
         set_stage(state, &project.id, number, "test").await;
         changed(state, project, "testing");
+        ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
         let request = Request::Build {
             app: project.id.clone(),
             release: number,
@@ -914,6 +1020,7 @@ async fn stage(state: &AppState, project: &SandboxProject, number: u32) -> Resul
 /// is.
 pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) -> AppResult<()> {
     let busy = state.studio.hold(&project.id)?;
+    in_web_apps(state, project).await?;
     let staged = staged(&state.db, &project.id)
         .await?
         .filter(|one| one.number == number)
@@ -1003,8 +1110,37 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
     Ok(())
 }
 
+/// Ready the release's build log before a build, its tests or its image:
+/// the one file of the release's folder they get, at `/release/build.log`.
+/// RAST makes it; the Docker worker, in RAST's group, writes an image's
+/// build into it. What is in it stays, and a link or anything else in its
+/// place goes first.
+pub(crate) fn ready_log(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = folder.join("build.log");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o660)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+    };
+    let log = match open() {
+        Ok(log) if log.metadata()?.is_file() => log,
+        _ => {
+            let _ = std::fs::remove_file(&path);
+            open()?
+        }
+    };
+    if !log.metadata()?.is_file() {
+        return Err(io::Error::other("the build log is not a file"));
+    }
+    log.set_permissions(std::fs::Permissions::from_mode(0o660))
+}
+
 /// Add a line of RAST's own to the release's build log.
-fn note(folder: &Path, line: &str) {
+pub(crate) fn note(folder: &Path, line: &str) {
     let log = folder.join("build.log");
     let file = std::fs::OpenOptions::new()
         .append(true)
@@ -1021,16 +1157,33 @@ fn note(folder: &Path, line: &str) {
 /// from the release (`/data/<path>` in its container). The first deploy
 /// moves what the project has there; later ones drop their own copy for
 /// what the app kept.
-fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
+///
+/// The live release runs meanwhile and may change its `/data`: the folders
+/// above each path are opened, and only what is in them is moved or made.
+pub(crate) fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
+    std::fs::create_dir_all(data)?;
+    let (app, data) = (OpenFolder::open(app)?, OpenFolder::open(data)?);
     for path in paths {
-        let in_release = app.join(path);
-        let in_data = data.join(path);
+        let (Some(above), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name())
+        else {
+            return Err(io::Error::other(format!("{path} cannot be kept")));
+        };
         // What the project or the app put there is never followed out.
-        if !plain_inside(app, &in_release)? || !plain_inside(data, &in_data)? {
-            return Err(io::Error::other(format!("{path} leads through a link")));
-        }
-        if let Some(parent) = in_data.parent() {
-            std::fs::create_dir_all(parent)?;
+        let open = |root: &OpenFolder| {
+            root.make_down(above).map_err(|error| {
+                if through_a_link(&error) {
+                    io::Error::other(format!("{path} leads through a link"))
+                } else {
+                    error
+                }
+            })
+        };
+        let (release, kept_in) = (open(&app)?, open(&data)?);
+        let (in_release, in_data) = (release.at(name), kept_in.at(name));
+        let link = Path::new(containers::DATA_MOUNT).join(path);
+        if std::fs::read_link(&in_release).is_ok_and(|to| to == link) {
+            // From an earlier start of this release: nothing to move.
+            std::fs::remove_file(&in_release)?;
         }
         let have = std::fs::symlink_metadata(&in_release).ok();
         let kept = std::fs::symlink_metadata(&in_data).is_ok();
@@ -1045,32 +1198,9 @@ fn keep_in_data(app: &Path, data: &Path, paths: &[String]) -> io::Result<()> {
             }
             None => {}
         }
-        if let Some(parent) = in_release.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::os::unix::fs::symlink(Path::new(containers::DATA_MOUNT).join(path), &in_release)?;
+        std::os::unix::fs::symlink(link, &in_release)?;
     }
     Ok(())
-}
-
-/// Whether every folder between `root` and `path` is a real folder (or not
-/// there yet), not a link.
-fn plain_inside(root: &Path, path: &Path) -> io::Result<bool> {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return Ok(false);
-    };
-    let mut at = root.to_path_buf();
-    let parts: Vec<_> = relative.components().collect();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        at.push(part);
-        match std::fs::symlink_metadata(&at) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
 }
 
 /// Run the release's `before_live` command in its container (database
@@ -1118,7 +1248,7 @@ async fn run_before_live(
 }
 
 /// Copy the data folder to `snapshots/<number>`; only the newest few stay.
-fn snapshot(data: &Path, snapshots: &Path, number: u32) -> io::Result<()> {
+pub(crate) fn snapshot(data: &Path, snapshots: &Path, number: u32) -> io::Result<()> {
     std::fs::create_dir_all(snapshots)?;
     let to = snapshots.join(number.to_string());
     if std::fs::symlink_metadata(&to).is_ok() {
@@ -1157,7 +1287,7 @@ fn missing_tool(log: &str) -> Option<String> {
 
 /// The release has this database; and an app that had no name for its own
 /// yet keeps this one, also when its address changes.
-async fn keep_database(
+pub(crate) async fn keep_database(
     state: &AppState,
     project: &SandboxProject,
     number: u32,
@@ -1203,7 +1333,7 @@ async fn save_plan(
 
 /// The folder with a release's pages: the chosen one, or where the build put
 /// them.
-fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
+pub(crate) fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
     let dir = match chosen {
         "" if app.join("index.html").is_file() && !app.join("package.json").is_file() => "",
         "" => plan::built_dir(app)
@@ -1228,7 +1358,7 @@ fn public_dir(app: &Path, chosen: &str) -> Result<String, String> {
 
 /// Start a release's container and wait for its first answer. The live one
 /// goes on meanwhile.
-async fn start_and_check(
+pub(crate) async fn start_and_check(
     state: &AppState,
     id: &str,
     number: u32,
@@ -1304,7 +1434,7 @@ async fn start_and_check(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Health {
+pub(crate) enum Health {
     Good,
     /// It answered with this status, which the health check does not take.
     Bad(u16),
@@ -1315,7 +1445,7 @@ enum Health {
 /// Ask the app on its port. Without a health check path any answer at `/`
 /// counts (a sign-in page or a 404 is an app that works); with one, the
 /// path has to answer 2xx or 3xx.
-async fn healthy(port: u16, health_path: &str) -> Health {
+pub(crate) async fn healthy(port: u16, health_path: &str) -> Health {
     let path = if health_path.is_empty() {
         "/"
     } else {
@@ -1447,7 +1577,7 @@ async fn went_bad(state: &AppState, project: &SandboxProject, number: u32, befor
 
 /// How a release goes live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Live {
+pub(crate) enum Live {
     /// Pages, or a release made live again: the others stop now.
     Now,
     /// A server made live again (rollback, start): the others stop now.
@@ -1459,7 +1589,12 @@ enum Live {
 
 /// The release is what people get from now on; the one before it stops,
 /// or keeps running while the new one is watched.
-async fn go_live(state: &AppState, id: &str, number: u32, how: Live) -> Result<(), String> {
+pub(crate) async fn go_live(
+    state: &AppState,
+    id: &str,
+    number: u32,
+    how: Live,
+) -> Result<(), String> {
     // Deleted, or its owner lost the right to run it, while it was built.
     let current = get_project(&state.db, id)
         .await
@@ -1598,7 +1733,7 @@ async fn prune(state: &AppState, id: &str) {
 }
 
 /// Remove the images a release's Dockerfile made, or all of the app's.
-async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
+pub(crate) async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
     let request = Request::DropImages {
         app: id.to_string(),
         release,
@@ -1608,7 +1743,7 @@ async fn drop_images(state: &AppState, id: &str, release: Option<u32>) {
     }
 }
 
-async fn remove_tree(path: PathBuf) -> io::Result<()> {
+pub(crate) async fn remove_tree(path: PathBuf) -> io::Result<()> {
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
@@ -1622,6 +1757,7 @@ async fn remove_tree(path: PathBuf) -> io::Result<()> {
 /// Make a kept release live (again): a rollback, or a start after a stop.
 pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -> AppResult<()> {
     let busy = state.studio.hold(&project.id)?;
+    in_web_apps(state, project).await?;
     let release = release(&state.db, &project.id, number)
         .await?
         .ok_or(AppError::NotFound("this app has no such release"))?;
@@ -1667,9 +1803,107 @@ pub async fn activate(state: &AppState, project: &SandboxProject, number: u32) -
     Ok(())
 }
 
+/// Who runs the app now: an app package's id (through the app engine), empty
+/// when Web Apps does, or nothing when there is no such app any more.
+pub(crate) async fn runs_it(pool: &SqlitePool, id: &str) -> AppResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT run_by FROM sandbox_projects WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+/// Web Apps deploys and starts only the apps it runs. Asked while the app is
+/// held: a package may have adopted it since it was looked up.
+async fn in_web_apps(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    match runs_it(&state.db, &project.id).await? {
+        Some(by) if by.is_empty() => Ok(()),
+        Some(by) => Err(super::run_elsewhere(state, &by)),
+        None => Err(AppError::NotFound("project not found")),
+    }
+}
+
+/// Whoever ran the app when it was looked up still runs it. Asked while the
+/// app is held: a package may have adopted it, or Web Apps taken it back.
+async fn same_hands(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    match runs_it(&state.db, &project.id).await? {
+        Some(by) if by == project.run_by => Ok(()),
+        Some(_) => Err(AppError::conflict(
+            "the app changed hands meanwhile; look at it again",
+        )),
+        None => Err(AppError::NotFound("project not found")),
+    }
+}
+
+/// Releases nobody goes on with, as the app changes hands: they failed, for
+/// this reason, and what runs of them stops. The live one and the one that
+/// waits for Promote stay. The caller holds the app.
+pub(crate) async fn end_unfinished(state: &AppState, project: &SandboxProject, why: &str) {
+    let ended = sqlx::query(
+        "UPDATE web_app_releases SET state = 'failed', error = ?, finished_at = ?
+         WHERE project_id = ? AND state = 'building'",
+    )
+    .bind(why)
+    .bind(now_ms())
+    .bind(&project.id)
+    .execute(&state.db)
+    .await;
+    if let Err(error) = ended {
+        tracing::warn!(project = %project.id, %error, "cannot end a web app's unfinished releases");
+    }
+    let live = project
+        .live_release
+        .filter(|_| project.deployed && !project.stopped);
+    let staged = staged_server(state, &project.id).await;
+    for number in state.studio.running_releases(&project.id).await {
+        if Some(number) == live || Some(number) == staged {
+            continue;
+        }
+        let request = Request::Stop {
+            app: project.id.clone(),
+            release: Some(number),
+            except: None,
+        };
+        if let Err(error) = state.studio.client.call(&request).await {
+            tracing::warn!(project = %project.id, release = number, %error, "cannot stop a web app's release");
+        }
+    }
+    state.studio.forget();
+}
+
+/// Web Apps runs the app again, instead of the app package that runs it
+/// through the app engine. What people get stays as it is; the settings and
+/// variables are those Web Apps kept.
+pub async fn take_back(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    let busy = state.studio.hold(&project.id)?;
+    let taken = sqlx::query(
+        "UPDATE sandbox_projects SET run_by = '', updated_at = ? WHERE id = ? AND run_by = ?",
+    )
+    .bind(now_ms())
+    .bind(&project.id)
+    .bind(&project.run_by)
+    .execute(&state.db)
+    .await?;
+    if taken.rows_affected() == 0 {
+        return Err(AppError::conflict(
+            "the app changed meanwhile; look at it again",
+        ));
+    }
+    end_unfinished(
+        state,
+        project,
+        "Web Apps took the app back before this was done",
+    )
+    .await;
+    drop(busy);
+    Ok(())
+}
+
 /// Stop the deployed app; `/app/<name>` says so until it is started again.
 pub async fn stop(state: &AppState, project: &SandboxProject) -> AppResult<()> {
     let busy = state.studio.hold(&project.id)?;
+    same_hands(state, project).await?;
     sqlx::query("UPDATE sandbox_projects SET stopped = 1, updated_at = ? WHERE id = ?")
         .bind(now_ms())
         .bind(&project.id)
@@ -1684,7 +1918,20 @@ pub async fn stop(state: &AppState, project: &SandboxProject) -> AppResult<()> {
 /// Remove the project: its containers, its releases and its data folder. The
 /// project folder itself stays.
 pub async fn remove(state: &AppState, project: &SandboxProject) -> AppResult<()> {
+    // Its previews go with it, first.
+    let previews = sqlx::query("SELECT * FROM sandbox_projects WHERE preview_of = ?")
+        .bind(&project.id)
+        .fetch_all(&state.db)
+        .await?;
+    for row in &previews {
+        remove_one(state, &super::row_to_project(row)).await?;
+    }
+    remove_one(state, project).await
+}
+
+async fn remove_one(state: &AppState, project: &SandboxProject) -> AppResult<()> {
     let _busy = state.studio.hold(&project.id)?;
+    same_hands(state, project).await?;
     state.studio.stop(&project.id).await.map_err(refused)?;
     super::mysql::leave_all(state, project).await;
     sqlx::query("DELETE FROM sandbox_projects WHERE id = ?")
@@ -1756,7 +2003,14 @@ pub async fn recover(state: &AppState) {
 
 // ---------------------------------------------------------------- copying
 
-async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> Result<(), String> {
+pub(crate) async fn copy_project(
+    state: &AppState,
+    project: &SandboxProject,
+    to: &Path,
+) -> Result<(), String> {
+    if project.handed_over() {
+        return handed_over(state, project, to).await;
+    }
     if project.from_git() {
         return fetch_project(state, project, to).await;
     }
@@ -1780,11 +2034,11 @@ async fn copy_project(state: &AppState, project: &SandboxProject, to: &Path) -> 
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the copy: {e}"));
     }
-    let from = resolve_project_dir(state, project)
+    let from = resolve_project(state, project)
         .await
         .map_err(|e| e.public_message())?;
     let to = to.to_path_buf();
-    tokio::task::spawn_blocking(move || copy_tree(&from, &to))
+    tokio::task::spawn_blocking(move || copy_folder(&from.open_folder()?, &to))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot copy the project: {e}"))
@@ -1874,6 +2128,214 @@ async fn fetch_project(
     Ok(())
 }
 
+/// How long a deploy waits for an app package to hand over the files.
+pub const HANDOVER_WAIT: Duration = Duration::from_secs(10 * 60);
+/// The most the files a package hands over may hold, unpacked.
+const HANDOVER_MAX_BYTES: u64 = 4 << 30;
+/// Where the files a package handed over wait in the release's folder.
+pub const HANDOVER_FILE: &str = "handover.tar";
+
+/// The release's folder for the app's files at `to`, and its number.
+fn release_of(to: &Path) -> Result<(PathBuf, u32), String> {
+    let folder = to
+        .parent()
+        .ok_or("the release has no folder")?
+        .to_path_buf();
+    let number: u32 = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse().ok())
+        .ok_or("the release has no number")?;
+    Ok((folder, number))
+}
+
+/// The files an app package hands over ([`SandboxProject::files_from`]),
+/// for a repository RAST cannot read by itself: the release waits for them
+/// (`GET /v1/webapps/waiting` in host API 15), unpacks them as a fetched
+/// repository's are copied, and keeps the commit the package says they are.
+async fn handed_over(state: &AppState, project: &SandboxProject, to: &Path) -> Result<(), String> {
+    let (folder, number) = release_of(to)?;
+    let package = state.apps.get(&project.files_from);
+    let name = package
+        .as_ref()
+        .map_or_else(|| project.files_from.clone(), |app| app.name.clone());
+    let allowed = match &package {
+        Some(app) => {
+            crate::api::hardware::declares_webapps(app)
+                && crate::hardware::grants::webapps_allowed(&state.db, &app.app_id, &app.package_id)
+                    .await
+                    .unwrap_or(false)
+        }
+        None => false,
+    };
+    if !allowed {
+        return Err(format!(
+            "{name} hands over this app's files, and it is not installed or not allowed web apps: \
+             allow it again, or let RAST fetch the repository itself in the app's Settings"
+        ));
+    }
+    note(
+        &folder,
+        &format!(
+            "== RAST: source ==\nwaiting for {name} to hand over {} ({})",
+            project.git_url, project.git_branch
+        ),
+    );
+    let answer = state
+        .studio
+        .wait_for_files(&project.id, number, &project.files_from, &folder);
+    let answer = tokio::time::timeout(HANDOVER_WAIT, answer).await;
+    state.studio.done_waiting(&project.id, number);
+    let tar = folder.join(HANDOVER_FILE);
+    let commit = match answer {
+        Ok(Ok(Handed::Files { commit })) => commit,
+        Ok(Ok(Handed::Refused(said))) => {
+            let _ = std::fs::remove_file(&tar);
+            return Err(format!("{name} could not hand over the files: {said}"));
+        }
+        Ok(Err(_)) => {
+            let _ = std::fs::remove_file(&tar);
+            return Err(format!("{name} stopped handing over the files"));
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tar);
+            return Err(format!(
+                "{name} did not hand over the files within {} minutes",
+                HANDOVER_WAIT.as_secs() / 60
+            ));
+        }
+    };
+    let (source, into) = (folder.join("source"), to.to_path_buf());
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let _ = std::fs::remove_dir_all(&source);
+        let unpacked = unpack_handover(&tar, &source);
+        let _ = std::fs::remove_file(&tar);
+        let copied = unpacked.and_then(|()| copy_tree(&source, &into));
+        let _ = std::fs::remove_dir_all(&source);
+        copied
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("cannot unpack the files {name} handed over: {e}"))?;
+    sqlx::query("UPDATE web_app_releases SET git_commit = ? WHERE project_id = ? AND number = ?")
+        .bind(&commit)
+        .bind(&project.id)
+        .bind(number)
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    note(
+        &folder,
+        &format!("{} at {commit}, handed over by {name}", project.git_branch),
+    );
+    Ok(())
+}
+
+/// Unpack a tar archive (gzip-compressed or not) that an app package handed
+/// over into `into`, which it makes. Folders and files come first, so
+/// nothing being unpacked can lead elsewhere; then the links that stay
+/// inside, where every folder above them is a real one. Paths that lead
+/// out are refused; devices, pipes and hard links are left out.
+pub(crate) fn unpack_handover(tar: &Path, into: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tar)?;
+    let mut magic = [0u8; 2];
+    let gzip = file.read(&mut magic)? == 2 && magic == [0x1f, 0x8b];
+    file.rewind()?;
+    let reader: Box<dyn Read> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let mut archive = tar::Archive::new(reader);
+    std::fs::create_dir(into)?;
+    let (mut count, mut bytes) = (0usize, 0u64);
+    let mut links = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let plain = path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        if !plain {
+            return Err(io::Error::other(format!(
+                "it holds a path outside the app: {}",
+                path.display()
+            )));
+        }
+        let relative: PathBuf = path
+            .components()
+            .filter(|part| matches!(part, Component::Normal(_)))
+            .collect();
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_FILES {
+            return Err(io::Error::other(format!(
+                "it has more than {MAX_FILES} files"
+            )));
+        }
+        let target = into.join(&relative);
+        let kind = entry.header().entry_type();
+        match kind {
+            tar::EntryType::Directory => std::fs::create_dir_all(&target)?,
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                bytes = bytes.saturating_add(entry.size());
+                if bytes > HANDOVER_MAX_BYTES {
+                    return Err(io::Error::other("it holds more than 4 GiB"));
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let executable = entry.header().mode().is_ok_and(|mode| mode & 0o100 != 0);
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .mode(if executable { 0o750 } else { 0o640 })
+                    .open(&target)?;
+                io::copy(&mut entry, &mut out)?;
+            }
+            tar::EntryType::Symlink => {
+                if let Some(link) = entry.link_name()? {
+                    links.push((relative, link.into_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (at, link) in links {
+        if !stays_inside(&at, &link) || !real_folders_above(into, &at) {
+            continue;
+        }
+        // A path that is a file or a folder already keeps it.
+        let _ = std::os::unix::fs::symlink(&link, into.join(&at));
+    }
+    Ok(())
+}
+
+/// Whether every folder above `at` in `root` is there and a real folder,
+/// not a link.
+fn real_folders_above(root: &Path, at: &Path) -> bool {
+    let mut path = root.to_path_buf();
+    let parents: Vec<_> = at
+        .parent()
+        .map(|p| p.components().collect())
+        .unwrap_or_default();
+    for part in parents {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Folders a deploy makes anew, or that are not part of the app.
 pub(crate) fn left_behind(root: &Path, relative: &Path) -> bool {
     let name = relative.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1904,7 +2366,7 @@ fn drop_rebuilt(root: &Path) -> io::Result<()> {
 /// Let everyone in the image read the project's files. `COPY` makes them
 /// root's there and keeps their modes, and the app runs as another user; on
 /// this server the release's own folder still keeps others out.
-fn open_to_image(app: &Path) -> io::Result<()> {
+pub(crate) fn open_to_image(app: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for entry in walkdir::WalkDir::new(app).follow_links(false) {
         let entry = entry?;
@@ -1924,44 +2386,67 @@ fn open_to_image(app: &Path) -> io::Result<()> {
 }
 
 /// Copy a project: files and folders, and links that stay inside it.
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    copy_folder(&OpenFolder::open(from)?, to)
+}
+
+/// The same from an open folder. Others may change what is in it meanwhile:
+/// each folder is opened from `from` down, so nothing outside it is read.
+fn copy_folder(from: &OpenFolder, to: &Path) -> io::Result<()> {
     std::fs::create_dir(to)?;
     let mut count = 0usize;
-    let mut walk = walkdir::WalkDir::new(from)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter();
-    while let Some(entry) = walk.next() {
-        let entry = entry?;
-        let relative = entry
-            .path()
-            .strip_prefix(from)
-            .map_err(io::Error::other)?
-            .to_path_buf();
-        let kind = entry.file_type();
-        if kind.is_dir() && left_behind(from, &relative) {
-            walk.skip_current_dir();
-            continue;
-        }
-        count += 1;
-        if count > MAX_FILES {
-            return Err(io::Error::other(format!(
-                "it has more than {MAX_FILES} files"
-            )));
-        }
-        let target = to.join(&relative);
-        if kind.is_dir() {
-            std::fs::create_dir(&target)?;
-        } else if kind.is_symlink() {
-            let link = std::fs::read_link(entry.path())?;
-            if stays_inside(&relative, &link) {
-                std::os::unix::fs::symlink(link, &target)?;
+    let mut folders = vec![PathBuf::new()];
+    while let Some(above) = folders.pop() {
+        let folder = from
+            .down(&above)
+            .map_err(|e| changed_meanwhile(&above, e))?;
+        for entry in std::fs::read_dir(folder.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let relative = above.join(&name);
+            let kind = entry
+                .file_type()
+                .map_err(|e| changed_meanwhile(&relative, e))?;
+            if kind.is_dir() && left_behind(&from.path(), &relative) {
+                continue;
             }
-        } else if kind.is_file() {
-            copy_file(entry.path(), &target)?;
+            count += 1;
+            if count > MAX_FILES {
+                return Err(io::Error::other(format!(
+                    "it has more than {MAX_FILES} files"
+                )));
+            }
+            let target = to.join(&relative);
+            if kind.is_dir() {
+                std::fs::create_dir(&target)?;
+                folders.push(relative);
+            } else if kind.is_symlink() {
+                let link = std::fs::read_link(folder.at(&name))
+                    .map_err(|e| changed_meanwhile(&relative, e))?;
+                if stays_inside(&relative, &link) {
+                    std::os::unix::fs::symlink(link, &target)?;
+                }
+            } else if kind.is_file() {
+                copy_file(&folder.at(&name), &target)
+                    .map_err(|e| changed_meanwhile(&relative, e))?;
+            }
         }
     }
     Ok(())
+}
+
+/// Why something could not be copied that was in the folder a moment ago: it
+/// is gone, or something else now (`InvalidInput`: a link that is none).
+fn changed_meanwhile(relative: &Path, error: io::Error) -> io::Error {
+    use io::ErrorKind::{InvalidInput, NotFound};
+    if matches!(error.kind(), NotFound | InvalidInput) || through_a_link(&error) {
+        io::Error::other(format!(
+            "{} changed while it was copied; try again",
+            relative.display()
+        ))
+    } else {
+        error
+    }
 }
 
 /// Whether a relative link at `at` leads to a place in the same tree.
@@ -2015,6 +2500,134 @@ pub async fn disk_used(state: &AppState, id: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::open_folder::tests::Swapping;
+
+    /// A tar archive with these entries: (path, kind, contents or link).
+    fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, body) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_mode(if path.ends_with(".sh") { 0o755 } else { 0o644 });
+            // Paths written as they are, `..` and all, as a hostile archive would.
+            let name = header.as_old_mut().name.as_mut();
+            name.fill(0);
+            name[..path.len()].copy_from_slice(path.as_bytes());
+            match kind {
+                tar::EntryType::Symlink => {
+                    header.set_link_name(body).unwrap();
+                    header.set_size(0);
+                    header.set_cksum();
+                    builder.append(&header, io::empty()).unwrap();
+                }
+                tar::EntryType::Regular => {
+                    header.set_size(body.len() as u64);
+                    header.set_cksum();
+                    builder.append(&header, body.as_bytes()).unwrap();
+                }
+                _ => {
+                    header.set_size(0);
+                    header.set_cksum();
+                    builder.append(&header, io::empty()).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn handed_over_files_unpack_inside_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use tar::EntryType::{Block, Directory, Regular, Symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let tar = dir.path().join("handover.tar");
+        std::fs::write(
+            &tar,
+            archive(&[
+                ("./", Directory, ""),
+                ("./index.html", Regular, "<p>one</p>"),
+                ("./bin/run.sh", Regular, "#!/bin/sh"),
+                ("./docs/a/b.txt", Regular, "deep"),
+                ("./latest", Symlink, "docs/a"),
+                ("./out", Symlink, "../../etc"),
+                ("./abs", Symlink, "/etc/passwd"),
+                ("./dev", Block, ""),
+            ]),
+        )
+        .unwrap();
+        let into = dir.path().join("source");
+        unpack_handover(&tar, &into).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(into.join("index.html")).unwrap(),
+            "<p>one</p>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(into.join("docs/a/b.txt")).unwrap(),
+            "deep"
+        );
+        let mode = std::fs::metadata(into.join("bin/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750);
+        let mode = std::fs::metadata(into.join("index.html"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+        // A link inside stays; links outside and the device are left out.
+        assert_eq!(
+            std::fs::read_link(into.join("latest")).unwrap(),
+            Path::new("docs/a")
+        );
+        for gone in ["out", "abs", "dev"] {
+            assert!(
+                std::fs::symlink_metadata(into.join(gone)).is_err(),
+                "{gone}"
+            );
+        }
+
+        // The same, compressed.
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        io::Write::write_all(
+            &mut packed,
+            &archive(&[("site/index.html", Regular, "two")]),
+        )
+        .unwrap();
+        std::fs::write(&tar, packed.finish().unwrap()).unwrap();
+        let into = dir.path().join("source2");
+        unpack_handover(&tar, &into).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(into.join("site/index.html")).unwrap(),
+            "two"
+        );
+
+        // A path that leads out is refused, and nothing lands there.
+        for (bad, kind) in [("../escaped.txt", Regular), ("/tmp/rast-abs.txt", Regular)] {
+            std::fs::write(&tar, archive(&[("ok.txt", Regular, "x"), (bad, kind, "x")])).unwrap();
+            let into = dir.path().join("source3");
+            let _ = std::fs::remove_dir_all(&into);
+            let error = unpack_handover(&tar, &into).unwrap_err();
+            assert!(error.to_string().contains("outside the app"), "{error}");
+        }
+        assert!(!dir.path().join("escaped.txt").exists());
+
+        // A link under a linked folder could lead anywhere: left out.
+        std::fs::write(
+            &tar,
+            archive(&[
+                ("d", Symlink, "."),
+                ("d/e", Symlink, ".."),
+                ("f.txt", Regular, "x"),
+            ]),
+        )
+        .unwrap();
+        let into = dir.path().join("source4");
+        unpack_handover(&tar, &into).unwrap();
+        assert_eq!(std::fs::read_link(into.join("d")).unwrap(), Path::new("."));
+        assert!(std::fs::symlink_metadata(into.join("e")).is_err());
+        assert!(std::fs::read_to_string(into.join("f.txt")).is_ok());
+    }
 
     #[test]
     fn kept_paths_live_in_data_and_survive_a_deploy() {
@@ -2103,6 +2716,96 @@ mod tests {
         std::os::unix::fs::symlink(&away, data.join("storage")).unwrap();
         assert!(keep_in_data(&app, &data, &paths).is_err());
         assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+        // Nor through a release's folder that is itself a link.
+        std::fs::remove_file(data.join("storage")).unwrap();
+        std::fs::remove_dir_all(&app).unwrap();
+        std::os::unix::fs::symlink(&away, &app).unwrap();
+        assert!(keep_in_data(&app, &data, &["storage".to_string()]).is_err());
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    /// A folder with a folder `x` in it that someone keeps swapping for a link
+    /// to `away`, and `away` itself.
+    fn swapped(dir: &Path) -> (PathBuf, PathBuf, Swapping) {
+        let (folder, away) = (dir.join("folder"), dir.join("away"));
+        std::fs::create_dir_all(folder.join("x")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::os::unix::fs::symlink(&away, folder.join("y")).unwrap();
+        let swapping = Swapping::start(&folder.join("x"), &folder.join("y"));
+        (folder, away, swapping)
+    }
+
+    #[test]
+    fn what_is_kept_stays_in_data_while_the_app_swaps_its_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, away, swapping) = swapped(dir.path());
+        for number in 0..500 {
+            let app = dir.path().join(number.to_string());
+            std::fs::create_dir_all(app.join("x")).unwrap();
+            // Every other one is not in the project: RAST makes the folder.
+            if number % 2 == 0 {
+                std::fs::write(app.join(format!("x/{number}")), "").unwrap();
+            }
+            if let Err(error) = keep_in_data(&app, &data, &[format!("x/{number}")]) {
+                assert_eq!(
+                    error.to_string(),
+                    format!("x/{number} leads through a link")
+                );
+            }
+        }
+        drop(swapping);
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_copy_reads_nothing_outside_while_its_folders_are_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, away, _swapping) = swapped(dir.path());
+        std::fs::write(away.join("secret"), "").unwrap();
+        for number in 0..500 {
+            let to = dir.path().join(number.to_string());
+            if let Err(error) = copy_tree(&from, &to) {
+                assert!(error.to_string().contains("changed while"), "{error}");
+            }
+            for name in ["x/secret", "y/secret"] {
+                assert!(std::fs::symlink_metadata(to.join(name)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_build_log_is_readied_as_a_file_of_rasts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("release");
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = folder.join("build.log");
+        ready_log(&folder).unwrap();
+        let meta = std::fs::symlink_metadata(&log).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+        // What RAST noted stays for the build.
+        note(&folder, "RAST: a line");
+        ready_log(&folder).unwrap();
+        assert!(std::fs::read_to_string(&log).unwrap().contains("a line"));
+        // A link in its place goes; what it led to is untouched.
+        let away = dir.path().join("away");
+        std::fs::write(&away, "not the log").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&away, &log).unwrap();
+        ready_log(&folder).unwrap();
+        assert!(!std::fs::symlink_metadata(&log)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&away).unwrap(), "not the log");
+        // So does a pipe, which would keep a reader waiting.
+        std::fs::remove_file(&log).unwrap();
+        let pipe = std::ffi::CString::new(log.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o644) }, 0);
+        ready_log(&folder).unwrap();
+        assert!(std::fs::symlink_metadata(&log).unwrap().is_file());
     }
 
     #[test]

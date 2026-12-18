@@ -98,6 +98,7 @@ pub const HOST_API_SEGMENTS: &[&str] = &[
     "notifications",
     "appfiles",
     "appweb",
+    "dbstudio",
 ];
 /// Ids that collide with API path segments (`/api/packages/<id>`).
 pub const RESERVED_IDS: &[&str] = &["check", "consumers", "github", "host", "catalog", "bin"];
@@ -409,6 +410,13 @@ pub struct AppWindow {
     /// { mount(ctx, sdk) } } }`. Not for web page windows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widgets: Vec<AppWidget>,
+    /// Tabs the app adds to each web app's page in Web Apps, after Web
+    /// Apps' own (RAST 0.15 and later). The window's module mounts each one:
+    /// `export default { mount, webAppTabs: { <name>: { mount(ctx, sdk) } } }`,
+    /// with the web app in `ctx.webApp`. A tab shows to the accounts that may
+    /// open the app. Not for web page windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_app_tabs: Vec<AppWebAppTab>,
 }
 
 /// A desktop widget an app offers. Its desktop id is `<app id>:<name>`.
@@ -430,6 +438,20 @@ pub struct AppWidget {
 
 /// Most widgets one app may offer.
 pub const MAX_APP_WIDGETS: usize = 4;
+
+/// A tab an app adds to each web app's page. Its id in Web Apps is
+/// `<app id>:<name>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppWebAppTab {
+    /// 1-32 lowercase letters, digits or dashes, unique in the app.
+    pub name: String,
+    /// The tab's label (1-24 characters).
+    pub title: String,
+}
+
+/// Most tabs one app may add to a web app's page.
+pub const MAX_APP_WEB_APP_TABS: usize = 2;
 
 impl AppSpec {
     /// The desktop ids of the widgets that go on desktops when the app is installed.
@@ -505,6 +527,20 @@ pub struct AppServer {
     /// has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web_apps: bool,
+    /// The app asks to run web apps through the app engine (host API 16):
+    /// build and start them in containers, serve them at their addresses
+    /// and domains, and give them databases. An administrator allows it in
+    /// Control Panel → Hardware → Apps; a RAST without host API 16 refuses
+    /// the field, as for `webApps`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub engine: bool,
+    /// The program keeps running while RAST is stopped or restarting: its
+    /// unit is not bound to `rast.service` (an uptime watch that says when
+    /// RAST itself is down). RAST still starts it, and starts it again,
+    /// with a new token, when RAST starts. A RAST without it refuses the
+    /// field, so a package that declares it sets `minRastVersion`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outlives_rast: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1093,6 +1129,40 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
             return Err(format!(
                 "app.window.widgets {:?} has a description over 120 characters",
                 widget.name
+            ));
+        }
+    }
+    if !window.web_app_tabs.is_empty() && window.is_web() {
+        return Err(
+            "a web page window (app.window.entry ending in .html) adds no web app tabs".into(),
+        );
+    }
+    if window.web_app_tabs.len() > MAX_APP_WEB_APP_TABS {
+        return Err(format!(
+            "app.window.webAppTabs lists at most {MAX_APP_WEB_APP_TABS} tabs"
+        ));
+    }
+    for (index, tab) in window.web_app_tabs.iter().enumerate() {
+        if !is_id(&tab.name, 32) {
+            return Err(format!(
+                "app.window.webAppTabs name {:?} must be 1-32 lowercase letters, digits or dashes",
+                tab.name
+            ));
+        }
+        if window.web_app_tabs[..index]
+            .iter()
+            .any(|other| other.name == tab.name)
+        {
+            return Err(format!(
+                "app.window.webAppTabs names must be unique ({:?} is listed twice)",
+                tab.name
+            ));
+        }
+        let title = tab.title.trim();
+        if title.is_empty() || title.chars().count() > 24 || title.chars().any(char::is_control) {
+            return Err(format!(
+                "app.window.webAppTabs {:?} needs a title of 1-24 characters",
+                tab.name
             ));
         }
     }
@@ -1877,6 +1947,30 @@ pub(crate) mod tests {
             .window
             .widgets
             .is_empty());
+        // Tabs on a web app's page: names unique, as the desktop gets them.
+        let mut with_tabs = sample_app();
+        with_tabs["app"]["window"]["webAppTabs"] = serde_json::json!([
+            {"name": "backups", "title": "Backups"},
+            {"name": "uptime-2", "title": "Uptime"}
+        ]);
+        let spec = parse_value(&with_tabs).unwrap().app.unwrap();
+        assert_eq!(
+            spec.window.web_app_tabs,
+            [
+                AppWebAppTab {
+                    name: "backups".into(),
+                    title: "Backups".into()
+                },
+                AppWebAppTab {
+                    name: "uptime-2".into(),
+                    title: "Uptime".into()
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&spec.window).unwrap()["webAppTabs"][1]["title"],
+            "Uptime"
+        );
         let cases: Vec<(&str, Mutation)> = vec![
             (
                 "a widget with a bad name",
@@ -1911,6 +2005,47 @@ pub(crate) mod tests {
                 Box::new(|v| {
                     v["app"]["window"]["widgets"] =
                         serde_json::json!([{"name": "s", "title": "S", "size": 2}])
+                }),
+            ),
+            (
+                "a web app tab with a bad name",
+                Box::new(|v| {
+                    v["app"]["window"]["webAppTabs"] =
+                        serde_json::json!([{"name": "Backups", "title": "Backups"}])
+                }),
+            ),
+            (
+                "a web app tab with a long title",
+                Box::new(|v| {
+                    v["app"]["window"]["webAppTabs"] =
+                        serde_json::json!([{"name": "b", "title": "Backups and restores, daily"}])
+                }),
+            ),
+            (
+                "a web app tab listed twice",
+                Box::new(|v| {
+                    v["app"]["window"]["webAppTabs"] = serde_json::json!([{"name": "b", "title": "B"}, {"name": "b", "title": "C"}])
+                }),
+            ),
+            (
+                "too many web app tabs",
+                Box::new(|v| {
+                    v["app"]["window"]["webAppTabs"] = serde_json::json!([
+                        {"name": "a", "title": "A"}, {"name": "b", "title": "B"}, {"name": "c", "title": "C"}
+                    ])
+                }),
+            ),
+            (
+                "a web app tab field this RAST does not know",
+                Box::new(|v| {
+                    v["app"]["window"]["webAppTabs"] =
+                        serde_json::json!([{"name": "b", "title": "B", "icon": "box"}])
+                }),
+            ),
+            (
+                "web app tabs on a web page window",
+                Box::new(|v| {
+                    v["app"]["window"] = serde_json::json!({"entry": "web/index.html", "sdk": 1, "webAppTabs": [{"name": "b", "title": "B"}]});
                 }),
             ),
             (

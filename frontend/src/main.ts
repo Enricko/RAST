@@ -14,6 +14,7 @@ import "./styles/taskbar.css";
 import "./styles/widgets.css";
 import "./styles/responsive.css";
 import "./styles/snap.css";
+import "./styles/switcher.css";
 import "./styles/start-menu.css";
 import "./styles/taskbar-edges.css";
 import "./styles/files-explorer.css";
