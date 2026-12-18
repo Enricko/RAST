@@ -9,6 +9,14 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Catalog: packages released long ago stay listed.** `rast catalog
+  discover` read only the 30 newest releases of a repository that releases
+  several packages (`releaseRepos`), so a package whose last release was
+  older dropped out of the catalog (PdfCraft, after the Android Emulator's
+  0.2.1). It now reads every page, up to 1,000 releases.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
