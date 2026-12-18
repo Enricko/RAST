@@ -1973,10 +1973,15 @@ fn java_plan_from_assets(
     }))
 }
 
-/// Stable GitHub releases of one repository, newest first.
+/// Stable GitHub releases of one repository, newest first: the 30 newest,
+/// enough for an upstream project's own repository.
 fn github_stable_releases(repo: &str, token: Option<&str>) -> Result<Vec<Value>, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
     let data = http_json(&url, token)?;
+    stable_releases(&url, &data)
+}
+
+fn stable_releases(url: &str, data: &Value) -> Result<Vec<Value>, String> {
     let releases = data
         .as_array()
         .ok_or_else(|| format!("{url} did not return a JSON array"))?
@@ -1988,6 +1993,45 @@ fn github_stable_releases(repo: &str, token: Option<&str>) -> Result<Vec<Value>,
         })
         .cloned()
         .collect();
+    Ok(releases)
+}
+
+/// Pages of [`RELEASE_PAGE`] releases read from a repository that releases
+/// several packages (`releaseRepos`).
+const RELEASE_PAGES: u32 = 10;
+const RELEASE_PAGE: usize = 100;
+
+/// Every stable release of a repository that releases several packages,
+/// newest first, up to [`RELEASE_PAGES`] pages: one package's release can be
+/// far down the list when others released since (the 30 newest alone once
+/// left PdfCraft out of the catalog).
+fn github_all_stable_releases(repo: &str, token: Option<&str>) -> Result<Vec<Value>, String> {
+    paged_stable_releases(|page| {
+        let url = format!(
+            "https://api.github.com/repos/{repo}/releases?per_page={RELEASE_PAGE}&page={page}"
+        );
+        let data = http_json(&url, token)?;
+        Ok((url, data))
+    })
+}
+
+/// Pure part of [`github_all_stable_releases`]: pages from 1 until a short one.
+fn paged_stable_releases(
+    mut fetch: impl FnMut(u32) -> Result<(String, Value), String>,
+) -> Result<Vec<Value>, String> {
+    let mut releases = Vec::new();
+    for page in 1..=RELEASE_PAGES {
+        let (url, data) = fetch(page)?;
+        let count = data.as_array().map_or(0, Vec::len);
+        releases.extend(stable_releases(&url, &data)?);
+        if count < RELEASE_PAGE {
+            return Ok(releases);
+        }
+    }
+    log(format!(
+        "only the {} newest releases were read",
+        RELEASE_PAGES as usize * RELEASE_PAGE
+    ));
     Ok(releases)
 }
 
@@ -2148,7 +2192,7 @@ fn discover_app(
     }
     let mut releases = Vec::new();
     for repo in app_repos(id, package)? {
-        releases.extend(github_stable_releases(&repo, token)?);
+        releases.extend(github_all_stable_releases(&repo, token)?);
     }
     app_plan_from_releases(cfg, id, package, &releases, held)
 }
@@ -2178,7 +2222,7 @@ fn discover_released_runtime(
         .map_err(|error| format!("catalog.config.json packages.{id}.runtime: {error}"))?;
     let mut releases = Vec::new();
     for repo in app_repos(id, package)? {
-        releases.extend(github_stable_releases(&repo, token)?);
+        releases.extend(github_all_stable_releases(&repo, token)?);
     }
     app_plan_from_releases(cfg, id, package, &releases, held)
 }
@@ -7633,6 +7677,63 @@ fn cmd_build_php(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_release_repository_is_read_to_its_last_page() {
+        let release = |n: usize| json!({ "tag_name": format!("pkg-v0.{n}.0"), "prerelease": n.is_multiple_of(7), "draft": false });
+        let pages: Vec<Vec<Value>> = vec![
+            (0..super::RELEASE_PAGE).map(release).collect(),
+            (100..200).map(release).collect(),
+            (200..205).map(release).collect(),
+        ];
+        let mut asked = Vec::new();
+        let found = super::paged_stable_releases(|page| {
+            asked.push(page);
+            Ok((
+                format!("page {page}"),
+                Value::Array(pages[page as usize - 1].clone()),
+            ))
+        })
+        .unwrap();
+        assert_eq!(asked, [1, 2, 3]);
+        let tags: Vec<&str> = found
+            .iter()
+            .filter_map(|r| r["tag_name"].as_str())
+            .collect();
+        assert_eq!(
+            tags.len(),
+            205 - (0..205usize).filter(|n| n.is_multiple_of(7)).count()
+        );
+        assert!(tags.contains(&"pkg-v0.204.0") && !tags.contains(&"pkg-v0.7.0"));
+
+        // A repository with more stops at the last page it reads.
+        let mut asked = 0;
+        let found = super::paged_stable_releases(|page| {
+            asked += 1;
+            let start = (page as usize - 1) * super::RELEASE_PAGE;
+            Ok((
+                String::new(),
+                Value::Array(
+                    (start..start + super::RELEASE_PAGE)
+                        .map(|n| release(n * 7 + 1))
+                        .collect(),
+                ),
+            ))
+        })
+        .unwrap();
+        assert_eq!(asked, super::RELEASE_PAGES);
+        assert_eq!(
+            found.len(),
+            super::RELEASE_PAGES as usize * super::RELEASE_PAGE
+        );
+
+        // An answer that is not a list is an error.
+        assert!(super::paged_stable_releases(|_| Ok((
+            "x".into(),
+            json!({ "message": "rate limited" })
+        )))
+        .is_err());
+    }
+
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::KeyPair;
