@@ -10059,7 +10059,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 18);
+    assert_eq!(info["hostApi"], 19);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11967,7 +11967,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 18);
+    assert_eq!(info["hostApi"], 19);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13327,7 +13327,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 18);
+    assert_eq!(info["hostApi"], 19);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();
@@ -14527,4 +14527,177 @@ async fn host_api_16_leaves_server_folders_to_administrators() {
         .await
         .unwrap();
     assert_eq!(folder, "/server/srv/site");
+}
+
+#[tokio::test]
+async fn host_api_19_engine_catalog_lists_and_stages_templates() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let admin_id = server.user_id("admin").await;
+    let pro = asking_app(&server, "pro", "rast-pro", &["engine"]);
+
+    // Without the engine grant, catalog endpoints are refused.
+    let (status, body) = host_call(&server, &pro, "GET", "/v1/engine/catalog", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "not_granted", "{body}");
+
+    allow_app(&server, &admin, "pro", "engine", true).await;
+
+    // Listing the catalog returns every curated template with Dockerfile preview.
+    let (status, list) = host_call(&server, &pro, "GET", "/v1/engine/catalog", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["templates"].as_array().expect("templates array");
+    assert!(items.len() >= 13, "expected at least 13 templates");
+    assert!(items.iter().any(|t| t["id"] == "9router"));
+    assert!(items.iter().any(|t| t["id"] == "wordpress"));
+
+    // Fetching one template by id works; unknown id returns 404.
+    let (status, one) = host_call(&server, &pro, "GET", "/v1/engine/catalog/9router", None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["template"]["id"], "9router");
+    assert!(one["template"]["dockerfile"]
+        .as_str()
+        .unwrap()
+        .contains("EXPOSE 20128"));
+    let (status, missing) = host_call(&server, &pro, "GET", "/v1/engine/catalog/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["error"]["code"], "unknown_template");
+
+    // Create a bare engine app and release, then stage 9Router into it.
+    let (status, created) = host_call(
+        &server,
+        &pro,
+        "POST",
+        "/v1/engine/apps",
+        Some(json!({"name": "My 9Router", "ownerId": admin_id, "slug": "my-9router"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let app_id = created["app"]["id"].as_str().unwrap().to_string();
+
+    let (status, rel) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/engine/apps/{app_id}/releases"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rel}");
+    let rel_num = rel["release"]["number"].as_u64().unwrap();
+    let stage_uri = format!("/v1/engine/apps/{app_id}/releases/{rel_num}/template");
+
+    // Validation errors fail before writing any files to the release.
+    let (status, err) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &stage_uri,
+        Some(json!({"template": "9router", "values": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "bad_values");
+
+    let (status, err) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &stage_uri,
+        Some(json!({
+            "template": "9router",
+            "values": {"INITIAL_PASSWORD": "correct horse"},
+            "baseUrl": "ftp://invalid.example.test"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "bad_base_url");
+
+    // Valid staging unpacks Dockerfile and returns rendered env + secretKeys.
+    let (status, staged) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &stage_uri,
+        Some(json!({
+            "template": "9router",
+            "values": {"INITIAL_PASSWORD": "correct horse"},
+            "baseUrl": "https://router.example.test"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert_eq!(staged["ok"], true);
+    assert_eq!(staged["image"], "dockerfile");
+    assert_eq!(staged["database"], Value::Null);
+    assert_eq!(staged["env"]["INITIAL_PASSWORD"], "correct horse");
+    assert_eq!(staged["env"]["JWT_SECRET"].as_str().unwrap().len(), 32);
+    let secrets: Vec<&str> = staged["secretKeys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(secrets.contains(&"INITIAL_PASSWORD"));
+    assert!(secrets.contains(&"JWT_SECRET"));
+
+    let release_dir = rast::studio::containers::release_dir(
+        &server.state.config.data_dir,
+        &app_id,
+        rel_num as u32,
+    );
+    assert!(release_dir.join("app/Dockerfile").is_file());
+    let log = std::fs::read_to_string(release_dir.join("build.log")).unwrap();
+    assert!(log.contains("template 9Router (9router)"), "{log}");
+
+    // Staging a second time on the same release is refused (has_files).
+    let (status, dup) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &stage_uri,
+        Some(json!({
+            "template": "9router",
+            "values": {"INITIAL_PASSWORD": "correct horse"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(dup["error"]["code"], "has_files");
+
+    // WordPress requests managed MySQL and unpacks helper files + executable entrypoint.
+    let (status, rel2) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/engine/apps/{app_id}/releases"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rel2}");
+    let rel2_num = rel2["release"]["number"].as_u64().unwrap();
+    let (status, wp) = host_call(
+        &server,
+        &pro,
+        "POST",
+        &format!("/v1/engine/apps/{app_id}/releases/{rel2_num}/template"),
+        Some(json!({"template": "wordpress", "baseUrl": "https://blog.example.test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wp}");
+    assert_eq!(wp["database"], "mysql");
+    assert_eq!(wp["env"]["WORDPRESS_DB_HOST"], "localhost:${DB_SOCKET}");
+    assert_eq!(wp["env"]["WORDPRESS_DB_NAME"], "${DB_DATABASE}");
+    let wp_dir = rast::studio::containers::release_dir(
+        &server.state.config.data_dir,
+        &app_id,
+        rel2_num as u32,
+    );
+    assert!(wp_dir.join("app/Dockerfile").is_file());
+    assert!(wp_dir.join("app/wp-config.php").is_file());
+    assert!(wp_dir.join("app/entrypoint.sh").is_file());
 }

@@ -1,0 +1,67 @@
+id = "directus"
+name = "Directus"
+category = "Websites"
+summary = "Headless CMS and instant REST/GraphQL data studio."
+description = "Directus provides a visual data studio, role-based access control, file management, flows and REST/GraphQL APIs. Stores its SQLite database, uploads and extensions in /data."
+website = "https://directus.io"
+color = "#6644ff"
+monogram = "Dr"
+image = "directus/directus:11"
+memoryMb = 768
+healthPath = "/server/health"
+openPath = "/"
+notes = [
+  "The first start bootstraps the SQLite database and creates your administrator account.",
+  "Sign in with the admin email and password you entered here.",
+]
+
+[[fields]]
+key = "ADMIN_EMAIL"
+label = "Admin email"
+kind = "email"
+default = "admin@example.com"
+help = "Email address for the initial administrator account."
+
+[[fields]]
+key = "ADMIN_PASSWORD"
+label = "Admin password"
+kind = "password"
+help = "Sign in to Directus with this password. Keep a copy: RAST Deploy stores it encrypted."
+
+[[fields]]
+key = "SECRET"
+label = "Token signing secret"
+kind = "secret"
+
+[env]
+PUBLIC_URL = "{{BASE_URL}}"
+SECRET = "${SECRET}"
+ADMIN_EMAIL = "${ADMIN_EMAIL}"
+ADMIN_PASSWORD = "${ADMIN_PASSWORD}"
+DB_CLIENT = "sqlite3"
+DB_FILENAME = "/data/data.db"
+STORAGE_LOCAL_ROOT = "/data/uploads"
+EXTENSIONS_PATH = "/data/extensions"
+
+[dockerfile]
+text = '''
+FROM directus/directus:11
+RUN mkdir -p /directus/database /directus/uploads /directus/extensions \
+ && chmod -R a+rwX /directus
+COPY entrypoint.sh /usr/local/bin/rast-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/rast-entrypoint.sh
+EXPOSE 8055
+ENTRYPOINT ["/usr/local/bin/rast-entrypoint.sh"]
+CMD ["node", "/directus/cli.js", "start"]
+'''
+
+[[files]]
+path = "entrypoint.sh"
+executable = true
+content = '''
+#!/bin/sh
+set -e
+mkdir -p /data/uploads /data/extensions
+node /directus/cli.js bootstrap
+exec "$@"
+'''

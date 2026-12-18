@@ -1,0 +1,49 @@
+id = "n8n"
+name = "n8n"
+category = "AI & automation"
+summary = "Automate workflows, webhooks and AI agents with a visual editor."
+description = "n8n connects apps, APIs, schedules and AI models in visual workflows. Keeps workflows and encrypted credentials in SQLite under /data and receives webhooks directly on your RAST Deploy domain."
+website = "https://n8n.io"
+color = "#ea4b71"
+monogram = "n8"
+image = "n8nio/n8n:latest"
+memoryMb = 768
+healthPath = "/healthz"
+openPath = "/"
+notes = [
+  "Open n8n to create your owner account.",
+  "Webhooks use your RAST Deploy address automatically; attach a public domain for external webhook providers.",
+]
+
+[[fields]]
+key = "TIME_ZONE"
+label = "Time zone"
+kind = "timezone"
+prefill = "timezone"
+default = "UTC"
+
+[[fields]]
+key = "ENCRYPTION_KEY"
+label = "Credential encryption key"
+kind = "secret"
+
+[env]
+N8N_USER_FOLDER = "/data"
+N8N_PORT = "5678"
+N8N_LISTEN_ADDRESS = "0.0.0.0"
+N8N_HOST = "{{BASE_HOST}}"
+N8N_PROTOCOL = "{{BASE_SCHEME}}"
+WEBHOOK_URL = "{{BASE_URL}}/"
+N8N_PROXY_HOPS = "1"
+N8N_SECURE_COOKIE = "false"
+GENERIC_TIMEZONE = "${TIME_ZONE}"
+TZ = "${TIME_ZONE}"
+N8N_ENCRYPTION_KEY = "${ENCRYPTION_KEY}"
+
+[dockerfile]
+text = '''
+FROM n8nio/n8n:latest
+EXPOSE 5678
+ENTRYPOINT []
+CMD ["n8n"]
+'''

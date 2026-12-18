@@ -7,7 +7,7 @@
 //! marked *7*, 8 those marked *8*, 9 those marked *9*, 10 those marked *10*,
 //! 11 those marked *11*, 12 those marked *12*, 13 those marked *13*, 14 those
 //! marked *14*, 15 those marked *15*, 16 those marked *16*, 17 those marked
-//! *17*, 18 those marked *18*):
+//! *17*, 18 those marked *18*, 19 those marked *19*):
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
@@ -46,7 +46,7 @@
 //! | POST, GET | `/v1/hardware/leases` | *12* POST `{kind: "video-encode", userId, codec, width, height, fps, software?}` → `{leaseId, api, element, device, …}`: a lease on an encoder for the account's work (409 `full` when every fitting device is in use); GET `?since&waitSecs` → `{revision, leases, ended}`, waiting up to 60 seconds for a change (see [`super::host_hardware`]) |
 //! | DELETE | `/v1/hardware/leases/{leaseId}` | *12* `{ended}`: ends a lease of this app (404 `unknown_lease` for any other) |
 //! | GET, POST | `/v1/webapps…` | *14* the server's web apps: list and read them, deploy one as Deploy does, follow a deploy, and a fingerprint of an app's folder; only for an app whose manifest declares `app.server.webApps` and that an administrator allowed (see [`super::host_webapps`]). *15* hand over the files of an app from a repository, and make previews |
-//! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
+//! | GET, POST, PUT, PATCH, DELETE | `/v1/engine…` | *16* the app engine: make or adopt web apps, give each release its files, build, start, check and stage them, put one live, its database and domains; *19* adds the Web App Catalog (`/v1/engine/catalog`, `/v1/engine/catalog/{id}`, `POST /v1/engine/apps/{id}/releases/{n}/template`); only for an app whose manifest declares `app.server.engine` and that an administrator allowed (see [`super::host_engine`]) |
 //! | GET | `/v1/alerts?after=` | *18* `{epoch, seq, enabled, active, events}`: RAST's own alerts (Control Panel → Alerts: disks, CPU, memory, containers). `active`: those on now (`{key, title, severity, since, notified}`); `events`: those that started or ended since the event numbered `after` (all RAST keeps, the last 200, without it), each `{seq, key, kind: "firing" \| "resolved", severity, title, body, at}`; `seq`: the newest number. The numbers start over when RAST starts again, and `epoch` (RAST's start, ms) then changes. For a package that passes them on, such as to a chat |
 //! | GET, POST | `/v1/migrate/ai…` | RAST AI only: its data from RAST, once (see [`super::migrate`]) |
 //!
@@ -281,7 +281,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
     let config = &state.config;
     let server_id = crate::server_id::get(&state.db).await.ok();
     Json(json!({
-        "hostApi": 18,
+        "hostApi": 19,
         "rastVersion": crate::VERSION,
         "serverId": server_id,
         "appId": app.app_id,

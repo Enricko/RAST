@@ -1,0 +1,30 @@
+id = "flowise"
+name = "Flowise"
+category = "AI & automation"
+summary = "Drag-and-drop visual builder for LLM apps and AI agents."
+description = "Flowise lets you build chatflows, RAG pipelines and multi-step AI agents visually and expose them as APIs or widgets. Chatflows, SQLite data and uploads persist in /data."
+website = "https://flowiseai.com"
+color = "#3b82f6"
+monogram = "Fw"
+image = "flowiseai/flowise:latest"
+memoryMb = 1024
+healthPath = "/api/v1/ping"
+openPath = "/"
+notes = [
+  "Open Flowise to create your workspace account and start building chatflows and agents.",
+  "All flows, credentials and uploaded files are stored under /data.",
+]
+
+[env]
+DATABASE_PATH = "/data"
+APIKEY_PATH = "/data"
+SECRETKEY_PATH = "/data"
+LOG_PATH = "/data/logs"
+BLOB_STORAGE_PATH = "/data/storage"
+
+[dockerfile]
+text = '''
+FROM flowiseai/flowise:latest
+RUN chmod -R a+rX /usr/src
+EXPOSE 3000
+'''

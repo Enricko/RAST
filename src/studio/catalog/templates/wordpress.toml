@@ -1,0 +1,152 @@
+id = "wordpress"
+name = "WordPress"
+category = "Websites"
+summary = "Build a website or blog with WordPress and RAST-managed MySQL."
+description = "WordPress runs websites and blogs of every size. This deploys WordPress as a sandboxed web app backed by a RAST-managed MySQL database over a local Unix socket, with themes, plugins and uploads stored in /data."
+website = "https://wordpress.org"
+color = "#21759b"
+monogram = "Wp"
+image = "wordpress:7-apache"
+database = "mysql"
+memoryMb = 512
+healthPath = ""
+openPath = "/"
+notes = [
+  "Open the site to finish setup: choose a language, site title and admin account.",
+  "WordPress connects to RAST's managed MySQL over /run/mysqld/mysqld.sock and keeps wp-content in /data across redeploys.",
+]
+
+[[fields]]
+key = "AUTH_KEY"
+label = "Auth key"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "SECURE_AUTH_KEY"
+label = "Secure auth key"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "LOGGED_IN_KEY"
+label = "Logged-in key"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "NONCE_KEY"
+label = "Nonce key"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "AUTH_SALT"
+label = "Auth salt"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "SECURE_AUTH_SALT"
+label = "Secure auth salt"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "LOGGED_IN_SALT"
+label = "Logged-in salt"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "NONCE_SALT"
+label = "Nonce salt"
+kind = "secret"
+format = "alphanumeric64"
+
+[env]
+WORDPRESS_DB_HOST = "localhost:${DB_SOCKET}"
+WORDPRESS_DB_NAME = "${DB_DATABASE}"
+WORDPRESS_DB_USER = "${DB_USERNAME}"
+WORDPRESS_DB_PASSWORD = "${DB_PASSWORD}"
+WORDPRESS_AUTH_KEY = "${AUTH_KEY}"
+WORDPRESS_SECURE_AUTH_KEY = "${SECURE_AUTH_KEY}"
+WORDPRESS_LOGGED_IN_KEY = "${LOGGED_IN_KEY}"
+WORDPRESS_NONCE_KEY = "${NONCE_KEY}"
+WORDPRESS_AUTH_SALT = "${AUTH_SALT}"
+WORDPRESS_SECURE_AUTH_SALT = "${SECURE_AUTH_SALT}"
+WORDPRESS_LOGGED_IN_SALT = "${LOGGED_IN_SALT}"
+WORDPRESS_NONCE_SALT = "${NONCE_SALT}"
+
+[dockerfile]
+text = '''
+FROM wordpress:7-apache
+RUN sed -i 's/Listen 80/Listen 8080/g' /etc/apache2/ports.conf \
+ && sed -i 's/:80/:8080/g' /etc/apache2/sites-available/*.conf \
+ && printf 'mysqli.default_socket = /run/mysqld/mysqld.sock\npdo_mysql.default_socket = /run/mysqld/mysqld.sock\nupload_max_filesize = 64M\npost_max_size = 64M\nmemory_limit = 256M\n' \
+    > /usr/local/etc/php/conf.d/99-rast.ini \
+ && cp -a /usr/src/wordpress/. /var/www/html/ \
+ && cp -a /usr/src/wordpress/wp-content /usr/src/wp-content-seed \
+ && rm -rf /var/www/html/wp-content \
+ && ln -s /data/wp-content /var/www/html/wp-content \
+ && mkdir -p /var/run/apache2 /var/lock/apache2 /var/log/apache2 \
+ && chmod -R a+rwX /var/www/html /var/run/apache2 /var/lock/apache2 /var/log/apache2
+COPY wp-config.php /var/www/html/wp-config.php
+COPY entrypoint.sh /usr/local/bin/rast-entrypoint.sh
+RUN chmod 0644 /var/www/html/wp-config.php && chmod 0755 /usr/local/bin/rast-entrypoint.sh
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/rast-entrypoint.sh"]
+CMD ["apache2-foreground"]
+'''
+
+[[files]]
+path = "wp-config.php"
+executable = false
+content = '''
+<?php
+if (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && strpos($_SERVER['HTTP_X_FORWARDED_PROTO'], 'https') !== false) {
+    $_SERVER['HTTPS'] = 'on';
+}
+if (isset($_SERVER['HTTP_X_FORWARDED_HOST'])) {
+    $_SERVER['HTTP_HOST'] = $_SERVER['HTTP_X_FORWARDED_HOST'];
+}
+
+define('DB_NAME',     getenv('WORDPRESS_DB_NAME') ?: '');
+define('DB_USER',     getenv('WORDPRESS_DB_USER') ?: '');
+define('DB_PASSWORD', getenv('WORDPRESS_DB_PASSWORD') ?: '');
+define('DB_HOST',     getenv('WORDPRESS_DB_HOST') ?: 'localhost:/run/mysqld/mysqld.sock');
+define('DB_CHARSET',  'utf8mb4');
+define('DB_COLLATE',  '');
+
+define('AUTH_KEY',         getenv('WORDPRESS_AUTH_KEY') ?: '');
+define('SECURE_AUTH_KEY',  getenv('WORDPRESS_SECURE_AUTH_KEY') ?: '');
+define('LOGGED_IN_KEY',    getenv('WORDPRESS_LOGGED_IN_KEY') ?: '');
+define('NONCE_KEY',        getenv('WORDPRESS_NONCE_KEY') ?: '');
+define('AUTH_SALT',        getenv('WORDPRESS_AUTH_SALT') ?: '');
+define('SECURE_AUTH_SALT', getenv('WORDPRESS_SECURE_AUTH_SALT') ?: '');
+define('LOGGED_IN_SALT',   getenv('WORDPRESS_LOGGED_IN_SALT') ?: '');
+define('NONCE_SALT',       getenv('WORDPRESS_NONCE_SALT') ?: '');
+
+$table_prefix = getenv('WORDPRESS_TABLE_PREFIX') ?: 'wp_';
+define('WP_DEBUG', false);
+define('FS_METHOD', 'direct');
+
+if (!defined('ABSPATH')) {
+    define('ABSPATH', __DIR__ . '/');
+}
+require_once ABSPATH . 'wp-settings.php';
+'''
+
+[[files]]
+path = "entrypoint.sh"
+executable = true
+content = '''
+#!/bin/sh
+set -e
+mkdir -p /data/wp-content /data/wp-content/uploads /data/wp-content/plugins /data/wp-content/themes
+if [ ! -e /data/wp-content/.seeded ]; then
+  cp -rn /usr/src/wp-content-seed/. /data/wp-content/ 2>/dev/null || true
+  touch /data/wp-content/.seeded
+fi
+exec "$@"
+'''

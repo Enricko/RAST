@@ -1,0 +1,58 @@
+id = "matomo"
+name = "Matomo"
+category = "Analytics"
+summary = "Self-hosted web analytics backed by RAST-managed MySQL."
+description = "Matomo provides visitor reports, goals, ecommerce tracking and tag management while keeping all analytics data on your server. Uses RAST's managed MySQL database and stores configuration in /data."
+website = "https://matomo.org"
+color = "#3152a0"
+monogram = "Mt"
+image = "matomo:5-apache"
+database = "mysql"
+memoryMb = 768
+healthPath = ""
+openPath = "/"
+notes = [
+  "Open Matomo to finish the setup wizard. Use 'localhost' as the database server (PHP connects automatically over RAST's MySQL socket), and the database name, user and password from RAST Deploy's Variables tab.",
+]
+
+[env]
+MATOMO_DATABASE_HOST = "localhost"
+MATOMO_DATABASE_USERNAME = "${DB_USERNAME}"
+MATOMO_DATABASE_PASSWORD = "${DB_PASSWORD}"
+MATOMO_DATABASE_DBNAME = "${DB_DATABASE}"
+PHP_MEMORY_LIMIT = "512M"
+
+[dockerfile]
+text = '''
+FROM matomo:5-apache
+RUN sed -i 's/Listen 80/Listen 8080/g' /etc/apache2/ports.conf \
+ && sed -i 's/:80/:8080/g' /etc/apache2/sites-available/*.conf \
+ && printf 'mysqli.default_socket = /run/mysqld/mysqld.sock\npdo_mysql.default_socket = /run/mysqld/mysqld.sock\nmemory_limit = 512M\n' \
+    > /usr/local/etc/php/conf.d/99-rast.ini \
+ && cp -a /usr/src/matomo/. /var/www/html/ \
+ && cp -a /var/www/html/config /usr/src/matomo-config-seed \
+ && rm -rf /var/www/html/config /var/www/html/tmp \
+ && ln -s /data/config /var/www/html/config \
+ && ln -s /data/tmp /var/www/html/tmp \
+ && mkdir -p /var/run/apache2 /var/lock/apache2 /var/log/apache2 \
+ && chmod -R a+rwX /var/www/html /var/run/apache2 /var/lock/apache2 /var/log/apache2
+COPY entrypoint.sh /usr/local/bin/rast-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/rast-entrypoint.sh
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/rast-entrypoint.sh"]
+CMD ["apache2-foreground"]
+'''
+
+[[files]]
+path = "entrypoint.sh"
+executable = true
+content = '''
+#!/bin/sh
+set -e
+mkdir -p /data/config /data/tmp /data/tmp/cache /data/tmp/sessions /data/tmp/templates_c
+if [ ! -e /data/config/.seeded ]; then
+  cp -rn /usr/src/matomo-config-seed/. /data/config/ 2>/dev/null || true
+  touch /data/config/.seeded
+fi
+exec "$@"
+'''

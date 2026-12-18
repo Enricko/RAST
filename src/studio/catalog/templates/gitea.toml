@@ -1,0 +1,49 @@
+id = "gitea"
+name = "Gitea"
+category = "Development"
+summary = "Host your own Git repositories, issues and pull requests over HTTPS."
+description = "Gitea is a lightweight self-hosted Git forge with repositories, issues, pull requests, packages and actions. Runs rootless with SQLite and keeps all repositories and data in /data."
+website = "https://about.gitea.com"
+color = "#609926"
+monogram = "Gt"
+image = "gitea/gitea:28-rootless"
+memoryMb = 512
+healthPath = "/api/healthz"
+openPath = "/"
+notes = [
+  "Open Gitea to finish setup and create the administrator account. SQLite and the server URL are preconfigured.",
+  "Git clone and push work over HTTPS through your RAST Deploy domain (SSH is disabled for web-only deployments).",
+]
+
+[[fields]]
+key = "SECRET_KEY"
+label = "Secret key"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "INTERNAL_TOKEN"
+label = "Internal token"
+kind = "secret"
+format = "alphanumeric64"
+
+[env]
+GITEA_WORK_DIR = "/data"
+GITEA_CUSTOM = "/data/custom"
+GITEA__database__DB_TYPE = "sqlite3"
+GITEA__database__PATH = "/data/gitea.db"
+GITEA__repository__ROOT = "/data/git/repositories"
+GITEA__server__HTTP_ADDR = "0.0.0.0"
+GITEA__server__HTTP_PORT = "3000"
+GITEA__server__ROOT_URL = "{{BASE_URL}}/"
+GITEA__server__DISABLE_SSH = "true"
+GITEA__security__SECRET_KEY = "${SECRET_KEY}"
+GITEA__security__INTERNAL_TOKEN = "${INTERNAL_TOKEN}"
+
+[dockerfile]
+text = '''
+FROM gitea/gitea:28-rootless
+EXPOSE 3000
+ENTRYPOINT []
+CMD ["/usr/local/bin/gitea", "web"]
+'''

@@ -1,0 +1,36 @@
+id = "vaultwarden"
+name = "Vaultwarden"
+category = "Security"
+summary = "Self-hosted Bitwarden-compatible password manager over HTTPS."
+description = "Vaultwarden is a lightweight Bitwarden server written in Rust. Pair it with a custom domain or base domain in RAST Deploy for HTTPS so Bitwarden browser extensions, desktop apps and mobile apps connect cleanly."
+website = "https://github.com/dani-garcia/vaultwarden"
+color = "#175ddc"
+monogram = "Vw"
+image = "vaultwarden/server:latest"
+memoryMb = 256
+healthPath = "/alive"
+openPath = "/"
+notes = [
+  "Attach an HTTPS domain in RAST Deploy: Bitwarden's web vault requires HTTPS outside localhost.",
+  "After creating your accounts, open /admin with the admin token (or set SIGNUPS_ALLOWED to false) to close public sign-ups.",
+]
+
+[[fields]]
+key = "ADMIN_TOKEN"
+label = "Admin panel token"
+kind = "password"
+help = "Protects /admin. Keep a copy: RAST Deploy stores it encrypted."
+
+[env]
+DOMAIN = "{{BASE_URL}}"
+ROCKET_ADDRESS = "0.0.0.0"
+ROCKET_PORT = "8080"
+DATA_FOLDER = "/data"
+SIGNUPS_ALLOWED = "true"
+ADMIN_TOKEN = "${ADMIN_TOKEN}"
+
+[dockerfile]
+text = '''
+FROM vaultwarden/server:latest
+EXPOSE 8080
+'''
