@@ -200,7 +200,12 @@ the worker client), opens the database without migrating it (the server does
 that), reads the block list again every 10 seconds, and answers a domain's
 check with the answer kept in `settings` (`webapps.probeAnswer`), as the
 server does. Apps in their containers keep running either way: the worker
-runs them, not the server.
+runs them, not the server. Their database sockets
+(`<data_dir>/webapps/<id>/mysql*/mysqld.sock`) are the server's relays; while
+the server does not answer on `bind`, `rast domains` opens them in their place
+(`studio::mysql::stand_in`), and lets go once the server has opened its own
+again. A relay that closes removes its socket file only while the file is
+still its own.
 
 An app package whose manifest sets `app.server.outlivesRast` (an uptime watch)
 runs in a unit without `BindsTo=rast.service`: RAST leaves it running when it

@@ -661,6 +661,8 @@ pub async fn run(cfg: Config) -> Result<std::process::ExitCode, Box<dyn std::err
         config: Arc::new(cfg),
         db: db.clone(),
     };
+    // The apps' database sockets, while the server is down.
+    tokio::spawn(super::mysql::stand_in(db.clone(), front.config.clone()));
     // Blocked addresses stay blocked here: the list is read again often.
     crate::security::autoblock::load(&db).await;
     let lists = db.clone();

@@ -166,6 +166,17 @@ impl Address {
 pub struct Relay {
     path: PathBuf,
     task: AbortHandle,
+    /// The socket file it made (device, inode): another program may put
+    /// its own in its place (RAST's server and `rast domains` take turns).
+    made: Option<(u64, u64)>,
+}
+
+/// The socket file at `path` now (device, inode).
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
 }
 
 impl Relay {
@@ -189,18 +200,28 @@ impl Relay {
         Ok(Self {
             path: path.to_path_buf(),
             task: tokio::spawn(pass_on(listener, target)).abort_handle(),
+            made: file_at(path),
         })
     }
 
     pub fn is_open(&self) -> bool {
         !self.task.is_finished()
     }
+
+    /// Whether its path still leads to it, and not to a socket another
+    /// program opened there since.
+    pub fn is_at_its_path(&self) -> bool {
+        self.made.is_some() && file_at(&self.path) == self.made
+    }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.task.abort();
-        let _ = std::fs::remove_file(&self.path);
+        // Another program's socket in its place stays.
+        if self.is_at_its_path() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -240,6 +261,24 @@ mod tests {
         let socket = home.join(MYSQL_SOCKET);
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         socket
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_closes_leaves_the_socket_put_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = dir.path().join("in/app.sock");
+        let target = || Target::Account(dir.path().to_path_buf());
+        let first = Relay::open(&front, 0o750, 0o660, target()).unwrap();
+        assert!(first.is_at_its_path());
+        // The other program opens its own there.
+        let second = Relay::open(&front, 0o750, 0o660, target()).unwrap();
+        assert!(!first.is_at_its_path());
+        assert!(second.is_at_its_path());
+        drop(first);
+        assert!(front.exists(), "the second relay's socket stays");
+        UnixStream::connect(&front).await.unwrap();
+        drop(second);
+        assert!(!front.exists());
     }
 
     #[tokio::test]

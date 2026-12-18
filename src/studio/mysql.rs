@@ -565,20 +565,76 @@ fn close_socket(state: &AppState, id: &str, place: Place) {
     let _ = std::fs::remove_file(socket_dir(&state.config.data_dir, id, place).join(SOCKET_FILE));
 }
 
+/// The sockets the deployments that run have: app, where (`server`), owner.
+async fn running_sockets(pool: &sqlx::SqlitePool) -> Vec<(String, String, i64)> {
+    sqlx::query_as(
+        "SELECT DISTINCT d.project_id, d.server, p.owner_id FROM web_app_databases d
+         JOIN sandbox_projects p ON p.id = d.project_id
+         JOIN web_app_releases r ON r.database_id = d.id
+         WHERE d.password != ''
+           AND (r.number = p.live_release OR (r.state = 'staged' AND r.files = 1))",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+/// `rast domains`: while RAST's server is down, the deployments' database
+/// sockets answer here, so the apps keep their databases. When the server
+/// starts again it opens its own in their place ([`spawn_sockets`]), and
+/// these let go of them.
+pub async fn stand_in(pool: sqlx::SqlitePool, config: std::sync::Arc<crate::config::Config>) {
+    let mut mine: HashMap<std::path::PathBuf, Relay> = HashMap::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        // Those the server opened again are the server's.
+        mine.retain(|_, relay| relay.is_at_its_path() && relay.is_open());
+        let server = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::net::TcpStream::connect(config.bind),
+        );
+        if matches!(server.await, Ok(Ok(_))) {
+            continue;
+        }
+        for (id, server, owner) in running_sockets(&pool).await {
+            let place = Place::read(&server);
+            let path = socket_dir(&config.data_dir, &id, place).join(SOCKET_FILE);
+            if mine.contains_key(&path) {
+                continue;
+            }
+            // Still answered: the server's, while it stops.
+            if tokio::net::UnixStream::connect(&path).await.is_ok() {
+                continue;
+            }
+            let target = match place {
+                Place::Server => Target::Server,
+                Place::Account => {
+                    let Ok(Some(record)) = crate::users::find_by_id(&pool, owner).await else {
+                        continue;
+                    };
+                    let homes = std::fs::canonicalize(config.homes_dir())
+                        .unwrap_or_else(|_| config.homes_dir());
+                    Target::Account(homes.join(record.username.to_ascii_lowercase()))
+                }
+            };
+            match Relay::open(&path, 0o750, 0o660, target) {
+                Ok(relay) => {
+                    tracing::info!(project = %id, "a web app's database socket answers here while RAST is stopped");
+                    mine.insert(path, relay);
+                }
+                Err(error) => {
+                    tracing::warn!(project = %id, %error, "cannot open a web app's database socket");
+                }
+            }
+        }
+    }
+}
+
 /// After RAST starts: open the sockets of the deployments that run.
 pub fn spawn_sockets(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
-        let rows: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT DISTINCT d.project_id, d.server, p.owner_id FROM web_app_databases d
-             JOIN sandbox_projects p ON p.id = d.project_id
-             JOIN web_app_releases r ON r.database_id = d.id
-             WHERE d.password != ''
-               AND (r.number = p.live_release OR (r.state = 'staged' AND r.files = 1))",
-        )
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
+        let rows = running_sockets(&state.db).await;
         for (id, server, owner) in rows {
             let place = Place::read(&server);
             let Some(target) = target_of(&state, owner, place).await else {
