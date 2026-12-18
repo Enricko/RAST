@@ -693,7 +693,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
           class: "btn btn-sm btn-ghost apro-remove",
           type: "button",
           onClick: () =>
-            void confirmDialog({ title: `Remove ${channel.name}?`, message: "Alerts stop going there. A live status card in it stays in the chat and stops changing.", confirmLabel: "Remove", danger: true, within: ctx.root }).then((yes) => {
+            void confirmDialog({ title: `Remove ${channel.name}?`, message: "Alerts stop going there, and its live status card leaves the chat. The alerts already sent stay.", confirmLabel: "Remove", danger: true, within: ctx.root }).then((yes) => {
               if (!yes) return;
               open.delete(channel.id);
               void change(() => ctx.api.del<Overview>(`${API}/channels/${encodeURIComponent(channel.id)}`), "Channel removed");
@@ -737,7 +737,7 @@ export function renderAlertsPro(tab: TabRenderContext, which: ProTab, content: H
     const editable = ov.channels.filter((c) => c.canEdit);
     const on = checkOption({
       label: "Keep a live status card in chat",
-      hint: "A picture in Discord or Telegram that RAST Pro keeps up to date: whether this server is up, its uptime, CPU, memory and disk, your websites and ports with their last checks, and the alerts on now. It moves below each alert RAST Pro sends to that chat, so it stays the newest message there.",
+      hint: "A picture in Discord or Telegram that RAST Pro keeps up to date: whether this server is up, its uptime, CPU, memory and disk, your websites and ports with their last checks, and the alerts on now. Each chat has one card: it moves below each alert RAST Pro sends there (below every message with a Discord bot token), and the old one is taken away. Every alert stays in the chat. Turning this off takes the cards away.",
     });
     const current = live.config.intervalSecs ?? (live.config.intervalMins ?? 1) * 60;
     const choices = [10, 15, 30, 60, 120, 300];
