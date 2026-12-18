@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { matchDesktopShortcut, type ShortcutContext } from "../src/core/desktop-shortcuts";
+import { bindingFromEvent, formatBinding, matchDesktopShortcut, type ShortcutContext } from "../src/core/desktop-shortcuts";
 
 const DESKTOP: ShortcutContext = { editable: false, inOverlay: false, switcherOpen: false };
 const TYPING: ShortcutContext = { editable: true, inOverlay: false, switcherOpen: false };
@@ -103,4 +103,26 @@ test("Windows and macOS window switcher, Task View, snapping and taskbar shortcu
   // Terminal keeps Alt+1..9 and Alt+W for tmux/readline.
   assert.equal(matchDesktopShortcut({ key: "1", code: "Digit1", altKey: true }, "windows", TERMINAL), null);
   assert.equal(matchDesktopShortcut({ key: "w", code: "KeyW", altKey: true }, "windows", TERMINAL), null);
+});
+
+test("Global Command Palette shortcuts and custom keybindings work on Windows and macOS", () => {
+  assert.deepEqual(
+    matchDesktopShortcut({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }, "windows", TYPING),
+    { kind: "command-palette" },
+  );
+  assert.deepEqual(
+    matchDesktopShortcut({ key: "k", code: "KeyK", altKey: true }, "windows", DESKTOP),
+    { kind: "command-palette" },
+  );
+  assert.equal(matchDesktopShortcut({ key: "k", code: "KeyK", altKey: true }, "windows", TERMINAL), null);
+
+  const custom = bindingFromEvent({ key: "j", code: "KeyJ", ctrlKey: true, altKey: true });
+  assert.ok(custom);
+  assert.equal(formatBinding(custom), "Ctrl+Alt+J");
+  assert.deepEqual(
+    matchDesktopShortcut({ key: "j", code: "KeyJ", ctrlKey: true, altKey: true }, "windows", DESKTOP, {
+      "command-palette": custom,
+    }),
+    { kind: "command-palette" },
+  );
 });

@@ -11,6 +11,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Global Desktop Command Palette & custom keybindings.** Press
+  `Ctrl+Shift+P`, `Alt+K`, `Ctrl+K` on the desktop, or click the taskbar search
+  button to fuzzy-search open windows, launch apps, snap/arrange windows, toggle
+  themes, or enter Full Screen with Windows Keyboard Lock. Press `?` to record
+  custom shortcut bindings saved per browser.
 - **Windows & macOS desktop shortcuts, Window Switcher HUD, and Task View.**
   Switch open windows with `Shift+Tab`, `Alt+Tab`, `Alt+\``, or `Alt+Q`, open
   Task View / Mission Control with `Ctrl+Alt+Tab` or `Ctrl+↑`, toggle Show

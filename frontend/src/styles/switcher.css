@@ -345,3 +345,130 @@
     transition: none;
   }
 }
+
+/* --- Global Desktop Command Palette & Custom Keybindings */
+.cmdpal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: min(14vh, 120px) 16px 24px;
+  background: color-mix(in srgb, #000 42%, transparent);
+  backdrop-filter: blur(6px);
+}
+.cmdpal-box {
+  width: min(620px, 100%);
+  max-height: min(520px, 74vh);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 14px;
+  background: var(--bg-elev, var(--surface));
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.cmdpal-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.cmdpal-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: 500 15px/1.3 var(--font-sans, system-ui);
+}
+.cmdpal-input::placeholder { color: var(--text-faint, var(--text-dim)); }
+.cmdpal-esc, .cmdpal-key {
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font: 500 11px/1.4 var(--font-mono, monospace);
+  white-space: nowrap;
+}
+.cmdpal-list {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 6px;
+}
+.cmdpal-group {
+  padding: 8px 10px 4px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.cmdpal-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cmdpal-item.is-selected {
+  background: var(--selection, color-mix(in srgb, var(--accent) 18%, transparent));
+}
+.cmdpal-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  color: var(--text-dim);
+}
+.cmdpal-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.cmdpal-title { font-size: 13.5px; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmdpal-sub { font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmdpal-empty { padding: 28px 16px; text-align: center; color: var(--text-dim); font-size: 13px; }
+.cmdpal-foot {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+.shortcut-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.shortcut-custom-row { justify-content: space-between; align-items: center; gap: 12px; }
+.shortcut-custom-actions { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.shortcut-fs-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}

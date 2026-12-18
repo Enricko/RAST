@@ -28,6 +28,7 @@ export interface ShortcutContext {
 }
 
 export type DesktopShortcutAction =
+  | { kind: "command-palette" }
   | { kind: "switch-next"; holdKey: "Shift" | "Alt" | null }
   | { kind: "switch-prev"; holdKey: "Shift" | "Alt" | null }
   | { kind: "task-view" }
@@ -46,6 +47,127 @@ export type DesktopShortcutAction =
   | { kind: "snap-bottom-right" }
   | { kind: "taskbar-slot"; index: number };
 
+export type CustomizableActionId =
+  | "command-palette"
+  | "switch-next"
+  | "task-view"
+  | "show-desktop"
+  | "close-window"
+  | "minimize-window"
+  | "toggle-maximize"
+  | "snap-left"
+  | "snap-right";
+
+export interface CustomBinding {
+  ctrl?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  meta?: boolean;
+  key: string;
+  code?: string;
+}
+
+export type CustomKeybindings = Partial<Record<CustomizableActionId, CustomBinding>>;
+
+const CUSTOM_BINDINGS_KEY = "rast.desktop.keybindings.v1";
+
+export const CUSTOMIZABLE_ACTIONS: Array<{ id: CustomizableActionId; label: string; defaultHint: string }> = [
+  { id: "command-palette", label: "Command Palette (search windows, apps & actions)", defaultHint: "Ctrl+Shift+P / Alt+K" },
+  { id: "switch-next", label: "Switch windows", defaultHint: "Alt+Tab / Alt+Q / Shift+Tab" },
+  { id: "task-view", label: "Task View / Mission Control", defaultHint: "Ctrl+Alt+Tab" },
+  { id: "show-desktop", label: "Show desktop / restore windows", defaultHint: "Alt+D" },
+  { id: "snap-left", label: "Snap window left", defaultHint: "Alt+Shift+←" },
+  { id: "snap-right", label: "Snap window right", defaultHint: "Alt+Shift+→" },
+  { id: "toggle-maximize", label: "Maximize / restore window", defaultHint: "Ctrl+Alt+Enter" },
+  { id: "minimize-window", label: "Minimize window", defaultHint: "Alt+M" },
+  { id: "close-window", label: "Close window", defaultHint: "Alt+W" },
+];
+
+export function loadCustomKeybindings(): CustomKeybindings {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_BINDINGS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: CustomKeybindings = {};
+    for (const def of CUSTOMIZABLE_ACTIONS) {
+      const val = parsed[def.id] as Partial<CustomBinding> | undefined;
+      if (val && typeof val === "object" && typeof val.key === "string" && val.key) {
+        out[def.id] = {
+          ctrl: Boolean(val.ctrl),
+          alt: Boolean(val.alt),
+          shift: Boolean(val.shift),
+          meta: Boolean(val.meta),
+          key: val.key,
+          code: typeof val.code === "string" ? val.code : undefined,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveCustomKeybindings(bindings: CustomKeybindings): void {
+  try {
+    window.localStorage.setItem(CUSTOM_BINDINGS_KEY, JSON.stringify(bindings));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function resetCustomKeybindings(): void {
+  try {
+    window.localStorage.removeItem(CUSTOM_BINDINGS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function bindingFromEvent(event: ShortcutKeyLike): CustomBinding | null {
+  const k = event.key;
+  if (!k || k === "Control" || k === "Alt" || k === "Shift" || k === "Meta") return null;
+  if (!event.ctrlKey && !event.altKey && !event.metaKey && !k.startsWith("F")) return null;
+  return {
+    ctrl: Boolean(event.ctrlKey),
+    alt: Boolean(event.altKey),
+    shift: Boolean(event.shiftKey),
+    meta: Boolean(event.metaKey),
+    key: k.length === 1 ? k.toLowerCase() : k,
+    code: event.code || undefined,
+  };
+}
+
+export function formatBinding(b: CustomBinding): string {
+  const parts: string[] = [];
+  if (b.ctrl) parts.push("Ctrl");
+  if (b.alt) parts.push("Alt");
+  if (b.shift) parts.push("Shift");
+  if (b.meta) parts.push("Meta");
+  const keyLabel = b.key === " " ? "Space" : b.key.length === 1 ? b.key.toUpperCase() : b.key.replace(/^Arrow/, "");
+  parts.push(keyLabel);
+  return parts.join("+");
+}
+
+function matchesCustom(event: ShortcutKeyLike, b: CustomBinding): boolean {
+  if (Boolean(event.ctrlKey) !== Boolean(b.ctrl)) return false;
+  if (Boolean(event.altKey) !== Boolean(b.alt)) return false;
+  if (Boolean(event.shiftKey) !== Boolean(b.shift)) return false;
+  if (Boolean(event.metaKey) !== Boolean(b.meta)) return false;
+  if (b.code && event.code && event.code === b.code) return true;
+  const evKey = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  const bKey = b.key.length === 1 ? b.key.toLowerCase() : b.key;
+  return evKey === bKey;
+}
+
+function actionForCustom(id: CustomizableActionId, b: CustomBinding): DesktopShortcutAction {
+  if (id === "switch-next") {
+    return { kind: "switch-next", holdKey: b.alt ? "Alt" : b.shift ? "Shift" : null };
+  }
+  return { kind: id };
+}
+
 /**
  * Match a Windows / macOS desktop keyboard shortcut.
  *
@@ -63,7 +185,18 @@ export function matchDesktopShortcut(
   event: ShortcutKeyLike,
   _platform: Platform,
   ctx: ShortcutContext,
+  customBindings?: CustomKeybindings,
 ): DesktopShortcutAction | null {
+  if (customBindings) {
+    for (const def of CUSTOMIZABLE_ACTIONS) {
+      const b = customBindings[def.id];
+      if (b && matchesCustom(event, b)) {
+        if (event.repeat && def.id !== "switch-next") return null;
+        return actionForCustom(def.id, b);
+      }
+    }
+  }
+
   const ctrl = Boolean(event.ctrlKey);
   const meta = Boolean(event.metaKey);
   const alt = Boolean(event.altKey);
@@ -72,6 +205,17 @@ export function matchDesktopShortcut(
   const lower = key.length === 1 ? key.toLowerCase() : key;
   const code = event.code ?? "";
   const inInput = ctx.editable || Boolean(ctx.inTerminal);
+
+  // --- Global Desktop Command Palette (Windows-safe & macOS-safe) ----------
+  // Ctrl+Shift+P or Alt+K works in every browser on Windows & macOS.
+  if (!event.repeat) {
+    if ((ctrl || meta) && shift && !alt && (code === "KeyP" || lower === "p") && !ctx.inTerminal) {
+      return { kind: "command-palette" };
+    }
+    if (alt && !ctrl && !meta && !shift && (code === "KeyK" || lower === "k") && !ctx.inTerminal) {
+      return { kind: "command-palette" };
+    }
+  }
 
   // --- Window Switcher & Task View -----------------------------------------
   // Ctrl+Alt+Tab or Win/Meta+Tab -> sticky Task View / Mission Control.

@@ -2,6 +2,15 @@
 // the desktop wallpaper picker.
 
 import { apiErrorMessage } from "../core/api";
+import {
+  bindingFromEvent,
+  CUSTOMIZABLE_ACTIONS,
+  formatBinding,
+  loadCustomKeybindings,
+  resetCustomKeybindings,
+  saveCustomKeybindings,
+  type CustomKeybindings,
+} from "../core/desktop-shortcuts";
 import { h } from "../core/dom";
 import { formField, passwordField, validatePassword } from "../core/forms";
 import { iconSvg } from "../core/icons";
@@ -352,6 +361,7 @@ const SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ keys: string[]; lab
     title: "Window switching (Windows & macOS)",
     items: [
       { keys: ["Shift", "Tab"], label: "Switch windows (hold Shift, tap Tab, release to open)" },
+      { keys: ["Ctrl", "Shift", "P"], label: "Open Global Command Palette (also Alt+K, or Ctrl+K on desktop)" },
       { keys: ["Alt", "Tab"], label: "Switch windows (or Alt+` / Alt+Q in any browser; Shift reverses)" },
       { keys: ["Ctrl", "Alt", "Tab"], label: "Open Task View / Mission Control (also Ctrl+↑ or Win+Tab)" },
       { keys: ["Alt", "D"], label: "Show desktop / restore windows (also Win+D / Win+M)" },
@@ -386,7 +396,92 @@ const SHORTCUT_GROUPS: Array<{ title: string; items: Array<{ keys: string[]; lab
   },
 ];
 
-export function showShortcutsDialog(): void {
+export function showShortcutsDialog(options?: {
+  onChange?: () => void;
+  onToggleFullscreen?: () => void;
+  fullscreenSupported?: boolean;
+}): void {
+  let bindings: CustomKeybindings = loadCustomKeybindings();
+  let recordingId: string | null = null;
+  let stopCapture: (() => void) | null = null;
+
+  const customList = h("div", { class: "shortcut-list shortcut-custom-list" });
+  const renderCustom = (): void => {
+    customList.replaceChildren(
+      ...CUSTOMIZABLE_ACTIONS.map((def) => {
+        const bound = bindings[def.id];
+        const isRec = recordingId === def.id;
+        const recBtn = h(
+          "button",
+          {
+            class: `btn btn-sm${isRec ? " btn-primary" : ""}`,
+            type: "button",
+            onClick: () => {
+              stopCapture?.();
+              if (isRec) {
+                recordingId = null;
+                renderCustom();
+                return;
+              }
+              recordingId = def.id;
+              renderCustom();
+              const onKey = (ev: KeyboardEvent): void => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (ev.key === "Escape") {
+                  recordingId = null;
+                  stopCapture?.();
+                  renderCustom();
+                  return;
+                }
+                const parsed = bindingFromEvent(ev);
+                if (!parsed) return;
+                bindings = { ...bindings, [def.id]: parsed };
+                saveCustomKeybindings(bindings);
+                recordingId = null;
+                stopCapture?.();
+                options?.onChange?.();
+                renderCustom();
+              };
+              window.addEventListener("keydown", onKey, true);
+              stopCapture = () => {
+                window.removeEventListener("keydown", onKey, true);
+                stopCapture = null;
+              };
+            },
+          },
+          isRec ? "Press keys… (Esc)" : bound ? formatBinding(bound) : "Set key",
+        );
+        const clearBtn = bound
+          ? h(
+              "button",
+              {
+                class: "btn btn-sm btn-ghost",
+                type: "button",
+                title: "Reset to default",
+                onClick: () => {
+                  const next = { ...bindings };
+                  delete next[def.id];
+                  bindings = next;
+                  saveCustomKeybindings(bindings);
+                  options?.onChange?.();
+                  renderCustom();
+                },
+              },
+              "×",
+            )
+          : null;
+        return h(
+          "div",
+          { class: "shortcut-row shortcut-custom-row" },
+          h("span", { class: "shortcut-label" }, def.label, h("span", { class: "muted small" }, ` (${def.defaultHint})`)),
+          h("span", { class: "shortcut-custom-actions" }, recBtn, clearBtn),
+        );
+      }),
+    );
+  };
+  renderCustom();
+
   const sections = SHORTCUT_GROUPS.map((group) => {
     const list = h("div", { class: "shortcut-list" });
     for (const shortcut of group.items) {
@@ -401,18 +496,63 @@ export function showShortcutsDialog(): void {
     }
     return h("section", { class: "shortcut-section" }, h("h4", { class: "shortcut-section-title" }, group.title), list);
   });
+
+  const resetAllBtn = h(
+    "button",
+    {
+      class: "btn btn-sm btn-ghost",
+      type: "button",
+      onClick: () => {
+        stopCapture?.();
+        recordingId = null;
+        bindings = {};
+        resetCustomKeybindings();
+        options?.onChange?.();
+        renderCustom();
+      },
+    },
+    "Reset defaults",
+  );
+
+  const fsTip =
+    options?.fullscreenSupported && options.onToggleFullscreen
+      ? h(
+          "div",
+          { class: "shortcut-fs-tip" },
+          h(
+            "span",
+            { class: "muted small" },
+            "On Windows, browsers intercept Alt+Tab outside Full Screen. Use Ctrl+Shift+P / Alt+K / Alt+Q anywhere, or enter Full Screen to lock OS keys.",
+          ),
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              onClick: () => options.onToggleFullscreen?.(),
+            },
+            "Toggle Full Screen",
+          ),
+        )
+      : null;
+
   modal({
-    title: "Keyboard shortcuts",
+    title: "Keyboard shortcuts & custom keybindings",
     body: h(
       "div",
       {},
+      fsTip,
       h(
-        "p",
-        { class: "muted" },
-        "RAST supports Windows and macOS keyboard shortcuts. Full screen lets native OS keys like Alt+Tab pass directly to RAST.",
+        "section",
+        { class: "shortcut-section" },
+        h("div", { class: "shortcut-section-head" }, h("h4", { class: "shortcut-section-title" }, "Custom keybindings"), resetAllBtn),
+        customList,
       ),
       ...sections,
     ),
+    onClose: () => {
+      stopCapture?.();
+    },
   });
 }
 

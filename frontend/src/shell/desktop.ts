@@ -8,7 +8,7 @@ import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
 import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, lockFullscreenKeys, onFullscreenChange, toggleFullscreen, unlockFullscreenKeys } from "../core/fullscreen";
-import { bridgeSameOriginIframes, matchDesktopShortcut, type DesktopShortcutAction } from "../core/desktop-shortcuts";
+import { bridgeSameOriginIframes, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
 import { detectPlatform, startMenuHint, watchOsKeyTap } from "../core/os-key";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { MeResponse, Settings } from "../core/types";
@@ -34,6 +34,7 @@ import { WindowManager, type SnapPlace, type WindowInfo, type WindowPlacement } 
 import { sameRect } from "../core/snap";
 import { setFavicon } from "./brand";
 import { forcePasswordChange, forceTwoFactorSetup, showAboutDialog, showShortcutsDialog } from "./dialogs";
+import { createCommandPalette } from "./command-palette";
 import { createWindowSwitcher } from "./window-switcher";
 import {
   buildClockPanel,
@@ -957,8 +958,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     );
   }
 
+  let customBindings: CustomKeybindings = loadCustomKeybindings();
+
   function showShortcuts(): void {
-    showShortcutsDialog();
+    showShortcutsDialog({
+      onChange: () => {
+        customBindings = loadCustomKeybindings();
+      },
+      onToggleFullscreen: () => switchFullscreen(),
+      fullscreenSupported: fullscreenSupported(),
+    });
   }
 
   function showAbout(): void {
@@ -1202,8 +1211,24 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   );
   if (!options.solo) void notifications.refresh();
 
+  const paletteButton = h(
+    "button",
+    {
+      class: "tray-button taskbar-palette-btn",
+      type: "button",
+      ariaLabel: "Command Palette",
+      onClick: () => {
+        closePanel();
+        commandPalette.toggle();
+      },
+    },
+    iconSvg("search", 16),
+  );
+  paletteButton.dataset.tip = "Command Palette (Ctrl+Shift+P / Alt+K)";
+
   taskbar.append(
     startButton,
+    paletteButton,
     taskbarApps,
     h("div", { class: "taskbar-tray" }, connectionButton, notificationButton, themeButton, fullscreenButton, clockButton, userButton),
   );
@@ -2156,8 +2181,33 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   });
   disposers.push(() => switcher.destroy());
 
+  const commandPalette = createCommandPalette({
+    host: desktop,
+    wm,
+    visibleApps,
+    openApp: (appId, params) => openApp(appId, params),
+    actions: {
+      showDesktop: () => toggleShowDesktop(),
+      openTaskView: () => switcher.toggleTaskView(true),
+      toggleFullscreen: () => switchFullscreen(),
+      isFullscreen: () => isFullscreen(),
+      fullscreenSupported: () => fullscreenSupported(),
+      toggleTheme: () => themeButton.click(),
+      showShortcuts: () => showShortcuts(),
+      showPersonalize: () => showPersonalize(),
+      showDisplay: () => openDisplaySettings(),
+      showAbout: () => showAbout(),
+    },
+  });
+  disposers.push(() => commandPalette.destroy());
+
   function runDesktopAction(action: DesktopShortcutAction): void {
     switch (action.kind) {
+      case "command-palette":
+        closePanel();
+        if (switcher.isOpen()) switcher.close(false);
+        commandPalette.toggle();
+        return;
       case "switch-next":
         closePanel();
         switcher.step(1, action.holdKey);
@@ -2258,12 +2308,35 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   const onKeyDown = (event: KeyboardEvent): void => {
     if (dialogOpen()) return;
+    if (commandPalette.isOpen()) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        commandPalette.close();
+      }
+      return;
+    }
     if (switcher.handleKeyDown(event)) return;
     if (event.key === "Escape") {
       if (panel) {
         closePanel();
         event.preventDefault();
       }
+      return;
+    }
+    // Desktop-level Ctrl+K opens Command Palette when not inside an input, terminal, or app that owns Ctrl+K (e.g. RAST DB Studio).
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.code === "KeyK" || event.key.toLowerCase() === "k") &&
+      !isEditable(event.target) &&
+      !isInOverlay(event.target) &&
+      !isInTerminal(event.target) &&
+      !(event.target instanceof Element && event.target.closest(".rdb"))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      runDesktopAction({ kind: "command-palette" });
       return;
     }
     if ((event.ctrlKey || event.metaKey) && event.code === "Space") {
@@ -2277,12 +2350,17 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       switchFullscreen();
       return;
     }
-    const action = matchDesktopShortcut(event, platform, {
-      editable: isEditable(event.target),
-      inOverlay: isInOverlay(event.target),
-      switcherOpen: switcher.isOpen(),
-      inTerminal: isInTerminal(event.target),
-    });
+    const action = matchDesktopShortcut(
+      event,
+      platform,
+      {
+        editable: isEditable(event.target),
+        inOverlay: isInOverlay(event.target),
+        switcherOpen: switcher.isOpen(),
+        inTerminal: isInTerminal(event.target),
+      },
+      customBindings,
+    );
     if (action) {
       if (event.altKey) altConsumed = true;
       event.preventDefault();
@@ -2350,6 +2428,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       event.clientY,
       [
         { label: "Open start menu", icon: "logo", shortcut: startMenuHint().short, onClick: () => toggleStartPanel(startButton) },
+        { label: "Command Palette", icon: "search", shortcut: "Ctrl+Shift+P", onClick: () => commandPalette.open() },
         { label: "Task View", icon: "sessions", shortcut: "Ctrl+Alt+Tab", onClick: () => switcher.toggleTaskView(true) },
       { label: "Show desktop", icon: "monitor", shortcut: "Alt+D", onClick: () => toggleShowDesktop(), disabled: wm.list().length === 0 },
         ...fullscreenMenuItem(),
