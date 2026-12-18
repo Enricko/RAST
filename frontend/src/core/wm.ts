@@ -528,6 +528,7 @@ export class WindowManager {
   focus(id: string): void {
     const record = this.records.get(id);
     if (!record) return;
+    this.releaseFrameFocus(record);
     this.focusedId = id;
     this.zCounter += 1;
     record.el.style.zIndex = String(this.zCounter);
@@ -726,10 +727,25 @@ export class WindowManager {
     }
     const target = focusedId ? this.records.get(focusedId) : undefined;
     this.focusedId = target && !target.minimized ? target.id : null;
+    if (target && this.focusedId) this.releaseFrameFocus(target);
     for (const other of this.records.values()) {
       other.el.classList.toggle("is-focused", other.id === this.focusedId);
     }
     this.emitChange();
+  }
+
+  /**
+   * A window comes forward without a click in it (the taskbar's menu, a
+   * window opened for an app, the same account's other browser): a frame in
+   * another window (VS Code, a web page) gives the focus to the window that
+   * comes forward, as on a computer, so keys no longer go to a window behind and
+   * a click back in that frame is a change of focus again, which brings its
+   * window forward (see frame-focus.ts).
+   */
+  private releaseFrameFocus(record: WindowRecord): void {
+    const active = document.activeElement;
+    // An iframe's blur() leaves the focus where it is: the window takes it.
+    if (active instanceof HTMLIFrameElement && !record.el.contains(active)) record.el.focus({ preventScroll: true });
   }
 
   /** A window is being dragged or resized. */

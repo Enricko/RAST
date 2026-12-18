@@ -142,7 +142,11 @@ this file by `scripts/changelog-section.sh`.
   page in a frame (VS Code, phpMyAdmin, DB Studio, the Android Emulator,
   app web pages, mail messages, file previews) stayed behind another window
   when clicked inside, also when the click went from one such window
-  straight into another. The desktop now follows which frame has the focus.
+  straight into another. The desktop now follows which frame has the focus,
+  and a window that comes forward without a click in it (from the same
+  account's other browser, the taskbar's menu) takes the focus from a frame
+  in another window, so keys go to the window in front and a click back in
+  the frame brings its window forward again.
 - **Flutter in VS Code runs without a line in `~/.bashrc`.** The Dart and
   Flutter extensions followed the `flutter` command to App Center's shared,
   read-only folder and put its `bin` first in every terminal, so `flutter
