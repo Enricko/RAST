@@ -879,17 +879,18 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
     }
     // VS Code's terminals and tasks are not login shells, so the image's
     // profile script does not set PATH for them: App Center's runtimes come
-    // first, the programs the person installed for themselves last.
+    // first, the programs the person installed for themselves last. Nor is
+    // RAST_PACKAGES_BIN set, with which that script would put App Center's
+    // commands before the SDKs' mirrors in a login shell, and VS Code takes
+    // its extensions' PATH from one: the Dart extension then followed
+    // `flutter`'s link from App Center's commands to the shared, read-only
+    // SDK and put that first in every terminal.
     let mut path = OsString::from("PATH=");
     // The SDKs' mirrors, made as code-server starts ([`CODE_START`]).
     let mut prepare_sdks = None;
     if let Some((bin, runtimes)) = spec.runtimes {
         mounts.push(mount(bin, bin, true));
         mounts.push(mount(runtimes, runtimes, true));
-        let mut env = OsString::from("RAST_PACKAGES_BIN=");
-        env.push(bin);
-        run.push("-e".into());
-        run.push(env);
         if !bin.as_os_str().as_encoded_bytes().contains(&b':') {
             if program.launch == Launch::CodeServer {
                 path.push(home_target.join(crate::packages::install::SDK_BIN));
@@ -1212,6 +1213,13 @@ mod tests {
             &"PATH=/home/alice/.cache/rast-sdk/bin:/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
                 .to_string()
         ));
+        // A login shell (where VS Code takes its extensions' PATH from) keeps
+        // that order: the image's profile script would put App Center's
+        // commands first again.
+        assert!(
+            !run.iter().any(|a| a.starts_with("RAST_PACKAGES_BIN=")),
+            "{run:?}"
+        );
         // The SDKs' mirrors are made before code-server starts.
         let image = run.iter().position(|a| a == "rast-shell:123").unwrap();
         assert_eq!(run[image + 1..image + 3], ["/bin/sh", "-c"]);

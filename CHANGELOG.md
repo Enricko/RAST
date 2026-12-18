@@ -122,6 +122,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **VS Code's Dart extension uses the account's own Flutter.** It still
+  found the shared, read-only Flutter folder and put it first in every
+  terminal, so `flutter run` stopped on "Read-only file system": VS Code
+  takes its extensions' PATH from a login shell, whose profile put App
+  Center's commands before the account's Flutter. VS Code's container now
+  keeps its own order there too (from VS Code's next start).
+
 - **`flutter run` from VS Code connects to the app on the Android
   Emulator's phone.** It installed and started the app, then kept saying
   "Connection refused" for the app's VM service, so hot reload and
