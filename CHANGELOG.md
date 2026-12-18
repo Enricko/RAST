@@ -11,6 +11,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **VS Code looks the same in every browser of an account.** Open editors,
+  the layout, recent and trusted folders and what extensions keep in the
+  window are kept with the account's VS Code settings in its home folder,
+  not in each browser (code-server's remote storage, used when the
+  installed code-server offers it). Each VS Code starts this way after its
+  next restart; what a browser kept before stays in that browser.
+
 - **Host API 18: RAST's own alerts for app packages.** `GET /v1/alerts`
   gives a package's server the alerts Control Panel → Alerts has on now and
   the ones that started or ended since the last time it asked, so a package

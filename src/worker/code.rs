@@ -398,6 +398,8 @@ impl CodeLauncher {
                 home: &home,
                 dir: &dir,
                 package: &package,
+                remote_storage: self.program.launch == Launch::CodeServer
+                    && keeps_state_on_the_server(&package).await,
                 runtimes: runtimes
                     .as_ref()
                     .map(|(bin, runtimes)| (bin.as_path(), runtimes.as_path())),
@@ -649,6 +651,9 @@ struct RunSpec<'a> {
     /// The account's folder in the worker's run folder.
     dir: &'a Path,
     package: &'a Path,
+    /// VS Code keeps what it remembers of its window on the server
+    /// ([`keeps_state_on_the_server`]).
+    remote_storage: bool,
     runtimes: Option<(&'a Path, &'a Path)>,
     network: bool,
     limits: Limits,
@@ -657,6 +662,17 @@ struct RunSpec<'a> {
     /// [`CodeLauncher::server_mysql_dir`].
     server_mysql: Option<&'a Path>,
     image: &'a str,
+}
+
+/// Whether this code-server keeps VS Code's workbench state (open editors,
+/// layout, recent folders, trusted folders, what extensions keep in the
+/// window) in its user data folder in the person's home, rather than in each
+/// browser: `--enable-remote-storage`, which older versions refuse as an
+/// unknown option. Then every browser of the account shows the same VS Code.
+async fn keeps_state_on_the_server(package: &Path) -> bool {
+    tokio::fs::read_to_string(package.join("code-server/out/node/cli.js"))
+        .await
+        .is_ok_and(|cli| cli.contains("\"enable-remote-storage\""))
 }
 
 /// `true 2026-12-14T18:06:51.68648012Z`: it runs, since not long ago.
@@ -873,12 +889,13 @@ fn run_args(spec: RunSpec<'_>) -> Vec<OsString> {
             .join(program.program)
             .into(),
     );
-    run.extend(
-        program
-            .args(&home_target.display().to_string())
-            .into_iter()
-            .map(OsString::from),
-    );
+    let mut program_args = program.args(&home_target.display().to_string());
+    if spec.remote_storage {
+        // Before the folder, the last argument.
+        let at = program_args.len().saturating_sub(1);
+        program_args.insert(at, "--enable-remote-storage".to_string());
+    }
+    run.extend(program_args.into_iter().map(OsString::from));
     run
 }
 
@@ -1013,6 +1030,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn remote_storage_only_where_code_server_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!keeps_state_on_the_server(dir.path()).await, "no package");
+        let cli = dir.path().join("code-server/out/node");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::write(cli.join("cli.js"), r#""disable-update-check": {"#).unwrap();
+        assert!(!keeps_state_on_the_server(dir.path()).await, "older");
+        std::fs::write(
+            cli.join("cli.js"),
+            r#""enable-remote-storage": { type: "boolean" },"#,
+        )
+        .unwrap();
+        assert!(keeps_state_on_the_server(dir.path()).await);
+    }
+
     #[test]
     fn the_container_is_confined_and_runs_code_server_on_its_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -1037,7 +1070,7 @@ mod tests {
             memory_mb: Some(3072),
             cpus: Some(2),
         };
-        let build = |network, runtimes, limits| {
+        let build = |network, runtimes, limits, remote_storage| {
             run_args(RunSpec {
                 program: &CODE,
                 kvm_group: None,
@@ -1047,6 +1080,7 @@ mod tests {
                 home: &home,
                 dir: &made,
                 package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
+                remote_storage,
                 runtimes,
                 network,
                 limits,
@@ -1058,7 +1092,7 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
         };
-        let run = build(false, None, chosen);
+        let run = build(false, None, chosen, false);
         // Programs the person installed for themselves are on PATH, last.
         assert!(run.contains(
             &"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
@@ -1107,12 +1141,17 @@ mod tests {
             ]
         );
         // No limit chosen: none on memory or cores either.
-        let run = build(false, None, Limits::NONE);
+        let run = build(false, None, Limits::NONE, false);
         for flag in ["--memory", "--memory-swap", "--cpus", "--pids-limit"] {
             assert!(!run.iter().any(|a| a == flag), "{flag}: {run:?}");
         }
+        // A code-server that can keeps VS Code's state on the server, the
+        // same in every browser.
+        let run = build(false, None, chosen, true);
+        let end = &run[run.len() - 2..];
+        assert_eq!(end, ["--enable-remote-storage", "/home/alice"]);
         // Administrators' workspaces reach the network (extensions).
-        let run = build(true, None, chosen);
+        let run = build(true, None, chosen, false);
         let network = run.iter().position(|a| a == "--network").unwrap();
         assert_eq!(run[network + 1], "bridge");
         // App Center's runtimes come first on PATH (VS Code's terminals are
@@ -1124,6 +1163,7 @@ mod tests {
                 Path::new("/data/packages/runtimes"),
             )),
             chosen,
+            false,
         );
         assert!(run.contains(
             &"PATH=/home/alice/.cache/rast-sdk/bin:/data/packages/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/alice/.local/bin:/home/alice/Android/Sdk/platform-tools"
@@ -1336,6 +1376,7 @@ mod tests {
             home: &home,
             dir: &made,
             package: Path::new("/data/packages/runtimes/code-server/4.96.4"),
+            remote_storage: false,
             runtimes: None,
             network: false,
             limits: Limits {
@@ -1436,6 +1477,7 @@ mod tests {
             home: &home,
             dir: Path::new("/run/rast/android/7"),
             package: Path::new("/data/packages/runtimes/android-emulator/0.1.0"),
+            remote_storage: false,
             runtimes: None,
             network: true,
             limits: Limits {
@@ -1519,6 +1561,7 @@ mod tests {
             home: &home,
             dir: Path::new("/run/rast/phpmyadmin/7"),
             package: Path::new("/data/packages/runtimes/phpmyadmin/5.2.3.1"),
+            remote_storage: false,
             runtimes: None,
             network: true,
             limits: Limits::NONE,
