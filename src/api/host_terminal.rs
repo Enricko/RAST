@@ -137,7 +137,7 @@ async fn shell_paths(
             "at most {MAX_PATHS} paths at a time"
         )));
     }
-    let mut found = Vec::with_capacity(body.paths.len());
+    let mut found = Vec::new();
     for path in &body.paths {
         found.push(shell_path(&state, &user, mode, path).await);
     }
