@@ -23,6 +23,14 @@ this file by `scripts/changelog-section.sh`.
   picture on the clipboard stays the program's own key. `POST
   /api/terminal/paths` gives the Terminal those paths.
 
+### Fixed
+
+- **Copy and paste in full screen on a Mac.** Full screen locked every key
+  for the desktop, and a Mac's browser runs ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z from its
+  Edit menu, which a locked key never reaches. Full screen now locks the keys
+  of system and browser shortcuts (Alt+Tab, the Windows key, ⌘W, ⌘Q, Esc,
+  F5 …) and leaves those five to the browser.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
