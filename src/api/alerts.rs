@@ -39,7 +39,6 @@ async fn view_of(state: &AppState) -> Value {
         "active": state.alerts.active(),
         "delivery": {
             "email": state.alerts.last_email(),
-            "webhook": state.alerts.last_webhook(),
         },
         "mail": {
             "domain": domain,
@@ -113,22 +112,16 @@ async fn test(
         deliver::Audience::User(admin.0.id),
     )
     .await;
-    let ok =
-        report.email.as_ref().is_none_or(|o| o.ok) && report.webhook.as_ref().is_none_or(|o| o.ok);
+    let ok = report.email.as_ref().is_none_or(|o| o.ok);
     let log = AuditLog::new("alerts.test")
         .actor(&admin.0)
         .ip(ip.as_string())
-        .detail(format!(
-            "email {}, webhook {}",
-            outcome_word(report.email.as_ref()),
-            outcome_word(report.webhook.as_ref())
-        ));
+        .detail(format!("email {}", outcome_word(report.email.as_ref())));
     let log = if ok { log.success() } else { log.failure() };
     audit::record_with_events(&state.db, &state.events, log).await;
     alerts::changed(&state);
     Ok(Json(json!({
         "email": report.email,
-        "webhook": report.webhook,
     })))
 }
 

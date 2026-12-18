@@ -19,6 +19,7 @@
 
 import { displayFactor, onDisplayChange, stageSize } from "./display";
 import { h } from "./dom";
+import { followFrameFocus } from "./frame-focus";
 import { appIconSvg, iconSvg } from "./icons";
 import {
   edgeTarget,
@@ -161,6 +162,8 @@ export class WindowManager {
   private readonly hostObserver: ResizeObserver | null;
   private readonly resizeHandler: () => void;
   private resizeFrame: number | undefined;
+  /** Stops bringing forward the window whose frame takes the focus. */
+  private readonly stopFrameFocus: () => void;
   private cascade = 0;
   private snapPreview: HTMLElement | null = null;
   private snapTarget: SnapTarget | null = null;
@@ -188,6 +191,26 @@ export class WindowManager {
     window.addEventListener("resize", this.resizeHandler);
     this.hostObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.resizeHandler()) : null;
     this.hostObserver?.observe(host);
+    // A click inside a window's frame (VS Code, phpMyAdmin, a web page)
+    // brings that window forward too.
+    this.stopFrameFocus = followFrameFocus(
+      {
+        addEventListener: (type, listener) => window.addEventListener(type, listener),
+        removeEventListener: (type, listener) => window.removeEventListener(type, listener),
+        setInterval: (handler, ms) => window.setInterval(handler, ms),
+        clearInterval: (id) => window.clearInterval(id),
+        setTimeout: (handler, ms) => window.setTimeout(handler, ms),
+        activeElement: () => document.activeElement,
+      },
+      (active) => (active instanceof HTMLIFrameElement ? active : null),
+      (frame) => {
+        for (const record of this.records.values()) {
+          if (!record.el.contains(frame)) continue;
+          if (this.focusedId !== record.id) this.focus(record.id);
+          return;
+        }
+      },
+    );
   }
 
   get isMobile(): boolean {
@@ -360,6 +383,7 @@ export class WindowManager {
   }
 
   destroy(): void {
+    this.stopFrameFocus();
     for (const record of this.records.values()) {
       for (const cb of record.closeCallbacks) {
         try {
@@ -504,6 +528,7 @@ export class WindowManager {
   focus(id: string): void {
     const record = this.records.get(id);
     if (!record) return;
+    this.releaseFrameFocus(record);
     this.focusedId = id;
     this.zCounter += 1;
     record.el.style.zIndex = String(this.zCounter);
@@ -702,10 +727,25 @@ export class WindowManager {
     }
     const target = focusedId ? this.records.get(focusedId) : undefined;
     this.focusedId = target && !target.minimized ? target.id : null;
+    if (target && this.focusedId) this.releaseFrameFocus(target);
     for (const other of this.records.values()) {
       other.el.classList.toggle("is-focused", other.id === this.focusedId);
     }
     this.emitChange();
+  }
+
+  /**
+   * A window comes forward without a click in it (the taskbar's menu, a
+   * window opened for an app, the same account's other browser): a frame in
+   * another window (VS Code, a web page) gives the focus to the window that
+   * comes forward, as on a computer, so keys no longer go to a window behind and
+   * a click back in that frame is a change of focus again, which brings its
+   * window forward (see frame-focus.ts).
+   */
+  private releaseFrameFocus(record: WindowRecord): void {
+    const active = document.activeElement;
+    // An iframe's blur() leaves the focus where it is: the window takes it.
+    if (active instanceof HTMLIFrameElement && !record.el.contains(active)) record.el.focus({ preventScroll: true });
   }
 
   /** A window is being dragged or resized. */

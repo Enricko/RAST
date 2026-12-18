@@ -453,6 +453,7 @@ impl PackageManager {
     pub async fn start(self: &Arc<Self>) {
         self.recover_displaced().await;
         self.separate_imported_shims().await;
+        self.refresh_mirror_launchers().await;
         let me = self.clone();
         tokio::spawn(async move { me.refresh_system().await });
         self.watch_host();
@@ -608,6 +609,44 @@ impl PackageManager {
                 }
             }
         });
+    }
+
+    /// Write again the launchers of installed SDKs that run from per-user
+    /// mirrors (Flutter) when this RAST makes them differently, so versions
+    /// installed before get what the launcher does now.
+    async fn refresh_mirror_launchers(&self) {
+        let Ok(versions) = store::versions(&self.db, None).await else {
+            return;
+        };
+        for row in versions {
+            let Some(mirror) = row.manifest.runtime.mirror.clone() else {
+                continue;
+            };
+            let root = self.layout.version_dir(&row.package_id, &row.version);
+            if !root.is_dir() {
+                continue;
+            }
+            let executables = row.manifest.runtime.executables.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                install::refresh_mirror_launchers(&root, &executables, &mirror)
+            })
+            .await;
+            match written {
+                Ok(Ok(true)) => tracing::info!(
+                    package = %row.package_id,
+                    version = %row.version,
+                    "wrote this RAST's launchers for the SDK's per-user mirrors"
+                ),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    package = %row.package_id,
+                    version = %row.version,
+                    %error,
+                    "cannot write the launchers for the SDK's per-user mirrors"
+                ),
+                Err(error) => tracing::warn!(%error, "launcher refresh task failed"),
+            }
+        }
     }
 
     /// Settle replacements interrupted by a stop: keep whichever tree the

@@ -149,13 +149,13 @@ impl Drop for Busy {
 }
 
 impl StudioManager {
-    pub fn new(worker_socket: &Path) -> Arc<Self> {
+    pub fn new(worker_socket: &Path, probe_answer: String) -> Arc<Self> {
         Arc::new(Self {
             client: Client::new(worker_socket),
             running: Mutex::default(),
             busy: Mutex::default(),
             handovers: Mutex::default(),
-            probe_answer: uuid::Uuid::new_v4().simple().to_string(),
+            probe_answer,
             domains_listen: AtomicBool::new(false),
             tunnel: super::tunnel::Watch::default(),
             zones: super::domains::Zones::default(),

@@ -534,6 +534,13 @@ pub struct AppServer {
     /// the field, as for `webApps`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub engine: bool,
+    /// The program keeps running while RAST is stopped or restarting: its
+    /// unit is not bound to `rast.service` (an uptime watch that says when
+    /// RAST itself is down). RAST still starts it, and starts it again,
+    /// with a new token, when RAST starts. A RAST without it refuses the
+    /// field, so a package that declares it sets `minRastVersion`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outlives_rast: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

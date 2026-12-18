@@ -9108,7 +9108,7 @@ async fn a_web_app_answers_at_its_own_domain() {
         }
     };
     let visit = |host: &'static str, path: &'static str| {
-        let router = rast::studio::domains::router(server.state.clone());
+        let router = rast::studio::domains::router((&server.state).into());
         async move {
             let request = axum::http::Request::get(path)
                 .header("host", host)
@@ -9441,7 +9441,7 @@ async fn a_web_app_waits_for_promote_at_its_staging_address() {
         }
     };
     let visit = |host: String, path: String| {
-        let router = rast::studio::domains::router(server.state.clone());
+        let router = rast::studio::domains::router((&server.state).into());
         async move {
             let request = axum::http::Request::get(path)
                 .header("host", host)
@@ -9936,6 +9936,43 @@ async fn lease_for(server: &TestServer, app: &HostApp, user: i64) -> (StatusCode
 }
 
 #[tokio::test]
+async fn host_api_18_tells_apps_about_rasts_own_alerts() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let (agent, _mail) = two_hardware_apps(&server).await;
+
+    let (status, body) = host_call(&server, &agent, "GET", "/v1/alerts", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["epoch"].as_i64().unwrap() > 0, "{body}");
+    assert_eq!(body["seq"], 0);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["active"], json!([]));
+    assert_eq!(body["events"], json!([]));
+
+    server.state.alerts.record(
+        &[rast::alerts::Event {
+            key: "disk:/".into(),
+            kind: rast::alerts::Kind::Firing,
+            severity: "error",
+            title: "Disk / is 96% full".into(),
+            body: "4.0 GB free of 100 GB.".into(),
+            app: "monitor",
+        }],
+        1_000,
+    );
+    let (status, body) = host_call(&server, &agent, "GET", "/v1/alerts?after=0", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seq"], 1);
+    assert_eq!(body["events"][0]["kind"], "firing");
+    assert_eq!(body["events"][0]["title"], "Disk / is 96% full");
+    assert_eq!(body["events"][0]["at"], 1_000);
+    let (_, body) = host_call(&server, &agent, "GET", "/v1/alerts?after=1", None).await;
+    assert_eq!(body["events"], json!([]));
+}
+
+#[tokio::test]
 async fn host_api_12_lists_granted_devices_only() {
     let server = TestServer::start().await;
     server
@@ -9946,7 +9983,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 17);
+    assert_eq!(info["hostApi"], 18);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11854,7 +11891,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 17);
+    assert_eq!(info["hostApi"], 18);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -12734,52 +12771,10 @@ async fn host_api_13_reads_byte_ranges_and_keeps_whole_files() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// A web server that answers one request with 200 and hands back what it got.
-async fn fake_webhook() -> (u16, tokio::task::JoinHandle<(String, Value)>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut raw = Vec::new();
-        let mut buf = [0_u8; 4096];
-        loop {
-            let n = socket.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&raw);
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if raw.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&raw).to_string();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap();
-        (head.to_string(), serde_json::from_str(body).unwrap())
-    });
-    (port, task)
-}
-
 /// Control Panel → Alerts: administrators only, checked settings, and a
-/// test that really goes out by email (through Mail's SMTP service) and to
-/// a webhook.
+/// test that really goes out by email (through Mail's SMTP service).
 #[tokio::test]
-async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
+async fn alerts_are_set_by_administrators_and_reach_email() {
     let server = TestServer::start().await;
     let admin = mail_setup(&server).await;
     let dana = server.login("dana", USER_PASSWORD).await;
@@ -12837,7 +12832,8 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Email to an outside address and a webhook.
+    // Email to an outside address. A webhook from an older Control Panel
+    // window is left out: chats and webhooks are RAST Pro's Channels.
     let (smtp_port, smtp) = fake_smtp().await;
     let (status, _, body) = server
         .request(
@@ -12848,12 +12844,10 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (hook_port, hook) = fake_webhook().await;
     let mut settings = view["settings"].clone();
     settings["disk"]["percent"] = json!(85);
     settings["email"] = json!({"enabled": true, "to": ["Ops <ops@example.test>"]});
-    settings["webhook"] =
-        json!({"enabled": true, "url": format!("http://127.0.0.1:{hook_port}/hooks/secret-token")});
+    settings["webhook"] = json!({"enabled": true, "url": "http://127.0.0.1:9/hooks/secret-token"});
     let (status, _, saved) = server
         .request(
             "PUT",
@@ -12864,6 +12858,7 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
         .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["settings"]["disk"]["percent"], 85);
+    assert_eq!(saved["settings"].get("webhook"), None, "{saved}");
     assert_eq!(saved["mail"]["sending"], true);
     let (_, _, reread) = server
         .request("GET", "/api/alerts", None, admin.headers())
@@ -12880,7 +12875,7 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
         .await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["email"]["ok"], true, "{report}");
-    assert_eq!(report["webhook"]["ok"], true, "{report}");
+    assert_eq!(report.get("webhook"), None, "{report}");
     // Another test right away waits (each may email ten addresses), and
     // only administrators may test at all.
     let (status, _, _) = server
@@ -12901,26 +12896,6 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (head, payload) = tokio::time::timeout(std::time::Duration::from_secs(20), hook)
-        .await
-        .expect("the webhook was called")
-        .unwrap();
-    assert!(
-        head.starts_with("POST /hooks/secret-token HTTP/1.1"),
-        "{head}"
-    );
-    assert!(
-        head.to_ascii_lowercase()
-            .contains("content-type: application/json"),
-        "{head}"
-    );
-    assert_eq!(payload["state"], "test");
-    assert_eq!(payload["title"], "Test alert from RAST");
-    assert!(payload["text"]
-        .as_str()
-        .unwrap()
-        .contains("Test alert from RAST"));
 
     let (commands, data) = tokio::time::timeout(std::time::Duration::from_secs(20), smtp)
         .await
@@ -12963,13 +12938,13 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
     );
     assert!(notes(dana.user_id).await.is_empty());
 
-    // The last results show in Control Panel, and the log keeps no address
+    // The last result shows in Control Panel, and the log keeps no address
     // or webhook URL.
     let (_, _, view) = server
         .request("GET", "/api/alerts", None, admin.headers())
         .await;
     assert_eq!(view["delivery"]["email"]["ok"], true);
-    assert_eq!(view["delivery"]["webhook"]["ok"], true);
+    assert_eq!(view["delivery"].get("webhook"), None);
     let details: Vec<String> =
         sqlx::query_scalar("SELECT detail FROM audit_logs WHERE action LIKE 'alerts.%'")
             .fetch_all(&server.state.db)
@@ -12991,8 +12966,8 @@ async fn alerts_are_set_by_administrators_and_reach_email_and_webhooks() {
     );
 }
 
-/// A real alert reaches every administrator in the app; with email off and
-/// no webhook nothing else is tried.
+/// A real alert reaches every administrator in the app; with email off
+/// nothing else is tried.
 #[tokio::test]
 async fn real_alerts_notify_every_administrator() {
     use rast::alerts::{deliver, Event, Kind, Settings};
@@ -13019,7 +12994,7 @@ async fn real_alerts_notify_every_administrator() {
         deliver::Audience::Admins,
     )
     .await;
-    assert!(report.email.is_none() && report.webhook.is_none());
+    assert!(report.email.is_none());
     for (name, expected) in [("admin", 1), ("second", 1), ("dana", 0)] {
         let id = server.user_id(name).await;
         let rows: Vec<(String, String, String)> =
@@ -13075,7 +13050,6 @@ async fn alert_emails_explain_what_mail_still_needs() {
             .contains("Control Panel → Mail"),
         "{report}"
     );
-    assert_eq!(report["webhook"], Value::Null);
 }
 
 #[tokio::test]
@@ -13277,7 +13251,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 17);
+    assert_eq!(info["hostApi"], 18);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();

@@ -329,7 +329,8 @@ async fn preview_root_slash(
         Err(e) => return e.into_response(),
     };
     let base = format!("/api/studio/projects/{id}/preview/");
-    serve::serve_project_request(&state, &project, "", request, &serve::Site::Path(base)).await
+    let front = serve::Front::from(&state);
+    serve::serve_project_request(&front, &project, "", request, &serve::Site::Path(base)).await
 }
 
 async fn preview_sub(
@@ -343,7 +344,8 @@ async fn preview_sub(
         Err(e) => return e.into_response(),
     };
     let base = format!("/api/studio/projects/{id}/preview/");
-    serve::serve_project_request(&state, &project, &path, request, &serve::Site::Path(base)).await
+    let front = serve::Front::from(&state);
+    serve::serve_project_request(&front, &project, &path, request, &serve::Site::Path(base)).await
 }
 
 async fn staging_root(Path(id): Path<String>) -> Redirect {
@@ -381,7 +383,8 @@ async fn staging(
         Err(e) => return e.into_response(),
     };
     let base = format!("/api/studio/projects/{id}/staging/");
-    serve::serve_staged_request(state, &project, path, request, &serve::Site::Path(base)).await
+    let front = serve::Front::from(state);
+    serve::serve_staged_request(&front, &project, path, request, &serve::Site::Path(base)).await
 }
 
 // ---------------------------------------------------------------- Public /app/<slug> routes
@@ -468,7 +471,8 @@ async fn handle_deployed(
     }
 
     let base = format!("/app/{slug}/");
-    serve::serve_project_request(state, &project, subpath, request, &serve::Site::Path(base)).await
+    let front = serve::Front::from(state);
+    serve::serve_project_request(&front, &project, subpath, request, &serve::Site::Path(base)).await
 }
 
 async fn current_session_user(

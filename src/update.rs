@@ -34,6 +34,7 @@ const DOWNLOAD_BASE: &str = "https://github.com/Enricko/rast/releases/download";
 const SERVICE: &str = "rast.service";
 /// The Docker helper runs the same binary; it must be restarted with it.
 const WORKER_SERVICE: &str = "rast-worker.service";
+const DOMAINS_SERVICE: &str = "rast-domains.service";
 pub const BIN_PATH: &str = "/usr/local/bin/rast";
 
 pub async fn run(
@@ -156,6 +157,7 @@ pub async fn run(
     if !restarted {
         rollback(&rollback_path)?;
         restart_worker().await;
+        restart_domains().await;
         return Err("service failed to restart after update; previous binary restored".into());
     }
     restart_worker().await;
@@ -167,8 +169,11 @@ pub async fn run(
         rollback(&rollback_path)?;
         let _ = run_cmd("systemctl", &["restart", SERVICE]).await;
         restart_worker().await;
+        restart_domains().await;
         return Err("health check failed after update; rolled back".into());
     }
+    // After the server: it has migrated the database the domains read.
+    restart_domains().await;
 
     // App Center on the login-shell PATH (needs root, which only this
     // command has). Run by the new binary: it knows the current script.
@@ -356,6 +361,17 @@ fn download_file(url: &str, target: &Path) -> Result<String, Box<dyn std::error:
 /// Restart the Docker helper if it is running, so it uses the binary now in
 /// place (a helper left on the old binary refuses actions added since). Not
 /// fatal: the server is already up, and `rast doctor` reports a stale helper.
+/// The web apps' domains run the new binary too (installed by the
+/// installer; nothing to do where it is not).
+async fn restart_domains() {
+    match run_cmd("systemctl", &["try-restart", DOMAINS_SERVICE]).await {
+        Ok(true) => println!("restarted {DOMAINS_SERVICE} (if it was running)"),
+        _ => println!(
+            "note: could not restart {DOMAINS_SERVICE}; run `systemctl restart {DOMAINS_SERVICE}`"
+        ),
+    }
+}
+
 async fn restart_worker() {
     match run_cmd("systemctl", &["try-restart", WORKER_SERVICE]).await {
         Ok(true) => println!("restarted {WORKER_SERVICE} (if it was running)"),

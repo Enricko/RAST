@@ -11,6 +11,19 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **VS Code looks the same in every browser of an account.** Open editors,
+  the layout, recent and trusted folders and what extensions keep in the
+  window are kept with the account's VS Code settings in its home folder,
+  not in each browser (code-server's remote storage, used when the
+  installed code-server offers it). Each VS Code starts this way after its
+  next restart; what a browser kept before stays in that browser.
+
+- **Host API 18: RAST's own alerts for app packages.** `GET /v1/alerts`
+  gives a package's server the alerts Control Panel → Alerts has on now and
+  the ones that started or ended since the last time it asked, so a package
+  can pass them on (RAST Pro sends them to Discord, Telegram, WhatsApp and
+  other chats). See docs/APP-PACKAGES.md.
+
 - **Global Desktop Command Palette & custom keybindings.** Press
   `Ctrl+Shift+P`, `Alt+K`, `Ctrl+K` on the desktop, or click the taskbar search
   button to fuzzy-search open windows, launch apps, snap/arrange windows, toggle
@@ -84,6 +97,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Control Panel → Alerts → Rules: no Webhook part.** Alerts go to every
+  administrator's notifications and, when turned on, by email. Discord,
+  Telegram, WhatsApp, Slack, Teams, Google Chat and webhooks are the
+  Channels tab, with RAST Pro, so one alert reaches a chat once. A webhook
+  saved by an earlier version stays unused.
 - **Deploying an app each time its folder changes moves to RAST Pro.** In
   RAST a web app is deployed when someone presses **Deploy**; its settings
   page says RAST Pro can also deploy it when the folder changes. An app that
@@ -104,6 +122,38 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **VS Code's Dart extension uses the account's own Flutter.** It still
+  found the shared, read-only Flutter folder and put it first in every
+  terminal, so `flutter run` stopped on "Read-only file system": VS Code
+  takes its extensions' PATH from a login shell, whose profile put App
+  Center's commands before the account's Flutter. VS Code's container now
+  keeps its own order there too (from VS Code's next start).
+
+- **`flutter run` from VS Code connects to the app on the Android
+  Emulator's phone.** It installed and started the app, then kept saying
+  "Connection refused" for the app's VM service, so hot reload and
+  debugging stayed off: the phone's adb runs in the Android Emulator's
+  container, where `adb forward` opened its ports. VS Code now listens on
+  each port adb forwards too and takes it to the phone through adb's socket
+  file in the home folder (a small relay on code-server's own Node, from
+  VS Code's next start).
+
+- **A click inside VS Code brings its window forward.** Windows that show a
+  page in a frame (VS Code, phpMyAdmin, DB Studio, the Android Emulator,
+  app web pages, mail messages, file previews) stayed behind another window
+  when clicked inside, also when the click went from one such window
+  straight into another. The desktop now follows which frame has the focus,
+  and a window that comes forward without a click in it (from the same
+  account's other browser, the taskbar's menu) takes the focus from a frame
+  in another window, so keys go to the window in front and a click back in
+  the frame brings its window forward again.
+- **Flutter in VS Code runs without a line in `~/.bashrc`.** The Dart and
+  Flutter extensions followed the `flutter` command to App Center's shared,
+  read-only folder and put its `bin` first in every terminal, so `flutter
+  run` stopped at "Read-only file system". VS Code now prepares each
+  person's own copy of the SDK as it starts and finds Flutter there first,
+  in its terminals and in the extensions. Flutter installed before this
+  version gets the new launcher when RAST starts.
 - **A web app's build log keeps its beginning.** A build started the log over,
   so it no longer said which repository and commit the files came from. The
   build's output now follows it, under a line of its own.

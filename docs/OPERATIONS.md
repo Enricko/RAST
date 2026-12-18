@@ -20,6 +20,7 @@ sudo systemctl status rast.service          # state, recent log lines
 sudo systemctl start|stop|restart rast.service
 sudo journalctl -u rast.service -f          # follow logs (stderr/journald)
 sudo journalctl -u rast-worker.service -n 100 --no-pager
+sudo journalctl -u rast-domains.service -n 100 --no-pager  # web apps' domains
 
 sudo rast status                            # version, paths, service, /healthz
 sudo rast status --json                     # machine-readable
@@ -398,6 +399,11 @@ What `rast update` does:
    helper runs a different version.
 7. Polls `/healthz`; if the service does not become healthy, restores the
    previous binary and restarts again.
+8. Once healthy, restarts `rast-domains.service` if it runs (`systemctl
+   try-restart`): it serves the deployed web apps' domains on `apps_bind`'s
+   port next to `rast.service`, so the apps stay open while RAST restarts,
+   updates or is stopped. Installs from before it keep serving the domains
+   from `rast.service` alone; the installer adds the unit.
 8. Reports the resulting database schema version. Database migrations are
    **forward-only**; the tool does not automatically roll the database back.
 

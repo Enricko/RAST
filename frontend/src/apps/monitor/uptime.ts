@@ -30,7 +30,6 @@ interface AlertsView {
     disk: { enabled: boolean; percent: number; minutes: number };
     containers: { enabled: boolean; minutes: number };
     email: { enabled: boolean; to: string[] };
-    webhook: { enabled: boolean; url: string };
   };
   active: ActiveAlert[];
 }
@@ -59,7 +58,9 @@ interface UptimeMonitor {
 interface UptimeChannel {
   id: string;
   name: string;
-  kind: "rast" | "telegram" | "discord" | "slack" | "webhook";
+  kind: string;
+  /** "Discord", "WhatsApp"… (RAST Pro 0.8 and later). */
+  kindLabel?: string;
   enabled: boolean;
   target: string;
   chatId: string;
@@ -181,7 +182,6 @@ export class UptimeMonitorView {
   private busy = false;
   private disposed = false;
   private showServerSettings = false;
-  private showAddChannel = false;
   private readonly timer: number;
 
   constructor(ctx: AppContext, initialSnapshot: MonitorSnapshot | null, fallbackComponents: ComponentHealth[]) {
@@ -392,7 +392,7 @@ export class UptimeMonitorView {
             h(
               "div",
               { class: "mon-upt-tile-val" },
-              this.alerts?.settings.email.enabled || this.alerts?.settings.webhook.enabled ? "Connected" : "In-app",
+              this.alerts?.settings.email.enabled ? "Connected" : "In-app",
             ),
             h("div", { class: "mon-upt-tile-sub" }, "RAST Notification Center"),
           ),
@@ -689,15 +689,10 @@ export class UptimeMonitorView {
   }
 
   private renderChannelsCard(up: UptimeOverview): HTMLElement {
-    const addToggle = h(
-      "button",
-      { class: "btn btn-subtle btn-sm", type: "button" },
-      this.showAddChannel ? "Cancel" : "+ Add channel",
-    );
-    addToggle.addEventListener("click", () => {
-      this.showAddChannel = !this.showAddChannel;
-      this.render();
-    });
+    // Channels are added and changed in Control Panel → Alerts → Channels,
+    // where every platform has its own fields and help.
+    const addToggle = h("button", { class: "btn btn-subtle btn-sm", type: "button" }, "Manage in Control Panel");
+    addToggle.addEventListener("click", () => this.ctx.openApp("controlpanel", { tab: "alerts", section: "channels" }));
 
     const list = up.channels.length
       ? h(
@@ -733,7 +728,7 @@ export class UptimeMonitorView {
                 ? `Telegram · Chat ${ch.chatId}`
                 : ch.kind === "rast"
                   ? "RAST Notification Center (admins)"
-                  : `${CHANNEL_LABELS[ch.kind] || ch.kind} · ${ch.target}`;
+                  : `${ch.kindLabel || CHANNEL_LABELS[ch.kind] || ch.kind} · ${ch.target}`;
             return h(
               "div",
               { class: "mon-upt-row" },
@@ -749,67 +744,11 @@ export class UptimeMonitorView {
         )
       : h("div", { class: "mon-empty small muted" }, "No alert channels configured.");
 
-    let addForm: HTMLElement | null = null;
-    if (this.showAddChannel) {
-      const kindIn = h(
-        "select",
-        { class: "input" },
-        h("option", { value: "telegram" }, "Telegram Bot"),
-        h("option", { value: "discord" }, "Discord Webhook"),
-        h("option", { value: "slack" }, "Slack Webhook"),
-        h("option", { value: "webhook" }, "Generic Webhook"),
-        h("option", { value: "rast" }, "RAST Notification Center"),
-      );
-      const nameIn = h("input", { class: "input", type: "text", placeholder: "e.g. Ops Telegram" });
-      const targetIn = h("input", { class: "input", type: "text", placeholder: "https://discord.com/api/webhooks/..." });
-      const secretIn = h("input", { class: "input", type: "password", placeholder: "Bot token / secret" });
-      const chatIn = h("input", { class: "input", type: "text", placeholder: "Telegram Chat ID" });
-      const targetWrap = field("Webhook URL", targetIn, true);
-      const secretWrap = field("Bot Token / Secret", secretIn);
-      const chatWrap = field("Telegram Chat ID", chatIn);
-      const sync = () => {
-        const k = kindIn.value;
-        targetWrap.hidden = k === "telegram" || k === "rast";
-        secretWrap.hidden = k === "discord" || k === "slack" || k === "rast";
-        chatWrap.hidden = k !== "telegram";
-      };
-      kindIn.addEventListener("change", sync);
-      sync();
-      const submitBtn = h("button", { class: "btn btn-primary btn-sm", type: "submit" }, "Save channel");
-      const form = h(
-        "form",
-        { class: "mon-upt-form" },
-        field("Type", kindIn),
-        field("Name", nameIn),
-        targetWrap,
-        secretWrap,
-        chatWrap,
-        h("div", { class: "mon-upt-field is-full" }, h("div", { class: "mon-upt-actions" }, submitBtn)),
-      );
-      form.addEventListener("submit", (e) => {
-        e.preventDefault();
-        void this.runAction(submitBtn, async () => {
-          this.uptime = await this.ctx.api.post<UptimeOverview>(`${PRO_UPTIME_API}/channels`, {
-            name: nameIn.value,
-            kind: kindIn.value,
-            enabled: true,
-            target: targetIn.value,
-            secret: secretIn.value,
-            chatId: chatIn.value,
-          });
-          this.showAddChannel = false;
-          this.ctx.toast.success(`Alert channel "${nameIn.value.trim()}" added.`);
-          this.render();
-        });
-      });
-      addForm = form;
-    }
-
     return h(
       "section",
       { class: "mon-card" },
       h("div", { class: "mon-card-head" }, h("h3", {}, `Alert Channels (${up.channels.length})`), addToggle),
-      h("div", { class: "mon-card-body mon-upt-card-stack" }, list, addForm),
+      h("div", { class: "mon-card-body mon-upt-card-stack" }, list),
     );
   }
 

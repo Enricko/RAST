@@ -670,6 +670,15 @@ pub enum AppAction {
         /// → Apps); absent means no limit.
         #[serde(default, skip_serializing_if = "crate::resources::Limits::is_none")]
         limits: crate::resources::Limits,
+        /// The manifest's `app.server.outlivesRast`: the unit is not bound
+        /// to RAST's, so it runs on while RAST is stopped. Absent means no
+        /// (an older helper refuses the field, and RAST asks again without).
+        #[serde(
+            default,
+            rename = "outlivesRast",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        outlives_rast: bool,
     },
     /// Stop the app's unit and remove its secret files: `{was}`.
     Stop { app: AppId },

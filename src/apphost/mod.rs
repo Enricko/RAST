@@ -138,6 +138,8 @@ pub struct App {
     trust: Mutex<Trust>,
     /// `open-socket` was asked for the current socket.
     socket_opened: AtomicBool,
+    /// RAST is stopping: an app that outlives RAST is left running.
+    rast_stopping: AtomicBool,
     /// The WebSockets open through the pass-through (see [`ws`]).
     sockets: ws::Sockets,
 }
@@ -193,6 +195,7 @@ impl App {
             helper,
             trust: Mutex::new(Trust::default()),
             socket_opened: AtomicBool::new(false),
+            rast_stopping: AtomicBool::new(false),
             sockets: ws::Sockets::default(),
         }
     }
@@ -467,6 +470,7 @@ impl AppHost {
             std::mem::take(&mut *map).into_values().collect()
         };
         for app in &apps {
+            app.rast_stopping.store(true, Ordering::SeqCst);
             let _ = app.stop.send(true);
         }
         for app in &apps {
@@ -749,6 +753,7 @@ fn start_action(
         env: client_env(std::env::vars()),
         sessions: server.sessions.is_some(),
         limits,
+        outlives_rast: server.outlives_rast,
     })
 }
 
@@ -790,11 +795,25 @@ async fn begin(
     }
     let limits = crate::resources::shared(&state.db).await;
     let action = start_action(app, server, limits)?;
-    let started = app
-        .helper
-        .app(action)
-        .await
-        .map_err(|e| format!("cannot start the app's unit: {e}"))?;
+    let started = match app.helper.app(action.clone()).await {
+        // A helper older than `outlivesRast` cannot read the request: start
+        // the app the way it knows (bound to RAST) until it is restarted.
+        Err(crate::terminal::TerminalError::Refused { code, .. })
+            if server.outlives_rast && code == "invalid" =>
+        {
+            tracing::warn!(
+                app = %app.app_id,
+                "the root helper is older than this RAST: the app stops with RAST until rast-terminal.service restarts"
+            );
+            let mut bound = action;
+            if let AppAction::Start { outlives_rast, .. } = &mut bound {
+                *outlives_rast = false;
+            }
+            app.helper.app(bound).await
+        }
+        other => other,
+    }
+    .map_err(|e| format!("cannot start the app's unit: {e}"))?;
     Ok(started["pid"]
         .as_u64()
         .filter(|pid| *pid > 0)
@@ -900,7 +919,13 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
             }
         }
     }
-    if asked {
+    // An app that outlives RAST runs on while RAST stops; RAST's next
+    // start starts it again (with a new token).
+    let leave = server.outlives_rast && app.rast_stopping.load(Ordering::SeqCst);
+    if leave {
+        tracing::info!(app = %app.app_id, "the app runs on while RAST stops");
+    }
+    if asked && !leave {
         if let Ok(id) = crate::terminal::AppId::new(app.app_id.clone()) {
             if let Err(error) = app.helper.app(AppAction::Stop { app: id }).await {
                 tracing::warn!(app = %app.app_id, %error, "cannot stop the app's unit");

@@ -1,7 +1,9 @@
-// Control Panel → Alerts (administrators): what is firing now, the rules
-// (disk full, CPU or memory high for a while, a container stopped), and where
-// alerts go besides the bell: email through RAST's Mail and a webhook.
-// Ends with Reset / Apply; follows `alerts.changed` live.
+// Control Panel → Alerts (administrators). The Rules tab: what is firing
+// now, the rules (disk full, CPU or memory high for a while, a container
+// stopped), and where alerts go besides the bell: email through RAST's Mail.
+// Ends with Reset / Apply; follows `alerts.changed` live. The other tabs come
+// with RAST Pro (see alerts-pro.ts): chat channels and webhooks, a live status
+// card, uptime and history.
 
 import { apiErrorMessage } from "../../core/api";
 import { badge, banner } from "../../core/components";
@@ -10,7 +12,16 @@ import { formatDateTime, relativeTime } from "../../core/format";
 import { getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
 import { lines } from "./alert-lists";
-import { applyBar, checkOption, emptyList, hint, numberField, panelSection, toolButton, toolbar } from "./panel";
+import { renderAlertsPro, type ProTab } from "./alerts-pro";
+import { applyBar, checkOption, emptyList, hint, numberField, panelSection, tabStrip, toolButton, toolbar } from "./panel";
+
+const ALERT_TABS: Array<{ id: "rules" | ProTab; label: string }> = [
+  { id: "rules", label: "Rules" },
+  { id: "channels", label: "Channels" },
+  { id: "live", label: "Live status" },
+  { id: "uptime", label: "Uptime" },
+  { id: "history", label: "History" },
+];
 
 interface Threshold {
   enabled: boolean;
@@ -27,7 +38,6 @@ export interface AlertSettings {
   cooldownMinutes: number;
   notifyResolved: boolean;
   email: { enabled: boolean; to: string[] };
-  webhook: { enabled: boolean; url: string };
 }
 
 interface Outcome {
@@ -47,7 +57,7 @@ interface ActiveAlert {
 interface AlertsView {
   settings: AlertSettings;
   active: ActiveAlert[];
-  delivery: { email: Outcome | null; webhook: Outcome | null };
+  delivery: { email: Outcome | null };
   mail: { domain: string | null; sending: boolean; from: string | null };
   docker: boolean;
   tickSecs: number;
@@ -80,9 +90,43 @@ function thresholdRule(label: string, hintText: string, rule: Threshold, minMinu
 
 export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
-  let view = await ctx.api.get<AlertsView>("/api/alerts");
   host.replaceChildren();
   actions.replaceChildren();
+  let current = ALERT_TABS.some((t) => t.id === tab.section) ? (tab.section as "rules" | ProTab) : "rules";
+  const content = h("div", { class: "syn-body" });
+  let stop: () => void = () => {};
+  let shown = 0;
+  const show = async (): Promise<void> => {
+    stop();
+    stop = () => {};
+    const turn = ++shown;
+    content.replaceChildren();
+    if (current === "rules") {
+      const next = await renderRules(tab, content);
+      if (turn === shown) stop = next;
+      else next();
+    } else {
+      stop = renderAlertsPro(tab, current, content);
+    }
+  };
+  const strip = tabStrip(ALERT_TABS, current, (id) => {
+    current = id as "rules" | ProTab;
+    strip.set(id);
+    ctx.saveState({ tab: "alerts", section: id });
+    void show();
+  });
+  host.append(h("div", { class: "syn-page" }, strip.el, content));
+  await show();
+  return () => {
+    shown += 1;
+    stop();
+  };
+}
+
+/** The Rules tab, free with RAST. */
+async function renderRules(tab: TabRenderContext, content: HTMLElement): Promise<() => void> {
+  const { ctx } = tab;
+  let view = await ctx.api.get<AlertsView>("/api/alerts");
   const realtime = getRealtime(ctx.events);
 
   // ---- Now ----------------------------------------------------------------
@@ -125,7 +169,7 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
   // ---- Rules --------------------------------------------------------------
   const master = checkOption({
     label: "Turn on alerts",
-    hint: "Every administrator gets a notification here. Email and a webhook below are optional.",
+    hint: "Every administrator gets a notification here. Email below is optional.",
   });
   const disk = thresholdRule("A disk fills up", "Each disk on its own. Read-only disks are left out.", view.settings.disk, 0, "Wait");
   const cpu = thresholdRule("CPU stays high", "The average over each check, so a short spike does not count.", view.settings.cpu, 1, "For at least");
@@ -148,12 +192,6 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
   const mailNote = h("div", {});
   const emailResult = h("div", {});
 
-  // ---- Webhook ------------------------------------------------------------
-  const webhook = checkOption({ label: "Post alerts to a webhook" });
-  const webhookUrl = h("input", { class: "input", type: "url", spellcheck: false, autocomplete: "off", placeholder: "https://hooks.slack.com/services/…" }) as HTMLInputElement;
-  const webhookField = h("label", { class: "syn-field" }, h("span", { class: "syn-field-label" }, "Address"), h("span", { class: "syn-field-control" }, webhookUrl));
-  const webhookResult = h("div", {});
-
   const read = (): AlertSettings => ({
     enabled: master.input.checked,
     cpu: cpu.read(),
@@ -163,7 +201,6 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     cooldownMinutes: cooldown.value(),
     notifyResolved: resolved.input.checked,
     email: { enabled: email.input.checked, to: lines(recipients.value) },
-    webhook: { enabled: webhook.input.checked, url: webhookUrl.value.trim() },
   });
 
   const testButton = toolButton("Send a test alert", () => void sendTest(), { icon: "bell" });
@@ -179,8 +216,6 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     resolved.input.disabled = !on;
     email.input.disabled = !on;
     recipients.disabled = !on || !email.input.checked;
-    webhook.input.disabled = !on;
-    webhookUrl.disabled = !on || !webhook.input.checked;
     // A test with alerts off would not match what happens for real.
     testButton.disabled = !on || testing;
     testButton.title = on ? "" : "Turn on alerts to send a test.";
@@ -219,7 +254,6 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
       );
     }
     emptyOr(emailResult, outcomeLine(view.delivery.email));
-    emptyOr(webhookResult, outcomeLine(view.delivery.webhook));
   };
 
   let baseline = "";
@@ -237,8 +271,6 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     resolved.input.checked = s.notifyResolved;
     email.input.checked = s.email.enabled;
     recipients.value = s.email.to.join("\n");
-    webhook.input.checked = s.webhook.enabled;
-    webhookUrl.value = s.webhook.url;
     sync();
     baseline = JSON.stringify(read());
     bar.setDirty(false);
@@ -262,16 +294,13 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     testing = true;
     sync();
     try {
-      const report = await ctx.api.post<{ email: Outcome | null; webhook: Outcome | null }>("/api/alerts/test", read());
-      const failed = [report.email, report.webhook].filter((o): o is Outcome => Boolean(o && !o.ok));
-      if (failed.length) {
-        ctx.toast.error(failed.map((o) => o.detail).join(" · "));
-      } else if (report.email || report.webhook) {
-        ctx.toast.success(
-          `Test alert sent${report.email ? " by email" : ""}${report.email && report.webhook ? " and" : ""}${report.webhook ? " to the webhook" : ""}. Check that it arrived.`,
-        );
+      const report = await ctx.api.post<{ email: Outcome | null }>("/api/alerts/test", read());
+      if (report.email && !report.email.ok) {
+        ctx.toast.error(report.email.detail);
+      } else if (report.email) {
+        ctx.toast.success("Test alert sent by email. Check that it arrived.");
       } else {
-        ctx.toast.success("Test alert sent to your notifications. Turn on email or a webhook to test those too.");
+        ctx.toast.success("Test alert sent to your notifications. Turn on email to test it too.");
       }
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
@@ -306,38 +335,24 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     resolved.el,
   ]);
   const emailSection = panelSection("Email", [email.el, h("div", { class: "syn-indent" }, recipientsField, mailNote), emailResult]);
-  const webhookSection = panelSection("Webhook", [
-    webhook.el,
-    h(
-      "div",
-      { class: "syn-indent" },
-      webhookField,
-      hint("RAST posts JSON for each alert. Slack, Mattermost and Discord incoming webhooks show it as a message; other services get the fields one by one."),
-    ),
-    webhookResult,
-  ]);
-  for (const section of [rulesSection, quietSection, emailSection, webhookSection]) {
+  for (const section of [rulesSection, quietSection, emailSection]) {
     section.addEventListener("input", changed);
     section.addEventListener("change", changed);
   }
 
-  host.append(
-    h(
-      "div",
-      { class: "syn-page" },
-      h(
-        "div",
-        { class: "syn-body" },
-        panelSection("Now", [activeBox], { aside: h("span", { class: "small muted" }, `checked every ${view.tickSecs} seconds`) }),
-        rulesSection,
-        quietSection,
-        emailSection,
-        webhookSection,
-        toolbar(testButton, h("span", { class: "small muted" }, "Uses the settings on this page, saved or not.")),
-        h("div", { class: "syn-spacer" }),
-        bar.el,
-      ),
+  content.append(
+    panelSection("Now", [activeBox], { aside: h("span", { class: "small muted" }, `checked every ${view.tickSecs} seconds`) }),
+    rulesSection,
+    quietSection,
+    emailSection,
+    toolbar(testButton, h("span", { class: "small muted" }, "Uses the settings on this page, saved or not.")),
+    hint(
+      "Discord, Telegram, WhatsApp, Slack, Teams, Google Chat, webhooks and a live status card in your chat: the ",
+      h("button", { class: "apro-inline-link", type: "button", onClick: () => tab.open?.("alerts", "channels") }, "Channels"),
+      " tab, with RAST Pro.",
     ),
+    h("div", { class: "syn-spacer" }),
+    bar.el,
   );
   fill(view);
 

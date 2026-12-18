@@ -9,6 +9,7 @@
 #   deploy/rast.toml.example   -> write_config_template()   in installer/install.sh
 #   deploy/rast.service        -> write_unit_rast_service()  in installer/install.sh
 #   deploy/rast-worker.service -> write_unit_rast_worker()   in installer/install.sh
+#   deploy/rast-domains.service -> write_unit_rast_domains() in installer/install.sh
 #
 # Usage:
 #   scripts/sync-installer-assets.sh           # rewrite the embedded blocks
@@ -27,6 +28,7 @@ SPECS=(
     "deploy/rast.toml.example|write_config_template|RAST_EMBED_CONFIG_TEMPLATE"
     "deploy/rast.service|write_unit_rast_service|RAST_EMBED_RAST_SERVICE"
     "deploy/rast-worker.service|write_unit_rast_worker|RAST_EMBED_RAST_WORKER"
+    "deploy/rast-domains.service|write_unit_rast_domains|RAST_EMBED_RAST_DOMAINS"
 )
 
 MODE="write"
