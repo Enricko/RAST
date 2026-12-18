@@ -9,6 +9,34 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Planned
+
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.15.1] - 2026-12-18
+
+Pictures and files pasted or dropped on a terminal of Terminal or VS Code are
+typed as their paths, copy and paste work in full screen on a Mac, web apps
+with a Dockerfile that takes long to build go live, and the package catalog
+lists packages released long ago again. The database stays as it is.
+
+### Highlights
+
+- **Pictures and files in a terminal**, for Claude Code and every other
+  program that reads a path.
+- **⌘C and ⌘V in full screen on a Mac.**
+- **A Dockerfile may take its time**: RAST waits up to 30 minutes for its
+  image, as for a build.
+- **App Center lists every package again**: PdfCraft had dropped out of the
+  catalog.
+
 ### Added
 
 - **Pictures and files in a terminal.** A copied picture pasted into a
@@ -37,24 +65,16 @@ this file by `scripts/changelog-section.sh`.
   older dropped out of the catalog (PdfCraft, after the Android Emulator's
   0.2.1). It now reads every page, up to 1,000 releases.
 
-### Fixed
-
 - **Web apps with a Dockerfile that takes long to build.** RAST waited 90
   seconds for the image of a release's Dockerfile, its base image's download
   included, and failed the release with "the Docker helper did not answer in
   time" while the build went on. It now waits as long as a build may take
   (30 minutes).
 
-### Planned
+### Upgrade notes
 
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. The database stays
+  at schema v53.
 
 ## [0.15.0] - 2026-12-18
 
