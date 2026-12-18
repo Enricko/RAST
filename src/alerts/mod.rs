@@ -22,6 +22,7 @@ pub mod deliver;
 pub mod rules;
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -60,6 +61,9 @@ pub const TICK: Duration = Duration::from_secs(30);
 pub const STARTUP_GRACE: Duration = Duration::from_secs(60);
 
 pub const MAX_RECIPIENTS: usize = 10;
+/// How many recent alert events the host API keeps for app packages
+/// (`GET /v1/alerts`).
+pub const MAX_LOGGED: usize = 200;
 pub const MAX_IGNORED: usize = 100;
 const MAX_URL: usize = 2048;
 
@@ -335,9 +339,54 @@ pub struct Outcome {
     pub detail: String,
 }
 
+/// An alert that started or ended, numbered for app packages that follow
+/// them (`GET /v1/alerts`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Logged {
+    pub seq: u64,
+    pub key: String,
+    pub kind: Kind,
+    pub severity: &'static str,
+    pub title: String,
+    pub body: String,
+    /// When it happened (ms).
+    pub at: i64,
+}
+
+/// The recent alert events. `epoch` changes when RAST starts again (the
+/// numbers start over then).
+#[derive(Debug)]
+struct EventLog {
+    epoch: i64,
+    last: u64,
+    items: VecDeque<Logged>,
+}
+
+impl Default for EventLog {
+    fn default() -> Self {
+        Self {
+            epoch: db::now_ms(),
+            last: 0,
+            items: VecDeque::new(),
+        }
+    }
+}
+
+/// What `GET /v1/alerts` answers: the events after a number.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Since {
+    pub epoch: i64,
+    /// The newest event's number (0 before the first).
+    pub seq: u64,
+    pub events: Vec<Logged>,
+}
+
 #[derive(Debug, Default)]
 struct Shared {
     engine: Mutex<Engine>,
+    log: Mutex<EventLog>,
     last_email: Mutex<Option<Outcome>>,
     last_webhook: Mutex<Option<Outcome>>,
     /// The memory as last saved, to save only what changed.
@@ -367,6 +416,44 @@ impl Runtime {
 
     pub fn active(&self) -> Vec<Active> {
         lock(&self.shared.engine).active()
+    }
+
+    /// Keep `events` (real alerts, not tests) for app packages that follow
+    /// them.
+    pub fn record(&self, events: &[Event], at: i64) {
+        let mut log = lock(&self.shared.log);
+        for event in events.iter().filter(|e| e.kind != Kind::Test) {
+            log.last += 1;
+            let item = Logged {
+                seq: log.last,
+                key: event.key.clone(),
+                kind: event.kind,
+                severity: event.severity,
+                title: event.title.clone(),
+                body: event.body.clone(),
+                at,
+            };
+            log.items.push_back(item);
+            while log.items.len() > MAX_LOGGED {
+                log.items.pop_front();
+            }
+        }
+    }
+
+    /// The events numbered after `after` (all that are kept without it).
+    pub fn since(&self, after: Option<u64>) -> Since {
+        let log = lock(&self.shared.log);
+        let after = after.unwrap_or(0);
+        Since {
+            epoch: log.epoch,
+            seq: log.last,
+            events: log
+                .items
+                .iter()
+                .filter(|item| item.seq > after)
+                .cloned()
+                .collect(),
+        }
     }
 
     pub fn evaluate(&self, settings: &Settings, obs: &Observation) -> Vec<Event> {
@@ -466,6 +553,7 @@ pub async fn check(state: &AppState) -> Vec<Event> {
     };
     let before = state.alerts.active().len();
     let events = state.alerts.evaluate(&settings, &obs);
+    state.alerts.record(&events, obs.now);
     if !events.is_empty() {
         deliver::deliver(state, &settings, &events, deliver::Audience::Admins).await;
     }
@@ -675,6 +763,46 @@ mod tests {
             "CPU, memory, disks, containers; email on (1 address(es)); webhook on"
         );
         assert!(!summary.contains("example.test"));
+    }
+
+    #[test]
+    fn events_are_numbered_for_app_packages() {
+        let runtime = Runtime::default();
+        let start = runtime.since(None);
+        assert_eq!((start.seq, start.events.len()), (0, 0));
+        let event = |key: &str, kind: Kind| Event {
+            key: key.into(),
+            kind,
+            severity: "error",
+            title: format!("{key} title"),
+            body: "body".into(),
+            app: "monitor",
+        };
+        runtime.record(
+            &[
+                event("disk:/", Kind::Firing),
+                event("test", Kind::Test),
+                event("cpu", Kind::Firing),
+            ],
+            1_000,
+        );
+        let all = runtime.since(None);
+        assert_eq!(all.seq, 2, "tests are not kept");
+        assert_eq!(all.events[0].key, "disk:/");
+        assert_eq!(all.events[1].seq, 2);
+        assert_eq!(all.epoch, start.epoch);
+        let after = runtime.since(Some(1));
+        assert_eq!(after.events.len(), 1);
+        assert_eq!(after.events[0].key, "cpu");
+        assert!(runtime.since(Some(2)).events.is_empty());
+
+        for n in 0..(MAX_LOGGED + 10) {
+            runtime.record(&[event(&format!("c{n}"), Kind::Resolved)], 2_000);
+        }
+        let kept = runtime.since(None);
+        assert_eq!(kept.events.len(), MAX_LOGGED);
+        assert_eq!(kept.seq, (MAX_LOGGED + 12) as u64);
+        assert_eq!(kept.events.last().unwrap().seq, kept.seq);
     }
 
     #[test]

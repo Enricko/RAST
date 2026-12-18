@@ -11,6 +11,12 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **Host API 18: RAST's own alerts for app packages.** `GET /v1/alerts`
+  gives a package's server the alerts Control Panel → Alerts has on now and
+  the ones that started or ended since the last time it asked, so a package
+  can pass them on (RAST Pro sends them to Discord, Telegram, WhatsApp and
+  other chats). See docs/APP-PACKAGES.md.
+
 - **Global Desktop Command Palette & custom keybindings.** Press
   `Ctrl+Shift+P`, `Alt+K`, `Ctrl+K` on the desktop, or click the taskbar search
   button to fuzzy-search open windows, launch apps, snap/arrange windows, toggle

@@ -9936,6 +9936,43 @@ async fn lease_for(server: &TestServer, app: &HostApp, user: i64) -> (StatusCode
 }
 
 #[tokio::test]
+async fn host_api_18_tells_apps_about_rasts_own_alerts() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    let (agent, _mail) = two_hardware_apps(&server).await;
+
+    let (status, body) = host_call(&server, &agent, "GET", "/v1/alerts", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["epoch"].as_i64().unwrap() > 0, "{body}");
+    assert_eq!(body["seq"], 0);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["active"], json!([]));
+    assert_eq!(body["events"], json!([]));
+
+    server.state.alerts.record(
+        &[rast::alerts::Event {
+            key: "disk:/".into(),
+            kind: rast::alerts::Kind::Firing,
+            severity: "error",
+            title: "Disk / is 96% full".into(),
+            body: "4.0 GB free of 100 GB.".into(),
+            app: "monitor",
+        }],
+        1_000,
+    );
+    let (status, body) = host_call(&server, &agent, "GET", "/v1/alerts?after=0", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["seq"], 1);
+    assert_eq!(body["events"][0]["kind"], "firing");
+    assert_eq!(body["events"][0]["title"], "Disk / is 96% full");
+    assert_eq!(body["events"][0]["at"], 1_000);
+    let (_, body) = host_call(&server, &agent, "GET", "/v1/alerts?after=1", None).await;
+    assert_eq!(body["events"], json!([]));
+}
+
+#[tokio::test]
 async fn host_api_12_lists_granted_devices_only() {
     let server = TestServer::start().await;
     server
@@ -9946,7 +9983,7 @@ async fn host_api_12_lists_granted_devices_only() {
 
     let (status, info) = host_call(&server, &agent, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 17);
+    assert_eq!(info["hostApi"], 18);
 
     // No grant: the list is empty, for every app.
     let (status, body) = host_call(&server, &agent, "GET", "/v1/hardware", None).await;
@@ -11854,7 +11891,7 @@ async fn host_api_13_sessions_need_the_manifest_and_the_grant() {
 
     let (status, info) = host_call(&server, &browser, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(info["hostApi"], 17);
+    assert_eq!(info["hostApi"], 18);
 
     // An app that declares no sessions: granted false, 403 on the rest.
     let (status, list) = host_call(&server, &agent, "GET", "/v1/sessions", None).await;
@@ -13277,7 +13314,7 @@ async fn host_api_info_returns_server_id_and_webapps_routes_are_gone() {
 
     let (status, info) = host_call(&server, &pro, "GET", "/v1/info", None).await;
     assert_eq!(status, StatusCode::OK, "{info}");
-    assert_eq!(info["hostApi"], 17);
+    assert_eq!(info["hostApi"], 18);
     let (status, system) = admin_call(&server, &admin, "GET", "/api/system/info", None).await;
     assert_eq!(status, StatusCode::OK, "{system}");
     let id = info["serverId"].as_str().expect("serverId").to_string();

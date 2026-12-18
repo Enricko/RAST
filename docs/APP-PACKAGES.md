@@ -863,6 +863,27 @@ variables it has for it. The activity log files `webapp.create`,
 `webapp.domain.…` under the app's owner, naming the package, and
 `webapp.take_back` under the administrator.
 
+`hostApi` 18 tells packages about RAST's own alerts, the ones Control Panel →
+Alerts sets (disks, CPU, memory and containers), for a package that passes
+them on, such as to a chat. `GET /v1/alerts?after=<seq>` answers
+
+```json
+{
+  "epoch": 1797571200000,
+  "seq": 42,
+  "enabled": true,
+  "active": [{ "key": "disk:/", "title": "Disk / is 96% full", "severity": "error", "since": 1797572404000, "notified": true }],
+  "events": [{ "seq": 42, "key": "disk:/", "kind": "firing", "severity": "error", "title": "Disk / is 96% full", "body": "4.0 GB free of 100 GB.", "at": 1797572404000 }]
+}
+```
+
+`active` are the alerts on now; `events` the ones that started (`firing`) or
+ended (`resolved`) after the event numbered `after`: every event RAST keeps
+(the last 200) without it. A package asks again with the `seq` it was given.
+The numbers start over when RAST starts again, and `epoch` (when it started,
+in milliseconds) changes then. RAST checks the rules every 30 seconds; tests
+from Control Panel are not events. Every package's server may ask.
+
 ## Window SDK v1
 
 Before importing the window module, the desktop sets
