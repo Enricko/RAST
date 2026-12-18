@@ -1,0 +1,72 @@
+id = "umami"
+name = "Umami"
+category = "Analytics"
+summary = "Simple, fast, privacy-focused website analytics."
+description = "Umami tracks page views, referrers, events and funnels without cookies or personal data. This installs Umami with its own PostgreSQL database."
+website = "https://umami.is"
+color = "#2563eb"
+monogram = "Um"
+images = ["ghcr.io/umami-software/umami:latest", "postgres:16-alpine"]
+notes = [
+  "Sign in with the default account (admin / umami) and change the password right away in Settings -> Profile.",
+  "The first start creates the PostgreSQL schema, so the page can take a moment to load.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "3004"
+
+[[fields]]
+key = "APP_SECRET"
+label = "Application secret"
+kind = "secret"
+
+[[fields]]
+key = "TWO_FACTOR_KEY"
+label = "Two-factor encryption key"
+kind = "secret"
+format = "hex64"
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  umami:
+    image: ghcr.io/umami-software/umami:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT}:3000"
+    environment:
+      DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami
+      APP_SECRET: ${APP_SECRET}
+      TWO_FACTOR_ENCRYPTION_KEY: ${TWO_FACTOR_KEY}
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: umami
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U umami -d umami"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - db:/var/lib/postgresql/data
+volumes:
+  db: {}
+'''

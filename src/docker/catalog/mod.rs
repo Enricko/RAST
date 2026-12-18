@@ -23,6 +23,7 @@ use std::{
     sync::OnceLock,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use rand::{distr::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +31,23 @@ use serde::{Deserialize, Serialize};
 /// TOML file next to the others and listing it here; the tests check every
 /// entry.
 const SOURCES: &[(&str, &str)] = &[
+    ("9router", include_str!("templates/9router.toml")),
     ("nextcloud", include_str!("templates/nextcloud.toml")),
     ("jellyfin", include_str!("templates/jellyfin.toml")),
     ("wordpress", include_str!("templates/wordpress.toml")),
+    ("n8n", include_str!("templates/n8n.toml")),
+    ("open-webui", include_str!("templates/open-webui.toml")),
+    ("ollama", include_str!("templates/ollama.toml")),
+    ("litellm", include_str!("templates/litellm.toml")),
+    ("flowise", include_str!("templates/flowise.toml")),
+    ("vaultwarden", include_str!("templates/vaultwarden.toml")),
+    ("ghost", include_str!("templates/ghost.toml")),
+    ("pocketbase", include_str!("templates/pocketbase.toml")),
+    ("directus", include_str!("templates/directus.toml")),
+    ("strapi", include_str!("templates/strapi.toml")),
+    ("umami", include_str!("templates/umami.toml")),
+    ("plausible", include_str!("templates/plausible.toml")),
+    ("matomo", include_str!("templates/matomo.toml")),
     ("gitea", include_str!("templates/gitea.toml")),
     ("uptime-kuma", include_str!("templates/uptime-kuma.toml")),
     ("syncthing", include_str!("templates/syncthing.toml")),
@@ -69,10 +84,32 @@ pub enum FieldKind {
     Password,
     /// Generated on the server, never shown (stored encrypted).
     Secret,
+    /// A single host name or IP address (no spaces).
+    Host,
     /// One or more host names / IP addresses, separated by spaces or commas.
     Hosts,
     /// An IANA time zone name such as `Asia/Jakarta`.
     Timezone,
+}
+
+/// Optional encoding for generated `secret` fields when an app requires a
+/// specific length or format (for example 64 hex characters or 32
+/// base64-encoded bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SecretFormat {
+    /// 32 random alphanumeric characters (~190 bits). Safe in URLs and configs.
+    #[default]
+    #[serde(rename = "alphanumeric")]
+    Alphanumeric,
+    /// 64 random alphanumeric characters (~380 bits).
+    #[serde(rename = "alphanumeric64")]
+    Alphanumeric64,
+    /// 32 random bytes encoded as 64 lowercase hex characters.
+    #[serde(rename = "hex64")]
+    Hex64,
+    /// 32 random bytes encoded as standard Base64 (44 characters).
+    #[serde(rename = "base64-32")]
+    Base64_32,
 }
 
 impl FieldKind {
@@ -97,6 +134,9 @@ pub struct Field {
     /// using) or `timezone` (the browser's time zone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<String>,
+    /// Encoding for generated `secret` fields. Omitted from the JSON API.
+    #[serde(default, skip_serializing)]
+    pub format: Option<SecretFormat>,
 }
 
 /// Where the app's web page is, for the "Open" button.
@@ -225,7 +265,7 @@ pub fn render(template: &Template, values: &BTreeMap<String, String>) -> Result<
     let mut ports: BTreeMap<u16, &str> = BTreeMap::new();
     for field in &template.fields {
         let value = if field.kind == FieldKind::Secret {
-            generate_secret()
+            generate_secret_with(field.format.unwrap_or_default())
         } else {
             let given = values.get(&field.key).map(String::as_str).unwrap_or("");
             let raw = if given.trim().is_empty() {
@@ -315,6 +355,18 @@ pub fn check_value(field: &Field, raw: &str) -> Result<String, String> {
             }
             Ok(raw.to_string())
         }
+        FieldKind::Host => {
+            let host = raw.trim();
+            if host.is_empty() {
+                return Err(format!("{label} is required"));
+            }
+            if !valid_host(host) {
+                return Err(format!(
+                    "{label}: '{host}' is not a host name or IP address"
+                ));
+            }
+            Ok(host.to_string())
+        }
         FieldKind::Hosts => {
             let hosts: Vec<&str> = raw
                 .split(|c: char| c == ',' || c.is_whitespace())
@@ -327,11 +379,7 @@ pub fn check_value(field: &Field, raw: &str) -> Result<String, String> {
                 return Err(format!("{label} accepts at most {MAX_HOSTS} addresses"));
             }
             for host in &hosts {
-                let ok = host.len() <= 253
-                    && host.chars().all(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')
-                    });
-                if !ok {
+                if !valid_host(host) {
                     return Err(format!(
                         "{label}: '{host}' is not a host name or IP address"
                     ));
@@ -353,18 +401,49 @@ pub fn check_value(field: &Field, raw: &str) -> Result<String, String> {
             }
             Ok(value.to_string())
         }
-        FieldKind::Secret => Ok(generate_secret()),
+        FieldKind::Secret => Ok(generate_secret_with(field.format.unwrap_or_default())),
     }
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
 }
 
 /// A random alphanumeric secret. Alphanumeric keeps it safe inside URLs and
 /// config files of the apps that receive it.
 pub fn generate_secret() -> String {
-    rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(SECRET_LEN)
-        .map(char::from)
-        .collect()
+    generate_secret_with(SecretFormat::Alphanumeric)
+}
+
+/// Generate a secret in the requested encoding.
+pub fn generate_secret_with(format: SecretFormat) -> String {
+    let mut rng = rand::rng();
+    match format {
+        SecretFormat::Alphanumeric => (&mut rng)
+            .sample_iter(&Alphanumeric)
+            .take(SECRET_LEN)
+            .map(char::from)
+            .collect(),
+        SecretFormat::Alphanumeric64 => (&mut rng)
+            .sample_iter(&Alphanumeric)
+            .take(64)
+            .map(char::from)
+            .collect(),
+        SecretFormat::Hex64 => {
+            let mut bytes = [0u8; 32];
+            rng.fill(&mut bytes);
+            hex::encode(bytes)
+        }
+        SecretFormat::Base64_32 => {
+            let mut bytes = [0u8; 32];
+            rng.fill(&mut bytes);
+            BASE64.encode(bytes)
+        }
+    }
 }
 
 /// `${KEY}` / `${KEY:-x}` references in a Compose text (for the tests and the
@@ -471,6 +550,15 @@ mod tests {
                 }
                 if let Some(prefill) = &field.prefill {
                     assert!(matches!(prefill.as_str(), "hostname" | "timezone"));
+                }
+                if field.format.is_some() {
+                    assert_eq!(
+                        field.kind,
+                        FieldKind::Secret,
+                        "{}: {} sets format on non-secret field",
+                        template.id,
+                        field.key
+                    );
                 }
             }
             if let Some(open) = &template.open {
@@ -627,6 +715,88 @@ mod tests {
         assert!(json["compose"].as_str().unwrap().starts_with("services:"));
         assert_eq!(json["open"]["port"], "HTTP_PORT");
         assert_eq!(json["fields"][0]["kind"], "port");
+        // Secret formatting is server-only and omitted from the JSON API.
+        let umami = find("umami").unwrap().to_json();
+        for field in umami["fields"].as_array().unwrap() {
+            assert!(field.get("format").is_none());
+        }
+    }
+
+    #[test]
+    fn host_field_accepts_single_host_and_rejects_spaces() {
+        let n8n = find("n8n").unwrap();
+        assert!(render(n8n, &values(&[("SITE_HOST", "nas.local")])).is_ok());
+        assert!(render(n8n, &values(&[("SITE_HOST", "192.0.2.10")])).is_ok());
+        assert!(render(n8n, &values(&[("SITE_HOST", "[fd00::1]")])).is_ok());
+        assert!(render(n8n, &values(&[("SITE_HOST", "nas.local 192.0.2.10")])).is_err());
+        assert!(render(n8n, &values(&[("SITE_HOST", "nas.local,192.0.2.10")])).is_err());
+        assert!(render(n8n, &values(&[("SITE_HOST", "nas/evil")])).is_err());
+    }
+
+    #[test]
+    fn secret_formats_produce_expected_encodings() {
+        let umami = find("umami").unwrap();
+        let rendered = render(umami, &BTreeMap::new()).unwrap();
+        let env: BTreeMap<&str, &RenderedEnv> =
+            rendered.env.iter().map(|e| (e.key.as_str(), e)).collect();
+        let key = &env["TWO_FACTOR_KEY"].value;
+        assert_eq!(key.len(), 64);
+        assert!(key
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(env["TWO_FACTOR_KEY"].secret);
+
+        let plausible = find("plausible").unwrap();
+        let rendered = render(plausible, &BTreeMap::new()).unwrap();
+        let env: BTreeMap<&str, &RenderedEnv> =
+            rendered.env.iter().map(|e| (e.key.as_str(), e)).collect();
+        assert_eq!(env["SECRET_KEY_BASE"].value.len(), 64);
+        assert!(env["SECRET_KEY_BASE"]
+            .value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric()));
+        let decoded = BASE64
+            .decode(&env["TOTP_VAULT_KEY"].value)
+            .expect("valid base64");
+        assert_eq!(decoded.len(), 32);
+    }
+
+    #[test]
+    fn default_ports_are_unique_across_catalog() {
+        let mut seen: BTreeMap<u16, (&str, &str)> = BTreeMap::new();
+        for template in templates() {
+            for field in &template.fields {
+                if field.kind == FieldKind::Port {
+                    let port: u16 = field.default.parse().unwrap_or_else(|e| {
+                        panic!(
+                            "{}.{}: bad default port '{}': {e}",
+                            template.id, field.key, field.default
+                        )
+                    });
+                    if let Some((other_id, other_key)) =
+                        seen.insert(port, (&template.id, &field.key))
+                    {
+                        panic!(
+                            "default port {port} used by both {other_id}.{other_key} and {}.{}",
+                            template.id, field.key
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nine_router_template_renders_with_password_and_secret() {
+        let router = find("9router").unwrap();
+        let rendered = render(router, &values(&[("INITIAL_PASSWORD", "correct horse")])).unwrap();
+        let env: BTreeMap<&str, &RenderedEnv> =
+            rendered.env.iter().map(|e| (e.key.as_str(), e)).collect();
+        assert_eq!(env["HTTP_PORT"].value, "20128");
+        assert_eq!(env["INITIAL_PASSWORD"].value, "correct horse");
+        assert!(env["INITIAL_PASSWORD"].secret);
+        assert_eq!(env["JWT_SECRET"].value.len(), SECRET_LEN);
+        assert!(env["JWT_SECRET"].secret);
     }
 
     /// Renders every template the way an install does, writes `compose.yaml`
@@ -652,6 +822,9 @@ mod tests {
                 match field.kind {
                     FieldKind::Password => {
                         form.insert(field.key.clone(), "pa$word \"quoted\" #1".to_string());
+                    }
+                    FieldKind::Host => {
+                        form.insert(field.key.clone(), "localhost".to_string());
                     }
                     FieldKind::Hosts => {
                         form.insert(field.key.clone(), "localhost 127.0.0.1".to_string());

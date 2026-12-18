@@ -15,7 +15,7 @@ import { suggestHostPort, usedHostPorts, type EngineContainer } from "./model";
 
 // ---------------------------------------------------------------- data model
 
-export type CatalogFieldKind = "port" | "text" | "username" | "password" | "secret" | "hosts" | "timezone";
+export type CatalogFieldKind = "port" | "text" | "username" | "password" | "secret" | "host" | "hosts" | "timezone";
 
 export interface CatalogField {
   key: string;
@@ -120,6 +120,7 @@ export function initialValues(template: CatalogTemplate, env: FormEnvironment): 
       case "password":
         values[field.key] = (env.password ?? (() => generatePassword()))();
         break;
+      case "host":
       case "hosts":
         values[field.key] = field.prefill === "hostname" && env.hostname ? env.hostname : (field.default ?? "");
         break;
@@ -164,6 +165,10 @@ export function installErrors(template: CatalogTemplate, values: Record<string, 
       case "password":
         if ([...value].length < MIN_PASSWORD_LENGTH) fail(`${field.label} must be at least ${MIN_PASSWORD_LENGTH} characters.`);
         else if ([...value].length > 128) fail(`${field.label} must be at most 128 characters.`);
+        break;
+      case "host":
+        if (!value) fail(`${field.label} is required.`);
+        else if (!HOST.test(value)) fail(`${field.label}: “${value}” is not a host name or IP address.`);
         break;
       case "hosts": {
         const hosts = value.split(/[\s,]+/).filter(Boolean);

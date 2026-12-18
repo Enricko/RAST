@@ -1,0 +1,88 @@
+id = "litellm"
+name = "LiteLLM Proxy"
+category = "AI & automation"
+summary = "Unified OpenAI-compatible AI gateway with virtual keys and spend tracking."
+description = "LiteLLM Proxy routes requests across more than a hundred LLM providers behind one OpenAI-compatible API, with a web dashboard for adding models, virtual API keys and budgets. This installs LiteLLM with its own PostgreSQL database."
+website = "https://www.litellm.ai"
+color = "#0f766e"
+monogram = "Ll"
+images = ["ghcr.io/berriai/litellm:main-stable", "postgres:16-alpine"]
+notes = [
+  "Open /ui and sign in with the admin user name and password to add providers, models and virtual keys.",
+  "Your full master API key is 'sk-' followed by the Master API key value you set here.",
+  "The first start runs database migrations, so the dashboard can take a minute to load.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/ui"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "4000"
+
+[[fields]]
+key = "ADMIN_USER"
+label = "Admin user name"
+kind = "username"
+default = "admin"
+
+[[fields]]
+key = "ADMIN_PASSWORD"
+label = "Admin password"
+kind = "password"
+help = "Password for signing in to the /ui dashboard. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[[fields]]
+key = "MASTER_KEY"
+label = "Master API key"
+kind = "password"
+help = "Used as 'sk-<this value>' for admin API calls. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[[fields]]
+key = "SALT_KEY"
+label = "Provider key encryption salt"
+kind = "secret"
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT}:4000"
+    environment:
+      DATABASE_URL: postgresql://litellm:${DB_PASSWORD}@db:5432/litellm
+      STORE_MODEL_IN_DB: "True"
+      LITELLM_MASTER_KEY: sk-${MASTER_KEY}
+      LITELLM_SALT_KEY: ${SALT_KEY}
+      UI_USERNAME: ${ADMIN_USER}
+      UI_PASSWORD: ${ADMIN_PASSWORD}
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - db:/var/lib/postgresql/data
+volumes:
+  db: {}
+'''

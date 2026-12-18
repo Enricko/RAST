@@ -1,0 +1,55 @@
+id = "9router"
+name = "9Router"
+category = "AI & automation"
+summary = "Route AI coding tools and API calls across providers with one gateway."
+description = "9Router is a self-hosted AI gateway and OpenAI/Anthropic-compatible proxy. Connect multiple AI providers, manage fallbacks and quotas, and point your editors or apps at one local endpoint."
+website = "https://github.com/decolua/9router"
+color = "#4f46e5"
+monogram = "9R"
+images = ["decolua/9router:latest"]
+notes = [
+  "Sign in to the dashboard with the initial password you set here, then connect your AI providers and create API keys.",
+  "Point OpenAI- or Anthropic-compatible clients and coding tools at this port.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "20128"
+
+[[fields]]
+key = "INITIAL_PASSWORD"
+label = "Dashboard password"
+kind = "password"
+help = "Initial password for signing in to 9Router. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[[fields]]
+key = "JWT_SECRET"
+label = "Session signing key"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  router:
+    image: decolua/9router:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:20128"
+    environment:
+      DATA_DIR: /app/data
+      PORT: "20128"
+      HOSTNAME: "0.0.0.0"
+      NODE_ENV: production
+      INITIAL_PASSWORD: ${INITIAL_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+    volumes:
+      - data:/app/data
+volumes:
+  data: {}
+'''

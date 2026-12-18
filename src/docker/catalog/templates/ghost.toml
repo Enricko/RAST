@@ -1,0 +1,82 @@
+id = "ghost"
+name = "Ghost"
+category = "Websites"
+summary = "Publish a modern blog, newsletter or membership publication."
+description = "Ghost is a fast publishing platform with a clean editor, themes, newsletters and member subscriptions. This installs Ghost with its own MySQL database."
+website = "https://ghost.org"
+color = "#15171a"
+monogram = "Gh"
+images = ["ghost:5-alpine", "mysql:8.4"]
+notes = [
+  "The first start sets up MySQL and runs Ghost migrations, so it can take a minute before /ghost/ answers.",
+  "Open /ghost/ to create your owner account and configure your publication.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/ghost/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "2368"
+
+[[fields]]
+key = "SITE_HOST"
+label = "Site address"
+kind = "host"
+prefill = "hostname"
+default = "localhost"
+help = "Host name or IP address used to build links to your blog."
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[[fields]]
+key = "DB_ROOT_PASSWORD"
+label = "Database root password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  ghost:
+    image: ghost:5-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT}:2368"
+    environment:
+      NODE_ENV: production
+      url: http://${SITE_HOST}:${HTTP_PORT}
+      database__client: mysql
+      database__connection__host: db
+      database__connection__user: ghost
+      database__connection__password: ${DB_PASSWORD}
+      database__connection__database: ghost
+    volumes:
+      - content:/var/lib/ghost/content
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ghost
+      MYSQL_USER: ghost
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - db:/var/lib/mysql
+volumes:
+  content: {}
+  db: {}
+'''

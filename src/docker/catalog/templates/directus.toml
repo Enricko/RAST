@@ -1,0 +1,99 @@
+id = "directus"
+name = "Directus"
+category = "Websites"
+summary = "Headless CMS and instant REST/GraphQL data studio over PostgreSQL."
+description = "Directus wraps a SQL database with a visual data studio, role-based access control, file management, flows and REST/GraphQL APIs. This installs Directus with its own PostgreSQL database."
+website = "https://directus.io"
+color = "#6644ff"
+monogram = "Dr"
+images = ["directus/directus:11", "postgres:16-alpine"]
+notes = [
+  "The first start bootstraps the PostgreSQL database and creates the admin account, which can take a minute.",
+  "Sign in with the admin email and password you entered here.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8055"
+
+[[fields]]
+key = "SITE_HOST"
+label = "Server address"
+kind = "host"
+prefill = "hostname"
+default = "localhost"
+help = "Host name or IP address where Directus is reached."
+
+[[fields]]
+key = "ADMIN_EMAIL"
+label = "Admin email"
+kind = "text"
+default = "admin@example.com"
+help = "Email address for the initial administrator account."
+
+[[fields]]
+key = "ADMIN_PASSWORD"
+label = "Admin password"
+kind = "password"
+help = "Sign in to Directus with this password. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[[fields]]
+key = "SECRET"
+label = "Token signing secret"
+kind = "secret"
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  directus:
+    image: directus/directus:11
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT}:8055"
+    environment:
+      SECRET: ${SECRET}
+      PUBLIC_URL: http://${SITE_HOST}:${HTTP_PORT}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      DB_CLIENT: pg
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_DATABASE: directus
+      DB_USER: directus
+      DB_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - uploads:/directus/uploads
+      - extensions:/directus/extensions
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: directus
+      POSTGRES_USER: directus
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U directus -d directus"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - db:/var/lib/postgresql/data
+volumes:
+  uploads: {}
+  extensions: {}
+  db: {}
+'''

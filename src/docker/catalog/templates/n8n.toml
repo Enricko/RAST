@@ -1,0 +1,66 @@
+id = "n8n"
+name = "n8n"
+category = "AI & automation"
+summary = "Automate workflows, webhooks and AI agents with a visual editor."
+description = "n8n connects apps, APIs, schedules and AI models in visual workflows. It keeps your workflows and encrypted credentials in its built-in SQLite database."
+website = "https://n8n.io"
+color = "#ea4b71"
+monogram = "n8"
+images = ["n8nio/n8n:latest"]
+notes = [
+  "Open n8n to create your owner account.",
+  "If you later put n8n behind an HTTPS reverse proxy, update N8N_PROTOCOL, WEBHOOK_URL and N8N_SECURE_COOKIE in the app's environment.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "5678"
+
+[[fields]]
+key = "SITE_HOST"
+label = "Server address"
+kind = "host"
+prefill = "hostname"
+default = "localhost"
+help = "Host name or IP address where you open n8n and receive webhooks."
+
+[[fields]]
+key = "TIME_ZONE"
+label = "Time zone"
+kind = "timezone"
+prefill = "timezone"
+default = "UTC"
+
+[[fields]]
+key = "ENCRYPTION_KEY"
+label = "Credential encryption key"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:5678"
+    environment:
+      N8N_HOST: ${SITE_HOST}
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: http://${SITE_HOST}:${HTTP_PORT}/
+      N8N_SECURE_COOKIE: "false"
+      GENERIC_TIMEZONE: ${TIME_ZONE}
+      TZ: ${TIME_ZONE}
+      N8N_ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+    volumes:
+      - data:/home/node/.n8n
+volumes:
+  data: {}
+'''

@@ -1,0 +1,39 @@
+id = "ollama"
+name = "Ollama"
+category = "AI & automation"
+summary = "Run open-weight language models locally on this server."
+description = "Ollama downloads and serves open-weight LLMs over a local HTTP API that Open WebUI, 9Router, Flowise and coding tools can connect to."
+website = "https://ollama.com"
+color = "#27272a"
+monogram = "Ol"
+images = ["ollama/ollama:latest"]
+notes = [
+  "Ollama exposes an HTTP API (opening the port shows 'Ollama is running'). Connect it to Open WebUI, 9Router, Flowise or another client.",
+  "Open the container's terminal and run 'ollama pull llama3.2' (or another model) to download models into its volume.",
+  "Runs on CPU because RAST apps run without direct GPU device access.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "API port"
+kind = "port"
+default = "11434"
+help = "Port for the Ollama HTTP API."
+
+[compose]
+text = '''
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:11434"
+    volumes:
+      - models:/root/.ollama
+volumes:
+  models: {}
+'''

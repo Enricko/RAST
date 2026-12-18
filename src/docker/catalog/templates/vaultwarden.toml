@@ -1,0 +1,55 @@
+id = "vaultwarden"
+name = "Vaultwarden"
+category = "Security"
+summary = "Self-hosted Bitwarden-compatible password manager."
+description = "Vaultwarden is a lightweight Bitwarden server written in Rust. Use the official Bitwarden browser extensions, desktop apps and mobile apps with vaults stored on this server."
+website = "https://github.com/dani-garcia/vaultwarden"
+color = "#175ddc"
+monogram = "Vw"
+images = ["vaultwarden/server:latest"]
+notes = [
+  "Bitwarden's web vault requires HTTPS in browsers except on localhost; put Vaultwarden behind an HTTPS reverse proxy or Cloudflare Tunnel and update DOMAIN to https://….",
+  "After creating your accounts, open /admin with the admin token (or set SIGNUPS_ALLOWED to false) to close public registration.",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8222"
+
+[[fields]]
+key = "SITE_HOST"
+label = "Server address"
+kind = "host"
+prefill = "hostname"
+default = "localhost"
+help = "Host name or IP address where you reach Vaultwarden."
+
+[[fields]]
+key = "ADMIN_TOKEN"
+label = "Admin panel token"
+kind = "password"
+help = "Protects /admin. Keep a copy: RAST stores it encrypted and won't show it again."
+
+[compose]
+text = '''
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT}:80"
+    environment:
+      DOMAIN: http://${SITE_HOST}:${HTTP_PORT}
+      SIGNUPS_ALLOWED: "true"
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
+    volumes:
+      - data:/data
+volumes:
+  data: {}
+'''

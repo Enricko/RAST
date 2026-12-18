@@ -1,0 +1,109 @@
+id = "plausible"
+name = "Plausible Analytics"
+category = "Analytics"
+summary = "Lightweight, cookieless web analytics with PostgreSQL and ClickHouse."
+description = "Plausible Community Edition measures traffic, goals, campaigns and outbound links with a tiny script and no cookies. This installs Plausible with PostgreSQL and ClickHouse."
+website = "https://plausible.io"
+color = "#5850ec"
+monogram = "Pl"
+images = [
+  "ghcr.io/plausible/community-edition:v3",
+  "postgres:16-alpine",
+  "clickhouse/clickhouse-server:24.12-alpine",
+]
+notes = [
+  "The first start creates the PostgreSQL and ClickHouse databases and runs migrations, so give it a minute before opening the page.",
+  "Open Plausible to create your owner account. If you later put it behind an HTTPS reverse proxy, update BASE_URL to https://….",
+]
+
+[open]
+port = "HTTP_PORT"
+path = "/"
+
+[[fields]]
+key = "HTTP_PORT"
+label = "Web port"
+kind = "port"
+default = "8000"
+
+[[fields]]
+key = "SITE_HOST"
+label = "Server address"
+kind = "host"
+prefill = "hostname"
+default = "localhost"
+help = "Host name or IP address where you open Plausible."
+
+[[fields]]
+key = "SECRET_KEY_BASE"
+label = "Session signing key"
+kind = "secret"
+format = "alphanumeric64"
+
+[[fields]]
+key = "TOTP_VAULT_KEY"
+label = "Two-factor encryption key"
+kind = "secret"
+format = "base64-32"
+
+[[fields]]
+key = "DB_PASSWORD"
+label = "Database password"
+kind = "secret"
+
+[compose]
+text = '''
+services:
+  plausible:
+    image: ghcr.io/plausible/community-edition:v3
+    restart: unless-stopped
+    command: sh -c "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run"
+    depends_on:
+      db:
+        condition: service_healthy
+      events_db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT}:8000"
+    environment:
+      BASE_URL: http://${SITE_HOST}:${HTTP_PORT}
+      HTTP_PORT: "8000"
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE}
+      TOTP_VAULT_KEY: ${TOTP_VAULT_KEY}
+      DATABASE_URL: postgres://plausible:${DB_PASSWORD}@db:5432/plausible
+      CLICKHOUSE_DATABASE_URL: http://default@events_db:8123/plausible_events_db
+    volumes:
+      - data:/var/lib/plausible
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: plausible
+      POSTGRES_USER: plausible
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U plausible -d plausible"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - db:/var/lib/postgresql/data
+  events_db:
+    image: clickhouse/clickhouse-server:24.12-alpine
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 -O - http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - events_data:/var/lib/clickhouse
+      - events_logs:/var/log/clickhouse-server
+volumes:
+  data: {}
+  db: {}
+  events_data: {}
+  events_logs: {}
+'''
