@@ -224,6 +224,17 @@ pub struct Listed {
     pub port: Option<u16>,
 }
 
+/// How long RAST waits for the worker's answer: a little longer than the
+/// worker lets the request run. An image is built from a Dockerfile, which
+/// downloads its base image first, as long as a build may take.
+fn answer_within(request: &Request) -> Duration {
+    match request {
+        Request::Build { .. } | Request::Image { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
+        Request::Exec { .. } | Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
+        _ => Duration::from_secs(90),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     socket: PathBuf,
@@ -237,12 +248,7 @@ impl Client {
     }
 
     pub async fn call(&self, request: &Request) -> Result<Value, Refused> {
-        let limit = match request {
-            Request::Build { .. } => BUILD_TIMEOUT + Duration::from_secs(60),
-            Request::Exec { .. } | Request::Git { .. } => EXEC_TIMEOUT + Duration::from_secs(60),
-            _ => Duration::from_secs(90),
-        };
-        match tokio::time::timeout(limit, self.exchange(request)).await {
+        match tokio::time::timeout(answer_within(request), self.exchange(request)).await {
             Ok(result) => result,
             Err(_) => Err(Refused {
                 code: "unavailable".into(),
@@ -342,6 +348,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_is_waited_for_as_long_as_a_build() {
+        let image = Request::Image {
+            app: "a".into(),
+            release: 1,
+        };
+        assert_eq!(
+            answer_within(&image),
+            BUILD_TIMEOUT + Duration::from_secs(60)
+        );
+        assert_eq!(answer_within(&Request::List), Duration::from_secs(90));
+    }
 
     #[test]
     fn apps_are_project_ids_only() {
