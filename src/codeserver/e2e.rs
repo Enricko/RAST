@@ -1138,6 +1138,58 @@ async fn db_studio_is_the_account_s_own_below_its_own_prefix() {
 }
 
 #[tokio::test]
+async fn db_studio_finishes_its_work_before_it_stops() {
+    use super::{workspaces::reason_to_stop, Listed};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rig = Rig::start().await;
+    let (_, boss_id) = rig.login("boss").await;
+    rig.install_package(DB_STUDIO.app_id, DB_STUDIO.package_id);
+    let socket = DB_STUDIO.workspace_socket(&rig.state.config.worker_socket, boss_id);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let busy = std::sync::Arc::new(AtomicBool::new(true));
+    let asked = busy.clone();
+    let program = Router::new().route(
+        "/busy",
+        get(move || async move { axum::Json(json!({ "busy": asked.load(Ordering::SeqCst) })) }),
+    );
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, program).await });
+    // Another version than the installed one, so there is a reason to stop.
+    let workspace = |running| Listed {
+        owner: boss_id,
+        running,
+        version: Some("0.0.1".into()),
+        shares: Vec::new(),
+    };
+    let studio = &rig.state.dbstudio;
+    let why = Some("the package was updated");
+
+    // A restore goes on; the reason holds once it is over.
+    let (on, off) = (workspace(true), workspace(false));
+    assert_eq!(reason_to_stop(&rig.state, studio, &on).await, None);
+    assert_eq!(reason_to_stop(&rig.state, studio, &off).await, why);
+    busy.store(false, Ordering::SeqCst);
+    assert_eq!(reason_to_stop(&rig.state, studio, &on).await, why);
+
+    // A version that does not know the question has nothing to finish, and
+    // neither has a program that does not answer.
+    serving.abort();
+    std::fs::remove_file(&socket).unwrap();
+    assert_eq!(reason_to_stop(&rig.state, studio, &on).await, why);
+    rig.stand_in(&DB_STUDIO, boss_id);
+    assert_eq!(reason_to_stop(&rig.state, studio, &on).await, why);
+
+    // An account that lost the app has no say.
+    busy.store(true, Ordering::SeqCst);
+    sqlx::query("UPDATE users SET active = 0 WHERE id = ?")
+        .bind(boss_id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+    assert_eq!(reason_to_stop(&rig.state, studio, &on).await, why);
+}
+
+#[tokio::test]
 async fn mysql_runs_while_it_is_switched_on() {
     use super::{
         program::StopWhen,
