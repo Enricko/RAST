@@ -827,14 +827,10 @@ async fn deploy(state: &AppState, project: &SandboxProject, number: u32) -> Resu
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the project's files: {e}"))?;
         ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
-        let request = Request::Image {
-            app: project.id.clone(),
-            release: number,
-        };
         let built = state
             .studio
             .client
-            .call(&request)
+            .image(&project.id, number, &folder)
             .await
             .map_err(|refused| refused.message)?;
         if built["success"] != Value::Bool(true) {
@@ -1112,8 +1108,8 @@ pub async fn promote(state: &AppState, project: &SandboxProject, number: u32) ->
 
 /// Ready the release's build log before a build, its tests or its image:
 /// the one file of the release's folder they get, at `/release/build.log`.
-/// RAST makes it; the Docker worker, in RAST's group, writes an image's
-/// build into it. What is in it stays, and a link or anything else in its
+/// RAST makes it, and adds what Docker says of an image's build
+/// ([`super::containers::Client::image`]). What is in it stays, and a link or anything else in its
 /// place goes first.
 pub(crate) fn ready_log(folder: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

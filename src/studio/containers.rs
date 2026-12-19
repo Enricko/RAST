@@ -1,6 +1,9 @@
 //! Web Apps' containers: what the web server asks of the Docker worker
 //! ([`crate::worker`], `webapps.rs`) over `<run dir>/webapps.sock`, one JSON
-//! line each way, and the web server's client.
+//! line each way, and the web server's client. Before its answer to
+//! [`Request::Image`] the worker sends what Docker says, in lines of its own
+//! ([`log_line`]): RAST adds them to the release's build log, as the worker
+//! may only read the releases.
 //!
 //! The worker trusts nothing it is sent as a path: an app is its project's
 //! id, a release its number, and their folders are
@@ -13,9 +16,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -26,6 +29,8 @@ use crate::{
     server_mysql::Place,
 };
 
+/// The longest line the worker sends.
+const MAX_ANSWER: usize = 1024 * 1024;
 /// How long the worker may take to open a terminal.
 const TERMINAL_WAIT: Duration = Duration::from_secs(30);
 
@@ -168,8 +173,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         image: String,
     },
-    /// Make the release's image from the Dockerfile in its folder; what
-    /// Docker says goes to its build log: `{success, error}`.
+    /// Make the release's image from the Dockerfile in its folder:
+    /// [`log_line`]s with what Docker says, then `{success, error}`.
     Image { app: String, release: u32 },
     /// Remove the images made for one release, or for every one of the app.
     DropImages {
@@ -235,6 +240,20 @@ fn answer_within(request: &Request) -> Duration {
     }
 }
 
+/// A part of a build's log, on its way from the worker to RAST.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogPart {
+    log: String,
+}
+
+/// The line that carries `text` to the release's build log.
+pub fn log_line(text: &str) -> String {
+    let mut line = json!({ "log": text }).to_string();
+    line.push('\n');
+    line
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     socket: PathBuf,
@@ -248,7 +267,21 @@ impl Client {
     }
 
     pub async fn call(&self, request: &Request) -> Result<Value, Refused> {
-        match tokio::time::timeout(answer_within(request), self.exchange(request)).await {
+        self.ask(request, None).await
+    }
+
+    /// Make the release's image ([`Request::Image`]); what Docker says is
+    /// added to the build log in `folder`, the release's, as it comes.
+    pub async fn image(&self, app: &str, release: u32, folder: &Path) -> Result<Value, Refused> {
+        let request = Request::Image {
+            app: app.to_string(),
+            release,
+        };
+        self.ask(&request, Some(&folder.join("build.log"))).await
+    }
+
+    async fn ask(&self, request: &Request, log: Option<&Path>) -> Result<Value, Refused> {
+        match tokio::time::timeout(answer_within(request), self.exchange(request, log)).await {
             Ok(result) => result,
             Err(_) => Err(Refused {
                 code: "unavailable".into(),
@@ -314,7 +347,22 @@ impl Client {
         })
     }
 
-    async fn exchange(&self, request: &Request) -> Result<Value, Refused> {
+    async fn exchange(&self, request: &Request, log: Option<&Path>) -> Result<Value, Refused> {
+        let mut log = match log {
+            // The file RAST readied, never a link in its place.
+            Some(path) => Some(
+                tokio::fs::OpenOptions::new()
+                    .append(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .await
+                    .map_err(|e| Refused {
+                        code: "unavailable".into(),
+                        message: format!("cannot write the build log: {e}"),
+                    })?,
+            ),
+            None => None,
+        };
         let stream = self.connect().await?;
         let lost = |e: std::io::Error| Refused {
             code: "unavailable".into(),
@@ -327,12 +375,27 @@ impl Client {
         })?;
         line.push(b'\n');
         write.write_all(&line).await.map_err(lost)?;
-        let mut answer = String::new();
-        BufReader::new(read.take(1024 * 1024))
-            .read_line(&mut answer)
-            .await
-            .map_err(lost)?;
-        parse_answer(&answer)
+        let mut reader = BufReader::new(read);
+        loop {
+            let line = read_line_capped(&mut reader, MAX_ANSWER)
+                .await
+                .map_err(lost)?
+                .unwrap_or_default();
+            let Ok(part) = serde_json::from_slice::<LogPart>(&line) else {
+                return parse_answer(&String::from_utf8_lossy(&line));
+            };
+            // A full disk ends the log, not the build.
+            if let Some(file) = &mut log {
+                let written = async {
+                    file.write_all(part.log.as_bytes()).await?;
+                    file.flush().await
+                };
+                if let Err(error) = written.await {
+                    tracing::warn!(%error, "cannot write a web app's build log");
+                    log = None;
+                }
+            }
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<Listed>, Refused> {
@@ -360,6 +423,39 @@ mod tests {
             BUILD_TIMEOUT + Duration::from_secs(60)
         );
         assert_eq!(answer_within(&Request::List), Duration::from_secs(90));
+    }
+
+    #[tokio::test]
+    async fn what_docker_says_is_added_to_the_release_s_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(&dir.path().join("worker.sock"));
+        let listener = tokio::net::UnixListener::bind(&client.socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let said = [
+                    log_line("\n== RAST: build ==\n#1 FROM n8n\n"),
+                    log_line("#2 \u{2713} done \"ok\"\n"),
+                    "{\"ok\":true,\"success\":true,\"error\":\"\"}\n".to_string(),
+                ];
+                let _ = stream.write_all(said.concat().as_bytes()).await;
+            }
+        });
+        let app = "3f2b8c1e-9a44-4c55-8f0e-0a1b2c3d4e5f";
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "template n8n\n").unwrap();
+        let built = client.image(app, 1, dir.path()).await.unwrap();
+        assert_eq!(built["success"], true);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "template n8n\n\n== RAST: build ==\n#1 FROM n8n\n#2 \u{2713} done \"ok\"\n"
+        );
+        // A link in the log's place is not followed, and nothing is built.
+        let away = dir.path().join("away");
+        std::fs::rename(&log, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &log).unwrap();
+        let before = std::fs::read_to_string(&away).unwrap();
+        assert!(client.image(app, 1, dir.path()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&away).unwrap(), before);
     }
 
     #[test]
