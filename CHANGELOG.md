@@ -29,6 +29,18 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **The storage widget no longer keeps the disk busy.** "My Storage" on the
+  desktop asks every minute, in every browser, and RAST read through the
+  whole home folder each time to sort its files by type. With development
+  caches (hundreds of thousands of files) on a hard disk that took most of
+  the disk's time, and everything else on it waited. The count is kept now
+  and made again when files changed, at most a small part of the time, and
+  one at a time. The same goes for "Files on disk" in Control Panel →
+  Storage, which also held up other requests while it counted.
+- **RAST DB Studio finishes its work before it stops.** RAST stopped an
+  account's RAST DB Studio two minutes after its window was closed, and at
+  once when the package was updated, also in the middle of a backup or a
+  restore. It asks the program first now, and stops it when the work is done.
 - **Web apps with a Dockerfile build on an installed server.** The Docker
   worker's service may only read the releases, and an image's build failed
   with "the release's build log is not ready" when the worker opened the log
