@@ -20,6 +20,7 @@
 //! OWNER: teammate `backend-storage`.
 
 pub mod chunked;
+pub mod counted;
 pub mod extract;
 pub mod links;
 pub mod open_folder;
@@ -85,6 +86,10 @@ pub struct Storage {
     pub uploads: Arc<Mutex<HashMap<String, chunked::ChunkedUpload>>>,
     /// Lifetime of a chunked-upload session (overridable in tests).
     pub upload_ttl_ms: i64,
+    /// Each account's bytes by type of file ([`ops::usage`]).
+    by_type: Arc<Mutex<HashMap<i64, Arc<counted::Counted<ops::ByType>>>>>,
+    /// All bytes below the storage root.
+    total: Arc<counted::Counted<u64>>,
 }
 
 impl Storage {
@@ -115,7 +120,33 @@ impl Storage {
             uploads_root,
             uploads: Arc::new(Mutex::new(HashMap::new())),
             upload_ttl_ms: chunked::UPLOAD_TTL_MS,
+            by_type: Arc::default(),
+            total: Arc::default(),
         })
+    }
+
+    pub(crate) fn by_type_of(&self, user_id: i64) -> Arc<counted::Counted<ops::ByType>> {
+        self.by_type
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(user_id)
+            .or_default()
+            .clone()
+    }
+
+    /// All bytes below the storage root, as counted lately.
+    pub async fn total_bytes(&self) -> AppResult<u64> {
+        let root = self.storage_root.clone();
+        let count = move || {
+            walkdir::WalkDir::new(root)
+                .max_depth(12)
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| entry.metadata().map(|m| m.len()).unwrap_or(0))
+                .sum()
+        };
+        self.total.get(0, count).await
     }
 
     pub fn as_arc(self) -> Arc<Self> {

@@ -141,8 +141,11 @@ pub struct UsageDto {
     pub quota_bytes: i64,
     pub used_bytes: i64,
     pub trash_bytes: i64,
-    pub by_type: BTreeMap<&'static str, i64>,
+    pub by_type: ByType,
 }
+
+/// Bytes by type of file ([`classify_file`]).
+pub type ByType = BTreeMap<&'static str, i64>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -626,11 +629,14 @@ pub async fn search(
 // Usage statistics
 // ---------------------------------------------------------------------------
 
+/// What an account uses: its quota's books, the recycle bin, and the files by
+/// type, which are counted now and then ([`counted`](super::counted)).
 pub async fn usage(pool: &SqlitePool, storage: &Storage, user: &AuthUser) -> AppResult<UsageDto> {
     let home = storage.resolve(pool, user, "/", Access::Read).await?;
     let physical = home.physical.clone();
-    let by_type = tokio::task::spawn_blocking(move || -> BTreeMap<&'static str, i64> {
-        let mut by_type: BTreeMap<&'static str, i64> = BTreeMap::new();
+    let quota = quota::info(pool, user.id).await?;
+    let count = move || -> ByType {
+        let mut by_type = ByType::new();
         let mut counted = 0usize;
         for entry in walkdir::WalkDir::new(&physical)
             .follow_links(false)
@@ -657,11 +663,11 @@ pub async fn usage(pool: &SqlitePool, storage: &Storage, user: &AuthUser) -> App
             }
         }
         by_type
-    })
-    .await
-    .map_err(AppError::from)?;
-
-    let quota = quota::info(pool, user.id).await?;
+    };
+    let by_type = storage
+        .by_type_of(user.id)
+        .get(quota.used_bytes, count)
+        .await?;
     let trash_bytes = crate::storage::trash::total_bytes(pool, user.id).await?;
     Ok(UsageDto {
         quota_bytes: quota.quota_bytes,

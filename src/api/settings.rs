@@ -288,16 +288,7 @@ pub async fn storage_settings(
                 .collect()
         })
         .unwrap_or_default();
-    let mut total_size: u64 = 0;
-    for entry in walkdir::WalkDir::new(cfg.storage_dir.clone())
-        .max_depth(12)
-        .into_iter()
-        .flatten()
-    {
-        if entry.file_type().is_file() {
-            total_size += entry.metadata().map(|m| m.len()).unwrap_or(0);
-        }
-    }
+    let total_size = state.storage.total_bytes().await?;
     Ok(Json(json!({
         "dataDir": cfg.data_dir.display().to_string(),
         "storageDir": cfg.storage_dir.display().to_string(),
