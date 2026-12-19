@@ -442,7 +442,7 @@ pub(super) async fn reason_to_stop(
         return Some("the package was removed");
     }
     if workspace.version != installed {
-        return Some("the package was updated");
+        return unless_busy(state, workspaces, workspace, "the package was updated").await;
     }
     if !may_use(state, program, owner).await.ok()? {
         return Some("no access anymore");
@@ -453,7 +453,30 @@ pub(super) async fn reason_to_stop(
     if !workspace.running {
         return Some("not running anymore");
     }
-    unused(state, workspaces, owner, Instant::now()).await
+    let why = unused(state, workspaces, owner, Instant::now()).await?;
+    unless_busy(state, workspaces, workspace, why).await
+}
+
+/// `why`, unless the program has work to finish ([`Program::busy_path`]) for
+/// an account that may still use it: the next look asks again.
+async fn unless_busy(
+    state: &AppState,
+    workspaces: &Workspaces,
+    workspace: &Listed,
+    why: &'static str,
+) -> Option<&'static str> {
+    let program = workspaces.program();
+    if program.busy_path.is_none() || !workspace.running {
+        return Some(why);
+    }
+    let Some(user) = account(state, workspace.owner).await.ok()? else {
+        return Some(why);
+    };
+    if !super::proxy::busy(state, program, &user).await {
+        return Some(why);
+    }
+    // An account that lost the app has no say.
+    (!may_use(state, program, user.id).await.ok()?).then_some(why)
 }
 
 /// Why a workspace the account may still use stops now, if it does: no one

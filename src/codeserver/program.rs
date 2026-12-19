@@ -66,6 +66,10 @@ pub struct Program {
     /// path: the program's pages live below the same path as in the browser
     /// (phpMyAdmin's links and cookies name it).
     pub keep_prefix: bool,
+    /// Asked before the program stops by itself (its window was closed, the
+    /// package was updated): a path that answers `{"busy": true}` while it
+    /// has work to finish. A version without it stops as it did.
+    pub busy_path: Option<&'static str>,
     /// Seconds it may take to shut down cleanly once asked (a phone saving
     /// its apps' data, a database writing out what it holds) before it is
     /// stopped hard; `None`: stopped at once.
@@ -128,6 +132,7 @@ pub static CODE: Program = Program {
     server_mysql: false,
     launch: Launch::CodeServer,
     keep_prefix: false,
+    busy_path: None,
     stop_grace: None,
     ready: READY,
 };
@@ -159,6 +164,7 @@ pub static PHONE: Program = Program {
     server_mysql: false,
     launch: Launch::Serve,
     keep_prefix: false,
+    busy_path: None,
     stop_grace: Some(18),
     ready: READY,
 };
@@ -192,6 +198,7 @@ pub static MYSQL: Program = Program {
     keep_prefix: false,
     // InnoDB writes out what it holds; a hard stop costs a recovery at the
     // next start, never data that was committed.
+    busy_path: None,
     stop_grace: Some(25),
     // The first start makes the data directory, which takes longer on a slow
     // disk: it goes on, and who asked hears that it is starting. The answer
@@ -223,6 +230,7 @@ pub static PHPMYADMIN: Program = Program {
     server_mysql: true,
     launch: Launch::Serve,
     keep_prefix: true,
+    busy_path: None,
     stop_grace: None,
     ready: READY,
 };
@@ -255,6 +263,8 @@ pub static DB_STUDIO: Program = Program {
     server_mysql: false,
     launch: Launch::Serve,
     keep_prefix: false,
+    // A restore of some hundred megabytes outlasts its window.
+    busy_path: Some("/busy"),
     // A backup it writes is finished or removed.
     stop_grace: Some(5),
     ready: READY,

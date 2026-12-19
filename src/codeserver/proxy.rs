@@ -26,7 +26,7 @@
 //! ([`crate::server_mysql::phpmyadmin`]). `/api/dbstudio/mine/…` is the
 //! account's RAST DB Studio ([`super::DB_STUDIO`]), with the prefix removed.
 
-use std::{os::unix::fs::MetadataExt, sync::Arc};
+use std::{os::unix::fs::MetadataExt, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -46,6 +46,9 @@ use crate::{
     auth::{AdminUser, AuthUser},
     state::AppState,
 };
+
+/// How long a program gets to say whether it has work to finish.
+const BUSY_ANSWER: Duration = Duration::from_secs(5);
 
 /// Headers that belong to one connection, never passed on (`host` is kept:
 /// code-server checks a WebSocket's `Origin` against it).
@@ -272,6 +275,31 @@ async fn connect(state: &AppState, program: &Program, user: &AuthUser) -> Result
             Err(())
         }
     }
+}
+
+/// Whether the account's program says it has work to finish
+/// ([`Program::busy_path`]). One that does not answer in time, or not in this
+/// way (an older version), has none.
+pub(super) async fn busy(state: &AppState, program: &Program, user: &AuthUser) -> bool {
+    let Some(path) = program.busy_path else {
+        return false;
+    };
+    let asked = async {
+        let stream = connect(state, program, user).await.ok()?;
+        let request = Request::builder().uri(path).body(Body::empty()).ok()?;
+        let answer = http(program, stream, request, None).await.ok()?;
+        if answer.status() != StatusCode::OK {
+            return None;
+        }
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await.ok()?;
+        let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        body.get("busy")?.as_bool()
+    };
+    tokio::time::timeout(BUSY_ANSWER, asked)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// `/code/x?y` → `/x?y`; unchanged for a program that keeps the prefix.
