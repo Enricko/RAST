@@ -14027,6 +14027,10 @@ fn fake_worker(server: &TestServer) -> std::sync::Arc<std::sync::Mutex<Vec<Value
                         json!({})
                     }
                     "build" | "image" => {
+                        if request["do"] == "image" {
+                            let said = rast::studio::containers::log_line("#1 FROM scratch\n");
+                            let _ = write.write_all(said.as_bytes()).await;
+                        }
                         json!({"success": command != "false", "error": "it ended with 1"})
                     }
                     "exec" => {

@@ -21,9 +21,9 @@ use std::{
 
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{
-        unix::{OwnedReadHalf, OwnedWriteHalf},
+        unix::{pipe, OwnedReadHalf, OwnedWriteHalf},
         UnixListener, UnixStream,
     },
     sync::Semaphore,
@@ -43,8 +43,8 @@ use crate::{
     server_mysql::Place,
     studio::{
         containers::{
-            app_dir, check_env, control_socket, release_dir, valid_app, Listed, Request, APP_MOUNT,
-            APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
+            app_dir, check_env, control_socket, log_line, release_dir, valid_app, Listed, Request,
+            APP_MOUNT, APP_PORT, BUILD_TIMEOUT, DATA_MOUNT, EXEC_TIMEOUT, MAX_COMMAND,
         },
         mysql,
         plan::{DOCKERFILE, LANGUAGE_IMAGES},
@@ -64,6 +64,8 @@ const LABEL_RELEASE: &str = "rast.web.release";
 const LABEL_DATA: &str = "rast.web.data";
 /// The longest request line.
 const MAX_REQUEST: usize = 128 * 1024;
+/// The most of a build's log sent without the end of its line.
+const MAX_LOG_PART: usize = 64 * 1024;
 /// The shell of an app's terminal: bash when its image has one, else sh.
 /// RAST's account has no name in the image, so the prompt is where it is.
 const APP_SHELL: &str = r"if command -v bash >/dev/null 2>&1; then PS1='\w\$ ' exec bash --norc; else PS1='$ ' exec sh; fi";
@@ -662,35 +664,20 @@ impl WebApps {
     }
 
     /// Make the release's image from its Dockerfile ([`Request::Image`]).
-    async fn build_image(&self, app: &str, release: u32) -> Result<Value, Refusal> {
+    /// What Docker says goes to RAST, which adds it to the release's log: the
+    /// worker's service may only read the releases.
+    async fn build_image(
+        &self,
+        app: &str,
+        release: u32,
+        rast: &mut OwnedWriteHalf,
+    ) -> Result<Value, Refusal> {
         let folders = folders(&self.data_dir, app, release)?;
         let dockerfile = folders.app.join("Dockerfile");
         match std::fs::symlink_metadata(&dockerfile) {
             Ok(meta) if meta.file_type().is_file() => {}
             _ => return Err(Refusal::new("invalid", "the release has no Dockerfile")),
         }
-        // The log RAST readied, after what it says already; never a link in
-        // its place. The release's owner writes the tests' output after
-        // Docker's.
-        let log_path = folders.release.join(BUILD_LOG);
-        let mut log = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .append(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&log_path)
-                .map_err(|_| log_not_ready())?
-        };
-        if !log.metadata().is_ok_and(|meta| log_ready(&folders, &meta)) {
-            return Err(log_not_ready());
-        }
-        {
-            use std::io::Write as _;
-            let _ = writeln!(log, "\n{BUILD_HEADER}");
-        }
-        let out = log
-            .try_clone()
-            .map_err(|e| unavailable(format!("cannot write the build log: {e}")))?;
         let tag = image_tag(app, release);
         let mut build = args(&[
             "build",
@@ -707,20 +694,33 @@ impl WebApps {
         ]);
         build.push(dockerfile.into());
         build.push(folders.app.clone().into());
+        // One pipe for both streams keeps their lines in order.
+        let unread = |e: std::io::Error| unavailable(format!("cannot read what Docker says: {e}"));
+        let (said, out) = std::io::pipe().map_err(unread)?;
+        let said = pipe::Receiver::from_owned_fd(said.into()).map_err(unread)?;
         let mut docker = docker_command(&self.options);
         docker
             .args(build)
             .env("DOCKER_BUILDKIT", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(log));
-        let child = docker
+            .stderr(Stdio::from(out.try_clone().map_err(unread)?))
+            .stdout(Stdio::from(out));
+        let mut child = docker
             .spawn()
             .map_err(|e| unavailable(format!("cannot run Docker: {e}")))?;
-        match tokio::time::timeout(BUILD_TIMEOUT, child.wait_with_output()).await {
-            Ok(Ok(output)) => Ok(json!({
-                "success": output.status.success(),
-                "error": if output.status.success() { "" } else { "the Dockerfile did not build" },
+        // The pipe ends when Docker does, not with RAST's own ends of it.
+        drop(docker);
+        let built = async {
+            let _ = rast
+                .write_all(log_line(&format!("\n{BUILD_HEADER}\n")).as_bytes())
+                .await;
+            send_log(said, rast).await;
+            child.wait().await
+        };
+        match tokio::time::timeout(BUILD_TIMEOUT, built).await {
+            Ok(Ok(status)) => Ok(json!({
+                "success": status.success(),
+                "error": if status.success() { "" } else { "the Dockerfile did not build" },
             })),
             Ok(Err(e)) => Err(unavailable(format!("cannot run Docker: {e}"))),
             Err(_) => Err(Refusal::new(
@@ -1376,7 +1376,10 @@ impl WebApps {
                 }
                 Ok(json!({"success": output.success, "output": text}))
             }
-            Request::Image { app, release } => self.build_image(&app, release).await,
+            Request::Image { .. } => Err(Refusal::new(
+                "invalid",
+                "an image's log needs its connection",
+            )),
             Request::DropImages { app, release } => self.drop_images(&app, release).await,
             Request::Git {
                 app,
@@ -1475,10 +1478,38 @@ async fn handle(apps: Arc<WebApps>, stream: UnixStream) {
         return;
     }
     let answer = match request {
+        Ok(Request::Image { app, release }) => apps.build_image(&app, release, &mut write).await,
         Ok(request) => apps.answer(request).await,
         Err(refusal) => Err(refusal),
     };
     let _ = write.write_all(answer_line(answer).as_bytes()).await;
+}
+
+/// Send what a build says to RAST, whole lines at a time, until it ends. A
+/// build goes on when RAST is gone: what it says is then read and dropped.
+async fn send_log(mut said: impl AsyncRead + Unpin, rast: &mut (impl AsyncWrite + Unpin)) {
+    let mut chunk = vec![0; 8 * 1024];
+    let mut kept = Vec::new();
+    let mut heard = true;
+    loop {
+        let read = said.read(&mut chunk).await.unwrap_or(0);
+        kept.extend_from_slice(&chunk[..read]);
+        let line_end = kept.iter().rposition(|byte| *byte == b'\n');
+        let whole = match line_end {
+            _ if read == 0 => kept.len(),
+            Some(at) => at + 1,
+            None if kept.len() >= MAX_LOG_PART => kept.len(),
+            None => 0,
+        };
+        if heard && whole > 0 {
+            let line = log_line(&String::from_utf8_lossy(&kept[..whole]));
+            heard = rast.write_all(line.as_bytes()).await.is_ok();
+        }
+        kept.drain(..whole);
+        if read == 0 {
+            return;
+        }
+    }
 }
 
 /// The answer's line: `{ok: true, …}` or `{ok: false, code, message}`.
@@ -1615,6 +1646,45 @@ mod tests {
         assert!(!tests.contains("--publish") && !tests.contains("target=/data"));
         assert!(tests.contains("exec >>/release/build.log") && tests.contains(TESTS_HEADER));
         assert!(!tests.contains(BUILD_HEADER));
+    }
+
+    #[tokio::test]
+    async fn a_build_s_log_reaches_rast_in_whole_lines() {
+        let (mut docker, said) = tokio::io::duplex(64);
+        let (mut rast, heard) = tokio::io::duplex(1024 * 1024);
+        let build = tokio::spawn(async move {
+            // A character cut in two by the pipe stays whole.
+            docker.write_all(b"#1 FROM\n#2 \xe2\x9c").await.unwrap();
+            tokio::task::yield_now().await;
+            docker.write_all(b"\x93 copied\nno end").await.unwrap();
+            docker.write_all(&vec![b'x'; MAX_LOG_PART]).await.unwrap();
+        });
+        send_log(said, &mut rast).await;
+        build.await.unwrap();
+        drop(rast);
+        let mut text = String::new();
+        let mut heard = BufReader::new(heard);
+        while let Some(line) = read_line_capped(&mut heard, MAX_REQUEST).await.unwrap() {
+            let part: Value = serde_json::from_slice(&line).unwrap();
+            text.push_str(part["log"].as_str().unwrap());
+        }
+        let end = "x".repeat(MAX_LOG_PART);
+        assert!(text == format!("#1 FROM\n#2 \u{2713} copied\nno end{end}"));
+    }
+
+    #[tokio::test]
+    async fn a_build_goes_on_when_rast_is_gone() {
+        let (mut docker, said) = tokio::io::duplex(16);
+        let (mut rast, heard) = tokio::io::duplex(16);
+        drop(heard);
+        let build = tokio::spawn(async move {
+            for _ in 0..100 {
+                docker.write_all(b"one more line of the build\n").await?;
+            }
+            std::io::Result::Ok(())
+        });
+        send_log(said, &mut rast).await;
+        build.await.unwrap().unwrap();
     }
 
     #[test]

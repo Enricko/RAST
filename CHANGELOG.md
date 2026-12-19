@@ -27,6 +27,15 @@ this file by `scripts/changelog-section.sh`.
   single-host field prefill (`host`) and format-specific server secret
   generation (`hex64`, `base64-32`, `alphanumeric64`).
 
+### Fixed
+
+- **Web apps with a Dockerfile build on an installed server.** The Docker
+  worker's service may only read the releases, and an image's build failed
+  with "the release's build log is not ready" when the worker opened the log
+  to write Docker's output. The worker now sends the output to RAST, which
+  adds it to the log as it comes. Every app of the App Catalog is built from
+  a Dockerfile.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

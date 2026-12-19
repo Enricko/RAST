@@ -2034,14 +2034,10 @@ async fn build_image(
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("cannot prepare the release's files: {e}"))?;
         deploy::ready_log(&folder).map_err(|e| format!("cannot ready the build log: {e}"))?;
-        let request = Request::Image {
-            app: project.id.clone(),
-            release: number,
-        };
         let built = state
             .studio
             .client
-            .call(&request)
+            .image(&project.id, number, &folder)
             .await
             .map_err(|refused| refused.message)?;
         if built["success"] != Value::Bool(true) {
