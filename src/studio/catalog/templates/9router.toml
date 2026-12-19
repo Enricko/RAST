@@ -12,6 +12,7 @@ healthPath = ""
 openPath = "/"
 notes = [
   "Sign in to the dashboard with the initial password you set here, then connect your AI providers and create API keys.",
+  "9Router opens at an address of its own: its name under your base domain, or a domain you add in Domains.",
   "All router data, SQLite databases and provider settings persist in /data across redeploys.",
 ]
 
