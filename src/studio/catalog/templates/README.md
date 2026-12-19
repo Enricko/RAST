@@ -66,3 +66,6 @@ Rules enforced by the tests:
 - every `[[fields]]` key is used in `[env]`, and every `${KEY}` in `[env]` is
   either a declared field or (when `database = "mysql"`) a MySQL engine key;
 - every `[[files]]` path is relative and referenced by `dockerfile`.
+- no `chmod -R a+rX` over an image's own files: it copies every file into a new
+  layer, which takes minutes for a large app. Change only the files that need
+  it, with `find … -exec chmod a+rX {} +` as `9router.toml` does.

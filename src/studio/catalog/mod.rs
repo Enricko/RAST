@@ -904,6 +904,17 @@ mod tests {
         .is_err());
     }
 
+    /// `chmod -R` copies every file it visits into a new layer, even those
+    /// that stay as they are: minutes of disk work for a large app.
+    #[test]
+    fn dockerfiles_make_only_the_files_readable_that_need_it() {
+        for (id, _) in SOURCES {
+            let json = find(id).unwrap().to_json();
+            let dockerfile = json["dockerfile"].as_str().unwrap();
+            assert!(!dockerfile.contains("chmod -R a+rX"), "{id}");
+        }
+    }
+
     #[test]
     fn json_omits_internal_fields_and_includes_dockerfile() {
         let wp = find("wordpress").unwrap().to_json();

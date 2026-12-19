@@ -25,6 +25,6 @@ BLOB_STORAGE_PATH = "/data/storage"
 [dockerfile]
 text = '''
 FROM flowiseai/flowise:latest
-RUN chmod -R a+rX /usr/src
+RUN find /usr/src \( -type d ! -perm -0005 -o -type f ! -perm -0004 -o -type f -perm -0100 ! -perm -0001 \) -exec chmod a+rX {} +
 EXPOSE 3000
 '''
