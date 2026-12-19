@@ -6,6 +6,7 @@
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { detectPlatform } from "../../core/os-key";
+import { TerminalCopies } from "../../core/terminal-copy";
 import { CTRL_V, pasteKey, TerminalPaste } from "../../core/terminal-paste";
 import { copyText, errorMessage } from "../../core/ui";
 import { shortcutFor, themeColors, type TerminalPrefs, type TerminalShortcut } from "./prefs";
@@ -296,6 +297,18 @@ export function mountShell(options: ShellOptions): ShellView {
     else ctx.toast.error("Could not copy");
   }
 
+  // What a program in the shell copies (Claude Code, tmux, vim).
+  const copies = new TerminalCopies(
+    async (text) => {
+      const focused = document.activeElement;
+      const done = await copyText(text);
+      // Without the clipboard's own interface the text went through a field.
+      if (focused instanceof HTMLElement && document.activeElement !== focused) focused.focus();
+      return done;
+    },
+    () => ctx.toast.error("The browser kept the clipboard closed: allow it for this page, then copy again."),
+  );
+
   async function pasteFromClipboard(): Promise<void> {
     if (phase !== "ready") return;
     // A copied picture is typed as its path.
@@ -352,6 +365,8 @@ export function mountShell(options: ShellOptions): ShellView {
       fit = new xterm.FitAddon();
       term.loadAddon(fit);
       term.open(screen);
+      copies.take(term);
+      for (const type of ["keydown", "mousedown", "mouseup"]) screen.addEventListener(type, () => copies.act(), true);
       fitSoon();
       term.onData((data) => send(encoder.encode(data)));
       term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));

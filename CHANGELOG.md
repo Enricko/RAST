@@ -29,6 +29,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Copying from Claude Code in a terminal works.** Its full-screen view takes
+  the mouse and copies a selection by itself when the button is let go, as
+  tmux and vim do, with a terminal's copy sequence (OSC 52). VS Code in a
+  browser only remembered such a copy itself, and RAST's Terminal left it
+  out, so the computer's clipboard stayed as it was. Both put it on the
+  clipboard now, when it comes soon after a key or a click; a program that
+  asks for what is on the clipboard gets no answer.
 - **The storage widget no longer keeps the disk busy.** "My Storage" on the
   desktop asks every minute, in every browser, and RAST read through the
   whole home folder each time to sort its files by type. With development
