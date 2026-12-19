@@ -34,7 +34,8 @@ JWT_SECRET = "${JWT_SECRET}"
 [dockerfile]
 text = '''
 FROM decolua/9router:latest
-RUN chmod -R a+rX /app && mkdir -p /app/.next/cache && chmod -R a+rwX /app/.next
+RUN find /app \( -type d ! -perm -0005 -o -type f ! -perm -0004 -o -type f -perm -0100 ! -perm -0001 \) -exec chmod a+rX {} + \
+ && mkdir -p /app/.next/cache && chmod -R a+rwX /app/.next
 EXPOSE 20128
 ENTRYPOINT []
 CMD ["node", "custom-server.js"]

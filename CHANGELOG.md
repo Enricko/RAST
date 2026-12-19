@@ -9,6 +9,24 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
+  templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
+  `GET /v1/engine/catalog/{id}`, and
+  `POST /v1/engine/apps/{id}/releases/{n}/template`): 9Router, WordPress,
+  Ghost, Matomo, n8n, Open WebUI, PocketBase, Vaultwarden, Flowise, Directus,
+  Strapi, Uptime Kuma and Gitea. Each template unpacks a non-root `Dockerfile`
+  with `/data` persistence, optional RAST-managed MySQL socket wiring, URL
+  placeholder expansion (`{{BASE_URL}}`) and server-generated secrets, ready
+  for the regular `image` → `run` → `live` deploy pipeline.
+- **Docker app catalog templates.** Added 14 curated one-click templates to
+  Docker's App catalog: 9Router, Open WebUI, n8n, Ollama, LiteLLM Proxy,
+  Flowise, Vaultwarden, Ghost, PocketBase, Directus, Strapi, Umami, Plausible
+  Analytics and Matomo (alongside WordPress and the existing templates), with
+  single-host field prefill (`host`) and format-specific server secret
+  generation (`hex64`, `base64-32`, `alphanumeric64`).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
@@ -39,21 +57,6 @@ lists packages released long ago again. The database stays as it is.
 
 ### Added
 
-- **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
-  templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
-  `GET /v1/engine/catalog/{id}`, and
-  `POST /v1/engine/apps/{id}/releases/{n}/template`): 9Router, WordPress,
-  Ghost, Matomo, n8n, Open WebUI, PocketBase, Vaultwarden, Flowise, Directus,
-  Strapi, Uptime Kuma and Gitea. Each template unpacks a non-root `Dockerfile`
-  with `/data` persistence, optional RAST-managed MySQL socket wiring, URL
-  placeholder expansion (`{{BASE_URL}}`) and server-generated secrets, ready
-  for the regular `image` → `run` → `live` deploy pipeline.
-- **Docker app catalog templates.** Added 14 curated one-click templates to
-  Docker's App catalog: 9Router, Open WebUI, n8n, Ollama, LiteLLM Proxy,
-  Flowise, Vaultwarden, Ghost, PocketBase, Directus, Strapi, Umami, Plausible
-  Analytics and Matomo (alongside WordPress and the existing templates), with
-  single-host field prefill (`host`) and format-specific server secret
-  generation (`hex64`, `base64-32`, `alphanumeric64`).
 - **Pictures and files in a terminal.** A copied picture pasted into a
   shell of Terminal or a terminal of VS Code, with the paste key or Ctrl+V,
   and files dropped on it from the computer, are uploaded to

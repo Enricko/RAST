@@ -27,6 +27,7 @@ ENABLE_OLLAMA_API = "false"
 [dockerfile]
 text = '''
 FROM ghcr.io/open-webui/open-webui:main
-RUN chmod -R a+rX /app && mkdir -p /app/backend/data && chmod -R a+rwX /app/backend/data
+RUN find /app \( -type d ! -perm -0005 -o -type f ! -perm -0004 -o -type f -perm -0100 ! -perm -0001 \) -exec chmod a+rX {} + \
+ && mkdir -p /app/backend/data && chmod -R a+rwX /app/backend/data
 EXPOSE 8080
 '''
