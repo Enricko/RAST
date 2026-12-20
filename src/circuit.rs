@@ -56,12 +56,11 @@ pub fn routes() -> Router<AppState> {
 pub(crate) struct Accounts(Mutex<HashMap<i64, Arc<Mutex<()>>>>);
 
 impl Accounts {
-    async fn lock(&self, owner: i64) -> OwnedMutexGuard<()> {
+    pub(crate) async fn lock(&self, owner: i64) -> OwnedMutexGuard<()> {
         let lock = self.0.lock().await.entry(owner).or_default().clone();
         lock.lock_owned().await
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Board {
@@ -79,18 +78,23 @@ struct Start {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Save {
+    generation: String,
     path: String,
     revision: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+struct Active {
+    generation: String,
+}
 
 /// Persist the last project, never simulator liveness or the workspace bytes.
 /// A Core restart must not lose the worker owner/version needed for revocation.
 #[derive(Clone, Serialize, Deserialize)]
 struct Project {
+    #[serde(default)]
+    generation: String,
     version: String,
     #[serde(default)]
     package_revision: u32,
@@ -135,6 +139,7 @@ enum RunState {
 
 #[derive(Serialize)]
 struct Status {
+    generation: Option<String>,
     state: RunState,
     board: Option<Board>,
     path: Option<String>,
@@ -145,6 +150,10 @@ struct Status {
 
 fn report(state: RunState, project: Option<Project>) -> Json<Status> {
     Json(Status {
+        generation: project
+            .as_ref()
+            .filter(|_| state == RunState::Running)
+            .map(|p| p.generation.clone()),
         state,
         board: project.as_ref().map(|p| p.board),
         path: project.as_ref().and_then(|p| p.path.clone()),
@@ -211,6 +220,7 @@ enum Op {
 
 #[derive(Serialize)]
 struct Request<'a> {
+    generation: Option<&'a str>,
     op: Op,
     owner: i64,
     version: &'a str,
@@ -220,6 +230,9 @@ struct Request<'a> {
 
 #[derive(Deserialize)]
 struct Reply {
+    generation: Option<String>,
+    #[serde(default)]
+    conflict: bool,
     ok: bool,
     state: Option<RunState>,
     size: Option<usize>,
@@ -227,6 +240,7 @@ struct Reply {
 }
 
 struct Answer {
+    generation: Option<String>,
     state: RunState,
     bytes: Vec<u8>,
     io: BufReader<UnixStream>,
@@ -255,12 +269,24 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     }
     let reply: Reply = serde_json::from_slice(&line).map_err(|_| invalid())?;
     if !reply.ok {
+        if reply.conflict {
+            return Err(changed());
+        }
         return Err(AppError::unavailable(reply.error.unwrap_or_else(|| {
             "Circuit Studio worker refused the request".into()
         })));
     }
     let state = reply.state.ok_or_else(invalid)?;
     let size = reply.size.ok_or_else(invalid)?;
+    match (state, reply.generation.as_deref()) {
+        (RunState::Stopped, None) => (),
+        (RunState::Running, Some(id)) if valid_generation(id) => {
+            if request.op != Op::Status && request.generation != Some(id) {
+                return Err(changed());
+            }
+        }
+        _ => return Err(invalid()),
+    }
     if size > MAX_PROJECT || (request.op == Op::Save) != (size > 0) {
         return Err(invalid());
     }
@@ -276,13 +302,23 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     let mut data = vec![0; size];
     io.read_exact(&mut data).await.map_err(unavailable)?;
     Ok(Answer {
+        generation: reply.generation,
         state,
         bytes: data,
         io,
     })
 }
 
+pub(crate) fn valid_generation(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn changed() -> AppError {
+    AppError::conflict("The simulator session has changed")
+}
+
 struct Worker<'a> {
+    generation: Option<String>,
     socket: &'a Path,
     owner: i64,
     version: &'a str,
@@ -290,12 +326,15 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(state: &'a AppState, owner: i64, version: &'a str, board: Board) -> Self {
+    fn new(state: &'a AppState, owner: i64, version: &'a str, project: Option<&Project>) -> Self {
         Self {
             socket: &state.config.worker_socket,
             owner,
             version,
-            board,
+            board: project.map_or(Board::Classic, |p| p.board),
+            generation: project
+                .map(|p| p.generation.clone())
+                .filter(|g| valid_generation(g)),
         }
     }
 
@@ -313,6 +352,7 @@ impl<'a> Worker<'a> {
                 .await
                 .map_err(unavailable)?;
             let request = Request {
+                generation: self.generation.as_deref(),
                 op,
                 owner: self.owner,
                 version: self.version,
@@ -330,8 +370,8 @@ enum Command {
     Status,
     Start(Start),
     Save(Save),
-    Stop,
-    Restart,
+    Stop(Active),
+    Restart(Active),
 }
 
 async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Status>> {
@@ -354,16 +394,16 @@ async fn save(
 async fn stop(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(_): Json<Empty>,
+    Json(req): Json<Active>,
 ) -> AppResult<Json<Status>> {
-    execute(state, user, Command::Stop).await
+    execute(state, user, Command::Stop(req)).await
 }
 async fn restart(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(_): Json<Empty>,
+    Json(req): Json<Active>,
 ) -> AppResult<Json<Status>> {
-    execute(state, user, Command::Restart).await
+    execute(state, user, Command::Restart(req)).await
 }
 
 async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult<Json<Status>> {
@@ -373,14 +413,27 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
         let _guard = guard;
         let app = authorize(&state, &user).await?;
         let project = Project::read(&state, user.id).await?;
-        let board = project.as_ref().map_or(Board::Classic, |p| p.board);
-        let worker = Worker::new(&state, user.id, &app.version, board);
-        if matches!(command, Command::Stop) {
-            let stopped = worker.call(Op::Stop, &[]).await?;
-            return Ok(report(stopped.state, project));
+        let worker = Worker::new(&state, user.id, &app.version, project.as_ref());
+        let expected = match &command {
+            Command::Stop(active) | Command::Restart(active) => Some(&active.generation),
+            Command::Save(save) => Some(&save.generation),
+            _ => None,
+        };
+        if let Some(id) = expected {
+            if worker.generation.as_ref() != Some(id)
+                || !project.as_ref().is_some_and(|p| p.matches(&app))
+            {
+                return Err(changed());
+            }
         }
         let current = match worker.call(Op::Status, &[]).await {
-            Ok(answer) => answer.state,
+            Ok(answer) => {
+                if answer.state == RunState::Running && answer.generation != worker.generation {
+                    return Err(changed());
+                }
+                answer.state
+            }
+            Err(error @ AppError::Conflict(_)) => return Err(error),
             Err(error) if matches!(command, Command::Status) => {
                 let mut status = report(RunState::Failed, project);
                 status.0.error = Some(error.public_message());
@@ -389,6 +442,9 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
             Err(error) => return Err(error),
         };
         let running = current == RunState::Running;
+        if expected.is_some() && !running {
+            return Err(changed());
+        }
         if running && project.as_ref().is_none_or(|p| !p.matches(&app)) {
             return Err(AppError::conflict(
                 "simulator version changed; stop it first",
@@ -402,9 +458,9 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                         "stop the active workspace before starting another",
                     ));
                 }
-                launch(&state, &user, &app, req, false, project).await
+                launch(&state, &user, &app, req, None).await
             }
-            Command::Restart => {
+            Command::Restart(_) => {
                 let previous = project
                     .as_ref()
                     .ok_or_else(|| AppError::conflict("start a workspace first"))?;
@@ -412,12 +468,9 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                     board: previous.board,
                     path: previous.path.clone(),
                 };
-                launch(&state, &user, &app, req, running, project).await
+                launch(&state, &user, &app, req, Some(&worker)).await
             }
             Command::Save(req) => {
-                if !running {
-                    return Err(AppError::conflict("simulator is stopped"));
-                }
                 let mut project =
                     project.ok_or_else(|| AppError::conflict("no active workspace"))?;
                 let answer = worker.call(Op::Save, &[]).await?;
@@ -435,7 +488,10 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                 project.record(&state, user.id).await?;
                 Ok(report(answer.state, Some(project)))
             }
-            Command::Stop => unreachable!(),
+            Command::Stop(_) => {
+                let stopped = worker.call(Op::Stop, &[]).await?;
+                Ok(report(stopped.state, project))
+            }
         }
     })
     .await?
@@ -446,8 +502,7 @@ async fn launch(
     user: &AuthUser,
     app: &Arc<App>,
     req: Start,
-    stop_first: bool,
-    previous: Option<Project>,
+    previous: Option<&Worker<'_>>,
 ) -> AppResult<Json<Status>> {
     // Validate before stopping: a file may have moved or become unreadable.
     let (bytes, board, revision) = match &req.path {
@@ -462,12 +517,13 @@ async fn launch(
         }
         None => (Vec::new(), req.board, None),
     };
-    let worker = Worker::new(state, user.id, &app.version, board);
     recheck(state, user, app).await?;
-    if stop_first {
-        worker.call(Op::Stop, &[]).await?;
+    if let Some(previous) = previous {
+        previous.call(Op::Stop, &[]).await?;
+        recheck(state, user, app).await?;
     }
     let project = Project {
+        generation: uuid::Uuid::new_v4().simple().to_string(),
         version: app.version.clone(),
         package_revision: app.revision,
         board,
@@ -477,15 +533,10 @@ async fn launch(
     // Write intent before contacting the worker, so even a crash between
     // starting and receiving its reply leaves an owner for the reaper.
     project.record(state, user.id).await?;
-    let answer = match worker.call(Op::Start, &bytes).await {
-        Ok(answer) => answer,
-        Err(error) => {
-            if let Some(old) = previous {
-                old.record(state, user.id).await?;
-            }
-            return Err(error);
-        }
-    };
+    // A lost response is not a failed launch. Never restore older metadata:
+    // the worker may finish after our timeout or a Core restart.
+    let worker = Worker::new(state, user.id, &app.version, Some(&project));
+    let answer = worker.call(Op::Start, &bytes).await?;
     if let Err(error) = recheck(state, user, app).await {
         // Boot may outlive the entitlement or the initiating session. The
         // persisted intent also lets the reaper retry a failed stop.
@@ -562,19 +613,21 @@ async fn display(
         }))
 }
 
-fn hello(text: &str) -> Option<String> {
+fn hello(text: &str) -> Option<(String, String)> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Hello {
         #[serde(rename = "type")]
         kind: String,
         csrf: String,
+        generation: String,
     }
     if text.len() > 1024 {
         return None;
     }
     let msg: Hello = serde_json::from_str(text).ok()?;
-    (msg.kind == "rast.start").then_some(msg.csrf)
+    (msg.kind == "rast.start" && valid_generation(&msg.generation))
+        .then_some((msg.csrf, msg.generation))
 }
 
 fn close(code: u16, reason: &'static str) -> Message {
@@ -587,6 +640,7 @@ fn close(code: u16, reason: &'static str) -> Message {
 fn denied(error: AppError) -> Message {
     match error {
         AppError::Unauthorized(_) => close(4401, "session ended"),
+        AppError::Conflict(_) => close(4409, "simulator changed"),
         AppError::Forbidden(_) => close(4403, "access removed"),
         _ => close(1011, "display unavailable"),
     }
@@ -598,23 +652,25 @@ async fn open_display(mut socket: WebSocket, state: AppState, user: AuthUser, ap
         Ok(Some(Ok(Message::Text(text)))) => hello(&text),
         _ => None,
     };
-    if !token.is_some_and(|t| csrf::verify_token(&t, &state.secrets, &user.session_id)) {
+    let Some((_, generation)) =
+        token.filter(|(t, _)| csrf::verify_token(t, &state.secrets, &user.session_id))
+    else {
         let _ = timeout(
             HANDSHAKE,
             socket.send(close(4403, "invalid display handshake")),
         )
         .await;
         return;
-    }
+    };
     let mut events = state.events.subscribe();
     let attach = async {
         let _guard = state.circuit.lock(user.id).await;
         recheck(&state, &user, &app).await?;
         let project = Project::read(&state, user.id)
             .await?
-            .filter(|p| p.matches(&app))
+            .filter(|p| p.matches(&app) && p.generation == generation)
             .ok_or_else(|| AppError::conflict("start the simulator first"))?;
-        let worker = Worker::new(&state, user.id, &app.version, project.board);
+        let worker = Worker::new(&state, user.id, &app.version, Some(&project));
         let answer = worker.call(Op::Display, &[]).await?;
         recheck(&state, &user, &app).await?;
         Ok::<_, AppError>((worker, answer.io))
@@ -727,14 +783,17 @@ async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
     if !state.apps.known() {
         return Ok(());
     }
-    if let Some(app) = app.filter(|app| project.matches(app)) {
+    if let Some(app) =
+        app.filter(|app| project.matches(app) && valid_generation(&project.generation))
+    {
         if let Some(user) = account(state, owner).await? {
             if !user.must_change_password
                 && may_open(state, &user, &app).await?
                 && !totp::enrollment_pending(&state.db, user.role, owner).await?
-                && pro::require(state).await.is_ok()
             {
-                return Ok(());
+                if pro::require(state).await.is_ok() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -742,9 +801,14 @@ async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
     if !state.apps.known() {
         return Ok(());
     }
-    Worker::new(state, owner, &project.version, project.board)
-        .call(Op::Stop, &[])
-        .await?;
+    let mut worker = Worker::new(state, owner, &project.version, Some(&project));
+    // Resolve pre-generation records without ever issuing an unscoped stop.
+    if worker.generation.is_none() {
+        worker.generation = worker.call(Op::Status, &[]).await?.generation;
+    }
+    if worker.generation.is_some() {
+        worker.call(Op::Stop, &[]).await?;
+    }
     sqlx::query("DELETE FROM settings WHERE key = ?")
         .bind(format!("{KEY}{owner}"))
         .execute(&state.db)
@@ -763,12 +827,6 @@ pub(crate) fn spawn_reaper(state: &AppState) {
                 _ = ticks.tick() => (),
                 _ = &mut shutdown => break,
             }
-            state
-                .circuit
-                .0
-                .lock()
-                .await
-                .retain(|_, lock| Arc::strong_count(lock) > 1);
             if !state.apps.known() {
                 continue;
             }
@@ -823,8 +881,10 @@ mod tests {
         headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
         assert!(!same_origin(&cfg, peer, &headers));
         assert_eq!(
-            hello(r#"{"type":"rast.start","csrf":"token"}"#).as_deref(),
-            Some("token")
+            hello(
+                r#"{"type":"rast.start","csrf":"token","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+            ),
+            Some(("token".into(), "a".repeat(32)))
         );
         assert!(hello(r#"{"type":"rast.start","csrf":"token","owner":1}"#).is_none());
         assert!(hello(r#"{"type":"rast.ready","csrf":"token"}"#).is_none());
@@ -837,9 +897,9 @@ mod tests {
         let accounts = Accounts::default();
         let first = accounts.lock(1).await;
         let _second = accounts.lock(2).await;
-        assert!(accounts.0.lock().await[&1].try_lock().is_err());
+        assert!(accounts.locks.lock().await[&1].try_lock().is_err());
         drop(first);
-        assert!(accounts.0.lock().await[&1].try_lock().is_ok());
+        assert!(accounts.locks.lock().await[&1].try_lock().is_ok());
     }
 
     async fn with_reply(op: Op, reply: &[u8]) -> AppResult<Answer> {
@@ -847,6 +907,7 @@ mod tests {
         peer.write_all(reply).await.unwrap();
         peer.shutdown().await.unwrap();
         let req = Request {
+            generation: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             op,
             owner: 7,
             version: "1.2.3",
@@ -860,7 +921,7 @@ mod tests {
     async fn preserves_bytes_after_control_line_and_checks_lengths() {
         let mut answer = with_reply(
             Op::Display,
-            b"{\"ok\":true,\"state\":\"running\",\"size\":0}\nRFB 003.008\n",
+            b"{\"ok\":true,\"state\":\"running\",\"generation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":0}\nRFB 003.008\n",
         )
         .await
         .unwrap();
@@ -869,16 +930,19 @@ mod tests {
         assert_eq!(&banner, b"RFB 003.008\n");
         let save = with_reply(
             Op::Save,
-            b"{\"ok\":true,\"state\":\"running\",\"size\":4}\nPK\x03\x04",
+            b"{\"ok\":true,\"state\":\"running\",\"generation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":4}\nPK\x03\x04",
         )
         .await
         .unwrap();
         assert_eq!(save.bytes, b"PK\x03\x04");
+        for op in [Op::Display, Op::Save, Op::Start, Op::Touch] {
+            assert!(matches!(with_reply(op, b"{\"ok\":true,\"state\":\"running\",\"generation\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":0}\n").await, Err(AppError::Conflict(_))));
+        }
         for invalid in [
             "{\"ok\":false,\"error\":\"not running\"}\n",
-            "{\"ok\":true,\"state\":\"running\",\"size\":16777217}\n",
-            "{\"ok\":true,\"state\":\"running\",\"size\":2}\nx",
-            "{\"ok\":true,\"state\":\"running\",\"size\":1}",
+            "{\"ok\":true,\"state\":\"running\",\"generation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":16777217}\n",
+            "{\"ok\":true,\"state\":\"running\",\"generation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":2}\nx",
+            "{\"ok\":true,\"state\":\"running\",\"generation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1}",
         ] {
             assert!(with_reply(Op::Save, invalid.as_bytes()).await.is_err());
         }
@@ -921,9 +985,9 @@ mod tests {
         let pro = pro::tests::fixture(&server.state, false);
         for (op, data) in [
             ("start", json!({"board":"classic"})),
-            ("save", json!({"path":"/lab.pzw"})),
-            ("restart", json!({})),
-            ("stop", json!({})),
+            ("save", json!({"path":"/lab.pzw", "generation":"stale"})),
+            ("restart", json!({"generation":"stale"})),
+            ("stop", json!({"generation":"stale"})),
         ] {
             let (code, _, result) = server
                 .request(
@@ -944,6 +1008,7 @@ mod tests {
         pro.send(true).unwrap();
         // Only the Unix peers are fixtures; auth, router, app host and DB are real.
         let broker = tokio::spawn(async move {
+            let mut generation = None;
             for (op, board, state) in [
                 ("status", "classic", "stopped"),
                 ("start", "c3", "running"),
@@ -957,11 +1022,17 @@ mod tests {
                 let mut io = BufReader::new(io);
                 let mut line = String::new();
                 io.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if op == "start" {
+                    let id = request["generation"].as_str().unwrap();
+                    assert!(valid_generation(id));
+                    generation = Some(id.to_owned());
+                }
                 assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                    json!({"op":op,"owner":owner,"version":"1.0.0","board":board,"size":0})
+                    request,
+                    json!({"op":op,"owner":owner,"version":"1.0.0","board":board,"size":0,"generation":generation})
                 );
-                let reply = json!({"ok":true,"state":state,"size":0});
+                let reply = json!({"ok":true,"state":state,"size":0,"generation":(state=="running").then_some(&generation)});
                 io.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             }
         });
@@ -971,7 +1042,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{result}");
         assert_eq!(
             result,
-            json!({"state":"running","board":"c3","path":null,"revision":null})
+            json!({"state":"running","board":"c3","path":null,"revision":null,"generation":result["generation"]})
         );
         assert_eq!(
             server

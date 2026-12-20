@@ -37,7 +37,7 @@ const QUICK: Duration = Duration::from_secs(15);
 const BAD: &str = "Invalid Circuit Studio request";
 const DOCKER: &str = "Circuit Studio cannot reach Docker";
 const PACKAGE: &str = "Install the verified Circuit Studio package in App Center";
-const STOPPED: &str = "Circuit Studio is not running";
+const CHANGED: &str = "The simulator session has changed";
 const SAVE_FAILED: &str = "Could not save the simulator workspace";
 const DISPLAY_FAILED: &str = "Could not connect to the simulator display";
 type Result<T> = std::result::Result<T, &'static str>;
@@ -80,6 +80,7 @@ impl Board {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    generation: Option<String>,
     op: Op,
     owner: i64,
     version: String,
@@ -93,7 +94,11 @@ impl Request {
             return Err(BAD);
         }
         let r: Self = serde_json::from_str(line).map_err(|_| BAD)?;
-        if r.owner <= 0
+        if r.generation
+            .as_deref()
+            .is_some_and(|id| !crate::circuit::valid_generation(id))
+            || (r.op != Op::Status && r.generation.is_none())
+            || r.owner <= 0
             || !valid_version(&r.version)
             || r.version == "current"
             || r.size > MAX_PZW
@@ -189,11 +194,6 @@ impl Stage {
         board: Board,
         mut workspace: Vec<u8>,
     ) -> io::Result<Self> {
-        if package.bytes("image.id", 128)?.trim_ascii() != IMAGE.as_bytes()
-            || package.bytes("image.sha256", 128)?.trim_ascii() != ARCHIVE.as_bytes()
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         if workspace.is_empty() {
             workspace = package.bytes(board.fixture(), MAX_PZW)?;
         }
@@ -392,6 +392,7 @@ impl Display {
 }
 
 struct Lab {
+    generation: String,
     id: String,
     version: String,
     board: Board,
@@ -430,9 +431,9 @@ impl Lab {
 
 enum Reply {
     Stopped,
-    Running,
-    Saved(Vec<u8>),
-    Display(Display),
+    Running(String),
+    Saved(String, Vec<u8>),
+    Display(String, Display),
 }
 
 struct Broker {
@@ -443,6 +444,9 @@ struct Broker {
     // Serialise only creation and orphan reconciliation. A live lab can
     // still be saved, attached or stopped during another account's boot.
     creation: Mutex<()>,
+    // Serialize a launch with subsequent status/cleanup even when Core has
+    // disconnected and creation is queued behind a different account.
+    accounts: crate::circuit::Accounts,
     labs: StdMutex<HashMap<i64, Arc<Mutex<Lab>>>>,
 }
 
@@ -568,7 +572,7 @@ impl Broker {
         {
             let labs = self.labs.lock().unwrap();
             if labs.contains_key(&req.owner) {
-                return Err("Stop the current simulator before starting another");
+                return Err(CHANGED);
             }
             if labs.len() >= MAX_LABS {
                 return Err("All Circuit Studio sessions are in use");
@@ -651,7 +655,9 @@ impl Broker {
             let _ = self.remove(id).await;
             return Err("Simulator did not become ready; check the workspace and board");
         }
+        let generation = req.generation.clone().ok_or(BAD)?;
         let lab = Lab {
+            generation: generation.clone(),
             id: id.to_owned(),
             version: req.version.clone(),
             board: req.board,
@@ -662,28 +668,26 @@ impl Broker {
             .lock()
             .unwrap()
             .insert(req.owner, Arc::new(Mutex::new(lab)));
-        Ok(Reply::Running)
+        Ok(Reply::Running(generation))
     }
 
     async fn request(&self, req: Request, bytes: Vec<u8>) -> Result<Reply> {
+        let _account = self.accounts.lock(req.owner).await;
         if req.op == Op::Start {
             return self.launch(&req, bytes).await;
         }
         let stopped = match req.op {
             Op::Status | Op::Stop => Ok(Reply::Stopped),
-            _ => Err(STOPPED),
+            _ => Err(CHANGED),
         };
-        let mut slot = self.labs.lock().unwrap().get(&req.owner).cloned();
-        if req.op == Op::Stop && slot.is_none() {
-            // Core can time out or restart while the worker is still booting.
-            // Do not acknowledge cleanup until any such launch has settled.
-            let _guard = self.creation.lock().await;
-            slot = self.labs.lock().unwrap().get(&req.owner).cloned();
-        }
+        let slot = self.labs.lock().unwrap().get(&req.owner).cloned();
         let Some(slot) = slot else {
             return stopped;
         };
         let lab = slot.lock().await;
+        if req.op != Op::Status && req.generation.as_ref() != Some(&lab.generation) {
+            return Err(CHANGED);
+        }
         let state = self.inventory().await?.get(&lab.id).copied();
         if req.op == Op::Stop || state != Some(true) || lab.lease.expired() {
             if state.is_some() {
@@ -693,15 +697,18 @@ impl Broker {
             return stopped;
         }
         if req.op == Op::Status {
-            return Ok(Reply::Running);
+            return Ok(Reply::Running(lab.generation.clone()));
         }
         if req.version != lab.version || req.board != lab.board {
-            return Err("The simulator session has changed");
+            return Err(CHANGED);
         }
         let reply = match req.op {
-            Op::Touch => Reply::Running,
-            Op::Save => Reply::Saved(lab.save(&self.options).await?),
-            Op::Display => Reply::Display(Display::open(&self.options, &lab).await?),
+            Op::Touch => Reply::Running(lab.generation.clone()),
+            Op::Save => Reply::Saved(lab.generation.clone(), lab.save(&self.options).await?),
+            Op::Display => Reply::Display(
+                lab.generation.clone(),
+                Display::open(&self.options, &lab).await?,
+            ),
             _ => return Err(BAD),
         };
         lab.lease.touch();
@@ -729,19 +736,19 @@ async fn handle(broker: Arc<Broker>, socket: UnixStream) {
         _ => Err(BAD),
     };
     let header = match &reply {
-        Err(error) => json!({"ok":false,"error":error}),
+        Err(error) => json!({"ok":false,"error":error,"conflict":*error == CHANGED}),
         Ok(value) => {
-            let state = if matches!(value, Reply::Stopped) {
-                "stopped"
-            } else {
+            let (generation, size) = match value {
+                Reply::Stopped => (None, 0),
+                Reply::Running(id) | Reply::Display(id, _) => (Some(id), 0),
+                Reply::Saved(id, data) => (Some(id), data.len()),
+            };
+            let state = if generation.is_some() {
                 "running"
-            };
-            let size = if let Reply::Saved(data) = value {
-                data.len()
             } else {
-                0
+                "stopped"
             };
-            json!({"ok":true,"state":state,"size":size})
+            json!({"ok":true,"state":state,"generation":generation,"size":size})
         }
     };
     if !matches!(
@@ -751,10 +758,10 @@ async fn handle(broker: Arc<Broker>, socket: UnixStream) {
         return;
     }
     match reply {
-        Ok(Reply::Saved(bytes)) => {
+        Ok(Reply::Saved(_, bytes)) => {
             let _ = timeout(QUICK, stream.write_all(&bytes)).await;
         }
-        Ok(Reply::Display(display)) => display.relay(&mut stream).await,
+        Ok(Reply::Display(_, display)) => display.relay(&mut stream).await,
         _ => (),
     }
 }
@@ -867,13 +874,15 @@ mod tests {
 
     #[test]
     fn strict_header() {
-        let valid = json!({"op":"start","owner":1,"version":"0.1.0","board":"c3","size":0});
+        let valid = json!({"generation":"a".repeat(32),"op":"start","owner":1,"version":"0.1.0","board":"c3","size":0});
         let parse = |v: &Value| Request::parse(&format!("{v}\n"));
         assert!(parse(&valid).is_ok());
         assert!(Request::parse(&valid.to_string()).is_err());
         for (field, value) in [
             ("op", json!("exec")),
             ("owner", json!(-1)),
+            ("generation", json!(null)),
+            ("generation", json!("invalid")),
             ("version", json!("../foo")),
             ("version", json!("current")),
             ("board", json!("other")),
@@ -914,8 +923,9 @@ mod tests {
         let mut options = WorkerOptions::from_config(&cfg);
         options.docker_bin = dir.path().join("unused");
         let service = start(&cfg, &Arc::new(options)).unwrap();
-        let boot = service.broker.creation.lock().await;
+        let boot = service.broker.accounts.lock(1).await;
         let request = Request {
+            generation: Some("a".repeat(32)),
             op: Op::Stop,
             owner: 1,
             board: Board::C3,
@@ -953,7 +963,7 @@ mod tests {
     impl Client<'_> {
         async fn call(&self, op: &str, input: &[u8]) -> (Value, BufReader<UnixStream>) {
             let mut io = BufReader::new(UnixStream::connect(self.socket).await.unwrap());
-            let header = json!({"op":op,"owner":self.owner,"version":"0.1.0","board":self.board,"size":input.len()});
+            let header = json!({"generation":format!("{:032x}",self.owner),"op":op,"owner":self.owner,"version":"0.1.0","board":self.board,"size":input.len()});
             io.write_all(format!("{header}\n").as_bytes())
                 .await
                 .unwrap();
@@ -967,7 +977,7 @@ mod tests {
             let (reply, _) = self.call(op, input).await;
             assert_eq!(
                 reply,
-                json!({"ok":true,"state":state,"size":0}),
+                json!({"ok":true,"state":state,"size":0,"generation":(state=="running").then(||format!("{:032x}",self.owner))}),
                 "{op} {}",
                 self.board
             );

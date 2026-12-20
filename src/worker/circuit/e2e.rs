@@ -216,7 +216,7 @@ impl Session {
             .1
     }
 
-    async fn display(&self, csrf: &str) -> WebSocketStream<TcpStream> {
+    async fn display(&self, csrf: &str, generation: &Value) -> WebSocketStream<TcpStream> {
         let mut req = format!("ws://{}{API}/display", self.addr)
             .into_client_request()
             .unwrap();
@@ -228,7 +228,7 @@ impl Session {
         );
         let stream = TcpStream::connect(self.addr).await.unwrap();
         let (mut ws, _) = client_async(req, stream).await.unwrap();
-        let hello = json!({"type": "rast.start", "csrf": csrf});
+        let hello = json!({"type": "rast.start", "csrf": csrf, "generation": generation});
         ws.send(Message::Text(hello.to_string().into()))
             .await
             .unwrap();
@@ -292,7 +292,7 @@ async fn exercise(state: &AppState, broker: &Broker) {
     assert_eq!(started["board"], "classic");
     alice.circuit("start", fixture, S::CONFLICT).await;
     assert_eq!(
-        boss.circuit("stop", json!({}), S::OK).await["state"],
+        boss.circuit("status", Value::Null, S::OK).await["state"],
         "stopped"
     );
     assert_eq!(
@@ -302,11 +302,17 @@ async fn exercise(state: &AppState, broker: &Broker) {
     assert_eq!(broker.inventory().await.unwrap().len(), 1);
 
     // A valid CSRF token for a different session is still the wrong one.
-    let mut rejected = alice.display(&boss.csrf).await;
+    let mut rejected = alice.display(&boss.csrf, &started["generation"]).await;
     assert!(
         matches!(frame(&mut rejected).await, Message::Close(Some(f)) if u16::from(f.code) == 4403)
     );
-    let saved = alice.circuit("save", json!({"path": PATH}), S::OK).await;
+    let saved = alice
+        .circuit(
+            "save",
+            json!({"path": PATH,"generation":started["generation"]}),
+            S::OK,
+        )
+        .await;
     assert_eq!(saved["path"], PATH);
     let file = state.storage.home_dir("alice").join("experiment.pzw");
     let bytes = fs::read(&file).unwrap();
@@ -321,13 +327,15 @@ async fn exercise(state: &AppState, broker: &Broker) {
     alice
         .circuit(
             "save",
-            json!({"path": PATH, "revision": "0".repeat(64)}),
+            json!({"path": PATH, "revision": "0".repeat(64), "generation":started["generation"]}),
             S::CONFLICT,
         )
         .await;
     assert_eq!(fs::read(file).unwrap(), bytes);
     assert_eq!(
-        alice.circuit("stop", json!({}), S::OK).await["state"],
+        alice
+            .circuit("stop", json!({"generation":started["generation"]}), S::OK)
+            .await["state"],
         "stopped"
     );
     assert!(broker.inventory().await.unwrap().is_empty());
@@ -336,8 +344,11 @@ async fn exercise(state: &AppState, broker: &Broker) {
     let reopened = alice
         .circuit("start", json!({"path": PATH, "board": "c3"}), S::OK)
         .await;
-    assert_eq!(reopened, saved);
-    let mut ws = alice.display(&alice.csrf).await;
+    assert_ne!(reopened["generation"], saved["generation"]);
+    for key in ["state", "board", "path", "revision"] {
+        assert_eq!(reopened[key], saved[key]);
+    }
+    let mut ws = alice.display(&alice.csrf, &reopened["generation"]).await;
     let Message::Text(ready) = frame(&mut ws).await else {
         panic!("expected rast.ready")
     };
@@ -421,6 +432,101 @@ fn window(state: &AppState) {
 }
 
 #[tokio::test]
+async fn lost_start_reply_preserves_new_generation_and_rejects_stale_tabs() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+    use StatusCode as S;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, listener) = setup(&dir).await;
+    window(&state);
+    let _pro = crate::circuit::pro::tests::fixture(&state, true);
+    let server = serve(listener, api::router(state.clone()));
+    let tab = Session::login(&state, "viewer", Role::Admin).await;
+    let socket = state.config.worker_socket.with_file_name("circuit.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let worker = UnixListener::bind(socket).unwrap();
+    let peer = tokio::spawn(async move {
+        let mut active = Value::Null;
+        let mut launches = 0;
+        for expected in [
+            "status", "start", "status", "stop", "status", "start", "status", "status", "status",
+            "stop", "start", "status", "stop",
+        ] {
+            let (stream, _) = worker.accept().await.unwrap();
+            let mut io = BufReader::new(stream);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], expected);
+            match expected {
+                "start" => {
+                    assert!(active.is_null());
+                    launches += 1;
+                    active = req["generation"].clone();
+                    assert!(active.is_string());
+                    if launches == 2 {
+                        // Core loses the response. B finishes only after the
+                        // next probe is already queued, with the same board as A.
+                        drop(io);
+                        sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+                "stop" => {
+                    assert_eq!(req["generation"], active);
+                    active = Value::Null;
+                }
+                _ => (),
+            }
+            let run = if active.is_null() {
+                "stopped"
+            } else {
+                "running"
+            };
+            let reply = json!({"ok":true,"state":run,"size":0,"generation":active});
+            io.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        }
+    });
+    let a = tab
+        .circuit("start", json!({"board":"classic"}), S::OK)
+        .await;
+    let old = json!({"generation":a["generation"]});
+    let idle = tab.circuit("stop", old.clone(), S::OK).await;
+    assert!(idle["generation"].is_null());
+    tab.circuit("start", json!({"board":"classic"}), S::SERVICE_UNAVAILABLE)
+        .await;
+    let b = tab.circuit("status", Value::Null, S::OK).await;
+    assert!(b["generation"].is_string());
+    assert_ne!(a["generation"], b["generation"]);
+    tab.circuit("start", json!({"board":"c3"}), S::CONFLICT)
+        .await;
+    tab.circuit(
+        "save",
+        json!({"generation": a["generation"], "path": PATH}),
+        S::CONFLICT,
+    )
+    .await;
+    for op in ["stop", "restart"] {
+        tab.circuit(op, old.clone(), S::CONFLICT).await;
+    }
+    let mut stale = tab.display(&tab.csrf, &a["generation"]).await;
+    assert!(
+        matches!(frame(&mut stale).await, Message::Close(Some(f)) if u16::from(f.code) == 4409)
+    );
+    let c = tab
+        .circuit("restart", json!({"generation":b["generation"]}), S::OK)
+        .await;
+    assert_ne!(b["generation"], c["generation"]);
+    tab.circuit("stop", json!({"generation":c["generation"]}), S::OK)
+        .await;
+    peer.await.unwrap();
+    server.abort();
+    state.events.begin_shutdown();
+}
+
+#[tokio::test]
 async fn entitlement_revoked_while_display_is_open() {
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -449,7 +555,7 @@ async fn entitlement_revoked_while_display_is_open() {
             let req: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req["owner"], owner);
             assert_eq!(req["op"], op);
-            let reply = json!({"ok":true,"state":run,"size":0});
+            let reply = json!({"ok":true,"state":run,"size":0,"generation":req["generation"]});
             io.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
             if op == "display" {
                 let mut buf = [0u8; 1];
@@ -457,9 +563,10 @@ async fn entitlement_revoked_while_display_is_open() {
             }
         }
     });
-    user.circuit("start", json!({"board":"classic"}), StatusCode::OK)
+    let started = user
+        .circuit("start", json!({"board":"classic"}), StatusCode::OK)
         .await;
-    let mut ws = user.display(&user.csrf).await;
+    let mut ws = user.display(&user.csrf, &started["generation"]).await;
     assert!(matches!(frame(&mut ws).await, Message::Text(msg) if msg.contains("rast.ready")));
     pro.send(false).unwrap();
     state.events.publish("settings.changed", json!({}));
@@ -523,7 +630,7 @@ async fn circuit_core_round_trip() {
     let broker = service.broker.clone();
     assert!(broker.base.starts_with(dir.path().canonicalize().unwrap()));
     assert!(
-        broker.have_image().await,
+        broker.have_image(super::IMAGE).await,
         "local Docker must already have {}",
         super::IMAGE
     );
