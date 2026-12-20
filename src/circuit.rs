@@ -4,7 +4,12 @@
 mod files;
 pub(crate) mod pro;
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
@@ -22,7 +27,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     sync::{broadcast::error::RecvError, Mutex, OwnedMutexGuard, Semaphore},
-    time::{interval, timeout, Instant, MissedTickBehavior},
+    time::{interval, timeout, MissedTickBehavior},
 };
 
 use crate::{
@@ -52,15 +57,52 @@ pub fn routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
-#[derive(Default)]
-pub(crate) struct Accounts(Mutex<HashMap<i64, Arc<Mutex<()>>>>);
+pub(crate) struct Accounts {
+    locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+    grace: Mutex<HashMap<i64, Instant>>,
+}
+impl Default for Accounts {
+    fn default() -> Self {
+        Self {
+            locks: Mutex::new(HashMap::new()),
+            grace: Mutex::new(HashMap::new()),
+        }
+    }
+}
 
 impl Accounts {
     pub(crate) async fn lock(&self, owner: i64) -> OwnedMutexGuard<()> {
-        let lock = self.0.lock().await.entry(owner).or_default().clone();
+        let lock = {
+            let mut locks = self.locks.lock().await;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(owner).or_default().clone()
+        };
         lock.lock_owned().await
     }
+    async fn transient_grace(&self, owner: i64) -> bool {
+        const GRACE: Duration = Duration::from_secs(60);
+        let mut grace = self.grace.lock().await;
+        let now = Instant::now();
+        match grace.entry(owner) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(now);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if now.duration_since(*entry.get()) < GRACE {
+                    true
+                } else {
+                    entry.remove();
+                    false
+                }
+            }
+        }
+    }
+    async fn clear_grace(&self, owner: i64) {
+        self.grace.lock().await.remove(&owner);
+    }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Board {
@@ -791,8 +833,18 @@ async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
                 && may_open(state, &user, &app).await?
                 && !totp::enrollment_pending(&state.db, user.role, owner).await?
             {
-                if pro::require(state).await.is_ok() {
-                    return Ok(());
+                match pro::require(state).await {
+                    Ok(()) => {
+                        state.circuit.clear_grace(owner).await;
+                        return Ok(());
+                    }
+                    Err(AppError::Unavailable(_))
+                        if state.apps.get("pro").is_some()
+                            && state.circuit.transient_grace(owner).await =>
+                    {
+                        return Ok(())
+                    }
+                    Err(_) => (),
                 }
             }
         }

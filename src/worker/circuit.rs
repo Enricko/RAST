@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -45,6 +48,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 // A1's reviewed engine. Neither an arbitrary local tag nor an archive and
 // checksum replaced together by the web account may select another image.
 const IMAGE: &str = "sha256:2ef35259f854c42a46298a65d0c6ca433c85cc2f5c78c40903dee030358f418f";
+const CLASSIC: &str = "sha256:cec7938f766a526051f3752ede82d559ff559f68dd9f25504878391c687d4f78";
 const ARCHIVE: &str = "e50a84065eacb5d150214b4a5c3dc6b7b8c197b667172de009b1f9342ae3fde2";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -172,6 +176,26 @@ impl Package {
         }
         Ok(bytes)
     }
+
+    fn pin(&self) -> io::Result<&'static str> {
+        let image = self.bytes("image.id", 128)?;
+        let archive = self.bytes("image.sha256", 128)?;
+        if archive.trim_ascii() != ARCHIVE.as_bytes() || image.trim_ascii() != IMAGE.as_bytes() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let pin = match self.bytes("pin", 128) {
+            Ok(pin) => pin,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(IMAGE),
+            Err(error) => return Err(error),
+        };
+        match pin.trim_ascii() {
+            b"sha256:2ef35259f854c42a46298a65d0c6ca433c85cc2f5c78c40903dee030358f418f" => Ok(IMAGE),
+            b"sha256:cec7938f766a526051f3752ede82d559ff559f68dd9f25504878391c687d4f78" => {
+                Ok(CLASSIC)
+            }
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
 }
 
 fn fd_path(file: &File) -> PathBuf {
@@ -181,10 +205,13 @@ fn fd_path(file: &File) -> PathBuf {
 
 /// No account or group access to the directory. Docker binds the two
 /// individual files, which the engine's uid 1000 must be able to read.
-struct Stage(PathBuf);
+struct Stage {
+    path: PathBuf,
+    image: &'static str,
+}
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 impl Stage {
@@ -203,9 +230,12 @@ impl Stage {
         let relay = package.bytes("relay.py", 64 * 1024)?;
         let path = base.join(uuid::Uuid::new_v4().simple().to_string());
         fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let stage = Self(path);
+        let stage = Self {
+            path,
+            image: package.pin()?,
+        };
         for (name, data) in [("fixture.pzw", workspace), ("relay.py", relay)] {
-            let mut file = File::create_new(stage.0.join(name))?;
+            let mut file = File::create_new(stage.path.join(name))?;
             file.write_all(&data)?;
             file.set_permissions(Permissions::from_mode(0o444))?;
         }
@@ -215,7 +245,7 @@ impl Stage {
     /// Pass Docker the *same bytes* that were checked. A mutable package
     /// path, or even a second read of its inode, would allow a load race.
     fn checked_archive(&self, package: &Package) -> io::Result<File> {
-        let path = self.0.join("image");
+        let path = self.path.join("image");
         let mut snapshot = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -448,6 +478,7 @@ struct Broker {
     // disconnected and creation is queued behind a different account.
     accounts: crate::circuit::Accounts,
     labs: StdMutex<HashMap<i64, Arc<Mutex<Lab>>>>,
+    reaping: AtomicBool,
 }
 
 impl Broker {
@@ -461,14 +492,19 @@ impl Broker {
         Ok(output.stdout)
     }
 
-    async fn have_image(&self) -> bool {
-        self.docker(&["image", "inspect", "--format", "{{.Id}}", IMAGE], QUICK)
+    async fn have_image(&self, image: &str) -> bool {
+        self.docker(&["image", "inspect", "--format", "{{.Id}}", image], QUICK)
             .await
-            .is_ok_and(|s| s.trim() == IMAGE)
+            .is_ok_and(|s| s.trim() == image)
     }
 
     async fn prepare(&self, req: &Request, workspace: Vec<u8>) -> Result<Stage> {
-        let load = !self.have_image().await;
+        let load = {
+            // Package::pin is repeated in the blocking section below; this
+            // preflight only avoids loading an already-present reviewed digest.
+            let package = Package::open(&self.packages, &req.version).map_err(|_| PACKAGE)?;
+            !self.have_image(package.pin().map_err(|_| PACKAGE)?).await
+        };
         let (root, base, version, board) = (
             self.packages.clone(),
             self.base.clone(),
@@ -491,7 +527,7 @@ impl Broker {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if !matches!(timeout(Duration::from_secs(120),cmd.status()).await,Ok(Ok(exit)) if exit.success())
-                || !self.have_image().await
+                || !self.have_image(stage.image).await
             {
                 return Err("Could not load the verified Circuit Studio engine");
             }
@@ -566,6 +602,24 @@ impl Broker {
         Ok(())
     }
 
+    fn schedule_reap(self: &Arc<Self>, shutdown: bool) {
+        if self.reaping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let broker = self.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let _guard = broker.creation.lock().await;
+                broker.reap(shutdown).await
+            }
+            .await;
+            broker.reaping.store(false, Ordering::Release);
+            if let Err(error) = result {
+                tracing::warn!(error, "Circuit Studio cleanup failed");
+            }
+        });
+    }
+
     async fn launch(&self, req: &Request, bytes: Vec<u8>) -> Result<Reply> {
         let _guard = self.creation.lock().await;
         self.reap(false).await?;
@@ -582,7 +636,7 @@ impl Broker {
         let bind = |name: &str| {
             format!(
                 "type=bind,source={}/{name},target=/{name},readonly",
-                files.0.display()
+                files.path.display()
             )
         };
         let name = format!("rast-circuit-{}-{}", self.scope, req.owner);
@@ -628,7 +682,7 @@ impl Broker {
                     &bind("fixture.pzw"),
                     "--mount",
                     &bind("relay.py"),
-                    IMAGE,
+                    files.image,
                 ],
                 Duration::from_secs(45),
             )
@@ -816,7 +870,9 @@ pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> io::Result<Se
         base,
         scope,
         creation: Mutex::new(()),
+        accounts: Default::default(),
         labs: StdMutex::new(HashMap::new()),
+        reaping: AtomicBool::new(false),
     });
     Ok(Service {
         listener,
@@ -839,11 +895,7 @@ impl Service {
         loop {
             tokio::select! {
                 _=&mut shutdown=>break,
-                _=sweep.tick()=>{
-                    if let Ok(_guard)=self.broker.creation.try_lock() {
-                        if let Err(error)=self.broker.reap(false).await { tracing::warn!(error,"Circuit Studio cleanup failed"); }
-                    }
-                }
+                _=sweep.tick()=> self.broker.schedule_reap(false),
                 Some(result)=clients.join_next()=>{
                     if let Err(error)=result {tracing::warn!(%error,"Circuit Studio client failed");}
                 }
@@ -858,6 +910,7 @@ impl Service {
         }
         let _ = fs::remove_file(&self.socket);
         clients.shutdown().await;
+        let _guard = self.broker.creation.lock().await;
         if let Err(error) = self.broker.reap(true).await {
             tracing::warn!(
                 error,
