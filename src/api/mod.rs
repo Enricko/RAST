@@ -72,6 +72,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(docker::routes())
         .merge(terminal::routes())
         .merge(code::routes())
+        .merge(crate::circuit::routes())
         .merge(android::routes())
         .merge(mysql::routes())
         .merge(dbstudio::routes())

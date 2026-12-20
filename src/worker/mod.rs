@@ -46,6 +46,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod circuit;
 mod code;
 mod events;
 pub(crate) mod sandbox;
@@ -207,6 +208,11 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 tracing::warn!(error = %error, program = program.name, "workspaces are unavailable");
             }
         }
+    }
+    // Circuit Studio: disposable, offline simulators (no home mounts).
+    match circuit::start(&cfg, &options) {
+        Ok(labs) => workspaces.push(tokio::spawn(labs.serve(stopped(rx.clone())))),
+        Err(error) => tracing::warn!(error = %error, "Circuit Studio is unavailable"),
     }
     // Web Apps: a container per deployed app.
     match webapps::start(&cfg, &options) {

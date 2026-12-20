@@ -1,0 +1,1008 @@
+//! Circuit Studio is a window package. Core authenticates the account, reads
+//! its workspaces and bridges the display; only the worker runs simulators.
+
+mod files;
+pub(crate) mod pro;
+
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+
+use axum::{
+    extract::{
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, State,
+    },
+    http::{header, HeaderMap, Uri},
+    response::Response,
+    routing::{get, post},
+    Json, Router,
+};
+use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::{broadcast::error::RecvError, Mutex, OwnedMutexGuard, Semaphore},
+    time::{interval, timeout, Instant, MissedTickBehavior},
+};
+
+use crate::{
+    apphost::{proxy::may_open, App},
+    auth::{csrf, totp, AuthUser, PeerAddr},
+    codeserver::workspaces::account,
+    db,
+    error::{AppError, AppResult},
+    state::AppState,
+};
+
+pub(crate) const APP_ID: &str = "circuit-studio";
+const MAX_PROJECT: usize = 16 * 1024 * 1024;
+const CONTROL_LIMIT: u64 = 8192;
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const STALL: Duration = Duration::from_secs(15);
+const KEY: &str = "circuit.workspace.";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/circuit-studio/v1/status", get(status))
+        .route("/api/circuit-studio/v1/start", post(start))
+        .route("/api/circuit-studio/v1/save", post(save))
+        .route("/api/circuit-studio/v1/stop", post(stop))
+        .route("/api/circuit-studio/v1/restart", post(restart))
+        .route("/api/circuit-studio/v1/display", get(display))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[derive(Default)]
+pub(crate) struct Accounts(Mutex<HashMap<i64, Arc<Mutex<()>>>>);
+
+impl Accounts {
+    async fn lock(&self, owner: i64) -> OwnedMutexGuard<()> {
+        let lock = self.0.lock().await.entry(owner).or_default().clone();
+        lock.lock_owned().await
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Board {
+    Classic,
+    C3,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    board: Board,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    path: String,
+    revision: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+/// Persist the last project, never simulator liveness or the workspace bytes.
+/// A Core restart must not lose the worker owner/version needed for revocation.
+#[derive(Clone, Serialize, Deserialize)]
+struct Project {
+    version: String,
+    #[serde(default)]
+    package_revision: u32,
+    board: Board,
+    path: Option<String>,
+    revision: Option<String>,
+}
+
+impl Project {
+    fn matches(&self, app: &App) -> bool {
+        self.version == app.version && self.package_revision == app.revision
+    }
+
+    async fn read(state: &AppState, owner: i64) -> AppResult<Option<Self>> {
+        let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(format!("{KEY}{owner}"))
+            .fetch_optional(&state.db)
+            .await?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|_| AppError::internal("invalid Circuit Studio project metadata"))
+        })
+        .transpose()
+    }
+
+    async fn record(&self, state: &AppState, owner: i64) -> AppResult<()> {
+        let json =
+            serde_json::to_string(self).map_err(|_| AppError::internal("cannot encode project"))?;
+        db::set_setting(&state.db, &format!("{KEY}{owner}"), &json).await
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RunState {
+    Stopped,
+    Running,
+    // Synthesized only for a failed status probe, never accepted from the wire.
+    #[serde(skip_deserializing)]
+    Failed,
+}
+
+#[derive(Serialize)]
+struct Status {
+    state: RunState,
+    board: Option<Board>,
+    path: Option<String>,
+    revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn report(state: RunState, project: Option<Project>) -> Json<Status> {
+    Json(Status {
+        state,
+        board: project.as_ref().map(|p| p.board),
+        path: project.as_ref().and_then(|p| p.path.clone()),
+        revision: project.and_then(|p| p.revision),
+        error: None,
+    })
+}
+
+fn installed(state: &AppState) -> Option<Arc<App>> {
+    state
+        .apps
+        .get(APP_ID)
+        .filter(|app| app.package_id == APP_ID && app.spec.server.is_none())
+}
+
+/// Repeat the session and policy checks after waiting for the account lock,
+/// before committing worker output and during long-lived WebSockets.
+async fn authorize(state: &AppState, user: &AuthUser) -> AppResult<Arc<App>> {
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ? AND window_app IS NULL",
+    ).bind(&user.session_id).bind(user.id).bind(db::now_ms()).fetch_optional(&state.db).await?;
+    if active.is_none() {
+        return Err(AppError::Unauthorized("session ended"));
+    }
+    let current = account(state, user.id)
+        .await?
+        .ok_or(AppError::Unauthorized("account disabled"))?;
+    let app = installed(state).ok_or(AppError::Forbidden("Circuit Studio is not installed"))?;
+    if current.username != user.username
+        || current.role != user.role
+        || current.must_change_password
+        || current.quota_bytes != user.quota_bytes
+        || totp::enrollment_pending(&state.db, current.role, current.id).await?
+        || !may_open(state, &current, &app).await?
+    {
+        return Err(AppError::Forbidden("Circuit Studio access removed"));
+    }
+    pro::require(state).await?;
+    if !installed(state).is_some_and(|now| Arc::ptr_eq(&now, &app)) {
+        return Err(AppError::Forbidden("Circuit Studio changed"));
+    }
+    Ok(app)
+}
+
+async fn recheck(state: &AppState, user: &AuthUser, app: &Arc<App>) -> AppResult<()> {
+    if !Arc::ptr_eq(&authorize(state, user).await?, app) {
+        return Err(AppError::Forbidden("Circuit Studio changed"));
+    }
+    Ok(())
+}
+
+// Worker transport. A control line may share a read with the first bytes of
+// a workspace or the RFB greeting. Keep the same BufReader for both phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Op {
+    Start,
+    Stop,
+    Status,
+    Save,
+    Display,
+    Touch,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    op: Op,
+    owner: i64,
+    version: &'a str,
+    board: Board,
+    size: usize,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    ok: bool,
+    state: Option<RunState>,
+    size: Option<usize>,
+    error: Option<String>,
+}
+
+struct Answer {
+    state: RunState,
+    bytes: Vec<u8>,
+    io: BufReader<UnixStream>,
+}
+
+fn unavailable(_: std::io::Error) -> AppError {
+    AppError::unavailable("Circuit Studio worker is unavailable")
+}
+
+async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> AppResult<Answer> {
+    let mut io = BufReader::new(stream);
+    let mut line =
+        serde_json::to_vec(&request).map_err(|_| AppError::internal("invalid worker request"))?;
+    line.push(b'\n');
+    io.write_all(&line).await.map_err(unavailable)?;
+    io.write_all(bytes).await.map_err(unavailable)?;
+    line.clear();
+    (&mut io)
+        .take(CONTROL_LIMIT)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(unavailable)?;
+    let invalid = || AppError::unavailable("invalid Circuit Studio worker response");
+    if line.last() != Some(&b'\n') {
+        return Err(invalid());
+    }
+    let reply: Reply = serde_json::from_slice(&line).map_err(|_| invalid())?;
+    if !reply.ok {
+        return Err(AppError::unavailable(reply.error.unwrap_or_else(|| {
+            "Circuit Studio worker refused the request".into()
+        })));
+    }
+    let state = reply.state.ok_or_else(invalid)?;
+    let size = reply.size.ok_or_else(invalid)?;
+    if size > MAX_PROJECT || (request.op == Op::Save) != (size > 0) {
+        return Err(invalid());
+    }
+    match request.op {
+        Op::Status => (),
+        Op::Stop if state != RunState::Stopped => return Err(invalid()),
+        Op::Stop => (),
+        _ if state != RunState::Running => {
+            return Err(AppError::conflict("simulator is not running"))
+        }
+        _ => (),
+    }
+    let mut data = vec![0; size];
+    io.read_exact(&mut data).await.map_err(unavailable)?;
+    Ok(Answer {
+        state,
+        bytes: data,
+        io,
+    })
+}
+
+struct Worker<'a> {
+    socket: &'a Path,
+    owner: i64,
+    version: &'a str,
+    board: Board,
+}
+
+impl<'a> Worker<'a> {
+    fn new(state: &'a AppState, owner: i64, version: &'a str, board: Board) -> Self {
+        Self {
+            socket: &state.config.worker_socket,
+            owner,
+            version,
+            board,
+        }
+    }
+
+    async fn call(&self, op: Op, bytes: &[u8]) -> AppResult<Answer> {
+        if bytes.len() > MAX_PROJECT {
+            return Err(AppError::PayloadTooLarge("workspace exceeds 16 MiB"));
+        }
+        let deadline = match op {
+            Op::Start => Duration::from_secs(180),
+            Op::Stop | Op::Save => Duration::from_secs(45),
+            _ => HANDSHAKE,
+        };
+        timeout(deadline, async {
+            let io = UnixStream::connect(self.socket.with_file_name("circuit.sock"))
+                .await
+                .map_err(unavailable)?;
+            let request = Request {
+                op,
+                owner: self.owner,
+                version: self.version,
+                board: self.board,
+                size: bytes.len(),
+            };
+            exchange(io, request, bytes).await
+        })
+        .await
+        .map_err(|_| AppError::unavailable("Circuit Studio worker timed out"))?
+    }
+}
+
+enum Command {
+    Status,
+    Start(Start),
+    Save(Save),
+    Stop,
+    Restart,
+}
+
+async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Status>> {
+    execute(state, user, Command::Status).await
+}
+async fn start(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<Start>,
+) -> AppResult<Json<Status>> {
+    execute(state, user, Command::Start(req)).await
+}
+async fn save(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<Save>,
+) -> AppResult<Json<Status>> {
+    execute(state, user, Command::Save(req)).await
+}
+async fn stop(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(_): Json<Empty>,
+) -> AppResult<Json<Status>> {
+    execute(state, user, Command::Stop).await
+}
+async fn restart(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(_): Json<Empty>,
+) -> AppResult<Json<Status>> {
+    execute(state, user, Command::Restart).await
+}
+
+async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult<Json<Status>> {
+    let guard = state.circuit.lock(user.id).await;
+    // A tab closing must not release the lock halfway through a worker call.
+    tokio::spawn(async move {
+        let _guard = guard;
+        let app = authorize(&state, &user).await?;
+        let project = Project::read(&state, user.id).await?;
+        let board = project.as_ref().map_or(Board::Classic, |p| p.board);
+        let worker = Worker::new(&state, user.id, &app.version, board);
+        if matches!(command, Command::Stop) {
+            let stopped = worker.call(Op::Stop, &[]).await?;
+            return Ok(report(stopped.state, project));
+        }
+        let current = match worker.call(Op::Status, &[]).await {
+            Ok(answer) => answer.state,
+            Err(error) if matches!(command, Command::Status) => {
+                let mut status = report(RunState::Failed, project);
+                status.0.error = Some(error.public_message());
+                return Ok(status);
+            }
+            Err(error) => return Err(error),
+        };
+        let running = current == RunState::Running;
+        if running && project.as_ref().is_none_or(|p| !p.matches(&app)) {
+            return Err(AppError::conflict(
+                "simulator version changed; stop it first",
+            ));
+        }
+        match command {
+            Command::Status => Ok(report(current, project)),
+            Command::Start(req) => {
+                if running {
+                    return Err(AppError::conflict(
+                        "stop the active workspace before starting another",
+                    ));
+                }
+                launch(&state, &user, &app, req, false, project).await
+            }
+            Command::Restart => {
+                let previous = project
+                    .as_ref()
+                    .ok_or_else(|| AppError::conflict("start a workspace first"))?;
+                let req = Start {
+                    board: previous.board,
+                    path: previous.path.clone(),
+                };
+                launch(&state, &user, &app, req, running, project).await
+            }
+            Command::Save(req) => {
+                if !running {
+                    return Err(AppError::conflict("simulator is stopped"));
+                }
+                let mut project =
+                    project.ok_or_else(|| AppError::conflict("no active workspace"))?;
+                let answer = worker.call(Op::Save, &[]).await?;
+                recheck(&state, &user, &app).await?;
+                let revision = files::save(
+                    &state,
+                    &user,
+                    &req.path,
+                    req.revision.as_deref(),
+                    answer.bytes,
+                )
+                .await?;
+                project.path = Some(req.path);
+                project.revision = Some(revision);
+                project.record(&state, user.id).await?;
+                Ok(report(answer.state, Some(project)))
+            }
+            Command::Stop => unreachable!(),
+        }
+    })
+    .await?
+}
+
+async fn launch(
+    state: &AppState,
+    user: &AuthUser,
+    app: &Arc<App>,
+    req: Start,
+    stop_first: bool,
+    previous: Option<Project>,
+) -> AppResult<Json<Status>> {
+    // Validate before stopping: a file may have moved or become unreadable.
+    let (bytes, board, revision) = match &req.path {
+        Some(path) => {
+            let (bytes, board, revision) = files::load(state, user, path).await?;
+            let board = match board.as_str() {
+                "classic" => Board::Classic,
+                "c3" => Board::C3,
+                _ => return Err(AppError::bad_request("unsupported workspace board")),
+            };
+            (bytes, board, Some(revision))
+        }
+        None => (Vec::new(), req.board, None),
+    };
+    let worker = Worker::new(state, user.id, &app.version, board);
+    recheck(state, user, app).await?;
+    if stop_first {
+        worker.call(Op::Stop, &[]).await?;
+    }
+    let project = Project {
+        version: app.version.clone(),
+        package_revision: app.revision,
+        board,
+        path: req.path,
+        revision,
+    };
+    // Write intent before contacting the worker, so even a crash between
+    // starting and receiving its reply leaves an owner for the reaper.
+    project.record(state, user.id).await?;
+    let answer = match worker.call(Op::Start, &bytes).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            if let Some(old) = previous {
+                old.record(state, user.id).await?;
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = recheck(state, user, app).await {
+        // Boot may outlive the entitlement or the initiating session. The
+        // persisted intent also lets the reaper retry a failed stop.
+        let _ = worker.call(Op::Stop, &[]).await;
+        return Err(error);
+    }
+    Ok(report(answer.state, Some(project)))
+}
+
+/// The public scheme matters too: the same host over HTTP and HTTPS is not
+/// the same origin. Never accept a forwarded scheme from an untrusted peer.
+fn same_origin(cfg: &crate::config::Config, peer: PeerAddr, headers: &HeaderMap) -> bool {
+    if headers.get_all(header::ORIGIN).iter().count() != 1
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|s| s.as_bytes() != b"same-origin")
+        || !crate::api::terminal::same_origin(headers, cfg)
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|s| s.to_str().ok()) else {
+        return false;
+    };
+    if let Some(public) = cfg
+        .public_url
+        .as_deref()
+        .and_then(crate::auth::middleware::origin_of)
+    {
+        return origin.eq_ignore_ascii_case(&public);
+    }
+    let trusted = cfg.trust_forwarded_headers
+        && cfg
+            .trusted_proxies
+            .iter()
+            .any(|net| net.contains(&peer.0.ip()));
+    let https = cfg.secure_cookies
+        || (trusted
+            && headers
+                .get("x-forwarded-proto")
+                .is_some_and(|s| s.as_bytes() == b"https"));
+    let scheme = if https { "https" } else { "http" };
+    headers
+        .get(header::HOST)
+        .and_then(|s| s.to_str().ok())
+        .is_some_and(|host| origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")))
+}
+
+// Limit pending upgrades independently of the worker's simulator limit.
+static DISPLAYS: Semaphore = Semaphore::const_new(32);
+async fn display(
+    State(state): State<AppState>,
+    user: AuthUser,
+    peer: PeerAddr,
+    uri: Uri,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> AppResult<Response> {
+    if uri.query().is_some() || !same_origin(&state.config, peer, &headers) {
+        return Err(AppError::Forbidden("open the display from the RAST page"));
+    }
+    let app = authorize(&state, &user).await?;
+    let permit = DISPLAYS
+        .try_acquire()
+        .map_err(|_| AppError::TooManyRequests {
+            retry_after_secs: 10,
+            message: "too many displays",
+        })?;
+    Ok(upgrade
+        .max_frame_size(1024 * 1024)
+        .max_message_size(1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            open_display(socket, state, user, app).await;
+        }))
+}
+
+fn hello(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Hello {
+        #[serde(rename = "type")]
+        kind: String,
+        csrf: String,
+    }
+    if text.len() > 1024 {
+        return None;
+    }
+    let msg: Hello = serde_json::from_str(text).ok()?;
+    (msg.kind == "rast.start").then_some(msg.csrf)
+}
+
+fn close(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+fn denied(error: AppError) -> Message {
+    match error {
+        AppError::Unauthorized(_) => close(4401, "session ended"),
+        AppError::Forbidden(_) => close(4403, "access removed"),
+        _ => close(1011, "display unavailable"),
+    }
+}
+
+async fn open_display(mut socket: WebSocket, state: AppState, user: AuthUser, app: Arc<App>) {
+    let first = timeout(HANDSHAKE, socket.recv()).await;
+    let token = match first {
+        Ok(Some(Ok(Message::Text(text)))) => hello(&text),
+        _ => None,
+    };
+    if !token.is_some_and(|t| csrf::verify_token(&t, &state.secrets, &user.session_id)) {
+        let _ = timeout(
+            HANDSHAKE,
+            socket.send(close(4403, "invalid display handshake")),
+        )
+        .await;
+        return;
+    }
+    let mut events = state.events.subscribe();
+    let attach = async {
+        let _guard = state.circuit.lock(user.id).await;
+        recheck(&state, &user, &app).await?;
+        let project = Project::read(&state, user.id)
+            .await?
+            .filter(|p| p.matches(&app))
+            .ok_or_else(|| AppError::conflict("start the simulator first"))?;
+        let worker = Worker::new(&state, user.id, &app.version, project.board);
+        let answer = worker.call(Op::Display, &[]).await?;
+        recheck(&state, &user, &app).await?;
+        Ok::<_, AppError>((worker, answer.io))
+    };
+    let (worker, io) = match timeout(HANDSHAKE, attach).await {
+        Ok(Ok(pair)) => pair,
+        other => {
+            let error = other
+                .ok()
+                .and_then(Result::err)
+                .unwrap_or_else(|| AppError::unavailable("display timed out"));
+            let _ = timeout(HANDSHAKE, socket.send(denied(error))).await;
+            return;
+        }
+    };
+    if !matches!(
+        timeout(
+            STALL,
+            socket.send(Message::Text(r#"{"type":"rast.ready"}"#.into()))
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        return;
+    }
+
+    // Neither a stalled browser nor a stalled worker blocks revalidation.
+    // Each pump holds at most one message; a full socket supplies backpressure.
+    let (mut sink, mut input) = socket.split();
+    let (mut reader, mut writer) = tokio::io::split(io);
+    let mut shutdown = Box::pin(state.events.shutdown_signal());
+    let reason = {
+        let incoming = async {
+            loop {
+                match timeout(Duration::from_secs(90), input.next()).await {
+                    Ok(Some(Ok(Message::Binary(bytes)))) => {
+                        if !matches!(timeout(STALL, writer.write_all(&bytes)).await, Ok(Ok(()))) {
+                            return close(1011, "display unavailable");
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => (),
+                    Ok(Some(Ok(Message::Text(_)))) => return close(1003, "binary messages only"),
+                    _ => return close(1000, "disconnected"),
+                }
+            }
+        };
+        let outgoing = async {
+            let mut buf = vec![0; 64 * 1024];
+            let mut ping = interval(Duration::from_secs(30));
+            ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            ping.tick().await;
+            loop {
+                let message = tokio::select! {
+                    _ = ping.tick() => Message::Ping(Default::default()),
+                    bytes = reader.read(&mut buf) => match bytes {
+                        Ok(0) | Err(_) => return close(1001, "display closed"),
+                        Ok(n) => Message::Binary(buf[..n].to_vec().into()),
+                    },
+                };
+                if !matches!(timeout(STALL, sink.send(message)).await, Ok(Ok(()))) {
+                    return close(1008, "display stalled");
+                }
+            }
+        };
+        let watch = async {
+            let mut checks = interval(Duration::from_secs(10));
+            checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            checks.tick().await;
+            let mut touched = Instant::now();
+            loop {
+                tokio::select! {
+                    _ = checks.tick() => (),
+                    event = events.recv() => match event {
+                        Ok(e) if !matches!(e.kind.as_str(), "session.changed" | "user.changed" | "access.changed" | "package.changed" | "settings.changed") => continue,
+                        Err(RecvError::Closed) => return close(1001, "server stopping"),
+                        _ => (),
+                    },
+                }
+                if let Err(error) = recheck(&state, &user, &app).await {
+                    return denied(error);
+                }
+                if touched.elapsed() >= Duration::from_secs(25) {
+                    if let Err(error) = worker.call(Op::Touch, &[]).await {
+                        return denied(error);
+                    }
+                    touched = Instant::now();
+                }
+            }
+        };
+        tokio::select! {
+            reason = incoming => reason,
+            reason = outgoing => reason,
+            reason = watch => reason,
+            _ = &mut shutdown => close(1001, "server stopping"),
+        }
+    };
+    drop((reader, writer));
+    let _ = timeout(Duration::from_secs(2), sink.send(reason)).await;
+}
+
+/// The worker owns idle expiry and the lab cap. Core only revokes access.
+/// Re-read the current project while holding its owner's lock: a start or a
+/// save may have finished since the scan began. Retry failed stops next pass.
+async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
+    let _guard = state.circuit.lock(owner).await;
+    let Some(project) = Project::read(state, owner).await? else {
+        return Ok(());
+    };
+    let app = installed(state);
+    if !state.apps.known() {
+        return Ok(());
+    }
+    if let Some(app) = app.filter(|app| project.matches(app)) {
+        if let Some(user) = account(state, owner).await? {
+            if !user.must_change_password
+                && may_open(state, &user, &app).await?
+                && !totp::enrollment_pending(&state.db, user.role, owner).await?
+                && pro::require(state).await.is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    // The installed list is cleared at shutdown, not just on uninstall.
+    if !state.apps.known() {
+        return Ok(());
+    }
+    Worker::new(state, owner, &project.version, project.board)
+        .call(Op::Stop, &[])
+        .await?;
+    sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(format!("{KEY}{owner}"))
+        .execute(&state.db)
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn spawn_reaper(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut ticks = interval(Duration::from_secs(15));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut shutdown = Box::pin(state.events.shutdown_signal());
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => (),
+                _ = &mut shutdown => break,
+            }
+            state
+                .circuit
+                .0
+                .lock()
+                .await
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+            if !state.apps.known() {
+                continue;
+            }
+            let Ok(keys) = sqlx::query_scalar::<_, String>(
+                "SELECT key FROM settings WHERE key GLOB 'circuit.workspace.*'",
+            )
+            .fetch_all(&state.db)
+            .await
+            else {
+                continue;
+            };
+            let owners = keys
+                .into_iter()
+                .filter_map(|key| key.strip_prefix(KEY)?.parse::<i64>().ok());
+            futures::stream::iter(owners).for_each_concurrent(8, |owner| {
+                let state = &state;
+                async move {
+                    if let Err(error) = sweep(state, owner).await {
+                        tracing::warn!(owner, %error, "Circuit Studio access check failed; retrying");
+                    }
+                }
+            }).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use tokio::net::UnixListener;
+
+    #[test]
+    fn display_requires_the_exact_origin_and_a_strict_hello() {
+        let cfg = crate::config::Config::from_parts(None, Default::default(), |_| None).unwrap();
+        let peer = PeerAddr("127.0.0.1:80".parse().unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "desktop.test:8720".parse().unwrap());
+        assert!(!same_origin(&cfg, peer, &headers));
+        for bad in [
+            "null",
+            "https://desktop.test:8720",
+            "http://other.test:8720",
+            "http://desktop.test:8720/path",
+        ] {
+            headers.insert(header::ORIGIN, bad.parse().unwrap());
+            assert!(!same_origin(&cfg, peer, &headers));
+        }
+        headers.insert(header::ORIGIN, "http://desktop.test:8720".parse().unwrap());
+        assert!(same_origin(&cfg, peer, &headers));
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!same_origin(&cfg, peer, &headers));
+        assert_eq!(
+            hello(r#"{"type":"rast.start","csrf":"token"}"#).as_deref(),
+            Some("token")
+        );
+        assert!(hello(r#"{"type":"rast.start","csrf":"token","owner":1}"#).is_none());
+        assert!(hello(r#"{"type":"rast.ready","csrf":"token"}"#).is_none());
+        assert!(serde_json::from_value::<Start>(json!({"board":"c3", "owner": 1})).is_err());
+        assert!(serde_json::from_value::<Start>(json!({"board":"other"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn locking_is_local_to_one_account() {
+        let accounts = Accounts::default();
+        let first = accounts.lock(1).await;
+        let _second = accounts.lock(2).await;
+        assert!(accounts.0.lock().await[&1].try_lock().is_err());
+        drop(first);
+        assert!(accounts.0.lock().await[&1].try_lock().is_ok());
+    }
+
+    async fn with_reply(op: Op, reply: &[u8]) -> AppResult<Answer> {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(reply).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let req = Request {
+            op,
+            owner: 7,
+            version: "1.2.3",
+            board: Board::C3,
+            size: 0,
+        };
+        exchange(socket, req, &[]).await
+    }
+
+    #[tokio::test]
+    async fn preserves_bytes_after_control_line_and_checks_lengths() {
+        let mut answer = with_reply(
+            Op::Display,
+            b"{\"ok\":true,\"state\":\"running\",\"size\":0}\nRFB 003.008\n",
+        )
+        .await
+        .unwrap();
+        let mut banner = [0; 12];
+        answer.io.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"RFB 003.008\n");
+        let save = with_reply(
+            Op::Save,
+            b"{\"ok\":true,\"state\":\"running\",\"size\":4}\nPK\x03\x04",
+        )
+        .await
+        .unwrap();
+        assert_eq!(save.bytes, b"PK\x03\x04");
+        for invalid in [
+            "{\"ok\":false,\"error\":\"not running\"}\n",
+            "{\"ok\":true,\"state\":\"running\",\"size\":16777217}\n",
+            "{\"ok\":true,\"state\":\"running\",\"size\":2}\nx",
+            "{\"ok\":true,\"state\":\"running\",\"size\":1}",
+        ] {
+            assert!(with_reply(Op::Save, invalid.as_bytes()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn core_routes_use_the_authenticated_owner_and_stop_on_uninstall() {
+        use crate::api::apps::access_test_support::TestServer;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("circuit.sock")).unwrap();
+        let server = TestServer::start_with_docker(&dir.path().join("worker.sock")).await;
+        let password = &format!("Pw-{}!a", uuid::Uuid::new_v4());
+        let owner = server
+            .create_user("circuittest", password, crate::auth::Role::Admin)
+            .await;
+        let session = server.login("circuittest", password).await;
+        let url = "/api/circuit-studio/v1/start";
+        let status = "/api/circuit-studio/v1/status";
+        assert_eq!(server.get_anon(status).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(server.get(status, &session).await.0, StatusCode::FORBIDDEN);
+        let spec =
+            serde_json::from_value(json!({"id": APP_ID, "window": {"sdk":1,"entry":"app.js"}}))
+                .unwrap();
+        server
+            .state
+            .apps
+            .insert_for_tests(App::for_tests(APP_ID, spec, dir.path().to_owned()));
+        let body = Some(json!({"board":"c3"}));
+        assert_eq!(
+            server
+                .request("POST", url, body.clone(), session.headers())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            server.get(status, &session).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let pro = pro::tests::fixture(&server.state, false);
+        for (op, data) in [
+            ("start", json!({"board":"classic"})),
+            ("save", json!({"path":"/lab.pzw"})),
+            ("restart", json!({})),
+            ("stop", json!({})),
+        ] {
+            let (code, _, result) = server
+                .request(
+                    "POST",
+                    &format!("/api/circuit-studio/v1/{op}"),
+                    Some(data),
+                    session.headers_with_csrf(),
+                )
+                .await;
+            assert_eq!(code, StatusCode::FORBIDDEN);
+            assert_eq!(
+                result["error"]["message"],
+                "Circuit Studio requires an active RAST Pro license."
+            );
+        }
+        assert_eq!(server.get(status, &session).await.0, StatusCode::FORBIDDEN);
+        assert!(Project::read(&server.state, owner).await.unwrap().is_none());
+        pro.send(true).unwrap();
+        // Only the Unix peers are fixtures; auth, router, app host and DB are real.
+        let broker = tokio::spawn(async move {
+            for (op, board, state) in [
+                ("status", "classic", "stopped"),
+                ("start", "c3", "running"),
+                ("status", "c3", "running"),
+                ("stop", "c3", "stopped"),
+                ("stop", "c3", "stopped"),
+                ("stop", "c3", "stopped"),
+                ("stop", "c3", "stopped"),
+            ] {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut io = BufReader::new(io);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                    json!({"op":op,"owner":owner,"version":"1.0.0","board":board,"size":0})
+                );
+                let reply = json!({"ok":true,"state":state,"size":0});
+                io.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let (code, _, result) = server
+            .request("POST", url, body.clone(), session.headers_with_csrf())
+            .await;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        assert_eq!(
+            result,
+            json!({"state":"running","board":"c3","path":null,"revision":null})
+        );
+        assert_eq!(
+            server
+                .request("POST", url, body, session.headers_with_csrf())
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        let state = &server.state;
+        sweep(state, owner).await.unwrap();
+        let project = Project::read(state, owner).await.unwrap().unwrap();
+        pro.send(false).unwrap();
+        sweep(state, owner).await.unwrap();
+        assert!(Project::read(state, owner).await.unwrap().is_none());
+        project.record(state, owner).await.unwrap();
+        pro.send(true).unwrap();
+        let app = installed(state).unwrap();
+        let mut updated = App::for_tests(APP_ID, app.spec.clone(), dir.path().to_owned());
+        Arc::get_mut(&mut updated).unwrap().version = "2.0.0".into();
+        state.apps.insert_for_tests(updated);
+        sweep(state, owner).await.unwrap();
+        assert!(Project::read(state, owner).await.unwrap().is_none());
+        state.apps.insert_for_tests(app);
+        state.apps.remove_for_tests("pro");
+        project.record(state, owner).await.unwrap();
+        sweep(state, owner).await.unwrap();
+        assert!(Project::read(state, owner).await.unwrap().is_none());
+        project.record(state, owner).await.unwrap();
+        server.state.apps.remove_for_tests(APP_ID);
+        sweep(&server.state, owner).await.unwrap();
+        assert!(Project::read(&server.state, owner).await.unwrap().is_none());
+        timeout(HANDSHAKE, broker).await.unwrap().unwrap();
+    }
+}

@@ -51,6 +51,8 @@ pub struct AppState {
     pub sessions: Arc<crate::sessions::service::Sessions>,
     /// VS Code workspaces (the code-server package; `crate::codeserver`).
     pub code: Arc<crate::codeserver::Workspaces>,
+    /// Serializes Circuit Studio operations within one account only.
+    pub(crate) circuit: Arc<crate::circuit::Accounts>,
     /// Android phones (the android-emulator package), run the same way.
     pub phones: Arc<crate::codeserver::Workspaces>,
     /// The administrators whose phpMyAdmin is open on the server's own MySQL.
@@ -156,6 +158,7 @@ impl AppState {
             desk: Arc::default(),
             hardware,
             sessions,
+            circuit: Arc::default(),
             code: crate::codeserver::Workspaces::new(
                 &crate::codeserver::CODE,
                 &config_worker_socket,
@@ -184,6 +187,7 @@ impl AppState {
         crate::alerts::spawn(&state);
         // VS Code: stop idle workspaces and those of accounts without access.
         crate::codeserver::workspaces::spawn_reapers(&state);
+        crate::circuit::spawn_reaper(&state);
         // Web Apps: deploys that a restart ended, containers nobody needs.
         {
             let state = state.clone();

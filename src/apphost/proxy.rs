@@ -132,7 +132,7 @@ fn is_the_apps_user(app: &App, stream: &UnixStream) -> bool {
     }
 }
 
-pub(super) async fn connect(app: &App) -> AppResult<UnixStream> {
+pub(crate) async fn connect(app: &App) -> AppResult<UnixStream> {
     // A server that is starting gets a few seconds to open its socket.
     let mut last = None;
     for _ in 0..100 {

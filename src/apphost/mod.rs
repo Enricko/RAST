@@ -220,6 +220,10 @@ impl App {
         };
         self.socket_opened.store(false, Ordering::SeqCst);
     }
+    #[cfg(test)]
+    pub(crate) fn trust_test_peer(&self, uid: u32) {
+        self.trust_peer(uid, false);
+    }
     /// Tests: the app's server runs under `pid`.
     #[doc(hidden)]
     pub fn set_running_for_tests(&self, pid: u32) {
