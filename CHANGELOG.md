@@ -37,6 +37,14 @@ this file by `scripts/changelog-section.sh`.
   and made again when files changed, at most a small part of the time, and
   one at a time. The same goes for "Files on disk" in Control Panel →
   Storage, which also held up other requests while it counted.
+- **After a restart, apps start and the storage counts finish.** On a hard
+  disk the first count of a large home folder takes minutes. A browser gave
+  up on it sooner, its result was lost while it went on reading, and every
+  new request began another: some twenty at a time kept the disk busy, and
+  RAST DB Studio stayed at "Connecting…". A count now goes on by itself, is
+  kept, and is shared by everyone who asks. RAST DB Studio, VS Code, MySQL,
+  the Android emulator and Terminal no longer wait for it, except for an
+  account with a quota.
 - **RAST DB Studio finishes its work before it stops.** RAST stopped an
   account's RAST DB Studio two minutes after its window was closed, and at
   once when the package was updated, also in the middle of a backup or a

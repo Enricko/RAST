@@ -131,7 +131,9 @@ pub async fn allowed(db: &sqlx::SqlitePool, user_id: i64) -> bool {
 /// Get the account's home folder ready for a sandbox: create it when it does
 /// not exist yet, close the storage roots to other server accounts (files a
 /// shell creates could carry set-user-id bits), count what earlier shells
-/// wrote, and refuse when the home folder is over its quota.
+/// wrote, and refuse when the home folder is over its quota. Without a quota
+/// there is nothing to refuse, so nobody waits for the count: it can take
+/// minutes on a hard disk after a restart.
 pub async fn ready_home(
     db: &sqlx::SqlitePool,
     storage: &crate::storage::Storage,
@@ -163,9 +165,12 @@ pub async fn ready_home(
     .map_err(AppError::from)?
     .map_err(|e| AppError::internal(format!("cannot prepare the home folder: {e}")))?;
 
-    let used = crate::storage::quota::recalculate(db, storage, user.id, &name).await?;
     let quota = crate::storage::quota::info(db, user.id).await?;
-    if !quota.is_unlimited() && used >= quota.quota_bytes {
+    if quota.is_unlimited() {
+        return crate::storage::quota::recalculate_later(db, storage, user.id, &name);
+    }
+    let used = crate::storage::quota::recalculate(db, storage, user.id, &name).await?;
+    if used >= quota.quota_bytes {
         return Err(AppError::conflict(format!(
             "Your home folder is over its quota ({} of {}). Free up space in File Station, then open Terminal again.",
             human_bytes(used),
@@ -248,6 +253,73 @@ mod tests {
         ] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_account_with_a_quota_waits_for_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::storage::tests::test_config(dir.path());
+        let storage = crate::storage::Storage::new(&cfg).unwrap();
+        let db = crate::db::connect(&dir.path().join("t.db"), 4)
+            .await
+            .unwrap();
+        let user = |id: i64, name: &str, quota: i64| AuthUser {
+            id,
+            username: name.to_string(),
+            display_name: String::new(),
+            role: crate::auth::Role::User,
+            session_id: String::new(),
+            quota_bytes: quota,
+            must_change_password: false,
+        };
+        let (free, limited) = (user(1, "free", 0), user(2, "limited", 1000));
+        for account in [&free, &limited] {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, role, quota_bytes, created_at, updated_at)
+                 VALUES (?, ?, 'x', 'user', ?, 1, 1)",
+            )
+            .bind(account.id)
+            .bind(&account.username)
+            .bind(account.quota_bytes)
+            .execute(&db)
+            .await
+            .unwrap();
+            let home = storage.home_dir(&account.username);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("big.bin"), vec![0u8; 2000]).unwrap();
+        }
+        // A count that has not ended holds up the limited account only.
+        let mut walking = Vec::new();
+        for account in [&free, &limited] {
+            let counted = storage.used_of(account.id);
+            let (began, begun) = tokio::sync::oneshot::channel::<()>();
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let walk = tokio::spawn(async move {
+                let count = move || {
+                    let _ = began.send(());
+                    let _ = ended.recv();
+                    0
+                };
+                counted.fresh(count).await
+            });
+            begun.await.unwrap();
+            walking.push((end, walk));
+        }
+        let long = Duration::from_secs(30);
+        tokio::time::timeout(long, ready_home(&db, &storage, &free))
+            .await
+            .expect("it waited for the count")
+            .unwrap();
+        let soon = Duration::from_millis(300);
+        let waits = tokio::time::timeout(soon, ready_home(&db, &storage, &limited)).await;
+        assert!(waits.is_err());
+        for (end, walk) in walking {
+            end.send(()).unwrap();
+            walk.await.unwrap().unwrap();
+        }
+        // What the count before missed is seen: the folder is over its quota.
+        let refused = ready_home(&db, &storage, &limited).await.unwrap_err();
+        assert!(refused.public_message().contains("over its quota"));
     }
 
     #[test]

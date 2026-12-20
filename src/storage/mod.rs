@@ -88,6 +88,8 @@ pub struct Storage {
     pub upload_ttl_ms: i64,
     /// Each account's bytes by type of file ([`ops::usage`]).
     by_type: Arc<Mutex<HashMap<i64, Arc<counted::Counted<ops::ByType>>>>>,
+    /// Each account's bytes for its quota ([`quota::recalculate`]).
+    used: Arc<Mutex<HashMap<i64, Arc<counted::Counted<i64>>>>>,
     /// All bytes below the storage root.
     total: Arc<counted::Counted<u64>>,
 }
@@ -121,12 +123,22 @@ impl Storage {
             uploads: Arc::new(Mutex::new(HashMap::new())),
             upload_ttl_ms: chunked::UPLOAD_TTL_MS,
             by_type: Arc::default(),
+            used: Arc::default(),
             total: Arc::default(),
         })
     }
 
     pub(crate) fn by_type_of(&self, user_id: i64) -> Arc<counted::Counted<ops::ByType>> {
         self.by_type
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(user_id)
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn used_of(&self, user_id: i64) -> Arc<counted::Counted<i64>> {
+        self.used
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(user_id)
