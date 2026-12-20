@@ -432,6 +432,191 @@ fn window(state: &AppState) {
 }
 
 #[tokio::test]
+async fn open_rechecks_the_workspace_after_worker_start() {
+    open_race(false).await;
+}
+
+#[tokio::test]
+async fn lost_start_reply_checks_the_workspace_only_after_boot() {
+    open_race(true).await;
+}
+
+async fn open_race(lost_reply: bool) {
+    use std::io::{Cursor, Write};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+    use StatusCode as S;
+
+    fn workspace(model: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "picsimlab_workspace/picsimlab.ini",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        writeln!(zip, "picsimlab_lab = \"{model}\"").unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, listener) = setup(&dir).await;
+    window(&state);
+    let _pro = crate::circuit::pro::tests::fixture(&state, true);
+    let server = serve(listener, api::router(state.clone()));
+    let tab = Session::login(&state, "viewer", Role::Admin).await;
+    let socket = state.config.worker_socket.with_file_name("circuit.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let worker = UnixListener::bind(socket).unwrap();
+    let path = state.storage.home_dir("viewer").join("experiment.pzw");
+    let original = workspace("ESP32_DevKitC");
+    let replacement = workspace("ESP32_C3_DevKitC_02");
+    fs::write(&path, &original).unwrap();
+
+    let peer = async {
+        let mut active = Value::Null;
+        let mut launches = 0;
+        let mut failed_stops = 0;
+        let mut probes = 0;
+        let ops: &[&str] = if lost_reply {
+            &[
+                "status", "start", "status", "stop", // lost reply, changed
+                "status", "start", "status", "status", "status",
+                "stop", // lost reply, unchanged
+            ]
+        } else {
+            &[
+                "status", "start", "stop", "status", // replaced while opening
+                "status", "start", // reopen the replacement
+                "status", "stop", "start", "stop", "stop", "stop",
+                "status", // deleted during restart
+            ]
+        };
+        for &op in ops {
+            let (stream, _) = worker.accept().await.unwrap();
+            let mut io = BufReader::new(stream);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], op);
+            assert_eq!(req["owner"], tab.id);
+            match op {
+                "start" => {
+                    assert!(active.is_null());
+                    active = req["generation"].clone();
+                    assert!(active.is_string());
+                    let mut input = vec![0; req["size"].as_u64().unwrap() as usize];
+                    io.read_exact(&mut input).await.unwrap();
+                    launches += 1;
+                    assert_eq!(
+                        &input,
+                        if launches == 1 {
+                            &original
+                        } else {
+                            &replacement
+                        }
+                    );
+                    if lost_reply {
+                        continue; // The worker is still booting after Core loses the reply.
+                    }
+                    if launches == 1 {
+                        let temp = path.with_extension("tmp");
+                        fs::write(&temp, &replacement).unwrap();
+                        fs::rename(temp, &path).unwrap();
+                    } else if launches == 3 {
+                        fs::remove_file(&path).unwrap();
+                        continue;
+                    }
+                }
+                "status" if lost_reply && launches == 2 && active.is_string() => {
+                    assert_eq!(req["generation"], active);
+                    probes += 1;
+                    if probes == 1 {
+                        continue; // No running confirmation yet.
+                    }
+                }
+                "status" if lost_reply && launches == 1 && active.is_string() => {
+                    let temp = path.with_extension("tmp");
+                    fs::write(&temp, &replacement).unwrap();
+                    fs::rename(temp, &path).unwrap();
+                }
+                "stop" => {
+                    assert!(active.is_string());
+                    assert_eq!(req["generation"], active);
+                    if launches == 3 && failed_stops < 2 {
+                        failed_stops += 1;
+                        continue; // Status must retry this generation, not report it.
+                    }
+                    active = Value::Null;
+                }
+                _ => (),
+            }
+            let run = if active.is_null() {
+                "stopped"
+            } else {
+                "running"
+            };
+            let reply = json!({"ok":true,"state":run,"size":0,"generation":active});
+            io.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        let open = json!({"board":"classic", "path":PATH});
+        let failed_status = async || {
+            let failed = tab.circuit("status", Value::Null, S::OK).await;
+            assert_eq!(failed["state"], "failed");
+            assert!(failed["error"].is_string());
+            for field in ["generation", "board", "path", "revision"] {
+                assert!(failed[field].is_null());
+            }
+        };
+        if lost_reply {
+            tab.circuit("start", open.clone(), S::SERVICE_UNAVAILABLE)
+                .await;
+            let err = tab.circuit("status", Value::Null, S::CONFLICT).await;
+            assert!(err["error"]["message"].as_str().unwrap().contains("Reopen"));
+            assert_eq!(fs::read(&path).unwrap(), replacement);
+            tab.circuit("start", open, S::SERVICE_UNAVAILABLE).await;
+            failed_status().await;
+            let fresh = tab.circuit("status", Value::Null, S::OK).await;
+            assert_eq!(fresh["state"], "running");
+            assert_eq!(fresh["revision"], hex::encode(Sha256::digest(&replacement)));
+            tab.circuit("stop", json!({"generation":fresh["generation"]}), S::OK)
+                .await;
+            return;
+        }
+        let err = tab.circuit("start", open.clone(), S::CONFLICT).await;
+        assert!(err["error"]["message"].as_str().unwrap().contains("Reopen"));
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        let idle = tab.circuit("status", Value::Null, S::OK).await;
+        assert_eq!(idle["state"], "stopped");
+        assert!(idle["generation"].is_null() && idle["revision"].is_null());
+        let fresh = tab.circuit("start", open, S::OK).await;
+        assert_eq!(fresh["board"], "c3");
+        assert_eq!(fresh["revision"], hex::encode(Sha256::digest(&replacement)));
+        tab.circuit(
+            "restart",
+            json!({"generation":fresh["generation"]}),
+            S::CONFLICT,
+        )
+        .await;
+        assert!(!path.exists());
+        failed_status().await;
+        let idle = tab.circuit("status", Value::Null, S::OK).await;
+        assert_eq!(idle["state"], "stopped");
+        assert!(idle["generation"].is_null() && idle["revision"].is_null());
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, client)
+    })
+    .await
+    .unwrap();
+    server.abort();
+    state.events.begin_shutdown();
+}
+
+#[tokio::test]
 async fn lost_start_reply_preserves_new_generation_and_rejects_stale_tabs() {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},

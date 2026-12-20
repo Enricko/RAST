@@ -153,6 +153,23 @@ pub(super) async fn load(
 ) -> AppResult<(Vec<u8>, String, String)> {
     checked(read(&state.db, &state.storage, user, path).await?).await
 }
+pub(super) async fn check_revision(
+    state: &AppState,
+    user: &AuthUser,
+    path: &str,
+    expected: &str,
+) -> AppResult<()> {
+    let data = read(&state.db, &state.storage, user, path)
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(_) | AppError::PayloadTooLarge(_) => conflict(),
+            other => other,
+        })?;
+    if tokio::task::spawn_blocking(move || revision(&data)).await? != expected {
+        return Err(conflict());
+    }
+    Ok(())
+}
 async fn store(
     pool: &SqlitePool,
     storage: &Storage,

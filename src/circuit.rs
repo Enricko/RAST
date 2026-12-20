@@ -131,12 +131,20 @@ struct Active {
     generation: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum PendingOpen {
+    AwaitingStart,
+    Discard,
+}
+
 /// Persist the last project, never simulator liveness or the workspace bytes.
 /// A Core restart must not lose the worker owner/version needed for revocation.
 #[derive(Clone, Serialize, Deserialize)]
 struct Project {
     #[serde(default)]
     generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_open: Option<PendingOpen>,
     version: String,
     #[serde(default)]
     package_revision: u32,
@@ -160,6 +168,53 @@ impl Project {
                 .map_err(|_| AppError::internal("invalid Circuit Studio project metadata"))
         })
         .transpose()
+    }
+
+    async fn check_open(
+        &mut self,
+        state: &AppState,
+        user: &AuthUser,
+        app: &Arc<App>,
+        running: bool,
+    ) -> AppResult<()> {
+        let check = async {
+            recheck(state, user, app).await?;
+            let path = self.path.as_deref().ok_or_else(changed)?;
+            let revision = self.revision.as_deref().ok_or_else(changed)?;
+            files::check_revision(state, user, path, revision).await
+        };
+        if let Err(error) = check.await {
+            // A rejected generation must never become eligible for recovery,
+            // even if Stop fails and the file later changes back.
+            self.pending_open = Some(PendingOpen::Discard);
+            self.record(state, user.id).await?;
+            let _ = self.discard_open(state, user.id).await;
+            return Err(error);
+        }
+        // A lost Start reply can rule out a changed snapshot, but cannot
+        // confirm one: boot may still be in progress when the file is read.
+        if running {
+            self.pending_open = None;
+            self.record(state, user.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn discard_open(&self, state: &AppState, owner: i64) -> AppResult<()> {
+        let worker = Worker::new(state, owner, &self.version, Some(self));
+        if worker.generation.is_none() {
+            return Err(changed());
+        }
+        worker.call(Op::Stop, &[]).await?;
+        Self::forget(state, owner).await
+    }
+
+    async fn forget(state: &AppState, owner: i64) -> AppResult<()> {
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(format!("{KEY}{owner}"))
+            .execute(&state.db)
+            .await?;
+        Ok(())
     }
 
     async fn record(&self, state: &AppState, owner: i64) -> AppResult<()> {
@@ -191,6 +246,7 @@ struct Status {
 }
 
 fn report(state: RunState, project: Option<Project>) -> Json<Status> {
+    let project = project.filter(|p| p.pending_open.is_none());
     Json(Status {
         generation: project
             .as_ref()
@@ -416,6 +472,19 @@ enum Command {
     Restart(Active),
 }
 
+fn probe_error(
+    command: &Command,
+    project: Option<Project>,
+    error: AppError,
+) -> AppResult<Json<Status>> {
+    if matches!(command, Command::Status) && matches!(error, AppError::Unavailable(_)) {
+        let mut status = report(RunState::Failed, project);
+        status.0.error = Some(error.public_message());
+        return Ok(status);
+    }
+    Err(error)
+}
+
 async fn status(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Status>> {
     execute(state, user, Command::Status).await
 }
@@ -454,7 +523,16 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
     tokio::spawn(async move {
         let _guard = guard;
         let app = authorize(&state, &user).await?;
-        let project = Project::read(&state, user.id).await?;
+        let mut project = Project::read(&state, user.id).await?;
+        if let Some(pending) = project
+            .as_ref()
+            .filter(|p| p.pending_open == Some(PendingOpen::Discard))
+        {
+            if let Err(error) = pending.discard_open(&state, user.id).await {
+                return probe_error(&command, None, error);
+            }
+            project = None;
+        }
         let worker = Worker::new(&state, user.id, &app.version, project.as_ref());
         let expected = match &command {
             Command::Stop(active) | Command::Restart(active) => Some(&active.generation),
@@ -475,13 +553,7 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                 }
                 answer.state
             }
-            Err(error @ AppError::Conflict(_)) => return Err(error),
-            Err(error) if matches!(command, Command::Status) => {
-                let mut status = report(RunState::Failed, project);
-                status.0.error = Some(error.public_message());
-                return Ok(status);
-            }
-            Err(error) => return Err(error),
+            Err(error) => return probe_error(&command, project, error),
         };
         let running = current == RunState::Running;
         if expected.is_some() && !running {
@@ -491,6 +563,18 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
             return Err(AppError::conflict(
                 "simulator version changed; stop it first",
             ));
+        }
+        if let Some(pending) = project
+            .as_mut()
+            .filter(|p| p.pending_open == Some(PendingOpen::AwaitingStart))
+        {
+            if running {
+                // Status has confirmed both the generation and package above.
+                pending.check_open(&state, &user, &app, true).await?;
+            } else {
+                Project::forget(&state, user.id).await?;
+                project = None;
+            }
         }
         match command {
             Command::Status => Ok(report(current, project)),
@@ -564,7 +648,8 @@ async fn launch(
         previous.call(Op::Stop, &[]).await?;
         recheck(state, user, app).await?;
     }
-    let project = Project {
+    let mut project = Project {
+        pending_open: req.path.is_some().then_some(PendingOpen::AwaitingStart),
         generation: uuid::Uuid::new_v4().simple().to_string(),
         version: app.version.clone(),
         package_revision: app.revision,
@@ -575,17 +660,18 @@ async fn launch(
     // Write intent before contacting the worker, so even a crash between
     // starting and receiving its reply leaves an owner for the reaper.
     project.record(state, user.id).await?;
-    // A lost response is not a failed launch. Never restore older metadata:
-    // the worker may finish after our timeout or a Core restart.
     let worker = Worker::new(state, user.id, &app.version, Some(&project));
-    let answer = worker.call(Op::Start, &bytes).await?;
-    if let Err(error) = recheck(state, user, app).await {
-        // Boot may outlive the entitlement or the initiating session. The
-        // persisted intent also lets the reaper retry a failed stop.
-        let _ = worker.call(Op::Stop, &[]).await;
-        return Err(error);
+    let answer = worker.call(Op::Start, &bytes).await;
+    if project.pending_open.is_some() {
+        // exchange accepts a successful Start only for this running generation.
+        project.check_open(state, user, app, answer.is_ok()).await?;
+    } else if answer.is_ok() {
+        if let Err(error) = recheck(state, user, app).await {
+            let _ = worker.call(Op::Stop, &[]).await;
+            return Err(error);
+        }
     }
-    Ok(report(answer.state, Some(project)))
+    Ok(report(answer?.state, Some(project)))
 }
 
 /// The public scheme matters too: the same host over HTTP and HTTPS is not
@@ -710,7 +796,7 @@ async fn open_display(mut socket: WebSocket, state: AppState, user: AuthUser, ap
         recheck(&state, &user, &app).await?;
         let project = Project::read(&state, user.id)
             .await?
-            .filter(|p| p.matches(&app) && p.generation == generation)
+            .filter(|p| p.pending_open.is_none() && p.matches(&app) && p.generation == generation)
             .ok_or_else(|| AppError::conflict("start the simulator first"))?;
         let worker = Worker::new(&state, user.id, &app.version, Some(&project));
         let answer = worker.call(Op::Display, &[]).await?;
@@ -825,6 +911,9 @@ async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
     if !state.apps.known() {
         return Ok(());
     }
+    if project.pending_open == Some(PendingOpen::Discard) {
+        return project.discard_open(state, owner).await;
+    }
     if let Some(app) =
         app.filter(|app| project.matches(app) && valid_generation(&project.generation))
     {
@@ -861,11 +950,7 @@ async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
     if worker.generation.is_some() {
         worker.call(Op::Stop, &[]).await?;
     }
-    sqlx::query("DELETE FROM settings WHERE key = ?")
-        .bind(format!("{KEY}{owner}"))
-        .execute(&state.db)
-        .await?;
-    Ok(())
+    Project::forget(state, owner).await
 }
 
 pub(crate) fn spawn_reaper(state: &AppState) {
