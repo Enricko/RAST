@@ -136,11 +136,10 @@ async fn snapshot(
         return Err(changed());
     }
     let worker = Worker::new(state, user.id, &app.version, project.as_ref());
+    // req.board is the build target. The original board belongs to the
+    // project snapshot compared after compilation and used for Stop.
     if req.generation.is_some()
-        && (req.generation != worker.generation
-            || project
-                .as_ref()
-                .is_none_or(|p| !p.matches(app) || p.board != req.board))
+        && (req.generation != worker.generation || project.as_ref().is_none_or(|p| !p.matches(app)))
     {
         return Err(changed());
     }

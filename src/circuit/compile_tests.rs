@@ -42,14 +42,21 @@ async fn post_api(
     value
 }
 
-fn workspace() -> Vec<u8> {
+fn workspace(board: Board) -> Vec<u8> {
+    let (model, chip) = match board {
+        Board::Classic => ("ESP32_DevKitC", "ESP32"),
+        Board::C3 => ("ESP32_C3_DevKitC_02", "ESP32-C3"),
+    };
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
     zip.start_file("picsimlab_workspace/picsimlab.ini", opts)
         .unwrap();
-    writeln!(zip, "picsimlab_lab = \"ESP32_DevKitC\"").unwrap();
-    zip.start_file("picsimlab_workspace/mdump_ESP32_DevKitC_ESP32.bin", opts)
-        .unwrap();
+    writeln!(zip, "picsimlab_lab = \"{model}\"").unwrap();
+    zip.start_file(
+        format!("picsimlab_workspace/mdump_{model}_{chip}.bin"),
+        opts,
+    )
+    .unwrap();
     zip.write_all(&vec![0; 4 * 1024 * 1024]).unwrap();
     zip.finish().unwrap().into_inner()
 }
@@ -60,6 +67,16 @@ async fn receive(
     owner: i64,
     data: &[u8],
 ) -> (BufReader<UnixStream>, Value) {
+    receive_on(listener, op, owner, "classic", data).await
+}
+
+async fn receive_on(
+    listener: &UnixListener,
+    op: &str,
+    owner: i64,
+    board: &str,
+    data: &[u8],
+) -> (BufReader<UnixStream>, Value) {
     let (io, _) = listener.accept().await.unwrap();
     let mut io = BufReader::new(io);
     let mut line = String::new();
@@ -67,7 +84,7 @@ async fn receive(
     let request: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(request["op"], op);
     assert_eq!(request["owner"], owner);
-    assert_eq!(request["board"], "classic");
+    assert_eq!(request["board"], board);
     assert_eq!(request["version"], "1.0.0");
     assert_eq!(request["size"], data.len());
     if op == "compile" {
@@ -92,8 +109,14 @@ async fn reply(mut io: BufReader<UnixStream>, generation: &Value, data: &[u8]) {
     io.write_all(data).await.unwrap();
 }
 
-#[tokio::test]
-async fn source_edits_and_compile_recheck_the_live_session() {
+async fn fixture() -> (
+    tempfile::TempDir,
+    UnixListener,
+    TestServer,
+    i64,
+    Session,
+    tokio::sync::watch::Sender<bool>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("circuit.sock")).unwrap();
     let server = TestServer::start_with_docker(&dir.path().join("worker.sock")).await;
@@ -109,6 +132,12 @@ async fn source_edits_and_compile_recheck_the_live_session() {
         .apps
         .insert_for_tests(App::for_tests(APP_ID, spec, dir.path().to_owned()));
     let pro = pro::tests::fixture(&server.state, true);
+    (dir, listener, server, owner, session, pro)
+}
+
+#[tokio::test]
+async fn source_edits_and_compile_recheck_the_live_session() {
+    let (_dir, listener, server, owner, session, pro) = fixture().await;
     let post = |op: &'static str, body, code| post_api(&server, &session, op, body, code);
     let path = "/main.cpp";
     let input = json!({"path":path,"source":"é".repeat(32768)});
@@ -140,7 +169,7 @@ async fn source_edits_and_compile_recheck_the_live_session() {
     )
     .await;
 
-    let archive = workspace();
+    let archive = workspace(Board::Classic);
     assert!(matches!(
         files::compiled(archive.clone(), Board::C3).await,
         Err(AppError::Unavailable(_))
@@ -227,4 +256,75 @@ async fn source_edits_and_compile_recheck_the_live_session() {
             .generation,
         id
     );
+}
+
+#[tokio::test]
+async fn cross_board_compile_replaces_only_the_original_project() {
+    let (_dir, listener, server, owner, session, _pro) = fixture().await;
+    let post = |op: &'static str, body, code| post_api(&server, &session, op, body, code);
+    let stopped = Value::Null;
+    let c3 = workspace(Board::C3);
+    let classic = workspace(Board::Classic);
+    let client = async {
+        let current = post("start", json!({"board":"classic"}), StatusCode::OK).await;
+        let next = post(
+            "compile-run",
+            json!({"board":"c3", "source":"new", "generation":current["generation"]}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_ne!(next["generation"], current["generation"]);
+        assert_eq!(next["board"], "c3");
+        assert_eq!(next["compiled"], true);
+        post(
+            "compile-run",
+            json!({"board":"classic", "source":"late", "generation":next["generation"]}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    };
+    let broker = async {
+        let (io, _) = receive(&listener, "status", owner, &[]).await;
+        reply(io, &stopped, &[]).await;
+        let (io, original) = receive(&listener, "start", owner, &[]).await;
+        reply(io, &original, &[]).await;
+        let (io, id) = receive(&listener, "status", owner, &[]).await;
+        assert_eq!(id, original);
+        reply(io, &original, &[]).await;
+        let (io, _) = receive_on(&listener, "compile", owner, "c3", b"new").await;
+        reply(io, &stopped, &c3).await;
+        for op in ["status", "stop"] {
+            let (io, id) = receive(&listener, op, owner, &[]).await;
+            assert_eq!(id, original);
+            reply(io, if op == "stop" { &stopped } else { &original }, &[]).await;
+        }
+        let (io, switched) = receive_on(&listener, "start", owner, "c3", &c3).await;
+        assert_ne!(switched, original);
+        reply(io, &switched, &[]).await;
+        let (io, id) = receive_on(&listener, "status", owner, "c3", &[]).await;
+        assert_eq!(id, switched);
+        reply(io, &switched, &[]).await;
+        let (io, _) = receive(&listener, "compile", owner, b"late").await;
+        // Isolate the snapshot guard: only the original board changes, not
+        // the generation. The new live board even matches the build target.
+        let replacement = {
+            let _guard = server.state.circuit.lock(owner).await;
+            let mut project = Project::read(&server.state, owner).await.unwrap().unwrap();
+            assert_eq!(project.board, Board::C3);
+            project.board = Board::Classic;
+            project.record(&server.state, owner).await.unwrap();
+            project
+        };
+        reply(io, &stopped, &classic).await;
+        let (io, id) = receive(&listener, "status", owner, &[]).await;
+        assert_eq!(id, switched);
+        reply(io, &switched, &[]).await;
+        replacement
+    };
+    let ((), replacement) = timeout(Duration::from_secs(30), async {
+        tokio::join!(client, broker)
+    })
+    .await
+    .unwrap();
+    assert!(Project::read(&server.state, owner).await.unwrap() == Some(replacement));
 }
