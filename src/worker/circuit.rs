@@ -1,6 +1,8 @@
 //! Circuit Studio is disposable. The web service supplies the authenticated
 //! account number and workspace bytes, never paths, Docker names or commands.
 //! Only the private snapshot of two files is mounted; saves leave via stdout.
+mod compiler;
+
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions, Permissions},
@@ -60,6 +62,7 @@ enum Op {
     Touch,
     Display,
     Save,
+    Compile,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -97,16 +100,30 @@ impl Request {
         if !line.ends_with('\n') {
             return Err(BAD);
         }
+        // Deserialize directly so duplicate and unknown fields are rejected.
         let r: Self = serde_json::from_str(line).map_err(|_| BAD)?;
+        if r.op == Op::Compile {
+            // Option alone would also accept an omitted generation. Older
+            // Status clients can still omit it.
+            let fields: serde_json::Value = serde_json::from_str(line).map_err(|_| BAD)?;
+            if fields.get("generation") != Some(&serde_json::Value::Null) {
+                return Err(BAD);
+            }
+        }
         if r.generation
             .as_deref()
             .is_some_and(|id| !crate::circuit::valid_generation(id))
-            || (r.op != Op::Status && r.generation.is_none())
+            || (!matches!(r.op, Op::Status | Op::Compile) && r.generation.is_none())
             || r.owner <= 0
             || !valid_version(&r.version)
             || r.version == "current"
-            || r.size > MAX_PZW
-            || (r.size != 0 && r.op != Op::Start)
+            || match r.op {
+                Op::Compile => {
+                    r.generation.is_some() || !(1..=compiler::MAX_SOURCE).contains(&r.size)
+                }
+                Op::Start => r.size > MAX_PZW,
+                _ => r.size != 0,
+            }
         {
             return Err(BAD);
         }
@@ -463,6 +480,8 @@ enum Reply {
     Stopped,
     Running(String),
     Saved(String, Vec<u8>),
+    Compiled(Vec<u8>),
+    CompileError(String),
     Display(String, Display),
 }
 
@@ -478,6 +497,7 @@ struct Broker {
     // disconnected and creation is queued behind a different account.
     accounts: crate::circuit::Accounts,
     labs: StdMutex<HashMap<i64, Arc<Mutex<Lab>>>>,
+    builds: compiler::Builds,
     reaping: AtomicBool,
 }
 
@@ -602,17 +622,24 @@ impl Broker {
         Ok(())
     }
 
+    async fn sweep(&self, shutdown: bool) -> Result<()> {
+        let (labs, builds) = tokio::join!(
+            async {
+                let _guard = self.creation.lock().await;
+                self.reap(shutdown).await
+            },
+            self.reap_builds()
+        );
+        labs.and(builds)
+    }
+
     fn schedule_reap(self: &Arc<Self>, shutdown: bool) {
         if self.reaping.swap(true, Ordering::AcqRel) {
             return;
         }
         let broker = self.clone();
         tokio::spawn(async move {
-            let result = async {
-                let _guard = broker.creation.lock().await;
-                broker.reap(shutdown).await
-            }
-            .await;
+            let result = broker.sweep(shutdown).await;
             broker.reaping.store(false, Ordering::Release);
             if let Err(error) = result {
                 tracing::warn!(error, "Circuit Studio cleanup failed");
@@ -780,29 +807,33 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> Result<(Request, Ve
     let req = Request::parse(&line)?;
     let mut bytes = vec![0; req.size];
     stream.read_exact(&mut bytes).await.map_err(|_| BAD)?;
+    if req.op == Op::Compile && !compiler::valid_source(&bytes) {
+        return Err(BAD);
+    }
     Ok((req, bytes))
 }
 
 async fn handle(broker: Arc<Broker>, socket: UnixStream) {
     let mut stream = BufReader::new(socket);
     let reply = match timeout(QUICK, read_request(&mut stream)).await {
+        Ok(Ok((req, bytes))) if req.op == Op::Compile => {
+            broker.compile(req, bytes, &mut stream).await
+        }
         Ok(Ok((req, bytes))) => broker.request(req, bytes).await,
         _ => Err(BAD),
     };
     let header = match &reply {
         Err(error) => json!({"ok":false,"error":error,"conflict":*error == CHANGED}),
-        Ok(value) => {
-            let (generation, size) = match value {
-                Reply::Stopped => (None, 0),
-                Reply::Running(id) | Reply::Display(id, _) => (Some(id), 0),
-                Reply::Saved(id, data) => (Some(id), data.len()),
-            };
-            let state = if generation.is_some() {
-                "running"
-            } else {
-                "stopped"
-            };
-            json!({"ok":true,"state":state,"generation":generation,"size":size})
+        Ok(Reply::CompileError(error)) => json!({"ok":false,"compile_error":true,"error":error}),
+        Ok(Reply::Compiled(data)) => {
+            json!({"ok":true,"state":"stopped","generation":null,"size":data.len()})
+        }
+        Ok(Reply::Stopped) => json!({"ok":true,"state":"stopped","generation":null,"size":0}),
+        Ok(Reply::Running(id) | Reply::Display(id, _)) => {
+            json!({"ok":true,"state":"running","generation":id,"size":0})
+        }
+        Ok(Reply::Saved(id, data)) => {
+            json!({"ok":true,"state":"running","generation":id,"size":data.len()})
         }
     };
     if !matches!(
@@ -812,7 +843,7 @@ async fn handle(broker: Arc<Broker>, socket: UnixStream) {
         return;
     }
     match reply {
-        Ok(Reply::Saved(_, bytes)) => {
+        Ok(Reply::Saved(_, bytes) | Reply::Compiled(bytes)) => {
             let _ = timeout(QUICK, stream.write_all(&bytes)).await;
         }
         Ok(Reply::Display(_, display)) => display.relay(&mut stream).await,
@@ -872,6 +903,7 @@ pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> io::Result<Se
         creation: Mutex::new(()),
         accounts: Default::default(),
         labs: StdMutex::new(HashMap::new()),
+        builds: Default::default(),
         reaping: AtomicBool::new(false),
     });
     Ok(Service {
@@ -910,8 +942,7 @@ impl Service {
         }
         let _ = fs::remove_file(&self.socket);
         clients.shutdown().await;
-        let _guard = self.broker.creation.lock().await;
-        if let Err(error) = self.broker.reap(true).await {
+        if let Err(error) = self.broker.sweep(true).await {
             tracing::warn!(
                 error,
                 "Circuit Studio cleanup deferred to next worker start"
