@@ -1,6 +1,7 @@
 //! Circuit Studio is a window package. Core authenticates the account, reads
 //! its workspaces and bridges the display; only the worker runs simulators.
 
+mod compile;
 mod files;
 pub(crate) mod pro;
 
@@ -54,18 +55,35 @@ pub fn routes() -> Router<AppState> {
         .route("/api/circuit-studio/v1/stop", post(stop))
         .route("/api/circuit-studio/v1/restart", post(restart))
         .route("/api/circuit-studio/v1/display", get(display))
+        .route(
+            "/api/circuit-studio/v1/source/open",
+            post(compile::open_source),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024))
+        // Even a single ASCII byte can occupy six bytes in JSON (\uXXXX).
+        .route(
+            "/api/circuit-studio/v1/source/save",
+            post(compile::save_source)
+                .layer(DefaultBodyLimit::max(6 * files::MAX_SOURCE + 16 * 1024)),
+        )
+        .route(
+            "/api/circuit-studio/v1/compile-run",
+            post(compile::compile_run)
+                .layer(DefaultBodyLimit::max(6 * files::MAX_SOURCE + 16 * 1024)),
+        )
 }
 
 pub(crate) struct Accounts {
     locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     grace: Mutex<HashMap<i64, Instant>>,
+    builds: compile::Builds,
 }
 impl Default for Accounts {
     fn default() -> Self {
         Self {
             locks: Mutex::new(HashMap::new()),
             grace: Mutex::new(HashMap::new()),
+            builds: compile::Builds::default(),
         }
     }
 }
@@ -109,6 +127,15 @@ enum Board {
     Classic,
     C3,
 }
+impl Board {
+    fn from_model(model: &str) -> Option<Self> {
+        match model {
+            "classic" => Some(Self::Classic),
+            "c3" => Some(Self::C3),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,8 +166,11 @@ enum PendingOpen {
 
 /// Persist the last project, never simulator liveness or the workspace bytes.
 /// A Core restart must not lose the worker owner/version needed for revocation.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Project {
+    // Without a saved workspace there is no safe way to replay a compiled Start.
+    #[serde(default)]
+    compiled: bool,
     #[serde(default)]
     generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +266,7 @@ enum RunState {
 
 #[derive(Serialize)]
 struct Status {
+    compiled: bool,
     generation: Option<String>,
     state: RunState,
     board: Option<Board>,
@@ -248,6 +279,7 @@ struct Status {
 fn report(state: RunState, project: Option<Project>) -> Json<Status> {
     let project = project.filter(|p| p.pending_open.is_none());
     Json(Status {
+        compiled: project.as_ref().is_some_and(|p| p.compiled),
         generation: project
             .as_ref()
             .filter(|_| state == RunState::Running)
@@ -308,6 +340,7 @@ async fn recheck(state: &AppState, user: &AuthUser, app: &Arc<App>) -> AppResult
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Op {
+    Compile,
     Start,
     Stop,
     Status,
@@ -328,13 +361,24 @@ struct Request<'a> {
 
 #[derive(Deserialize)]
 struct Reply {
-    generation: Option<String>,
+    #[serde(default)]
+    compile_error: bool,
+    // Success requires an explicit generation, even when stopped (null).
+    // Error replies may omit it entirely.
+    #[serde(default, deserialize_with = "generation_field")]
+    generation: Option<Option<String>>,
     #[serde(default)]
     conflict: bool,
     ok: bool,
     state: Option<RunState>,
     size: Option<usize>,
     error: Option<String>,
+}
+
+fn generation_field<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(Some)
 }
 
 struct Answer {
@@ -357,7 +401,11 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     io.write_all(bytes).await.map_err(unavailable)?;
     line.clear();
     (&mut io)
-        .take(CONTROL_LIMIT)
+        .take(if request.op == Op::Compile {
+            64 * 1024
+        } else {
+            CONTROL_LIMIT
+        })
         .read_until(b'\n', &mut line)
         .await
         .map_err(unavailable)?;
@@ -367,6 +415,18 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     }
     let reply: Reply = serde_json::from_slice(&line).map_err(|_| invalid())?;
     if !reply.ok {
+        if request.op == Op::Compile {
+            // Only explicit compiler diagnostics may leave the worker. Never
+            // forward arbitrary worker errors to the 5xx log or the client.
+            if reply.compile_error && !reply.conflict {
+                if let Some(message) = reply.error.filter(|e| !e.trim().is_empty()) {
+                    return Err(AppError::bad_request(message));
+                }
+            }
+            return Err(AppError::unavailable(
+                "Circuit Studio compiler is unavailable",
+            ));
+        }
         if reply.conflict {
             return Err(changed());
         }
@@ -376,7 +436,16 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     }
     let state = reply.state.ok_or_else(invalid)?;
     let size = reply.size.ok_or_else(invalid)?;
-    match (state, reply.generation.as_deref()) {
+    if request.op == Op::Compile
+        && (state != RunState::Stopped
+            || reply.compile_error
+            || reply.conflict
+            || reply.error.is_some())
+    {
+        return Err(invalid());
+    }
+    let generation = reply.generation.ok_or_else(invalid)?;
+    match (state, generation.as_deref()) {
         (RunState::Stopped, None) => (),
         (RunState::Running, Some(id)) if valid_generation(id) => {
             if request.op != Op::Status && request.generation != Some(id) {
@@ -385,11 +454,11 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
         }
         _ => return Err(invalid()),
     }
-    if size > MAX_PROJECT || (request.op == Op::Save) != (size > 0) {
+    if size > MAX_PROJECT || matches!(request.op, Op::Save | Op::Compile) != (size > 0) {
         return Err(invalid());
     }
     match request.op {
-        Op::Status => (),
+        Op::Status | Op::Compile => (),
         Op::Stop if state != RunState::Stopped => return Err(invalid()),
         Op::Stop => (),
         _ if state != RunState::Running => {
@@ -400,7 +469,7 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     let mut data = vec![0; size];
     io.read_exact(&mut data).await.map_err(unavailable)?;
     Ok(Answer {
-        generation: reply.generation,
+        generation,
         state,
         bytes: data,
         io,
@@ -441,6 +510,7 @@ impl<'a> Worker<'a> {
             return Err(AppError::PayloadTooLarge("workspace exceeds 16 MiB"));
         }
         let deadline = match op {
+            Op::Compile => Duration::from_secs(160), // 150s worker budget plus transport
             Op::Start => Duration::from_secs(180),
             Op::Stop | Op::Save => Duration::from_secs(45),
             _ => HANDSHAKE,
@@ -590,6 +660,11 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                 let previous = project
                     .as_ref()
                     .ok_or_else(|| AppError::conflict("start a workspace first"))?;
+                if previous.compiled {
+                    return Err(AppError::conflict(
+                        "Compile again or save the workspace before restarting",
+                    ));
+                }
                 let req = Start {
                     board: previous.board,
                     path: previous.path.clone(),
@@ -609,6 +684,7 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                     answer.bytes,
                 )
                 .await?;
+                project.compiled = false;
                 project.path = Some(req.path);
                 project.revision = Some(revision);
                 project.record(&state, user.id).await?;
@@ -634,27 +710,60 @@ async fn launch(
     let (bytes, board, revision) = match &req.path {
         Some(path) => {
             let (bytes, board, revision) = files::load(state, user, path).await?;
-            let board = match board.as_str() {
-                "classic" => Board::Classic,
-                "c3" => Board::C3,
-                _ => return Err(AppError::bad_request("unsupported workspace board")),
-            };
+            let board = Board::from_model(&board)
+                .ok_or_else(|| AppError::bad_request("unsupported workspace board"))?;
             (bytes, board, Some(revision))
         }
         None => (Vec::new(), req.board, None),
     };
+    boot(
+        state,
+        user,
+        app,
+        previous,
+        Workspace {
+            bytes,
+            board,
+            path: req.path,
+            revision,
+        },
+    )
+    .await
+}
+
+struct Workspace {
+    bytes: Vec<u8>,
+    board: Board,
+    path: Option<String>,
+    revision: Option<String>,
+}
+
+async fn boot(
+    state: &AppState,
+    user: &AuthUser,
+    app: &Arc<App>,
+    previous: Option<&Worker<'_>>,
+    workspace: Workspace,
+) -> AppResult<Json<Status>> {
+    let Workspace {
+        bytes,
+        board,
+        path,
+        revision,
+    } = workspace;
     recheck(state, user, app).await?;
     if let Some(previous) = previous {
         previous.call(Op::Stop, &[]).await?;
         recheck(state, user, app).await?;
     }
     let mut project = Project {
-        pending_open: req.path.is_some().then_some(PendingOpen::AwaitingStart),
+        compiled: path.is_none() && !bytes.is_empty(),
+        pending_open: path.is_some().then_some(PendingOpen::AwaitingStart),
         generation: uuid::Uuid::new_v4().simple().to_string(),
         version: app.version.clone(),
         package_revision: app.revision,
         board,
-        path: req.path,
+        path,
         revision,
     };
     // Write intent before contacting the worker, so even a crash between
@@ -1044,7 +1153,7 @@ mod tests {
         peer.write_all(reply).await.unwrap();
         peer.shutdown().await.unwrap();
         let req = Request {
-            generation: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            generation: (op != Op::Compile).then_some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             op,
             owner: 7,
             version: "1.2.3",
@@ -1086,6 +1195,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compile_wire_requires_stopped_output_and_surfaces_only_compile_errors() {
+        let ok = with_reply(
+            Op::Compile,
+            b"{\"ok\":true,\"state\":\"stopped\",\"generation\":null,\"size\":4}\nPK\x03\x04",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.state, RunState::Stopped);
+        assert_eq!(ok.bytes, b"PK\x03\x04");
+        let error = with_reply(
+            Op::Compile,
+            br#"{"ok":false,"compile_error":true,"error":"compiler: failed"}
+"#,
+        )
+        .await;
+        assert!(
+            matches!(error, Err(AppError::BadRequest(message)) if message == "compiler: failed")
+        );
+        let unavailable = with_reply(
+            Op::Compile,
+            br#"{"ok":false,"error":"private worker detail"}
+"#,
+        )
+        .await;
+        assert!(
+            matches!(unavailable, Err(AppError::Unavailable(message)) if message.contains("compiler"))
+        );
+        for bad in [
+            &br#"{"ok":true,"state":"running","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1}
+X"#[..],
+            &br#"{"ok":true,"state":"stopped","generation":null,"size":0}
+"#[..],
+            &br#"{"ok":true,"state":"stopped","size":1}
+X"#[..],
+        ] {
+            assert!(with_reply(Op::Compile, bad).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn core_routes_use_the_authenticated_owner_and_stop_on_uninstall() {
         use crate::api::apps::access_test_support::TestServer;
         let dir = tempfile::tempdir().unwrap();
@@ -1121,6 +1270,9 @@ mod tests {
         );
         let pro = pro::tests::fixture(&server.state, false);
         for (op, data) in [
+            ("source/open", json!({"path":"/x.cpp"})),
+            ("source/save", json!({"path":"/x.cpp", "source":"test"})),
+            ("compile-run", json!({"source":"test","board":"classic"})),
             ("start", json!({"board":"classic"})),
             ("save", json!({"path":"/lab.pzw", "generation":"stale"})),
             ("restart", json!({"generation":"stale"})),
@@ -1179,7 +1331,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{result}");
         assert_eq!(
             result,
-            json!({"state":"running","board":"c3","path":null,"revision":null,"generation":result["generation"]})
+            json!({"state":"running","compiled":false,"board":"c3","path":null,"revision":null,"generation":result["generation"]})
         );
         assert_eq!(
             server
