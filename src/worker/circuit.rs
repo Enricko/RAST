@@ -1,4 +1,4 @@
-//! Circuit Studio is disposable. The web service supplies the authenticated
+//! RAST Circuit Studio is disposable. The web service supplies the authenticated
 //! account number and workspace bytes, never paths, Docker names or commands.
 //! Only the private snapshot of two files is mounted; saves leave via stdout.
 mod compiler;
@@ -39,9 +39,9 @@ const MAX_LABS: usize = 4;
 const MAX_PZW: usize = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const QUICK: Duration = Duration::from_secs(15);
-const BAD: &str = "Invalid Circuit Studio request";
-const DOCKER: &str = "Circuit Studio cannot reach Docker";
-const PACKAGE: &str = "Install the verified Circuit Studio package in App Center";
+const BAD: &str = "Invalid RAST Circuit Studio request";
+const DOCKER: &str = "RAST Circuit Studio cannot reach Docker";
+const PACKAGE: &str = "Install the verified RAST Circuit Studio package in App Center";
 const CHANGED: &str = "The simulator session has changed";
 const SAVE_FAILED: &str = "Could not save the simulator workspace";
 const DISPLAY_FAILED: &str = "Could not connect to the simulator display";
@@ -549,7 +549,7 @@ impl Broker {
             if !matches!(timeout(Duration::from_secs(120),cmd.status()).await,Ok(Ok(exit)) if exit.success())
                 || !self.have_image(stage.image).await
             {
-                return Err("Could not load the verified Circuit Studio engine");
+                return Err("Could not load the verified RAST Circuit Studio engine");
             }
         }
         Ok(stage)
@@ -588,7 +588,7 @@ impl Broker {
         if self.docker(&["rm", "-f", id], QUICK).await.is_err()
             && self.inventory().await?.contains_key(id)
         {
-            return Err("Could not stop Circuit Studio");
+            return Err("Could not stop RAST Circuit Studio");
         }
         Ok(())
     }
@@ -642,7 +642,7 @@ impl Broker {
             let result = broker.sweep(shutdown).await;
             broker.reaping.store(false, Ordering::Release);
             if let Err(error) = result {
-                tracing::warn!(error, "Circuit Studio cleanup failed");
+                tracing::warn!(error, "RAST Circuit Studio cleanup failed");
             }
         });
     }
@@ -656,7 +656,7 @@ impl Broker {
                 return Err(CHANGED);
             }
             if labs.len() >= MAX_LABS {
-                return Err("All Circuit Studio sessions are in use");
+                return Err("All RAST Circuit Studio sessions are in use");
             }
         }
         let files = self.prepare(req, bytes).await?;
@@ -929,7 +929,7 @@ impl Service {
                 _=&mut shutdown=>break,
                 _=sweep.tick()=> self.broker.schedule_reap(false),
                 Some(result)=clients.join_next()=>{
-                    if let Err(error)=result {tracing::warn!(%error,"Circuit Studio client failed");}
+                    if let Err(error)=result {tracing::warn!(%error,"RAST Circuit Studio client failed");}
                 }
                 accepted=self.listener.accept()=>{
                     let Ok((stream,_))=accepted else {sleep(Duration::from_millis(100)).await;continue;};
@@ -945,7 +945,7 @@ impl Service {
         if let Err(error) = self.broker.sweep(true).await {
             tracing::warn!(
                 error,
-                "Circuit Studio cleanup deferred to next worker start"
+                "RAST Circuit Studio cleanup deferred to next worker start"
             );
         }
     }

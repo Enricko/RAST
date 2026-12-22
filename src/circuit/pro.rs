@@ -18,7 +18,7 @@ use crate::{
 };
 
 const ENDPOINT: &str = "/api/pro/entitlements/circuit-studio";
-const LOCKED: &str = "Circuit Studio requires an active RAST Pro license.";
+const LOCKED: &str = "RAST Circuit Studio requires an active RAST Pro license.";
 const DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
@@ -28,7 +28,7 @@ struct Decision {
 }
 
 fn unavailable() -> AppError {
-    AppError::unavailable("RAST Pro could not verify Circuit Studio access.")
+    AppError::unavailable("RAST Pro could not verify RAST Circuit Studio access.")
 }
 
 async fn decision(app: &App) -> Option<Decision> {

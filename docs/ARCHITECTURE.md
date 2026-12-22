@@ -164,18 +164,18 @@ web apps (never their variables or databases), starts a deploy as Deploy does
 it, and reads a fingerprint of an app's folder to deploy changed folders by
 itself, as RAST Pro does. License verification stays in RAST Pro.
 
-Circuit Studio's window and simulator files ship separately. Its Core broker
-(`src/circuit.rs`) checks the account, session and Circuit Studio grant, then
-asks the installed `rast-pro` package (app `pro`) for the server's entitlement
-at `GET /api/pro/entitlements/circuit-studio` over the peer-verified app
-socket. This sends only the app token, not a user identity. Only HTTP 200 with
-`{"allowed":true}` grants access. A negative decision returns 403; a missing
-or invalid answer returns 503. Active displays recheck at least every ten
-seconds while idle. Core periodically stops revoked or outdated simulators
-through `circuit.sock`, without needing permission to start one. The worker
-(`src/worker/circuit.rs`) accepts only the Core peer, runs a pinned image
-without networking and never mounts the account's home. Project files are
-read and saved through File Station.
+RAST Circuit Studio's window and simulator files ship separately. Its Core
+broker (`src/circuit.rs`) checks the account, session and RAST Circuit Studio
+grant, then asks the installed `rast-pro` package (app `pro`) for the server's
+entitlement at `GET /api/pro/entitlements/circuit-studio` over the
+peer-verified app socket. This sends only the app token, not a user identity.
+Only HTTP 200 with `{"allowed":true}` grants access. A negative decision
+returns 403; a missing or invalid answer returns 503. Active displays recheck
+at least every ten seconds while idle. Core periodically stops revoked or
+outdated simulators through `circuit.sock`, without needing permission to
+start one. The worker (`src/worker/circuit.rs`) accepts only the Core peer,
+runs a pinned image without networking and never mounts the account's home.
+Project files are read and saved through File Station.
 
 Compile & Run takes one Arduino C++ file (UTF-8, at most 64 KiB) and a board.
 The worker (`src/worker/circuit/compiler.rs`) passes it on stdin to a container

@@ -300,7 +300,7 @@ pub(crate) fn app_default_allowed(app_id: &str) -> bool {
         // VS Code's window opens code-server, which runs the account's code
         // (its terminal, tasks, extensions), and MySQL and phpMyAdmin run a
         // database server of the account's own: granted like Terminal.
-        // Circuit Studio also starts a per-account simulator through Core.
+        // RAST Circuit Studio also starts a per-account simulator through Core.
         && app_id != crate::circuit::APP_ID
         && app_id != crate::codeserver::APP_ID
         && app_id != crate::codeserver::MYSQL.app_id
@@ -1505,7 +1505,7 @@ mod tests {
             app("zz-server-app", "Zeta", false),
             app("zz-window-app", "Alpha", true),
             app("vscode", "VS Code", true),
-            app("circuit-studio", "Circuit Studio", true),
+            app("circuit-studio", "RAST Circuit Studio", true),
             // RAST AI keeps its built-in rules.
             app("agent", "RAST AI", false),
             // Notepad is built in and goes with File Station's rules.

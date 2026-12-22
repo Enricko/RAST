@@ -51,7 +51,7 @@ pub struct AppState {
     pub sessions: Arc<crate::sessions::service::Sessions>,
     /// VS Code workspaces (the code-server package; `crate::codeserver`).
     pub code: Arc<crate::codeserver::Workspaces>,
-    /// Serializes Circuit Studio operations within one account only.
+    /// Serializes RAST Circuit Studio operations within one account only.
     pub(crate) circuit: Arc<crate::circuit::Accounts>,
     /// Android phones (the android-emulator package), run the same way.
     pub phones: Arc<crate::codeserver::Workspaces>,

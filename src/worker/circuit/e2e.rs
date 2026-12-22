@@ -105,7 +105,7 @@ fn policy() -> Policy {
     let mut apps = previous.0.clone();
     apps.push(access::PackageApp {
         id: APP_ID.into(),
-        name: "Circuit Studio".into(),
+        name: "RAST Circuit Studio".into(),
         description: String::new(),
         window_only: true,
     });
@@ -782,7 +782,7 @@ async fn circuit_grant_is_independent_of_pro_admin_rights() {
     let locked = user.circuit("status", Value::Null, S::FORBIDDEN).await;
     assert_eq!(
         locked["error"]["message"],
-        "Circuit Studio requires an active RAST Pro license."
+        "RAST Circuit Studio requires an active RAST Pro license."
     );
     pro.send(true).unwrap();
     // Reaching the missing worker means that both checks passed.
@@ -841,7 +841,7 @@ async fn circuit_core_round_trip() {
     assert!(!socket.exists());
     stopped.unwrap();
     match result {
-        Ok(outcome) => outcome.expect("Circuit Studio E2E timed out"),
+        Ok(outcome) => outcome.expect("RAST Circuit Studio E2E timed out"),
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }

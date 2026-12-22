@@ -28,7 +28,7 @@ fn invalid() -> AppError {
     AppError::bad_request("Invalid or unsupported ESP32 PICSimLab workspace")
 }
 fn large() -> AppError {
-    AppError::PayloadTooLarge("Circuit Studio accepts .pzw files up to 16 MiB")
+    AppError::PayloadTooLarge("RAST Circuit Studio accepts .pzw files up to 16 MiB")
 }
 fn conflict() -> AppError {
     AppError::conflict("File has changed. Reopen it or save a new copy.")
@@ -305,7 +305,8 @@ pub(super) async fn save_source(
 }
 
 pub(super) async fn compiled(data: Vec<u8>, board: super::Board) -> AppResult<Vec<u8>> {
-    let invalid = || AppError::unavailable("Invalid compiled workspace from Circuit Studio worker");
+    let invalid =
+        || AppError::unavailable("Invalid compiled workspace from RAST Circuit Studio worker");
     tokio::task::spawn_blocking(move || {
         let model = inspect(&data).map_err(|_| invalid())?;
         if super::Board::from_model(model) != Some(board) {
