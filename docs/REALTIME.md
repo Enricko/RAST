@@ -118,11 +118,17 @@ Rules:
 
 ### External changes
 
-* **Files:** a bounded recursive watcher (`notify`) covers `storage_dir/homes`
-  and `storage_dir/shared` only, debounced ~400 ms, bounded to a few thousand
+* **Files:** a watcher (`notify`) covers folders in `storage_dir/homes` and
+  `storage_dir/shared` only, debounced ~400 ms, bounded to a few thousand
   events/second with coalescing. Overflow emits `files.resync`. Paths are mapped
   to the owning account (homes) or the shared folder's id (shared) before
   publishing; readers of the folder are decided per delivery.
+  On Linux it watches the folders someone looks at: listing a folder, asking for
+  a file or its text, search results and an open desktop (`/Desktop`) start it,
+  before the folder is read, and the last 4,096 stay watched. So an app hears of
+  changes in every folder it asked `/api/files` for, and asks again after a
+  reconnect. Watching both trees whole (as on macOS, where it costs nothing)
+  would read through every folder at each start: minutes on a hard disk.
 * **Containers:** a low-frequency reconciler compares managed application state
   every 5 s (and after reconnect) and emits `app.changed` when it differs.
   Docker events are used for per-container changes where available.

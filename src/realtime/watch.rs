@@ -1,6 +1,14 @@
-//! Bounded recursive filesystem watcher for File Station realtime updates.
+//! Bounded filesystem watcher for File Station realtime updates.
 //!
-//! Only `<storage>/homes` and `<storage>/shared` are watched, recursively.
+//! Only folders in `<storage>/homes` and `<storage>/shared` are watched: on
+//! Linux those someone looks at. File Station, the desktop and Notepad ask for a
+//! folder before they show it, and that request starts the watch
+//! ([`Folders::look`]). inotify can only watch one folder at a time, so watching
+//! both trees whole means reading through every folder at each start: a home with
+//! development caches has hundreds of thousands (minutes on a hard disk), one
+//! folder RAST may not read ends it there, and the limit on watches counts for
+//! every program of the account. Systems that watch a tree in one go do that.
+//!
 //! Raw `notify` events are debounced (~400 ms), deduplicated and rate-limited;
 //! physical paths are mapped to logical File Station paths and scoped audiences
 //! (home owner, or the shared folder's id — whose current readers are decided
@@ -23,6 +31,7 @@ use std::{
 
 use notify::{RecursiveMode, Watcher};
 use sqlx::SqlitePool;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     config::Config,
@@ -47,21 +56,58 @@ pub const CHANNEL_CAPACITY: usize = 4096;
 const TICK: Duration = Duration::from_millis(100);
 /// Paths per `file.changed` payload (keeps SSE frames bounded).
 const MAX_PATHS_PER_EVENT: usize = 100;
+/// How many folders stay watched. The ones looked at longest ago go first.
+const MAX_FOLDERS: usize = 4096;
+/// A listing waits at most this long for its folder to be watched.
+const LOOK_WAIT: Duration = Duration::from_millis(250);
+
+/// Where a request says which folders it is about to show.
+#[derive(Debug, Clone)]
+pub struct Folders(Option<mpsc::Sender<Look>>);
+
+#[derive(Debug)]
+struct Look {
+    folders: Vec<PathBuf>,
+    done: oneshot::Sender<()>,
+}
+
+impl Folders {
+    /// Announces changes in these folders from now on. Wait for it before
+    /// reading them: what changed before is read, what changes later is
+    /// announced.
+    pub async fn look(&self, folders: Vec<PathBuf>) {
+        let Some(looks) = &self.0 else { return };
+        let (done, watched) = oneshot::channel();
+        let ask = async {
+            if looks.send(Look { folders, done }).await.is_ok() {
+                let _ = watched.await;
+            }
+        };
+        if tokio::time::timeout(LOOK_WAIT, ask).await.is_err() {
+            tracing::debug!("a folder is shown before it is watched");
+        }
+    }
+}
 
 /// Start the watcher task. Watches only the storage homes/shared directories.
-pub fn spawn(cfg: &Config, db: SqlitePool, events: EventBus) {
+pub fn spawn(cfg: &Config, db: SqlitePool, events: EventBus) -> Folders {
     let homes = cfg.homes_dir();
     let shared = cfg.shared_dir();
+    let (tx, looks) = mpsc::channel(64);
+    let one_by_one = notify::RecommendedWatcher::kind() == notify::WatcherKind::Inotify;
     tokio::spawn(async move {
-        if let Err(error) = run(homes, shared, db, events).await {
+        if let Err(error) = run(homes, shared, one_by_one, looks, db, events).await {
             tracing::warn!(error = %error, "filesystem watcher stopped");
         }
     });
+    Folders(one_by_one.then_some(tx))
 }
 
 async fn run(
     homes: PathBuf,
     shared: PathBuf,
+    one_by_one: bool,
+    mut looks: mpsc::Receiver<Look>,
     db: SqlitePool,
     events: EventBus,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -92,13 +138,17 @@ async fn run(
         }
     })?;
 
-    if let Err(error) = watcher.watch(&homes, RecursiveMode::Recursive) {
-        tracing::warn!(path = %homes.display(), error = %error, "cannot watch homes directory");
-    }
-    if let Err(error) = watcher.watch(&shared, RecursiveMode::Recursive) {
-        tracing::warn!(path = %shared.display(), error = %error, "cannot watch shared directory");
+    if !one_by_one {
+        if let Err(error) = watcher.watch(&homes, RecursiveMode::Recursive) {
+            tracing::warn!(path = %homes.display(), error = %error, "cannot watch homes directory");
+        }
+        if let Err(error) = watcher.watch(&shared, RecursiveMode::Recursive) {
+            tracing::warn!(path = %shared.display(), error = %error, "cannot watch shared directory");
+        }
     }
 
+    let mut looked = Looked::default();
+    let mut full = false;
     let mut mapper = PathMapper::default();
     let mut debouncer = Debouncer::default();
     let mut rate = RateWindow::new(Instant::now());
@@ -109,6 +159,27 @@ async fn run(
 
     loop {
         tokio::select! {
+            Some(look) = looks.recv() => {
+                for folder in looked.note(&look.folders, [&homes, &shared]) {
+                    // Watched folders are asked for again: one that was removed
+                    // and made anew is another folder with the same name.
+                    let Err(error) = watcher.watch(&folder, RecursiveMode::NonRecursive) else {
+                        continue;
+                    };
+                    if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) && !full {
+                        full = true;
+                        tracing::warn!(
+                            "the server's limit on watched folders is reached \
+                             (fs.inotify.max_user_watches): some changes show after a reload"
+                        );
+                    }
+                    tracing::debug!(error = %error, "cannot watch a folder");
+                }
+                for folder in looked.surplus(MAX_FOLDERS) {
+                    let _ = watcher.unwatch(&folder);
+                }
+                let _ = look.done.send(());
+            }
             maybe_event = rx.recv() => {
                 let Some(event) = maybe_event else { return Ok(()) };
                 for path in event.paths {
@@ -257,6 +328,55 @@ fn collect_mapped(
 // ---------------------------------------------------------------------------
 // Pure helpers (unit tested)
 // ---------------------------------------------------------------------------
+
+/// The watched folders, and in which turn someone last looked at each.
+#[derive(Debug, Default)]
+struct Looked {
+    turn: u64,
+    folders: HashMap<PathBuf, u64>,
+}
+
+impl Looked {
+    /// Notes a look at `folders`. What to watch for them is they and the folders
+    /// above them, up to an account's home or a shared folder: when one of those
+    /// moves or goes, so do they.
+    fn note(&mut self, folders: &[PathBuf], roots: [&Path; 2]) -> BTreeSet<PathBuf> {
+        self.turn += 1;
+        let mut watch = BTreeSet::new();
+        for folder in folders {
+            let Some(root) = roots.into_iter().find(|root| folder.starts_with(root)) else {
+                continue;
+            };
+            for at in folder.ancestors().take_while(|at| *at != root) {
+                self.folders.insert(at.to_path_buf(), self.turn);
+                watch.insert(at.to_path_buf());
+            }
+        }
+        watch
+    }
+
+    /// Takes out the folders looked at longest ago once there are more than
+    /// `most`, some at a time.
+    fn surplus(&mut self, most: usize) -> Vec<PathBuf> {
+        if self.folders.len() <= most {
+            return Vec::new();
+        }
+        let mut by_turn: Vec<(u64, PathBuf)> = self
+            .folders
+            .iter()
+            .map(|(path, turn)| (*turn, path.clone()))
+            .collect();
+        by_turn.sort();
+        by_turn.truncate(self.folders.len() - (most - most / 8));
+        by_turn
+            .into_iter()
+            .map(|(_, path)| {
+                self.folders.remove(&path);
+                path
+            })
+            .collect()
+    }
+}
 
 /// Debounces and deduplicates physical paths between flushes.
 #[derive(Debug, Default)]
@@ -681,6 +801,126 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_look_covers_the_way_down_and_the_oldest_go_first() {
+        let (homes, shared) = (Path::new("/data/homes"), Path::new("/data/shared"));
+        let paths = |all: &[&str]| -> Vec<PathBuf> { all.iter().map(PathBuf::from).collect() };
+        let mut looked = Looked::default();
+        let mut note = |all: &[&str]| -> Vec<PathBuf> {
+            looked
+                .note(&paths(all), [homes, shared])
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(
+            note(&["/data/homes/alice/a/b"]),
+            paths(&[
+                "/data/homes/alice",
+                "/data/homes/alice/a",
+                "/data/homes/alice/a/b"
+            ])
+        );
+        assert_eq!(note(&["/data/shared/team"]), paths(&["/data/shared/team"]));
+        // Neither the roots themselves nor anything outside them.
+        assert!(note(&["/data/homes", "/data/shared", "/data/homesick/a", "/etc"]).is_empty());
+
+        let mut looked = Looked::default();
+        for n in 0..16 {
+            looked.note(&paths(&[&format!("/data/homes/user{n}")]), [homes, shared]);
+        }
+        assert!(looked.surplus(16).is_empty());
+        looked.note(&paths(&["/data/homes/user0"]), [homes, shared]);
+        looked.note(&paths(&["/data/homes/new"]), [homes, shared]);
+        // user0 was looked at again, so user1 is the oldest; some room is made.
+        assert_eq!(
+            looked.surplus(16),
+            paths(&[
+                "/data/homes/user1",
+                "/data/homes/user2",
+                "/data/homes/user3"
+            ])
+        );
+        assert_eq!(looked.folders.len(), 14);
+        assert!(looked.surplus(16).is_empty());
+    }
+
+    /// The logical paths announced as changed from outside within `time`.
+    async fn announced(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>,
+        time: Duration,
+    ) -> Vec<String> {
+        let mut all = Vec::new();
+        let end = tokio::time::Instant::now() + time;
+        while let Ok(got) = tokio::time::timeout_at(end, rx.recv()).await {
+            let Ok(event) = got else { continue };
+            if event.kind == crate::realtime::FILE_CHANGED {
+                assert_eq!(event.data["source"], "external");
+                all.push(event.data["path"].as_str().unwrap_or_default().to_string());
+            }
+        }
+        all
+    }
+
+    /// inotify only: other systems watch both trees whole.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_folders_someone_looks_at_are_watched_and_no_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        cfg.ensure_dirs().unwrap();
+        let pool = crate::db::connect(&dir.path().join("watch.db"), 4)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, created_at, updated_at)
+             VALUES (1, 'alice', 'x', 'user', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let home = std::fs::canonicalize(cfg.homes_dir())
+            .unwrap()
+            .join("alice");
+        for folder in ["docs/2026", "locked", "music", "work/app/src"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        // A folder RAST may not read once ended the watch for all after it.
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(home.join("locked"), mode(0o000)).unwrap();
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let folders = spawn(&cfg, pool, bus);
+        let soon = DEBOUNCE + Duration::from_millis(500);
+
+        folders.look(vec![home.join("music")]).await;
+        std::fs::write(home.join("docs/2026/quiet.txt"), b"x").unwrap();
+        std::fs::write(home.join("music/song.txt"), b"x").unwrap();
+        assert_eq!(announced(&mut rx, soon).await, ["/music/song.txt"]);
+
+        // Asking for a folder RAST may not read harms nobody.
+        folders
+            .look(vec![home.join("locked"), home.join("docs/2026")])
+            .await;
+        std::fs::write(home.join("docs/2026/heard.txt"), b"x").unwrap();
+        assert_eq!(announced(&mut rx, soon).await, ["/docs/2026/heard.txt"]);
+
+        // Removed and made anew it is another folder: the next look finds it.
+        std::fs::remove_dir_all(home.join("music")).unwrap();
+        std::fs::create_dir(home.join("music")).unwrap();
+        assert!(!announced(&mut rx, soon).await.is_empty());
+        folders.look(vec![home.join("music")]).await;
+        std::fs::write(home.join("music/again.txt"), b"x").unwrap();
+        assert_eq!(announced(&mut rx, soon).await, ["/music/again.txt"]);
+
+        // Whoever looks at a folder hears when one above it moves.
+        folders.look(vec![home.join("work/app/src")]).await;
+        std::fs::rename(home.join("work"), home.join("old-work")).unwrap();
+        let heard = announced(&mut rx, soon).await;
+        assert!(!heard.is_empty(), "{heard:?}");
+        std::fs::set_permissions(home.join("locked"), mode(0o755)).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watcher_publishes_scoped_external_events() {
         let dir = tempfile::tempdir().unwrap();
@@ -716,9 +956,15 @@ mod tests {
 
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
-        spawn(&cfg, pool.clone(), bus.clone());
+        let folders = spawn(&cfg, pool.clone(), bus.clone());
         // The cache starts empty; the watcher refreshes it on the first flush.
-        let _ = &pool;
+        let root = |dir: PathBuf| std::fs::canonicalize(dir).unwrap();
+        folders
+            .look(vec![
+                root(cfg.homes_dir().join("alice")),
+                root(cfg.shared_dir().join("team")),
+            ])
+            .await;
 
         // Home change -> private event for alice only.
         let home_file = cfg.homes_dir().join("alice/note.txt");

@@ -36,7 +36,7 @@ pub mod zipstream;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use sqlx::SqlitePool;
@@ -90,6 +90,8 @@ pub struct Storage {
     by_type: Arc<Mutex<HashMap<i64, Arc<counted::Counted<ops::ByType>>>>>,
     /// All bytes below the storage root.
     total: Arc<counted::Counted<u64>>,
+    /// The watcher that announces changes in the folders someone looks at.
+    folders: Arc<OnceLock<crate::realtime::watch::Folders>>,
 }
 
 impl Storage {
@@ -122,7 +124,27 @@ impl Storage {
             upload_ttl_ms: chunked::UPLOAD_TTL_MS,
             by_type: Arc::default(),
             total: Arc::default(),
+            folders: Arc::default(),
         })
+    }
+
+    /// Announces changes in the folders that are shown from here on.
+    pub fn show_through(&self, folders: crate::realtime::watch::Folders) {
+        let _ = self.folders.set(folders);
+    }
+
+    /// These folders are about to be read and shown.
+    pub(crate) async fn look(&self, folders: Vec<PathBuf>) {
+        if let Some(watcher) = self.folders.get() {
+            watcher.look(folders).await;
+        }
+    }
+
+    /// The account's desktop is on a screen: its files are in `/Desktop`.
+    pub async fn look_at_desktop(&self, pool: &SqlitePool, user: &AuthUser) {
+        if let Ok(desktop) = self.resolve(pool, user, "/Desktop", Access::Read).await {
+            self.look(vec![desktop.physical]).await;
+        }
     }
 
     pub(crate) fn by_type_of(&self, user_id: i64) -> Arc<counted::Counted<ops::ByType>> {

@@ -29,6 +29,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **Changes from outside show in every folder again, and RAST starts without
+  reading through the disk.** RAST watched every folder of every home and
+  shared folder: at each start it read through all of them, which takes minutes
+  on a hard disk with development caches, and one folder it may not read ended
+  the watch for all folders after it. On Linux it now watches the folders
+  people look at (File Station, the desktop, Notepad, search results), from the
+  moment they are shown.
 - **No false "Docker is not answering".** RAST asked Docker for each container's
   size, which nothing reads. Docker refuses the whole list with sizes while one
   container is being removed, so apps that start and remove containers could

@@ -7,7 +7,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -333,6 +333,7 @@ pub async fn list(
     if !resolved.physical.is_dir() {
         return Err(AppError::bad_request("path is not a directory"));
     }
+    storage.look(vec![resolved.physical.clone()]).await;
     let mut entries: Vec<EntryDto> = Vec::new();
     let mut reader = tokio::fs::read_dir(&resolved.physical).await?;
     while let Some(entry) = reader.next_entry().await? {
@@ -394,7 +395,16 @@ pub async fn stat(
     path: &str,
 ) -> AppResult<EntryDto> {
     let resolved = storage.resolve(pool, user, path, Access::Read).await?;
+    storage.look(vec![folder_of(&resolved)]).await;
     entry_for_resolved(&resolved).await
+}
+
+/// The folder in which a change to this file or folder shows.
+fn folder_of(resolved: &ResolvedPath) -> PathBuf {
+    match resolved.physical.parent() {
+        Some(folder) if resolved.physical != resolved.root_physical => folder.to_path_buf(),
+        _ => resolved.physical.clone(),
+    }
 }
 
 /// Build an entry DTO for an already resolved path.
@@ -615,6 +625,15 @@ pub async fn search(
     let mut hits = hits;
     sort_entries(&mut hits, "name", "asc");
     let (items, page, per_page, total) = paginate(hits, page, per_page);
+    // What was found stays right while it is shown.
+    let folders: BTreeSet<PathBuf> = items
+        .iter()
+        .filter_map(|hit| {
+            let folder = LogicalPath::parse(&hit.path).ok()?.parent()?;
+            safe_path::physical_path(&base.root_physical, folder.relative_segments()).ok()
+        })
+        .collect();
+    storage.look(folders.into_iter().collect()).await;
     Ok(SearchDto {
         items,
         page,
@@ -690,6 +709,7 @@ pub async fn text_preview(
     max_bytes: Option<u64>,
 ) -> AppResult<TextPreviewDto> {
     let resolved = require_file(pool, storage, user, path, Access::Read).await?;
+    storage.look(vec![folder_of(&resolved)]).await;
     let meta = tokio::fs::symlink_metadata(&resolved.physical).await?;
     let limit = max_bytes
         .unwrap_or(DEFAULT_TEXT_PREVIEW_BYTES)

@@ -2405,6 +2405,49 @@ mod tests {
             .expect("event bus closed")
     }
 
+    /// A program outside RAST writes into folders a window shows: it hears of it,
+    /// whichever request brought the folder there.
+    #[tokio::test]
+    async fn what_other_programs_change_in_a_shown_folder_is_announced() {
+        let ctx = setup(Role::User, 1_000_000).await;
+        let home = ctx.state.storage.home_dir("alice");
+        for folder in ["listed", "read", "asked", "found/deep", "Desktop"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        for file in ["read/todo.txt", "asked/a.bin", "found/deep/needle.txt"] {
+            std::fs::write(home.join(file), b"before").unwrap();
+        }
+        let mut rx = ctx.state.events.subscribe();
+        for (request_for, file) in [
+            ("/api/files?path=/listed", "listed/new.txt"),
+            ("/api/files/text?path=/read/todo.txt", "read/todo.txt"),
+            ("/api/files/stat?path=/asked/a.bin", "asked/a.bin"),
+            ("/api/files/search?path=/&q=needle", "found/deep/needle.txt"),
+        ] {
+            let (status, _, _) = request(&ctx.app, Method::GET, request_for, Body::empty()).await;
+            assert_eq!(status, StatusCode::OK, "{request_for}");
+            std::fs::write(home.join(file), b"after").unwrap();
+            let logical = format!("/{file}");
+            let changed = next_matching_event(&mut rx, "file.changed", |event| {
+                event.data["path"] == logical.as_str()
+                    || event.data["paths"].to_string().contains(&logical)
+            })
+            .await;
+            assert_eq!(changed.data["source"], "external", "{request_for}");
+            assert_eq!(changed.scope, crate::events::EventScope::User(1));
+        }
+        let user = auth_user(1, "alice", Role::User);
+        ctx.state
+            .storage
+            .look_at_desktop(&ctx.state.db, &user)
+            .await;
+        std::fs::write(home.join("Desktop/note.txt"), b"x").unwrap();
+        next_matching_event(&mut rx, "file.changed", |event| {
+            event.data["path"] == "/Desktop/note.txt"
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn mutations_publish_private_file_events() {
         let ctx = setup(Role::User, 1_000_000).await;
