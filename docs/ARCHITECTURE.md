@@ -177,6 +177,19 @@ through `circuit.sock`, without needing permission to start one. The worker
 without networking and never mounts the account's home. Project files are
 read and saved through File Station.
 
+Compile & Run takes one Arduino C++ file (UTF-8, at most 64 KiB) and a board.
+The worker (`src/worker/circuit/compiler.rs`) passes it on stdin to a container
+that lives for one build: no network, no mounts, a read-only root and limits
+on memory, processors, processes and time. The compiler image is pinned when
+RAST is built (`RAST_CIRCUIT_COMPILER_IMAGE`) and loaded by the operator; it is
+not part of the package, and without it the request returns 503. The worker
+checks the 4 MiB flash image it gets back and puts it in the package's own
+workspace for that board. Core (`src/circuit/compile.rs`) stops nothing until
+the build succeeded and the account's session is still the one it started
+from, so a failed build leaves the running simulator alone. Compiling does not
+save the sketch: `.cpp` files are opened and saved through File Station, with
+the same revision check as projects.
+
 Host API 16 is the app engine (`src/apphost/host_engine.rs`): an app package
 that declares `app.server.engine` and that an administrator allowed
 (`app_grants` permission `engine`) runs web apps through RAST. Such an app is
