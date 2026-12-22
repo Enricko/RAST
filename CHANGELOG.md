@@ -29,6 +29,10 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **No false "Docker is not answering".** RAST asked Docker for each container's
+  size, which nothing reads. Docker refuses the whole list with sizes while one
+  container is being removed, so apps that start and remove containers could
+  raise the alert and leave the Docker app without its list for a moment.
 - **The storage widget no longer keeps the disk busy.** "My Storage" on the
   desktop asks every minute, in every browser, and RAST read through the
   whole home folder each time to sort its files by type. With development
