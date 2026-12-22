@@ -1,4 +1,4 @@
-//! Circuit Studio is a window package. Core authenticates the account, reads
+//! RAST Circuit Studio is a window package. Core authenticates the account, reads
 //! its workspaces and bridges the display; only the worker runs simulators.
 
 mod compile;
@@ -195,7 +195,7 @@ impl Project {
             .await?;
         raw.map(|raw| {
             serde_json::from_str(&raw)
-                .map_err(|_| AppError::internal("invalid Circuit Studio project metadata"))
+                .map_err(|_| AppError::internal("invalid RAST Circuit Studio project metadata"))
         })
         .transpose()
     }
@@ -311,7 +311,8 @@ async fn authorize(state: &AppState, user: &AuthUser) -> AppResult<Arc<App>> {
     let current = account(state, user.id)
         .await?
         .ok_or(AppError::Unauthorized("account disabled"))?;
-    let app = installed(state).ok_or(AppError::Forbidden("Circuit Studio is not installed"))?;
+    let app =
+        installed(state).ok_or(AppError::Forbidden("RAST Circuit Studio is not installed"))?;
     if current.username != user.username
         || current.role != user.role
         || current.must_change_password
@@ -319,18 +320,18 @@ async fn authorize(state: &AppState, user: &AuthUser) -> AppResult<Arc<App>> {
         || totp::enrollment_pending(&state.db, current.role, current.id).await?
         || !may_open(state, &current, &app).await?
     {
-        return Err(AppError::Forbidden("Circuit Studio access removed"));
+        return Err(AppError::Forbidden("RAST Circuit Studio access removed"));
     }
     pro::require(state).await?;
     if !installed(state).is_some_and(|now| Arc::ptr_eq(&now, &app)) {
-        return Err(AppError::Forbidden("Circuit Studio changed"));
+        return Err(AppError::Forbidden("RAST Circuit Studio changed"));
     }
     Ok(app)
 }
 
 async fn recheck(state: &AppState, user: &AuthUser, app: &Arc<App>) -> AppResult<()> {
     if !Arc::ptr_eq(&authorize(state, user).await?, app) {
-        return Err(AppError::Forbidden("Circuit Studio changed"));
+        return Err(AppError::Forbidden("RAST Circuit Studio changed"));
     }
     Ok(())
 }
@@ -389,7 +390,7 @@ struct Answer {
 }
 
 fn unavailable(_: std::io::Error) -> AppError {
-    AppError::unavailable("Circuit Studio worker is unavailable")
+    AppError::unavailable("RAST Circuit Studio worker is unavailable")
 }
 
 async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> AppResult<Answer> {
@@ -409,7 +410,7 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
         .read_until(b'\n', &mut line)
         .await
         .map_err(unavailable)?;
-    let invalid = || AppError::unavailable("invalid Circuit Studio worker response");
+    let invalid = || AppError::unavailable("invalid RAST Circuit Studio worker response");
     if line.last() != Some(&b'\n') {
         return Err(invalid());
     }
@@ -424,14 +425,14 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
                 }
             }
             return Err(AppError::unavailable(
-                "Circuit Studio compiler is unavailable",
+                "RAST Circuit Studio compiler is unavailable",
             ));
         }
         if reply.conflict {
             return Err(changed());
         }
         return Err(AppError::unavailable(reply.error.unwrap_or_else(|| {
-            "Circuit Studio worker refused the request".into()
+            "RAST Circuit Studio worker refused the request".into()
         })));
     }
     let state = reply.state.ok_or_else(invalid)?;
@@ -530,7 +531,7 @@ impl<'a> Worker<'a> {
             exchange(io, request, bytes).await
         })
         .await
-        .map_err(|_| AppError::unavailable("Circuit Studio worker timed out"))?
+        .map_err(|_| AppError::unavailable("RAST Circuit Studio worker timed out"))?
     }
 }
 
@@ -1091,7 +1092,7 @@ pub(crate) fn spawn_reaper(state: &AppState) {
                 let state = &state;
                 async move {
                     if let Err(error) = sweep(state, owner).await {
-                        tracing::warn!(owner, %error, "Circuit Studio access check failed; retrying");
+                        tracing::warn!(owner, %error, "RAST Circuit Studio access check failed; retrying");
                     }
                 }
             }).await;
@@ -1289,7 +1290,7 @@ X"#[..],
             assert_eq!(code, StatusCode::FORBIDDEN);
             assert_eq!(
                 result["error"]["message"],
-                "Circuit Studio requires an active RAST Pro license."
+                "RAST Circuit Studio requires an active RAST Pro license."
             );
         }
         assert_eq!(server.get(status, &session).await.0, StatusCode::FORBIDDEN);

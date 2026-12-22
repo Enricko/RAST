@@ -7,9 +7,9 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 pub(super) const MAX_SOURCE: usize = 64 * 1024;
 const FLASH: usize = 4 * 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
-const FAILED: &str = "Circuit Studio compilation failed";
-const BUSY: &str = "Circuit Studio compiler is busy";
-const UNAVAILABLE: &str = "Circuit Studio compiler is not installed";
+const FAILED: &str = "RAST Circuit Studio compilation failed";
+const BUSY: &str = "RAST Circuit Studio compiler is busy";
+const UNAVAILABLE: &str = "RAST Circuit Studio compiler is not installed";
 const IMAGE_PIN: Option<&str> = option_env!("RAST_CIRCUIT_COMPILER_IMAGE");
 
 fn image(pin: Option<&str>) -> Result<&str> {
@@ -325,7 +325,7 @@ impl Broker {
         let result = tokio::select! {
             biased;
             _ = socket.read_u8() => Err(BAD),
-            answer = timeout(Duration::from_secs(135),run) => answer.unwrap_or(Err("Circuit Studio compiler timed out")),
+            answer = timeout(Duration::from_secs(135),run) => answer.unwrap_or(Err("RAST Circuit Studio compiler timed out")),
         };
         drop(build);
         if result.is_err() {

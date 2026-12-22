@@ -494,7 +494,7 @@ fn new_token() -> String {
 }
 
 /// App packages come from the official catalog only. This preview build also
-/// opens Circuit Studio from a package an operator installed by hand (`local`,
+/// opens RAST Circuit Studio from a package an operator installed by hand (`local`,
 /// which App Center shows as a custom app), since it has no signed release
 /// yet. RAST Pro still decides on its license. Not for `main`.
 fn opens_app(package: &store::PackageRow) -> bool {
