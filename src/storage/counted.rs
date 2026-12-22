@@ -3,6 +3,12 @@
 //! A home folder with development caches has hundreds of thousands of files:
 //! on a hard disk one walk takes half a minute of nothing but seeking, and
 //! the desktop's storage widget asks every minute, in every browser.
+//!
+//! A walk is a task of its own: a browser that gives up on its request (after
+//! a restart nothing is cached and a walk can take minutes) leaves it going,
+//! and whoever asks next waits for the same one. If it ended with the request
+//! its total would be lost while the walk itself went on, and every new
+//! request would add another walk to a disk that is already too slow.
 
 use std::{
     sync::{Arc, Mutex},
@@ -31,6 +37,11 @@ struct Last<T> {
 }
 
 impl<T> Last<T> {
+    /// Whether its walk began at `asked` or later.
+    fn since(&self, asked: Instant) -> bool {
+        self.at - self.took >= asked
+    }
+
     fn holds(&self, mark: i64, now: Instant) -> bool {
         let pause = if self.mark == mark {
             HOLDS.max(self.took * PAUSE)
@@ -59,18 +70,27 @@ impl<T> Default for Counted<T> {
 }
 
 impl<T: Clone + Send + 'static> Counted<T> {
+    /// What was counted before, while it holds.
+    fn held(&self, mark: i64) -> Option<T> {
+        self.last()
+            .filter(|last| last.holds(mark, Instant::now()))
+            .map(|last| last.total)
+    }
+
     fn last(&self) -> Option<Last<T>> {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Only with `walking` held, and from a task of its own.
     async fn walk(&self, mark: i64, count: impl FnOnce() -> T + Send + 'static) -> AppResult<T> {
         let began = Instant::now();
         let total = tokio::task::spawn_blocking(count)
             .await
             .map_err(AppError::from)?;
+        let at = Instant::now();
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Last {
-            at: Instant::now(),
-            took: began.elapsed(),
+            at,
+            took: at - began,
             mark,
             total: total.clone(),
         });
@@ -92,22 +112,50 @@ impl<T: Clone + Send + 'static> Counted<T> {
             }
             if last.took > QUICK {
                 let counted = self.clone();
-                tokio::spawn(async move {
-                    if let Ok(_alone) = counted.walking.try_lock() {
-                        let _ = counted.walk(mark, count).await;
-                    }
-                });
+                tokio::spawn(async move { counted.renew(mark, count).await });
                 return Ok(last.total);
             }
         }
+        let counted = self.clone();
+        tokio::spawn(async move {
+            let _alone = counted.walking.lock().await;
+            // Someone counted while this waited.
+            match counted.held(mark) {
+                Some(total) => Ok(total),
+                None => counted.walk(mark, count).await,
+            }
+        })
+        .await
+        .map_err(AppError::from)?
+    }
+
+    /// Count again when the last total no longer holds, for nobody who waits:
+    /// `None` when it does or a walk is on its way. Call it from a task of its
+    /// own.
+    pub async fn renew(
+        &self,
+        mark: i64,
+        count: impl FnOnce() -> T + Send + 'static,
+    ) -> AppResult<Option<T>> {
+        let Ok(_alone) = self.walking.try_lock() else {
+            return Ok(None);
+        };
+        if self.held(mark).is_some() {
+            return Ok(None);
+        }
+        self.walk(mark, count).await.map(Some)
+    }
+
+    /// The total as it is now: from a walk that begins after this was asked,
+    /// one for everyone who waits. Also whether this call made that walk. Call
+    /// it from a task of its own.
+    pub async fn fresh(&self, count: impl FnOnce() -> T + Send + 'static) -> AppResult<(T, bool)> {
+        let asked = Instant::now();
         let _alone = self.walking.lock().await;
-        // Someone counted while this waited.
-        if let Some(last) = self.last() {
-            if last.holds(mark, Instant::now()) {
-                return Ok(last.total);
-            }
+        if let Some(last) = self.last().filter(|last| last.since(asked)) {
+            return Ok((last.total, false));
         }
-        self.walk(mark, count).await
+        Ok((self.walk(0, count).await?, true))
     }
 }
 
@@ -178,6 +226,84 @@ mod tests {
         for one in asked {
             assert_eq!(one.await.unwrap(), 1);
         }
+        assert_eq!(walks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_walk_outlives_the_requests_that_gave_up_on_it() {
+        let (walks, count) = counter();
+        let total = Arc::new(Counted::default());
+        // Ends when told to, however slow this machine is.
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let counted = count(0);
+        let long = move || {
+            let _ = ended.recv();
+            counted()
+        };
+        let soon = Duration::from_millis(20);
+        assert!(tokio::time::timeout(soon, total.get(1, long))
+            .await
+            .is_err());
+        for _ in 0..4 {
+            let gave_up = tokio::time::timeout(soon, total.get(1, count(0))).await;
+            assert!(gave_up.is_err());
+        }
+        end.send(()).unwrap();
+        // The next one gets what the first one's walk counted.
+        assert_eq!(total.get(1, count(0)).await.unwrap(), 1);
+        assert_eq!(walks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fresh_total_is_counted_after_it_was_asked_for() {
+        let (walks, count) = counter();
+        let total = Arc::new(Counted::default());
+        assert_eq!(total.fresh(count(0)).await.unwrap(), (1, true));
+        assert_eq!(total.fresh(count(0)).await.unwrap(), (2, true));
+        // These ask during a walk: it may have missed what they ask about, so
+        // one more is made, for all of them.
+        let (began, begun) = tokio::sync::oneshot::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let counted = count(0);
+        let first = tokio::spawn({
+            let total = total.clone();
+            async move {
+                let long = move || {
+                    let _ = began.send(());
+                    let _ = ended.recv();
+                    counted()
+                };
+                total.fresh(long).await.unwrap()
+            }
+        });
+        begun.await.unwrap();
+        let mut later: Vec<_> = (0..6).map(|_| Box::pin(total.fresh(count(0)))).collect();
+        for one in &mut later {
+            // Asked, and waiting for the walk.
+            assert!(tokio::time::timeout(Duration::from_millis(5), one)
+                .await
+                .is_err());
+        }
+        end.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), (3, true));
+        let mut made = 0;
+        for one in later {
+            let (counted, walked) = one.await.unwrap();
+            assert_eq!(counted, 4);
+            made += u32::from(walked);
+        }
+        assert_eq!(made, 1);
+        assert_eq!(walks.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn renewing_leaves_a_total_that_holds() {
+        let (walks, count) = counter();
+        let total = Arc::new(Counted::default());
+        assert_eq!(total.renew(0, count(0)).await.unwrap(), Some(1));
+        assert_eq!(total.renew(0, count(0)).await.unwrap(), None);
+        let _walking = total.walking.lock().await;
+        assert_eq!(total.renew(1, count(0)).await.unwrap(), None);
         assert_eq!(walks.load(Ordering::SeqCst), 1);
     }
 

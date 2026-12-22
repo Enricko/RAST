@@ -206,20 +206,61 @@ pub fn dir_used_bytes_blocking(path: &Path) -> u64 {
     total
 }
 
-/// Recompute `used_bytes` from the filesystem (doctor / maintenance helper).
+/// The walk that counts an account's home folder.
+fn count_home(storage: &Storage, username: &str) -> AppResult<impl FnOnce() -> i64 + Send> {
+    safe_path::validate_component(&username.to_ascii_lowercase())
+        .map_err(|_| AppError::internal("invalid user home directory"))?;
+    let home = storage.home_dir(username);
+    Ok(move || i64::try_from(dir_used_bytes_blocking(&home)).unwrap_or(i64::MAX))
+}
+
+/// Recompute `used_bytes` from the filesystem as it is now. The count is a
+/// task of its own ([`counted`](super::counted)): it is kept when the caller
+/// gives up, and callers who wait at the same time share one.
 pub async fn recalculate(
     pool: &SqlitePool,
     storage: &Storage,
     user_id: i64,
     username: &str,
 ) -> AppResult<i64> {
-    safe_path::validate_component(&username.to_ascii_lowercase())
-        .map_err(|_| AppError::internal("invalid user home directory"))?;
-    let home = storage.home_dir(username);
-    let used = tokio::task::spawn_blocking(move || dir_used_bytes_blocking(&home))
-        .await
-        .map_err(AppError::from)?;
-    let used = i64::try_from(used).unwrap_or(i64::MAX);
+    let count = count_home(storage, username)?;
+    let counted = storage.used_of(user_id);
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let (used, walked) = counted.fresh(count).await?;
+        if walked {
+            set_used(&pool, user_id, used).await?;
+        }
+        Ok(used)
+    })
+    .await
+    .map_err(AppError::from)?
+}
+
+/// Recompute `used_bytes` in the background, unless that was done lately.
+pub fn recalculate_later(
+    pool: &SqlitePool,
+    storage: &Storage,
+    user_id: i64,
+    username: &str,
+) -> AppResult<()> {
+    let count = count_home(storage, username)?;
+    let counted = storage.used_of(user_id);
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let done = match counted.renew(0, count).await {
+            Ok(Some(used)) => set_used(&pool, user_id, used).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = done {
+            tracing::warn!(user = user_id, %error, "could not count a home folder");
+        }
+    });
+    Ok(())
+}
+
+async fn set_used(pool: &SqlitePool, user_id: i64, used: i64) -> AppResult<()> {
     ensure_row(pool, user_id).await?;
     sqlx::query("UPDATE storage_usage SET used_bytes = ?, updated_at = ? WHERE user_id = ?")
         .bind(used)
@@ -227,7 +268,7 @@ pub async fn recalculate(
         .bind(user_id)
         .execute(pool)
         .await?;
-    Ok(used)
+    Ok(())
 }
 
 /// Recalculate usage for every user (doctor / maintenance helper).
@@ -347,5 +388,16 @@ mod tests {
         assert_eq!(info(&pool, 1).await.unwrap().used_bytes, 1234);
         let count = recalculate_all(&pool, &storage).await.unwrap();
         assert_eq!(count, 3);
+
+        // Not again this soon in the background, but at once when asked.
+        std::fs::write(home.join("docs/b.bin"), vec![0u8; 6]).unwrap();
+        recalculate_later(&pool, &storage, 1, "user1").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(info(&pool, 1).await.unwrap().used_bytes, 1234);
+        assert_eq!(
+            recalculate(&pool, &storage, 1, "user1").await.unwrap(),
+            1240
+        );
+        assert_eq!(info(&pool, 1).await.unwrap().used_bytes, 1240);
     }
 }
