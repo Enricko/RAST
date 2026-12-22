@@ -482,7 +482,7 @@ enum Reply {
     Saved(String, Vec<u8>),
     Compiled(Vec<u8>),
     CompileError(String),
-    Display(String, Display),
+    Display(String, Box<Display>),
 }
 
 struct Broker {
@@ -788,7 +788,7 @@ impl Broker {
             Op::Save => Reply::Saved(lab.generation.clone(), lab.save(&self.options).await?),
             Op::Display => Reply::Display(
                 lab.generation.clone(),
-                Display::open(&self.options, &lab).await?,
+                Box::new(Display::open(&self.options, &lab).await?),
             ),
             _ => return Err(BAD),
         };

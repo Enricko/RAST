@@ -90,7 +90,9 @@ fn valid_flash(board: Board, flash: &[u8]) -> bool {
         return false;
     }
     flash[0x8000..0x9000]
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .take_while(|entry| entry.starts_with(&[0xaa, 0x50]))
         .find(|entry| entry[2] == 0 && entry[4..8] == 0x10000u32.to_le_bytes())
         .is_some_and(|entry| {
