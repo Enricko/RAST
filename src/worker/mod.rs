@@ -842,7 +842,9 @@ async fn project_or_all_containers(
     options: &WorkerOptions,
     project: Option<&str>,
 ) -> Result<Vec<Value>, WorkerError> {
-    let mut args = os_args(&["ps", "-a", "--no-trunc"]);
+    // Sizes are off: nobody reads them, Docker measures each container for them,
+    // and it refuses the whole list while one is being removed.
+    let mut args = os_args(&["ps", "-a", "--no-trunc", "--size=false"]);
     if let Some(project) = project {
         args.push(OsString::from("--filter"));
         args.push(OsString::from(format!(
