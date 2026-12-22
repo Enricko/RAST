@@ -4,6 +4,7 @@
 mod compile;
 mod files;
 pub(crate) mod pro;
+mod studio;
 
 use std::{
     collections::HashMap,
@@ -56,6 +57,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/circuit-studio/v1/restart", post(restart))
         .route("/api/circuit-studio/v1/display", get(display))
         .route(
+            "/api/circuit-studio/v1/studio/prepare",
+            post(studio::prepare),
+        )
+        .route(
             "/api/circuit-studio/v1/source/open",
             post(compile::open_source),
         )
@@ -64,7 +69,11 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/circuit-studio/v1/source/save",
             post(compile::save_source)
-                .layer(DefaultBodyLimit::max(6 * files::MAX_SOURCE + 16 * 1024)),
+                .layer(DefaultBodyLimit::max(6 * files::MAX_CIRCUIT + 16 * 1024)),
+        )
+        .route(
+            "/api/circuit-studio/v1/studio/run",
+            post(studio::run).layer(DefaultBodyLimit::max(6 * files::MAX_CIRCUIT + 16 * 1024)),
         )
         .route(
             "/api/circuit-studio/v1/compile-run",
@@ -171,6 +180,9 @@ struct Project {
     // Without a saved workspace there is no safe way to replay a compiled Start.
     #[serde(default)]
     compiled: bool,
+    /// Runs in the circuit editor, not in PICSimLab.
+    #[serde(default)]
+    studio: bool,
     #[serde(default)]
     generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,6 +279,7 @@ enum RunState {
 #[derive(Serialize)]
 struct Status {
     compiled: bool,
+    studio: bool,
     generation: Option<String>,
     state: RunState,
     board: Option<Board>,
@@ -280,6 +293,7 @@ fn report(state: RunState, project: Option<Project>) -> Json<Status> {
     let project = project.filter(|p| p.pending_open.is_none());
     Json(Status {
         compiled: project.as_ref().is_some_and(|p| p.compiled),
+        studio: project.as_ref().is_some_and(|p| p.studio),
         generation: project
             .as_ref()
             .filter(|_| state == RunState::Running)
@@ -348,6 +362,7 @@ enum Op {
     Save,
     Display,
     Touch,
+    Prepare,
 }
 
 #[derive(Serialize)]
@@ -358,12 +373,16 @@ struct Request<'a> {
     version: &'a str,
     board: Board,
     size: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    studio: bool,
 }
 
 #[derive(Deserialize)]
 struct Reply {
     #[serde(default)]
     compile_error: bool,
+    /// What a build of a circuit project found, by file and line.
+    mistakes: Option<serde_json::Value>,
     // Success requires an explicit generation, even when stopped (null).
     // Error replies may omit it entirely.
     #[serde(default, deserialize_with = "generation_field")]
@@ -386,6 +405,7 @@ struct Answer {
     generation: Option<String>,
     state: RunState,
     bytes: Vec<u8>,
+    mistakes: Option<serde_json::Value>,
     io: BufReader<UnixStream>,
 }
 
@@ -420,6 +440,15 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
             // Only explicit compiler diagnostics may leave the worker. Never
             // forward arbitrary worker errors to the 5xx log or the client.
             if reply.compile_error && !reply.conflict {
+                if let Some(mistakes) = reply.mistakes.filter(|_| request.studio) {
+                    return Ok(Answer {
+                        generation: None,
+                        state: RunState::Stopped,
+                        bytes: Vec::new(),
+                        mistakes: Some(mistakes),
+                        io,
+                    });
+                }
                 if let Some(message) = reply.error.filter(|e| !e.trim().is_empty()) {
                     return Err(AppError::bad_request(message));
                 }
@@ -449,7 +478,7 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
     match (state, generation.as_deref()) {
         (RunState::Stopped, None) => (),
         (RunState::Running, Some(id)) if valid_generation(id) => {
-            if request.op != Op::Status && request.generation != Some(id) {
+            if !matches!(request.op, Op::Status | Op::Prepare) && request.generation != Some(id) {
                 return Err(changed());
             }
         }
@@ -459,7 +488,7 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
         return Err(invalid());
     }
     match request.op {
-        Op::Status | Op::Compile => (),
+        Op::Status | Op::Compile | Op::Prepare => (),
         Op::Stop if state != RunState::Stopped => return Err(invalid()),
         Op::Stop => (),
         _ if state != RunState::Running => {
@@ -473,12 +502,17 @@ async fn exchange(stream: UnixStream, request: Request<'_>, bytes: &[u8]) -> App
         generation,
         state,
         bytes: data,
+        mistakes: None,
         io,
     })
 }
 
 pub(crate) fn valid_generation(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn editor() -> AppError {
+    AppError::conflict("This simulation belongs to the circuit editor")
 }
 
 fn changed() -> AppError {
@@ -491,6 +525,7 @@ struct Worker<'a> {
     owner: i64,
     version: &'a str,
     board: Board,
+    studio: bool,
 }
 
 impl<'a> Worker<'a> {
@@ -500,6 +535,7 @@ impl<'a> Worker<'a> {
             owner,
             version,
             board: project.map_or(Board::Classic, |p| p.board),
+            studio: project.is_some_and(|p| p.studio),
             generation: project
                 .map(|p| p.generation.clone())
                 .filter(|g| valid_generation(g)),
@@ -512,7 +548,7 @@ impl<'a> Worker<'a> {
         }
         let deadline = match op {
             Op::Compile => Duration::from_secs(160), // 150s worker budget plus transport
-            Op::Start => Duration::from_secs(180),
+            Op::Start | Op::Prepare => Duration::from_secs(180),
             Op::Stop | Op::Save => Duration::from_secs(45),
             _ => HANDSHAKE,
         };
@@ -527,6 +563,7 @@ impl<'a> Worker<'a> {
                 version: self.version,
                 board: self.board,
                 size: bytes.len(),
+                studio: self.studio,
             };
             exchange(io, request, bytes).await
         })
@@ -661,6 +698,9 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
                 let previous = project
                     .as_ref()
                     .ok_or_else(|| AppError::conflict("start a workspace first"))?;
+                if previous.studio {
+                    return Err(editor());
+                }
                 if previous.compiled {
                     return Err(AppError::conflict(
                         "Compile again or save the workspace before restarting",
@@ -675,6 +715,9 @@ async fn execute(state: AppState, user: AuthUser, command: Command) -> AppResult
             Command::Save(req) => {
                 let mut project =
                     project.ok_or_else(|| AppError::conflict("no active workspace"))?;
+                if project.studio {
+                    return Err(editor());
+                }
                 let answer = worker.call(Op::Save, &[]).await?;
                 recheck(&state, &user, &app).await?;
                 let revision = files::save(
@@ -727,13 +770,16 @@ async fn launch(
             board,
             path: req.path,
             revision,
+            studio: false,
         },
     )
     .await
 }
 
 struct Workspace {
+    /// A PICSimLab workspace, or for the circuit editor its diagram and flash.
     bytes: Vec<u8>,
+    studio: bool,
     board: Board,
     path: Option<String>,
     revision: Option<String>,
@@ -748,6 +794,7 @@ async fn boot(
 ) -> AppResult<Json<Status>> {
     let Workspace {
         bytes,
+        studio,
         board,
         path,
         revision,
@@ -758,7 +805,8 @@ async fn boot(
         recheck(state, user, app).await?;
     }
     let mut project = Project {
-        compiled: path.is_none() && !bytes.is_empty(),
+        compiled: !studio && path.is_none() && !bytes.is_empty(),
+        studio,
         pending_open: path.is_some().then_some(PendingOpen::AwaitingStart),
         generation: uuid::Uuid::new_v4().simple().to_string(),
         version: app.version.clone(),
@@ -1160,6 +1208,7 @@ mod tests {
             version: "1.2.3",
             board: Board::C3,
             size: 0,
+            studio: false,
         };
         exchange(socket, req, &[]).await
     }
@@ -1274,6 +1323,8 @@ X"#[..],
             ("source/open", json!({"path":"/x.cpp"})),
             ("source/save", json!({"path":"/x.cpp", "source":"test"})),
             ("compile-run", json!({"source":"test","board":"classic"})),
+            ("studio/run", json!({"files":{},"diagram":{},"board":"c3"})),
+            ("studio/prepare", json!({})),
             ("start", json!({"board":"classic"})),
             ("save", json!({"path":"/lab.pzw", "generation":"stale"})),
             ("restart", json!({"generation":"stale"})),
@@ -1332,7 +1383,7 @@ X"#[..],
         assert_eq!(code, StatusCode::OK, "{result}");
         assert_eq!(
             result,
-            json!({"state":"running","compiled":false,"board":"c3","path":null,"revision":null,"generation":result["generation"]})
+            json!({"state":"running","compiled":false,"studio":false,"board":"c3","path":null,"revision":null,"generation":result["generation"]})
         );
         assert_eq!(
             server

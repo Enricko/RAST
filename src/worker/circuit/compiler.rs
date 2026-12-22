@@ -1,15 +1,24 @@
 //! Compile is independent of a live simulator. Only a reviewed, operator-loaded
 //! image gets source, and only an immutable package template is opened as ZIP.
 use super::*;
-use std::io::Cursor;
+use serde::Serialize;
+use std::{collections::HashSet, io::Cursor};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 pub(super) const MAX_SOURCE: usize = 64 * 1024;
-const FLASH: usize = 4 * 1024 * 1024;
+/// The files of a project, as the JSON the compiler reads.
+pub(super) const MAX_FILES: usize = 1024 * 1024;
+pub(super) const FLASH: usize = 4 * 1024 * 1024;
+/// How long a container waits for the next compile.
+const WAIT: Duration = Duration::from_secs(10 * 60);
+/// Accounts whose last build is kept.
+const KEPT: usize = 8;
 const MAX_STDERR: usize = 64 * 1024;
 const FAILED: &str = "RAST Circuit Studio compilation failed";
 const BUSY: &str = "RAST Circuit Studio compiler is busy";
 const UNAVAILABLE: &str = "RAST Circuit Studio compiler is not installed";
+const SLOW: &str = "RAST Circuit Studio compiler timed out";
+const LIMIT: Duration = Duration::from_secs(135);
 const IMAGE_PIN: Option<&str> = option_env!("RAST_CIRCUIT_COMPILER_IMAGE");
 
 fn image(pin: Option<&str>) -> Result<&str> {
@@ -81,7 +90,7 @@ fn valid_image(data: &[u8], chip: u16) -> bool {
     data.get(offset | 15) == Some(&checksum)
 }
 
-fn valid_flash(board: Board, flash: &[u8]) -> bool {
+pub(super) fn valid_flash(board: Board, flash: &[u8]) -> bool {
     let (boot, chip): (usize, u16) = match board {
         Board::Classic => (0x1000, 0),
         Board::C3 => (0, 5),
@@ -187,32 +196,135 @@ impl Template {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Builds {
-    owners: StdMutex<HashMap<i64, String>>,
-    sweeping: Mutex<()>,
+/// What a person has to correct, by file and line.
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
+pub(super) struct Mistakes {
+    errors: Vec<Mistake>,
+    text: String,
 }
-struct Build<'a> {
-    builds: &'a Builds,
-    owner: i64,
-    nonce: String,
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq)]
+struct Mistake {
+    file: String,
+    line: u32,
+    column: u32,
+    message: String,
+    /// The missing file, when that is the mistake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    header: Option<String>,
 }
-impl Builds {
-    fn reserve(&self, owner: i64) -> Result<Build<'_>> {
-        let mut owners = self.owners.lock().unwrap();
-        if owners.len() >= 2 || owners.contains_key(&owner) {
-            return Err(BUSY);
+impl Mistakes {
+    /// The compiler ran a stranger's text: keep what it says short and plain.
+    fn read(stderr: &[u8]) -> Option<Self> {
+        let mut found: Self = serde_json::from_slice(stderr).ok()?;
+        found.errors.truncate(30);
+        for error in &mut found.errors {
+            error.file = plain(&error.file, 64);
+            error.message = plain(&error.message, 400);
+            error.header = error.header.take().map(|h| plain(&h, 100));
         }
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        owners.insert(owner, nonce.clone());
-        Ok(Build {
-            builds: self,
-            owner,
-            nonce,
-        })
+        found.text = plain(&found.text, 6000);
+        Some(found)
     }
 }
-impl Drop for Build<'_> {
+
+fn plain(text: &str, most: usize) -> String {
+    let hidden = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars()
+        .filter(|c| (!c.is_control() || *c == '\n') && !hidden(*c))
+        .take(most)
+        .collect()
+}
+
+type Jobs = Arc<StdMutex<HashSet<String>>>;
+/// A container of ours, until Docker has removed it.
+struct Job {
+    jobs: Jobs,
+    nonce: String,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.jobs.lock().unwrap().remove(&self.nonce);
+    }
+}
+
+/// A compiler that has everything ready and reads its input.
+struct Waiting {
+    child: Child,
+    job: Job,
+    since: Instant,
+}
+impl Waiting {
+    /// The end of its input ends it, and Docker removes the container.
+    fn dismiss(mut self) {
+        drop(self.child.stdin.take());
+        tokio::spawn(async move {
+            let _ = timeout(QUICK, self.child.wait()).await;
+            drop(self.job);
+        });
+    }
+}
+
+struct Kept {
+    owner: i64,
+    build: [u8; 32],
+    flash: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Builds {
+    owners: StdMutex<HashSet<i64>>,
+    jobs: Jobs,
+    waiting: StdMutex<Option<Waiting>>,
+    kept: StdMutex<Vec<Kept>>,
+    preparing: AtomicBool,
+    sweeping: Mutex<()>,
+}
+/// An account's place among the builds of this moment.
+struct Turn<'a> {
+    builds: &'a Builds,
+    owner: i64,
+}
+impl Builds {
+    fn reserve(&self, owner: i64) -> Result<Turn<'_>> {
+        let mut owners = self.owners.lock().unwrap();
+        if owners.len() >= 2 || !owners.insert(owner) {
+            return Err(BUSY);
+        }
+        Ok(Turn {
+            builds: self,
+            owner,
+        })
+    }
+
+    fn job(&self) -> Job {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        self.jobs.lock().unwrap().insert(nonce.clone());
+        Job {
+            jobs: self.jobs.clone(),
+            nonce,
+        }
+    }
+
+    fn kept(&self, owner: i64, build: &[u8; 32]) -> Option<Vec<u8>> {
+        let kept = self.kept.lock().unwrap();
+        let same = |k: &&Kept| k.owner == owner && k.build == *build;
+        kept.iter().find(same).map(|k| k.flash.clone())
+    }
+
+    fn keep(&self, owner: i64, build: [u8; 32], flash: Vec<u8>) {
+        let mut kept = self.kept.lock().unwrap();
+        kept.retain(|k| k.owner != owner);
+        if kept.len() >= KEPT {
+            kept.remove(0);
+        }
+        kept.push(Kept {
+            owner,
+            build,
+            flash,
+        });
+    }
+}
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.builds.owners.lock().unwrap().remove(&self.owner);
     }
@@ -243,18 +355,158 @@ impl Broker {
             if !is_id(id) {
                 return Err(DOCKER);
             }
-            if !self
-                .builds
-                .owners
-                .lock()
-                .unwrap()
-                .values()
-                .any(|job| job == nonce)
-            {
-                self.docker(&["rm", "-f", id], QUICK).await?;
+            let ours = self.builds.jobs.lock().unwrap().contains(nonce);
+            if !ours && self.docker(&["rm", "-f", id], QUICK).await.is_err() {
+                // Docker may just be removing it by itself.
+                let left = self.docker(&["ps", "-aq", "--no-trunc"], QUICK).await?;
+                if left.lines().any(|line| line == id) {
+                    return Err(DOCKER);
+                }
             }
         }
         Ok(())
+    }
+
+    fn compiler(&self, image: &str, job: &Job, target: &str) -> tokio::process::Command {
+        let mut cmd = docker_command(&self.options);
+        cmd.args([
+            "run",
+            "--rm",
+            "-i",
+            "--pull=never",
+            "--network",
+            "none",
+            "--read-only",
+            "--user",
+            "1000:1000",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
+            "--memory",
+            "2g",
+            "--cpus",
+            "2",
+            "--pids-limit",
+            "256",
+            "--log-driver",
+            "none",
+            "--label",
+            &format!("rast.circuit.compiler={}", self.scope),
+            "--label",
+            &format!("rast.circuit.job={}", job.nonce),
+            image,
+            target,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Starts the next build's container ahead of time.
+    pub(super) async fn ready_compiler(&self) {
+        let Ok(image) = image(IMAGE_PIN) else { return };
+        if self.builds.preparing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let there = {
+            let mut waiting = self.builds.waiting.lock().unwrap();
+            let there = waiting
+                .as_mut()
+                .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)));
+            if let Some(waiting) = waiting.as_mut().filter(|_| there) {
+                waiting.since = Instant::now();
+            }
+            there
+        };
+        if !there && self.have_image(image).await {
+            let job = self.builds.job();
+            if let Ok(child) = self.compiler(image, &job, "project").spawn() {
+                *self.builds.waiting.lock().unwrap() = Some(Waiting {
+                    child,
+                    job,
+                    since: Instant::now(),
+                });
+            }
+        }
+        self.builds.preparing.store(false, Ordering::Release);
+    }
+
+    pub(super) fn rest_compiler(&self, shutdown: bool) {
+        let over = |w: &mut Waiting| shutdown || w.since.elapsed() >= WAIT;
+        let waiting = self.builds.waiting.lock().unwrap().take_if(over);
+        if let Some(waiting) = waiting {
+            waiting.dismiss();
+        }
+    }
+
+    /// Builds the files of a circuit project.
+    pub(super) async fn build(
+        &self,
+        req: Request,
+        files: Vec<u8>,
+        socket: &mut BufReader<UnixStream>,
+    ) -> Result<Reply> {
+        let image = image(IMAGE_PIN)?;
+        let build: [u8; 32] = Sha256::new()
+            .chain_update(image)
+            .chain_update(req.board.target())
+            .chain_update(&files)
+            .finalize()
+            .into();
+        if let Some(flash) = self.builds.kept(req.owner, &build) {
+            return Ok(Reply::Compiled(flash));
+        }
+        let turn = self.builds.reserve(req.owner)?;
+        let run = async {
+            let waiting = self.builds.waiting.lock().unwrap().take();
+            let ready = waiting.and_then(|mut w| match w.child.try_wait() {
+                Ok(None) => Some((w.child, w.job)),
+                _ => None,
+            });
+            let (mut child, job) = match ready {
+                Some(ready) => ready,
+                None => {
+                    let job = self.builds.job();
+                    let mut cmd = self.compiler(image, &job, "project");
+                    (cmd.spawn().map_err(|_| DOCKER)?, job)
+                }
+            };
+            let answer = ask(&mut child, files).await?;
+            let exit = tokio::spawn(async move {
+                let exit = timeout(QUICK, child.wait()).await;
+                drop(job);
+                exit.ok().and_then(|exit| exit.ok()?.code())
+            });
+            match answer {
+                Answer::Flash(flash) => {
+                    let checked = tokio::task::spawn_blocking(move || {
+                        valid_flash(req.board, &flash).then_some(flash)
+                    });
+                    let flash = checked.await.map_err(|_| FAILED)?.ok_or(FAILED)?;
+                    self.builds.keep(req.owner, build, flash.clone());
+                    Ok(Reply::Compiled(flash))
+                }
+                Answer::Mistakes(found) => Ok(Reply::Mistakes(found)),
+                Answer::Nothing => match exit.await {
+                    Ok(Some(125..=127)) => Err(UNAVAILABLE),
+                    _ => Err(FAILED),
+                },
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = socket.read_u8() => Err(BAD),
+            answer = timeout(LIMIT, run) => answer.unwrap_or(Err(SLOW)),
+        };
+        drop(turn);
+        if result.is_err() {
+            let _ = timeout(QUICK, self.reap_builds()).await;
+        }
+        result
     }
 
     pub(super) async fn compile(
@@ -264,7 +516,8 @@ impl Broker {
         socket: &mut BufReader<UnixStream>,
     ) -> Result<Reply> {
         let image = image(IMAGE_PIN)?;
-        let build = self.builds.reserve(req.owner)?;
+        let turn = self.builds.reserve(req.owner)?;
+        let job = self.builds.job();
         let run = async {
             let root = self.packages.clone();
             let template =
@@ -275,38 +528,7 @@ impl Broker {
             if !self.have_image(image).await {
                 return Err(UNAVAILABLE);
             }
-            let mut cmd = docker_command(&self.options);
-            cmd.args([
-                "run",
-                "--rm",
-                "-i",
-                "--pull=never",
-                "--network",
-                "none",
-                "--read-only",
-                "--user",
-                "1000:1000",
-                "--cap-drop",
-                "ALL",
-                "--security-opt",
-                "no-new-privileges",
-                "--tmpfs",
-                "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
-                "--memory",
-                "2g",
-                "--cpus",
-                "2",
-                "--pids-limit",
-                "256",
-                "--log-driver",
-                "none",
-                "--label",
-                &format!("rast.circuit.compiler={}", self.scope),
-                "--label",
-                &format!("rast.circuit.job={}", build.nonce),
-                image,
-                template.board.target(),
-            ]);
+            let cmd = self.compiler(image, &job, template.board.target());
             let (exit, out, err) = pipes(cmd, source).await?;
             match exit {
                 Some(0) => {
@@ -325,9 +547,9 @@ impl Broker {
         let result = tokio::select! {
             biased;
             _ = socket.read_u8() => Err(BAD),
-            answer = timeout(Duration::from_secs(135),run) => answer.unwrap_or(Err("RAST Circuit Studio compiler timed out")),
+            answer = timeout(LIMIT, run) => answer.unwrap_or(Err(SLOW)),
         };
-        drop(build);
+        drop((turn, job));
         if result.is_err() {
             let _ = timeout(QUICK, self.reap_builds()).await;
         }
@@ -352,26 +574,66 @@ async fn bounded(mut stream: impl tokio::io::AsyncRead + Unpin, limit: usize) ->
     Ok(data)
 }
 
+/// Gives a container its input and reads what it says to the end.
 async fn pipes(
     mut cmd: tokio::process::Command,
     source: Vec<u8>,
 ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| DOCKER)?;
-    let mut input = child.stdin.take().ok_or(FAILED)?;
+    let mut child = cmd.spawn().map_err(|_| DOCKER)?;
+    let mut stdin = child.stdin.take().ok_or(FAILED)?;
     let output = child.stdout.take().ok_or(FAILED)?;
     let error = child.stderr.take().ok_or(FAILED)?;
-    let (_, out, err, exit) = tokio::try_join!(
-        async move { input.write_all(&source).await.map_err(|_| FAILED) },
+    let (_, out, err) = tokio::try_join!(
+        async move { stdin.write_all(&source).await.map_err(|_| FAILED) },
         bounded(output, FLASH),
         bounded(error, MAX_STDERR),
-        async { child.wait().await.map_err(|_| FAILED) }
     )?;
+    let exit = child.wait().await.map_err(|_| FAILED)?;
     Ok((exit.code(), out, err))
+}
+
+enum Answer {
+    Flash(Vec<u8>),
+    Mistakes(Mistakes),
+    Nothing,
+}
+
+/// Gives a compiler its files and reads the answer. Docker closes the streams
+/// only after it removed the container, seconds after the answer is complete.
+async fn ask(child: &mut Child, files: Vec<u8>) -> Result<Answer> {
+    let mut stdin = child.stdin.take().ok_or(FAILED)?;
+    let output = child.stdout.take().ok_or(FAILED)?;
+    let error = child.stderr.take().ok_or(FAILED)?;
+    // It reads everything before it says anything. One that ended early may
+    // have said why.
+    let _ = stdin.write_all(&files).await;
+    drop(stdin);
+    let flash = async {
+        let mut flash = Vec::new();
+        let read = output.take(FLASH as u64).read_to_end(&mut flash).await;
+        (read.is_ok() && flash.len() == FLASH).then_some(Answer::Flash(flash))
+    };
+    let mistakes = async {
+        let (mut said, mut error) = (Vec::new(), error.take(MAX_STDERR as u64));
+        while error.read_buf(&mut said).await.is_ok_and(|n| n > 0) {
+            if let Some(found) = Mistakes::read(&said) {
+                return Some(Answer::Mistakes(found));
+            }
+        }
+        None
+    };
+    tokio::pin!(flash, mistakes);
+    let answer = tokio::select! {
+        flash = &mut flash => match flash {
+            None => mistakes.await,
+            found => found,
+        },
+        found = &mut mistakes => match found {
+            None => flash.await,
+            found => found,
+        },
+    };
+    Ok(answer.unwrap_or(Answer::Nothing))
 }
 
 fn diagnostic(stderr: &[u8]) -> String {
@@ -449,10 +711,10 @@ fn diagnostic(stderr: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn fixture_image(board: Board) -> Vec<u8> {
+    pub(in crate::worker::circuit) fn fixture_image(board: Board) -> Vec<u8> {
         let chip: u16 = match board {
             Board::Classic => 0,
             Board::C3 => 5,
@@ -546,6 +808,75 @@ mod tests {
         assert!(builds.reserve(3).is_err());
         drop(a);
         assert!(builds.reserve(3).is_ok());
+    }
+
+    #[test]
+    fn jobs_are_known_until_their_container_is_gone() {
+        let builds = Builds::default();
+        let (one, two) = (builds.job(), builds.job());
+        assert_ne!(one.nonce, two.nonce);
+        assert_eq!(builds.jobs.lock().unwrap().len(), 2);
+        drop(one);
+        assert!(builds.jobs.lock().unwrap().contains(&two.nonce));
+    }
+
+    #[test]
+    fn the_last_build_of_an_account_is_kept() {
+        let builds = Builds::default();
+        let flash = |n: u8| vec![n];
+        builds.keep(1, [1; 32], flash(1));
+        assert_eq!(builds.kept(1, &[1; 32]), Some(flash(1)));
+        assert_eq!(builds.kept(2, &[1; 32]), None);
+        builds.keep(1, [2; 32], flash(2));
+        assert_eq!(builds.kept(1, &[1; 32]), None);
+        for owner in 2..=KEPT as i64 + 1 {
+            builds.keep(owner, [3; 32], flash(3));
+        }
+        assert_eq!(builds.kept(1, &[2; 32]), None);
+        assert_eq!(builds.kept.lock().unwrap().len(), KEPT);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_complete_before_the_container_is_gone() {
+        let run = |script: &str| {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", script]).kill_on_drop(true);
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped()).spawn().unwrap()
+        };
+        let ask = |script: &'static str| async move {
+            let mut child = run(script);
+            let wait = Duration::from_secs(20);
+            timeout(wait, ask(&mut child, b"files".to_vec())).await
+        };
+        let flash = "cat >/dev/null; head -c 4194304 /dev/zero; exec sleep 60";
+        let answer = ask(flash).await.unwrap().unwrap();
+        assert!(matches!(answer, Answer::Flash(f) if f.len() == FLASH));
+        let mistakes = r#"cat >/dev/null; printf '{"errors":[],' >&2; sleep .1; printf '"text":"no"}' >&2; exec sleep 60"#;
+        let answer = ask(mistakes).await.unwrap().unwrap();
+        assert!(matches!(answer, Answer::Mistakes(m) if m.text == "no"));
+        for nothing in ["exit 125", "echo docker: no >&2; exit 125", "cat; exit 3"] {
+            let answer = ask(nothing).await.unwrap().unwrap();
+            assert!(matches!(answer, Answer::Nothing));
+        }
+    }
+
+    #[test]
+    fn mistakes_are_short_and_plain() {
+        let long = "x".repeat(9000);
+        let error = json!({"file": "sketch.ino", "line": 3, "column": 5, "message": format!("\u{1b}[31mno\u{202e}{long}")});
+        let told = json!({"errors": vec![error; 99], "text": format!("one\ntwo\u{7}{long}")});
+        let found = Mistakes::read(told.to_string().as_bytes()).unwrap();
+        assert_eq!(found.errors.len(), 30);
+        assert!(found.errors[0].message.starts_with("[31mnox"));
+        assert_eq!(found.errors[0].message.len(), 400);
+        assert!(found.text.starts_with("one\ntwox"));
+        assert!(serde_json::to_string(&found).unwrap().len() < 48 * 1024);
+        let header = br#"{"errors":[{"file":"a.ino","line":1,"column":2,"message":"m","header":"Servo.h"}],"text":""}"#;
+        let found = Mistakes::read(header).unwrap();
+        assert_eq!(found.errors[0].header.as_deref(), Some("Servo.h"));
+        assert!(Mistakes::read(b"docker: Error response from daemon").is_none());
+        assert!(Mistakes::read(b"").is_none());
     }
 
     #[tokio::test]

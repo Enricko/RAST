@@ -1,7 +1,9 @@
 //! RAST Circuit Studio is disposable. The web service supplies the authenticated
 //! account number and workspace bytes, never paths, Docker names or commands.
 //! Only the private snapshot of two files is mounted; saves leave via stdout.
+//! The circuit editor's simulations are in `studio`, builds in `compiler`.
 mod compiler;
+mod studio;
 
 use std::{
     collections::HashMap,
@@ -39,10 +41,15 @@ const MAX_LABS: usize = 4;
 const MAX_PZW: usize = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const QUICK: Duration = Duration::from_secs(15);
+/// How long a stopping worker waits for open simulators. While it is away
+/// RAST cannot ask where a web app runs, so visitors of those would wait too.
+const LEAVE: Duration = Duration::from_secs(2);
 const BAD: &str = "Invalid RAST Circuit Studio request";
 const DOCKER: &str = "RAST Circuit Studio cannot reach Docker";
 const PACKAGE: &str = "Install the verified RAST Circuit Studio package in App Center";
 const CHANGED: &str = "The simulator session has changed";
+const FULL: &str = "All RAST Circuit Studio sessions are in use";
+const ENGINE: &str = "Could not load the verified RAST Circuit Studio engine";
 const SAVE_FAILED: &str = "Could not save the simulator workspace";
 const DISPLAY_FAILED: &str = "Could not connect to the simulator display";
 type Result<T> = std::result::Result<T, &'static str>;
@@ -63,6 +70,7 @@ enum Op {
     Display,
     Save,
     Compile,
+    Prepare,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -93,6 +101,9 @@ struct Request {
     version: String,
     board: Board,
     size: usize,
+    /// For the circuit editor instead of a PICSimLab workspace.
+    #[serde(default)]
+    studio: bool,
 }
 
 impl Request {
@@ -113,15 +124,22 @@ impl Request {
         if r.generation
             .as_deref()
             .is_some_and(|id| !crate::circuit::valid_generation(id))
-            || (!matches!(r.op, Op::Status | Op::Compile) && r.generation.is_none())
+            || (!matches!(r.op, Op::Status | Op::Compile | Op::Prepare) && r.generation.is_none())
             || r.owner <= 0
             || !valid_version(&r.version)
             || r.version == "current"
             || match r.op {
                 Op::Compile => {
-                    r.generation.is_some() || !(1..=compiler::MAX_SOURCE).contains(&r.size)
+                    let most = if r.studio {
+                        compiler::MAX_FILES
+                    } else {
+                        compiler::MAX_SOURCE
+                    };
+                    r.generation.is_some() || !(1..=most).contains(&r.size)
                 }
+                Op::Start if r.studio => !studio::fits(r.size),
                 Op::Start => r.size > MAX_PZW,
+                Op::Prepare | Op::Save if r.studio != (r.op == Op::Prepare) => true,
                 _ => r.size != 0,
             }
         {
@@ -194,6 +212,35 @@ impl Package {
         Ok(bytes)
     }
 
+    /// An image archive whose bytes were checked. Docker gets this very copy:
+    /// a second read of the package could find another file there.
+    fn checked(&self, folder: &Path, name: &str, archive: &str) -> io::Result<File> {
+        let path = folder.join(format!(".{}", uuid::Uuid::new_v4().simple()));
+        let mut snapshot = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        let mut source = self.file(name)?.take(512 * 1024 * 1024);
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+            snapshot.write_all(&buf[..n])?;
+        }
+        if hex::encode(digest.finalize()) != archive {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        snapshot.rewind()?;
+        Ok(snapshot)
+    }
+
     fn pin(&self) -> io::Result<&'static str> {
         let image = self.bytes("image.id", 128)?;
         let archive = self.bytes("image.sha256", 128)?;
@@ -258,35 +305,6 @@ impl Stage {
         }
         Ok(stage)
     }
-
-    /// Pass Docker the *same bytes* that were checked. A mutable package
-    /// path, or even a second read of its inode, would allow a load race.
-    fn checked_archive(&self, package: &Package) -> io::Result<File> {
-        let path = self.path.join("image");
-        let mut snapshot = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
-        fs::remove_file(path)?;
-        let mut source = package.file("image.tar")?.take(512 * 1024 * 1024);
-        let mut digest = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = source.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            digest.update(&buf[..n]);
-            snapshot.write_all(&buf[..n])?;
-        }
-        if hex::encode(digest.finalize()) != ARCHIVE {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        snapshot.rewind()?;
-        Ok(snapshot)
-    }
 }
 
 // Executed *inside* the offline lab. Only the board-specific library name
@@ -343,39 +361,35 @@ for _ in range(100):
 sys.exit(1)
 "#;
 
-// None while attached, otherwise the beginning of the idle lease. The
-// display task never holds an account lock while forwarding frames.
+// Who watches, and since when nobody does. The display task never holds an
+// account lock while forwarding frames.
 #[derive(Clone)]
-struct Lease(Arc<StdMutex<Option<Instant>>>);
+struct Lease(Arc<StdMutex<(usize, Instant)>>);
 impl Lease {
     fn new() -> Self {
-        Self(Arc::new(StdMutex::new(Some(Instant::now()))))
+        Self(Arc::new(StdMutex::new((0, Instant::now()))))
     }
     fn touch(&self) {
-        let mut idle = self.0.lock().unwrap();
-        if idle.is_some() {
-            *idle = Some(Instant::now());
+        self.0.lock().unwrap().1 = Instant::now();
+    }
+    fn expired(&self, idle: Duration) -> bool {
+        let (viewers, since) = *self.0.lock().unwrap();
+        viewers == 0 && since.elapsed() >= idle
+    }
+    fn attach(&self, most: usize) -> Result<Viewer> {
+        let mut lease = self.0.lock().unwrap();
+        if lease.0 >= most {
+            return Err("The simulator display is already open");
         }
-    }
-    fn expired(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .is_some_and(|last| last.elapsed() >= IDLE)
-    }
-    fn attach(&self) -> Result<Viewer> {
-        self.0
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or("The simulator display is already open")?;
+        lease.0 += 1;
         Ok(Viewer(self.clone()))
     }
 }
 struct Viewer(Lease);
 impl Drop for Viewer {
     fn drop(&mut self) {
-        *self.0 .0.lock().unwrap() = Some(Instant::now());
+        let mut lease = self.0 .0.lock().unwrap();
+        *lease = (lease.0 - 1, Instant::now());
     }
 }
 struct Display {
@@ -383,13 +397,30 @@ struct Display {
     child: Child,
     input: ChildStdin,
     output: ChildStdout,
-    banner: [u8; 12],
+    /// What the other end has to see first.
+    banner: Vec<u8>,
 }
 impl Display {
     async fn open(options: &WorkerOptions, lab: &Lab) -> Result<Self> {
-        let viewer = lab.lease.attach()?;
+        let relay = ["python3", "-u", "/relay.py"];
+        let display = Self::run(options, lab.lease.attach(1)?, &lab.id, &relay).await?;
+        if !display.banner.starts_with(b"RFB ") || display.banner[11] != b'\n' {
+            return Err(DISPLAY_FAILED);
+        }
+        Ok(display)
+    }
+
+    /// Runs a program inside the container and connects to its input and
+    /// output. It says twelve bytes once it reached the simulator.
+    async fn run(
+        options: &WorkerOptions,
+        viewer: Viewer,
+        id: &str,
+        program: &[&str],
+    ) -> Result<Self> {
         let mut child = docker_command(options)
-            .args(["exec", "-i", &lab.id, "python3", "-u", "/relay.py"])
+            .args(["exec", "-i", id])
+            .args(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -397,14 +428,11 @@ impl Display {
             .map_err(|_| DISPLAY_FAILED)?;
         let input = child.stdin.take().ok_or(DISPLAY_FAILED)?;
         let mut output = child.stdout.take().ok_or(DISPLAY_FAILED)?;
-        let mut banner = [0; 12];
+        let mut banner = vec![0; 12];
         timeout(QUICK, output.read_exact(&mut banner))
             .await
             .map_err(|_| DISPLAY_FAILED)?
             .map_err(|_| DISPLAY_FAILED)?;
-        if !banner.starts_with(b"RFB ") || banner[11] != b'\n' {
-            return Err(DISPLAY_FAILED);
-        }
         Ok(Self {
             _viewer: viewer,
             child,
@@ -482,6 +510,7 @@ enum Reply {
     Saved(String, Vec<u8>),
     Compiled(Vec<u8>),
     CompileError(String),
+    Mistakes(compiler::Mistakes),
     Display(String, Box<Display>),
 }
 
@@ -497,6 +526,7 @@ struct Broker {
     // disconnected and creation is queued behind a different account.
     accounts: crate::circuit::Accounts,
     labs: StdMutex<HashMap<i64, Arc<Mutex<Lab>>>>,
+    benches: studio::Benches,
     builds: compiler::Builds,
     reaping: AtomicBool,
 }
@@ -534,25 +564,32 @@ impl Broker {
         let (stage, archive) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let package = Package::open(&root, &version)?;
             let stage = Stage::prepare(&base, &package, board, workspace)?;
-            let archive = load.then(|| stage.checked_archive(&package)).transpose()?;
+            let archive = load.then(|| package.checked(&stage.path, "image.tar", ARCHIVE));
+            let archive = archive.transpose()?;
             Ok((stage, archive))
         })
         .await
         .map_err(|_| PACKAGE)?
         .map_err(|_| PACKAGE)?;
         if let Some(file) = archive {
-            let mut cmd = docker_command(&self.options);
-            cmd.args(["image", "load", "--quiet"])
-                .stdin(Stdio::from(file))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if !matches!(timeout(Duration::from_secs(120),cmd.status()).await,Ok(Ok(exit)) if exit.success())
-                || !self.have_image(stage.image).await
-            {
-                return Err("Could not load the verified RAST Circuit Studio engine");
+            self.load(file).await?;
+            if !self.have_image(stage.image).await {
+                return Err(ENGINE);
             }
         }
         Ok(stage)
+    }
+
+    async fn load(&self, archive: File) -> Result<()> {
+        let mut cmd = docker_command(&self.options);
+        cmd.args(["image", "load", "--quiet"])
+            .stdin(Stdio::from(archive))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match timeout(Duration::from_secs(120), cmd.status()).await {
+            Ok(Ok(exit)) if exit.success() => Ok(()),
+            _ => Err(ENGINE),
+        }
     }
 
     /// Full immutable IDs, never reusable names. Different RAST instances
@@ -608,7 +645,7 @@ impl Broker {
         for (owner, slot) in slots {
             let lab = slot.lock().await;
             let state = containers.remove(&lab.id);
-            if !shutdown && state == Some(true) && !lab.lease.expired() {
+            if !shutdown && state == Some(true) && !lab.lease.expired(IDLE) {
                 continue;
             }
             if state.is_some() {
@@ -616,21 +653,23 @@ impl Broker {
             }
             self.forget(owner, &slot);
         }
-        for id in containers.keys() {
+        for id in containers.keys().filter(|id| !self.benches.has(id)) {
             self.remove(id).await?;
         }
         Ok(())
     }
 
     async fn sweep(&self, shutdown: bool) -> Result<()> {
-        let (labs, builds) = tokio::join!(
+        self.rest_compiler(shutdown);
+        let (labs, benches, builds) = tokio::join!(
             async {
                 let _guard = self.creation.lock().await;
                 self.reap(shutdown).await
             },
+            self.reap_benches(shutdown),
             self.reap_builds()
         );
-        labs.and(builds)
+        labs.and(benches).and(builds)
     }
 
     fn schedule_reap(self: &Arc<Self>, shutdown: bool) {
@@ -652,11 +691,11 @@ impl Broker {
         self.reap(false).await?;
         {
             let labs = self.labs.lock().unwrap();
-            if labs.contains_key(&req.owner) {
+            if labs.contains_key(&req.owner) || self.benches.busy(req.owner) {
                 return Err(CHANGED);
             }
-            if labs.len() >= MAX_LABS {
-                return Err("All RAST Circuit Studio sessions are in use");
+            if labs.len() + self.benches.running() >= MAX_LABS {
+                return Err(FULL);
             }
         }
         let files = self.prepare(req, bytes).await?;
@@ -754,6 +793,9 @@ impl Broker {
 
     async fn request(&self, req: Request, bytes: Vec<u8>) -> Result<Reply> {
         let _account = self.accounts.lock(req.owner).await;
+        if req.studio {
+            return self.studio(req, bytes).await;
+        }
         if req.op == Op::Start {
             return self.launch(&req, bytes).await;
         }
@@ -770,7 +812,7 @@ impl Broker {
             return Err(CHANGED);
         }
         let state = self.inventory().await?.get(&lab.id).copied();
-        if req.op == Op::Stop || state != Some(true) || lab.lease.expired() {
+        if req.op == Op::Stop || state != Some(true) || lab.lease.expired(IDLE) {
             if state.is_some() {
                 self.remove(&lab.id).await?;
             }
@@ -807,7 +849,7 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> Result<(Request, Ve
     let req = Request::parse(&line)?;
     let mut bytes = vec![0; req.size];
     stream.read_exact(&mut bytes).await.map_err(|_| BAD)?;
-    if req.op == Op::Compile && !compiler::valid_source(&bytes) {
+    if req.op == Op::Compile && !req.studio && !compiler::valid_source(&bytes) {
         return Err(BAD);
     }
     Ok((req, bytes))
@@ -815,16 +857,29 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> Result<(Request, Ve
 
 async fn handle(broker: Arc<Broker>, socket: UnixStream) {
     let mut stream = BufReader::new(socket);
-    let reply = match timeout(QUICK, read_request(&mut stream)).await {
+    let request = timeout(QUICK, read_request(&mut stream)).await;
+    let studio = matches!(&request, Ok(Ok((req, _))) if req.studio && matches!(req.op, Op::Compile | Op::Prepare));
+    let reply = match request {
+        Ok(Ok((req, bytes))) if req.op == Op::Compile && req.studio => {
+            broker.build(req, bytes, &mut stream).await
+        }
         Ok(Ok((req, bytes))) if req.op == Op::Compile => {
             broker.compile(req, bytes, &mut stream).await
         }
         Ok(Ok((req, bytes))) => broker.request(req, bytes).await,
         _ => Err(BAD),
     };
+    if studio && reply.is_ok() {
+        // The next change is compiled without waiting for a container.
+        let broker = broker.clone();
+        tokio::spawn(async move { broker.ready_compiler().await });
+    }
     let header = match &reply {
         Err(error) => json!({"ok":false,"error":error,"conflict":*error == CHANGED}),
         Ok(Reply::CompileError(error)) => json!({"ok":false,"compile_error":true,"error":error}),
+        Ok(Reply::Mistakes(found)) => {
+            json!({"ok":false,"compile_error":true,"error":"","mistakes":found})
+        }
         Ok(Reply::Compiled(data)) => {
             json!({"ok":true,"state":"stopped","generation":null,"size":data.len()})
         }
@@ -903,6 +958,7 @@ pub(super) fn start(cfg: &Config, options: &Arc<WorkerOptions>) -> io::Result<Se
         creation: Mutex::new(()),
         accounts: Default::default(),
         labs: StdMutex::new(HashMap::new()),
+        benches: Default::default(),
         builds: Default::default(),
         reaping: AtomicBool::new(false),
     });
@@ -942,7 +998,9 @@ impl Service {
         }
         let _ = fs::remove_file(&self.socket);
         clients.shutdown().await;
-        if let Err(error) = self.broker.sweep(true).await {
+        // Docker goes on ending them; the next start removes what is left.
+        let swept = timeout(LEAVE, self.broker.sweep(true)).await;
+        if let Err(error) = swept.unwrap_or(Err("Docker is still ending a simulator")) {
             tracing::warn!(
                 error,
                 "RAST Circuit Studio cleanup deferred to next worker start"
@@ -952,7 +1010,7 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::Value;
 
@@ -986,17 +1044,52 @@ mod tests {
     #[test]
     fn idle_clock_restarts_on_detach() {
         let lease = Lease::new();
-        *lease.0.lock().unwrap() = Some(Instant::now() - IDLE);
-        assert!(lease.expired());
+        let old = Instant::now() - IDLE;
+        lease.0.lock().unwrap().1 = old;
+        assert!(lease.expired(IDLE));
         lease.touch();
-        assert!(!lease.expired());
-        let viewer = lease.attach().unwrap();
-        lease.touch();
-        assert!(!lease.expired());
-        assert!(lease.attach().is_err());
+        assert!(!lease.expired(IDLE));
+        let viewer = lease.attach(1).unwrap();
+        lease.0.lock().unwrap().1 = old;
+        assert!(!lease.expired(IDLE));
+        assert!(lease.attach(1).is_err());
+        let second = lease.attach(2).unwrap();
         drop(viewer);
-        assert!(!lease.expired());
-        assert!(lease.attach().is_ok());
+        lease.0.lock().unwrap().1 = old;
+        assert!(!lease.expired(IDLE));
+        drop(second);
+        assert!(!lease.expired(IDLE));
+        assert!(lease.attach(1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stopping_worker_does_not_wait_for_a_slow_docker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::storage::tests::test_config(dir.path());
+        cfg.worker_socket = dir.path().join("run/worker.sock");
+        let docker = dir.path().join("docker");
+        let asked = dir.path().join("asked");
+        fs::write(
+            &docker,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\nps) printf '%064d\\trunning\\n' 7 ;;\nrm) echo \"$3\" >>{}; exec sleep 60 ;;\nesac\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker, Permissions::from_mode(0o755)).unwrap();
+        let mut options = WorkerOptions::from_config(&cfg);
+        options.docker_bin = docker;
+        let service = start(&cfg, &Arc::new(options)).unwrap();
+        let socket = service.socket.clone();
+        let begun = Instant::now();
+        service.serve(std::future::ready(())).await;
+        assert!(begun.elapsed() < LEAVE + Duration::from_secs(3));
+        assert!(!socket.exists());
+        // The simulator was told to end before the worker left; the first
+        // look for leftovers may have told it too.
+        let asked = fs::read_to_string(asked).unwrap();
+        assert!(!asked.is_empty() && asked.lines().all(|id| id == format!("{:064}", 7)));
     }
 
     #[tokio::test]
@@ -1015,6 +1108,7 @@ mod tests {
             board: Board::C3,
             version: "1.0.0".into(),
             size: 0,
+            studio: false,
         };
         let stop = service.broker.request(request, Vec::new());
         tokio::pin!(stop);
@@ -1090,7 +1184,7 @@ mod tests {
     }
 
     // Last resort if an assertion panics: only our temporary worker label.
-    struct Cleanup(String);
+    pub(super) struct Cleanup(pub(super) String);
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let filter = format!("label=rast.circuit.worker={}", self.0);
@@ -1110,6 +1204,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The worker leaves without waiting for Docker, which is told by then.
+    pub(super) async fn gone(broker: &Broker) {
+        timeout(Duration::from_secs(20), async {
+            while !broker.inventory().await.unwrap().is_empty() {
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// RAST_CIRCUIT_PACKAGE points to the installed package layout (contains lab/).
@@ -1180,7 +1285,7 @@ mod tests {
             let slot = broker.labs.lock().unwrap()[&owner].clone();
             timeout(Duration::from_secs(6), async {
                 loop {
-                    if slot.lock().await.lease.0.lock().unwrap().is_some() {
+                    if slot.lock().await.lease.0.lock().unwrap().0 == 0 {
                         break;
                     }
                     sleep(Duration::from_millis(50)).await;
@@ -1206,8 +1311,12 @@ mod tests {
         .unwrap();
         tx.send(()).unwrap();
         task.await.unwrap();
-        assert!(broker.inventory().await.unwrap().is_empty());
-        assert!(fs::read_dir(&broker.base).unwrap().next().is_none());
+        gone(&broker).await;
+        // Its lab may still be known: the folder goes with the broker, or at
+        // the worker's next start.
+        let base = broker.base.clone();
+        drop(broker);
+        assert!(fs::read_dir(base).unwrap().next().is_none());
         assert!(!socket.exists());
     }
 }
