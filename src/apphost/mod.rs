@@ -493,6 +493,15 @@ fn new_token() -> String {
     hex::encode(bytes)
 }
 
+/// App packages come from the official catalog only. This preview build also
+/// opens Circuit Studio from a package an operator installed by hand (`local`,
+/// which App Center shows as a custom app), since it has no signed release
+/// yet. RAST Pro still decides on its license. Not for `main`.
+fn opens_app(package: &store::PackageRow) -> bool {
+    package.source == "official"
+        || (package.source == "local" && package.id == crate::circuit::APP_ID)
+}
+
 async fn installed_apps(state: &AppState) -> crate::error::AppResult<Vec<Installed>> {
     let packages = store::packages(&state.db).await?;
     let versions = store::versions(&state.db, None).await?;
@@ -510,8 +519,7 @@ async fn installed_apps(state: &AppState) -> crate::error::AppResult<Vec<Install
         let Some(spec) = row.manifest.app.clone() else {
             continue;
         };
-        // App packages come from the official catalog only.
-        if package.source != "official" {
+        if !opens_app(&package) {
             continue;
         }
         out.push(Installed {
@@ -1336,6 +1344,53 @@ mod tests {
                 "RAST_IFLOW_CLIENT_ID"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_circuit_studio_opens_from_a_package_installed_by_hand() {
+        let rig = Rig::new(true).await;
+        for (id, source) in [
+            ("circuit-studio", "local"),
+            ("custom-circuit-studio", "local"),
+            ("from-github", "github"),
+            ("signed", "official"),
+        ] {
+            let mut manifest = crate::packages::manifest::tests::sample_app();
+            manifest["id"] = id.into();
+            manifest["app"]["id"] = id.into();
+            manifest["app"].as_object_mut().unwrap().remove("server");
+            let manifest = serde_json::from_value(manifest).unwrap();
+            store::record_install(
+                &rig.state.db,
+                store::NewVersion {
+                    manifest: &manifest,
+                    source,
+                    source_repo: None,
+                    target: "any",
+                    artifact_url: "https://example.test/a.tar.gz",
+                    artifact_sha256: "00",
+                    release_tag: None,
+                    install_path: "/nonexistent",
+                    size_bytes: 1,
+                    check_output: "",
+                    installed_by: "admin",
+                    installed_at: None,
+                },
+            )
+            .await
+            .unwrap();
+            store::set_default(&rig.state.db, id, Some("1.0.0"))
+                .await
+                .unwrap();
+        }
+        let mut open: Vec<String> = installed_apps(&rig.state)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|app| app.package_id)
+            .collect();
+        open.sort();
+        assert_eq!(open, ["circuit-studio", "signed"]);
     }
 
     #[test]
