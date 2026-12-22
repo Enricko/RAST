@@ -190,6 +190,21 @@ from, so a failed build leaves the running simulator alone. Compiling does not
 save the sketch: `.cpp` files are opened and saved through File Station, with
 the same revision check as projects.
 
+The app's circuit editor simulates without PICSimLab. `POST …/studio/run`
+(`src/circuit/studio.rs`) takes the project's files, its diagram and a board,
+builds first and changes nothing when the build finds mistakes, which it
+returns by file and line. The worker (`src/worker/circuit/studio.rs`) keeps one
+container for each account that has the editor open: the package's `lab/engine`
+in an image pinned in Core and loaded from the package. It has no network, a
+read-only root and one read-only folder of its own, where the worker puts the
+flash, the diagram and the name of the run. So a changed sketch starts in the
+container that is already there. `…/studio/prepare` gets that container and one
+for the compiler ready when the window opens; both end after ten minutes
+without use. The window talks to the engine through the display route, whose
+bytes Core and the worker pass on without reading them. Projects are `.circuit`
+files (JSON, at most 2 MiB), opened and saved like sketches. At most four
+simulations run at once, PICSimLab's included.
+
 Host API 16 is the app engine (`src/apphost/host_engine.rs`): an app package
 that declares `app.server.engine` and that an administrator allowed
 (`app_grants` permission `engine`) runs web apps through RAST. Such an app is

@@ -19,6 +19,8 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const MAX_SOURCE: usize = 64 * 1024;
+/// A project of the circuit editor: its files and its diagram.
+pub(super) const MAX_CIRCUIT: usize = 2 * 1024 * 1024;
 const MAX: u64 = 16 * 1024 * 1024;
 const EXPANDED: u64 = 64 * 1024 * 1024;
 // Serialize overlapping Save As operations across accounts on shared folders.
@@ -37,24 +39,36 @@ fn conflict() -> AppError {
 enum Kind {
     Workspace,
     Source,
+    Circuit,
 }
 impl Kind {
+    /// The text files: a sketch, or a project of the circuit editor.
+    fn text(path: &str) -> Self {
+        if path.to_ascii_lowercase().ends_with(".circuit") {
+            Self::Circuit
+        } else {
+            Self::Source
+        }
+    }
     fn limit(self) -> u64 {
         match self {
             Self::Workspace => MAX,
             Self::Source => MAX_SOURCE as u64,
+            Self::Circuit => MAX_CIRCUIT as u64,
         }
     }
     fn too_large(self) -> AppError {
         match self {
             Self::Workspace => large(),
             Self::Source => AppError::PayloadTooLarge("Source files must not exceed 64 KiB"),
+            Self::Circuit => AppError::PayloadTooLarge("Circuit projects can be up to 2 MiB"),
         }
     }
     fn parts(self, path: &str) -> AppResult<(&str, &str)> {
         let (extension, message) = match self {
             Self::Workspace => (".pzw", "Expected an absolute .pzw path"),
             Self::Source => (".cpp", "Expected an absolute .cpp path"),
+            Self::Circuit => (".circuit", "Expected an absolute .circuit path"),
         };
         let invalid = || AppError::bad_request(message);
         if !path.starts_with('/')
@@ -269,12 +283,21 @@ async fn publish(
     Ok(())
 }
 
-pub(super) fn check_source(source: &str) -> AppResult<()> {
-    if source.len() > MAX_SOURCE {
-        return Err(Kind::Source.too_large());
+pub(super) fn check_sketch(source: &str) -> AppResult<()> {
+    check_text(Kind::Source, source)
+}
+
+fn check_text(kind: Kind, text: &str) -> AppResult<()> {
+    if text.len() as u64 > kind.limit() {
+        return Err(kind.too_large());
     }
-    if source.contains('\0') {
+    if text.contains('\0') {
         return Err(AppError::bad_request("Source must not contain NUL bytes"));
+    }
+    if matches!(kind, Kind::Circuit)
+        && !serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
+    {
+        return Err(AppError::bad_request("This is not a circuit project"));
     }
     Ok(())
 }
@@ -284,10 +307,11 @@ pub(super) async fn load_source(
     user: &AuthUser,
     path: &str,
 ) -> AppResult<(String, String)> {
-    let data = read(Kind::Source, &state.db, &state.storage, user, path).await?;
+    let kind = Kind::text(path);
+    let data = read(kind, &state.db, &state.storage, user, path).await?;
     let source =
         String::from_utf8(data).map_err(|_| AppError::bad_request("Source must be UTF-8"))?;
-    check_source(&source)?;
+    check_text(kind, &source)?;
     let rev = revision(source.as_bytes());
     Ok((source, rev))
 }
@@ -299,8 +323,9 @@ pub(super) async fn save_source(
     expected: Option<&str>,
     source: &str,
 ) -> AppResult<String> {
-    check_source(source)?;
-    publish(state, user, Kind::Source, path, expected, source.as_bytes()).await?;
+    let kind = Kind::text(path);
+    check_text(kind, source)?;
+    publish(state, user, kind, path, expected, source.as_bytes()).await?;
     Ok(revision(source.as_bytes()))
 }
 
@@ -350,15 +375,28 @@ mod tests {
             assert!(Kind::Source.parts(p).is_err(), "{p}");
         }
         assert!(inspect(b"not a zip").is_err());
-        assert!(check_source(&"x".repeat(MAX_SOURCE)).is_ok());
+        assert!(check_sketch(&"x".repeat(MAX_SOURCE)).is_ok());
         assert!(matches!(
-            check_source(&"x".repeat(MAX_SOURCE + 1)),
+            check_sketch(&"x".repeat(MAX_SOURCE + 1)),
             Err(AppError::PayloadTooLarge(_))
         ));
         assert!(matches!(
-            check_source("ok\0bad"),
+            check_sketch("ok\0bad"),
             Err(AppError::BadRequest(_))
         ));
+        assert!(matches!(Kind::text("/My lamp.Circuit"), Kind::Circuit));
+        assert!(matches!(Kind::text("/a.circuit/b.cpp"), Kind::Source));
+        assert!(Kind::Circuit.parts("/My lamp.Circuit").is_ok());
+        for p in ["/.circuit", "/a.json", "/a/../b.circuit"] {
+            assert!(Kind::Circuit.parts(p).is_err(), "{p}");
+        }
+        assert!(check_text(Kind::Circuit, r#"{"format":"rast-circuit"}"#).is_ok());
+        for bad in ["", "[]", "{", "text", "{\"a\":\"\0\"}"] {
+            assert!(check_text(Kind::Circuit, bad).is_err(), "{bad}");
+        }
+        let padded = format!("{{}}{}", " ".repeat(MAX_CIRCUIT - 2));
+        assert!(check_text(Kind::Circuit, &padded).is_ok());
+        assert!(check_text(Kind::Circuit, &(padded + " ")).is_err());
     }
     #[test]
     fn boards_and_unexpected_members() {

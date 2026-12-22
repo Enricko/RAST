@@ -87,12 +87,12 @@ impl Default for Builds {
     fn default() -> Self {
         Self {
             active: StdMutex::default(),
-            rate: RateLimiter::new(10, Duration::from_secs(60)),
+            rate: RateLimiter::new(20, Duration::from_secs(60)),
         }
     }
 }
 
-struct Permit<'a>(&'a Builds, i64);
+pub(super) struct Permit<'a>(&'a Builds, i64);
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         self.0
@@ -104,7 +104,7 @@ impl Drop for Permit<'_> {
 }
 
 impl Builds {
-    fn reserve(&self, owner: i64) -> AppResult<Permit<'_>> {
+    pub(super) fn reserve(&self, owner: i64) -> AppResult<Permit<'_>> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.len() >= 2 || active.contains(&owner) {
             return Err(AppError::TooManyRequests {
@@ -125,26 +125,26 @@ impl Builds {
 
 // Called only while holding the account lock. Do not recover a pending open
 // here: a rejected build must never stop a simulator or write its metadata.
-async fn snapshot(
+pub(super) async fn snapshot(
     state: &AppState,
     user: &AuthUser,
     app: &App,
-    req: &Compile,
+    generation: &Option<String>,
 ) -> AppResult<Option<Project>> {
     let project = Project::read(state, user.id).await?;
     if project.as_ref().is_some_and(|p| p.pending_open.is_some()) {
         return Err(changed());
     }
     let worker = Worker::new(state, user.id, &app.version, project.as_ref());
-    // req.board is the build target. The original board belongs to the
-    // project snapshot compared after compilation and used for Stop.
-    if req.generation.is_some()
-        && (req.generation != worker.generation || project.as_ref().is_none_or(|p| !p.matches(app)))
+    // The request's board is the build target. The original board belongs to
+    // the project snapshot compared after compilation and used for Stop.
+    if generation.is_some()
+        && (*generation != worker.generation || project.as_ref().is_none_or(|p| !p.matches(app)))
     {
         return Err(changed());
     }
     let current = worker.call(Op::Status, &[]).await?;
-    if current.generation != req.generation {
+    if current.generation != *generation {
         return Err(changed());
     }
     Ok(project)
@@ -155,7 +155,7 @@ pub(super) async fn compile_run(
     user: AuthUser,
     Json(req): Json<Compile>,
 ) -> AppResult<Json<Status>> {
-    files::check_source(&req.source)?;
+    files::check_sketch(&req.source)?;
     if req.source.is_empty() {
         return Err(AppError::bad_request("Source is empty"));
     }
@@ -166,7 +166,7 @@ pub(super) async fn compile_run(
         let before = {
             let _guard = state.circuit.lock(user.id).await;
             recheck(&state, &user, &app).await?;
-            snapshot(&state, &user, &app, &req).await?
+            snapshot(&state, &user, &app, &req.generation).await?
         };
         // Never hold the simulator lock during the compiler RPC or ZIP scan:
         // Stop, Save, status, display attachment and revocation can all proceed.
@@ -177,7 +177,7 @@ pub(super) async fn compile_run(
         let bytes = files::compiled(result?.bytes, req.board).await?;
         let _guard = state.circuit.lock(user.id).await;
         recheck(&state, &user, &app).await?;
-        if snapshot(&state, &user, &app, &req).await? != before {
+        if snapshot(&state, &user, &app, &req.generation).await? != before {
             return Err(changed());
         }
         let previous = req
@@ -194,6 +194,7 @@ pub(super) async fn compile_run(
                 board: req.board,
                 path: None,
                 revision: None,
+                studio: false,
             },
         )
         .await
