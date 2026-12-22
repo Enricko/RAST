@@ -7,9 +7,9 @@ use super::*;
 
 // The engine's reviewed image: its two names and its archive. The program
 // comes with the package, like the lab's relay, and only ever runs inside.
-const IMAGE: &str = "sha256:b55851cfe742b8c0911a496b608f1a84d8279bb400ea83c5e444a2ee6b27781e";
-const CLASSIC: &str = "sha256:2ecfb73a2d6ff54e4788b15e117dffb369a4b7b82cff3d8a317c4af87041db0d";
-const ARCHIVE: &str = "689f465def42c721d540acfd64d3d43222f9b98b88513d79de6d3bb0f560d0a1";
+const IMAGE: &str = "sha256:2b4fd10f309291c77654920af1cefa9f75a231b050d3292569b4f66e61745f6b";
+const CLASSIC: &str = "sha256:fb1a5adb7635283fb37fcb0cd369222d12e828379bdd7f013a75b30792fedd86";
+const ARCHIVE: &str = "325e75a897aa20f023a4ec328f8fcd73e3c68d25adea6471aa39b5e5ec4d44b1";
 const PROGRAM: &str = "engine";
 const GREETING: &[u8] = b"RASTCIRCUIT1";
 /// How long a container waits for a sketch, and how long a sketch runs on
