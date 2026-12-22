@@ -39,6 +39,9 @@ const MAX_LABS: usize = 4;
 const MAX_PZW: usize = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const QUICK: Duration = Duration::from_secs(15);
+/// How long a stopping worker waits for open simulators. While it is away
+/// RAST cannot ask where a web app runs, so visitors of those would wait too.
+const LEAVE: Duration = Duration::from_secs(2);
 const BAD: &str = "Invalid RAST Circuit Studio request";
 const DOCKER: &str = "RAST Circuit Studio cannot reach Docker";
 const PACKAGE: &str = "Install the verified RAST Circuit Studio package in App Center";
@@ -942,7 +945,9 @@ impl Service {
         }
         let _ = fs::remove_file(&self.socket);
         clients.shutdown().await;
-        if let Err(error) = self.broker.sweep(true).await {
+        // Docker goes on ending them; the next start removes what is left.
+        let swept = timeout(LEAVE, self.broker.sweep(true)).await;
+        if let Err(error) = swept.unwrap_or(Err("Docker is still ending a simulator")) {
             tracing::warn!(
                 error,
                 "RAST Circuit Studio cleanup deferred to next worker start"
@@ -997,6 +1002,36 @@ mod tests {
         drop(viewer);
         assert!(!lease.expired());
         assert!(lease.attach().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stopping_worker_does_not_wait_for_a_slow_docker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::storage::tests::test_config(dir.path());
+        cfg.worker_socket = dir.path().join("run/worker.sock");
+        let docker = dir.path().join("docker");
+        let asked = dir.path().join("asked");
+        fs::write(
+            &docker,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\nps) printf '%064d\\trunning\\n' 7 ;;\nrm) echo \"$3\" >>{}; exec sleep 60 ;;\nesac\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker, Permissions::from_mode(0o755)).unwrap();
+        let mut options = WorkerOptions::from_config(&cfg);
+        options.docker_bin = docker;
+        let service = start(&cfg, &Arc::new(options)).unwrap();
+        let socket = service.socket.clone();
+        let begun = Instant::now();
+        service.serve(std::future::ready(())).await;
+        assert!(begun.elapsed() < LEAVE + Duration::from_secs(3));
+        assert!(!socket.exists());
+        // The simulator was told to end before the worker left; the first
+        // look for leftovers may have told it too.
+        let asked = fs::read_to_string(asked).unwrap();
+        assert!(!asked.is_empty() && asked.lines().all(|id| id == format!("{:064}", 7)));
     }
 
     #[tokio::test]
