@@ -19,6 +19,7 @@ pub mod dbstudio;
 pub mod desktop;
 pub mod desktop_requests;
 pub mod docker;
+pub mod editor;
 pub mod events;
 pub mod files;
 pub mod fonts;
@@ -75,6 +76,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(android::routes())
         .merge(mysql::routes())
         .merge(dbstudio::routes())
+        .merge(editor::routes())
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
@@ -126,6 +128,11 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route(
             "/api/dbstudio/mine/{*rest}",
             axum::routing::any(crate::codeserver::proxy::serve_db_studio),
+        )
+        // The server side of the account's RAST Code (`crate::codeserver::EDITOR`).
+        .route(
+            "/api/rast-code/server/{*rest}",
+            axum::routing::any(crate::codeserver::proxy::serve_editor),
         )
         // Package Center apps: their windows, and their APIs (any
         // `/api/<segment>` RAST does not answer itself).

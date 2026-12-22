@@ -200,6 +200,7 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
         &crate::codeserver::MYSQL,
         &crate::codeserver::PHPMYADMIN,
         &crate::codeserver::DB_STUDIO,
+        &crate::codeserver::EDITOR,
     ] {
         match code::start(program, &cfg, &options) {
             Ok(served) => workspaces.push(tokio::spawn(served.serve(stopped(rx.clone())))),

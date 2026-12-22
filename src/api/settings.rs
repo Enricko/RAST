@@ -255,6 +255,7 @@ pub async fn set_app_resources(
         &state.mysql,
         &state.phpmyadmin,
         &state.dbstudio,
+        &state.editor,
     ] {
         let more = others.apply_limits(&state).await.unwrap_or_default();
         applied.now += more.now;

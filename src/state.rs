@@ -62,6 +62,9 @@ pub struct AppState {
     /// RAST DB Studio for each account's own databases
     /// ([`crate::codeserver::DB_STUDIO`]).
     pub dbstudio: Arc<crate::codeserver::Workspaces>,
+    /// The server side of the accounts' RAST Code
+    /// ([`crate::codeserver::EDITOR`]).
+    pub editor: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -175,6 +178,10 @@ impl AppState {
             ),
             dbstudio: crate::codeserver::Workspaces::new(
                 &crate::codeserver::DB_STUDIO,
+                &config_worker_socket,
+            ),
+            editor: crate::codeserver::Workspaces::new(
+                &crate::codeserver::EDITOR,
                 &config_worker_socket,
             ),
         };

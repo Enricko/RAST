@@ -24,7 +24,9 @@
 //! prefix (its links and cookies name `/phpmyadmin/`). To an administrator's,
 //! opened on the server's own MySQL, RAST adds the way in
 //! ([`crate::server_mysql::phpmyadmin`]). `/api/dbstudio/mine/…` is the
-//! account's RAST DB Studio ([`super::DB_STUDIO`]), with the prefix removed.
+//! account's RAST DB Studio ([`super::DB_STUDIO`]) and
+//! `/api/rast-code/server/…` the server side of its RAST Code
+//! ([`super::EDITOR`]), with the prefix removed.
 
 use std::{os::unix::fs::MetadataExt, sync::Arc, time::Duration};
 
@@ -187,6 +189,28 @@ pub async fn serve_db_studio(
     }
     let dbstudio = state.dbstudio.clone();
     serve_from(state, dbstudio, user, request).await
+}
+
+/// `/api/rast-code/server/{*rest}`: the server side of the account's RAST
+/// Code, a WebSocket. It has the account's terminals, so a page elsewhere
+/// opens none of it (`Origin`, see [`request_allowed`]).
+pub async fn serve_editor(
+    State(state): State<AppState>,
+    user: AuthUser,
+    request: Request,
+) -> Response {
+    if asked_from_elsewhere(request.headers()) {
+        return page(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request rejected",
+            "Open RAST Code from the RAST desktop.",
+        );
+    }
+    if let Err(refused) = crate::api::editor::open_to(&state, &user).await {
+        return refused.into_response();
+    }
+    let editor = state.editor.clone();
+    serve_from(state, editor, user, request).await
 }
 
 /// `/code/{*rest}`, any method, WebSockets included.

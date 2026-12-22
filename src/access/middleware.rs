@@ -60,6 +60,9 @@ pub fn app_for_path(path: &str) -> Option<&'static str> {
     } else if path == "/api/dbstudio" || path.starts_with("/api/dbstudio/") {
         // RAST DB Studio for the account's own databases: the package's app.
         Some(crate::codeserver::DB_STUDIO.app_id)
+    } else if path == "/api/rast-code" || path.starts_with("/api/rast-code/") {
+        // The server side of the account's RAST Code: the package's app.
+        Some(crate::codeserver::EDITOR.app_id)
     } else if path == "/api/ai" || path.starts_with("/api/ai/") {
         Some("agent")
     } else if path == "/api/mail" || path.starts_with("/api/mail/") {
@@ -152,5 +155,9 @@ mod tests {
         assert_eq!(app_for_path("/api/dbstudio/status"), Some("db"));
         assert_eq!(app_for_path("/api/dbstudio/mine/connections"), Some("db"));
         assert_eq!(app_for_path("/api/dbstudiox"), None);
+        // RAST Code: the server side of the package's app.
+        assert_eq!(app_for_path("/api/rast-code/start"), Some("rast-code"));
+        assert_eq!(app_for_path("/api/rast-code/server/ws"), Some("rast-code"));
+        assert_eq!(app_for_path("/api/rast-codex"), None);
     }
 }
