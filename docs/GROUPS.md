@@ -78,7 +78,7 @@ across renames.
 | `agent` | RAST AI | **denied** (admin-only; the app starts uninstalled) | chat in the account's own conversations with the providers its AI limits allow. Setting up providers, agents, skills and limits, and reading others' chats, remain admin-only |
 | `mail` | Mail | allowed | — |
 | `studio` | Web Apps | **administrators only**, whatever a rule says: its projects run as RAST's own service account | — (no rule opens it) |
-| an installed App Center app's id | its name | open when it is only a window (it can do no more than the account already may); **denied** when it runs a program on the server, as VS Code, MySQL and phpMyAdmin do. Phone is for administrators only | open the app |
+| an installed App Center app's id | its name | open when it is only a window (it can do no more than the account already may); **denied** when it runs a program on the server, as VS Code, RAST Code, MySQL and phpMyAdmin do. Phone is for administrators only | open the app |
 
 The ids above the last row are fixed; App Center's come and go with the apps.
 `GET /api/access/apps` (administrators) lists them all with what a rule does,

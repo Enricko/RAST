@@ -494,12 +494,15 @@ fn new_token() -> String {
 }
 
 /// App packages come from the official catalog only. This preview build also
-/// opens RAST Circuit Studio from a package an operator installed by hand (`local`,
-/// which App Center shows as a custom app), since it has no signed release
-/// yet. RAST Pro still decides on its license. Not for `main`.
+/// opens RAST Circuit Studio and RAST Code from packages an operator installed
+/// by hand (`local`, which App Center shows as custom apps), since they have
+/// no signed release yet. RAST Pro still decides on the license of the former.
+/// Not for `main`.
 fn opens_app(package: &store::PackageRow) -> bool {
     package.source == "official"
-        || (package.source == "local" && package.id == crate::circuit::APP_ID)
+        || (package.source == "local"
+            && [crate::circuit::APP_ID, crate::codeserver::EDITOR.package_id]
+                .contains(&package.id.as_str()))
 }
 
 async fn installed_apps(state: &AppState) -> crate::error::AppResult<Vec<Installed>> {
@@ -1347,10 +1350,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_circuit_studio_opens_from_a_package_installed_by_hand() {
+    async fn only_the_preview_apps_open_from_a_package_installed_by_hand() {
         let rig = Rig::new(true).await;
         for (id, source) in [
             ("circuit-studio", "local"),
+            ("rast-code", "local"),
             ("custom-circuit-studio", "local"),
             ("from-github", "github"),
             ("signed", "official"),
@@ -1390,7 +1394,7 @@ mod tests {
             .map(|app| app.package_id)
             .collect();
         open.sort();
-        assert_eq!(open, ["circuit-studio", "signed"]);
+        assert_eq!(open, ["circuit-studio", "rast-code", "signed"]);
     }
 
     #[test]

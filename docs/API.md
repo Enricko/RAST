@@ -333,6 +333,19 @@ otherwise).
 | PUT | `/api/settings/app-resources` | administrators: `{admin:{memoryMb, cpus}, user:{memoryMb, cpus}}` (`null`: no limit) → the same plus `applied:{now, later, failed}`: the running VS Codes and Android phones that use them now, that keep their memory until they start again (it got less), and that could not be changed; Terminal gets them with its next window, other apps when they start again. 400 for more than the server has. Audited as `settings.update`; publishes `settings.changed` (`appResources`) to administrators |
 | any | `/code/…` | the caller's own code-server (`/code` redirects to `/code/`). 404 page when the package is not installed, 503 when the caller's code-server is not running. Requests other than GET/HEAD/OPTIONS, and WebSockets, must come from RAST's own origin (403). `rast_*` cookies, `Authorization`, `Forwarded`, `X-Forwarded-*` and `X-RAST-*` are not passed on; `rast_*` `Set-Cookie`, `Clear-Site-Data` and `Service-Worker-Allowed` are not passed back; answers carry `X-Frame-Options: SAMEORIGIN`. WebSockets are checked every minute (session, account, role, grant) |
 
+## RAST Code (app id `rast-code`)
+
+The server side of the App Center package `rast-code`
+([RAST-CODE.md](RAST-CODE.md)). Administrators once it is installed; others
+only when granted the `rast-code` app (`403` otherwise). Its files go through
+[File Station's API](#file-station).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/api/rast-code/start` | start the caller's server program, or find it running → `{state:"running", version, url}`, or `{state:"preparing", message}` while the sandbox image is being built (try again). 409 when the package is not installed, the account name cannot be used, the home folder is over its quota or too many run on the server; 503 without Docker. A new one is audited as `editor.start` |
+| POST | `/api/rast-code/stop` | stop it, its terminals too → `{}` |
+| GET (WebSocket) | `/api/rast-code/server/ws` | the caller's own program: terminals, searches, Git, language servers. Its page must come from RAST's own origin (403); checked every minute (session, account, role, grant). `503` when it is not running |
+
 ## Hardware (admin)
 
 The server's CPU, memory, GPUs, accelerators, V4L2 devices and disks, and the

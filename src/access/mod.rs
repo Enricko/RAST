@@ -298,11 +298,13 @@ pub(crate) fn app_default_allowed(app_id: &str) -> bool {
         "files" | "monitor" | "logs" | "controlpanel" | "mail"
     ) || (package_app(app_id).is_some_and(|app| app.window_only)
         // VS Code's window opens code-server, which runs the account's code
-        // (its terminal, tasks, extensions), and MySQL and phpMyAdmin run a
-        // database server of the account's own: granted like Terminal.
-        // RAST Circuit Studio also starts a per-account simulator through Core.
+        // (its terminal, tasks, extensions), RAST Code has terminals too, and
+        // MySQL and phpMyAdmin run a database server of the account's own:
+        // granted like Terminal. RAST Circuit Studio also starts a
+        // per-account simulator through Core.
         && app_id != crate::circuit::APP_ID
         && app_id != crate::codeserver::APP_ID
+        && app_id != crate::codeserver::EDITOR.app_id
         && app_id != crate::codeserver::MYSQL.app_id
         && app_id != crate::codeserver::PHPMYADMIN.app_id)
 }
@@ -1506,6 +1508,7 @@ mod tests {
             app("zz-window-app", "Alpha", true),
             app("vscode", "VS Code", true),
             app("circuit-studio", "RAST Circuit Studio", true),
+            app("rast-code", "RAST Code", true),
             // RAST AI keeps its built-in rules.
             app("agent", "RAST AI", false),
             // Notepad is built in and goes with File Station's rules.
@@ -1521,6 +1524,7 @@ mod tests {
                 SERVER_FILES,
                 "zz-window-app",
                 "circuit-studio",
+                "rast-code",
                 "vscode",
                 "zz-server-app"
             ]
@@ -1533,11 +1537,11 @@ mod tests {
         // A server program needs a grant, and a grant is a full one.
         assert!(!app_default_allowed("zz-server-app"));
         assert!(!app_grant_read_only("zz-server-app"));
-        // VS Code's window runs the account's code: granted like Terminal.
-        assert!(!app_default_allowed("vscode"));
-        assert!(!app_grant_read_only("vscode"));
-        assert!(!app_default_allowed("circuit-studio"));
-        assert!(!app_grant_read_only("circuit-studio"));
+        // These windows run the account's code: granted like Terminal.
+        for app in ["vscode", "rast-code", "circuit-studio"] {
+            assert!(!app_default_allowed(app));
+            assert!(!app_grant_read_only(app));
+        }
         // The rule editors get them all, with what a rule does.
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::connect(&dir.path().join("apps.db"), 1)

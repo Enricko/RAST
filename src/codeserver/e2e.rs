@@ -24,7 +24,7 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 
-use super::{Program, APP_ID, CODE, DB_STUDIO, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
+use super::{Program, APP_ID, CODE, DB_STUDIO, EDITOR, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
 use crate::{
     api,
     apphost::App,
@@ -1187,6 +1187,70 @@ async fn db_studio_finishes_its_work_before_it_stops() {
         .await
         .unwrap();
     assert_eq!(reason_to_stop(&rig.state, studio, &on).await, why);
+}
+
+#[tokio::test]
+async fn rast_code_talks_to_the_account_s_own_program_only() {
+    let rig = Rig::start().await;
+    let (boss, token, boss_id) = rig.login_with_csrf("boss").await;
+    let (alice, alice_id) = rig.login("alice").await;
+    let ws = "/api/rast-code/server/ws";
+    let start = "/api/rast-code/start";
+    let own = "https://rast.test";
+    let from_rast = [("x-csrf-token", token.as_str()), ("origin", own)];
+
+    // Not installed: said at once, and nothing is started.
+    let (status, _, body) = rig.send("POST", start, Some(&boss), &from_rast, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    // Installed: only a start with RAST's token goes on to the worker, which
+    // is not there in this test.
+    let (status, _, _) = rig.send("POST", start, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = rig.send("POST", start, Some(&boss), &from_rast, "").await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Not running: the page hears so instead of a WebSocket.
+    assert!(rig.websocket(ws, &boss, own).await.is_err());
+    rig.stand_in(&EDITOR, boss_id);
+    rig.stand_in(&EDITOR, alice_id);
+
+    // The terminals behind it open for RAST's own page only.
+    assert!(rig
+        .websocket(ws, &boss, "http://evil.example")
+        .await
+        .is_err());
+    let mut socket = rig.websocket(ws, &boss, own).await.unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(Msg::Text(_)))));
+    socket.send(Msg::Text("hi".into())).await.unwrap();
+    let Some(Ok(Msg::Text(text))) = socket.next().await else {
+        panic!("no answer")
+    };
+    assert_eq!(text.as_str(), "echo hi");
+    // It counts as use of this program, not of VS Code.
+    assert_eq!(rig.state.editor.open_sockets(boss_id), 1);
+    assert_eq!(rig.state.code.open_sockets(boss_id), 0);
+
+    // The prefix is RAST's, and a page elsewhere reads nothing.
+    let echo = "/api/rast-code/server/echo?a=1";
+    let (status, _, body) = rig.send("GET", echo, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/echo?a=1");
+    let elsewhere = [("sec-fetch-site", "cross-site")];
+    let (status, _, _) = rig.send("GET", echo, Some(&boss), &elsewhere, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Others need a grant, and never reach someone else's.
+    let (status, _, body) = rig.send("GET", echo, Some(&alice), &[], "").await;
+    // 403, or 400 here: see `others_need_a_grant_…`.
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+        "{status} {body}"
+    );
+    assert!(rig.websocket(ws, &alice, own).await.is_err());
+    let (status, _, _) = rig.send("GET", echo, None, &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

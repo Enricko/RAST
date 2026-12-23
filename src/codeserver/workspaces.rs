@@ -381,6 +381,7 @@ pub fn spawn_reapers(state: &AppState) {
         &state.mysql,
         &state.phpmyadmin,
         &state.dbstudio,
+        &state.editor,
     ] {
         spawn_reaper(state.clone(), workspaces.clone());
     }
@@ -550,6 +551,7 @@ pub async fn stop_for(state: &AppState, owner: i64) {
         &state.mysql,
         &state.phpmyadmin,
         &state.dbstudio,
+        &state.editor,
     ] {
         match workspaces.stop(owner).await {
             Ok(()) => {}
