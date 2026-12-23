@@ -1468,8 +1468,9 @@ async fn pages_of_extensions_open_with_their_key_alone() {
         "/api/rast-code/webview/1-/abc/",
         &format!("/api/rast-code/webview/{boss_id}-{}/abc/", "0".repeat(64)),
     ] {
-        let (status, _, _) = rig.send("GET", wrong, Some(&boss), &[], "").await;
+        let (status, headers, _) = rig.send("GET", wrong, Some(&boss), &[], "").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{wrong}");
     }
     // Neither does the key of an account without the app.
     let theirs = format!("{}abc/", address(&rig.state, &user(alice_id).await));

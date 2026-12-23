@@ -97,7 +97,11 @@ pub async fn serve(
     Path((key, _)): Path<(String, String)>,
     mut request: Request,
 ) -> Response {
-    let refused = || StatusCode::NOT_FOUND.into_response();
+    // Said again each time: it may be open a moment later.
+    let refused = || {
+        let keep = [(header::CACHE_CONTROL, "no-store")];
+        (StatusCode::NOT_FOUND, keep).into_response()
+    };
     let Some(user) = owner(&state, &key).await else {
         return refused();
     };
