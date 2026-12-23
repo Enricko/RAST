@@ -52,6 +52,12 @@ this file by `scripts/changelog-section.sh`.
 - **A "?" typed into an editor that uses the browser's `EditContext`** (Monaco)
   stays in the text; it opened the desktop's list of shortcuts.
 - **A menu closed right after it opened** leaves the keyboard where it was.
+- **VS Code and the other programs that run for one account are left alone
+  while they start.** Every minute RAST stops those nobody uses. On a slow disk
+  a new container is there for seconds before it runs; a look at that moment
+  took it for one that had ended and removed it, so the program started a
+  second time under the person's hands. Right after a package was updated the
+  same could happen to the container of the new version.
 - **The storage widget no longer keeps the disk busy.** "My Storage" on the
   desktop asks every minute, in every browser, and RAST read through the
   whole home folder each time to sort its files by type. With development

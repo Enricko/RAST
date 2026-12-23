@@ -550,6 +550,71 @@ async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
     );
 }
 
+/// A start replaces the container of an older version, and on a slow disk a
+/// new one is there for seconds before it runs. A look at that moment leaves
+/// it alone: what it was told is older than the start.
+#[tokio::test]
+async fn a_look_leaves_a_workspace_that_starts_alone() {
+    use super::{workspaces::look_after, Request};
+    use tokio::sync::{mpsc, Notify};
+    let rig = Rig::start().await;
+    let (_, boss_id) = rig.login("boss").await;
+    rig.install();
+    let workspaces = rig.state.code.clone();
+
+    // A stand-in for the worker: it lists the older version's container, and
+    // answers a start once the test says so.
+    let socket = CODE.control_socket(&rig.state.config.worker_socket);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let worker = UnixListener::bind(&socket).unwrap();
+    let (asked, mut heard) = mpsc::unbounded_channel();
+    let runs = Arc::new(Notify::new());
+    let ready = runs.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = worker.accept().await {
+            let (asked, ready) = (asked.clone(), ready.clone());
+            tokio::spawn(async move {
+                let (mut stream, mut line) = (BufReader::new(stream), String::new());
+                stream.read_line(&mut line).await.unwrap();
+                let request: Request = serde_json::from_str(&line).unwrap();
+                asked.send(request.clone()).unwrap();
+                let answer = match request {
+                    Request::List => json!({"ok": true, "workspaces": [
+                        {"owner": boss_id, "running": false, "version": "0.0.1"}
+                    ]}),
+                    Request::Start { .. } => {
+                        ready.notified().await;
+                        json!({"ok": true, "state": "running"})
+                    }
+                    _ => json!({"ok": true}),
+                };
+                let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
+            });
+        }
+    });
+
+    let (state, code) = (rig.state.clone(), workspaces.clone());
+    let started = tokio::spawn(async move {
+        code.start(&state, &signed_in(boss_id, "boss", Role::Admin))
+            .await
+    });
+    assert!(matches!(
+        heard.recv().await,
+        Some(Request::Start { owner, .. }) if owner == boss_id
+    ));
+    let mut limits_applied = true;
+    look_after(&rig.state, &workspaces, &mut limits_applied).await;
+    assert_eq!(heard.recv().await, Some(Request::List));
+    assert!(heard.try_recv().is_err(), "a start is under way: no stop");
+
+    // Once it is answered, a new list is to be believed.
+    runs.notify_one();
+    started.await.unwrap().unwrap();
+    look_after(&rig.state, &workspaces, &mut limits_applied).await;
+    assert_eq!(heard.recv().await, Some(Request::List));
+    assert_eq!(heard.recv().await, Some(Request::Stop { owner: boss_id }));
+}
+
 #[tokio::test]
 async fn shared_folders_follow_rast_s_access_and_stop_a_workspace_that_lost_one() {
     use super::{
