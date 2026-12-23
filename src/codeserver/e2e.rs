@@ -75,6 +75,35 @@ async fn echo(request: Request) -> impl IntoResponse {
     )
 }
 
+/// An answer that asks for more than it may have: a script of RAST's origin,
+/// cookies, a policy of its own, and RAST's session for whoever reads it.
+async fn greedy(request: Request) -> impl IntoResponse {
+    let status = match request.uri().path().ends_with("/moved") {
+        true => StatusCode::FOUND,
+        false => StatusCode::OK,
+    };
+    let seen = json!({
+        "uri": request.uri().to_string(),
+        "cookie": request.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()),
+    });
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/javascript"),
+            (header::ETAG, "\"one\""),
+            (header::CACHE_CONTROL, "public, max-age=604800"),
+            (header::CONTENT_SECURITY_POLICY, "default-src *"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://rast.test"),
+            (header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true"),
+            (header::SET_COOKIE, "theme=mine; Path=/"),
+            (header::LINK, "</api/files>; rel=preload; as=fetch"),
+            (header::REFRESH, "0; url=/"),
+            (header::LOCATION, "/api/auth/me"),
+        ],
+        seen.to_string(),
+    )
+}
+
 /// A WebSocket that says which `Host` it saw, then echoes.
 async fn ws(upgrade: WebSocketUpgrade, headers: HeaderMap) -> impl IntoResponse {
     let host = headers
@@ -164,6 +193,8 @@ impl Rig {
             .route("/echo", any(echo))
             .route("/", any(echo))
             .route("/phpmyadmin/{*rest}", any(echo))
+            .route("/webview/{*rest}", any(greedy))
+            .route("/extension/{*rest}", any(greedy))
             .route("/ws", get(ws));
         tokio::spawn(async move {
             let _ = axum::serve(listener, stand_in).await;
@@ -1316,6 +1347,143 @@ async fn rast_code_talks_to_the_account_s_own_program_only() {
     assert!(rig.websocket(ws, &alice, own).await.is_err());
     let (status, _, _) = rig.send("GET", echo, None, &[], "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Headers an answer of the account's program may never bring along.
+fn nothing_greedy(headers: &HeaderMap) {
+    for name in [
+        header::SET_COOKIE,
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::LINK,
+        header::REFRESH,
+        header::LOCATION,
+    ] {
+        assert!(headers.get(&name).is_none(), "{name}");
+    }
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn what_rast_code_s_program_answers_is_data() {
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    rig.stand_in(&EDITOR, boss_id);
+    let of = |path: &str| format!("/api/rast-code/server/extension/{path}");
+
+    // Whatever runs in the account's sandbox may answer in the program's
+    // place: at RAST's own address it is neither a page nor a script.
+    let (status, headers, body) = rig.send("GET", &of("own/a.js"), Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    nothing_greedy(&headers);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.starts_with("sandbox; default-src 'none';"));
+    // What helps the browser keep it stays.
+    assert_eq!(headers[header::ETAG], "\"one\"");
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=604800");
+
+    // It sends the window nowhere else.
+    let (status, headers, _) = rig.send("GET", &of("moved"), Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(headers.get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn pages_of_extensions_open_with_their_key_alone() {
+    use super::webviews::address;
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    let (_, alice_id) = rig.login("alice").await;
+    let user = |id: i64| {
+        let state = rig.state.clone();
+        async move {
+            let session = sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = ?")
+                .bind(id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            let user = super::workspaces::account(&state, id).await.unwrap();
+            AuthUser {
+                session_id: session,
+                ..user.unwrap()
+            }
+        }
+    };
+    let pages = address(&rig.state, &user(boss_id).await);
+    let page = format!("{pages}abc/-/home/boss/a%20b.css?3");
+
+    // Not installed, then not running: nothing to show.
+    let (status, _, _) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    let (status, headers, _) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    nothing_greedy(&headers);
+    rig.stand_in(&EDITOR, boss_id);
+    rig.stand_in(&EDITOR, alice_id);
+
+    // Without a session: the frame has none. Only the part of the program
+    // for such pages is reached, and it sees no cookies.
+    let (status, headers, body) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/webview/abc/-/home/boss/a%20b.css");
+    let (_, _, body) = rig.send("GET", &page, Some(&boss), &[], "").await;
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(seen["cookie"].is_null(), "{seen}");
+
+    // Closed off from RAST, whatever the answer asks for.
+    nothing_greedy(&headers);
+    let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.starts_with("sandbox allow-scripts "), "{policy}");
+    assert!(!policy.contains("allow-same-origin"));
+    assert!(!policy.contains("allow-top-navigation"));
+    assert!(policy.contains("frame-ancestors 'self'"));
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    let (status, headers, _) = rig
+        .send("GET", &format!("{pages}abc/moved"), None, &[], "")
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(headers.get(header::LOCATION).is_none());
+
+    // It reads only, and a made-up key opens nothing.
+    let (status, _, _) = rig.send("POST", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let theirs = page.replacen(&format!("/{boss_id}-"), &format!("/{alice_id}-"), 1);
+    assert_ne!(theirs, page);
+    for wrong in [
+        theirs.as_str(),
+        "/api/rast-code/webview/x/abc/",
+        "/api/rast-code/webview/1-/abc/",
+        &format!("/api/rast-code/webview/{boss_id}-{}/abc/", "0".repeat(64)),
+    ] {
+        let (status, _, _) = rig.send("GET", wrong, Some(&boss), &[], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+    }
+    // Neither does the key of an account without the app.
+    let theirs = format!("{}abc/", address(&rig.state, &user(alice_id).await));
+    let (status, _, _) = rig.send("GET", &theirs, None, &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // It ends with the session it was made for.
+    sqlx::query("UPDATE sessions SET revoked_at = 1 WHERE user_id = ?")
+        .bind(boss_id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+    let (status, _, _) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

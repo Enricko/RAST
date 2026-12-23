@@ -4,13 +4,15 @@
 //! servers are answered by the package's server program in a container of the
 //! account's, like VS Code's.
 //!
-//! * `POST /api/rast-code/start` → `{state: "running", version, url}` once it
-//!   answers on `url`, or `{state: "preparing", message}` while the server
-//!   builds the container image (ask again in a few seconds). It runs while
-//!   its window is open, and until what runs in its terminals is done.
+//! * `POST /api/rast-code/start` → `{state: "running", version, url, pages}`
+//!   once it answers on `url`, or `{state: "preparing", message}` while the
+//!   server builds the container image (ask again in a few seconds). It runs
+//!   while its window is open, and until what runs in its terminals is done.
 //! * `POST /api/rast-code/stop` → `{}`; the window starts it again
 //! * `/api/rast-code/server/…`: the program itself, one WebSocket at `ws`
 //!   (`crate::codeserver::proxy`)
+//! * `/api/rast-code/webview/{key}/…` (`pages`): pages its extensions show,
+//!   closed off from RAST (`crate::codeserver::webviews`)
 
 use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
@@ -22,6 +24,7 @@ use super::{
 use crate::{
     auth::AuthUser,
     codeserver::{
+        webviews,
         workspaces::{installed_version, not_installed},
         EDITOR,
     },
@@ -58,6 +61,7 @@ async fn start_editor(State(state): State<AppState>, user: AuthUser) -> AppResul
             "state": "running",
             "version": version,
             "url": EDITOR.url_prefix,
+            "pages": webviews::address(&state, &user),
         }))),
         Err(message) => Ok(preparing(message)),
     }

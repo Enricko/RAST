@@ -181,6 +181,11 @@ fn public_routes() -> Router<AppState> {
             "/api/appweb/{key}/{*path}",
             get(crate::apphost::proxy::web_files),
         )
+        // The same for pages of RAST Code's extensions.
+        .route(
+            "/api/rast-code/webview/{key}/{*path}",
+            get(crate::codeserver::webviews::serve),
+        )
         .merge(studio::public_routes())
         .merge(links::public_routes())
         .merge(mail::public_routes())

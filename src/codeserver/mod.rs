@@ -48,6 +48,7 @@
 pub mod limits;
 pub mod program;
 pub mod proxy;
+pub mod webviews;
 pub mod workspaces;
 
 use std::{

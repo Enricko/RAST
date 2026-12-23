@@ -17,6 +17,11 @@ this file by `scripts/changelog-section.sh`.
   (`/api/rast-code/*`, [docs/RAST-CODE.md](docs/RAST-CODE.md)). It is granted
   like VS Code and Terminal, so accounts other than administrators need a rule
   that allows it.
+- **Pages of extensions in RAST Code.** What a VS Code extension shows as a page
+  is served from an address of its own that opens with a key, closed off from
+  the session and from everything of RAST's
+  (`/api/rast-code/webview/{key}/…`). Whatever else the account's program
+  answers is data for the window: the browser runs none of it.
 - **Apps with keys of their own.** An app marks its window's content with
   `data-keys="own"`: a key pressed there goes to the app first, and the desktop
   takes what the app leaves ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#keys)).
