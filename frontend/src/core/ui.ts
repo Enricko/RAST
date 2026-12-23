@@ -653,14 +653,14 @@ export function contextMenu(
   }
   document.addEventListener("pointerdown", outside, true);
   document.addEventListener("keydown", onKey, true);
-  window.setTimeout(
-    () =>
-      (
-        menu.querySelector<HTMLButtonElement>('.menu-item[aria-checked="true"]:not(:disabled)') ??
-        menu.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)")
-      )?.focus({ preventScroll: true }),
-    10,
-  );
+  window.setTimeout(() => {
+    // Closed at once (a quick Escape): the focus stays where it went.
+    if (closed) return;
+    const first =
+      menu.querySelector<HTMLButtonElement>('.menu-item[aria-checked="true"]:not(:disabled)') ??
+      menu.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)");
+    first?.focus({ preventScroll: true });
+  }, 10);
   return close;
 }
 

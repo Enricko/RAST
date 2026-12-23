@@ -1,8 +1,9 @@
 // Windows & macOS desktop shortcuts for RAST's desktop shell.
 //
 // `matchDesktopShortcut` is pure (no DOM dependency) so it can be unit tested
-// directly; `bridgeSameOriginIframes` forwards shortcuts from same-origin app
-// frames (VS Code, etc.) up to the desktop shell.
+// directly; `followKeys` says who gets a key first, the desktop or the app, and
+// `bridgeSameOriginIframes` forwards shortcuts from same-origin app frames
+// (VS Code, etc.) up to the desktop shell.
 
 import type { Platform } from "./os-key";
 
@@ -319,6 +320,68 @@ export function matchDesktopShortcut(
   }
 
   return null;
+}
+
+/**
+ * Text is typed here: a form's field, an editable element, or the text area
+ * of an editor that uses an `EditContext` (Monaco in Chrome).
+ */
+export function isTextField(target: EventTarget | null): boolean {
+  const el = target as (Element & { editContext?: unknown }) | null;
+  if (typeof el?.closest !== "function") return false;
+  return Boolean(el.editContext || el.closest("input, textarea, select, [contenteditable='true'], [role='textbox']"));
+}
+
+export function isInTerminal(target: EventTarget | null): boolean {
+  const el = target as Element | null;
+  return typeof el?.closest === "function" && Boolean(el.closest(".xterm, .terminal-stage"));
+}
+
+/** The mark of a window's content with keys of its own. */
+const OWN_KEYS = '[data-keys="own"]';
+
+/**
+ * Whether an app goes first for a key: its window's content has the mark
+ * above (an editor with a command palette of its own). With nothing focused,
+ * or a window's frame (a click on its title bar), the key belongs to the
+ * window in front. A terminal in such a window keeps every terminal's rules.
+ */
+function appGoesFirst(target: EventTarget | null): boolean {
+  if (!(target instanceof Element) || isInTerminal(target)) return false;
+  if (target.closest(OWN_KEYS)) return true;
+  const frame =
+    target === document.body ? document.querySelector(".window.is-focused") : target.matches(".window") ? target : null;
+  return Boolean(frame?.querySelector(OWN_KEYS));
+}
+
+/**
+ * Give the desktop its keys. It hears of them before the page does, so that
+ * a terminal or a frame cannot swallow them, except where an app goes first:
+ * there it takes what the app leaves (a key the app neither stopped nor
+ * prevented). `waiting`: the desktop itself waits for a key, with its window
+ * switcher or a menu open. Returns the function that stops it.
+ */
+export function followKeys(
+  page: Window,
+  take: (event: KeyboardEvent) => void,
+  waiting: () => boolean,
+): () => void {
+  let asked: KeyboardEvent | null = null;
+  const before = (event: KeyboardEvent): void => {
+    asked = !waiting() && appGoesFirst(event.target) ? event : null;
+    if (!asked) take(event);
+  };
+  const after = (event: KeyboardEvent): void => {
+    const left = asked === event && !event.defaultPrevented;
+    asked = null;
+    if (left) take(event);
+  };
+  page.addEventListener("keydown", before, true);
+  page.addEventListener("keydown", after);
+  return () => {
+    page.removeEventListener("keydown", before, true);
+    page.removeEventListener("keydown", after);
+  };
 }
 
 /**

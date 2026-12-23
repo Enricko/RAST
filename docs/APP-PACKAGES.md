@@ -938,6 +938,18 @@ Added after RAST 0.13.1 (an app for older versions checks for them first:
   computer the person is using ("From this computer", or dropped on it), and
   it resolves with `File` objects, or `[]`.
 
+### Keys
+
+The desktop has keyboard shortcuts (Ctrl+Shift+P, Ctrl+Space, Alt+Shift+arrows
+and others) and hears of a key before the window does. An app with keys of its
+own, such as a code editor with a command palette, marks the element that holds
+its window with `data-keys="own"` (after RAST 0.15.1; earlier versions ignore
+it). A key pressed there goes to the app first. Calling `preventDefault()` or
+`stopPropagation()` keeps it; any other key is the desktop's as before, so
+Alt+Tab still switches windows. With nothing focused the key belongs to the
+window in front: listen on `document` for keys whose target is the page's body.
+A terminal (`.xterm`) keeps the rules every terminal in RAST has.
+
 ### Widgets
 
 A widget named in `window.widgets` is mounted from the same window module:
