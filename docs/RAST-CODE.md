@@ -25,7 +25,8 @@ Extensions come from [Open VSX](https://open-vsx.org), the open gallery, or from
 a `.vsix` file. Administrators' containers can reach the gallery; everyone
 else's have no network, so these accounts install from files. Extensions that
 Microsoft allows only in its own products (Pylance, C/C++, Remote, Copilot) stay
-there.
+there. When an extension wants an account (GitHub, GitLab), the person is asked
+first; the button above the gear shows who uses which, and signs out.
 
 ## How it works
 
