@@ -342,9 +342,11 @@ only when granted the `rast-code` app (`403` otherwise). Its files go through
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | `/api/rast-code/start` | start the caller's server program, or find it running → `{state:"running", version, url}`, or `{state:"preparing", message}` while the sandbox image is being built (try again). 409 when the package is not installed, the account name cannot be used, the home folder is over its quota or too many run on the server; 503 without Docker. A new one is audited as `editor.start` |
+| POST | `/api/rast-code/start` | start the caller's server program, or find it running → `{state:"running", version, url, pages}` (`pages`: where the pages of extensions are, below), or `{state:"preparing", message}` while the sandbox image is being built (try again). 409 when the package is not installed, the account name cannot be used, the home folder is over its quota or too many run on the server; 503 without Docker. A new one is audited as `editor.start` |
 | POST | `/api/rast-code/stop` | stop it, its terminals too → `{}` |
 | GET (WebSocket) | `/api/rast-code/server/ws` | the caller's own program: terminals, searches, Git, language servers. Its page must come from RAST's own origin (403); checked every minute (session, account, role, grant). `503` when it is not running |
+| any | `/api/rast-code/server/{path}` | the rest of the program, as data for the window: only `Content-Type`, `Content-Encoding`, `ETag`, `Last-Modified`, `Cache-Control` and `Vary` of an answer are passed on, scripts and style sheets as `text/plain`, all under a policy that runs nothing. A redirect is a `502` |
+| GET | `/api/rast-code/webview/{key}/{path}` | pages that extensions show, and their files, for frames in the window. No session: the key comes with `start`, belongs to one session of the account and ends with it (404). Each answer gets RAST's own policy: an opaque origin (`sandbox` without `allow-same-origin`) that runs its scripts and may use the web over HTTPS |
 
 ## Hardware (admin)
 

@@ -26,7 +26,8 @@
 //! ([`crate::server_mysql::phpmyadmin`]). `/api/dbstudio/mine/…` is the
 //! account's RAST DB Studio ([`super::DB_STUDIO`]) and
 //! `/api/rast-code/server/…` the server side of its RAST Code
-//! ([`super::EDITOR`]), with the prefix removed.
+//! ([`super::EDITOR`]), with the prefix removed; its answers are data for the
+//! window, never pages ([`super::webviews`]).
 
 use std::{os::unix::fs::MetadataExt, sync::Arc, time::Duration};
 
@@ -210,7 +211,11 @@ pub async fn serve_editor(
         return refused.into_response();
     }
     let editor = state.editor.clone();
-    serve_from(state, editor, user, request).await
+    let answer = serve_from(state, editor, user, request).await;
+    match answer.status() {
+        StatusCode::SWITCHING_PROTOCOLS => answer,
+        _ => super::webviews::as_data(answer),
+    }
 }
 
 /// `/code/{*rest}`, any method, WebSockets included.
@@ -229,7 +234,7 @@ pub async fn serve_phone(
     serve_from(state, phones, admin.0, request).await
 }
 
-async fn serve_from(
+pub(super) async fn serve_from(
     state: AppState,
     workspaces: Arc<Workspaces>,
     user: AuthUser,
