@@ -24,6 +24,10 @@ use crate::{
 /// How often idle workspaces are looked for.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 
+/// Reasons to stop that the worker's list alone gives.
+const UPDATED: &str = "the package was updated";
+const ENDED: &str = "not running anymore";
+
 #[derive(Debug, Clone, Copy)]
 struct Use {
     /// The last request to the workspace.
@@ -32,11 +36,21 @@ struct Use {
     sockets: usize,
 }
 
+/// The starts RAST asked the worker for.
+#[derive(Debug, Clone, Copy)]
+struct Starts {
+    /// Those it has not answered yet.
+    under_way: usize,
+    /// When it answered the last one.
+    last: Instant,
+}
+
 /// What the web server knows of the accounts' workspaces.
 pub struct Workspaces {
     program: &'static Program,
     client: Client,
     uses: Mutex<HashMap<i64, Use>>,
+    starts: Mutex<HashMap<i64, Starts>>,
 }
 
 /// Keeps a workspace in use while a WebSocket to it is open.
@@ -55,12 +69,28 @@ impl Drop for SocketGuard {
     }
 }
 
+/// Counts a start until the worker answered it.
+struct StartGuard<'a> {
+    workspaces: &'a Workspaces,
+    owner: i64,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.workspaces.starts().get_mut(&self.owner) {
+            entry.under_way = entry.under_way.saturating_sub(1);
+            entry.last = Instant::now();
+        }
+    }
+}
+
 impl Workspaces {
     pub fn new(program: &'static Program, worker_socket: &std::path::Path) -> Arc<Self> {
         Arc::new(Self {
             program,
             client: Client::new(program, worker_socket),
             uses: Mutex::new(HashMap::new()),
+            starts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -74,6 +104,36 @@ impl Workspaces {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Use>> {
         self.uses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn starts(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Starts>> {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_asked(&self, owner: i64) -> StartGuard<'_> {
+        let mut starts = self.starts();
+        let entry = starts.entry(owner).or_insert(Starts {
+            under_way: 0,
+            last: Instant::now(),
+        });
+        entry.under_way += 1;
+        StartGuard {
+            workspaces: self,
+            owner,
+        }
+    }
+
+    /// Whether a start that goes on, or ended since the list was made, has
+    /// overtaken this reason to stop: the list names the container that start
+    /// replaces, or one that was created and does not run yet (seconds, on a
+    /// slow disk). The next look knows. What an account may no longer use
+    /// stops all the same, however often it asks for a start.
+    fn overtaken(&self, owner: i64, listed: Instant, why: &str) -> bool {
+        matches!(why, UPDATED | ENDED)
+            && self
+                .starts()
+                .get(&owner)
+                .is_some_and(|start| start.under_way > 0 || start.last >= listed)
     }
 
     /// A request reached the account's workspace.
@@ -139,6 +199,7 @@ impl Workspaces {
                 message: not_installed(self.program),
             });
         };
+        let _under_way = self.start_asked(user.id);
         let name = user.username.to_ascii_lowercase();
         // Only administrators' workspaces reach the network (Open VSX):
         // a container on Docker's bridge reaches the server's own services
@@ -394,35 +455,46 @@ fn spawn_reaper(state: AppState, workspaces: Arc<Workspaces>) {
         let mut limits_applied = false;
         loop {
             ticker.tick().await;
-            let Ok(listed) = workspaces.client().list().await else {
-                continue;
-            };
-            // Workspaces outlive RAST: after an update they get the limits
-            // this version gives them. The worker restarts a moment after
-            // RAST, so the first try may still meet the old one.
-            if !limits_applied {
-                limits_applied = workspaces
-                    .apply_limits(&state)
-                    .await
-                    .is_some_and(|applied| applied.failed == 0);
-            }
-            for workspace in &listed {
-                let owner = workspace.owner;
-                let why = reason_to_stop(&state, &workspaces, workspace).await;
-                if let Some(why) = why {
-                    let program = workspaces.program().name;
-                    tracing::info!(user = owner, why, program, "stopping a workspace");
-                    let _ = workspaces.stop(owner).await;
-                }
-            }
-            if workspaces.program().stop == StopWhen::Manual {
-                start_switched_on(&state, &workspaces, &listed).await;
-            }
-            if workspaces.program().id == PHPMYADMIN.id {
-                state.doors.close_unused(&state, &listed).await;
-            }
+            look_after(&state, &workspaces, &mut limits_applied).await;
         }
     });
+}
+
+/// One look at the program's workspaces ([`spawn_reapers`]).
+pub(super) async fn look_after(
+    state: &AppState,
+    workspaces: &Workspaces,
+    limits_applied: &mut bool,
+) {
+    let looked = Instant::now();
+    let Ok(listed) = workspaces.client().list().await else {
+        return;
+    };
+    // Workspaces outlive RAST: after an update they get the limits this
+    // version gives them. The worker restarts a moment after RAST, so the
+    // first try may still meet the old one.
+    if !*limits_applied {
+        *limits_applied = workspaces
+            .apply_limits(state)
+            .await
+            .is_some_and(|applied| applied.failed == 0);
+    }
+    for workspace in &listed {
+        let owner = workspace.owner;
+        let why = reason_to_stop(state, workspaces, workspace).await;
+        let why = why.filter(|why| !workspaces.overtaken(owner, looked, why));
+        if let Some(why) = why {
+            let program = workspaces.program().name;
+            tracing::info!(user = owner, why, program, "stopping a workspace");
+            let _ = workspaces.stop(owner).await;
+        }
+    }
+    if workspaces.program().stop == StopWhen::Manual {
+        start_switched_on(state, workspaces, &listed).await;
+    }
+    if workspaces.program().id == PHPMYADMIN.id {
+        state.doors.close_unused(state, &listed).await;
+    }
 }
 
 /// Why a workspace stops now, if it does. Someone's work may go on in it, so
@@ -443,7 +515,7 @@ pub(super) async fn reason_to_stop(
         return Some("the package was removed");
     }
     if workspace.version != installed {
-        return unless_busy(state, workspaces, workspace, "the package was updated").await;
+        return unless_busy(state, workspaces, workspace, UPDATED).await;
     }
     if !may_use(state, program, owner).await.ok()? {
         return Some("no access anymore");
@@ -452,7 +524,7 @@ pub(super) async fn reason_to_stop(
         return Some("lost access to a shared folder");
     }
     if !workspace.running {
-        return Some("not running anymore");
+        return Some(ENDED);
     }
     let why = unused(state, workspaces, owner, Instant::now()).await?;
     unless_busy(state, workspaces, workspace, why).await
@@ -620,6 +692,26 @@ mod tests {
         assert!(workspaces.idle_at(1, IDLE_STOP, later(2)));
         workspaces.forget(1);
         assert!(!workspaces.idle_at(1, IDLE_STOP, Instant::now()));
+    }
+
+    #[test]
+    fn a_start_overtakes_what_an_older_list_says() {
+        let workspaces = Workspaces::new(&CODE, std::path::Path::new("/nonexistent/worker.sock"));
+        let looked = Instant::now();
+        assert!(!workspaces.overtaken(1, looked, ENDED));
+        let (one, other) = (workspaces.start_asked(1), workspaces.start_asked(1));
+        assert!(workspaces.overtaken(1, Instant::now(), ENDED));
+        assert!(workspaces.overtaken(1, Instant::now(), UPDATED));
+        assert!(!workspaces.overtaken(2, looked, ENDED), "another account");
+        for lost in ["no access anymore", "lost access to a shared folder"] {
+            assert!(!workspaces.overtaken(1, looked, lost), "{lost}");
+        }
+        drop(one);
+        assert!(workspaces.overtaken(1, Instant::now(), ENDED), "one left");
+        drop(other);
+        assert!(workspaces.overtaken(1, looked, ENDED));
+        let later = Instant::now() + Duration::from_millis(1);
+        assert!(!workspaces.overtaken(1, later, ENDED), "a newer list");
     }
 
     #[tokio::test]
