@@ -1,13 +1,13 @@
 # RAST Code
 
 **RAST Code** is RAST's own code editor (package and app id `rast-code`): a
-window that looks and works like VS Code, with files, tabs, search, Git and
-terminals. Other RAST apps can add editors, panels and commands to it. The
-package is separate from this repository; this page is about what RAST does for
-it.
+window that looks and works like VS Code, with files, tabs, search, Git,
+terminals, tasks, a debugger and VS Code's extensions. Other RAST apps can add
+editors, panels and commands to it. The package is separate from this
+repository; this page is about what RAST does for it.
 
 It stands beside two other editors: **Notepad** opens one text file quickly,
-and [VS Code](VSCODE.md) is the full program with its extensions.
+and [VS Code](VSCODE.md) is the original program in a window.
 
 ## Who can use it
 
@@ -16,9 +16,16 @@ and [VS Code](VSCODE.md) is the full program with its extensions.
 | Administrators | yes, once it is installed |
 | Everyone else | only when an administrator allows **RAST Code** in a group's (or one account's) application rules in Control Panel, like Terminal. It is denied by default, since its terminals run the account's code |
 
-Reading and saving files works on any server. Terminals, search in files, Git
-and language servers need Docker (App Center → Docker, or `docker_enabled =
-true` with `rast-worker.service` running); the window says what it waits for.
+Reading and saving files works on any server. Terminals, search in files, Git,
+language servers and extensions need Docker (App Center → Docker, or
+`docker_enabled = true` with `rast-worker.service` running); the window says
+what it waits for.
+
+Extensions come from [Open VSX](https://open-vsx.org), the open gallery, or from
+a `.vsix` file. Administrators' containers can reach the gallery; everyone
+else's have no network, so these accounts install from files. Extensions that
+Microsoft allows only in its own products (Pylance, C/C++, Remote, Copilot) stay
+there.
 
 ## How it works
 
