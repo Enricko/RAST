@@ -17,6 +17,9 @@ this file by `scripts/changelog-section.sh`.
   (`/api/rast-code/*`, [docs/RAST-CODE.md](docs/RAST-CODE.md)). It is granted
   like VS Code and Terminal, so accounts other than administrators need a rule
   that allows it.
+- **Apps with keys of their own.** An app marks its window's content with
+  `data-keys="own"`: a key pressed there goes to the app first, and the desktop
+  takes what the app leaves ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#keys)).
 - **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
   templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
   `GET /v1/engine/catalog/{id}`, and
@@ -35,6 +38,9 @@ this file by `scripts/changelog-section.sh`.
 
 ### Fixed
 
+- **A "?" typed into an editor that uses the browser's `EditContext`** (Monaco)
+  stays in the text; it opened the desktop's list of shortcuts.
+- **A menu closed right after it opened** leaves the keyboard where it was.
 - **The storage widget no longer keeps the disk busy.** "My Storage" on the
   desktop asks every minute, in every browser, and RAST read through the
   whole home folder each time to sort its files by type. With development

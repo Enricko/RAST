@@ -8,7 +8,7 @@ import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
 import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, lockFullscreenKeys, onFullscreenChange, toggleFullscreen, unlockFullscreenKeys } from "../core/fullscreen";
-import { bridgeSameOriginIframes, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
+import { bridgeSameOriginIframes, followKeys, isInTerminal, isTextField, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
 import { detectPlatform, startMenuHint, watchOsKeyTap } from "../core/os-key";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { MeResponse, Settings } from "../core/types";
@@ -2130,18 +2130,6 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   document.addEventListener("pointerdown", onPointerDown, true);
   disposers.push(() => document.removeEventListener("pointerdown", onPointerDown, true));
 
-  const isEditable = (target: EventTarget | null): boolean => {
-    const el = target as HTMLElement | null;
-    if (!el) return false;
-    return Boolean(el.closest("input, textarea, select, [contenteditable='true']"));
-  };
-
-  const isInTerminal = (target: EventTarget | null): boolean => {
-    const el = target as HTMLElement | null;
-    if (!el) return false;
-    return Boolean(el.closest(".xterm, .terminal-stage"));
-  };
-
   const isInOverlay = (target: EventTarget | null): boolean => {
     const el = target as HTMLElement | null;
     if (!el) return Boolean(panel);
@@ -2329,7 +2317,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       !event.altKey &&
       !event.shiftKey &&
       (event.code === "KeyK" || event.key.toLowerCase() === "k") &&
-      !isEditable(event.target) &&
+      !isTextField(event.target) &&
       !isInOverlay(event.target) &&
       !isInTerminal(event.target) &&
       !(event.target instanceof Element && event.target.closest(".rdb"))
@@ -2354,7 +2342,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       event,
       platform,
       {
-        editable: isEditable(event.target),
+        editable: isTextField(event.target),
         inOverlay: isInOverlay(event.target),
         switcherOpen: switcher.isOpen(),
         inTerminal: isInTerminal(event.target),
@@ -2368,7 +2356,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       runDesktopAction(action);
       return;
     }
-    if (isEditable(event.target)) return;
+    if (isTextField(event.target)) return;
     if (event.key === "?" || ((event.ctrlKey || event.metaKey) && event.key === "/")) {
       event.preventDefault();
       showShortcuts();
@@ -2387,12 +2375,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }
   };
 
-  window.addEventListener("keydown", onKeyDown, true);
+  disposers.push(followKeys(window, onKeyDown, () => switcher.isOpen() || commandPalette.isOpen() || panel !== null));
   window.addEventListener("keyup", onKeyUp, true);
-  disposers.push(() => {
-    window.removeEventListener("keydown", onKeyDown, true);
-    window.removeEventListener("keyup", onKeyUp, true);
-  });
+  disposers.push(() => window.removeEventListener("keyup", onKeyUp, true));
   disposers.push(bridgeSameOriginIframes(windowsLayer, { onKeyDown, onKeyUp }));
   // Tap ⌘ Cmd (Mac) / the Windows key: open or close the start menu.
   disposers.push(
