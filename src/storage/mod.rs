@@ -58,8 +58,12 @@ pub const MAX_PAGE_SIZE: i64 = 500;
 /// Search is bounded so it can never pin a runtime thread for minutes.
 pub const MAX_SEARCH_RESULTS: usize = 500;
 pub const MAX_SEARCH_DEPTH: usize = 12;
-/// Maximum number of paths accepted by a single copy/move/delete request.
-pub const MAX_BATCH_PATHS: usize = 100;
+/// Maximum number of paths accepted by a single copy/move/delete request: a
+/// whole page of a listing, so "Select all" always works.
+pub const MAX_BATCH_PATHS: usize = MAX_PAGE_SIZE as usize;
+/// Maximum number of paths in one zip download: they are in its address, which
+/// servers and proxies keep short.
+pub const MAX_ARCHIVE_PATHS: usize = 100;
 /// Maximum number of tree entries a single copy/move operation will enumerate.
 pub const MAX_TREE_ENTRIES: usize = 1_000_000;
 /// Maximum sizes accepted by the text preview endpoint.

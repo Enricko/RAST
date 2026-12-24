@@ -74,12 +74,18 @@ pub async fn plan_batch(
     moving: bool,
 ) -> AppResult<BatchPlan> {
     validate_batch(paths)?;
+    let paths = if moving {
+        outermost(paths)?
+    } else {
+        paths.iter().collect()
+    };
     let dest = storage.resolve(pool, user, dest_dir, Access::Write).await?;
     if !dest.physical.is_dir() {
         return Err(AppError::bad_request("destination is not a directory"));
     }
     let mut sources = Vec::with_capacity(paths.len());
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut names: HashSet<String> = HashSet::new();
     let access = if moving { Access::Write } else { Access::Read };
     for raw in paths {
         let resolved = storage.resolve(pool, user, raw, access).await?;
@@ -92,6 +98,13 @@ pub async fn plan_batch(
             return Err(AppError::bad_request("duplicate paths in request"));
         }
         let name = resolved.name().to_string();
+        // Search results can hold namesakes from different folders: the second
+        // would take the first one's place.
+        if !names.insert(name.clone()) {
+            return Err(AppError::conflict(format!(
+                "\"{name}\" is selected more than once, from different folders"
+            )));
+        }
         let (_, target_physical, exists) = storage.child_target(&dest, &name)?;
         if exists {
             return Err(AppError::conflict(format!(
@@ -132,6 +145,7 @@ pub async fn plan_delete(
     paths: &[String],
 ) -> AppResult<Vec<LogicalPath>> {
     validate_batch(paths)?;
+    let paths = outermost(paths)?;
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
     for raw in paths {
@@ -145,6 +159,25 @@ pub async fn plan_delete(
         out.push(resolved.logical);
     }
     Ok(out)
+}
+
+/// The paths that are in no other folder of the list: search results can hold
+/// a folder and what is in it, which moves or goes away with the folder.
+fn outermost(paths: &[String]) -> AppResult<Vec<&String>> {
+    let logical = paths
+        .iter()
+        .map(|path| LogicalPath::parse(path))
+        .collect::<AppResult<Vec<_>>>()?;
+    let chosen: HashSet<&[String]> = logical.iter().map(LogicalPath::segments).collect();
+    Ok(paths
+        .iter()
+        .zip(&logical)
+        .filter(|(_, path)| {
+            let segments = path.segments();
+            !(1..segments.len()).any(|depth| chosen.contains(&segments[..depth]))
+        })
+        .map(|(raw, _)| raw)
+        .collect())
 }
 
 fn validate_batch(paths: &[String]) -> AppResult<()> {
@@ -1030,6 +1063,57 @@ mod tests {
         write(&home.join("dest/a.txt"), 10);
         let job = run_job(&ctx, "file.copy", vec!["/a.txt".into()], "/dest").await;
         assert_eq!(job["status"], "failed", "conflict must fail the job");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn namesakes_from_different_folders_never_overwrite_each_other() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        write(&home.join("a/x.txt"), 10);
+        write(&home.join("b/x.txt"), 20);
+        std::fs::create_dir_all(home.join("dest")).unwrap();
+        for kind in ["file.copy", "file.move"] {
+            let paths = vec!["/a/x.txt".into(), "/b/x.txt".into()];
+            let job = run_job(&ctx, kind, paths, "/dest").await;
+            assert_eq!(job["status"], "failed", "{kind}: {job}");
+            assert!(!home.join("dest/x.txt").exists(), "{kind}");
+            assert!(home.join("a/x.txt").is_file() && home.join("b/x.txt").is_file());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_folder_and_what_is_in_it_move_and_go_together() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        write(&home.join("report/report.txt"), 10);
+        std::fs::create_dir_all(home.join("dest")).unwrap();
+        // As a search for "report" lists them.
+        let paths = || vec!["/report/report.txt".to_string(), "/report".to_string()];
+        let job = run_job(&ctx, "file.move", paths(), "/dest").await;
+        assert_eq!(job["status"], "done", "job failed: {job}");
+        assert!(home.join("dest/report/report.txt").is_file());
+
+        let paths = paths().iter().map(|path| format!("/dest{path}")).collect();
+        let job = run_job(&ctx, "file.delete", paths, "/").await;
+        assert_eq!(job["status"], "done", "job failed: {job}");
+        let (rows, _) = trash::list(&ctx.pool, 1, 1, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].original_path, "/dest/report");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_whole_page_of_files_is_deleted_in_one_go() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        let count = usize::try_from(crate::storage::MAX_PAGE_SIZE).unwrap();
+        let paths: Vec<String> = (0..count).map(|i| format!("/f{i}.txt")).collect();
+        for path in &paths {
+            write(&home.join(&path[1..]), 1);
+        }
+        let planned = plan_delete(&ctx.pool, &ctx.storage, &ctx.user, &paths)
+            .await
+            .unwrap();
+        assert_eq!(planned.len(), count);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
