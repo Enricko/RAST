@@ -159,6 +159,7 @@ pub async fn package_as_rast_app(
                 web_app_tabs: Vec::new(),
             },
             server: None,
+            site: None,
         }),
     };
 

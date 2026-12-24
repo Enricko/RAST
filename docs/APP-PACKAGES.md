@@ -192,6 +192,59 @@ an `app` section; the `runtime` section is optional:
   the app engine (`/v1/engine…`). An administrator still has to allow it. A
   RAST without host API 16 refuses the field, so a package that uses it sets
   `minRastVersion` to the first RAST with 16. See the `hostApi` 16 note below.
+- `site` (the first RAST after 0.15.1): `{folder, addresses}`, web addresses
+  of the app's own; see [below](#web-addresses-of-an-apps-own). A RAST that
+  does not know the field refuses the manifest, so a package that uses it sets
+  `minRastVersion`.
+
+## Web addresses of an app's own
+
+A page in RAST's window runs at RAST's own address, with the person's sign-in
+in reach. An app that shows what it does not trust (RAST Browser's websites)
+needs a page with an address apart from that. `app.site` gives it up to four:
+
+```json
+"site": {
+  "folder": "site",
+  "addresses": [
+    {"name": "web", "title": "Websites"},
+    {"name": "local", "title": "Localhost"}
+  ]
+}
+```
+
+`folder` is a folder of the package, apart from the window's; `name` is 1 to 32
+lowercase letters, digits or dashes, unique in the app, and `title` (40
+characters at most) tells administrators what the address is for.
+
+An administrator chooses a domain name for each, in the app's window. The web
+apps' listener (`apps_bind`) answers there, in RAST's server and in
+`rast-domains.service`, with the folder's files and nothing else: `GET` and
+`HEAD`, `/` is `index.html`, no sign-in, no cookies, no API, nothing of the
+app's server. So the files are public: they hold no secret, and what a page
+needs of RAST its window hands it (a `MessagePort` in a `postMessage`, after
+both checked the other's origin).
+
+- Answers carry `Cache-Control: no-cache` with an `ETag` (a file asked for with
+  its build's number, `?v=…`, is kept for a day), `nosniff`,
+  `Origin-Agent-Cluster: ?1` (a process of its own where the browser can) and
+  `Content-Security-Policy: frame-ancestors 'self' <public_url>`: only RAST's
+  own page shows an address in a frame. A name needs `public_url` for that; a
+  name ending in `.localhost` opens on the computer RAST is opened on, over
+  HTTP at `apps_bind`'s port.
+- A visitor who came over HTTP is sent to HTTPS (service workers need it).
+- RAST refuses names that lead to RAST, to a web app, under another app's
+  address, or that it uses for its own checks.
+- Pages under the same domain can set cookies for each other: `rast.example.com`
+  gets those a page at `browser.example.com` sets for `example.com`. RAST goes by
+  the session that is its own, and an app that shows hostile pages is best
+  given names under another domain.
+
+| Route | |
+| --- | --- |
+| `GET /api/appsites/{appId}` | People who may open the app: `{addresses: [{name, title, host, url}], rast}`; `host` and `url` are `null` until a name is chosen, `rast` is the address RAST has to be open at to show them. Administrators also get `setup: {base, listening}`: the domain web apps get names under, and whether `apps_bind` is on |
+| `PUT /api/appsites/{appId}` | Administrators: `{addresses: {"<name>": "browser.example.com"}}`; `null` gives a name up, and addresses left out stay. Audited as `app.site`, and told to everyone as the live event `app.site` `{app}` |
+| `POST /api/appsites/{appId}/check` | Administrators: follows the names the way visitors do → `{addresses: [{name, host, state, detail}]}`, `state` `live` when it opens here, or the stop it ends at (as for a web app's domain) |
 
 ## The server program
 
@@ -267,6 +320,11 @@ Station's checks, quota and live updates), commands (as root through the
 Terminal helper, or in an account's sandbox), and RAST AI's one-time data
 handover (`src/apphost/migrate.rs`). A version's routes never change meaning;
 new routes come with later versions.
+
+An app that opens this server's ports for people keeps RAST's own out of
+them: `ownPorts` in `/v1/info` lists those RAST listens on (the first RAST
+after 0.15.1), and every answer of RAST's carries the header `x-rast: 1`,
+also through a web server in front of it.
 
 The command and session routes are for RAST AI only (app `agent` of package
 `ai-agent`, set in `PRIVILEGED_HOST_APPS` in `src/apphost/host_api.rs`):

@@ -511,6 +511,15 @@ pub async fn create_project(
             "a project with slug '{slug}' already exists"
         )));
     }
+    // Its name under the base domain may be an app package's address.
+    if let Some(base) = domains::base_domain(&state.db).await {
+        let name = format!("{slug}.{base}");
+        if let Some(app) = crate::apphost::site::owner(&state.db, &name).await? {
+            return Err(AppError::conflict(format!(
+                "{name} belongs to {app}; choose another slug"
+            )));
+        }
+    }
     // From a repository, or from a folder.
     let (folder, git_url, git_branch) = match input.git_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => {

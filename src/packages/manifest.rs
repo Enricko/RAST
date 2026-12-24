@@ -98,6 +98,7 @@ pub const HOST_API_SEGMENTS: &[&str] = &[
     "notifications",
     "appfiles",
     "appweb",
+    "appsites",
     "dbstudio",
     "circuit-studio",
     "rast-code",
@@ -377,6 +378,35 @@ pub struct AppSpec {
     pub window: AppWindow,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<AppServer>,
+    /// Web addresses of the app's own (see [`AppSite`]). A RAST without them
+    /// refuses the field, so a package that declares it sets
+    /// `minRastVersion` to the first RAST that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<AppSite>,
+}
+
+/// Web addresses of an app's own: at the names an administrator chooses for
+/// them, RAST serves the files of one folder of the package and nothing else
+/// ([`crate::apphost::site`]). What runs there has an origin apart from
+/// RAST's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppSite {
+    /// The folder of the package whose files are served (relative path);
+    /// `/` answers with its `index.html`. The files are public.
+    pub folder: String,
+    /// The addresses, 1 to 4, each at a name of its own.
+    pub addresses: Vec<AppAddress>,
+}
+
+/// One address of an [`AppSite`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppAddress {
+    /// 1-32 lowercase letters, digits or dashes, unique in the app.
+    pub name: String,
+    /// What the address is for, shown to administrators (1-40 characters).
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1208,6 +1238,64 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
             validate_sessions(sessions)?;
         }
     }
+    if let Some(site) = &app.site {
+        validate_site(app, site)?;
+    }
+    Ok(())
+}
+
+/// The most web addresses an app declares.
+pub const MAX_APP_ADDRESSES: usize = 4;
+
+/// `app.site`: a folder inside the package, and 1 to 4 addresses with unique
+/// names. The window's own folder stays behind the sign-in, so it cannot be
+/// (or hold, or lie in) the public one.
+fn validate_site(app: &AppSpec, site: &AppSite) -> Result<(), String> {
+    if !is_safe_relative_path(&site.folder) {
+        return Err(format!(
+            "app.site.folder {:?} must be a relative path",
+            site.folder
+        ));
+    }
+    let folder = Path::new(&site.folder);
+    let window = Path::new(&app.window.entry)
+        .parent()
+        .unwrap_or(Path::new(""));
+    if window.starts_with(folder) || folder.starts_with(window) {
+        return Err(format!(
+            "app.site.folder {:?} must be apart from the window's folder: its files are public",
+            site.folder
+        ));
+    }
+    if site.addresses.is_empty() || site.addresses.len() > MAX_APP_ADDRESSES {
+        return Err(format!(
+            "app.site.addresses lists 1 to {MAX_APP_ADDRESSES} addresses"
+        ));
+    }
+    for (index, address) in site.addresses.iter().enumerate() {
+        if !is_id(&address.name, 32) {
+            return Err(format!(
+                "app.site.addresses name {:?} must be 1-32 lowercase letters, digits or dashes",
+                address.name
+            ));
+        }
+        if site.addresses[..index]
+            .iter()
+            .any(|other| other.name == address.name)
+        {
+            return Err(format!(
+                "app.site.addresses names must be unique ({:?} is listed twice)",
+                address.name
+            ));
+        }
+        let title = address.title.trim();
+        if title.is_empty() || title.chars().count() > 40 || title.chars().any(char::is_control) {
+            return Err(format!(
+                "app.site.addresses {:?} needs a title of 1-40 characters",
+                address.name
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1973,7 +2061,81 @@ pub(crate) mod tests {
             serde_json::to_value(&spec.window).unwrap()["webAppTabs"][1]["title"],
             "Uptime"
         );
+        // Web addresses of the app's own.
+        let mut with_site = sample_app();
+        with_site["app"]["site"] = serde_json::json!({
+            "folder": "site",
+            "addresses": [
+                {"name": "web", "title": "Websites"},
+                {"name": "local", "title": "Localhost"}
+            ]
+        });
+        let spec = parse_value(&with_site).unwrap().app.unwrap();
+        let site = spec.site.clone().unwrap();
+        assert_eq!(site.folder, "site");
+        assert_eq!(site.addresses[1].title, "Localhost");
+        assert_eq!(
+            serde_json::to_value(&spec).unwrap()["site"],
+            with_site["app"]["site"]
+        );
+        let without = parse_value(&sample_app()).unwrap().app.unwrap();
+        assert!(without.site.is_none());
+        assert!(serde_json::to_value(&without)
+            .unwrap()
+            .get("site")
+            .is_none());
         let cases: Vec<(&str, Mutation)> = vec![
+            (
+                "site folder",
+                Box::new(
+                    |v| v["app"]["site"] = serde_json::json!({"folder": "../site", "addresses": [{"name": "web", "title": "W"}]}),
+                ),
+            ),
+            (
+                "site is the window's folder",
+                Box::new(
+                    |v| v["app"]["site"] = serde_json::json!({"folder": "ui", "addresses": [{"name": "web", "title": "W"}]}),
+                ),
+            ),
+            (
+                "site lies in the window's folder",
+                Box::new(
+                    |v| v["app"]["site"] = serde_json::json!({"folder": "ui/site", "addresses": [{"name": "web", "title": "W"}]}),
+                ),
+            ),
+            (
+                "site without addresses",
+                Box::new(|v| {
+                    v["app"]["site"] = serde_json::json!({"folder": "site", "addresses": []})
+                }),
+            ),
+            (
+                "too many site addresses",
+                Box::new(|v| {
+                    let all: Vec<serde_json::Value> = (0..5)
+                        .map(|n| serde_json::json!({"name": format!("a{n}"), "title": "A"}))
+                        .collect();
+                    v["app"]["site"] = serde_json::json!({"folder": "site", "addresses": all})
+                }),
+            ),
+            (
+                "site address name",
+                Box::new(
+                    |v| v["app"]["site"] = serde_json::json!({"folder": "site", "addresses": [{"name": "Web", "title": "W"}]}),
+                ),
+            ),
+            (
+                "site address twice",
+                Box::new(
+                    |v| v["app"]["site"] = serde_json::json!({"folder": "site", "addresses": [{"name": "web", "title": "W"}, {"name": "web", "title": "X"}]}),
+                ),
+            ),
+            (
+                "site address title",
+                Box::new(
+                    |v| v["app"]["site"] = serde_json::json!({"folder": "site", "addresses": [{"name": "web", "title": " "}]}),
+                ),
+            ),
             (
                 "a widget with a bad name",
                 Box::new(|v| {

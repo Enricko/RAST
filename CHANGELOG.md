@@ -25,6 +25,21 @@ this file by `scripts/changelog-section.sh`.
 - **Apps with keys of their own.** An app marks its window's content with
   `data-keys="own"`: a key pressed there goes to the app first, and the desktop
   takes what the app leaves ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#keys)).
+- **Web addresses of an app's own.** An app package can name one of its
+  folders and up to four addresses for it (`app.site`,
+  [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md)). An administrator chooses the
+  domain names in the app's window, and there RAST serves that folder's files
+  and nothing else: no sign-in, no cookies, no API. A page there is apart from
+  RAST's own, so an app can show what it does not trust. Only RAST's own page
+  may show such an address in a frame. RAST Browser is the first to use it,
+  for websites and for this server's localhost.
+- **A neighbour's cookie signs nobody out.** A page at another name under
+  RAST's domain (a web app, RAST Browser) can set a session cookie for the
+  whole domain, which browsers may send before RAST's own: of several, the one
+  that signs in counts now.
+- **RAST says that an answer is its own** (`x-rast: 1`), and tells app
+  packages which ports it listens on (`ownPorts` in `/v1/info`), so that an
+  app that opens this server's localhost keeps RAST out of it.
 - **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
   templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
   `GET /v1/engine/catalog/{id}`, and

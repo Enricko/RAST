@@ -54,6 +54,7 @@ use super::{
     SandboxProject,
 };
 use crate::{
+    apphost::site,
     config::Config,
     db::{get_setting, now_ms, set_setting},
     error::{AppError, AppResult},
@@ -922,6 +923,9 @@ pub async fn add(state: &AppState, project: &SandboxProject, raw: &str) -> AppRe
         return Err(AppError::conflict(
             "RAST itself is at this address; choose another one for the app",
         ));
+    }
+    if let Some(name) = site::owner(&state.db, &domain).await? {
+        return Err(AppError::conflict(format!("{domain} belongs to {name}")));
     }
     if let Some(there) = find(&state.db, &domain).await? {
         let owner = get_project(&state.db, &there.project_id).await?;
@@ -1953,6 +1957,53 @@ fn came_by(headers: &HeaderMap, peer: Option<IpAddr>, config: &Config) -> Option
     }
 }
 
+/// Refuse a name for an app package's address ([`crate::apphost::site`])
+/// that leads elsewhere already: to RAST, or to a web app.
+pub(crate) async fn refuse_taken(state: &AppState, name: &str) -> AppResult<()> {
+    if rast_host(&state.config).as_deref() == Some(name) {
+        return Err(AppError::conflict(
+            "RAST itself is at this address; choose another one",
+        ));
+    }
+    let project = match find(&state.db, name).await? {
+        Some(domain) => get_project(&state.db, &domain.project_id).await?,
+        None => under_base(&state.db, name)
+            .await?
+            .map(|(project, _)| project),
+    };
+    if let Some(project) = project {
+        return Err(AppError::conflict(format!(
+            "{name} belongs to {}",
+            project.name
+        )));
+    }
+    if is_check_name(&state.db, name).await {
+        return Err(AppError::conflict(format!(
+            "RAST uses {name} for its own checks"
+        )));
+    }
+    Ok(())
+}
+
+/// Follow a name the way visitors do: its state (`live` when it opens here)
+/// and where the way stops, in a sentence.
+pub(crate) async fn where_it_leads(state: &AppState, name: &str) -> (String, String) {
+    let nothing_yet = Domain {
+        domain: name.to_string(),
+        project_id: String::new(),
+        state: "waiting".into(),
+        detail: String::new(),
+        dns: Dns::default(),
+        record: None,
+        records: Vec::new(),
+        created_at: 0,
+        changed_at: 0,
+        checked_at: None,
+    };
+    let found = look(state, name, name, &nothing_yet).await;
+    (found.state, found.detail)
+}
+
 async fn serve_domain(State(state): State<Front>, request: Request) -> Response {
     let unknown = || {
         serve::notice(
@@ -1973,7 +2024,10 @@ async fn serve_domain(State(state): State<Front>, request: Request) -> Response 
             .unwrap_or_default()
             .to_ascii_lowercase();
         let known = async {
-            if find(&state.db, &name).await?.is_some() || is_check_name(&state.db, &name).await {
+            if find(&state.db, &name).await?.is_some()
+                || is_check_name(&state.db, &name).await
+                || site::find(&state.db, &name).await?.is_some()
+            {
                 return Ok(true);
             }
             match under_base(&state.db, &name).await? {
@@ -1992,7 +2046,21 @@ async fn serve_domain(State(state): State<Front>, request: Request) -> Response 
     };
     let domain = match find(&state.db, &host).await {
         Ok(Some(domain)) => domain,
-        Ok(None) => return serve_base_name(&state, &host, request).await,
+        Ok(None) => {
+            return match site::find(&state.db, &host).await {
+                Ok(Some(_)) if request.uri().path() == PROBE_PATH => probe_answer(&state),
+                Ok(Some(found)) => {
+                    let peer = request
+                        .extensions()
+                        .get::<ConnectInfo<SocketAddr>>()
+                        .map(|info| info.0.ip());
+                    let proto = came_by(request.headers(), peer, &state.config);
+                    site::serve(&state.config, &found, &host, proto, request).await
+                }
+                Ok(None) => serve_base_name(&state, &host, request).await,
+                Err(e) => e.into_response(),
+            }
+        }
         Err(e) => return e.into_response(),
     };
     if request.uri().path() == PROBE_PATH {

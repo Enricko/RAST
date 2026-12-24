@@ -6,7 +6,12 @@
 
 use axum::{http::StatusCode, middleware, response::IntoResponse, routing::get, Router};
 
-use crate::{auth::middleware::require_auth, error::AppError, server, state::AppState};
+use crate::{
+    auth::middleware::{one_session, require_auth},
+    error::AppError,
+    server,
+    state::AppState,
+};
 
 pub mod alerts;
 pub mod android;
@@ -142,6 +147,15 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             "/api/appfiles/{app_id}/{version}/{revision}/{*path}",
             get(crate::apphost::proxy::files),
         )
+        // Their web addresses of their own.
+        .route(
+            "/api/appsites/{app_id}",
+            get(crate::apphost::site::get).put(crate::apphost::site::put),
+        )
+        .route(
+            "/api/appsites/{app_id}/check",
+            axum::routing::post(crate::apphost::site::check),
+        )
         .route(
             "/api/{segment}",
             axum::routing::any(crate::apphost::proxy::forward),
@@ -165,7 +179,18 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             state.clone(),
             crate::security::autoblock::guard,
         ))
+        .layer(middleware::from_fn_with_state(state.clone(), one_session))
+        .layer(middleware::map_response(says_rast))
         .with_state(state)
+}
+
+/// Every answer says that RAST gives it, also through a web server in front
+/// of it: RAST Browser keeps the ports that lead to RAST closed by it.
+async fn says_rast(mut response: axum::response::Response) -> axum::response::Response {
+    response
+        .headers_mut()
+        .insert("x-rast", axum::http::HeaderValue::from_static("1"));
+    response
 }
 
 fn public_routes() -> Router<AppState> {
