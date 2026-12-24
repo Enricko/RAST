@@ -549,8 +549,8 @@ impl<'a> Worker<'a> {
         let deadline = match op {
             Op::Compile => Duration::from_secs(160), // 150s worker budget plus transport
             Op::Start | Op::Prepare => Duration::from_secs(180),
-            Op::Stop | Op::Save => Duration::from_secs(45),
-            _ => HANDSHAKE,
+            // A question waits for what the worker is doing. A busy disk makes each container take seconds.
+            _ => Duration::from_secs(45),
         };
         timeout(deadline, async {
             let io = UnixStream::connect(self.socket.with_file_name("circuit.sock"))
