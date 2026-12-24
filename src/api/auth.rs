@@ -556,7 +556,9 @@ pub async fn change_password(
             AuditLog::new("auth.password_change").actor(&user).denied(),
         )
         .await;
-        return Err(AppError::Unauthorized("current password is incorrect"));
+        // 403 rather than 401: the session itself is valid, and the desktop
+        // signs out on any 401.
+        return Err(AppError::Forbidden("current password is incorrect"));
     }
     if body.new_password == body.current_password {
         return Err(AppError::bad_request(
@@ -1065,7 +1067,7 @@ pub async fn two_factor_regenerate_codes(
         ));
     }
     if !current_password(&state, &user, &body.password).await? {
-        return Err(AppError::Unauthorized("current password is incorrect"));
+        return Err(AppError::Forbidden("current password is incorrect"));
     }
     // 403 rather than 401: the session itself is valid, and the desktop
     // signs out on any 401. Every try has already counted against the
@@ -1120,15 +1122,13 @@ pub async fn two_factor_disable(
         ));
     }
     if !current_password(&state, &user, &body.password).await? {
-        return Err(AppError::Unauthorized("current password is incorrect"));
+        return Err(AppError::Forbidden("current password is incorrect"));
     }
     if totp::verify_user_second_factor(&state.db, &state.secrets, user.id, body.code.trim())
         .await?
         .is_none()
     {
-        return Err(AppError::Unauthorized(
-            "invalid 6-digit code or recovery code",
-        ));
+        return Err(AppError::Forbidden("invalid 6-digit code or recovery code"));
     }
     totp::disable(&state.db, user.id).await?;
     account_noted(&state, user.id, "2fa_disabled", true);
@@ -1842,10 +1842,10 @@ mod tests {
             assert_eq!(remaining().await, totp::RECOVERY_CODE_COUNT, "{body}");
         }
         // A wrong password with a good code: refused, and the code is
-        // still unused.
+        // still unused. 403 too: the session goes on.
         let (st, _, _) =
             regenerate(serde_json::json!({"password": "nope", "code": first[0]})).await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(remaining().await, totp::RECOVERY_CODE_COUNT);
 
         // With a 6-digit code: new codes.

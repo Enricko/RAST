@@ -8298,7 +8298,8 @@ async fn password_change_guesses_are_limited() {
                 alice.headers_with_csrf(),
             )
             .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{n}: {body}");
+        // Not a 401: that is an ended session, and the desktop signs out on it.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{n}: {body}");
     }
     // Even the right password waits now.
     let (status, _, body) = server
