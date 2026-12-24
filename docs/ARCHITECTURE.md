@@ -193,7 +193,9 @@ the same revision check as projects.
 The app's circuit editor simulates without PICSimLab. `POST …/studio/run`
 (`src/circuit/studio.rs`) takes the project's files, its diagram and a board,
 builds first and changes nothing when the build finds mistakes, which it
-returns by file and line. The worker (`src/worker/circuit/studio.rs`) keeps one
+returns by file and line. A mistake can name the header a project lacks, so the
+window can offer it: a library's, or `tft_setup.h`, the settings of the screen
+TFT_eSPI is built with. The worker (`src/worker/circuit/studio.rs`) keeps one
 container for each account that has the editor open: the package's `lab/engine`
 in an image pinned in Core and loaded from the package. It has no network, a
 read-only root and one read-only folder of its own, where the worker puts the
