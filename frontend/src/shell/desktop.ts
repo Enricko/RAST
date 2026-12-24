@@ -2024,6 +2024,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       restore: "Restore",
       "app.deploy": "App deployment",
       "docker.pull": "Image download",
+      "file.copy": "File copy",
+      "file.move": "File move",
+      "file.delete": "File delete",
       "file.extract": "Unzip",
     };
     return labels[kind] ?? (kind ? kind.charAt(0).toUpperCase() + kind.slice(1) : "Background job");

@@ -84,6 +84,17 @@ export function apiErrorMessage(error: unknown): string {
   return String(error);
 }
 
+/** The error of a failed `fetch` answer, for requests made without ApiClient. */
+export async function responseError(response: Response): Promise<ApiError> {
+  const body = (await response.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
+  return new ApiError(
+    response.status,
+    body?.error?.code ?? "http_error",
+    body?.error?.message ?? `Request failed (${response.status})`,
+    parseRetryAfter(response.headers.get("retry-after")),
+  );
+}
+
 /** True when an optional endpoint is missing or temporarily unavailable. */
 export function isFeatureUnavailable(error: unknown): boolean {
   return (

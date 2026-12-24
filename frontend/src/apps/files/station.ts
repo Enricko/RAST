@@ -9,7 +9,7 @@
 // All user data is rendered with textContent through h() — never innerHTML.
 
 import type { AppContext, AppDefinition } from "../../core/app";
-import { ApiError } from "../../core/api";
+import { ApiError, apiErrorMessage, responseError } from "../../core/api";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, quotedPath, type LiveIndicator } from "../../components/live";
@@ -86,6 +86,7 @@ import {
   sortExplorer,
   totalFileBytes,
   typeLabel,
+  pageBefore,
   uniqueName,
   writePins,
   writePref,
@@ -284,6 +285,8 @@ export class FileStation {
   private trashRequest: AbortController | null = null;
   private detailRequest: AbortController | null = null;
   private detailKey = "";
+  /** This window's running jobs, oldest first; the newest shows in the status bar. */
+  private readonly jobs = new Map<string, JobUpdate>();
   private activeJobId: string | null = null;
   private jobUpdate: JobUpdate | null = null;
   private searchTimer = 0;
@@ -1370,6 +1373,10 @@ export class FileStation {
         this.perPage = typeof listing?.perPage === "number" ? listing.perPage : this.perPage;
         this.total = typeof listing?.total === "number" ? listing.total : items.length;
       }
+      if (items.length === 0 && this.page > 1 && !this.pick) {
+        this.page = pageBefore(this.page, this.perPage, this.total);
+        return this.loadListing(options);
+      }
       const pick = this.pick;
       if (pick) {
         items = items.filter((entry) => pick.shows(entry));
@@ -1605,9 +1612,17 @@ export class FileStation {
         return;
       }
       if (!probe.ok) {
-        const reason = (await probe.json().catch(() => null)) as { message?: string } | null;
-        this.ctx.toast.error(`Could not make the zip: ${reason?.message ?? `error ${probe.status}`}`);
-        return;
+        // The answer to a HEAD request has no body: ask again for the reason.
+        const request = this.lc.trackController(new AbortController());
+        const answer = await fetch(url, { credentials: "same-origin", signal: request.signal });
+        if (!answer.ok) {
+          this.lc.releaseController(request);
+          this.ctx.toast.error(`Could not make the zip: ${apiErrorMessage(await responseError(answer))}`);
+          return;
+        }
+        // It works by now: the browser downloads it itself, below.
+        request.abort();
+        this.lc.releaseController(request);
       }
     } catch {
       // Network hiccup: still try the download itself.
@@ -1659,6 +1674,10 @@ export class FileStation {
       this.trashItems = Array.isArray(page?.items) ? page.items : [];
       this.trashTotal = typeof page?.total === "number" ? page.total : this.trashItems.length;
       this.trashPage = typeof page?.page === "number" ? page.page : this.trashPage;
+      if (this.trashItems.length === 0 && this.trashPage > 1) {
+        this.trashPage = pageBefore(this.trashPage, this.perPage, this.trashTotal);
+        return this.loadTrash();
+      }
       const valid = new Set(this.trashItems.map((item) => item.id));
       this.trashSelection = new Set([...this.trashSelection].filter((id) => valid.has(id)));
       this.pager.set(this.trashPage, this.perPage, this.trashTotal);
@@ -2185,9 +2204,13 @@ export class FileStation {
     this.pager.el.classList.toggle("hidden", this.total <= this.perPage && this.page <= 1);
   }
 
-  private setJob(update: JobUpdate | null, jobId: string | null): void {
-    this.jobUpdate = update;
-    this.activeJobId = jobId;
+  /** Show how a job is doing; null when it ended. With several, the newest shows. */
+  private setJob(update: JobUpdate | null, jobId: string): void {
+    if (update) this.jobs.set(jobId, update);
+    else this.jobs.delete(jobId);
+    const newest = [...this.jobs].at(-1);
+    this.activeJobId = newest?.[0] ?? null;
+    this.jobUpdate = newest?.[1] ?? null;
     this.renderStatusLine();
   }
 
@@ -3880,6 +3903,8 @@ export class FileStation {
       } catch (error) {
         if (error instanceof ApiError && error.status === 409) {
           taken.add(name);
+          // Namesakes can be on a page that is not shown.
+          if (attempt === 0) for (const other of await this.namesLike("New folder", folder)) taken.add(other);
           continue;
         }
         this.ctx.toast.error(`Could not create folder: ${friendlyFileError(error)}`);
@@ -3887,6 +3912,15 @@ export class FileStation {
       }
     }
     this.ctx.toast.error("Could not find a free name for the new folder.");
+  }
+
+  private async namesLike(text: string, folder: string): Promise<string[]> {
+    try {
+      const query = { path: folder, q: text, perPage: 500 };
+      return listingItems(await this.ctx.api.get<FileListing>("/api/files", query)).map((entry) => entry.name);
+    } catch {
+      return [];
+    }
   }
 
   /** A New folder dialog reopened from an earlier session. */
@@ -4137,11 +4171,18 @@ export class FileStation {
   private async runJob(label: string, jobId: string): Promise<JobOutcome> {
     this.setJob({ progress: 0, total: 0, message: label }, jobId);
     const outcome = await watchJob(this.ctx, this.lc, jobId, (update) => this.setJob(update, jobId));
-    this.setJob(null, null);
+    this.setJob(null, jobId);
     if (this.disposed) return "cancelled";
     let status: JobOutcome;
     if (outcome.status === "done") {
-      this.ctx.toast.success(`${label} finished`);
+      const skipped = Number((outcome.result as { skipped?: unknown } | null | undefined)?.skipped) || 0;
+      if (skipped > 0) {
+        this.ctx.toast.warning(
+          `${label} finished without ${skipped === 1 ? "1 item" : `${skipped} items`}: links and special files are left out`,
+        );
+      } else {
+        this.ctx.toast.success(`${label} finished`);
+      }
       status = "done";
     } else if (outcome.status === "failed") {
       this.ctx.toast.error(`${label} failed: ${outcome.error ?? "unknown error"}`);
