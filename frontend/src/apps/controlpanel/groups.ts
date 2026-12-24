@@ -64,6 +64,8 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
   let total = 0;
   let loadToken = 0;
   let unavailable = false;
+  /** Whether the list shows groups, not a failure or nothing yet. */
+  let loaded = false;
   let openEditor: GroupEditorHandle | null = null;
 
   const intro = hint(
@@ -244,9 +246,11 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     }
   }
 
-  async function load(): Promise<void> {
+  /** `quiet`: a live refresh keeps the list shown until there is a new one. */
+  async function load(quiet = false): Promise<void> {
     const token = ++loadToken;
-    if (!unavailable) {
+    quiet &&= loaded;
+    if (!unavailable && !quiet) {
       bodyHost.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading groups…")));
     }
     try {
@@ -263,16 +267,18 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
       const pages = Math.max(1, Math.ceil(total / PER_PAGE));
       if (page > pages && total > 0) {
         page = pages;
-        void load();
+        void load(quiet);
         return;
       }
+      loaded = true;
       countLabel.textContent = total === 0 ? "No groups" : `${total} group${total === 1 ? "" : "s"}`;
       pagerControl.update({ page: response.page ?? page, totalPages: pages, totalItems: total });
       // One page needs no way to the next.
       footer.hidden = pages <= 1;
       renderGroups(items);
     } catch (error) {
-      if (token !== loadToken) return;
+      if (quiet || token !== loadToken) return;
+      loaded = false;
       renderUnavailable(error);
       countLabel.textContent = "";
       pagerControl.update({ page: 1, totalPages: 1, totalItems: 0, label: "—" });
@@ -439,7 +445,19 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     ctx.toast.warning(`Delete preview unavailable: ${apiErrorMessage(error)}`);
   }
 
+  let openingEditor = false;
   async function openGroupEditor(groupId: number | null): Promise<void> {
+    // A double-click is two clicks: one editor is enough.
+    if (openEditor || openingEditor) return;
+    openingEditor = true;
+    try {
+      await showGroupEditor(groupId);
+    } finally {
+      openingEditor = false;
+    }
+  }
+
+  async function showGroupEditor(groupId: number | null): Promise<void> {
     let detail: GroupDetail | null = null;
     let shares: Share[] = [];
     let apps: AppPolicy[] = [];
@@ -632,7 +650,8 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     const initialSignature = currentSignature();
 
     function refreshDirty(): void {
-      if (saving) return;
+      // Once saved, the editor only waits to close.
+      if (saving || workflow.state === "saved") return;
       const dirty = currentSignature() !== initialSignature;
       const nameError = validateRequiredText(nameInput.value, "Group name", 64);
       if (dirty && nameError) {
@@ -739,7 +758,7 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
     function closeAfterSave(): void {
       window.setTimeout(() => {
         close();
-        void load();
+        void load(true);
       }, 600);
     }
 
@@ -794,11 +813,12 @@ export async function renderGroupsView(tab: TabRenderContext): Promise<() => voi
   // ------------------------------------------------------------- realtime
   const realtime = getRealtime(ctx.events);
   const refreshGroups = debounceTask(() => {
-    void load();
+    void load(true);
   }, 350);
-  const unsubscribeGroup = realtime.on<{ reason?: string; groupId?: number }>("group.changed", () => {
+  const unsubscribeGroup = realtime.on<{ reason?: string; groupId?: number }>("group.changed", (data) => {
     if (openEditor?.busy()) return;
-    if (openEditor) {
+    const other = typeof data?.groupId === "number" && data.groupId !== openEditor?.groupId;
+    if (openEditor && !other) {
       if (openEditor.isDirty()) openEditor.notifyExternalChange();
       else {
         // Clean editor: refresh it (and the list) from the server.

@@ -367,6 +367,8 @@ export async function renderMailTab(tab: TabRenderContext): Promise<(() => void)
       return true;
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
+      // Put a switch that did not take back to what the server has.
+      render();
       return false;
     }
   }
