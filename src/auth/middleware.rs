@@ -62,6 +62,32 @@ fn from_this_server(ip: std::net::IpAddr, config: &crate::config::Config) -> boo
     loopback || ip == config.bind.ip()
 }
 
+/// Of several session cookies the one that signs in counts. A page at a
+/// neighbouring address (a web app's, RAST Browser's) can set one that
+/// browsers send here beside RAST's own, or before it: nobody is signed out
+/// by that.
+pub async fn one_session(
+    State(state): State<AppState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let tokens = auth::cookie_values(req.headers(), session::SESSION_COOKIE);
+    if tokens.len() > 1 {
+        // Two for each part of the path are possible.
+        for token in tokens.iter().take(32) {
+            let hours = state.config.session_ttl_hours;
+            if matches!(
+                session::validate(&state.db, token, hours).await,
+                Ok(Some(_))
+            ) {
+                auth::keep_cookie(req.headers_mut(), session::SESSION_COOKIE, token);
+                break;
+            }
+        }
+    }
+    next.run(req).await
+}
+
 /// Authentication + CSRF layer applied to all protected routes.
 pub async fn require_auth(
     State(state): State<AppState>,

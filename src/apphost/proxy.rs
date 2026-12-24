@@ -368,7 +368,7 @@ fn web_page_path(key: &str, entry: &str) -> String {
 }
 
 /// The media type RAST serves an app's file as.
-fn media_type(file: &std::path::Path) -> &'static str {
+pub(super) fn media_type(file: &std::path::Path) -> &'static str {
     let ext = file
         .extension()
         .and_then(|e| e.to_str())

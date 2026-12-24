@@ -11,7 +11,7 @@
 //!
 //! | Method | Path | Answer |
 //! | --- | --- | --- |
-//! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, localUrl, dockerEnabled, homesRoot, privatePaths}` (`privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs; `localUrl` *2*: RAST's own address on this server, such as `http://127.0.0.1:8720`; `serverId` *14*: the server's own ID, which stays the same for good, such as `7KQ2M-X9D4R-0BWTF-6HN3C`: see [`crate::server_id`]) |
+//! | GET | `/v1/info` | `{hostApi, rastVersion, appId, version, dataDir, publicUrl, localUrl, dockerEnabled, homesRoot, privatePaths, ownPorts}` (`ownPorts`: the ports RAST listens on, for an app that opens the server's ports to leave out; `privatePaths`: RAST's data, storage and settings folders, for an app to keep out of what it shows or runs; `localUrl` *2*: RAST's own address on this server, such as `http://127.0.0.1:8720`; `serverId` *14*: the server's own ID, which stays the same for good, such as `7KQ2M-X9D4R-0BWTF-6HN3C`: see [`crate::server_id`]) |
 //! | GET | `/v1/users` | `{users:[{id, username, displayName, role, active, quotaBytes, groups:[id]}]}` |
 //! | GET | `/v1/users/{id}` | `{user}` (404 when gone) |
 //! | GET | `/v1/groups` | `{groups:[{id, name, workspace}]}` (`workspace` *7*: the group's shared workspace folder, like `/shared/DEVELOPER`, or null: see `docs/APP-PACKAGES.md`) |
@@ -289,6 +289,7 @@ async fn info(State(state): State<AppState>, Extension(app): Extension<Arc<App>>
         "dataDir": app.data_dir(),
         "publicUrl": config.public_url,
         "localUrl": local_url(config.bind),
+        "ownPorts": own_ports(config),
         "dockerEnabled": config.docker_enabled,
         "homesRoot": state.storage.homes_root,
         "privatePaths": private_paths(config),
@@ -304,6 +305,14 @@ pub fn local_url(bind: std::net::SocketAddr) -> String {
         ip => ip,
     };
     format!("http://{}", std::net::SocketAddr::new(ip, bind.port()))
+}
+
+/// The ports RAST itself listens on (its own, and the web apps' names): an
+/// app that opens the server's ports for people leaves them out.
+pub fn own_ports(config: &crate::config::Config) -> Vec<u16> {
+    let mut ports = vec![config.bind.port()];
+    ports.extend(config.apps_bind.map(|bind| bind.port()));
+    ports
 }
 
 /// Places on the server an app must keep out of what it shows or runs:

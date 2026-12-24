@@ -33,6 +33,7 @@ pub mod host_sessions;
 pub mod host_webapps;
 pub mod migrate;
 pub mod proxy;
+pub mod site;
 pub mod ws;
 
 use std::{
