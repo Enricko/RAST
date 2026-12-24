@@ -56,7 +56,7 @@ All list endpoints accept `page` and `perPage` (bounded server-side).
 | --- | --- | --- |
 | GET | `/api/auth/me` | `{user, csrfToken, sessionExpiresAt, features:{docker,apps,backup,monitor,activityLogs,fileStation}, serverTime}` |
 | POST | `/api/auth/logout` | clears cookie |
-| POST | `/api/auth/password` | `{currentPassword, newPassword}`; revokes other sessions |
+| POST | `/api/auth/password` | `{currentPassword, newPassword}`; revokes other sessions; 403 when the current password is wrong |
 | GET | `/api/auth/sessions` | own sessions `{id, ip, userAgent, createdAt, lastSeenAt, expiresAt, current}` |
 | DELETE | `/api/auth/sessions/{id}` | revoke one session |
 | DELETE | `/api/auth/sessions` | revoke all other sessions |
@@ -110,7 +110,7 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/files?path=/&page=1&perPage=100&sort=name&order=asc&q=` | listing: `{path, breadcrumbs:[{name,path}], items:[entry], page, perPage, total, quota:{quotaBytes,usedBytes,freeBytes}}` |
+| GET | `/api/files?path=/&page=1&perPage=100&sort=name&order=asc&q=` | listing: `{path, breadcrumbs:[{name,path}], items:[entry], page, perPage, total, quota:{quotaBytes,usedBytes,freeBytes}}`; folders come first in every order, and names sort with their numbers by value (`file 2` before `file 10`) |
 | GET | `/api/files/roots` | `[{name:"Home", path:"/", kind:"home"}, {name:"team", path:"/shared/team", kind:"share", perms:"read|write|admin"}, {name:"Server", path:"/server", kind:"server", perms:"root"}]` (Server: administrators and accounts allowed `server-files`, once the root helper serves files) |
 | GET | `/api/files/stat?path=` | single entry |
 | POST | `/api/files/mkdir` | `{path}` (parent + name) |
@@ -125,13 +125,13 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | GET | `/api/files/preview?path=` | inline preview for images/PDF/text; sandboxed CSP |
 | GET | `/api/files/text?path=&maxBytes=262144` | `{content, truncated, encoding}` |
 | POST | `/api/files/rename` | `{path, newName}` |
-| POST | `/api/files/copy` | `{paths:[], destDir}` → `{jobId}` |
-| POST | `/api/files/move` | `{paths:[], destDir}` → `{jobId}` |
-| POST | `/api/files/delete` | `{paths:[]}` → moves to recycle bin, `{jobId}` |
+| POST | `/api/files/copy` | `{paths:[], destDir}` → `{jobId}`; up to 500 paths; two items of the same name from different folders: 409 |
+| POST | `/api/files/move` | `{paths:[], destDir}` → `{jobId}`; as for copy; an item inside another one of the list moves with it |
+| POST | `/api/files/delete` | `{paths:[]}` → moves to recycle bin, `{jobId}`; up to 500 paths |
 | GET | `/api/files/search?q=&path=&type=&page=` | recursive search (bounded) |
 | GET | `/api/files/usage` | `{quotaBytes, usedBytes, trashBytes, byType:{...}}` |
 | GET | `/api/files/trash?page=` | `{items:[{id, originalPath, sizeBytes, kind, deletedAt}], total}` |
-| POST | `/api/files/trash/restore` | `{ids:[]}` |
+| POST | `/api/files/trash/restore` | `{ids:[]}`; up to 500; 409, and nothing restored, when two of them are versions of the same path or the path is taken |
 | POST | `/api/files/trash/delete` | `{ids:[]}` permanent delete (irreversible) |
 | DELETE | `/api/files/trash` | empty the bin |
 
