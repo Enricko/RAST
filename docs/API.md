@@ -165,11 +165,13 @@ fonts installed on this computer.
 | GET | `/api/fonts` | `{fonts:[{file, family, style, fullName, postscriptName, size, version}], getting}` (`getting`: RAST fetches fonts of its set now) |
 | GET | `/api/fonts/file/{file}?v=<version>` | the font file (`font/ttf`, `font/otf`, `font/collection`, `font/woff`, `font/woff2`); with the listing's `version` the browser keeps it for good; links and other files: 404 |
 
-Share links (every signed-in account; see `src/storage/links.rs`): anyone
-with a link reads one file or folder without signing in, until it expires
-(1 hour to 90 days) or its owner, or an administrator, stops it. A link reads
-as its owner: if the owner is disabled, loses access, or the item is moved,
-deleted or replaced by something else, it answers 404. Server folders and the
+Share links (accounts that may use File Station; see
+`src/storage/links.rs`): anyone with a link reads one file or folder without
+signing in, until it expires (1 hour to 90 days) or its owner, or an
+administrator, stops it. `/api/links` follows File Station's app policy (403
+when it is denied). A link reads as its owner: if the owner is disabled, may
+no longer use File Station, loses access, or the item is moved, deleted or
+replaced by something else, it answers 404. Server folders and the
 Home root can't be shared; 500 links per account at most.
 
 | Method | Path | Notes |

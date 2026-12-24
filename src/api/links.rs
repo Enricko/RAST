@@ -285,6 +285,9 @@ async fn unlock(
         return Err(AppError::Forbidden("cross-origin request rejected"));
     }
     let record = links::find(&state.db, &token).await?.ok_or_else(gone)?;
+    // A link whose owner is disabled or may no longer use File Station is
+    // gone: it gives no grant either.
+    links::owner(&state.db, &record).await?.ok_or_else(gone)?;
     let ip = caller_ip(&state, &headers, peer);
     let key = format!("{ip}|{}", record.id);
     if let auth::rate_limit::Decision::Limited { retry_after_secs } = unlock_limiter().check(&key) {

@@ -17,7 +17,12 @@ use crate::{access, auth::AuthUser, error::AppError, state::AppState};
 
 /// API path prefixes mapped to the stable application ids.
 pub fn app_for_path(path: &str) -> Option<&'static str> {
-    if path == "/api/files" || path.starts_with("/api/files/") {
+    if path == "/api/files"
+        || path.starts_with("/api/files/")
+        // Share links are File Station's (`crate::api::links`).
+        || path == "/api/links"
+        || path.starts_with("/api/links/")
+    {
         Some("files")
     } else if path == "/api/monitor" || path.starts_with("/api/monitor/") {
         Some("monitor")
@@ -117,6 +122,12 @@ mod tests {
     fn maps_api_prefixes_to_apps() {
         assert_eq!(app_for_path("/api/files"), Some("files"));
         assert_eq!(app_for_path("/api/files/upload/init"), Some("files"));
+        // Share links are File Station's; the public routes are not gated
+        // here (they check the link owner's access on every use).
+        assert_eq!(app_for_path("/api/links"), Some("files"));
+        assert_eq!(app_for_path("/api/links/abc"), Some("files"));
+        assert_eq!(app_for_path("/api/linksx"), None);
+        assert_eq!(app_for_path("/api/public/links/abc"), None);
         assert_eq!(app_for_path("/api/monitor/snapshot"), Some("monitor"));
         assert_eq!(app_for_path("/api/logs"), Some("logs"));
         assert_eq!(

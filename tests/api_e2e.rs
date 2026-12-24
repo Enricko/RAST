@@ -14705,3 +14705,112 @@ async fn host_api_19_engine_catalog_lists_and_stages_templates() {
     assert!(wp_dir.join("app/wp-config.php").is_file());
     assert!(wp_dir.join("app/entrypoint.sh").is_file());
 }
+
+// ---------------------------------------------------------------------------
+// Share links follow File Station's app policy
+// ---------------------------------------------------------------------------
+
+/// Deny or give back File Station for one account (a direct app rule).
+async fn set_files_rule(server: &TestServer, user_id: i64, rule: &str) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at)
+         VALUES (?, 'files', ?, 1)",
+    )
+    .bind(user_id)
+    .bind(rule)
+    .execute(&server.state.db)
+    .await
+    .expect("app rule");
+    rast::access::bump_generation();
+}
+
+#[tokio::test]
+async fn share_links_follow_file_station_policy() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let home = server.state.storage.home_dir("alice");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("report.pdf"), b"pdf").unwrap();
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+
+    // With File Station, Alice shares a file and the link works.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/links",
+            Some(json!({"path": "/report.pdf", "expiresInHours": 24})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let link_id = body["link"]["id"].as_str().unwrap().to_string();
+    let token = body["link"]["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/s/")
+        .to_string();
+    let info = format!("/api/public/links/{token}");
+    let download = format!("/api/public/links/{token}/download");
+    let unlock = format!("/api/public/links/{token}/unlock");
+    let (status, _, body) = server.request("GET", &info, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = server
+        .request_raw("GET", &download, Vec::new(), "text/plain", HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // File Station denied: the signed-in routes are closed to her...
+    set_files_rule(&server, alice.user_id, "none").await;
+    for (method, path, body) in [
+        ("GET", "/api/links".to_string(), None),
+        (
+            "POST",
+            "/api/links".to_string(),
+            Some(json!({"path": "/report.pdf", "expiresInHours": 24})),
+        ),
+        ("DELETE", format!("/api/links/{link_id}"), None),
+    ] {
+        let (status, _, answer) = server
+            .request(method, &path, body, alice.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    // ...and her existing link answers 404 everywhere, unlock included.
+    let (status, _, body) = server.request("GET", &info, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _) = server
+        .request_raw("GET", &download, Vec::new(), "text/plain", HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut origin = HeaderMap::new();
+    origin.insert(header::ORIGIN, "https://rast.test".parse().unwrap());
+    let (status, _, body) = server
+        .request("POST", &unlock, Some(json!({"password": "x"})), origin)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // An administrator still sees and manages every link.
+    let (status, _, body) = server
+        .request("GET", "/api/links?all=true", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{body}");
+
+    // Given File Station back, the same link works again.
+    set_files_rule(&server, alice.user_id, "inherit").await;
+    let (status, _, body) = server.request("GET", &info, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            &format!("/api/links/{link_id}"),
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

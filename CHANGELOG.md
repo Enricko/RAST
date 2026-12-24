@@ -48,6 +48,15 @@ this file by `scripts/changelog-section.sh`.
   adds it to the log as it comes. Every app of the App Catalog is built from
   a Dockerfile.
 
+### Security
+
+- **Share links follow File Station's access rules.** Making, listing and
+  deleting share links (`/api/links`) now needs File Station, as the files
+  themselves do: an account whose group policy denies File Station can no
+  longer use them. A link also stops working (it answers 404) while its
+  owner may not use File Station, and works again if access comes back.
+  Reported privately by Ugur Celik ([@ucsurf](https://github.com/ucsurf)).
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless

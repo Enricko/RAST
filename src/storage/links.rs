@@ -13,6 +13,9 @@
 //!   again **as the owner**, through the normal ACL and symlink checks. A
 //!   disabled owner, a revoked folder permission or a moved file makes the
 //!   link answer 404.
+//! * Links belong to File Station: only an account File Station's group
+//!   policy allows (and not read-only) makes one, and a link stops working
+//!   (404) as soon as its owner may no longer use File Station.
 //! * Links are read-only. A folder link lists and downloads what is inside
 //!   that folder, never above it (`..` and absolute sub-paths are refused).
 //! * An optional password is stored as an Argon2 hash. Unlocking gives a
@@ -27,6 +30,7 @@ use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::{
+    access::{self, AppAccess},
     auth::{password, AuthUser, Role},
     db,
     error::{AppError, AppResult},
@@ -44,6 +48,23 @@ pub const MAX_LINKS_PER_USER: i64 = 500;
 pub const LINK_PREFIX: &str = "/s/";
 
 const GRANT_PURPOSE: &str = "share-link-grant";
+
+/// The application share links belong to (File Station).
+pub const FILES_APP: &str = "files";
+
+/// Whether a File Station decision lets an account use share links: `write`
+/// is making a link, which a read-only grant may not do.
+fn files_grant_allows(access: &AppAccess, write: bool) -> bool {
+    access.allowed && !(write && access.read_only)
+}
+
+/// Whether `user` may use share links now: File Station is installed and
+/// group policy allows it for the account (administrators always, unless it
+/// is uninstalled). `write` asks about making a link.
+pub async fn files_allowed(pool: &SqlitePool, user: &AuthUser, write: bool) -> AppResult<bool> {
+    let decision = access::app_access(pool, user, FILES_APP).await?;
+    Ok(files_grant_allows(&decision, write))
+}
 
 /// A share link as its owner (or an administrator) sees it.
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +154,11 @@ pub async fn create(
             "a link can last from 1 hour to {} days",
             MAX_LINK_HOURS / 24
         )));
+    }
+    // The API's app policy already refuses this; checked here too so no
+    // other caller can make a link File Station's policy would not allow.
+    if !files_allowed(pool, user, true).await? {
+        return Err(AppError::Forbidden("access denied by group policy"));
     }
     let resolved = storage.resolve(pool, user, path, Access::Read).await?;
     if resolved.logical.is_root() {
@@ -341,8 +367,9 @@ pub fn grant_ok(
     until > now_secs && secrets.verify_hmac_hex(GRANT_PURPOSE, &grant_message(record, until), mac)
 }
 
-/// The link's owner, if the account is still active. The returned principal
-/// has the owner's current role and folder access.
+/// The link's owner, if the account is still active and may still use File
+/// Station. The returned principal has the owner's current role and folder
+/// access.
 pub async fn owner(pool: &SqlitePool, record: &LinkRecord) -> AppResult<Option<AuthUser>> {
     let probe = AuthUser {
         id: record.owner_id,
@@ -354,7 +381,8 @@ pub async fn owner(pool: &SqlitePool, record: &LinkRecord) -> AppResult<Option<A
         must_change_password: false,
     };
     match transfer::revalidate_actor(pool, &probe).await {
-        Ok(user) => Ok(Some(user)),
+        Ok(user) if files_allowed(pool, &user, false).await? => Ok(Some(user)),
+        Ok(_) => Ok(None),
         Err(AppError::Forbidden(_)) => Ok(None),
         Err(error) => Err(error),
     }
@@ -719,5 +747,96 @@ mod tests {
             .await
             .unwrap();
         assert!(owner(&ctx.pool, &record).await.unwrap().is_none());
+    }
+
+    /// Deny File Station to an account, as Control Panel's rule editor does.
+    async fn deny_files(pool: &SqlitePool, user_id: i64) {
+        sqlx::query(
+            "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at)
+             VALUES (?, 'files', 'none', 1)",
+        )
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        crate::access::bump_generation();
+    }
+
+    #[tokio::test]
+    async fn file_station_policy_decides_who_makes_links() {
+        let ctx = setup().await;
+        deny_files(&ctx.pool, 1).await;
+        let refused = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/report.pdf",
+            24,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(AppError::Forbidden(_))),
+            "{refused:?}"
+        );
+        // Bob keeps File Station by default and may share his own files.
+        std::fs::write(ctx.storage.home_dir("bob").join("notes.txt"), b"n").unwrap();
+        create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.bob,
+            "/notes.txt",
+            24,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn a_read_only_file_station_grant_opens_links_but_makes_none() {
+        let decision = |allowed, read_only| AppAccess {
+            app_id: FILES_APP.into(),
+            allowed,
+            read_only,
+            sources: Vec::new(),
+            fallback: "explicit".into(),
+        };
+        assert!(files_grant_allows(&decision(true, false), true));
+        assert!(files_grant_allows(&decision(true, true), false));
+        assert!(!files_grant_allows(&decision(true, true), true));
+        assert!(!files_grant_allows(&decision(false, false), false));
+        assert!(!files_grant_allows(&decision(false, false), true));
+    }
+
+    #[tokio::test]
+    async fn a_link_stops_when_its_owner_loses_file_station() {
+        let ctx = setup().await;
+        let link = create(
+            &ctx.pool,
+            &ctx.secrets,
+            &ctx.storage,
+            &ctx.alice,
+            "/trip",
+            24,
+            None,
+        )
+        .await
+        .unwrap();
+        let record = find(&ctx.pool, token_of(&link)).await.unwrap().unwrap();
+        assert!(owner(&ctx.pool, &record).await.unwrap().is_some());
+
+        deny_files(&ctx.pool, 1).await;
+        assert!(owner(&ctx.pool, &record).await.unwrap().is_none());
+
+        // Given back, the same link works again (it was never a grant).
+        sqlx::query("DELETE FROM user_app_rules WHERE user_id = 1")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        crate::access::bump_generation();
+        assert!(owner(&ctx.pool, &record).await.unwrap().is_some());
     }
 }
