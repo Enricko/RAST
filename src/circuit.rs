@@ -135,6 +135,8 @@ impl Accounts {
 enum Board {
     Classic,
     C3,
+    /// The ESP32-P4 board with a 7-inch screen: only the circuit editor has it.
+    P4,
 }
 impl Board {
     fn from_model(model: &str) -> Option<Self> {

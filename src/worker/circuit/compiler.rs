@@ -31,24 +31,28 @@ impl Board {
         match self {
             Self::Classic => "classic",
             Self::C3 => "c3",
+            Self::P4 => "p4",
         }
     }
     fn template_hash(self) -> &'static str {
         match self {
             Self::Classic => "0ab068ab78f38579d1829740a3dbd0a0046b19bd34c839114ab48e164b3cceb6",
             Self::C3 => "31913bd2c43b449e4dbdb030a8221f49405e269aefe734d87ee7f296a4fadff2",
+            Self::P4 => "",
         }
     }
     fn lab(self) -> &'static str {
         match self {
             Self::Classic => "ESP32_DevKitC",
             Self::C3 => "ESP32_C3_DevKitC_02",
+            Self::P4 => "",
         }
     }
     fn chip(self) -> &'static str {
         match self {
             Self::Classic => "ESP32",
             Self::C3 => "ESP32-C3",
+            Self::P4 => "",
         }
     }
     fn dump(self) -> String {
@@ -94,6 +98,7 @@ pub(super) fn valid_flash(board: Board, flash: &[u8]) -> bool {
     let (boot, chip): (usize, u16) = match board {
         Board::Classic => (0x1000, 0),
         Board::C3 => (0, 5),
+        Board::P4 => (0x2000, 18),
     };
     if flash.len() != FLASH || !valid_image(&flash[boot..0x8000], chip) {
         return false;
@@ -718,10 +723,15 @@ pub(super) mod tests {
         let chip: u16 = match board {
             Board::Classic => 0,
             Board::C3 => 5,
+            Board::P4 => 18,
         };
         let mut out = vec![0xff; FLASH];
         out[0x8000..0x800c].copy_from_slice(&[0xaa, 0x50, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 0]);
-        let boot = if board == Board::Classic { 0x1000 } else { 0 };
+        let boot = match board {
+            Board::Classic => 0x1000,
+            Board::C3 => 0,
+            Board::P4 => 0x2000,
+        };
         // End a segment exactly on a block boundary as well as mid-block.
         for (start, len) in [(boot, 4usize), (0x10000, 16)] {
             let data = &mut out[start..];
@@ -736,7 +746,7 @@ pub(super) mod tests {
 
     #[test]
     fn image_validation_rejects_bad_size_chip_checksum_and_partition() {
-        for board in [Board::Classic, Board::C3] {
+        for board in [Board::Classic, Board::C3, Board::P4] {
             let mut flash = fixture_image(board);
             assert!(valid_flash(board, &flash));
             assert!(!valid_flash(board, &flash[..FLASH - 1]));

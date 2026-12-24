@@ -77,18 +77,22 @@ enum Op {
 enum Board {
     Classic,
     C3,
+    /// Only in the circuit editor: PICSimLab has no such board.
+    P4,
 }
 impl Board {
     fn fixture(self) -> &'static str {
         match self {
             Self::Classic => "esp32-devkitc.pzw",
             Self::C3 => "esp32-c3-devkitc-02.pzw",
+            Self::P4 => "",
         }
     }
     fn library(self) -> &'static str {
         match self {
             Self::Classic => "libqemu-xtensa.so",
             Self::C3 => "libqemu-riscv32.so",
+            Self::P4 => "",
         }
     }
 }
@@ -128,6 +132,7 @@ impl Request {
             || r.owner <= 0
             || !valid_version(&r.version)
             || r.version == "current"
+            || r.board == Board::P4 && !r.studio
             || match r.op {
                 Op::Compile => {
                     let most = if r.studio {
