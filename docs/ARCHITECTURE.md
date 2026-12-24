@@ -200,7 +200,9 @@ container for each account that has the editor open: the package's `lab/engine`
 in an image pinned in Core and loaded from the package. It has no network, a
 read-only root and one read-only folder of its own, where the worker puts the
 flash, the diagram and the name of the run. So a changed sketch starts in the
-container that is already there. `…/studio/prepare` gets that container and one
+container that is already there. An ESP32-P4 is run by a second program of the
+package, Espressif's emulator (`lab/esp-emu`), which the worker adds to that
+folder before the first sketch for one; only the editor has this board. `…/studio/prepare` gets that container and one
 for the compiler ready when the window opens; both end after ten minutes
 without use. The window talks to the engine through the display route, whose
 bytes Core and the worker pass on without reading them. Projects are `.circuit`

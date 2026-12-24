@@ -46,6 +46,7 @@ fn workspace(board: Board) -> Vec<u8> {
     let (model, chip) = match board {
         Board::Classic => ("ESP32_DevKitC", "ESP32"),
         Board::C3 => ("ESP32_C3_DevKitC_02", "ESP32-C3"),
+        Board::P4 => unreachable!("PICSimLab has no ESP32-P4"),
     };
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();

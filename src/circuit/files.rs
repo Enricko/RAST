@@ -341,6 +341,7 @@ pub(super) async fn compiled(data: Vec<u8>, board: super::Board) -> AppResult<Ve
         let dump = match board {
             super::Board::Classic => "picsimlab_workspace/mdump_ESP32_DevKitC_ESP32.bin",
             super::Board::C3 => "picsimlab_workspace/mdump_ESP32_C3_DevKitC_02_ESP32-C3.bin",
+            super::Board::P4 => return Err(invalid()),
         };
         let mut zip = zip::ZipArchive::new(Cursor::new(&data)).map_err(|_| invalid())?;
         if zip.by_name(dump).map_err(|_| invalid())?.size() != 4 * 1024 * 1024 {

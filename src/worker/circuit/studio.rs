@@ -11,6 +11,9 @@ const IMAGE: &str = "sha256:bc7f80aece386225d33aca20340e250d663edebaf852802eae23
 const CLASSIC: &str = "sha256:4af04157e44697d94153a970b507176316290269153cbfff71f049c38d8b75a2";
 const ARCHIVE: &str = "9584db42aea6159c3b80e7152835b84a55bce550ccf09033fa615ee1c8015fe4";
 const PROGRAM: &str = "engine";
+/// What runs an ESP32-P4: Espressif's emulator, beside the program that is its
+/// circuit. It is large, so a container gets it with its first such sketch.
+const EMULATOR: &str = "esp-emu";
 const GREETING: &[u8] = b"RASTCIRCUIT1";
 /// How long a container waits for a sketch, and how long a sketch runs on
 /// while nobody watches it.
@@ -58,6 +61,20 @@ impl Folder {
         self.0.join("lab")
     }
 
+    /// Adds the emulator of the P4 before the first sketch for it.
+    fn emulator(&self, root: &Path, version: &str) -> io::Result<()> {
+        let path = self.lab().join(EMULATOR);
+        if path.exists() {
+            return Ok(());
+        }
+        let program = Package::open(root, version)?.bytes(EMULATOR, 48 * 1024 * 1024)?;
+        // Under another name until it is whole: a second start would take half of it for all.
+        let part = self.0.join("part");
+        let _ = fs::remove_file(&part);
+        Self::write(&part, &program, 0o555)?;
+        fs::rename(part, path)
+    }
+
     fn write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         let mut file = File::create_new(path)?;
         file.write_all(data)?;
@@ -75,6 +92,7 @@ impl Folder {
                 let board = match board {
                     Board::Classic => "esp32",
                     Board::C3 => "c3",
+                    Board::P4 => "p4",
                 };
                 json!({"run": id, "board": board})
             }
@@ -89,7 +107,7 @@ impl Folder {
             let name = item.file_name();
             let name = name.to_string_lossy();
             let current = run.is_some_and(|(id, _)| name.starts_with(id));
-            if name != PROGRAM && name != "start" && !current {
+            if name != PROGRAM && name != EMULATOR && name != "start" && !current {
                 fs::remove_file(item.path())?;
             }
         }
@@ -218,6 +236,13 @@ impl Broker {
         let others = self.labs.lock().unwrap().len() + self.benches.running();
         if bench.now().is_none() && others >= MAX_LABS {
             return Err(FULL);
+        }
+        if req.board == Board::P4 {
+            let (bench, root) = (bench.clone(), self.packages.clone());
+            tokio::task::spawn_blocking(move || bench.files.emulator(&root, &bench.version))
+                .await
+                .map_err(|_| BAD)?
+                .map_err(|_| PACKAGE)?;
         }
         let run = Some((generation.clone(), req.board));
         if let Err(error) = bench.run(run, bytes).await {
@@ -439,6 +464,11 @@ mod tests {
         assert!(!ask("compile", id.clone(), 10));
         assert!(!ask("save", id.clone(), 0));
         assert!(ask("display", id.clone(), 0) && ask("stop", id, 0));
+        let p4 = |studio: bool| {
+            let line = json!({"generation": null, "op": "compile", "owner": 7, "version": "0.7.0", "board": "p4", "size": 10, "studio": studio});
+            Request::parse(&format!("{line}\n")).is_ok()
+        };
+        assert!(p4(true) && !p4(false));
         let lab = json!({"generation": null, "op": "prepare", "owner": 7, "version": "0.3.0", "board": "c3", "size": 0});
         assert!(Request::parse(&format!("{lab}\n")).is_err());
     }
@@ -474,8 +504,21 @@ mod tests {
             let said: serde_json::Value = serde_json::from_str(&said).unwrap();
             assert_eq!(said, json!({"run": id, "board": name}));
         }
+        // The emulator of the P4 comes with its first sketch, and stays.
+        let root = dir.path();
+        assert!(folder.emulator(root, "0.3.0").is_err());
+        assert!(!list().contains(&EMULATOR.to_owned()));
+        fs::write(lab.join(EMULATOR), "emulator").unwrap();
+        folder.emulator(root, "0.3.0").unwrap();
+        folder.emulator(root, "0.3.0").unwrap();
+        assert_eq!(mode(folder.lab().join(EMULATOR)), 0o555);
+        folder
+            .name(Some((&one, Board::P4)), b"{}", b"flash")
+            .unwrap();
+        let said = fs::read_to_string(folder.lab().join("start")).unwrap();
+        assert!(said.contains(r#""board":"p4""#));
         folder.name(None, &[], &[]).unwrap();
-        assert_eq!(list(), ["engine", "start"]);
+        assert_eq!(list(), ["engine", EMULATOR, "start"]);
         let path = folder.0.clone();
         drop(folder);
         assert!(!path.exists());
