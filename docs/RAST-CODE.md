@@ -2,8 +2,8 @@
 
 **RAST Code** is RAST's own code editor (package and app id `rast-code`): a
 window that looks and works like VS Code, with files, tabs, search, Git,
-terminals, tasks, a debugger and VS Code's extensions. Other RAST apps can add
-editors, panels and commands to it. The package is separate from this
+terminals, tasks, a debugger, notebooks, tests and VS Code's extensions. Other
+RAST apps can add editors, panels and commands to it. The package is separate from this
 repository; this page is about what RAST does for it.
 
 It stands beside two other editors: **Notepad** opens one text file quickly,
@@ -27,6 +27,15 @@ else's have no network, so these accounts install from files. Extensions that
 Microsoft allows only in its own products (Pylance, C/C++, Remote, Copilot) stay
 there. When an extension wants an account (GitHub, GitLab), the person is asked
 first; the button above the gear shows who uses which, and signs out.
+
+Signed in to GitHub, a person clones their repositories by name and publishes a
+folder as a new one; Git in the window, its terminals and extensions uses the
+same sign-in. The sessions stay in the account's home folder
+(`~/.local/share/rast-code/secrets.json`, readable by that account only).
+
+Settings, keys, snippets and tasks are files in `~/.config/rast-code`, with VS
+Code's names. Several sets of them, each with extensions of its own, are
+profiles: they come from, and go to, another VS Code as `.code-profile` files.
 
 ## How it works
 
