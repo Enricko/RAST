@@ -27,6 +27,35 @@ this file by `scripts/changelog-section.sh`.
   single-host field prefill (`host`) and format-specific server secret
   generation (`hex64`, `base64-32`, `alphanumeric64`).
 
+- **Share links in Control Panel.** A new page for administrators lists every
+  public link on the server with its owner, how long it works and whether it
+  does right now, to copy or stop it. Its **Rules** say who may share
+  (everyone, administrators, nobody), whether a shared folder's files may only
+  be shared by people who can change them, whether new links need a password
+  and how long they last at most.
+- **Share links where the files are.** The share dialog shows the links an
+  item already has: copy them, change how long they work or their password,
+  or stop them. Items you share carry a small link mark, and the lists follow
+  every change by themselves.
+- **Replace or keep both.** When a copied, moved or restored item meets one of
+  the same name, File Station offers both. **Replace** puts what was there in
+  the recycle bin and brings it back if the copy fails, and makes two folders
+  of the same name one. Pasting into the same folder makes a copy
+  (`onConflict` in the API).
+- **Upload whole folders**, dropped on the window or with **Upload folder…**,
+  several small files at a time. An answer to "this name is taken" can count
+  for all of them, and there is **Keep both**.
+- **Compress to zip** in the right-click menu makes the archive in the folder,
+  as a job, within your quota (`POST /api/files/compress`).
+- **Videos and music play in File Station's preview**, and the arrow keys go
+  to the file before and after the one shown.
+- **"Needs attention" on Control Panel's start page**: alerts that are on,
+  disks and accounts almost full, certificates about to expire, parts of RAST
+  with a problem and a new version, each a click from where it is dealt with.
+  It shows only when there is something.
+- **Shared folders in Control Panel** also name the groups that can open each
+  one, and **Open** shows it in File Station.
+
 ### Fixed
 
 - **The storage widget no longer keeps the disk busy.** "My Storage" on the
@@ -86,6 +115,15 @@ this file by `scripts/changelog-section.sh`.
   with a space in its name can be edited.
 - **Control Panel → Update** no longer says RAST is up to date when it has not
   checked, or could not.
+- **A move between two disks keeps the copy it finished.** With homes and
+  shared folders on different disks, a move copies and then deletes. When the
+  delete failed halfway, RAST removed the finished copy as well, and what had
+  been deleted was gone. The copy stays now and File Station says what could
+  not be deleted; the recycle bin lists such an item too.
+- **One notice for a finished copy**, move, zip or unzip, where three said the
+  same.
+- **Control Panel → Storage** shows a disk once when RAST's files and its own
+  data are both on it, and notices line up with the page.
 
 ### Security
 
@@ -95,6 +133,9 @@ this file by `scripts/changelog-section.sh`.
   longer use them. A link also stops working (it answers 404) while its
   owner may not use File Station, and works again if access comes back.
   Reported privately by Ugur Celik ([@ucsurf](https://github.com/ucsurf)).
+- **Every route of the API now has to say which app decides about it**: a test
+  fails when one is added without. A new password on a share link ends what
+  the one before had opened.
 
 ### Planned
 

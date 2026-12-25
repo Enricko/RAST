@@ -9,6 +9,7 @@ import { debounceTask, getRealtime } from "../../core/realtime";
 import { iconSvg } from "../../core/icons";
 import type { Page, StorageSettings, SystemInfo, User } from "../../core/types";
 import { errorMessage } from "../../core/ui";
+import { volumes } from "./attention";
 import {
   attachTabRealtime,
   disposeTabRealtime,
@@ -219,9 +220,12 @@ async function drawStorage(tab: TabRenderContext, live: boolean): Promise<void> 
   const capacityChildren: Array<Node> = [
     hint("How full the disks are that hold RAST's files and its own data. Free space running low stops uploads, so check here first."),
   ];
-  if (storage) capacityChildren.push(diskBar(storage.filesystem, "Storage volume"));
-  else if (info) capacityChildren.push(diskBar(info.storage, "Storage volume"));
-  if (info) capacityChildren.push(diskBar(info.dataDisk, "Data volume"));
+  // One bar when RAST's files and its own data are on the same disk.
+  if (info) {
+    for (const { label, disk } of volumes(storage ? { storage: storage.filesystem, dataDisk: info.dataDisk } : info)) {
+      capacityChildren.push(diskBar(disk, label));
+    }
+  } else if (storage) capacityChildren.push(diskBar(storage.filesystem, "Storage volume"));
   if (capacityChildren.length === 1) capacityChildren.push(emptyList("Capacity information is unavailable."));
 
   const overview: Node[] = [panelSection("Capacity", capacityChildren)];

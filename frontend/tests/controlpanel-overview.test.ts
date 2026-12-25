@@ -101,16 +101,33 @@ for (const name of [
 const { renderOverview } = await import("../src/apps/controlpanel/overview");
 const { groupsFor, pagesFor } = await import("../src/apps/controlpanel/pages");
 
-function render(isAdmin: boolean): { host: FakeNode; opened: string[] } {
+type Answers = Record<string, unknown>;
+
+/** What the page asks and listens to: an API with these answers, no events. */
+function fakeContext(answers: Answers): unknown {
+  return {
+    api: { get: (path: string) => (path in answers ? Promise.resolve(answers[path]) : Promise.reject(new Error("off"))) },
+    events: { on: () => () => undefined, onResync: () => () => undefined, onStatus: () => () => undefined },
+    store: { get: () => ({ user: { usedBytes: 99, quotaBytes: 100 } }) },
+  };
+}
+globals.window = { setInterval: () => 0, clearInterval: () => undefined, setTimeout: () => 0, clearTimeout: () => undefined };
+
+function render(isAdmin: boolean, answers: Answers = {}): { host: FakeNode; opened: string[]; stop: () => void } {
   const host = new FakeNode("div");
   host.appendChild(Object.assign(new FakeNode("div"), { className: "cp-loading", textContent: "Loading…" }));
   const opened: string[] = [];
-  renderOverview(
-    { host: host as unknown as HTMLElement, actions: new FakeNode("div") as unknown as HTMLElement, ctx: {} as never, open: (tab) => opened.push(tab) },
+  const stop = renderOverview(
+    {
+      host: host as unknown as HTMLElement,
+      actions: new FakeNode("div") as unknown as HTMLElement,
+      ctx: fakeContext(answers) as never,
+      open: (tab, section) => opened.push(section ? `${tab}/${section}` : tab),
+    },
     groupsFor(isAdmin),
     isAdmin,
   );
-  return { host, opened };
+  return { host, opened, stop };
 }
 
 test("All settings replaces the loading line instead of adding below it", () => {
@@ -134,4 +151,40 @@ test("a tile opens its page", () => {
   const { host, opened } = render(true);
   host.findAll("cp-overview-item")[0]?.click();
   assert.deepEqual(opened, [groupsFor(true)[0]?.pages[0]?.id]);
+});
+
+test("what needs attention shows above the pages, and nothing when nothing does", async () => {
+  const answered = () => new Promise((resolve) => setImmediate(resolve));
+  const fine = render(true);
+  await answered();
+  assert.equal(fine.host.findAll("cp-overview-needs")[0]?.hidden, true);
+
+  // An endpoint that fails leaves its part out; the rest still shows.
+  const { host, opened } = render(true, {
+    "/api/alerts": { active: [{ key: "cpu", title: "CPU is busy", severity: "warning" }] },
+    "/api/security/certificates": { items: [{ host: "nas.home", status: "critical", daysLeft: 3 }] },
+  });
+  await answered();
+  assert.equal(host.findAll("cp-overview-needs")[0]?.hidden, false);
+  const rows = host.findAll("cp-need");
+  assert.deepEqual(rows.map((row) => row.findAll("cp-need-title")[0]?.text()), [
+    "The certificate of nas.home expires soon",
+    "CPU is busy",
+  ]);
+  rows[0]?.click();
+  rows[1]?.click();
+  assert.deepEqual(opened, ["security/certificate", "alerts"]);
+
+  // Other accounts hear about their own space, and ask for nothing.
+  const own = render(false);
+  await answered();
+  assert.equal(own.host.findAll("cp-need").length, 1);
+  assert.ok(own.host.text().includes("Your space is almost full"));
+});
+
+test("a page left before the answers came is not drawn into", async () => {
+  const { host, stop } = render(true, { "/api/alerts": { active: [{ key: "cpu", title: "CPU", severity: "warning" }] } });
+  stop();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(host.findAll("cp-need").length, 0);
 });

@@ -327,6 +327,8 @@ export interface Share {
   path: string;
   description: string;
   members: ShareMember[];
+  /** The groups with a rule for it. */
+  groups?: Array<{ id: number; name: string; rule: FolderRule }>;
   createdAt: number;
 }
 

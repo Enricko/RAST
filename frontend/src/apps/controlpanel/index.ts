@@ -1,11 +1,11 @@
-// Control Panel: profile, appearance, users, shared folders, storage, mail,
-// hardware, components, network, security (with its Certificate tab), alerts,
-// update, settings.
+// Control Panel: profile, appearance, users, shared folders, share links,
+// storage, mail, hardware, components, network, security (with its
+// Certificate tab), alerts, update, settings.
 // Laid out like a NAS or desktop settings app: the sidebar has a search box
 // (it finds pages and the tabs inside them: "iptables", "2fa", "dns"), your
 // account card (Profile), All settings, and the pages under quiet group
-// labels, each with a coloured icon tile. The window opens on All settings,
-// every page as a tile by group. Every value comes from the live API and
+// labels, each with a coloured icon tile. The window opens on All settings:
+// what needs attention, then every page as a tile by group. Every value comes from the live API and
 // every page updates by itself.
 
 import type { AppContext, AppDefinition } from "../../core/app";
@@ -17,6 +17,7 @@ import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
 import { renderHardwareTab } from "./hardware";
+import { renderLinksTab } from "./links";
 import { renderMailTab } from "./mail";
 import { pageTile, renderOverview } from "./overview";
 import { renderProfileTab } from "./profile";
@@ -38,6 +39,7 @@ const RENDERERS: Record<string, TabRenderer> = {
   appearance: renderAppearanceTab,
   users: renderUsersTab,
   shares: renderSharesTab,
+  links: renderLinksTab,
   storage: renderStorageTab,
   mail: renderMailTab,
   components: renderComponentsTab,

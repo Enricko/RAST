@@ -269,10 +269,33 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
       iconSvg("trash", 15),
       "Delete",
     );
+    const open = h(
+      "button",
+      {
+        class: "btn btn-sm",
+        type: "button",
+        ariaLabel: `Open ${share.name} in File Station`,
+        onClick: () => ctx.openApp("files", { path: share.path || `/shared/${share.name}` }),
+      },
+      iconSvg("folder", 15),
+      "Open",
+    );
     const memberChips = h("div", { class: "share-members" });
-    if (share.members.length === 0) {
+    const groups = share.groups ?? [];
+    if (share.members.length === 0 && !groups.some((group) => group.rule !== "none")) {
+      memberChips.appendChild(h("span", { class: "small faint" }, "Administrators only, until you add a member or give a group a rule for it."));
+    }
+    for (const group of groups) {
       memberChips.appendChild(
-        h("span", { class: "small faint" }, "No members of its own. Administrators can open it, and so can groups with a rule for it."),
+        h(
+          "span",
+          { class: "share-member", title: group.rule === "none" ? `Group ${group.name}: kept out` : `Group ${group.name}: ${group.rule}` },
+          h("span", { class: "share-member-icon", ariaHidden: true }, iconSvg("users", 13)),
+          h("span", { class: "share-member-name" }, group.name),
+          group.rule === "none"
+            ? badge("kept out", "error")
+            : badge(group.rule, group.rule === "write" ? "info" : "neutral"),
+        ),
       );
     }
     for (const member of share.members) {
@@ -293,7 +316,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
         valueRow("Who can use it", memberChips),
         valueRow("Created", formatDateTime(share.createdAt)),
       ],
-      { aside: h("span", { class: "row" }, edit, remove) },
+      { aside: h("span", { class: "row" }, open, edit, remove) },
     );
   }
 
@@ -536,6 +559,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
     users = null;
     reloadShares.run();
   });
+  const unsubscribeGroups = realtime.on("group.changed", () => reloadShares.run());
   const unsubscribeResync = realtime.onResync(() => reloadShares.run());
 
   // A dialog that was open (a reload, another device) opens again; a
@@ -572,6 +596,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
     reloadShares.cancel();
     unsubscribeAudit();
     unsubscribeUsers();
+    unsubscribeGroups();
     unsubscribeResync();
     loadToken += 1;
   };
