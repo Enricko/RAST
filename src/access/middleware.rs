@@ -131,6 +131,10 @@ mod tests {
         ("/api/alerts", "administrators only"),
         ("/api/appearance", "the account's own desktop"),
         ("/api/appfiles", "asks about the app whose window it is"),
+        (
+            "/api/appsites",
+            "asks about the app; changing it is for administrators",
+        ),
         ("/api/appweb", "public: the key in the address"),
         ("/api/auth", "the account's own sign-in"),
         ("/api/bootstrap", "public: the sign-in page"),
