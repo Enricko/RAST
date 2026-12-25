@@ -511,7 +511,13 @@ export async function renderProfileTab(tab: TabRenderContext): Promise<() => voi
               ctx.toast.success("Two-factor authentication disabled");
               void reloadAll();
             } catch (error) {
-              codeField.setError(apiErrorMessage(error));
+              if (/password/i.test(apiErrorMessage(error))) {
+                pwField.setError(apiErrorMessage(error));
+                pwInput.focus();
+              } else {
+                codeField.setError(apiErrorMessage(error));
+                codeInput.focus();
+              }
             }
           },
         },

@@ -13,6 +13,7 @@ import {
   moveFocus,
   normalizeTypedPath,
   onClipboardChange,
+  pageBefore,
   parseView,
   placeName,
   readPins,
@@ -62,6 +63,14 @@ test("typeLabel and fileCategory describe files like Explorer", () => {
   assert.equal(typeLabel({ kind: "file", name: "data.zzq" }), "ZZQ File");
   assert.equal(fileCategory({ kind: "dir", name: "Docs" }), "folder");
   assert.equal(fileCategory({ kind: "file", name: "photo.JPG" }), "image");
+});
+
+test("a page that emptied leads to the last one that has something", () => {
+  assert.equal(pageBefore(3, 50, 100), 2);
+  assert.equal(pageBefore(3, 50, 99), 2);
+  assert.equal(pageBefore(5, 50, 60), 2);
+  assert.equal(pageBefore(2, 50, 0), 1);
+  assert.equal(pageBefore(2, 0, 10), 1);
 });
 
 test("sortExplorer puts folders first and sorts each kind", () => {

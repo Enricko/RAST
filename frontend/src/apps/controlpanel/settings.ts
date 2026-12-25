@@ -6,8 +6,8 @@ import { banner } from "../../core/components";
 import { getRealtime } from "../../core/realtime";
 import { h } from "../../core/dom";
 import {
-  bytesToGib,
   formField,
+  gibText,
   gibToBytes,
   parseGib,
   validateGib,
@@ -104,8 +104,8 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     class: "input",
     type: "number",
     min: "0",
-    step: "1",
-    value: String(bytesToGib(settings.defaultQuotaBytes)),
+    step: "any",
+    value: gibText(settings.defaultQuotaBytes),
   });
   const defaultQuotaField = formField({
     label: "Default quota for new users (GiB)",
@@ -143,12 +143,15 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     trashRetentionDays: settings.trashRetentionDays,
     defaultQuotaBytes: settings.defaultQuotaBytes,
   };
+  // The box shows a rounded number: left alone, the quota stays as it is.
+  const quotaBytes = (): number =>
+    defaultQuota.value === gibText(snapshot.defaultQuotaBytes) ? snapshot.defaultQuotaBytes : gibToBytes(parseGib(defaultQuota.value));
   const isDirty = (): boolean =>
     siteName.value.trim() !== snapshot.siteName ||
     loginMessage.value.trim() !== snapshot.loginMessage ||
     Number(auditDays.value) !== snapshot.auditRetentionDays ||
     Number(trashDays.value) !== snapshot.trashRetentionDays ||
-    gibToBytes(parseGib(defaultQuota.value)) !== snapshot.defaultQuotaBytes;
+    quotaBytes() !== snapshot.defaultQuotaBytes;
   const refreshDirty = (): void => {
     saveButton.disabled = !isDirty();
     resetButton.disabled = !isDirty();
@@ -164,7 +167,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     loginMessage.value = snapshot.loginMessage;
     auditDays.value = String(snapshot.auditRetentionDays);
     trashDays.value = String(snapshot.trashRetentionDays);
-    defaultQuota.value = String(bytesToGib(snapshot.defaultQuotaBytes));
+    defaultQuota.value = gibText(snapshot.defaultQuotaBytes);
     alert.hidden = true;
     refreshDirty();
   });
@@ -210,7 +213,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
           loginMessage: loginMessage.value.trim(),
           auditRetentionDays: auditValue,
           trashRetentionDays: trashValue,
-          defaultQuotaBytes: gibToBytes(parseGib(defaultQuota.value)),
+          defaultQuotaBytes: quotaBytes(),
         });
         snapshot = {
           siteName: updated.siteName,
@@ -225,14 +228,14 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
           savedNote.textContent = "";
         }, 2400);
         ctx.toast.success("Server settings saved");
-        refreshDirty();
       } catch (error) {
         alert.hidden = false;
         alert.textContent = apiErrorMessage(error);
       } finally {
         saving = false;
       }
-    });
+      // Last, as the button gets its own state back only now.
+    }).finally(refreshDirty);
   });
 
   const conflictHost = h("div", { class: "cp-conflict", hidden: true });
@@ -251,7 +254,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     loginMessage.value = fresh.loginMessage;
     auditDays.value = String(fresh.auditRetentionDays);
     trashDays.value = String(fresh.trashRetentionDays);
-    defaultQuota.value = String(bytesToGib(fresh.defaultQuotaBytes));
+    defaultQuota.value = gibText(fresh.defaultQuotaBytes);
     twoFactorValue.textContent = TWO_FACTOR_LABEL[fresh.requireTwoFactor ?? "off"] ?? "Optional";
     ctx.store.patch({ siteName: fresh.siteName, loginMessage: fresh.loginMessage });
     conflictHost.hidden = true;

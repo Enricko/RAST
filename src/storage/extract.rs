@@ -344,7 +344,9 @@ fn extract_zip(file: fs::File, writer: &mut Writer<'_>) -> AppResult<()> {
             continue;
         };
         let mode = entry.unix_mode();
-        let kind = mode.map(|mode| mode & 0o170000);
+        // Python's zipfile and other tools store the permissions alone: no
+        // type is an ordinary file, as it is for unzip.
+        let kind = mode.map(|mode| mode & 0o170000).filter(|kind| *kind != 0);
         if entry.is_dir() || kind == Some(0o040000) {
             writer.dir(&parts)?;
         } else if entry.is_symlink() || !matches!(kind, None | Some(0o100000)) {
@@ -704,6 +706,32 @@ mod tests {
         assert_eq!(stats.bytes, 9);
         assert_eq!(fs::read(out.join("docs/a.txt")).unwrap(), b"hello");
         assert_eq!(fs::read(out.join("win/b.txt")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn a_zip_file_with_permissions_and_no_type_is_extracted() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("python.zip");
+        make_zip(&archive, &[("a.txt", b"one"), ("b.txt", b"two")]);
+        // `ZipFile.writestr` in Python writes 0600 without a file type, which
+        // the writer above cannot, so the central directory is changed here:
+        // its external attributes are 38 bytes into each entry.
+        let mut bytes = fs::read(&archive).unwrap();
+        let entries: Vec<usize> = (0..bytes.len() - 4)
+            .filter(|at| bytes[*at..].starts_with(b"PK\x01\x02"))
+            .collect();
+        assert_eq!(entries.len(), 2);
+        for (at, mode) in entries.into_iter().zip([0o600_u32, 0o120_777]) {
+            bytes[at + 5] = 3; // made on Unix
+            bytes[at + 38..at + 42].copy_from_slice(&(mode << 16).to_le_bytes());
+        }
+        fs::write(&archive, bytes).unwrap();
+        let out = dir.path().join("out");
+        let stats = extract(&archive, ArchiveFormat::Zip, &out, limits()).unwrap();
+        assert_eq!((stats.files, stats.skipped), (1, 1));
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"one");
+        // A link stays out.
+        assert!(fs::symlink_metadata(out.join("b.txt")).is_err());
     }
 
     #[test]

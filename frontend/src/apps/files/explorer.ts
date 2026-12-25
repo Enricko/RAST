@@ -157,6 +157,11 @@ export function serverSortKey(key: ExplorerSortKey): "name" | "size" | "modified
   return key === "type" ? "name" : key;
 }
 
+/** The last page with something on it, once `page` has nothing left (deleted, moved). */
+export function pageBefore(page: number, perPage: number, total: number): number {
+  return Math.max(1, Math.min(page - 1, Math.ceil(total / Math.max(1, perPage))));
+}
+
 // ---------------------------------------------------------------------------
 // Back / forward history
 // ---------------------------------------------------------------------------

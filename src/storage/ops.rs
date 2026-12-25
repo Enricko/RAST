@@ -277,27 +277,70 @@ pub fn breadcrumbs_for(resolved: &ResolvedPath) -> Vec<BreadcrumbDto> {
     out
 }
 
+/// File Station's order, page by page: folders first whatever the order, then
+/// by the key; ties by name.
 pub(crate) fn sort_entries(items: &mut [EntryDto], sort: &str, order: &str) {
     let descending = order.eq_ignore_ascii_case("desc");
     let sort = sort.to_ascii_lowercase();
+    let directed = |cmp: Ordering| if descending { cmp.reverse() } else { cmp };
+    let is_file = |entry: &EntryDto| entry.kind != "dir";
     items.sort_by(|a, b| {
-        let primary = match sort.as_str() {
-            "size" => a.size.cmp(&b.size),
-            "modified" | "modifiedat" | "mtime" | "date" => a.modified_at.cmp(&b.modified_at),
-            "kind" => a.kind.cmp(&b.kind),
-            _ => Ordering::Equal,
-        };
-        let cmp = if primary == Ordering::Equal {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        } else {
-            primary
-        };
-        if descending {
-            cmp.reverse()
-        } else {
-            cmp
-        }
+        let by_name = natural_cmp(&a.name, &b.name);
+        is_file(a)
+            .cmp(&is_file(b))
+            .then_with(|| match sort.as_str() {
+                "size" if is_file(a) => directed(a.size.cmp(&b.size)),
+                "modified" | "modifiedat" | "mtime" | "date" => {
+                    directed(a.modified_at.cmp(&b.modified_at))
+                }
+                "size" | "kind" => Ordering::Equal,
+                _ => directed(by_name),
+            })
+            .then(by_name)
     });
+}
+
+/// Names the way people order them: no difference between capital and small
+/// letters, and numbers by their value ("file 2" before "file 10").
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (low_a, low_b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut rest_a, mut rest_b) = (low_a.as_str(), low_b.as_str());
+    loop {
+        let (digits_a, after_a) = split_digits(rest_a);
+        let (digits_b, after_b) = split_digits(rest_b);
+        if !digits_a.is_empty() && !digits_b.is_empty() {
+            let (value_a, value_b) = (
+                digits_a.trim_start_matches('0'),
+                digits_b.trim_start_matches('0'),
+            );
+            let cmp = value_a
+                .len()
+                .cmp(&value_b.len())
+                .then_with(|| value_a.cmp(value_b));
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+            (rest_a, rest_b) = (after_a, after_b);
+            continue;
+        }
+        let (mut chars_a, mut chars_b) = (rest_a.chars(), rest_b.chars());
+        match (chars_a.next(), chars_b.next()) {
+            // The same but for capitals or zeros in front: one fixed order,
+            // or a name could be on two pages, or on none.
+            (None, None) => return a.cmp(b),
+            (left, right) if left == right => {
+                (rest_a, rest_b) = (chars_a.as_str(), chars_b.as_str());
+            }
+            (left, right) => return left.cmp(&right),
+        }
+    }
+}
+
+fn split_digits(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    text.split_at(end)
 }
 
 pub(crate) fn paginate<T>(mut items: Vec<T>, page: i64, per_page: i64) -> (Vec<T>, i64, i64, i64) {
@@ -996,6 +1039,77 @@ mod tests {
             b"hello world".to_vec()
         );
         assert_eq!(quota::info(&ctx.pool, 1).await.unwrap().used_bytes, 11);
+    }
+
+    #[test]
+    fn names_sort_like_people_order_them() {
+        let mut names = vec![
+            "file 10.txt",
+            "File 9.txt",
+            "file 1.txt",
+            "a.txt",
+            "B.txt",
+            "file 010.txt",
+            "file.txt",
+            "file 99999999999999999999999.txt",
+            "2024-01-10",
+            "2024-01-9",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "2024-01-9",
+                "2024-01-10",
+                "a.txt",
+                "B.txt",
+                "file 1.txt",
+                "File 9.txt",
+                "file 010.txt",
+                "file 10.txt",
+                "file 99999999999999999999999.txt",
+                "file.txt",
+            ]
+        );
+        assert_eq!(natural_cmp("a", "a"), Ordering::Equal);
+        assert_ne!(natural_cmp("a", "A"), Ordering::Equal);
+    }
+
+    #[tokio::test]
+    async fn folders_are_on_the_first_page_whatever_their_names() {
+        let ctx = setup().await;
+        for (name, size) in [("a 1.txt", 3), ("a 10.txt", 1), ("a 2.txt", 2)] {
+            upload_bytes(&ctx, "/", name, &vec![b'x'; size]).await;
+        }
+        for name in ["/zz", "/yy"] {
+            mkdir(&ctx.pool, &ctx.storage, &ctx.user, name)
+                .await
+                .unwrap();
+        }
+        let names = async |sort: &str, order: &str, page: i64| -> Vec<String> {
+            list(
+                &ctx.pool,
+                &ctx.storage,
+                &ctx.user,
+                "/",
+                None,
+                sort,
+                order,
+                page,
+                3,
+            )
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
+        };
+        assert_eq!(names("name", "asc", 1).await, ["yy", "zz", "a 1.txt"]);
+        assert_eq!(names("name", "asc", 2).await, ["a 2.txt", "a 10.txt"]);
+        assert_eq!(names("name", "desc", 1).await, ["zz", "yy", "a 10.txt"]);
+        assert_eq!(names("size", "desc", 1).await, ["yy", "zz", "a 1.txt"]);
+        assert_eq!(names("size", "asc", 2).await, ["a 2.txt", "a 1.txt"]);
     }
 
     #[tokio::test]

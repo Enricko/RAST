@@ -112,7 +112,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   const headerIcon = h("span", { class: "cp-header-icon" });
   const headerTitle = h("h2", { class: "cp-header-title" });
   const headerDetail = h("div", { class: "cp-header-detail small muted" });
-  const headerActions = h("div", { class: "cp-header-actions" });
+  let headerActions = h("div", { class: "cp-header-actions" });
   const content = h("div", { class: "cp-content", role: "region", ariaLabel: "Control Panel page" });
   const header = h(
     "header",
@@ -262,18 +262,22 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     ctx.saveState(nextSection ? { tab: tab.id, section: nextSection } : { tab: tab.id });
     renderNav();
     setHeader(tab);
-    headerActions.replaceChildren();
-    content.replaceChildren();
     cleanup?.();
     cleanup = undefined;
     const token = ++renderToken;
     const loading = h("div", { class: "cp-loading", role: "status" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading…"));
-    content.appendChild(loading);
+    // Every page gets its own place to draw in: one left before it finished
+    // loading finishes out of sight, not over the page that is open by then.
+    const host = h("div", { class: "cp-page" }, loading);
+    const actions = h("div", { class: "cp-header-actions" });
+    content.replaceChildren(host);
+    headerActions.replaceWith(actions);
+    headerActions = actions;
     try {
       const result = await tab.render({
         ctx,
-        host: content,
-        actions: headerActions,
+        host,
+        actions,
         section,
         open: (next, nextSection) => go(next, nextSection),
       });
@@ -288,7 +292,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
       cleanup = result;
     } catch (error) {
       if (token !== renderToken) return;
-      content.replaceChildren(
+      host.replaceChildren(
         h(
           "div",
           { class: "error-state" },
@@ -311,12 +315,13 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   };
   ctx.onPlace(goTo);
   ctx.onReopen(goTo);
-  await selectTab(active, section);
-
   ctx.onDispose(() => {
+    // A page still loading cleans up as soon as it is done.
+    renderToken += 1;
     cleanup?.();
     cleanup = undefined;
   });
+  await selectTab(active, section);
 }
 
 /** `{tab, section}` from launch parameters; older names lead to their new place. */

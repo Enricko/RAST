@@ -181,10 +181,13 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
   if (!tab.ctx.store.isAdmin()) {
     return renderUserStorageTab(tab);
   }
-  const { ctx, host, actions } = tab;
-  host.replaceChildren();
-  actions.replaceChildren();
+  await drawStorage(tab, false);
+  return () => disposeTabRealtime(tab.host);
+}
 
+/** `live`: a refresh, which leaves the page as it is when it fails. */
+async function drawStorage(tab: TabRenderContext, live: boolean): Promise<void> {
+  const { ctx, host } = tab;
   const results = await Promise.allSettled([
     ctx.api.get<SystemInfo>("/api/system/info"),
     ctx.api.get<StorageSettings>("/api/settings/storage"),
@@ -194,7 +197,10 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
   const storage = results[1].status === "fulfilled" ? results[1].value : null;
   const usersPage = results[2].status === "fulfilled" ? results[2].value : null;
   const firstError = results.find((result) => result.status === "rejected");
+  // Left while it loaded: nothing to draw, and no live updates to set up.
+  if (live && !host.isConnected) return;
   if (!info && !storage) {
+    if (live) return;
     throw new Error(
       firstError && firstError.status === "rejected" ? apiErrorMessage(firstError.reason) : "Storage data unavailable",
     );
@@ -347,14 +353,14 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
     ctx.saveState({ tab: "storage", section: id });
     body.replaceChildren(...panes[id]!);
   });
-  host.appendChild(h("div", { class: "syn-page" }, strip.el, body));
+  host.replaceChildren(h("div", { class: "syn-page" }, strip.el, body));
 
   // Realtime: quota/file/account events change the numbers shown here. Views
   // refetch in place (debounced); there is no routine Refresh button.
   attachTabRealtime(host, () => {
     const realtime = getRealtime(ctx.events);
     const refresh = debounceTask(() => {
-      void renderStorageTab(tab);
+      void drawStorage(tab, true);
     }, 1200);
     const unsubscribers = [
       realtime.on("file.quota", () => refresh.run()),
@@ -373,8 +379,4 @@ export async function renderStorageTab(tab: TabRenderContext): Promise<() => voi
       for (const unsubscribe of unsubscribers) unsubscribe();
     };
   });
-
-  return () => {
-    disposeTabRealtime(host);
-  };
 }

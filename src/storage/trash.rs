@@ -106,7 +106,7 @@ pub async fn list(
         .await?;
     let rows = sqlx::query(
         "SELECT id, original_path, trashed_path, size_bytes, kind, deleted_at
-         FROM trash WHERE user_id = ? ORDER BY deleted_at DESC LIMIT ? OFFSET ?",
+         FROM trash WHERE user_id = ? ORDER BY deleted_at DESC, id LIMIT ? OFFSET ?",
     )
     .bind(user_id)
     .bind(per_page)
@@ -194,6 +194,7 @@ pub async fn move_to_trash(
 struct RestorePlan {
     record: TrashRecord,
     logical: LogicalPath,
+    root: PathBuf,
     target: PathBuf,
     in_home: bool,
 }
@@ -232,7 +233,8 @@ async fn load_records(
 /// Restore recycle-bin entries to their original logical paths.
 ///
 /// Every destination is validated (ACL + conflict + quota) *before* the first
-/// byte is moved, so a conflicting batch never partially restores.
+/// byte is moved, so a conflicting batch never partially restores. Two deleted
+/// versions of one file conflict with each other: only one can have the name.
 pub async fn restore(
     pool: &SqlitePool,
     storage: &Storage,
@@ -241,6 +243,7 @@ pub async fn restore(
 ) -> AppResult<Vec<RestoredItem>> {
     let records = load_records(pool, user.id, ids).await?;
     let mut plans: Vec<RestorePlan> = Vec::with_capacity(records.len());
+    let mut targets = std::collections::HashSet::with_capacity(records.len());
     for record in records {
         let logical = LogicalPath::parse(&record.original_path)
             .map_err(|_| AppError::internal("recycle bin entry has an invalid path"))?;
@@ -259,13 +262,21 @@ pub async fn restore(
             )));
         }
         safe_path::verify_containment(&root.physical, &target)?;
+        if !targets.insert(target.clone()) {
+            return Err(AppError::conflict(format!(
+                "\"{logical}\" is selected more than once; restore one version at a time"
+            )));
+        }
         plans.push(RestorePlan {
             record,
             logical,
+            root: root.physical,
             target,
             in_home: root.in_home,
         });
     }
+    // A folder before what was deleted out of it.
+    plans.sort_by_key(|plan| plan.logical.segments().len());
 
     let reserve_total: i64 = plans
         .iter()
@@ -278,8 +289,16 @@ pub async fn restore(
     let mut reserved_remaining = reserve_total;
     let mut restored = Vec::with_capacity(plans.len());
     for plan in plans {
-        let source = payload_path(storage, &plan.record.trashed_path)?;
         let outcome: AppResult<()> = async {
+            let source = payload_path(storage, &plan.record.trashed_path)?;
+            // Never overwrite: a folder restored just now, or somebody else,
+            // may have brought this name back since the check above.
+            if safe_path::verify_no_symlinks(&plan.root, &plan.target)? {
+                return Err(AppError::conflict(format!(
+                    "\"{}\" already exists; rename or remove it before restoring",
+                    plan.logical
+                )));
+            }
             if let Some(parent) = plan.target.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
@@ -617,6 +636,89 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    async fn trash(ctx: &Ctx, path: &str) -> String {
+        let resolved = resolve(ctx, path).await;
+        move_to_trash(&ctx.pool, &ctx.storage, &ctx.user, &resolved)
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn restoring_two_versions_of_a_file_keeps_both() {
+        let ctx = setup().await;
+        upload(&ctx, "/", "same.txt", b"first version").await;
+        let first = trash(&ctx, "/same.txt").await;
+        upload(&ctx, "/", "same.txt", b"second").await;
+        let second = trash(&ctx, "/same.txt").await;
+
+        let error = restore(
+            &ctx.pool,
+            &ctx.storage,
+            &ctx.user,
+            &[second.clone(), first.clone()],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+        // Nothing moved: both versions are still in the recycle bin.
+        assert!(!ctx.storage.home_dir("alice").join("same.txt").exists());
+        assert_eq!(list(&ctx.pool, 1, 1, 10).await.unwrap().1, 2);
+
+        restore(&ctx.pool, &ctx.storage, &ctx.user, &[first])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(ctx.storage.home_dir("alice").join("same.txt")).unwrap(),
+            b"first version".to_vec()
+        );
+        assert_eq!(list(&ctx.pool, 1, 1, 10).await.unwrap().1, 1);
+        assert!(ctx.storage.user_trash_dir(1).join(&second).exists());
+    }
+
+    #[tokio::test]
+    async fn restoring_a_folder_and_a_file_out_of_it_never_overwrites() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        std::fs::write(home.join("docs/gone.txt"), b"gone").unwrap();
+        std::fs::write(home.join("docs/again.txt"), b"old").unwrap();
+        let gone = trash(&ctx, "/docs/gone.txt").await;
+        let again = trash(&ctx, "/docs/again.txt").await;
+        std::fs::write(home.join("docs/again.txt"), b"new").unwrap();
+        let docs = trash(&ctx, "/docs").await;
+
+        // The folder goes back first, whatever the order they were chosen in.
+        restore(&ctx.pool, &ctx.storage, &ctx.user, &[gone, docs])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(home.join("docs/gone.txt")).unwrap(), b"gone");
+        assert_eq!(std::fs::read(home.join("docs/again.txt")).unwrap(), b"new");
+
+        // The folder brought its own again.txt back: the older one stays.
+        let docs = trash(&ctx, "/docs").await;
+        let error = restore(&ctx.pool, &ctx.storage, &ctx.user, &[docs, again.clone()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(home.join("docs/again.txt")).unwrap(), b"new");
+        assert!(ctx.storage.user_trash_dir(1).join(&again).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_gives_its_reserved_quota_back() {
+        let ctx = setup().await;
+        upload(&ctx, "/", "lost.txt", b"payload").await;
+        let id = trash(&ctx, "/lost.txt").await;
+        std::fs::remove_file(ctx.storage.user_trash_dir(1).join(&id)).unwrap();
+        let error = restore(&ctx.pool, &ctx.storage, &ctx.user, &[id])
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
+        let info = quota::info(&ctx.pool, 1).await.unwrap();
+        assert_eq!(info.free_bytes(), 1_000_000);
     }
 
     #[tokio::test]

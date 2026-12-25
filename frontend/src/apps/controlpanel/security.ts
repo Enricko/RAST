@@ -123,11 +123,14 @@ export async function renderSecurityTab(tab: TabRenderContext): Promise<() => vo
     cleanup?.();
     cleanup = undefined;
     const mine = ++token;
-    actions.replaceChildren();
+    // Its own place in the header too: a tab left while it loaded must not
+    // write over the one that is open by then.
+    const panelActions = h("div", { class: "cp-page" });
+    actions.replaceChildren(panelActions);
     body.replaceChildren(h("div", { class: "cp-loading", role: "status" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading…")));
     const panelHost = h("div", { class: "syn-body" });
     try {
-      const done = await RENDERERS[id]!({ ctx, host: panelHost, actions, open: tab.open ?? (() => undefined) });
+      const done = await RENDERERS[id]!({ ctx, host: panelHost, actions: panelActions, open: tab.open ?? (() => undefined) });
       if (mine !== token) {
         if (typeof done === "function") done();
         return;

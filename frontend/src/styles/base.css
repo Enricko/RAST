@@ -2674,6 +2674,11 @@ kbd {
   background: var(--surface-inset);
 }
 
+/* What a page is drawn in; its parts lay out as the content pane's own. */
+.cp-page {
+  display: contents;
+}
+
 /* Control Panel → All settings: every page as a tile, by group. */
 .cp-overview {
   display: flex;

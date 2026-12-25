@@ -148,9 +148,14 @@ export async function renderUpdateTab(tab: TabRenderContext): Promise<(() => voi
       status = `RAST ${v.latest.version} is available`;
       detail = `Released ${v.latest.publishedAt ? relativeTime(Date.parse(v.latest.publishedAt)) : "recently"}.`;
       buttons.push(h("button", { class: "btn btn-primary", type: "button", disabled: !v.helper.on, onClick: () => void install() }, iconSvg("download", 15), h("span", {}, "Update now")));
-    } else {
+    } else if (v.latest) {
       status = "RAST is up to date";
-      detail = "You have the newest release.";
+      detail = v.checkError
+        ? `The last look for a newer release failed: ${v.checkError}`
+        : "You have the newest release.";
+    } else {
+      status = v.checkError ? "RAST could not look for updates" : "RAST has not looked for updates yet";
+      detail = v.checkError ?? "Check now to ask for the newest release.";
     }
     const checked = v.checkedAt
       ? `${relativeTime(v.checkedAt)}${v.checkError ? " (that look failed)" : ""}`

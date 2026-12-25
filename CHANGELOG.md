@@ -47,6 +47,45 @@ this file by `scripts/changelog-section.sh`.
   to write Docker's output. The worker now sends the output to RAST, which
   adds it to the log as it comes. Every app of the App Catalog is built from
   a Dockerfile.
+- **File Station no longer loses a file when two have the same name.**
+  Restoring two deleted versions of a file from the recycle bin, or copying
+  files of the same name from different folders (search results) in one go,
+  kept only one of them and said both were done. RAST now refuses and names
+  the file, and a restore never replaces a file that is there.
+- **Uploads go to the folder they were dropped in.** Files added while others
+  were still uploading went to the first ones' folder. A failed upload stays
+  in the list with its reason until you dismiss it (it disappeared after four
+  seconds), **Cancel** works for waiting files and while File Station asks
+  about a name, and a read-only folder or a size limit is named as such.
+- **Unzip unpacks archives made by Python and similar tools.** Files stored
+  with permissions but without a file type were left out, and the job said it
+  finished with an empty folder. When links or special files are left out,
+  File Station now says how many.
+- **Long lists in File Station.** Delete, copy, move and restore take
+  everything on a page of up to 500 items (more than 100 failed), folders come
+  first and "file 2" before "file 10" across all pages, the folder tree shows
+  every folder of a large one, and when the last page empties the page before
+  it opens instead of "This folder is empty".
+- **File Station says what went wrong.** A zip that can't be made and the
+  public page of a share link give the reason instead of "error 400", a long
+  copy or unzip is no longer called failed after 15 minutes while it runs, and
+  the progress of one job no longer hides another's.
+- **A mistyped current password no longer signs you out.** Changing the
+  password, making new recovery codes and turning off two-step sign-in in
+  Control Panel → Profile answered a wrong password as an ended session. The
+  API answers 403 for it now, not 401.
+- **Control Panel pages no longer mix.** Opening another page before one had
+  loaded could show both, or the wrong one. Lists that other people change
+  refresh in place without flickering, and a page whose refresh fails keeps
+  what it shows (Storage) or offers **Retry** (Alerts).
+- **Editing accounts, groups and shared folders in Control Panel.** An account
+  that can't be saved says why, a quota you don't touch is not rounded to
+  another size, a double-click opens one editor, saving no longer warns of a
+  change "in another session" that was your own, a shared folder shows the
+  right members on servers with more than 100 accounts, and a group folder
+  with a space in its name can be edited.
+- **Control Panel → Update** no longer says RAST is up to date when it has not
+  checked, or could not.
 
 ### Security
 

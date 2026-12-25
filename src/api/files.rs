@@ -32,7 +32,7 @@ use crate::{
     storage::{
         chunked, extract as archive_extract, ops, safe_path, server, shares, transfer, trash,
         zipstream, Access, EntryDto, LogicalPath, ResolvedPath, DEFAULT_PAGE_SIZE,
-        DEFAULT_TEXT_PREVIEW_BYTES, MAX_BATCH_PATHS, MAX_PAGE_SIZE, MAX_TEXT_PREVIEW_BYTES,
+        DEFAULT_TEXT_PREVIEW_BYTES, MAX_ARCHIVE_PATHS, MAX_PAGE_SIZE, MAX_TEXT_PREVIEW_BYTES,
     },
     terminal::{TerminalClient, MAX_FILE_READ},
 };
@@ -1198,9 +1198,9 @@ pub async fn archive(
         .filter(|value| !value.is_empty())
         .collect();
     let paths = validated_paths(paths)?;
-    if paths.len() > MAX_BATCH_PATHS {
+    if paths.len() > MAX_ARCHIVE_PATHS {
         return Err(AppError::bad_request(format!(
-            "at most {MAX_BATCH_PATHS} items can be downloaded together"
+            "at most {MAX_ARCHIVE_PATHS} items can be downloaded together; download the folder they are in instead"
         )));
     }
     if server::involved(&paths, None) {
@@ -1509,7 +1509,10 @@ async fn server_transfer(
         outcome
     })
     .actor(user)
-    .message(format!("{kind}: {count} item(s)"));
+    .message(format!(
+        "{} {count} item(s)",
+        if moving { "move" } else { "copy" }
+    ));
     let job = state.jobs.submit(spec).await?;
     Ok(Json(json!({"jobId": job, "items": count})))
 }
@@ -1568,7 +1571,10 @@ async fn submit_transfer_job(
         }
     })
     .actor(user)
-    .message(format!("{kind}: {count} item(s)"));
+    .message(format!(
+        "{} {count} item(s)",
+        if copy { "copy" } else { "move" }
+    ));
     state.jobs.submit(spec).await
 }
 
