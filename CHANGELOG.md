@@ -257,6 +257,9 @@ links to its own files and to shared folders it may read.
   same.
 - **Control Panel → Storage** shows a disk once when RAST's files and its own
   data are both on it, and notices line up with the page.
+- **Installing from App Center, and saving in WordCraft and other web apps,
+  waits for its turn.** When RAST wrote something else to its database in the
+  same instant, either could fail with "database error".
 - **A neighbour's cookie signs nobody out.** A page at another name under
   RAST's domain (a web app, RAST Browser) can set a session cookie for the
   whole domain, which browsers may send before RAST's own: of several, the one
