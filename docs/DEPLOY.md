@@ -6,6 +6,9 @@ the **Deploy** workflow ([`.github/workflows/deploy.yml`](../.github/workflows/d
 and installs the build. This is for a server that runs RAST from `main`. For
 releases, use the update paths in [OPERATIONS.md](OPERATIONS.md#updates).
 
+It is off until you turn it on in [step 6](#6-turn-it-on-and-deploy): without a
+runner, every merge would leave a deploy that waits for a day and then fails.
+
 ## The pipeline
 
 Every pull request and every push to `main` runs **CI**
@@ -145,8 +148,8 @@ workflows from contributors**, choose **Require approval for all external
 contributors**, and never approve a fork pull request that changes
 `.github/workflows/` without reading it.
 
-In **Settings → Environments → production** (created by the first Deploy
-run, or create it now), set **Deployment branches and tags** to
+In **Settings → Environments**, create **production**, or let the first Deploy
+run create it. There, set **Deployment branches and tags** to
 **Selected branches and tags** with the rule `main`.
 
 ### 5. Install the runner
@@ -174,7 +177,11 @@ sudo ./svc.sh start
 
 The runner now shows as **Idle** on the Runners page.
 
-### 6. First deploy
+### 6. Turn it on, and deploy
+
+When the runner shows as Idle, add the repository variable `DEPLOY` with the
+value `on` in **Settings → Secrets and variables → Actions → Variables**, and
+make sure **Actions → Deploy** is enabled. Remove the variable to stop deploying.
 
 Run **Actions → Deploy → Run workflow** on `main`, or merge to `main`. Follow
 it in the run's log, or on the server with
@@ -202,6 +209,7 @@ with step 2. This keeps the runner from changing what runs as root.
 
 | Symptom | Cause and fix |
 | --- | --- |
+| Deploy is skipped | The repository variable `DEPLOY` is not `on` (step 6) |
 | Deploy waits for a runner | The runner is offline: `sudo systemctl status 'actions.runner.*'` |
 | `sudo: a password is required` | The sudoers rule is missing or the command path differs (step 2) |
 | `the new binary does not run on this server` | The server's glibc is older than the build needs; see [COMPATIBILITY.md](COMPATIBILITY.md) |
