@@ -6,20 +6,31 @@ import { ApiError } from "../../core/api";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import type { AppContext } from "../../core/app";
-import type { FileEntry } from "../../core/types";
+import type { FileEntry, FileListing } from "../../core/types";
 import { errorMessage, modal } from "../../core/ui";
 import { isAbortError, type AppLifecycle } from "../../components/lifecycle";
 import { isUnavailableError, unavailableReason, unavailableState } from "../../components/states";
 import { formatBytes, formatDateTime } from "../../core/format";
+import { fileCategory, itemCount, typeLabel } from "./explorer";
+import { fileTypeIcon } from "./explorer-icons";
 import { ACCESS_CHANGED_ITEM_MESSAGE, openersFor, previewKind, type TextPayload } from "./types";
 
 const TEXT_PREVIEW_BYTES = 262_144;
 
+export interface QuickLook {
+  /** Another item shows now: File Station selects it too. */
+  shown(entry: FileEntry): void;
+  openFolder(entry: FileEntry): void;
+}
+
 /**
  * Show a file. With `among` (the files around it that have a preview, in the
  * order they are shown), the ones before and after it are a key away.
+ *
+ * With `quick` it is the Finder's Quick Look: any item, folders too, the
+ * arrows go through all of them, and Space closes it again.
  */
-export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry, among: FileEntry[] = []): void {
+export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry, among: FileEntry[] = [], quick: QuickLook | null = null): void {
   let at = among.findIndex((item) => item.path === entry.path);
   let leave = (): void => undefined;
   const body = h("div", { class: "preview-body" });
@@ -36,12 +47,13 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
 
   const show = (item: FileEntry): void => {
     leave();
-    const shown = drawPreview(ctx, lifecycle, item, () => closeModal());
+    const shown = drawPreview(ctx, lifecycle, item, () => closeModal(), quick);
     leave = shown.leave;
+    quick?.shown(item);
     place.textContent = `${at + 1} of ${among.length}`;
     back.disabled = at <= 0;
     forward.disabled = at >= among.length - 1;
-    const title = `Preview — ${item.name}`;
+    const title = quick ? item.name : `Preview — ${item.name}`;
     const dialog = body.closest<HTMLElement>(".modal");
     dialog?.setAttribute("aria-label", title);
     const heading = dialog?.querySelector(".modal-title");
@@ -55,20 +67,44 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     // In a player the arrows go through the film.
     if (event.target instanceof HTMLMediaElement) return;
-    if (event.key === "ArrowLeft") step(-1);
-    else if (event.key === "ArrowRight") step(1);
+    if (event.key === "ArrowLeft" || (quick && event.key === "ArrowUp")) step(-1);
+    else if (event.key === "ArrowRight" || (quick && event.key === "ArrowDown")) step(1);
+    else if (quick && event.key === " ") closeModal();
     else return;
     event.preventDefault();
+    // Space opens it as well: this one is spent.
+    event.stopPropagation();
   };
   const closeModal = modal({
     within: ctx.root,
-    title: `Preview — ${entry.name}`,
+    title: quick ? entry.name : `Preview — ${entry.name}`,
     body,
     wide: true,
     onClose: () => leave(),
   });
-  if (steps) body.closest<HTMLElement>(".modal")?.addEventListener("keydown", onKey);
+  if (steps || quick) body.closest<HTMLElement>(".modal")?.addEventListener("keydown", onKey);
   show(entry);
+}
+
+/** A big icon with what there is to say about an item that has no preview. */
+function drawFacts(ctx: AppContext, entry: FileEntry): HTMLElement {
+  const detail = h("div", { class: "preview-facts-detail" }, entry.kind === "dir" ? typeLabel(entry) : `${typeLabel(entry)} · ${formatBytes(entry.size)}`);
+  if (entry.kind === "dir") {
+    void ctx.api
+      .get<FileListing>("/api/files", { path: entry.path, page: 1, perPage: 1 })
+      .then((listing) => {
+        if (typeof listing?.total === "number") detail.textContent = `${typeLabel(entry)} · ${itemCount(listing.total)}`;
+      })
+      .catch(() => undefined);
+  }
+  return h("div", { class: "preview-facts" }, fileTypeIcon(fileCategory(entry), 112), h("div", { class: "preview-facts-name" }, entry.name), detail);
+}
+
+/** What a file looks like, large: the gallery's stage. */
+export function previewStage(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry): { el: HTMLElement; leave: () => void } {
+  if (previewKind(entry) === null) return { el: drawFacts(ctx, entry), leave: () => undefined };
+  const { parts, leave } = drawPreview(ctx, lifecycle, entry, () => undefined, null);
+  return { el: parts[2] ?? drawFacts(ctx, entry), leave };
 }
 
 /** One file's preview, and what to do when it goes away. */
@@ -77,6 +113,7 @@ function drawPreview(
   lifecycle: AppLifecycle,
   entry: FileEntry,
   close: () => void,
+  quick: QuickLook | null,
 ): { parts: HTMLElement[]; leave: () => void } {
   const kind = previewKind(entry);
   let controller: AbortController | null = null;
@@ -86,14 +123,19 @@ function drawPreview(
   const meta = h(
     "div",
     { class: "preview-meta" },
-    h("span", {}, entry.mime || "unknown type"),
-    h("span", {}, formatBytes(entry.size)),
+    h("span", {}, entry.kind === "dir" ? typeLabel(entry) : entry.mime || "unknown type"),
+    entry.kind === "dir" ? null : h("span", {}, formatBytes(entry.size)),
     h("span", {}, formatDateTime(entry.modifiedAt)),
   );
   const actions = h(
     "div",
     { class: "preview-actions" },
-    actionButton("Download", () => ctx.api.download(entry.path)),
+    entry.kind === "dir"
+      ? actionButton("Open folder", () => {
+          close();
+          quick?.openFolder(entry);
+        })
+      : actionButton("Download", () => ctx.api.download(entry.path)),
   );
   // Apps that open this file (e.g. Notepad for text).
   for (const app of openersFor(ctx.desktop.apps(), entry)) {
@@ -215,6 +257,8 @@ function drawPreview(
         );
       })
       .finally(() => lifecycle.releaseController(request));
+  } else if (quick) {
+    frame.appendChild(drawFacts(ctx, entry));
   } else {
     frame.appendChild(
       h(

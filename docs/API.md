@@ -126,11 +126,15 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | GET | `/api/files/preview?path=` | inline preview for images, PDF, text, video (`mp4`, `m4v`, `webm`, `mov`, `ogv`, `mkv`) and music (`mp3`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `flac`); supports `Range`; sandboxed CSP |
 | GET | `/api/files/text?path=&maxBytes=262144` | `{content, truncated, encoding}` |
 | POST | `/api/files/rename` | `{path, newName}` |
-| POST | `/api/files/copy` | `{paths:[], destDir, onConflict?}` → `{jobId}`; up to 500 paths. `onConflict` says what to do about a name that is taken: `fail` (default; 409, also for two items of the same name from different folders), `rename` (the new one becomes `name (2).ext`, also for a copy into its own folder) or `replace` (what is there goes to the recycle bin, and comes back if the copy fails; two folders become one, file by file; a file for a folder, or an item for itself: 409). Server folders take `fail` only |
-| POST | `/api/files/move` | `{paths:[], destDir, onConflict?}` → `{jobId}`; as for copy; an item inside another one of the list moves with it |
-| POST | `/api/files/delete` | `{paths:[]}` → moves to recycle bin, `{jobId}`; up to 500 paths |
+| POST | `/api/files/copy` | `{paths:[], destDir, onConflict?}` → `{jobId}`; up to 500 paths. `onConflict` says what to do about a name that is taken: `fail` (default; 409, also for two items of the same name from different folders), `rename` (the new one becomes `name (2).ext`, also for a copy into its own folder) or `replace` (what is there goes to the recycle bin, and comes back if the copy fails; two folders become one, file by file; a file for a folder, or an item for itself: 409). Server folders take `fail` only. The finished job says what it made: `items` (paths), and `undo`: whether deleting those takes all of it back |
+| POST | `/api/files/move` | `{paths:[], destDir, onConflict?}` → `{jobId}`; as for copy; an item inside another one of the list moves with it. The finished job has `items:[{from, to}]` and `undo` (false when folders were joined or files replaced) |
+| POST | `/api/files/delete` | `{paths:[]}` → moves to recycle bin, `{jobId}`; up to 500 paths. The finished job has the recycle bin's ids in `trash` |
 | GET | `/api/files/search?q=&path=&type=&page=` | recursive search (bounded) |
 | GET | `/api/files/usage` | `{quotaBytes, usedBytes, trashBytes, byType:{...}}` |
+| GET | `/api/files/tags` | the account's color tags: `{colors, tags:{path:[color]}}` |
+| POST | `/api/files/tags` | `{paths, color, on}`: put a color on items or take it off (`on:false` without `color`: all of them); answers as GET. Server folders have no tags (400) |
+| GET | `/api/files/tagged?color=&page=&perPage=` | the items with one color, from Home and shared folders |
+| GET, POST, DELETE | `/api/files/recents` | the files the account opened last, newest first (`{items:[{…entry, openedAt}]}`) · `{path}`: it opened this file · forget `?path=`, or all |
 | GET | `/api/files/trash?page=` | `{items:[{id, originalPath, sizeBytes, kind, deletedAt}], total}` |
 | POST | `/api/files/trash/restore` | `{ids:[], onConflict?}`; up to 500; 409, and nothing restored, when two of them are versions of the same path or the path is taken; with `onConflict: "rename"` those are restored beside it as `name (2).ext` |
 | POST | `/api/files/trash/delete` | `{ids:[]}` permanent delete (irreversible) |

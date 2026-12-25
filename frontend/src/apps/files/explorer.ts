@@ -5,7 +5,7 @@
 import type { FileEntry, FileRoot } from "../../core/types";
 import { baseName, extension, joinPath, parentPath } from "./types";
 
-export type ExplorerView = "details" | "list" | "medium" | "large";
+export type ExplorerView = "details" | "list" | "medium" | "large" | "columns" | "gallery";
 export type ExplorerSortKey = "name" | "size" | "modified" | "type";
 
 export const EXPLORER_VIEWS: Array<{ id: ExplorerView; label: string; icon: string; shortcut: string }> = [
@@ -13,11 +13,19 @@ export const EXPLORER_VIEWS: Array<{ id: ExplorerView; label: string; icon: stri
   { id: "medium", label: "Medium icons", icon: "grid", shortcut: "Ctrl+Shift+3" },
   { id: "list", label: "List", icon: "list", shortcut: "Ctrl+Shift+5" },
   { id: "details", label: "Details", icon: "details", shortcut: "Ctrl+Shift+6" },
+  { id: "columns", label: "Columns", icon: "columns", shortcut: "Ctrl+Shift+7" },
+  { id: "gallery", label: "Gallery", icon: "gallery", shortcut: "Ctrl+Shift+8" },
 ];
+
+/** The view a file dialog can have: a folder at a time, as a list or icons. */
+export function pickView(view: ExplorerView): ExplorerView {
+  return view === "columns" || view === "gallery" ? "details" : view;
+}
 
 /** The view a stored preference names; the old "list"/"grid" values map over. */
 export function parseView(value: unknown): ExplorerView {
-  if (value === "details" || value === "list" || value === "medium" || value === "large") return value;
+  const known = EXPLORER_VIEWS.find((view) => view.id === value);
+  if (known) return known.id;
   if (value === "grid") return "medium";
   return "details";
 }
@@ -150,6 +158,15 @@ export function sortExplorer(entries: FileEntry[], key: ExplorerSortKey, order: 
     if (diff === 0) return byName(a, b) * (key === "name" ? direction : 1);
     return diff * direction;
   });
+}
+
+/** Whether two lists show the same, in whatever order they came. */
+export function sameEntries(a: FileEntry[], b: FileEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  const mark = (entry: FileEntry): string =>
+    [entry.path, entry.kind, entry.size, entry.modifiedAt, entry.readable, entry.writable, JSON.stringify(entry.server ?? null)].join("|");
+  const marks = new Set(a.map(mark));
+  return b.every((entry) => marks.has(mark(entry)));
 }
 
 /** The server sorts pages by name, size or date; "type" sorts by name there. */

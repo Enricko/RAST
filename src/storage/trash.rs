@@ -17,7 +17,8 @@ use crate::{
     db,
     error::{AppError, AppResult},
     storage::{
-        extract, quota, safe_path, transfer, LogicalPath, ResolvedPath, Storage, MAX_BATCH_PATHS,
+        extract, marks, quota, safe_path, transfer, LogicalPath, ResolvedPath, Storage,
+        MAX_BATCH_PATHS,
     },
 };
 
@@ -182,6 +183,7 @@ pub async fn move_to_trash(
         let _ = transfer::move_path(&payload, &resolved.physical).await;
         return Err(error.into());
     }
+    marks::follow(pool, user.id, &original_path, &marks::trash_place(&id)).await;
     // Something of it could not be deleted: say so. All of it is in the
     // recycle bin as well, and listed there.
     if let Some(error) = left {
@@ -324,6 +326,8 @@ pub async fn restore(
                 .bind(user.id)
                 .execute(pool)
                 .await?;
+            let waiting = marks::trash_place(&plan.record.id);
+            marks::follow(pool, user.id, &waiting, &logical.as_string()).await;
             if plan.in_home && plan.record.size_bytes > 0 {
                 quota::commit(
                     pool,
@@ -384,6 +388,7 @@ pub async fn delete_permanent(
             .bind(user.id)
             .execute(pool)
             .await?;
+        marks::forget_trashed(pool, &record.id).await;
         deleted += 1;
         bytes = bytes.saturating_add(record.size_bytes);
         original_paths.push(record.original_path);
@@ -423,6 +428,7 @@ pub async fn empty(
         original_paths.push(record.original_path.clone());
     }
     for id in removable {
+        marks::forget_trashed(pool, &id).await;
         sqlx::query("DELETE FROM trash WHERE id = ? AND user_id = ?")
             .bind(id)
             .bind(user.id)
@@ -463,6 +469,7 @@ pub async fn cleanup_user_expired(
             .bind(&record.id)
             .execute(pool)
             .await?;
+        marks::forget_trashed(pool, &record.id).await;
         purged += 1;
     }
     Ok(purged)

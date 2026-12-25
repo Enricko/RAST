@@ -32,6 +32,7 @@ pub mod watch;
 
 pub const FILE_CHANGED: &str = "file.changed";
 pub const FILE_QUOTA: &str = "file.quota";
+pub const FILE_MARKS: &str = "file.marks";
 pub const FILES_RESYNC: &str = "files.resync";
 
 /// Who may receive a file event.
@@ -264,6 +265,12 @@ pub async fn publish_quota(events: &EventBus, pool: &SqlitePool, user_id: i64) {
             "userId": user_id,
         }),
     );
+}
+
+/// Tags or recent files of one account changed (`what`), in another window or
+/// on another device.
+pub fn publish_marks(events: &EventBus, user_id: i64, what: &str) {
+    events.publish_user(FILE_MARKS, user_id, json!({ "what": what }));
 }
 
 /// Publish a committed mutation and, when it changed storage usage, a quota

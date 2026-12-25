@@ -30,8 +30,8 @@ use crate::{
     realtime,
     state::AppState,
     storage::{
-        chunked, compress as archive_compress, extract as archive_extract, ops, safe_path, server,
-        shares, transfer, trash, zipstream, Access, EntryDto, LogicalPath, ResolvedPath,
+        chunked, compress as archive_compress, extract as archive_extract, marks, ops, safe_path,
+        server, shares, transfer, trash, zipstream, Access, EntryDto, LogicalPath, ResolvedPath,
         DEFAULT_PAGE_SIZE, DEFAULT_TEXT_PREVIEW_BYTES, MAX_ARCHIVE_PATHS, MAX_PAGE_SIZE,
         MAX_TEXT_PREVIEW_BYTES,
     },
@@ -70,6 +70,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/files/delete", post(delete_paths))
         .route("/api/files/search", get(search))
         .route("/api/files/usage", get(usage))
+        .route("/api/files/tags", get(list_tags).post(set_tags))
+        .route("/api/files/tagged", get(list_tagged))
+        .route(
+            "/api/files/recents",
+            get(list_recents).post(add_recent).delete(forget_recents),
+        )
         .route("/api/files/trash", get(trash_list).delete(trash_empty))
         .route("/api/files/trash/restore", post(trash_restore))
         .route("/api/files/trash/delete", post(trash_delete))
@@ -186,6 +192,22 @@ pub struct UploadIdQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct TrashListQuery {
+    pub page: Option<i64>,
+    #[serde(rename = "perPage")]
+    pub per_page: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TagRequest {
+    pub paths: Vec<String>,
+    /// Left out with `on: false`: every tag of these items.
+    pub color: Option<String>,
+    pub on: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaggedQuery {
+    pub color: String,
     pub page: Option<i64>,
     #[serde(rename = "perPage")]
     pub per_page: Option<i64>,
@@ -1685,6 +1707,98 @@ pub async fn usage(
 // Recycle bin
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Tags and recent files
+// ---------------------------------------------------------------------------
+
+/// GET /api/files/tags — this account's tags: path to colors.
+pub async fn list_tags(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    let tags = marks::tags(&state.db, user.id).await?;
+    Ok(Json(json!({"colors": marks::COLORS, "tags": tags})))
+}
+
+/// POST /api/files/tags — put a color on items, or take it off.
+pub async fn set_tags(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<TagRequest>,
+) -> AppResult<Json<Value>> {
+    let color = body.color.as_deref();
+    marks::set_tag(
+        &state.db,
+        &state.storage,
+        &user,
+        &body.paths,
+        color,
+        body.on,
+    )
+    .await?;
+    realtime::publish_marks(&state.events, user.id, "tags");
+    let tags = marks::tags(&state.db, user.id).await?;
+    Ok(Json(json!({"colors": marks::COLORS, "tags": tags})))
+}
+
+/// GET /api/files/tagged — the items with one color.
+pub async fn list_tagged(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<TaggedQuery>,
+) -> AppResult<Json<Value>> {
+    let (page, per_page) = page_params(query.page, query.per_page);
+    let (items, total) = marks::tagged(
+        &state.db,
+        &state.storage,
+        &user,
+        &query.color,
+        page,
+        per_page,
+    )
+    .await?;
+    Ok(Json(json!({
+        "items": items,
+        "page": page,
+        "perPage": per_page,
+        "total": total,
+    })))
+}
+
+/// GET /api/files/recents — the files this account opened last.
+pub async fn list_recents(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Value>> {
+    let recents = marks::recents(&state.db, &state.storage, &user).await?;
+    let items: Vec<Value> = recents
+        .into_iter()
+        .map(|(entry, opened_at)| {
+            let mut item = json!(entry);
+            item["openedAt"] = json!(opened_at);
+            item
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// POST /api/files/recents — this account opened a file.
+pub async fn add_recent(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<PathQuery>,
+) -> AppResult<Json<Value>> {
+    let path = required_path(&body)?;
+    marks::opened(&state.db, &state.storage, &user, &path).await?;
+    realtime::publish_marks(&state.events, user.id, "recents");
+    Ok(Json(json!({"ok": true})))
+}
+
+/// DELETE /api/files/recents — forget one opened file (`path`), or all.
+pub async fn forget_recents(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<PathQuery>,
+) -> AppResult<Json<Value>> {
+    marks::forget_recents(&state.db, user.id, query.path.as_deref()).await?;
+    realtime::publish_marks(&state.events, user.id, "recents");
+    Ok(Json(json!({"ok": true})))
+}
+
 /// GET /api/files/trash
 pub async fn trash_list(
     State(state): State<AppState>,
@@ -1842,6 +1956,8 @@ pub async fn update_share(
     let dto = shares::update(&state.db, &state.storage, &id, body).await?;
     let renamed = dto.name != before.name;
     if renamed {
+        let (from, to) = (format!("/shared/{}", before.name), dto.path.clone());
+        marks::follow(&state.db, admin.0.id, &from, &to).await;
         if let Ok(extra) = crate::access::affected_users_for_share(&state.db, &dto.name).await {
             affected.extend(extra);
         }
