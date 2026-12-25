@@ -580,6 +580,26 @@ fn log(message: impl AsRef<str>) {
     eprintln!("{}", message.as_ref());
 }
 
+/// Something to look at that does not stop the run. On GitHub it shows on the
+/// run's page.
+fn warn(message: &str) {
+    if env_nonempty("GITHUB_ACTIONS").is_some() {
+        println!("{}", workflow_warning(message));
+    } else {
+        log(format!("warning: {message}"));
+    }
+}
+
+/// GitHub's workflow command for a warning; the message is upstream text, so
+/// it stays on its line.
+fn workflow_warning(message: &str) -> String {
+    let line = message
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    format!("::warning::{line}")
+}
+
 fn now() -> DateTime<Utc> {
     Utc::now().with_nanosecond(0).unwrap_or_else(Utc::now)
 }
@@ -1132,6 +1152,10 @@ struct Plan {
     items: Vec<PlanItem>,
     #[serde(default)]
     dropped: Vec<String>,
+    /// `id@version` of packages whose website did not answer this time: they
+    /// stay as the published catalog has them.
+    #[serde(default)]
+    kept: Vec<String>,
 }
 
 fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -3912,6 +3936,83 @@ fn cmd_previous(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What one package's website has, or `None` for a package nothing here knows
+/// how to look up.
+fn discover_package(
+    cfg: &Config,
+    id: &str,
+    package: &PackageConfig,
+    held: &BTreeSet<String>,
+    token: Option<&str>,
+) -> Option<Result<Vec<PlanItem>, String>> {
+    Some(match id {
+        "python" => discover_python(cfg, package, held, token),
+        "php" => discover_php(cfg, package, held),
+        "go" => discover_go(cfg, package, held),
+        "nodejs" => discover_node(cfg, package, held),
+        "rust" => discover_rust(cfg, package, held),
+        "java" => discover_java(cfg, package, held, token),
+        "bun" => discover_bun(cfg, package, held, token),
+        "deno" => discover_deno(cfg, package, held, token),
+        "dotnet" => discover_dotnet(cfg, package, held),
+        "clang" => discover_clang(cfg, package, held, token),
+        "flutter" => discover_flutter(cfg, package, held),
+        "composer" => discover_composer(cfg, package, held, token),
+        "zig" => discover_zig(cfg, package, held),
+        "kotlin" => discover_kotlin(cfg, package, held, token),
+        "cmake" => discover_cmake(cfg, package, held, token),
+        "gradle" => discover_gradle(cfg, package, held),
+        "maven" => discover_maven(cfg, package, held),
+        released if package.runtime.is_some() => {
+            discover_released_runtime(cfg, released, package, held, token)
+        }
+        app if package.app.is_some() => discover_app(cfg, app, package, held, token),
+        _ => return None,
+    })
+}
+
+/// The versions found, and the packages whose website did not answer (with the
+/// reason). One website that refuses or is down holds up its own package: the
+/// others' new versions, and the renewal of the catalog before it expires, go
+/// ahead. Only when nobody answers is it this run that has a problem.
+#[allow(clippy::type_complexity)]
+fn sort_answers(
+    answers: Vec<(String, Result<Vec<PlanItem>, String>)>,
+) -> Result<(Vec<PlanItem>, Vec<(String, String)>), String> {
+    let asked = answers.len();
+    let mut items = Vec::new();
+    let mut silent = Vec::new();
+    for (package, answer) in answers {
+        match answer {
+            Ok(found) => items.extend(found),
+            Err(reason) => silent.push((package, reason)),
+        }
+    }
+    match silent.first() {
+        Some((package, reason)) if silent.len() == asked => Err(format!(
+            "none of the {asked} packages' websites answered; {package}: {reason}"
+        )),
+        _ => Ok((items, silent)),
+    }
+}
+
+/// `id@version` of what the published catalog has of the packages in `silent`,
+/// without the versions withheld meanwhile.
+fn kept_versions(
+    silent: &[(String, String)],
+    previous: &BTreeMap<String, Value>,
+    held: &BTreeSet<String>,
+) -> Vec<String> {
+    previous
+        .keys()
+        .filter(|key| {
+            let package = key.split('@').next().unwrap_or_default();
+            silent.iter().any(|(id, _)| id == package) && !held.contains(*key)
+        })
+        .cloned()
+        .collect()
+}
+
 fn cmd_discover(
     previous: &Path,
     out: &Path,
@@ -3923,42 +4024,21 @@ fn cmd_discover(
     let held = withheld_set(&cfg.withheld, withhold);
     let token = gh_token();
     let prev = load_previous(Some(previous))?;
-    let mut items = Vec::new();
+    let mut answers = Vec::new();
     for (id, package) in &cfg.packages.entries {
-        let found = match id.as_str() {
-            "python" => discover_python(&cfg, package, &held, token.as_deref())?,
-            "php" => discover_php(&cfg, package, &held)?,
-            "go" => discover_go(&cfg, package, &held)?,
-            "nodejs" => discover_node(&cfg, package, &held)?,
-            "rust" => discover_rust(&cfg, package, &held)?,
-            "java" => discover_java(&cfg, package, &held, token.as_deref())?,
-            "bun" => discover_bun(&cfg, package, &held, token.as_deref())?,
-            "deno" => discover_deno(&cfg, package, &held, token.as_deref())?,
-            "dotnet" => discover_dotnet(&cfg, package, &held)?,
-            "clang" => discover_clang(&cfg, package, &held, token.as_deref())?,
-            "flutter" => discover_flutter(&cfg, package, &held)?,
-            "composer" => discover_composer(&cfg, package, &held, token.as_deref())?,
-            "zig" => discover_zig(&cfg, package, &held)?,
-            "kotlin" => discover_kotlin(&cfg, package, &held, token.as_deref())?,
-            "cmake" => discover_cmake(&cfg, package, &held, token.as_deref())?,
-            "gradle" => discover_gradle(&cfg, package, &held)?,
-            "maven" => discover_maven(&cfg, package, &held)?,
-            released if package.runtime.is_some() => {
-                discover_released_runtime(&cfg, released, package, &held, token.as_deref())?
-            }
-            app if package.app.is_some() => {
-                discover_app(&cfg, app, package, &held, token.as_deref())?
-            }
-            other => {
-                return Err(format!(
-                    "catalog.config.json packages.{other} has no catalog provider"
-                ))
-            }
-        };
-        items.extend(found);
+        let answer = discover_package(&cfg, id, package, &held, token.as_deref())
+            .ok_or_else(|| format!("catalog.config.json packages.{id} has no catalog provider"))?;
+        answers.push((id.clone(), answer));
     }
+    let (mut items, silent) = sort_answers(answers)?;
 
     let prev_versions = previous_manifests(prev.as_ref());
+    let kept = kept_versions(&silent, &prev_versions, &held);
+    for (package, reason) in &silent {
+        warn(&format!(
+            "{package} stays as it is, its website did not answer: {reason}"
+        ));
+    }
     for item in &mut items {
         let key = format!("{}@{}", item.package, item.version);
         item.revision = cfg.revisions.get(&key).copied().unwrap_or(1);
@@ -3999,7 +4079,7 @@ fn cmd_discover(
         .collect();
     let dropped: Vec<String> = prev_versions
         .keys()
-        .filter(|key| !current.contains(*key))
+        .filter(|key| !current.contains(*key) && !kept.contains(key))
         .cloned()
         .collect();
 
@@ -4009,6 +4089,7 @@ fn cmd_discover(
         withheld: held.iter().cloned().collect(),
         items,
         dropped: dropped.clone(),
+        kept,
     };
     write_json(
         out,
@@ -4047,10 +4128,11 @@ fn cmd_discover(
     let changed = has_new || !dropped.is_empty() || refresh || !prev_truthy;
 
     log(format!(
-        "discovered {} versions; new: {}; dropped: {}; refresh: {refresh}",
+        "discovered {} versions; new: {}; dropped: {}; kept: {}; refresh: {refresh}",
         plan.items.len(),
         py_list_repr(&new_labels),
-        py_list_repr(&dropped)
+        py_list_repr(&dropped),
+        py_list_repr(&plan.kept)
     ));
 
     if let Some(path) = github_output {
@@ -6539,6 +6621,7 @@ fn carry_keys(plan: &Plan) -> BTreeSet<String> {
         .iter()
         .filter(|item| item.status == "carry")
         .map(|item| format!("{}@{}", item.package, item.version))
+        .chain(plan.kept.iter().cloned())
         .collect()
 }
 
@@ -6820,6 +6903,12 @@ fn assemble_with_config(
                 item.package, item.version
             ));
         }
+    }
+    if !plan.kept.is_empty() {
+        summary.push(format!(
+            "kept as they were, their website did not answer: {}",
+            plan.kept.join(", ")
+        ));
     }
     let has_new = plan.items.iter().any(|item| item.status == "new");
     let sequence = next_sequence(plan.previous_sequence, has_new);
@@ -8265,6 +8354,7 @@ MCowBQYDK2VwAyEAckXYZF+YAsH3mbVaukQbzqNKfaER3ognkhuqtmZxV4M=\n\
             withheld: Vec::new(),
             items: vec![carry],
             dropped: Vec::new(),
+            kept: Vec::new(),
         };
         let plan_path = dir.path().join("plan.json");
         write_json(&plan_path, &serde_json::to_value(&plan).unwrap()).unwrap();
@@ -8834,6 +8924,7 @@ MCowBQYDK2VwAyEAckXYZF+YAsH3mbVaukQbzqNKfaER3ognkhuqtmZxV4M=\n\
             withheld: Vec::new(),
             items: vec![carry, revalidated, detected],
             dropped: vec!["python@3.11.0".into()],
+            kept: Vec::new(),
         };
         let plan_path = dir.path().join("plan.json");
         write_json(&plan_path, &serde_json::to_value(&plan).unwrap()).unwrap();
@@ -8867,6 +8958,92 @@ MCowBQYDK2VwAyEAckXYZF+YAsH3mbVaukQbzqNKfaER3ognkhuqtmZxV4M=\n\
         assert!(catalog_problems(&doc).unwrap().is_empty());
     }
 
+    /// Assembling writes to the file GITHUB_STEP_SUMMARY names, which is one
+    /// for the whole process: the tests that assemble take turns.
+    fn assembling() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn one_silent_website_holds_up_its_own_package_alone() {
+        let found = || Ok(vec![python_item_for("3.15.0", &["linux-x86_64"], 1)]);
+        let refused = || Err("https://api.adoptium.net/v3 answered HTTP 403".to_string());
+        let (items, silent) = sort_answers(vec![
+            ("java".into(), refused()),
+            ("python".into(), found()),
+            ("bun".into(), Ok(Vec::new())),
+        ])
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(silent.len(), 1);
+        assert_eq!(silent[0].0, "java");
+        assert!(silent[0].1.contains("HTTP 403"));
+
+        // Nobody answers: the run has a problem of its own.
+        let error =
+            sort_answers(vec![("java".into(), refused()), ("go".into(), refused())]).unwrap_err();
+        assert!(error.contains("none of the 2") && error.contains("HTTP 403"));
+        assert!(sort_answers(Vec::new()).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_silent_website_leaves_its_package_as_published() {
+        let cfg = test_config();
+        let dir = tempfile::tempdir().unwrap();
+        let previous_dir = dir.path().join("previous");
+        let published = ["3.12.1", "3.13.0", "3.14.2"]
+            .map(|version| previous_manifest(&cfg, version, &["linux-x86_64"]));
+        write_previous_catalog(&previous_dir, 4, published.to_vec());
+        let previous = load_previous(Some(&previous_dir)).unwrap();
+        let previous = previous_manifests(previous.as_ref());
+
+        // Withheld meanwhile: that one leaves, also while its website is silent.
+        let held = BTreeSet::from(["python@3.13.0".to_string()]);
+        let silent = |package: &str| vec![(package.to_string(), "answered HTTP 403".to_string())];
+        assert!(kept_versions(&silent("java"), &previous, &held).is_empty());
+        let kept = kept_versions(&silent("python"), &previous, &held);
+        assert_eq!(kept, ["python@3.12.1", "python@3.14.2"]);
+
+        let plan = Plan {
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            previous_sequence: 4,
+            dropped: vec!["python@3.13.0".into()],
+            kept,
+            ..Plan::default()
+        };
+        let plan_path = dir.path().join("plan.json");
+        write_json(&plan_path, &serde_json::to_value(&plan).unwrap()).unwrap();
+        let results = dir.path().join("results");
+        fs::create_dir_all(&results).unwrap();
+        let out = dir.path().join("catalog.json");
+        let turn = assembling();
+        assemble_with_config(&cfg, &plan_path, &previous_dir, &results, None, &out).unwrap();
+        drop(turn);
+
+        let doc: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        assert_eq!(doc["sequence"], 5);
+        let after = previous_manifests(Some(&doc));
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            ["python@3.12.1", "python@3.14.2"]
+        );
+        for (key, manifest) in &after {
+            assert_eq!(manifest, &previous[key], "{key} changed");
+        }
+        // A plan written by a RAST before this one says nothing about it.
+        let older: Plan = serde_json::from_value(json!({"previousSequence": 4})).unwrap();
+        assert!(older.kept.is_empty());
+    }
+
+    #[test]
+    fn a_warning_stays_on_its_line() {
+        assert_eq!(
+            workflow_warning("java: 100% down\r\n::error::x"),
+            "::warning::java: 100%25 down%0D%0A::error::x"
+        );
+    }
+
     #[test]
     fn assemble_keeps_previous_targets_and_records_failed_versions() {
         let cfg = test_config();
@@ -8888,6 +9065,7 @@ MCowBQYDK2VwAyEAckXYZF+YAsH3mbVaukQbzqNKfaER3ognkhuqtmZxV4M=\n\
             withheld: Vec::new(),
             items: vec![carry, revalidated, failing],
             dropped: Vec::new(),
+            kept: Vec::new(),
         };
         let plan_path = dir.path().join("plan.json");
         write_json(&plan_path, &serde_json::to_value(&plan).unwrap()).unwrap();
@@ -8910,11 +9088,13 @@ MCowBQYDK2VwAyEAckXYZF+YAsH3mbVaukQbzqNKfaER3ognkhuqtmZxV4M=\n\
         )
         .unwrap();
         let summary_path = dir.path().join("summary.md");
-        // Only this test reads GITHUB_STEP_SUMMARY.
+        // Only this test sets GITHUB_STEP_SUMMARY.
+        let turn = assembling();
         env::set_var("GITHUB_STEP_SUMMARY", &summary_path);
         let out = dir.path().join("out/catalog.json");
         assemble_with_config(&cfg, &plan_path, &previous_dir, &results_dir, None, &out).unwrap();
         env::remove_var("GITHUB_STEP_SUMMARY");
+        drop(turn);
 
         let doc: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
         assert_eq!(doc["sequence"], 6, "interim +1, final +2");

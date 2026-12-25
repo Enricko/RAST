@@ -214,7 +214,9 @@ were replaced by re-publishing those versions with a revision bump
 
 1. **discover** — verify the published catalog (signature, sequence), query
    go.dev, nodejs.org, python-build-standalone and php.net, and keep the
-   tracked release lines (`catalog.config.json`).
+   tracked release lines (`catalog.config.json`). A package whose website does
+   not answer stays as the published catalog has it (`kept` in the plan, a
+   warning on the run's page); the run fails only when nobody answers.
 2. **announce** — when something is new, publish an interim catalog
    (sequence + 1) listing it under `detected` (`verifying` / `building`). RAST
    shows *New upstream version detected*. Versions already in the catalog

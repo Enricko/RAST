@@ -47,6 +47,12 @@ this file by `scripts/changelog-section.sh`.
   to write Docker's output. The worker now sends the output to RAST, which
   adds it to the log as it comes. Every app of the App Catalog is built from
   a Dockerfile.
+- **Catalog: one website that is down no longer holds up every update.**
+  `rast catalog discover` stopped when a single website refused it (Adoptium,
+  for Java, answers GitHub with "403" now and then), and App Center got
+  nothing new until it answered again. That package now stays as it is and
+  the others go ahead; the run shows a warning. The renewal of the catalog
+  before it expires goes ahead too.
 
 ### Planned
 
