@@ -14,6 +14,20 @@ use super::firewall::{app_profile, parse_added_rule, port_ranges, sh_quote, Adde
 /// Tailscale's own address range: where its devices come from.
 const TAILSCALE_RANGE: &str = "100.64.0.0/10";
 
+/// A private IPv4 network, or IPv6's equivalent.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+pub fn is_tailscale(ip: IpAddr) -> bool {
+    let range: IpNet = "100.64.0.0/10".parse().expect("a network");
+    let range6: IpNet = "fd7a:115c:a1e0::/48".parse().expect("a network");
+    range.contains(&ip) || range6.contains(&ip)
+}
+
 /// Who may use a port. `everyone` includes the other two.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

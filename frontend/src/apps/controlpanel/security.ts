@@ -1,5 +1,5 @@
 // Control Panel → Security, laid out like a NAS control panel: Overview
-// (what needs a look), Ports & Firewall, Certificates, Sign-in & Blocking
+// (what needs a look), Ports & Firewall, Domains, Sign-in & Blocking
 // and Advanced; the bigger tabs have a second row of tabs
 // (security-places.ts). Missing tools install with one click. Settings end
 // with Reset / Apply; every tab follows `security.changed` live.
@@ -13,6 +13,7 @@ import { debounceTask, getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
 import { renderAdvisorPanel } from "./advisor";
 import { renderCertificatePanel } from "./certificates";
+import { renderDomainsPanel } from "./domains";
 import { renderFail2banPanel } from "./fail2ban";
 import { renderFirewallPanel, renderProtectionPanel } from "./firewall";
 import { installBox, jobTracker } from "./installer";
@@ -80,6 +81,7 @@ const RENDERERS: Record<string, PanelRenderer> = {
   iptables: renderIptablesPanel,
   fail2ban: renderFail2banPanel,
   protection: renderProtectionPanel,
+  domains: renderDomainsPanel,
   certificate: renderCertificatePanel,
   advanced: renderAdvancedPanel,
 };

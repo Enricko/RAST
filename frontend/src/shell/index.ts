@@ -69,6 +69,12 @@ export async function boot(root: HTMLElement): Promise<void> {
   let signIn = 0;
   const onAuthenticated = (me: MeResponse): void => {
     handlingLostSession = false;
+    // A domain for people with an account sent this visitor here to sign in.
+    const back = enterAddress(window.location.search);
+    if (back && !me.user.mustChangePassword && !me.mustSetupTwoFactor) {
+      window.location.replace(back);
+      return;
+    }
     desktop?.dispose();
     desktop = null;
     const attempt = ++signIn;
@@ -153,6 +159,14 @@ export async function boot(root: HTMLElement): Promise<void> {
       renderFatal(deps, "RAST is not ready", apiErrorMessage(error));
     }
   }
+}
+
+/** `/?enter=notes.example.com&to=/x`: where RAST gives the ticket for it. */
+function enterAddress(search: string): string | null {
+  const query = new URLSearchParams(search);
+  const domain = query.get("enter");
+  if (!domain) return null;
+  return `/api/domains/enter?${new URLSearchParams({ domain, to: query.get("to") ?? "/" }).toString()}`;
 }
 
 function renderFatal(deps: ShellDeps, title: string, detail: string): void {

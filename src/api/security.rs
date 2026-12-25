@@ -6,13 +6,14 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
-    auth::{AdminUser, ClientIp, PeerAddr},
+    auth::{AdminUser, AuthUser, ClientIp, PeerAddr},
     error::AppResult,
     security::{advisor, autoblock, certs, fail2ban, firewall, guard, policy, ports},
     state::AppState,
+    studio::{self, server_domains},
 };
 
 pub fn routes() -> Router<AppState> {
@@ -21,6 +22,16 @@ pub fn routes() -> Router<AppState> {
         .route("/api/security/advisor", get(get_advisor))
         .route("/api/security/ports", get(get_ports))
         .route("/api/security/ports/access", post(port_access))
+        .route(
+            "/api/security/domains",
+            get(get_domains).post(add_domain).patch(change_domain),
+        )
+        .route("/api/security/domains/remove", post(remove_domain))
+        .route("/api/security/domains/check", post(check_domain))
+        .route("/api/security/domains/record", post(record_domain))
+        .route("/api/security/domains/zones", get(domain_zones))
+        .route("/api/security/domains/cloudflare", post(set_cloudflare))
+        .route("/api/domains/enter", get(enter_domain))
         .route("/api/security/guard", get(get_guard))
         .route("/api/security/guard/keep", post(guard_keep))
         .route("/api/security/guard/undo", post(guard_undo))
@@ -102,6 +113,131 @@ async fn port_access(
     Json(body): Json<ports::AccessBody>,
 ) -> AppResult<Json<Value>> {
     Ok(Json(ports::set_access(&state, &admin.0, ip.0, body).await?))
+}
+
+/// GET /api/security/domains — names that lead to programs here, and the
+/// ones looked after elsewhere.
+async fn get_domains(State(state): State<AppState>, _admin: AdminUser) -> AppResult<Json<Value>> {
+    Ok(Json(server_domains::view(&state).await?))
+}
+
+/// POST /api/security/domains — `{domain, port, label, who}`.
+async fn add_domain(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<server_domains::NewDomain>,
+) -> AppResult<Json<Value>> {
+    server_domains::add(&state, &admin.0, &ip.as_string(), body).await?;
+    Ok(Json(server_domains::view(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DomainName {
+    pub domain: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DomainChange {
+    pub domain: String,
+    #[serde(flatten)]
+    pub patch: server_domains::DomainPatch,
+}
+
+/// PATCH /api/security/domains — `{domain, port?, label?, who?, enabled?}`.
+async fn change_domain(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<DomainChange>,
+) -> AppResult<Json<Value>> {
+    server_domains::update(&state, &admin.0, &ip.as_string(), &body.domain, body.patch).await?;
+    Ok(Json(server_domains::view(&state).await?))
+}
+
+async fn remove_domain(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<DomainName>,
+) -> AppResult<Json<Value>> {
+    server_domains::remove(&state, &admin.0, &ip.as_string(), &body.domain).await?;
+    Ok(Json(server_domains::view(&state).await?))
+}
+
+/// POST /api/security/domains/check — look where it leads now.
+async fn check_domain(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Json(body): Json<DomainName>,
+) -> AppResult<Json<Value>> {
+    server_domains::check(&state, &body.domain).await?;
+    Ok(Json(server_domains::view(&state).await?))
+}
+
+/// POST /api/security/domains/record — make its DNS record at Cloudflare.
+async fn record_domain(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<DomainName>,
+) -> AppResult<Json<Value>> {
+    let made = server_domains::make_record(&state, &admin.0, &ip.as_string(), &body.domain).await?;
+    let mut view = server_domains::view(&state).await?;
+    view["made"] = json!(made);
+    Ok(Json(view))
+}
+
+/// GET /api/security/domains/zones — domains whose names can lead here with
+/// a DNS record alone.
+async fn domain_zones(State(state): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    Json(json!({ "zones": studio::domains::zones(&state).await }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloudflareBody {
+    /// Empty: forget it.
+    pub token: String,
+}
+
+/// POST /api/security/domains/cloudflare — the token RAST makes DNS records
+/// with (Web Apps uses the same one).
+async fn set_cloudflare(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<CloudflareBody>,
+) -> AppResult<Json<Value>> {
+    studio::cloudflare::set_token(&state, &body.token).await?;
+    let forgotten = body.token.trim().is_empty();
+    crate::audit::record_with_events(
+        &state.db,
+        &state.events,
+        crate::audit::AuditLog::new("security.domains.cloudflare")
+            .actor(&admin.0)
+            .ip(ip.as_string())
+            .object("domain", "cloudflare")
+            .detail(if forgotten {
+                "forgot the Cloudflare token"
+            } else {
+                "gave a Cloudflare token"
+            })
+            .success(),
+    )
+    .await;
+    crate::security::changed(&state, "domains", json!({}));
+    Ok(Json(server_domains::view(&state).await?))
+}
+
+/// GET /api/domains/enter — `?domain=&to=`: a ticket for a domain that is for
+/// people signed in to RAST. Any account; the desktop's page comes here once
+/// somebody has signed in.
+async fn enter_domain(
+    State(state): State<AppState>,
+    user: AuthUser,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    server_domains::enter(&state, &user, &uri).await
 }
 
 /// GET /api/security/guard — a firewall change that waits for "keep".

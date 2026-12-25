@@ -19,7 +19,14 @@ export const SECURITY_TABS: SecurityTab[] = [
       { id: "firewall", label: "Firewall" },
     ],
   },
-  { id: "certificates", label: "Certificates", parts: [{ id: "certificate", label: "Certificates" }] },
+  {
+    id: "names",
+    label: "Domains",
+    parts: [
+      { id: "domains", label: "Domains" },
+      { id: "certificate", label: "Certificates" },
+    ],
+  },
   {
     id: "signin",
     label: "Sign-in & Blocking",
