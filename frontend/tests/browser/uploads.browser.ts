@@ -124,13 +124,14 @@ async function run(): Promise<void> {
   landed.length = 0;
   const inTrip = (path: string) => ({ file: file(path.split("/").pop() ?? ""), path: `Trip/${path}` });
   uploads.enqueueTree(
-    { files: [inTrip("2026/p1.txt"), inTrip("2026/p2.txt"), inTrip("there/p3.txt"), inTrip(".DS_Store")], folders: ["Trip", "Trip/2026", "Trip/there", "Trip/empty"] },
+    { files: [inTrip("there/p3.txt"), inTrip("2026/p10.txt"), inTrip("2026/p2.txt"), inTrip("2026/p1.txt"), inTrip(".DS_Store")], folders: ["Trip", "Trip/2026", "Trip/there", "Trip/empty"] },
     "/B",
   );
   await settle(500);
-  check("a folder's files land in it", landed.sort().join() === "/B/Trip/2026/p1.txt,/B/Trip/2026/p2.txt,/B/Trip/there/p3.txt", landed.join());
+  check("a folder's files land in it", landed.sort().join() === "/B/Trip/2026/p1.txt,/B/Trip/2026/p10.txt,/B/Trip/2026/p2.txt,/B/Trip/there/p3.txt", landed.join());
   check("each folder is made once, the empty one too", [...made].sort().join() === "/B/Trip,/B/Trip/2026,/B/Trip/empty", made.join());
-  check("the list names a file with its folder", Boolean(row("Trip/2026/p1.txt")), rows().map((el) => el.textContent).join("|"));
+  const listed = rows().map((el) => el.querySelector(".upload-name")?.textContent ?? "").filter((name) => name.startsWith("Trip/"));
+  check("the list names files with their folder, in order", listed.join() === "Trip/2026/p1.txt,Trip/2026/p2.txt,Trip/2026/p10.txt,Trip/there/p3.txt", listed.join());
 
   // Three taken names, one answer.
   landed.length = 0;

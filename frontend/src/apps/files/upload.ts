@@ -158,7 +158,10 @@ export class UploadManager {
 
   /** Upload folders with everything in them into `targetDir`. */
   enqueueTree(tree: DroppedTree, targetDir: string): void {
-    const files = tree.files.filter(({ file }) => !isLeftBehind(file.name));
+    // Browsers hand a folder's files over in any order.
+    const files = tree.files
+      .filter(({ file }) => !isLeftBehind(file.name))
+      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
     this.add(
       files.map(({ file, path }) => {
         const folder = path.split("/").slice(0, -1).filter(Boolean);
