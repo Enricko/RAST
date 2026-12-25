@@ -25,12 +25,18 @@ this file by `scripts/changelog-section.sh`.
   the firewall's switch too. Closing SSH, or the port you came in by, asks first.
 - **Ports that Docker opens** past the firewall are shown as open, and RAST can
   close them or limit them to your network and Tailscale, also after a restart.
+- **Domains** for any program or container of the server, not only web apps:
+  Control Panel → Security → Domains gives `notes.example.com` to what runs on
+  a port. Each domain is for people with a RAST account, for your network and
+  Tailscale, or for everyone. RAST shows where the way to it stops, and adds the
+  DNS record at Cloudflare once it has a token. Domains stay open while RAST
+  restarts. The database moves to schema 54.
 - **Automatic security updates** (unattended-upgrades) install with one click.
 
 ### Changed
 
 - Control Panel → Security has five tabs instead of eight: Overview, Ports &
-  Firewall, Certificates, Sign-in & Blocking and Advanced. Older links and
+  Firewall, Domains, Sign-in & Blocking and Advanced. Older links and
   search lead to the same pages.
 
 ### Security

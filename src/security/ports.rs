@@ -24,7 +24,7 @@ use super::{
     docker_ports::{self, Closed},
     firewall::{parse_added_rule, run_root, section, sections, sh_quote, AddedRule},
     guard,
-    reach::{self, Access, Lan, Net, Step, Target},
+    reach::{self, is_private, is_tailscale, Access, Lan, Net, Step, Target},
 };
 use crate::{
     auth::AuthUser,
@@ -153,6 +153,9 @@ pub struct PortView {
     /// Who the rules would let in; differs from `access` when the program
     /// listens on some addresses only.
     pub allowed: Access,
+    /// The one address it answers on, unless `localhost` reaches it too.
+    #[serde(skip)]
+    pub only_at: Option<IpAddr>,
     /// The program answers on Tailscale's address only.
     pub only_tailscale: bool,
     /// Particular addresses with a rule of their own.
@@ -353,20 +356,6 @@ fn owner(cgroup: &str, containers: &[Container]) -> (Option<String>, Option<Stri
     (None, service)
 }
 
-/// A private IPv4 network, or IPv6's equivalent.
-fn private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
-    }
-}
-
-fn is_tailscale(ip: IpAddr) -> bool {
-    let range: IpNet = "100.64.0.0/10".parse().expect("a network");
-    let range6: IpNet = "fd7a:115c:a1e0::/48".parse().expect("a network");
-    range.contains(&ip) || range6.contains(&ip)
-}
-
 /// Interfaces and default routes → how the server is connected.
 fn parse_net(addr: &str, routes: &[&str], devices: &[String]) -> Net {
     let mut net = Net::default();
@@ -399,7 +388,7 @@ fn parse_net(addr: &str, routes: &[&str], devices: &[String]) -> Net {
             if !real {
                 continue;
             }
-            if private(ip) {
+            if is_private(ip) {
                 if ip.is_ipv4() && matches!(ip, IpAddr::V4(v4) if v4.is_link_local()) {
                     continue;
                 }
@@ -502,6 +491,8 @@ pub fn parse_report(stdout: &str, rast_port: u16, now: i64) -> PortsReport {
     #[derive(Default)]
     struct Found {
         everywhere: bool,
+        loopback: bool,
+        at: Option<IpAddr>,
         tailscale: bool,
         outside: bool,
         program: Option<String>,
@@ -517,6 +508,8 @@ pub fn parse_report(stdout: &str, rast_port: u16, now: i64) -> PortsReport {
             None => None,
             Some(ip) => Some(ip),
         };
+        entry.loopback |= ip == Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        entry.at = entry.at.or(ip);
         if interface == Some("lo") || ip.is_some_and(|ip| ip.is_loopback()) {
             return;
         }
@@ -525,7 +518,7 @@ pub fn parse_report(stdout: &str, rast_port: u16, now: i64) -> PortsReport {
         if over_tailscale {
             entry.tailscale = true;
         } else if ip
-            .is_none_or(|ip| net.lan.iter().any(|lan| lan.network.contains(&ip)) || !private(ip))
+            .is_none_or(|ip| net.lan.iter().any(|lan| lan.network.contains(&ip)) || !is_private(ip))
         {
             entry.outside = true;
         }
@@ -633,6 +626,7 @@ pub fn parse_report(stdout: &str, rast_port: u16, now: i64) -> PortsReport {
                 everyone: allowed.everyone && outside,
             },
             allowed,
+            only_at: entry.at.filter(|_| !entry.everywhere && !entry.loopback),
             only_tailscale: on_tailscale && !outside,
             port,
             name,
@@ -1148,6 +1142,9 @@ udp UNCONN 0 0 *:48543 *:* users:((\"cloudflared\",pid=70,fd=7))\n\
         assert_eq!(who(&at(&report, "tcp", 631)), (false, true, false));
         // Bound to Tailscale's address.
         let notes = at(&report, "tcp", 3080);
+        assert_eq!(notes.only_at, Some("100.106.80.24".parse().unwrap()));
+        assert_eq!(at(&report, "tcp", 5432).only_at, None);
+        assert_eq!(monitor.only_at, None);
         assert_eq!(notes.name, "notes");
         assert!(notes.only_tailscale);
         assert_eq!(who(&notes), (false, true, false));

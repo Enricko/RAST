@@ -185,6 +185,7 @@ async fn serve_release(
             "This app is not running right now. Try again in a moment.",
         );
     };
+    let _ = stream.set_nodelay(true);
     let proto = match site {
         Site::Domain { proto, .. } => proto,
         Site::Path(_) => match state.config.public_url.as_deref() {
@@ -308,19 +309,21 @@ async fn serve_static_from_dir(
 }
 
 /// Pass a request to the app's server and its answer back.
-async fn proxy(
-    stream: TcpStream,
+pub(super) async fn proxy<S>(
+    stream: S,
     subpath: &str,
     mut request: Request,
     site: &Site,
     proto: &'static str,
     visitor: Option<IpAddr>,
-) -> Response {
+) -> Response
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let bad = |message: String| {
         tracing::debug!(%message, "a web app did not answer");
         (StatusCode::BAD_GATEWAY, "the app did not answer").into_response()
     };
-    let _ = stream.set_nodelay(true);
     let (mut sender, connection) =
         match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
             Ok(pair) => pair,

@@ -703,7 +703,14 @@ and works again when they may.
   Docker opens its ports past the firewall (ufw); RAST shows that and can close
   them too. The **Firewall** part turns ufw on and off, lists every rule and
   shows what was turned away.
-- **Certificates** watches the SSL certificates of your domains.
+- **Domains** gives a program or container of this server a name of its own,
+  such as `notes.example.com`. **Add domain**, choose what it opens and who may
+  open it: people with a RAST account (they sign in to RAST first), your
+  network and Tailscale, or everyone. RAST follows the name the way visitors do
+  and shows the step where it stops: DNS, the tunnel, HTTPS or the program. With
+  a Cloudflare Tunnel on the server no port has to be open. Give RAST a
+  Cloudflare token and it adds the DNS record as well; it never changes a record
+  that is there. **Certificates**, beside it, watches when certificates expire.
 - **Sign-in & Blocking** holds session, 2-factor and lockout rules, **Auto
   Block** of addresses that keep guessing, and fail2ban for SSH.
 - **Advanced** shows iptables and the CPU's protections.

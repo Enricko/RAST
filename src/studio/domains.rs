@@ -50,6 +50,7 @@ use tokio::{
 use super::{
     changed, get_project, owner_may_run,
     serve::{self, Front},
+    server_domains,
     tunnel::Tunnel,
     SandboxProject,
 };
@@ -86,7 +87,7 @@ const CONNECT: Duration = Duration::from_secs(4);
 /// How often the background looks for domains to check.
 const ROUND: Duration = Duration::from_secs(30);
 /// The pauses between the checks after a domain or a record was added.
-const SOON: [Duration; 5] = [
+pub(super) const SOON: [Duration; 5] = [
     Duration::from_secs(3),
     Duration::from_secs(5),
     Duration::from_secs(10),
@@ -867,7 +868,7 @@ pub fn clean_domain(raw: &str) -> AppResult<String> {
 }
 
 /// The host RAST itself is at.
-fn rast_host(config: &Config) -> Option<String> {
+pub(super) fn rast_host(config: &Config) -> Option<String> {
     let url: axum::http::Uri = config.public_url.as_deref()?.parse().ok()?;
     Some(url.host()?.to_ascii_lowercase())
 }
@@ -926,6 +927,12 @@ pub async fn add(state: &AppState, project: &SandboxProject, raw: &str) -> AppRe
     }
     if let Some(name) = site::owner(&state.db, &domain).await? {
         return Err(AppError::conflict(format!("{domain} belongs to {name}")));
+    }
+    if let Some(there) = server_domains::find(&state.db, &domain).await? {
+        return Err(AppError::conflict(format!(
+            "{domain} leads to {} (Control Panel → Security → Domains)",
+            there.label
+        )));
     }
     if let Some(there) = find(&state.db, &domain).await? {
         let owner = get_project(&state.db, &there.project_id).await?;
@@ -1059,12 +1066,16 @@ pub fn check_base_soon(state: &AppState) {
 /// Check domains that wait every minute for a day after something changed,
 /// later every half hour, and the live ones four times a day.
 fn due(domain: &Domain, now: i64) -> bool {
-    let Some(checked) = domain.checked_at else {
+    is_due(&domain.state, domain.changed_at, domain.checked_at, now)
+}
+
+pub(super) fn is_due(state: &str, changed_at: i64, checked_at: Option<i64>, now: i64) -> bool {
+    let Some(checked) = checked_at else {
         return true;
     };
-    let every = if domain.state == "live" {
+    let every = if state == "live" {
         6 * 60 * MINUTE
-    } else if now - domain.changed_at < 24 * 60 * MINUTE {
+    } else if now - changed_at < 24 * 60 * MINUTE {
         MINUTE
     } else {
         30 * MINUTE
@@ -1086,6 +1097,9 @@ pub fn spawn(state: AppState) {
             before = Some(found);
             if let Err(error) = round(&state, other).await {
                 tracing::warn!(%error, "cannot read the web apps' domains");
+            }
+            if let Err(error) = server_domains::round(&state, other).await {
+                tracing::warn!(%error, "cannot read the programs' domains");
             }
             tokio::time::sleep(ROUND).await;
         }
@@ -1121,10 +1135,10 @@ async fn round(state: &AppState, all: bool) -> AppResult<()> {
 // ---------------------------------------------------------------- the way
 
 /// What a check found.
-struct Look {
-    state: String,
-    detail: String,
-    dns: Dns,
+pub(super) struct Look {
+    pub state: String,
+    pub detail: String,
+    pub dns: Dns,
 }
 
 /// The way visitors are meant to take, as RAST knows it.
@@ -1957,13 +1971,20 @@ fn came_by(headers: &HeaderMap, peer: Option<IpAddr>, config: &Config) -> Option
     }
 }
 
-/// Refuse a name for an app package's address ([`crate::apphost::site`])
-/// that leads elsewhere already: to RAST, or to a web app.
+/// Refuse a name for an app package's address ([`crate::apphost::site`]) or
+/// a program ([`super::server_domains`]) that leads elsewhere already: to
+/// RAST, to a web app or to a program.
 pub(crate) async fn refuse_taken(state: &AppState, name: &str) -> AppResult<()> {
     if rast_host(&state.config).as_deref() == Some(name) {
         return Err(AppError::conflict(
             "RAST itself is at this address; choose another one",
         ));
+    }
+    if let Some(there) = server_domains::find(&state.db, name).await? {
+        return Err(AppError::conflict(format!(
+            "{name} leads to {} (Control Panel → Security → Domains)",
+            there.label
+        )));
     }
     let project = match find(&state.db, name).await? {
         Some(domain) => get_project(&state.db, &domain.project_id).await?,
@@ -1988,20 +2009,62 @@ pub(crate) async fn refuse_taken(state: &AppState, name: &str) -> AppResult<()> 
 /// Follow a name the way visitors do: its state (`live` when it opens here)
 /// and where the way stops, in a sentence.
 pub(crate) async fn where_it_leads(state: &AppState, name: &str) -> (String, String) {
-    let nothing_yet = Domain {
+    let found = follow(state, name, "waiting", "", &Dns::default(), None).await;
+    (found.state, found.detail)
+}
+
+/// The same with all that was found; what was known before stands while this
+/// server cannot ask DNS.
+pub(super) async fn follow(
+    state: &AppState,
+    name: &str,
+    known: &str,
+    detail: &str,
+    dns: &Dns,
+    checked_at: Option<i64>,
+) -> Look {
+    let before = Domain {
         domain: name.to_string(),
         project_id: String::new(),
-        state: "waiting".into(),
-        detail: String::new(),
-        dns: Dns::default(),
+        state: known.into(),
+        detail: detail.into(),
+        dns: dns.clone(),
         record: None,
         records: Vec::new(),
         created_at: 0,
         changed_at: 0,
-        checked_at: None,
+        checked_at,
     };
-    let found = look(state, name, name, &nothing_yet).await;
-    (found.state, found.detail)
+    look(state, name, name, &before).await
+}
+
+/// The address the internet sees this server at, asked of Cloudflare at one
+/// of its own addresses (`1.1.1.1` for IPv4).
+pub(super) async fn own_address(at: &str) -> Option<IpAddr> {
+    const HOST: &str = "one.one.one.one";
+    let at: IpAddr = at.parse().ok()?;
+    let stream = timeout(CONNECT, TcpStream::connect(SocketAddr::new(at, 443)))
+        .await
+        .ok()?
+        .ok()?;
+    let name = rustls_pki_types::ServerName::try_from(HOST).ok()?;
+    let tls = timeout(CONNECT, tls_connector().ok()?.connect(name, stream))
+        .await
+        .ok()?
+        .ok()?;
+    let found = timeout(STEP, fetch(tls, HOST, "/cdn-cgi/trace", MAX_DOH))
+        .await
+        .ok()?
+        .ok()?;
+    traced_address(&found.text)
+}
+
+/// `ip=203.0.113.7` in Cloudflare's trace.
+fn traced_address(text: &str) -> Option<IpAddr> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("ip="))?
+        .parse()
+        .ok()
 }
 
 async fn serve_domain(State(state): State<Front>, request: Request) -> Response {
@@ -2027,6 +2090,7 @@ async fn serve_domain(State(state): State<Front>, request: Request) -> Response 
             if find(&state.db, &name).await?.is_some()
                 || is_check_name(&state.db, &name).await
                 || site::find(&state.db, &name).await?.is_some()
+                || server_domains::find(&state.db, &name).await?.is_some()
             {
                 return Ok(true);
             }
@@ -2057,7 +2121,19 @@ async fn serve_domain(State(state): State<Front>, request: Request) -> Response 
                     let proto = came_by(request.headers(), peer, &state.config);
                     site::serve(&state.config, &found, &host, proto, request).await
                 }
-                Ok(None) => serve_base_name(&state, &host, request).await,
+                Ok(None) => match server_domains::find(&state.db, &host).await {
+                    Ok(Some(_)) if request.uri().path() == PROBE_PATH => probe_answer(&state),
+                    Ok(Some(found)) => {
+                        let peer = request
+                            .extensions()
+                            .get::<ConnectInfo<SocketAddr>>()
+                            .map(|info| info.0.ip());
+                        let proto = came_by(request.headers(), peer, &state.config);
+                        server_domains::serve(&state, found, &host, proto, request).await
+                    }
+                    Ok(None) => serve_base_name(&state, &host, request).await,
+                    Err(e) => e.into_response(),
+                },
                 Err(e) => e.into_response(),
             }
         }
@@ -2202,6 +2278,14 @@ mod tests {
     }
 
     const ID: &str = "1b2c3d4e-0000-4000-8000-123456789abc";
+
+    #[test]
+    fn reads_this_servers_address() {
+        let text = "fl=1f1\nh=one.one.one.one\nip=203.0.113.7\nts=1\n";
+        assert_eq!(traced_address(text), Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(traced_address("ip=nonsense"), None);
+        assert_eq!(traced_address(""), None);
+    }
 
     #[test]
     fn domains_are_names_on_their_own() {

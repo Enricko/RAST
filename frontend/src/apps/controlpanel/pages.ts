@@ -119,7 +119,7 @@ export function pageDescription(id: string, isAdmin: boolean): string {
     case "network":
       return "Server name, gateway, DNS, network interfaces and routes";
     case "security":
-      return "What needs a look, open ports, the firewall, certificates and sign-in protection";
+      return "What needs a look, open ports, domains, certificates and sign-in protection";
     case "hardware":
       return "Video encoders, who uses them and which apps may";
     case "alerts":
@@ -151,6 +151,7 @@ export const SEARCH: SearchEntry[] = [
   { tab: "security", section: "overview", label: "Overview", words: "security advisor check safe problems fix" },
   { tab: "security", section: "ports", label: "Ports", words: "open port close port ports in use who can reach program docker container ssh minecraft" },
   { tab: "security", section: "firewall", label: "Firewall", words: "firewall ufw rules allow deny blocked connections turn on off" },
+  { tab: "security", section: "domains", label: "Domains", words: "domain name dns cloudflare tunnel reverse proxy address website subdomain" },
   { tab: "security", section: "certificate", label: "Certificates", words: "certificate ssl tls https expiry domain" },
   { tab: "security", section: "security", label: "Sign-in", words: "security sign-in session timeout idle logout cookies https trusted proxy" },
   { tab: "security", section: "account", label: "2-factor & lockout", words: "2fa two-factor authentication lockout password protection account" },

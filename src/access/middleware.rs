@@ -139,6 +139,10 @@ mod tests {
         ("/api/auth", "the account's own sign-in"),
         ("/api/bootstrap", "public: the sign-in page"),
         ("/api/desktop", "the account's own windows"),
+        (
+            "/api/domains",
+            "every account: a ticket for a domain made for accounts",
+        ),
         ("/api/events", "asks for every event (access::event_app)"),
         ("/api/fonts", "every account"),
         ("/api/hardware", "administrators only"),
