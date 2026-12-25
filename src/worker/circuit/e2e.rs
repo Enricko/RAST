@@ -463,7 +463,7 @@ async fn open_race(lost_reply: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (state, listener) = setup(&dir).await;
     window(&state);
-    let _pro = crate::circuit::pro::tests::fixture(&state, true);
+    let _pro = crate::apphost::pro::tests::fixture(&state, true);
     let server = serve(listener, api::router(state.clone()));
     let tab = Session::login(&state, "viewer", Role::Admin).await;
     let socket = state.config.worker_socket.with_file_name("circuit.sock");
@@ -626,7 +626,7 @@ async fn lost_start_reply_preserves_new_generation_and_rejects_stale_tabs() {
     let dir = tempfile::tempdir().unwrap();
     let (state, listener) = setup(&dir).await;
     window(&state);
-    let _pro = crate::circuit::pro::tests::fixture(&state, true);
+    let _pro = crate::apphost::pro::tests::fixture(&state, true);
     let server = serve(listener, api::router(state.clone()));
     let tab = Session::login(&state, "viewer", Role::Admin).await;
     let socket = state.config.worker_socket.with_file_name("circuit.sock");
@@ -720,7 +720,7 @@ async fn entitlement_revoked_while_display_is_open() {
     let dir = tempfile::tempdir().unwrap();
     let (state, listener) = setup(&dir).await;
     window(&state);
-    let pro = crate::circuit::pro::tests::fixture(&state, true);
+    let pro = crate::apphost::pro::tests::fixture(&state, true);
     let server = serve(listener, api::router(state.clone()));
     let user = Session::login(&state, "viewer", Role::Admin).await;
     let socket = state.config.worker_socket.with_file_name("circuit.sock");
@@ -772,7 +772,7 @@ async fn circuit_grant_is_independent_of_pro_admin_rights() {
     let (state, listener) = setup(&dir).await;
     window(&state);
     let _policy = policy();
-    let pro = crate::circuit::pro::tests::fixture(&state, true);
+    let pro = crate::apphost::pro::tests::fixture(&state, true);
     let server = serve(listener, api::router(state.clone()));
     let boss = Session::login(&state, "boss", Role::Admin).await;
     let user = Session::login(&state, "viewer", Role::User).await;
@@ -807,7 +807,7 @@ async fn circuit_core_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let (state, listener) = setup(&dir).await;
     let _policy = install(&state);
-    let _pro = crate::circuit::pro::tests::fixture(&state, true);
+    let _pro = crate::apphost::pro::tests::fixture(&state, true);
     let mut opts = WorkerOptions::from_config(&state.config);
     opts.docker_bin = "docker".into();
     opts.allowed_peer_uid = Some(super::uid());

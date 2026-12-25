@@ -1,9 +1,10 @@
 # RAST Code
 
-**RAST Code** is RAST's own code editor (package and app id `rast-code`): a
-window that looks and works like VS Code, with files, tabs, search, Git,
-terminals, tasks, a debugger, notebooks, tests and VS Code's extensions. Other
-RAST apps can add editors, panels and commands to it. The package is separate from this
+**RAST Code** is the code editor of **RAST Pro** (package and app id
+`rast-code`), opened by a license that includes it: a window that looks and
+works like VS Code, with files, tabs, search, Git, terminals, tasks, a
+debugger, notebooks, tests and VS Code's extensions. Other RAST apps can add
+editors, panels and commands to it. The package is private and not in this
 repository; this page is about what RAST does for it.
 
 It stands beside two other editors: **Notepad** opens one text file quickly,
@@ -11,12 +12,20 @@ and [VS Code](VSCODE.md) is the original program in a window.
 
 ## Who can use it
 
+On a server whose RAST Pro license includes RAST Code:
+
 | | |
 | --- | --- |
 | Administrators | yes, once it is installed |
 | Everyone else | only when an administrator allows **RAST Code** in a group's (or one account's) application rules in Control Panel, like Terminal. It is denied by default, since its terminals run the account's code |
 
-Reading and saving files works on any server. Terminals, search in files, Git,
+RAST asks the installed RAST Pro each time a window opens and before the
+server program starts (`GET /api/pro/entitlements/rast-code`, only the answer
+`{"allowed":true}` opens it). Without a license the window shows what to do
+instead. When a license ends, what is open stays until its window is closed,
+so unsaved texts and running programs are safe.
+
+Reading and saving files needs nothing else. Terminals, search in files, Git,
 language servers and extensions need Docker (App Center → Docker, or
 `docker_enabled = true` with `rast-worker.service` running); the window says
 what it waits for.

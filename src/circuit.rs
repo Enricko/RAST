@@ -3,7 +3,6 @@
 
 mod compile;
 mod files;
-pub(crate) mod pro;
 mod studio;
 
 use std::{
@@ -33,7 +32,7 @@ use tokio::{
 };
 
 use crate::{
-    apphost::{proxy::may_open, App},
+    apphost::{pro, proxy::may_open, App},
     auth::{csrf, totp, AuthUser, PeerAddr},
     codeserver::workspaces::account,
     db,
@@ -338,7 +337,7 @@ async fn authorize(state: &AppState, user: &AuthUser) -> AppResult<Arc<App>> {
     {
         return Err(AppError::Forbidden("RAST Circuit Studio access removed"));
     }
-    pro::require(state).await?;
+    pro::require(state, &pro::CIRCUIT_STUDIO).await?;
     if !installed(state).is_some_and(|now| Arc::ptr_eq(&now, &app)) {
         return Err(AppError::Forbidden("RAST Circuit Studio changed"));
     }
@@ -1082,7 +1081,7 @@ async fn sweep(state: &AppState, owner: i64) -> AppResult<()> {
                 && may_open(state, &user, &app).await?
                 && !totp::enrollment_pending(&state.db, user.role, owner).await?
             {
-                match pro::require(state).await {
+                match pro::require(state, &pro::CIRCUIT_STUDIO).await {
                     Ok(()) => {
                         state.circuit.clear_grace(owner).await;
                         return Ok(());

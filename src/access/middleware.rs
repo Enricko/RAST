@@ -261,6 +261,7 @@ mod tests {
         assert_eq!(app_for_path("/api/dbstudio/mine/connections"), Some("db"));
         assert_eq!(app_for_path("/api/dbstudiox"), None);
         // RAST Code: the server side of the package's app.
+        assert_eq!(app_for_path("/api/rast-code/access"), Some("rast-code"));
         assert_eq!(app_for_path("/api/rast-code/start"), Some("rast-code"));
         assert_eq!(app_for_path("/api/rast-code/server/ws"), Some("rast-code"));
         assert_eq!(app_for_path("/api/rast-codex"), None);

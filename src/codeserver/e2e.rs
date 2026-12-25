@@ -1299,6 +1299,7 @@ async fn rast_code_talks_to_the_account_s_own_program_only() {
     let (status, _, body) = rig.send("POST", start, Some(&boss), &from_rast, "").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    let _license = crate::apphost::pro::tests::fixture(&rig.state, true);
     // Installed: only a start with RAST's token goes on to the worker, which
     // is not there in this test.
     let (status, _, _) = rig.send("POST", start, Some(&boss), &[], "").await;
@@ -1347,6 +1348,67 @@ async fn rast_code_talks_to_the_account_s_own_program_only() {
     assert!(rig.websocket(ws, &alice, own).await.is_err());
     let (status, _, _) = rig.send("GET", echo, None, &[], "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn rast_code_opens_with_a_rast_pro_license() {
+    let rig = Rig::start().await;
+    let (boss, token, boss_id) = rig.login_with_csrf("boss").await;
+    let (alice, _) = rig.login("alice").await;
+    let from_rast = [
+        ("x-csrf-token", token.as_str()),
+        ("origin", "https://rast.test"),
+    ];
+    let access = "/api/rast-code/access";
+    let ask = async |method: &str, path: &str| {
+        let (status, _, body) = rig.send(method, path, Some(&boss), &from_rast, "").await;
+        (status, body)
+    };
+    let both = [("GET", access), ("POST", "/api/rast-code/start")];
+    let locked = "RAST Code requires an active RAST Pro license.";
+    let unknown = "RAST Pro could not verify RAST Code access.";
+
+    assert_eq!(ask("GET", access).await.0, StatusCode::CONFLICT);
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    let refused = async |code: StatusCode, why: &str| {
+        for (method, path) in both {
+            let (status, body) = ask(method, path).await;
+            assert_eq!(status, code, "{path}: {body}");
+            assert!(body.contains(why), "{path}: {body}");
+        }
+    };
+    // Without RAST Pro there is no license; one that is starting cannot tell.
+    refused(StatusCode::FORBIDDEN, locked).await;
+    crate::apphost::pro::tests::silent(&rig.state);
+    refused(StatusCode::SERVICE_UNAVAILABLE, unknown).await;
+    let license = crate::apphost::pro::tests::fixture(&rig.state, false);
+    refused(StatusCode::FORBIDDEN, locked).await;
+    // An account without the app hears about its account, not about licenses.
+    let (status, _, body) = rig.send("GET", access, Some(&alice), &[], "").await;
+    // 403, or 400 here: see `others_need_a_grant_…`.
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+        "{status} {body}"
+    );
+    assert!(!body.contains(locked), "{body}");
+
+    license.send(true).unwrap();
+    assert_eq!(ask("GET", access).await, (StatusCode::OK, "{}".into()));
+    let (status, body) = ask("POST", "/api/rast-code/start").await;
+    assert!(
+        status != StatusCode::FORBIDDEN && !body.contains(unknown),
+        "on to the worker, which is not there in this test: {status} {body}"
+    );
+
+    // The license ends: what runs answers on, and a new start is refused.
+    rig.stand_in(&EDITOR, boss_id);
+    license.send(false).unwrap();
+    let (status, _) = ask("GET", "/api/rast-code/server/echo").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ask("POST", "/api/rast-code/start").await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 /// Headers an answer of the account's program may never bring along.

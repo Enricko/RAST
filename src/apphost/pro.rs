@@ -1,5 +1,6 @@
-//! The installed Pro server owns the license decision. Never forward a
-//! browser request or impersonate an administrator for this host-only call.
+//! Whether RAST Pro opens an app of its own on this server. The installed Pro
+//! server owns the license decision. Never forward a browser request or
+//! impersonate an administrator for this host-only call.
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -11,14 +12,31 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::time::timeout;
 
+use super::{proxy, App};
 use crate::{
-    apphost::{proxy, App},
     error::{AppError, AppResult},
     state::AppState,
 };
 
-const ENDPOINT: &str = "/api/pro/entitlements/circuit-studio";
-const LOCKED: &str = "RAST Circuit Studio requires an active RAST Pro license.";
+/// An app that a RAST Pro license opens. Its window knows the two refusals by
+/// their words and shows its lock page for them: they change together.
+pub struct ProApp {
+    endpoint: &'static str,
+    locked: &'static str,
+    unavailable: &'static str,
+}
+
+pub const CIRCUIT_STUDIO: ProApp = ProApp {
+    endpoint: "/api/pro/entitlements/circuit-studio",
+    locked: "RAST Circuit Studio requires an active RAST Pro license.",
+    unavailable: "RAST Pro could not verify RAST Circuit Studio access.",
+};
+pub const RAST_CODE: ProApp = ProApp {
+    endpoint: "/api/pro/entitlements/rast-code",
+    locked: "RAST Code requires an active RAST Pro license.",
+    unavailable: "RAST Pro could not verify RAST Code access.",
+};
+
 const DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
@@ -27,15 +45,11 @@ struct Decision {
     allowed: bool,
 }
 
-fn unavailable() -> AppError {
-    AppError::unavailable("RAST Pro could not verify RAST Circuit Studio access.")
-}
-
-async fn decision(app: &App) -> Option<Decision> {
+async fn decision(app: &App, endpoint: &str) -> Option<Decision> {
     // The regular proxy verifies the socket peer UID before any bytes are sent.
     let stream = proxy::connect(app).await.ok()?;
     let (mut client, connection) = http1::handshake(TokioIo::new(stream)).await.ok()?;
-    let request = Request::get(ENDPOINT)
+    let request = Request::get(endpoint)
         .header(header::HOST, "rast-app")
         .header("x-rast-token", &app.token)
         .body(Body::empty())
@@ -56,7 +70,17 @@ async fn decision(app: &App) -> Option<Decision> {
     }
 }
 
-pub(super) async fn require(state: &AppState) -> AppResult<()> {
+/// Like [`require`], and a server without RAST Pro has no license: that is
+/// said at once, where [`require`] can only say that nobody could tell.
+pub async fn require_license(state: &AppState, asked: &ProApp) -> AppResult<()> {
+    if state.apps.known() && state.apps.get("pro").is_none() {
+        return Err(AppError::Forbidden(asked.locked));
+    }
+    require(state, asked).await
+}
+
+pub async fn require(state: &AppState, asked: &ProApp) -> AppResult<()> {
+    let unavailable = || AppError::unavailable(asked.unavailable);
     // AppHost registers only official packages. Bind both identities: the
     // API prefix or an app named `pro` alone is not an authority.
     let app = state
@@ -64,7 +88,7 @@ pub(super) async fn require(state: &AppState) -> AppResult<()> {
         .get("pro")
         .filter(|a| a.package_id == "rast-pro" && a.api_prefix() == Some("/api/pro"))
         .ok_or_else(unavailable)?;
-    let result = timeout(DEADLINE, decision(&app))
+    let result = timeout(DEADLINE, decision(&app, asked.endpoint))
         .await
         .ok()
         .flatten()
@@ -78,7 +102,7 @@ pub(super) async fn require(state: &AppState) -> AppResult<()> {
         return Err(unavailable());
     }
     if !result.allowed {
-        return Err(AppError::Forbidden(LOCKED));
+        return Err(AppError::Forbidden(asked.locked));
     }
     Ok(())
 }
@@ -93,7 +117,8 @@ pub(crate) mod tests {
         sync::watch,
     };
 
-    /// Only the wire protocol is under test; no license material is needed.
+    /// A RAST Pro that opens all of its apps, or none. Only the wire protocol
+    /// is under test; no license material is needed.
     pub(crate) fn fixture(state: &AppState, allowed: bool) -> watch::Sender<bool> {
         let app = test_app(state, "rast-pro");
         // SAFETY: geteuid has no preconditions.
@@ -115,7 +140,12 @@ pub(crate) mod tests {
                 let mut io = BufReader::new(io);
                 let mut line = String::new();
                 io.read_line(&mut line).await.unwrap();
-                assert_eq!(line, format!("GET {ENDPOINT} HTTP/1.1\r\n"));
+                assert!(
+                    [&CIRCUIT_STUDIO, &RAST_CODE]
+                        .iter()
+                        .any(|app| line == format!("GET {} HTTP/1.1\r\n", app.endpoint)),
+                    "{line}"
+                );
                 let mut token = false;
                 loop {
                     line.clear();
@@ -142,6 +172,11 @@ pub(crate) mod tests {
         control
     }
 
+    /// A RAST Pro that is installed and says nothing: it is starting.
+    pub(crate) fn silent(state: &AppState) {
+        state.apps.insert_for_tests(test_app(state, "rast-pro"));
+    }
+
     fn test_app(state: &AppState, package: &str) -> Arc<App> {
         let spec = serde_json::from_value(json!({
             "id": "pro", "window": {"sdk":1,"entry":"index.js","adminOnly":true},
@@ -166,13 +201,13 @@ pub(crate) mod tests {
         wrong.trust_test_peer(uid);
         state.apps.insert_for_tests(wrong);
         assert!(matches!(
-            require(state).await,
+            require(state, &CIRCUIT_STUDIO).await,
             Err(AppError::Unavailable(_))
         ));
         state.apps.insert_for_tests(app.clone());
         app.trust_test_peer(uid.wrapping_add(1));
         assert!(matches!(
-            require(state).await,
+            require(state, &CIRCUIT_STUDIO).await,
             Err(AppError::Unavailable(_))
         ));
         let (mut rejected, _) = listener.accept().await.unwrap();
@@ -212,11 +247,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             };
-            let (result, ()) = tokio::join!(require(state), reply);
+            let (result, ()) = tokio::join!(require(state, &CIRCUIT_STUDIO), reply);
             assert!(matches!(result, Err(AppError::Unavailable(_))));
         }
         assert!(
-            matches!(require(state).await, Err(AppError::Unavailable(_))),
+            matches!(
+                require(state, &CIRCUIT_STUDIO).await,
+                Err(AppError::Unavailable(_))
+            ),
             "a stalled socket must fail closed"
         );
     }

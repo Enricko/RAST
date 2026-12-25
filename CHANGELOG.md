@@ -11,12 +11,13 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
-- **The server side of RAST Code.** RAST runs the server program of the
-  `rast-code` package, a code editor made like VS Code, for each account in a
-  sandbox of its own: terminals, search in files, Git and language servers
-  (`/api/rast-code/*`, [docs/RAST-CODE.md](docs/RAST-CODE.md)). It is granted
-  like VS Code and Terminal, so accounts other than administrators need a rule
-  that allows it.
+- **The server side of RAST Code, an app of RAST Pro.** RAST runs the server
+  program of the `rast-code` package, a code editor made like VS Code, for
+  each account in a sandbox of its own: terminals, search in files, Git and
+  language servers (`/api/rast-code/*`,
+  [docs/RAST-CODE.md](docs/RAST-CODE.md)). It opens with a RAST Pro license
+  that includes it. It is granted like VS Code and Terminal, so accounts other
+  than administrators need a rule that allows it.
 - **Pages of extensions in RAST Code.** What a VS Code extension shows as a page
   is served from an address of its own that opens with a key, closed off from
   the session and from everything of RAST's

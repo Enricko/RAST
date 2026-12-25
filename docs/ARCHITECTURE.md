@@ -164,6 +164,11 @@ web apps (never their variables or databases), starts a deploy as Deploy does
 it, and reads a fingerprint of an app's folder to deploy changed folders by
 itself, as RAST Pro does. License verification stays in RAST Pro.
 
+Two apps of RAST Pro have a server side in RAST: RAST Circuit Studio and RAST
+Code. RAST asks the installed Pro server whether a license opens them
+(`src/apphost/pro.rs`); RAST Code is asked for when a window opens and before
+its program starts ([RAST-CODE.md](RAST-CODE.md)).
+
 RAST Circuit Studio's window and simulator files ship separately. Its Core
 broker (`src/circuit.rs`) checks the account, session and RAST Circuit Studio
 grant, then asks the installed `rast-pro` package (app `pro`) for the server's

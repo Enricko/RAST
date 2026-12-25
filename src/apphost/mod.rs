@@ -32,6 +32,7 @@ pub mod host_hardware;
 pub mod host_sessions;
 pub mod host_webapps;
 pub mod migrate;
+pub mod pro;
 pub mod proxy;
 pub mod site;
 pub mod ws;
