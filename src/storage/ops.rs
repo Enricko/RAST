@@ -21,9 +21,9 @@ use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
     storage::{
-        quota, safe_path, Access, LogicalPath, ResolvedPath, Storage, DEFAULT_TEXT_PREVIEW_BYTES,
-        MAX_PAGE_SIZE, MAX_SEARCH_DEPTH, MAX_SEARCH_RESULTS, MAX_TEXT_PREVIEW_BYTES,
-        MAX_TREE_ENTRIES, TEMP_PREFIX,
+        marks, quota, safe_path, Access, LogicalPath, ResolvedPath, Storage,
+        DEFAULT_TEXT_PREVIEW_BYTES, MAX_PAGE_SIZE, MAX_SEARCH_DEPTH, MAX_SEARCH_RESULTS,
+        MAX_TEXT_PREVIEW_BYTES, MAX_TREE_ENTRIES, TEMP_PREFIX,
     },
 };
 
@@ -584,6 +584,8 @@ pub async fn rename(
         ));
     }
     tokio::fs::rename(&resolved.physical, &target).await?;
+    let (from, to) = (resolved.logical.as_string(), target_logical.as_string());
+    marks::follow(pool, user.id, &from, &to).await;
     entry_for_path(&target_logical, &target, true).await
 }
 

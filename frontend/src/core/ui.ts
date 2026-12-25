@@ -539,7 +539,12 @@ export interface ContextMenuItem {
   onClick: () => void;
 }
 
-export type ContextMenuEntry = ContextMenuItem | "separator";
+/** A row of colors to put on something or take off again. */
+export interface ContextMenuSwatches {
+  swatches: Array<{ label: string; color: string; checked: boolean; onClick: () => void }>;
+}
+
+export type ContextMenuEntry = ContextMenuItem | ContextMenuSwatches | "separator";
 
 /**
  * Anchor an accessible context menu at pointer coordinates, or under (else
@@ -583,12 +588,19 @@ export function contextMenu(
       close();
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
+    const inSwatches = document.activeElement?.classList.contains("menu-swatch") ?? false;
+    const sideways = inSwatches && (event.key === "ArrowRight" || event.key === "ArrowLeft");
+    if (!sideways && event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
       return;
     }
     event.preventDefault();
     if (buttons.length === 0) return;
     const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (sideways) {
+      const beside = buttons[index + (event.key === "ArrowRight" ? 1 : -1)];
+      if (beside?.classList.contains("menu-swatch")) beside.focus();
+      return;
+    }
     let next: number;
     if (event.key === "Home") next = 0;
     else if (event.key === "End") next = buttons.length - 1;
@@ -600,6 +612,28 @@ export function contextMenu(
   for (const item of items) {
     if (item === "separator") {
       menu.appendChild(h("div", { class: "menu-sep", role: "separator" }));
+      continue;
+    }
+    if ("swatches" in item) {
+      const row = h("div", { class: "menu-swatches", role: "group" });
+      for (const swatch of item.swatches) {
+        const dot = h("button", {
+          class: "menu-item menu-swatch",
+          type: "button",
+          role: "menuitemcheckbox",
+          title: swatch.label,
+          ariaLabel: swatch.label,
+          onClick: () => {
+            close();
+            swatch.onClick();
+          },
+        });
+        dot.style.setProperty("--swatch", swatch.color);
+        dot.setAttribute("aria-checked", String(swatch.checked));
+        if (swatch.checked) dot.appendChild(iconSvg("check", 11));
+        row.appendChild(dot);
+      }
+      menu.appendChild(row);
       continue;
     }
     const btn = h("button", {

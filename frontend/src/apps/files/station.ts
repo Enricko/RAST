@@ -3,7 +3,10 @@
 // per location, Recycle bin, storage), Details/List/Icon views, a details
 // pane with previews, a status bar, cut/copy/paste between folders and
 // locations, drag and drop, inline rename, search across subfolders and
-// Windows keyboard shortcuts. Uploads, downloads, share links, the recycle
+// Windows keyboard shortcuts. Tabs sit in the title bar (tabs.ts), Ctrl+Z
+// takes changes back (undo.ts), and a new window starts at Quick access
+// (quick-page.ts). From the Finder: columns, a gallery, Space for a quick look
+// and color tags (marks.ts). Uploads, downloads, share links, the recycle
 // bin, realtime updates and access checks work as before.
 //
 // All user data is rendered with textContent through h() — never innerHTML.
@@ -37,7 +40,7 @@ import {
   type ProgressHandle,
 } from "../../components/states";
 import { activeFileDrag, FILES_DRAG_TYPE, hasDragType, setActiveFileDrag } from "./drag";
-import { openPreview } from "./preview";
+import { openPreview, previewStage } from "./preview";
 import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
 import { pickDestination } from "./picker";
@@ -84,12 +87,14 @@ import {
   readPref,
   renameSelectionEnd,
   rootOf,
+  sameEntries,
   serverSortKey,
   setClipboard,
   sortExplorer,
   totalFileBytes,
   typeLabel,
   pageBefore,
+  pickView,
   uniqueName,
   writePins,
   writePref,
@@ -99,8 +104,27 @@ import {
 import { fileTypeIcon } from "./explorer-icons";
 import { isShortcutEntry, ShortcutResolver } from "./shortcuts";
 import { openProperties } from "./properties";
+import { Columns } from "./columns";
+import { FileMarks, isTagColor, tagLabel, TAGS, wouldTag, type RecentFile, type TagColor } from "./marks";
+import { quickPage } from "./quick-page";
+import { canAddTab, matchTabs, newTab, QUICK_PLACE, savedTabs, TabStrip, TAG_PLACE, TRASH_PLACE, type FileTab, type TabLook } from "./tabs";
+import { canUndo, clearUndo, inTurn, lastUndo, onUndoChange, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "./undo";
 
-type Section = "files" | "trash";
+type Section = "files" | "trash" | "quick";
+
+/** What a tab showed when another one opened. */
+interface KeptPlace {
+  items: FileEntry[];
+  listing: FileListing | null;
+  search: SearchPayload | null;
+  total: number;
+  page: number;
+  query: string;
+  folderFilter: boolean;
+  selection: string[];
+  focusPath: string | null;
+  scroll: number;
+}
 type JobOutcome = "done" | "failed" | "cancelled";
 
 const VIEW_KEY = "rast.files.view";
@@ -113,8 +137,6 @@ const PER_PAGE_DEFAULT = 100;
 const PER_PAGE_CHOICES = [50, 100, 200, 500];
 /** How often an open Server folder looks again (it changes outside RAST too). */
 const SERVER_REFRESH_MS = 5000;
-/** The history entry for the recycle bin (paths always start with "/"). */
-const TRASH_PLACE = "trash:";
 /** Image thumbnails load only for pictures up to this size. */
 const THUMB_MAX_BYTES = 12 * 1024 * 1024;
 /** How much of a text file the details pane shows. */
@@ -248,7 +270,19 @@ export class FileStation {
   // State.
   private section: Section = "files";
   private path = "/";
-  private readonly history: NavHistory;
+  /** The color whose items show in place of a folder's. */
+  private tag: TagColor | null = null;
+  private tabs: Array<FileTab<KeptPlace>> = [newTab("/")];
+  private tab = this.tabs[0] as FileTab<KeptPlace>;
+  private readonly strip: TabStrip | null;
+  private readonly marks: FileMarks;
+  private readonly columns: Columns;
+  /** Null until they were read. */
+  private recents: RecentFile[] | null = null;
+  /** The gallery's large picture, and what to do when it goes. */
+  private stage: { el: HTMLElement; path: string; leave: () => void; timer: number } | null = null;
+  private readonly syncMarks: { run: () => void; cancel: () => void };
+  private readonly syncRecents: { run: () => void; cancel: () => void };
   private roots: FileRoot[] = [];
   private rootsError: unknown = null;
   private listing: FileListing | null = null;
@@ -326,8 +360,32 @@ export class FileStation {
     this.ctx = ctx;
     this.pick = pick;
     this.lc = new AppLifecycle(ctx);
-    this.history = new NavHistory("/");
     this.view = parseView(readPref(pick ? PICK_VIEW_KEY : VIEW_KEY));
+    if (pick) this.view = pickView(this.view);
+    this.marks = new FileMarks(ctx.api);
+    this.columns = new Columns({
+      api: ctx.api,
+      roots: () => this.roots,
+      sort: () => ({ key: this.sortKey, order: this.order }),
+      icon: (entry) => this.entryIcon(entry, 16),
+      select: (folder, entry) => this.selectIn(folder, entry),
+      open: (entry) => this.openEntry(entry),
+      menu: (folder, entry, event) => {
+        const { clientX, clientY } = event;
+        void this.selectIn(folder, entry).then(() => {
+          if (!this.disposed) this.showItemMenu(entry, clientX, clientY);
+        });
+      },
+    });
+    this.strip = pick
+      ? null
+      : new TabStrip({
+          open: (index) => void this.openTab(index),
+          close: (index) => void this.closeTab(index),
+          add: () => void this.addTab(QUICK_PLACE),
+          drop: (index, event) => this.dropOnTab(index, event),
+          menu: (index, event) => this.showTabMenu(index, event),
+        });
     this.paneOpen = !pick && readPref(PANE_KEY) !== "0";
     const checks = readPref(CHECKS_KEY);
     this.showChecks = checks === null ? prefersCoarsePointer() : checks === "1";
@@ -350,7 +408,13 @@ export class FileStation {
     this.syncTree = debounceTask(() => this.reloadDirtyTree(), 400);
     this.syncShared = debounceTask(() => void this.loadShared(), 300);
     this.accessCheck = debounceTask(() => void this.onAccessChanged(), 200);
+    this.syncMarks = debounceTask(() => void this.loadMarks(), 250);
+    this.syncRecents = debounceTask(() => void this.loadRecents(), 250);
     this.lc.add(() => {
+      this.syncMarks.cancel();
+      this.syncRecents.cancel();
+      this.strip?.stop();
+      this.leaveStage();
       this.syncListing.cancel();
       this.syncUsage.cancel();
       this.syncTree.cancel();
@@ -446,6 +510,10 @@ export class FileStation {
 
     ctx.root.classList.add("fs-app", "fx-app");
     if (pick) ctx.root.classList.add("fx-pick");
+    if (this.strip) {
+      ctx.window.setTitleTools?.(this.strip.el);
+      this.lc.add(() => ctx.window.setTitleTools?.(null));
+    }
     ctx.root.append(
       addressBar,
       commandBar,
@@ -461,6 +529,11 @@ export class FileStation {
     this.subscribeRealtime();
     this.applyLayoutState();
     this.renderChrome();
+  }
+
+  /** Back and Forward belong to the open tab. */
+  private get history(): NavHistory {
+    return this.tab.history;
   }
 
   // ------------------------------------------------------------ chrome
@@ -689,18 +762,19 @@ export class FileStation {
       this.folderFilter = true;
       this.searchInput.value = reveal.name;
       this.pendingSelect = { path: reveal.path };
-      this.savePlace();
     }
-    this.history.replace(saved.section === "trash" ? TRASH_PLACE : this.path);
+    const several = this.pick ? null : savedTabs(this.ctx.params);
+    const start = this.placeIn(this.ctx.params) ?? (this.pick || reveal ? this.path : QUICK_PLACE);
+    this.history.replace(start);
+    if (several && !reveal) {
+      this.tabs = several.places.map((place) => newTab(place));
+      this.tab = this.tabs[several.open] as FileTab<KeptPlace>;
+    }
+    if (reveal) this.savePlace();
     this.setWindowTitle();
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
-      const place = (params ?? {}) as { path?: unknown; section?: unknown };
-      if (place.section === "trash") {
-        void this.showSection("trash");
-      } else if (isSafePath(place.path)) {
-        if (this.section !== "files" || place.path !== this.path) void this.navigate(place.path);
-      }
+      void this.followPlace(params);
     });
     // Opened again while open, e.g. at a file the start menu found.
     this.ctx.onReopen((params) => {
@@ -711,7 +785,7 @@ export class FileStation {
       }
       const place = (params ?? {}) as { path?: unknown };
       if (isSafePath(place.path)) {
-        if (this.section !== "files" || place.path !== this.path) void this.navigate(place.path);
+        if (this.history.location !== place.path) void this.navigate(place.path);
       }
     });
     // Dialogs that were open (a reload, another device) open again.
@@ -761,22 +835,236 @@ export class FileStation {
       if (path && typeof name === "string") void this.renameEntry(path, name);
     });
     this.renderUsage();
-    if (saved.section === "trash") {
-      await Promise.all([this.loadRoots(), this.loadUsage(), this.loadShared(), this.showSection("trash", false)]);
+    if (!this.pick) void this.loadMarks();
+    const place = this.history.location;
+    if (!place.startsWith("/")) {
+      // Loading: the page is drawn once, when its parts are there.
+      await Promise.all([this.loadRoots(), this.loadUsage(), this.loadShared(), this.openPlace(place)]);
       return;
     }
+    this.path = place;
     await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage(), this.loadShared()]);
     this.revealInTree(this.path);
   }
 
-  /** Where File Station is, saved with its window. */
+  /** The place that launch parameters or a saved window name, if they do. */
+  private placeIn(params: unknown): string | null {
+    const { path, section, tag } = (params ?? {}) as { path?: unknown; section?: unknown; tag?: unknown };
+    if (section === "trash") return TRASH_PLACE;
+    if (section === "quick" && !this.pick) return QUICK_PLACE;
+    if (section === "tag" && isTagColor(tag) && !this.pick) return `${TAG_PLACE}${tag}`;
+    return isSafePath(path) ? path : null;
+  }
+
+  /** Where File Station is, saved with its window: the open tab, and all of them when there are several. */
   private savePlace(): void {
-    this.ctx.saveState(this.section === "trash" ? { section: "trash" } : { path: this.path });
+    const place = this.history.location;
+    const here =
+      place === TRASH_PLACE
+        ? { section: "trash" }
+        : place === QUICK_PLACE
+          ? { section: "quick" }
+          : place.startsWith(TAG_PLACE)
+            ? { section: "tag", tag: place.slice(TAG_PLACE.length) }
+            : { path: place };
+    this.ctx.saveState(
+      this.tabs.length > 1
+        ? { ...here, tabs: this.tabs.map((tab) => tab.history.location), tab: this.tabs.indexOf(this.tab) }
+        : here,
+    );
   }
 
   private setWindowTitle(): void {
-    if (this.section === "trash") this.ctx.setTitle("File Station — Recycle bin");
-    else this.ctx.setTitle(this.path === "/" ? "File Station" : `File Station — ${this.path}`);
+    const place = this.history.location;
+    if (place === "/" || place === QUICK_PLACE) this.ctx.setTitle("File Station");
+    else this.ctx.setTitle(`File Station — ${place.startsWith("/") ? place : this.lookOf(place).label}`);
+    this.renderTabs();
+  }
+
+  // ------------------------------------------------------------------ tabs
+
+  private lookOf(place: string): TabLook {
+    if (place === TRASH_PLACE) return { label: "Recycle bin", title: "Recycle bin", icon: "trash" };
+    if (place === QUICK_PLACE) return { label: "Quick access", title: "Quick access", icon: "star" };
+    if (place.startsWith(TAG_PLACE)) {
+      const label = tagLabel(place.slice(TAG_PLACE.length) as TagColor);
+      return { label, title: `Items tagged ${label}`, icon: "tag" };
+    }
+    const root = this.roots.find((candidate) => candidate.path === place);
+    const icon = !root ? (place === "/" ? "home" : "folder") : root.kind === "home" ? "home" : root.kind === "server" ? "disk" : root.group ? "users" : "share";
+    return { label: placeName(place, this.roots), title: place, icon };
+  }
+
+  private renderTabs(): void {
+    this.strip?.render(
+      this.tabs.map((tab) => this.lookOf(tab.history.location)),
+      this.tabs.indexOf(this.tab),
+    );
+  }
+
+  /** Keep what the open tab shows, for coming back to it. */
+  private keepTab(): void {
+    const kept = this.section === "files" && !this.loading && !this.loadError && !this.accessBlocked;
+    this.tab.kept = kept
+      ? {
+          items: this.items,
+          listing: this.listing,
+          search: this.search,
+          total: this.total,
+          page: this.page,
+          query: this.query,
+          folderFilter: this.folderFilter,
+          selection: [...this.selection],
+          focusPath: this.focusPath,
+          scroll: this.panel.scrollTop,
+        }
+      : null;
+  }
+
+  private async openTab(index: number): Promise<void> {
+    const tab = this.tabs[index];
+    if (!tab || tab === this.tab) return;
+    if (this.renaming) this.cancelRename();
+    this.keepTab();
+    this.tab = tab;
+    await this.showTab();
+  }
+
+  /** Show the open tab's place: what it held at once, then as it is now. */
+  private async showTab(): Promise<void> {
+    const place = this.history.location;
+    const kept = this.tab.kept;
+    this.tab.kept = null;
+    if (!kept || (!place.startsWith("/") && !place.startsWith(TAG_PLACE))) {
+      await this.openPlace(place);
+      return;
+    }
+    this.listingRequest?.abort();
+    this.section = "files";
+    this.accessBlocked = false;
+    this.loadError = null;
+    this.loading = false;
+    this.tag = place.startsWith(TAG_PLACE) ? (place.slice(TAG_PLACE.length) as TagColor) : null;
+    this.path = this.tag ? "/" : place;
+    this.items = kept.items;
+    this.listing = kept.listing;
+    this.search = kept.search;
+    this.total = kept.total;
+    this.page = kept.page;
+    this.query = kept.query;
+    this.folderFilter = kept.folderFilter;
+    this.searchInput.value = kept.query;
+    this.selection = new Set(kept.selection);
+    this.focusPath = kept.focusPath;
+    this.anchorPath = kept.focusPath;
+    this.pendingSelect = null;
+    this.pager.set(this.page, this.perPage, this.total);
+    this.savePlace();
+    this.setWindowTitle();
+    this.renderChrome();
+    this.panel.scrollTop = kept.scroll;
+    if (!this.tag) this.revealInTree(this.path);
+    this.renderUsage();
+    await this.loadListing({ preserveScroll: true, silent: true });
+  }
+
+  private async addTab(place: string, open = true): Promise<void> {
+    if (this.pick || !canAddTab(this.tabs.length)) {
+      this.ctx.toast.info("Close a tab first: this window is full.");
+      return;
+    }
+    const tab = newTab<KeptPlace>(place);
+    this.tabs.splice(this.tabs.indexOf(this.tab) + 1, 0, tab);
+    if (open) {
+      await this.openTab(this.tabs.indexOf(tab));
+    } else {
+      this.renderTabs();
+      this.savePlace();
+    }
+  }
+
+  private async closeTab(index: number): Promise<void> {
+    const tab = this.tabs[index];
+    if (!tab || this.tabs.length < 2) return;
+    if (tab === this.tab && this.renaming) this.cancelRename();
+    this.tabs.splice(index, 1);
+    if (tab === this.tab) {
+      this.tab = this.tabs[Math.min(index, this.tabs.length - 1)] as FileTab<KeptPlace>;
+      await this.showTab();
+    } else {
+      this.renderTabs();
+      this.savePlace();
+    }
+  }
+
+  /** The same window on another page (tab, device) went elsewhere. */
+  private async followPlace(params: unknown): Promise<void> {
+    const several = this.pick ? null : savedTabs(params);
+    const place = several ? several.places[several.open] : this.placeIn(params);
+    if (!place) return;
+    const at = several?.open ?? 0;
+    const { tabs, went } = matchTabs(this.tabs, this.tab, several?.places ?? [place], at);
+    if (went) {
+      // The open tab went there: its way back stays.
+      this.tabs = tabs;
+      this.history.visit(place);
+      await this.openPlace(place);
+      return;
+    }
+    const open = tabs[at] as FileTab<KeptPlace>;
+    const same = open === this.tab;
+    this.tabs = tabs;
+    if (same) {
+      this.renderTabs();
+      return;
+    }
+    this.tab = open;
+    await this.showTab();
+  }
+
+  private showTabMenu(index: number, event: MouseEvent): void {
+    const place = this.tabs[index]?.history.location;
+    if (!place) return;
+    const alone = this.tabs.length < 2;
+    contextMenu(
+      event.clientX,
+      event.clientY,
+      [
+        { label: "New tab", icon: "plus", onClick: () => void this.addTab(QUICK_PLACE) },
+        { label: "Duplicate tab", icon: "copy", onClick: () => void this.addTab(place) },
+        "separator",
+        { label: "Close tab", icon: "close", disabled: alone, onClick: () => void this.closeTab(index) },
+        {
+          label: "Close other tabs",
+          disabled: alone,
+          onClick: () => {
+            const kept = this.tabs[index];
+            if (!kept) return;
+            this.tabs = [kept];
+            if (kept === this.tab) {
+              this.renderTabs();
+              this.savePlace();
+            } else {
+              this.tab = kept;
+              void this.showTab();
+            }
+          },
+        },
+      ],
+      { ariaLabel: "Tab menu" },
+    );
+  }
+
+  /** Dropped on a tab: into the folder it shows. */
+  private dropOnTab(index: number, event: DragEvent): void {
+    const dest = this.tabs[index]?.history.location;
+    const dragging = activeFileDrag();
+    if (!dragging) return;
+    event.preventDefault();
+    const keys = { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey };
+    const effect = dest?.startsWith("/") ? dropEffect(dragging.paths, dest, this.roots, keys) : null;
+    this.endItemDrag();
+    if (dest && effect) void this.transferPaths(effect, dragging.paths, dest);
   }
 
   private userId(): number | undefined {
@@ -836,10 +1124,22 @@ export class FileStation {
       const entry = this.entryAt(event.target);
       if (entry) this.openEntry(entry);
     });
+    // The middle button opens a folder in a new tab, as in a browser.
+    this.panel.addEventListener("mousedown", (event) => {
+      if (event.button === 1 && this.entryAt(event.target)) event.preventDefault();
+    });
+    this.panel.addEventListener("auxclick", (event) => {
+      if (event.button !== 1 || this.section !== "files" || this.pick) return;
+      const entry = this.entryAt(event.target);
+      if (entry?.kind !== "dir") return;
+      event.preventDefault();
+      void this.addTab(entry.path, false);
+    });
     this.panel.addEventListener("contextmenu", (event) => {
       if (this.section !== "files" || this.renaming) return;
       if (event.target instanceof Element && event.target.closest("thead, .fx-rename")) return;
       event.preventDefault();
+      if (event.target instanceof Element && event.target.closest(".fx-column:not(.is-here)")) return;
       const entry = this.entryAt(event.target);
       if (entry) {
         if (!this.selection.has(entry.path)) this.selectSingle(entry);
@@ -856,6 +1156,8 @@ export class FileStation {
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (target.closest(".fx-item, thead, button, input, a, .fx-empty, .fs-access-state")) return;
+      // The columns beside the middle one see to their own clicks.
+      if (target.closest(".fx-column:not(.is-here), .fx-stage")) return;
       this.startMarquee(event);
     });
     this.panel.addEventListener("dragstart", (event) => this.onItemDragStart(event));
@@ -897,6 +1199,15 @@ export class FileStation {
     this.lc.add(this.realtime.on<FileQuotaEvent>("file.quota", (data) => this.onFileQuota(data)));
     this.lc.add(this.realtime.on("files.resync", () => this.onFilesResync()));
     this.lc.add(this.realtime.on("links.changed", () => this.syncShared.run()));
+    if (!this.pick) {
+      this.lc.add(
+        this.realtime.on<{ what?: string }>("file.marks", (data) => {
+          if (data?.what === "recents") this.syncRecents.run();
+          else this.syncMarks.run();
+        }),
+      );
+      this.lc.add(onUndoChange(() => this.updateNavButtons()));
+    }
     // Group/user policy changes: revalidate roots + the open directory.
     this.lc.add(this.realtime.on("access.changed", () => this.accessCheck.run()));
     // Reconnect, sequence gap, tab wake or sign-in refresh.
@@ -910,6 +1221,13 @@ export class FileStation {
       ? data.paths.filter((candidate): candidate is string => typeof candidate === "string")
       : [];
     this.noteTreeChange([changedPath, ...parents]);
+    this.columns.stale([changedPath, ...parents]);
+    // Tags and recent files went along on the server.
+    if (["rename", "move", "delete", "restore"].includes(data.op ?? "")) {
+      if (this.marks.tags.size > 0 || data.op === "restore") this.syncMarks.run();
+      if (this.section === "quick") this.syncRecents.run();
+    }
+    if (this.section === "quick") return;
     if (this.isQuiet()) {
       // Usually the echo of our own change, but another account may have
       // changed the same folder meanwhile: reconcile once the window ends
@@ -970,6 +1288,11 @@ export class FileStation {
     }
     this.syncTree.run();
     this.syncShared.run();
+    this.columns.forget();
+    if (!this.pick) {
+      this.syncMarks.run();
+      this.syncRecents.run();
+    }
     void this.onAccessChanged();
   }
 
@@ -979,6 +1302,7 @@ export class FileStation {
     await this.loadRoots();
     if (this.disposed) return;
     if (this.section === "trash") await this.loadTrash();
+    else if (this.section === "quick") await this.loadRecents();
     else await this.loadListing({ preserveScroll: true, silent: true, accessCheck: true });
     if (!this.disposed) void this.loadUsage();
   }
@@ -1147,7 +1471,13 @@ export class FileStation {
       return;
     }
     if (ctrl && event.shiftKey) {
-      const views: Record<string, ExplorerView> = { "2": "large", "3": "medium", "5": "list", "6": "details" };
+      const views: Record<string, ExplorerView> = {
+        "2": "large",
+        "3": "medium",
+        "5": "list",
+        "6": "details",
+        ...(this.pick ? {} : { "7": "columns", "8": "gallery" }),
+      };
       const digit = event.code.startsWith("Digit") ? event.code.slice(5) : key;
       const view = views[digit];
       if (view && this.section === "files") {
@@ -1162,6 +1492,12 @@ export class FileStation {
       }
     }
 
+    if (ctrl && !event.shiftKey && !event.altKey && lower === "z" && !this.pick) {
+      event.preventDefault();
+      void this.undo();
+      return;
+    }
+    if (this.section === "quick") return;
     if (this.section === "trash") {
       if (key === "Delete" && this.trashSelection.size > 0) {
         event.preventDefault();
@@ -1233,6 +1569,20 @@ export class FileStation {
       }
       return;
     }
+    if (key === " " && !this.pick) {
+      const entry = this.focusedEntry() ?? this.selectedEntries()[0];
+      if (!entry) return;
+      event.preventDefault();
+      this.quickLook(entry);
+      return;
+    }
+    if (this.view === "columns" && !event.shiftKey && !ctrl && (key === "ArrowRight" || key === "ArrowLeft")) {
+      event.preventDefault();
+      const entry = this.focusedEntry();
+      if (key === "ArrowLeft") void this.goUp();
+      else if (entry?.kind === "dir") void this.enterColumn(entry);
+      return;
+    }
     if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End", "PageDown", "PageUp"].includes(key)) {
       event.preventDefault();
       this.moveKeyboardFocus(key, event.shiftKey, ctrl);
@@ -1252,7 +1602,9 @@ export class FileStation {
     const entries = this.entries();
     if (entries.length === 0) return;
     const index = this.focusPath ? entries.findIndex((entry) => entry.path === this.focusPath) : -1;
-    const next = moveFocus(index, entries.length, key, this.columnsPerRow(), this.rowsPerPage());
+    // The gallery is one row: up and down go along it too.
+    const along = this.view === "gallery" ? { ArrowUp: "ArrowLeft", ArrowDown: "ArrowRight" }[key] : undefined;
+    const next = moveFocus(index, entries.length, along ?? key, this.columnsPerRow(), this.rowsPerPage());
     const entry = entries[next];
     if (!entry) return;
     this.focusPath = entry.path;
@@ -1271,7 +1623,7 @@ export class FileStation {
 
   /** How many items one row holds in the current view. */
   private columnsPerRow(): number {
-    if (this.view === "details" || this.view === "list") return 1;
+    if (this.view === "details" || this.view === "list" || this.view === "columns") return 1;
     const items = this.panel.querySelectorAll<HTMLElement>(".fx-item");
     const first = items[0];
     if (!first) return 1;
@@ -1346,7 +1698,7 @@ export class FileStation {
 
   /** Search looks through subfolders, except in Server folders (filter by name). */
   private searching(): boolean {
-    return this.query.length > 0 && !this.folderFilter && !this.inServer(this.path);
+    return this.query.length > 0 && !this.folderFilter && !this.tag && !this.inServer(this.path);
   }
 
   private async loadListing(
@@ -1363,6 +1715,9 @@ export class FileStation {
     }
     let missingFolder: string | null = null;
     let accessLostPath: string | null = null;
+    // Asked quietly, and the answer is what shows already.
+    let unchanged = false;
+    const shown = { items: this.items, total: this.total, page: this.page, error: this.loadError, blocked: this.accessBlocked };
     try {
       let items: FileEntry[];
       if (this.searching()) {
@@ -1380,6 +1735,16 @@ export class FileStation {
       } else if (this.pick) {
         items = await this.listForPick(request.signal);
         if (request.signal.aborted || this.disposed) return;
+      } else if (this.tag) {
+        const tagged = await this.ctx.api.get<SearchPayload>(
+          "/api/files/tagged",
+          { color: this.tag, page: this.page, perPage: this.perPage },
+          { signal: request.signal },
+        );
+        if (request.signal.aborted || this.disposed) return;
+        items = Array.isArray(tagged?.items) ? tagged.items : [];
+        this.search = { ...tagged, items, truncated: false, scanned: items.length };
+        this.total = typeof tagged?.total === "number" ? tagged.total : items.length;
       } else {
         const listing = await this.ctx.api.get<FileListing>(
           "/api/files",
@@ -1410,7 +1775,16 @@ export class FileStation {
         items = items.filter((entry) => pick.shows(entry));
         if (!this.search || this.total <= this.perPage) this.total = items.length;
       }
+      unchanged =
+        options.silent === true &&
+        !shown.error &&
+        !shown.blocked &&
+        items.length > 0 &&
+        shown.total === this.total &&
+        shown.page === this.page &&
+        sameEntries(shown.items, items);
       this.items = items;
+      if (this.view === "columns" && !this.query && !this.tag) this.columns.keep(this.path, items, this.total);
       this.loadError = null;
       this.checkMissingCurrent = false;
       this.accessBlocked = false;
@@ -1450,11 +1824,11 @@ export class FileStation {
       }
       this.lc.releaseController(request);
       if (!this.disposed && !request.signal.aborted) {
-        this.renderPanel();
+        if (!unchanged) this.renderPanel();
         this.renderCrumbs();
         this.renderStatusLine();
         this.updateSelectionUi();
-        if (previousScroll !== null) this.panel.scrollTop = previousScroll;
+        if (previousScroll !== null && !unchanged) this.panel.scrollTop = previousScroll;
       }
     }
     if (accessLostPath && !this.disposed) {
@@ -1781,9 +2155,47 @@ export class FileStation {
     this.markSelfChange();
     for (const path of this.treeOpen) this.treeDirty.add(path);
     this.syncTree.run();
+    this.columns.forget();
     if (this.section === "trash") void this.loadTrash();
+    else if (this.section === "quick") void this.loadRecents();
     else void this.loadListing({ preserveScroll: true });
+    if (!this.pick) void this.loadMarks();
     void this.loadUsage();
+  }
+
+  /** Read the tags again, and show what changed. */
+  private async loadMarks(): Promise<void> {
+    try {
+      if (!(await this.marks.load()) || this.disposed) return;
+    } catch {
+      // Tags are extra: the files show without them, and the next change asks again.
+      return;
+    }
+    this.showMarks();
+  }
+
+  private showMarks(): void {
+    this.renderNav();
+    if (this.section !== "files") return;
+    if (this.tag) {
+      void this.loadListing({ preserveScroll: true, silent: true });
+      return;
+    }
+    this.renderPanel();
+    this.updateSelectionUi();
+  }
+
+  private async loadRecents(): Promise<void> {
+    if (this.pick || this.disposed || this.section !== "quick") return;
+    try {
+      this.recents = await this.marks.recents();
+    } catch {
+      this.recents ??= [];
+    }
+    if (this.disposed || this.section !== "quick") return;
+    this.loading = false;
+    this.renderPanel();
+    this.renderStatusLine();
   }
 
   // ------------------------------------------------------------ folder tree
@@ -1886,9 +2298,10 @@ export class FileStation {
 
   private renderChrome(): void {
     const inFiles = this.section === "files";
-    this.filesCommands.classList.toggle("hidden", !inFiles);
-    this.trashCommands.classList.toggle("hidden", inFiles);
-    this.searchInput.placeholder = inFiles ? `Search ${placeName(this.path, this.roots)}` : "Search";
+    this.filesCommands.classList.toggle("hidden", this.section === "trash");
+    this.trashCommands.classList.toggle("hidden", this.section !== "trash");
+    this.searchInput.placeholder = inFiles && !this.tag ? `Search ${placeName(this.path, this.roots)}` : "Search";
+    this.renderTabs();
     this.renderNav();
     this.renderCrumbs();
     this.renderPanel();
@@ -1901,7 +2314,13 @@ export class FileStation {
     clear(this.navPane);
     // Quick access.
     const quick = h("div", { class: "fx-nav-section", role: "group", ariaLabel: "Quick access" });
-    quick.appendChild(h("div", { class: "fx-nav-head" }, iconSvg("star", 13), h("span", {}, "Quick access")));
+    if (this.pick) {
+      quick.appendChild(h("div", { class: "fx-nav-head" }, iconSvg("star", 13), h("span", {}, "Quick access")));
+    } else {
+      const page = this.placeItem("Quick access", "star", this.section === "quick", QUICK_PLACE);
+      page.classList.add("fx-nav-page");
+      quick.appendChild(page);
+    }
     if (this.pins.length === 0 && !this.pick) {
       quick.appendChild(h("div", { class: "fx-nav-hint" }, "Right-click a folder and pick Pin to Quick access."));
     }
@@ -1912,6 +2331,7 @@ export class FileStation {
         event.preventDefault();
         contextMenu(event.clientX, event.clientY, [
           { label: "Open", icon: "folder", onClick: () => void this.navigate(pin) },
+          ...(this.pick ? [] : [this.newTabItem(pin)]),
           { label: "Unpin from Quick access", icon: "unpin", onClick: () => this.togglePin(pin) },
           { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([pin]) },
         ]);
@@ -1943,26 +2363,62 @@ export class FileStation {
       return;
     }
 
+    // The colors in use; a right-click on an item puts the first one on.
+    const used = this.marks.used();
+    if (used.length > 0) {
+      const tags = h("div", { class: "fx-nav-section", role: "group", ariaLabel: "Tags" });
+      tags.appendChild(h("div", { class: "fx-nav-head" }, iconSvg("tag", 13), h("span", {}, "Tags")));
+      for (const color of used) {
+        const item = this.placeItem(tagLabel(color), null, this.section === "files" && this.tag === color, `${TAG_PLACE}${color}`);
+        item.querySelector(".fx-twisty")?.after(tagDot(color));
+        tags.appendChild(item);
+      }
+      this.navPane.appendChild(tags);
+    }
+
     this.navPane.appendChild(h("div", { class: "fx-nav-divider" }));
-    const trash = h(
-      "button",
-      {
-        class: `fx-nav-item fx-trash-nav${this.section === "trash" ? " is-active" : ""}`,
-        type: "button",
-      },
-      h("span", { class: "fx-twisty is-empty" }),
-      iconSvg("trash", 16),
-      h("span", { class: "fx-nav-label" }, "Recycle bin"),
-    );
-    trash.addEventListener("click", () => void this.showSection("trash"));
+    const trash = this.placeItem("Recycle bin", "trash", this.section === "trash", TRASH_PLACE);
+    trash.classList.add("fx-trash-nav");
     this.navPane.appendChild(trash);
     this.navPane.appendChild(h("div", { class: "fx-nav-spacer" }));
     this.navPane.appendChild(this.usageHost);
     this.navPane.scrollTop = scroll;
   }
 
+  /** A place in the navigation pane that is not a folder. */
+  private placeItem(label: string, icon: string | null, active: boolean, place: string): HTMLButtonElement {
+    const item = h(
+      "button",
+      { class: `fx-nav-item${active ? " is-active" : ""}`, type: "button" },
+      h("span", { class: "fx-twisty is-empty" }),
+      icon ? iconSvg(icon, 16) : null,
+      h("span", { class: "fx-nav-label" }, label),
+    );
+    if (active) item.setAttribute("aria-current", "page");
+    item.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey) void this.addTab(place, false);
+      else void this.visit(place);
+    });
+    this.opensTab(item, place);
+    return item;
+  }
+
+  /** The middle button opens it in a new tab, as in a browser. */
+  private opensTab(el: HTMLElement, place: string): void {
+    if (this.pick) return;
+    el.addEventListener("mousedown", (event) => {
+      if (event.button === 1) event.preventDefault();
+    });
+    el.addEventListener("auxclick", (event) => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void this.addTab(place, false);
+    });
+  }
+
   private navItem(path: string, label: string, icon: string, depth: number): HTMLButtonElement {
-    const active = this.section === "files" && this.path === path;
+    const active = this.section === "files" && !this.tag && this.path === path;
     const item = h(
       "button",
       {
@@ -1977,6 +2433,7 @@ export class FileStation {
     item.style.setProperty("--depth", String(depth));
     if (active) item.setAttribute("aria-current", "page");
     item.addEventListener("click", () => void this.navigate(path));
+    this.opensTab(item, path);
     return item;
   }
 
@@ -1984,7 +2441,7 @@ export class FileStation {
     const open = this.treeOpen.has(path);
     const kids = this.treeKids.get(path);
     const empty = Array.isArray(kids) && kids.length === 0;
-    const active = this.section === "files" && this.path === path;
+    const active = this.section === "files" && !this.tag && this.path === path;
     const twisty = h("span", {
       class: `fx-twisty${open ? " is-open" : ""}${empty ? " is-empty" : ""}`,
       ariaHidden: true,
@@ -2034,6 +2491,7 @@ export class FileStation {
       );
     }
     row.addEventListener("click", () => void this.navigate(path));
+    this.opensTab(row, path);
     row.addEventListener("keydown", (event) => {
       if ((event.key === "ArrowRight" && !open) || (event.key === "ArrowLeft" && open)) {
         event.preventDefault();
@@ -2051,6 +2509,7 @@ export class FileStation {
           onClick: () => this.toggleTree(path),
         },
         { label: "Open", icon: "folder", onClick: () => void this.navigate(path) },
+        ...(this.pick ? [] : [this.newTabItem(path)]),
         {
           label: pinned ? "Unpin from Quick access" : "Pin to Quick access",
           icon: pinned ? "unpin" : "pin",
@@ -2123,9 +2582,10 @@ export class FileStation {
 
   private renderCrumbs(): void {
     clear(this.crumbs);
-    if (this.section === "trash") {
-      this.crumbs.appendChild(this.placesButton("trash"));
-      this.crumbs.appendChild(h("span", { class: "fx-crumb is-current" }, "Recycle bin"));
+    if (this.section !== "files" || this.tag) {
+      const look = this.lookOf(this.section === "trash" ? TRASH_PLACE : this.tag ? `${TAG_PLACE}${this.tag}` : QUICK_PLACE);
+      this.crumbs.appendChild(this.placesButton(look.icon));
+      this.crumbs.appendChild(h("span", { class: "fx-crumb is-current" }, this.tag ? `Tagged ${look.label}` : look.label));
       this.updateNavButtons();
       return;
     }
@@ -2194,6 +2654,7 @@ export class FileStation {
         items.push({ label: placeName(pin, this.roots), icon: "pin", onClick: () => void this.navigate(pin) });
       }
       if (!this.pick) {
+        items.unshift({ label: "Quick access", icon: "star", onClick: () => void this.showSection("quick") }, "separator");
         items.push("separator", { label: "Recycle bin", icon: "trash", onClick: () => void this.showSection("trash") });
       }
       contextMenu(rect.left, rect.bottom, items, { anchor: button, ariaLabel: "Locations" });
@@ -2222,7 +2683,7 @@ export class FileStation {
   private updateNavButtons(): void {
     this.backButton.disabled = !this.history.canGoBack();
     this.forwardButton.disabled = !this.history.canGoForward();
-    this.upButton.disabled = this.section === "trash" || this.path === "/";
+    this.upButton.disabled = this.section !== "files" || this.tag !== null || this.path === "/";
   }
 
   private renderStatusLine(): void {
@@ -2252,6 +2713,11 @@ export class FileStation {
       this.statusSelection.textContent = count > 0 ? `${itemCount(count)} selected` : "";
       this.statusClipboard.textContent = "";
       this.pager.el.classList.toggle("hidden", this.trashTotal <= this.perPage && this.trashPage <= 1);
+      return;
+    }
+    if (this.section === "quick") {
+      for (const el of [this.statusCount, this.statusSelection, this.statusClipboard]) el.textContent = "";
+      this.pager.el.classList.add("hidden");
       return;
     }
     const truncated = this.search?.truncated ? " (search stopped early)" : "";
@@ -2291,11 +2757,17 @@ export class FileStation {
     }
     // Re-rendering the same view (roots refresh, access re-check, background
     // sync) must not jump back to the top: keep the scroll offset.
-    const viewKey = `${this.section}|${this.path}|${this.view}|${this.sortKey}|${this.order}|${this.page}|${this.query}`;
-    const keepScroll = viewKey === this.renderedViewKey ? this.panel.scrollTop : null;
+    const viewKey = `${this.section}|${this.tag ?? ""}|${this.path}|${this.view}|${this.sortKey}|${this.order}|${this.page}|${this.query}`;
+    const same = viewKey === this.renderedViewKey;
+    const scroller = this.panel.querySelector<HTMLElement>(".fx-column.is-here, .fx-strip") ?? this.panel;
+    const keepScroll = same ? { top: scroller.scrollTop, left: scroller.scrollLeft } : null;
     this.renderedViewKey = viewKey;
     this.renderPanelContent();
-    if (keepScroll !== null) this.panel.scrollTop = keepScroll;
+    if (keepScroll) {
+      const again = this.panel.querySelector<HTMLElement>(".fx-column.is-here, .fx-strip") ?? this.panel;
+      again.scrollTop = keepScroll.top;
+      again.scrollLeft = keepScroll.left;
+    }
   }
 
   private renderPanelContent(): void {
@@ -2303,17 +2775,20 @@ export class FileStation {
       this.renderAccessLost(this.accessMessage);
       return;
     }
+    this.leaveStage();
     clear(this.panel);
     this.itemEls.clear();
     this.trashRows.clear();
     this.selectAllBox = null;
-    this.panel.dataset.view = this.section === "trash" ? "trash" : this.view;
-    if (this.section === "trash") {
+    this.panel.dataset.view = this.section === "files" ? this.view : this.section;
+    if (this.section !== "files") {
       delete this.panel.dataset.drop;
-      this.renderTrashPanel();
+      if (this.section === "trash") this.renderTrashPanel();
+      else this.renderQuickPage();
       return;
     }
-    this.panel.dataset.drop = this.path;
+    if (this.tag) delete this.panel.dataset.drop;
+    else this.panel.dataset.drop = this.path;
     if (this.loading && this.items.length === 0 && !this.loadError) {
       this.panel.appendChild(h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading files…"));
       return;
@@ -2326,13 +2801,71 @@ export class FileStation {
       return;
     }
     const items = this.entries();
+    if (this.view === "columns" && !this.search) {
+      const single = this.selection.size === 1 ? (this.selectedEntries()[0] ?? null) : null;
+      this.panel.appendChild(this.columns.render(this.path, this.listOf(items), single));
+      const view = this.panel.lastElementChild;
+      if (view) view.scrollLeft = view.scrollWidth;
+      return;
+    }
     if (items.length === 0) {
       this.renderEmpty();
       return;
     }
     if (this.view === "details") this.renderDetails(items);
-    else if (this.view === "list") this.renderList(items);
-    else this.renderTiles(items);
+    else if (this.view === "gallery") this.renderGallery(items);
+    else if (this.view === "list" || this.view === "columns") this.panel.appendChild(this.listOf(items));
+    else this.panel.appendChild(this.tilesOf(items, this.view === "large"));
+  }
+
+  private renderQuickPage(): void {
+    if (this.loading) {
+      this.panel.appendChild(h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading…"));
+      return;
+    }
+    this.panel.appendChild(
+      quickPage(
+        {
+          icon: (file, size) => this.entryIcon(file, size),
+          openFolder: (path, inTab) => void (inTab ? this.addTab(path, false) : this.navigate(path)),
+          openFile: (file) => this.openEntry(file),
+          folderMenu: (path, event) => {
+            const pinned = this.pins.includes(path);
+            contextMenu(event.clientX, event.clientY, [
+              { label: "Open", icon: "folder", onClick: () => void this.navigate(path) },
+              this.newTabItem(path),
+              { label: pinned ? "Unpin from Quick access" : "Pin to Quick access", icon: pinned ? "unpin" : "pin", onClick: () => this.togglePin(path) },
+            ]);
+          },
+          fileMenu: (file, event) => {
+            const folder = parentPath(file.path);
+            contextMenu(event.clientX, event.clientY, [
+              { label: "Open", icon: "eye", onClick: () => this.openEntry(file) },
+              { label: "Open file location", icon: "folder", onClick: () => void this.selectIn(folder, file) },
+              "separator",
+              { label: "Remove from this list", icon: "close", onClick: () => void this.forgetRecents(file.path) },
+            ]);
+          },
+          clearRecents: () => void this.forgetRecents(),
+        },
+        this.roots,
+        this.pins,
+        this.recents,
+      ),
+    );
+  }
+
+  private async forgetRecents(path?: string): Promise<void> {
+    try {
+      await this.marks.forgetRecents(path);
+      await this.loadRecents();
+    } catch (error) {
+      this.ctx.toast.error(apiErrorMessage(error));
+    }
+  }
+
+  private newTabItem(path: string): ContextMenuEntry {
+    return { label: "Open in new tab", icon: "plus", onClick: () => void this.addTab(path) };
   }
 
   private renderEmpty(): void {
@@ -2362,6 +2895,18 @@ export class FileStation {
               ? `Nothing in ${placeName(this.path, this.roots)} or its subfolders is called “${this.query}”.`
               : `Nothing in this folder matches “${this.query}”.`,
           ),
+        ),
+      );
+      return;
+    }
+    if (this.tag) {
+      this.panel.appendChild(
+        h(
+          "div",
+          { class: "fx-empty" },
+          iconSvg("tag", 28),
+          h("div", { class: "empty-title" }, `Nothing is tagged ${tagLabel(this.tag)}.`),
+          h("div", { class: "empty-detail" }, "Right-click a file or folder and pick a color."),
         ),
       );
       return;
@@ -2452,7 +2997,7 @@ export class FileStation {
     this.panel.appendChild(h("table", { class: "fx-details", ariaLabel: "Files" }, h("thead", {}, head), body));
   }
 
-  private renderList(items: FileEntry[]): void {
+  private listOf(items: FileEntry[]): HTMLElement {
     const list = h("div", { class: "fx-listview", role: "listbox", ariaLabel: "Files" });
     list.setAttribute("aria-multiselectable", "true");
     for (const entry of items) {
@@ -2464,14 +3009,63 @@ export class FileStation {
       });
       if (this.showChecks) item.appendChild(this.itemCheckbox(entry));
       item.appendChild(this.nameCell(entry, 16));
+      if (this.view === "columns" && entry.kind === "dir") item.appendChild(iconSvg("chevronRight", 11));
       this.registerItem(entry, item);
       list.appendChild(item);
     }
-    this.panel.appendChild(list);
+    if (this.view === "columns" && !this.search) {
+      const more = this.total - items.length;
+      if (items.length === 0) list.appendChild(h("div", { class: "fx-column-note" }, "This folder is empty."));
+      else if (more > 0) list.appendChild(h("div", { class: "fx-column-note" }, `and ${more.toLocaleString()} more on the next pages`));
+    }
+    return list;
   }
 
-  private renderTiles(items: FileEntry[]): void {
-    const large = this.view === "large";
+  /** The gallery: the selected item large, all of them in a strip under it. */
+  private renderGallery(items: FileEntry[]): void {
+    if (this.selection.size === 0) {
+      const first = (this.focusPath ? this.entryByPath(this.focusPath) : undefined) ?? items[0];
+      if (first) {
+        this.selectSingle(first);
+        this.focusPath = first.path;
+      }
+    }
+    const strip = this.tilesOf(items, false);
+    strip.classList.add("fx-strip");
+    this.panel.appendChild(h("div", { class: "fx-gallery" }, h("div", { class: "fx-stage" }), h("div", { class: "fx-stage-name" }), strip));
+    this.showOnStage(0);
+  }
+
+  /** Put the item in focus on the gallery's stage, `wait` ms from now (keys held down pass many). */
+  private showOnStage(wait: number): void {
+    const host = this.panel.querySelector<HTMLElement>(".fx-stage");
+    const entry = this.focusedEntry() ?? this.selectedEntries()[0];
+    if (!host || !entry) return;
+    if (this.stage?.path === entry.path && this.stage.el.isConnected) return;
+    if (this.stage) window.clearTimeout(this.stage.timer);
+    const show = (): void => {
+      this.leaveStage();
+      if (this.disposed || !host.isConnected) return;
+      const { el, leave } = previewStage(this.ctx, this.lc, entry);
+      host.replaceChildren(el);
+      const name = this.panel.querySelector(".fx-stage-name");
+      const facts = entry.kind === "dir" ? typeLabel(entry) : `${typeLabel(entry)} · ${formatBytes(entry.size)}`;
+      name?.replaceChildren(h("strong", {}, entry.name), h("span", {}, `${facts} · ${formatDateTime(entry.modifiedAt)}`));
+      this.stage = { el, path: entry.path, leave, timer: 0 };
+    };
+    if (wait === 0) show();
+    else if (this.stage) this.stage.timer = window.setTimeout(show, wait);
+    else show();
+  }
+
+  private leaveStage(): void {
+    if (!this.stage) return;
+    window.clearTimeout(this.stage.timer);
+    this.stage.leave();
+    this.stage = null;
+  }
+
+  private tilesOf(items: FileEntry[], large: boolean): HTMLElement {
     const grid = h("div", {
       class: `fx-tiles ${large ? "is-large" : "is-medium"}`,
       role: "listbox",
@@ -2510,7 +3104,7 @@ export class FileStation {
         },
         this.showChecks ? this.itemCheckbox(entry) : null,
         thumb,
-        h("div", { class: "fx-label" }, entry.name),
+        h("div", { class: "fx-label" }, ...this.marks.of(entry.path).map(tagDot), entry.name),
       );
       if (large) {
         tile.appendChild(
@@ -2524,7 +3118,7 @@ export class FileStation {
       this.registerItem(entry, tile);
       grid.appendChild(tile);
     }
-    this.panel.appendChild(grid);
+    return grid;
   }
 
   private nameCell(entry: FileEntry, iconSize: number): HTMLElement {
@@ -2535,6 +3129,7 @@ export class FileStation {
       h("span", { class: "fx-label" }, entry.name),
     );
     const extras = h("span", { class: "fx-extras" });
+    extras.append(...this.marks.of(entry.path).map(tagDot));
     if (entry.server) {
       appendServerDetails(extras, entry);
       if (extras.title) name.title = extras.title;
@@ -2706,6 +3301,8 @@ export class FileStation {
       this.selectAllBox.checked = all;
       this.selectAllBox.indeterminate = !all && this.items.some((entry) => this.selection.has(entry.path));
     }
+    if (this.view === "gallery") this.showOnStage(90);
+    if (this.view === "columns") this.updatePeek();
     this.updateCommandState();
     this.renderStatusCounts();
     this.renderDetailPane();
@@ -2713,12 +3310,26 @@ export class FileStation {
     this.pick?.changed();
   }
 
+  /** The column view's last column follows the selection. */
+  private updatePeek(): void {
+    const peek = this.panel.querySelector<HTMLElement>(".fx-column-peek");
+    if (!peek) return;
+    const selected = this.selection.size === 1 ? (this.selectedEntries()[0] ?? null) : null;
+    const wanted = selected?.kind === "dir" ? selected.path : "";
+    if ((peek.dataset.drop ?? "") === wanted) return;
+    const next = this.columns.peek(selected);
+    peek.replaceWith(next);
+    if (wanted) next.scrollIntoView({ block: "nearest", inline: "end" });
+  }
+
   private updateCommandState(): void {
-    const selected = this.selectedEntries();
+    const selected = this.section === "files" ? this.selectedEntries() : [];
     const count = selected.length;
-    const blocked = this.accessBlocked;
+    const blocked = this.accessBlocked || this.section !== "files";
     const readOnly = this.readOnlyHere();
     const single = count === 1 ? selected[0] : undefined;
+    this.sortButton.disabled = this.section === "quick";
+    this.viewButton.disabled = this.section === "quick";
     this.newButton.disabled = blocked || readOnly;
     this.uploadButton.disabled = blocked || readOnly;
     this.cutButton.disabled = count === 0 || blocked;
@@ -2731,6 +3342,8 @@ export class FileStation {
 
   /** The folder shown is in a shared folder you may only read. */
   private readOnlyHere(): boolean {
+    // A tag's items come from many folders: new ones have no place there.
+    if (this.tag || this.section !== "files") return true;
     const root = rootOf(this.path, this.roots);
     return root?.kind === "share" && root.perms === "read";
   }
@@ -2744,7 +3357,9 @@ export class FileStation {
     const key =
       this.section === "trash"
         ? `trash|${this.trashTotal}`
-        : single
+        : this.section === "quick"
+          ? "quick"
+          : single
           ? `one|${single.path}|${single.modifiedAt}|${single.size}`
           : selected.length > 1
             ? `many|${selected.map((entry) => entry.path).join("\n")}`
@@ -2767,6 +3382,14 @@ export class FileStation {
       );
       return;
     }
+    if (this.section === "quick") {
+      this.detailPane.append(
+        h("div", { class: "fx-preview fx-preview-icon" }, iconSvg("star", 56)),
+        h("div", { class: "fx-detail-name" }, "Quick access"),
+        h("div", { class: "fx-detail-hint" }, "Your folders, the ones you pinned, and the files you opened last."),
+      );
+      return;
+    }
     if (selected.length === 0) {
       this.renderFolderDetails();
       return;
@@ -2779,9 +3402,18 @@ export class FileStation {
   }
 
   private renderFolderDetails(): void {
-    const name = placeName(this.path, this.roots);
     const kv = h("dl", { class: "kv fx-detail-kv" });
     kv.append(h("dt", {}, "Items"), h("dd", {}, this.loading ? "…" : itemCount(this.total)));
+    if (this.tag) {
+      this.detailPane.append(
+        h("div", { class: "fx-preview fx-preview-icon" }, iconSvg("tag", 56)),
+        h("div", { class: "fx-detail-name" }, `Tagged ${tagLabel(this.tag)}`),
+        kv,
+        h("div", { class: "fx-detail-hint" }, "Tags are yours alone, also in shared folders."),
+      );
+      return;
+    }
+    const name = placeName(this.path, this.roots);
     const root = rootOf(this.path, this.roots);
     if (root) kv.append(h("dt", {}, "Location"), h("dd", {}, root.name));
     if (root?.perms) {
@@ -3017,6 +3649,11 @@ export class FileStation {
 
   /** Drag a rectangle over empty space to select what it touches. */
   private startMarquee(event: PointerEvent): void {
+    // These scroll sideways inside: a box to select with has its place elsewhere.
+    if (this.view === "columns" || this.view === "gallery") {
+      if (this.selection.size > 0 && this.view === "columns") this.clearSelection();
+      return;
+    }
     if (this.pick && !this.pick.multiple) {
       if (this.selection.size > 0) this.clearSelection();
       return;
@@ -3098,21 +3735,59 @@ export class FileStation {
 
   // ------------------------------------------------------------ navigation
 
-  private async navigate(path: string, reveal?: RevealPlace, record = true): Promise<void> {
+  /**
+   * Show `entry` selected in `folder`. In the column view the folder's list is
+   * known as a rule and shows at once.
+   */
+  private async selectIn(folder: string, entry: FileEntry): Promise<void> {
+    if (this.section === "files" && !this.tag && !this.query && folder === this.path && this.entryByPath(entry.path)) {
+      this.selectSingle(entry);
+      this.focusPath = entry.path;
+      this.updateSelectionUi();
+      this.itemEls.get(entry.path)?.focus({ preventScroll: true });
+      return;
+    }
+    await this.navigate(folder, undefined, true, entry.path);
+  }
+
+  /** Right Arrow in the column view: into the selected folder. */
+  private async enterColumn(folder: FileEntry): Promise<void> {
+    const first = this.columns.known(folder.path)?.[0];
+    await this.navigate(folder.path, undefined, true, first?.path);
+    if (first || this.path !== folder.path) return;
+    const entry = this.entries()[0];
+    if (entry) await this.selectIn(folder.path, entry);
+  }
+
+  /** Go to a place that may be something else than a folder. */
+  private async visit(place: string): Promise<void> {
+    if (place === TRASH_PLACE) await this.showSection("trash");
+    else if (place === QUICK_PLACE) await this.showSection("quick");
+    else if (place.startsWith(TAG_PLACE)) await this.showTag(place.slice(TAG_PLACE.length) as TagColor);
+    else await this.navigate(place);
+  }
+
+  /** Everything with one color, from Home and shared folders. */
+  private async showTag(color: TagColor, record = true): Promise<void> {
+    await this.navigate("/", undefined, record, undefined, color);
+  }
+
+  private async navigate(path: string, reveal?: RevealPlace, record = true, select?: string, tag: TagColor | null = null): Promise<void> {
     if (this.renaming) this.cancelRename();
     const target = path || "/";
-    const sameFolder = this.section === "files" && target === this.path;
+    const place = tag ? `${TAG_PLACE}${tag}` : target;
     this.section = "files";
+    this.tag = tag;
     this.accessBlocked = false;
     this.path = target;
-    if (!record) this.history.replace(this.path);
-    else if (!sameFolder) this.history.visit(this.path);
+    if (!record) this.history.replace(place);
+    else this.history.visit(place);
     this.savePlace();
     this.page = 1;
     this.query = reveal?.name ?? "";
     this.folderFilter = Boolean(reveal);
     this.searchInput.value = this.query;
-    this.pendingSelect = reveal ? { path: reveal.path } : null;
+    this.pendingSelect = reveal ? { path: reveal.path } : select ? { path: select } : null;
     this.selection.clear();
     this.anchorPath = null;
     this.focusPath = null;
@@ -3121,27 +3796,57 @@ export class FileStation {
     this.items = [];
     this.total = 0;
     this.loading = true;
+    // A column that is known already shows without a gap.
+    const known = this.view === "columns" && !tag && !reveal && !this.pick ? this.columns.known(target) : null;
+    if (known) {
+      this.items = known;
+      this.total = known.length;
+      this.loading = false;
+      if (select && known.some((entry) => entry.path === select)) {
+        this.selection = new Set([select]);
+        this.anchorPath = select;
+        this.focusPath = select;
+        this.pendingSelect = null;
+      }
+    }
     this.setWindowTitle();
     this.renderChrome();
-    this.revealInTree(this.path);
-    await this.loadListing();
+    if (this.focusPath) this.itemEls.get(this.focusPath)?.focus({ preventScroll: true });
+    if (!tag) this.revealInTree(this.path);
+    await this.loadListing(known ? { silent: true, preserveScroll: true } : {});
     this.renderUsage();
   }
 
   private async showSection(section: Section, record = true): Promise<void> {
     if (this.renaming) this.cancelRename();
-    if (section === "trash" && this.section === "trash") {
+    if (section === "trash" && this.section === "trash" && record) {
       await this.loadTrash();
       return;
     }
     this.section = section;
-    this.savePlace();
+    this.tag = null;
     this.selection.clear();
     this.anchorPath = null;
     this.trashSelection.clear();
-    if (section === "trash") {
+    if (section === "quick") {
+      this.listingRequest?.abort();
+      this.path = "/";
+      if (record) this.history.visit(QUICK_PLACE);
+      else this.history.replace(QUICK_PLACE);
+      this.savePlace();
+      this.searchInput.value = "";
+      this.query = "";
+      this.items = [];
+      this.accessBlocked = false;
+      this.loadError = null;
+      this.loading = this.recents === null;
+      this.setWindowTitle();
+      this.renderChrome();
+      await this.loadRecents();
+    } else if (section === "trash") {
       if (record) this.history.visit(TRASH_PLACE);
       else this.history.replace(TRASH_PLACE);
+      this.savePlace();
       this.searchInput.value = "";
       this.query = "";
       this.trashPage = 1;
@@ -3152,6 +3857,7 @@ export class FileStation {
       await this.loadTrash();
     } else {
       if (record) this.history.visit(this.path);
+      this.savePlace();
       this.loading = true;
       this.setWindowTitle();
       this.renderChrome();
@@ -3161,6 +3867,8 @@ export class FileStation {
 
   private async openPlace(place: string): Promise<void> {
     if (place === TRASH_PLACE) await this.showSection("trash", false);
+    else if (place === QUICK_PLACE) await this.showSection("quick", false);
+    else if (place.startsWith(TAG_PLACE)) await this.showTag(place.slice(TAG_PLACE.length) as TagColor, false);
     else await this.navigate(place, undefined, false);
   }
 
@@ -3175,14 +3883,14 @@ export class FileStation {
   }
 
   private async goUp(): Promise<void> {
-    if (this.section === "trash" || this.path === "/") return;
+    if (this.section !== "files" || this.tag || this.path === "/") return;
     const root = rootOf(this.path, this.roots);
     // A shared folder's top goes up to Home, like a drive in "This PC".
     const parent = root && root.path === this.path ? "/" : parentPath(this.path);
     // The file dialog may offer some locations only.
     if (this.pick && !this.roots.some((place) => isWithin(parent, place.path))) return;
     const from = this.path;
-    await this.navigate(parent);
+    await this.navigate(parent, undefined, true, from);
     const entry = this.entryByPath(from);
     if (entry) {
       this.selectSingle(entry);
@@ -3196,9 +3904,9 @@ export class FileStation {
     const places = direction === "back" ? this.history.backList() : this.history.forwardList();
     if (places.length === 0) return;
     const items: ContextMenuEntry[] = places.slice(0, 12).map((place, index) => ({
-      label: place === TRASH_PLACE ? "Recycle bin" : placeName(place, this.roots),
-      hint: place === TRASH_PLACE ? "" : place,
-      icon: place === TRASH_PLACE ? "trash" : "folder",
+      label: this.lookOf(place).label,
+      hint: place.startsWith("/") ? place : "",
+      icon: place.startsWith("/") ? "folder" : this.lookOf(place).icon,
       onClick: () => {
         let target: string | null = null;
         for (let step = 0; step <= index; step += 1) {
@@ -3293,8 +4001,11 @@ export class FileStation {
   private applySearch(value: string): void {
     const query = value.trim();
     if (query === this.query && !this.folderFilter && this.section === "files") return;
-    if (this.section === "trash") {
+    if (this.section !== "files" || this.tag) {
+      if (!query) return;
       this.section = "files";
+      if (this.tag) this.path = "/";
+      this.tag = null;
       this.history.visit(this.path);
       this.savePlace();
       this.setWindowTitle();
@@ -3404,7 +4115,7 @@ export class FileStation {
   }
 
   private viewOptionItems(): ContextMenuEntry[] {
-    return EXPLORER_VIEWS.map((option) => ({
+    return EXPLORER_VIEWS.filter((option) => !this.pick || pickView(option.id) === option.id).map((option) => ({
       label: option.label,
       icon: option.icon,
       shortcut: option.shortcut,
@@ -3442,6 +4153,8 @@ export class FileStation {
     const count = this.selection.size;
     const rect = this.moreButton.getBoundingClientRect();
     const items: ContextMenuEntry[] = [
+      this.undoItem(),
+      "separator",
       { label: "Select all", icon: "selectAll", shortcut: "Ctrl+A", onClick: () => this.selectAll() },
       { label: "Select none", disabled: count === 0, onClick: () => this.clearSelection() },
       { label: "Invert selection", onClick: () => this.invertSelection() },
@@ -3513,7 +4226,6 @@ export class FileStation {
     const main = shortcut ? undefined : mainOpener(this.ctx.desktop.apps(), entry);
     if (main) {
       items.push({ label: `Open in ${main.name}`, app: main.id, icon: main.icon, shortcut: "Enter", onClick: () => this.openEntry(entry) });
-      if (kind) items.push({ label: "Preview", icon: "eye", onClick: () => this.preview(entry) });
     } else {
       items.push({
         label: entry.kind === "dir" || shortcut || !kind ? "Open" : "Preview",
@@ -3522,6 +4234,9 @@ export class FileStation {
         onClick: () => this.openEntry(entry),
       });
     }
+    if (entry.kind === "dir") items.push(this.newTabItem(entry.path));
+    // Without an app of its own a picture opens in the same view anyway.
+    if (!several && (main || !kind)) items.push({ label: "Quick look", icon: "eye", shortcut: "Space", onClick: () => this.quickLook(entry) });
     for (const app of openers) {
       if (app === main) continue;
       items.push({
@@ -3560,6 +4275,16 @@ export class FileStation {
               ? `About these items in my files:\n${selectedPaths.map((path) => `- ${path}`).join("\n")}\n\n`
               : `About my ${entry.kind === "dir" ? "folder" : "file"} ${entry.path}: `,
           ),
+      });
+    }
+    if (!selectedPaths.some((path) => this.inServer(path))) {
+      items.push("separator", {
+        swatches: TAGS.map((tag) => ({
+          label: tag.label,
+          color: `var(--fx-tag-${tag.id})`,
+          checked: !wouldTag(this.marks.tags, selectedPaths, tag.id),
+          onClick: () => void this.toggleTag(selectedPaths, tag.id),
+        })),
       });
     }
     items.push(
@@ -3618,6 +4343,7 @@ export class FileStation {
       ...this.sortMenuItems().slice(0, 4),
       "separator",
       { label: "Refresh", icon: "refresh", shortcut: "F5", onClick: () => this.refresh() },
+      ...(this.pick ? [] : [this.undoItem()]),
       "separator",
       {
         label: "Paste",
@@ -3647,7 +4373,7 @@ export class FileStation {
     ];
     if (this.pick) {
       const kept = ["Refresh", "New folder", "Upload files…", "Properties"];
-      items.splice(0, items.length, ...items.filter((item) => item !== "separator" && kept.includes(item.label)));
+      items.splice(0, items.length, ...items.filter((item) => typeof item !== "string" && "label" in item && kept.includes(item.label)));
     }
     contextMenu(x, y, items, { ariaLabel: "Folder menu" });
   }
@@ -3715,6 +4441,7 @@ export class FileStation {
     } else {
       // Text opens in Notepad, as on Windows; pictures and PDFs in the preview.
       const app = mainOpener(this.ctx.desktop.apps(), entry);
+      if ((app || previewKind(entry)) && !this.inServer(entry.path)) this.marks.opened(entry.path);
       if (app) this.ctx.openApp(app.id, { path: entry.path });
       else if (previewKind(entry)) this.preview(entry);
       else this.ctx.toast.info("Download saves this file to your computer, where its own app opens it.");
@@ -3724,6 +4451,111 @@ export class FileStation {
   /** The preview, with the other files here that have one a key away. */
   private preview(entry: FileEntry): void {
     openPreview(this.ctx, this.lc, entry, this.entries().filter((item) => previewKind(item) !== null));
+  }
+
+  /** Space: the item large; the arrows go on to the ones around it. */
+  private quickLook(entry: FileEntry): void {
+    openPreview(this.ctx, this.lc, entry, this.entries(), {
+      shown: (item) => {
+        if (this.disposed || !this.entryByPath(item.path)) return;
+        this.selectSingle(item);
+        this.focusPath = item.path;
+        this.updateSelectionUi();
+        this.itemEls.get(item.path)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      },
+      openFolder: (item) => void this.navigate(item.path),
+    });
+  }
+
+  private async toggleTag(paths: string[], color: TagColor): Promise<void> {
+    try {
+      await this.marks.toggle(paths, color);
+      if (!this.disposed) this.showMarks();
+    } catch (error) {
+      this.ctx.toast.error(friendlyFileError(error));
+    }
+  }
+
+  // ------------------------------------------------------------------ undo
+
+  private undoItem(): ContextMenuEntry {
+    const step = lastUndo();
+    return { label: undoLabel(step), icon: "undo", shortcut: "Ctrl+Z", disabled: !step, onClick: () => void this.undo() };
+  }
+
+  /** A finished change has an Undo button for as long as its message shows. */
+  private withUndo(): { action: { label: string; onClick: () => void }; timeoutMs: number } {
+    const step = lastUndo();
+    return {
+      timeoutMs: 8000,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          if (step && step === lastUndo()) void this.undo();
+          else if (step && canUndo(step)) this.ctx.toast.info("Ctrl+Z takes your changes back, the last one first.");
+          else this.ctx.toast.info("That is taken back already.");
+        },
+      },
+    };
+  }
+
+  /** Take the last change back (Ctrl+Z), once the one before it is done. */
+  private undo(): Promise<void> {
+    return inTurn(() => this.takeBack());
+  }
+
+  private async takeBack(): Promise<void> {
+    const step = takeUndo();
+    if (!step) {
+      this.ctx.toast.info("Nothing to undo.");
+      return;
+    }
+    try {
+      if (step.kind === "rename") {
+        await this.ctx.api.post("/api/files/rename", { path: step.to, newName: baseName(step.from) });
+        this.followed(step.to, step.from);
+        await this.afterUndo([parentPath(step.from)], step.from);
+        this.ctx.toast.success(`${quotedPath(baseName(step.from))} has its name back`);
+      } else if (step.kind === "move") {
+        for (const way of waysBack(step.items)) {
+          const job = await this.ctx.api.post<JobRef>("/api/files/move", { paths: way.paths, destDir: way.dest });
+          if (job?.jobId && (await this.runJob("Undo", job.jobId)) !== "done") return;
+          for (const { path, name } of way.rename) await this.ctx.api.post("/api/files/rename", { path, newName: name });
+        }
+        for (const { from, to } of step.items) this.followed(to, from);
+        await this.afterUndo(step.items.flatMap(({ from, to }) => [parentPath(from), parentPath(to)]));
+      } else if (step.kind === "delete") {
+        await this.restoreIds(step.ids);
+        await this.afterUndo([]);
+      } else {
+        // What was made goes to the recycle bin: changed since, it is kept there.
+        const paths = step.kind === "copy" ? step.paths : [step.path];
+        const job = await this.ctx.api.post<JobRef>("/api/files/delete", { paths });
+        if (job?.jobId) await this.runJob("Undo", job.jobId);
+        await this.afterUndo(paths.map((path) => parentPath(path)));
+      }
+    } catch (error) {
+      this.ctx.toast.error(`Undo failed: ${friendlyFileError(error)}`);
+    }
+  }
+
+  private followed(from: string, to: string): void {
+    this.movePins(from, to);
+    forgetClipboardPaths([from]);
+  }
+
+  private async afterUndo(folders: string[], select?: string): Promise<void> {
+    if (this.disposed) return;
+    this.markSelfChange();
+    this.noteTreeChange(folders);
+    this.columns.stale(folders);
+    if (!this.pick) this.syncMarks.run();
+    if (this.section !== "files") return;
+    // What was selected may be gone by our own hand: nothing to warn about.
+    this.selection.clear();
+    this.anchorPath = null;
+    if (select && parentPath(select) === this.path) this.pendingSelect = { path: select };
+    await this.loadListing({ preserveScroll: true, silent: true });
   }
 
   private showProperties(): void {
@@ -3828,12 +4660,13 @@ export class FileStation {
       });
       let outcome: JobOutcome = "done";
       if (response?.jobId) {
-        outcome = await this.runJob(kind === "copy" ? "Copy" : "Move", response.jobId);
+        outcome = await this.runJob(kind === "copy" ? "Copy" : "Move", response.jobId, (result) => this.noteUndo(kind, result));
       } else {
         this.markSelfChange();
         await this.loadListing({ preserveScroll: true });
       }
       this.noteTreeChange([dest, ...list.map((path) => parentPath(path))]);
+      this.columns.stale([dest, ...list.map((path) => parentPath(path))]);
       if (kind === "move" && outcome === "done") {
         for (const path of list) this.movePins(path, joinPath(dest, baseName(path)));
       }
@@ -3842,6 +4675,14 @@ export class FileStation {
       this.ctx.toast.error(`${kind === "copy" ? "Copy" : "Move"} failed: ${friendlyFileError(error)}`);
       return null;
     }
+  }
+
+  /** Whether a finished job can be undone; one that can't starts the list over. */
+  private noteUndo(kind: "copy" | "move" | "delete", result: unknown): boolean {
+    const step = stepOfJob(kind, result);
+    if (step) pushUndo(step);
+    else clearUndo();
+    return step !== null;
   }
 
   /** Which of `paths` already have a namesake in `dest`. */
@@ -4006,8 +4847,10 @@ export class FileStation {
       const name = uniqueName("New folder", taken);
       try {
         await this.ctx.api.post("/api/files/mkdir", { path: joinPath(folder, name) });
+        if (!this.inServer(folder)) pushUndo({ kind: "create", path: joinPath(folder, name) });
         if (this.disposed) return;
         this.markSelfChange();
+        this.columns.stale([folder]);
         if (folder === this.path) this.pendingSelect = { path: joinPath(folder, name), rename: true };
         else this.ctx.toast.success(`Created ${quotedPath(name)}`);
         this.noteTreeChange([folder]);
@@ -4148,7 +4991,10 @@ export class FileStation {
     try {
       await this.ctx.api.post("/api/files/rename", { path: entry.path, newName: name });
       const renamed = joinPath(parentPath(entry.path), name);
+      pushUndo({ kind: "rename", from: entry.path, to: renamed });
       this.markSelfChange();
+      this.columns.stale([entry.path, parentPath(entry.path)]);
+      if (!this.pick) this.syncMarks.run();
       this.movePins(entry.path, renamed);
       forgetClipboardPaths([entry.path]);
       this.selection = new Set();
@@ -4179,6 +5025,7 @@ export class FileStation {
     try {
       await this.ctx.api.post("/api/files/rename", { path, newName: name.trim() });
       this.ctx.toast.success("Renamed");
+      pushUndo({ kind: "rename", from: path, to: joinPath(parentPath(path), name.trim()) });
       this.markSelfChange();
       this.movePins(path, joinPath(parentPath(path), name.trim()));
       forgetClipboardPaths([path]);
@@ -4270,20 +5117,24 @@ export class FileStation {
       this.selection.clear();
       this.updateSelectionUi();
       forgetClipboardPaths(paths);
-      if (response?.jobId) await this.runJob("Delete", response.jobId);
+      if (response?.jobId) await this.runJob("Delete", response.jobId, (result) => this.noteUndo("delete", result));
       else {
         this.markSelfChange();
         await this.loadListing();
       }
       this.noteTreeChange(paths.map((path) => parentPath(path)));
+      this.columns.stale([...paths, ...paths.map((path) => parentPath(path))]);
       void this.loadUsage();
     } catch (error) {
       this.ctx.toast.error(`Delete failed: ${friendlyFileError(error)}`);
     }
   }
 
-  /** `done` sees a finished job's result before the folder is listed again. */
-  private async runJob(label: string, jobId: string, done?: (result: unknown) => void): Promise<JobOutcome> {
+  /**
+   * `done` sees a finished job's result before the folder is listed again;
+   * true from it: the message about it has an Undo button.
+   */
+  private async runJob(label: string, jobId: string, done?: (result: unknown) => boolean | void): Promise<JobOutcome> {
     announceJob(jobId);
     this.setJob({ progress: 0, total: 0, message: label }, jobId);
     const outcome = await watchJob(this.ctx, this.lc, jobId, (update) => this.setJob(update, jobId));
@@ -4294,14 +5145,14 @@ export class FileStation {
     }
     let status: JobOutcome;
     if (outcome.status === "done") {
-      done?.(outcome.result);
+      const undo = done?.(outcome.result) === true;
       const skipped = Number((outcome.result as { skipped?: unknown } | null | undefined)?.skipped) || 0;
       if (skipped > 0) {
         this.ctx.toast.warning(
           `${label} finished without ${skipped === 1 ? "1 item" : `${skipped} items`}: links and special files are left out`,
         );
       } else {
-        this.ctx.toast.success(`${label} finished`);
+        this.ctx.toast.success(`${label} finished`, undo ? this.withUndo() : undefined);
       }
       status = "done";
     } else if (outcome.status === "failed") {
@@ -4466,6 +5317,12 @@ function commandButton(
   }
   btn.addEventListener("click", onClick);
   return btn;
+}
+
+function tagDot(color: TagColor): HTMLElement {
+  const dot = h("span", { class: "fx-tag-dot", title: tagLabel(color) });
+  dot.style.setProperty("--dot", `var(--fx-tag-${color})`);
+  return dot;
 }
 
 function treeNote(text: string, depth: number): HTMLElement {

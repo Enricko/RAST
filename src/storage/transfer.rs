@@ -24,7 +24,7 @@ use crate::{
     jobs::JobContext,
     realtime,
     storage::{
-        extract, quota, safe_path, trash, Access, LogicalPath, ResolvedPath, Storage,
+        extract, marks, quota, safe_path, trash, Access, LogicalPath, ResolvedPath, Storage,
         MAX_BATCH_PATHS, MAX_TREE_ENTRIES, TEMP_PREFIX,
     },
 };
@@ -80,15 +80,20 @@ impl BatchPlan {
 
 /// The item at `relative` in the folder `top`.
 fn below(top: &ResolvedPath, relative: &Path) -> AppResult<ResolvedPath> {
+    Ok(ResolvedPath {
+        logical: inside(&top.logical, relative)?,
+        physical: top.physical.join(relative),
+        ..top.clone()
+    })
+}
+
+/// The logical path of what is at `relative` inside `folder`.
+fn inside(folder: &LogicalPath, relative: &Path) -> AppResult<LogicalPath> {
     let parts: Vec<String> = relative
         .components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect();
-    Ok(ResolvedPath {
-        logical: top.logical.with_segments(&parts)?,
-        physical: top.physical.join(relative),
-        ..top.clone()
-    })
+    folder.with_segments(&parts)
 }
 
 fn taken(name: &str) -> AppError {
@@ -679,6 +684,16 @@ pub(crate) async fn audit_job(
     audit::record(pool, log).await;
 }
 
+/// A job's result for the activity log, which has its paths already.
+fn without_lists(result: &Value) -> String {
+    let mut short = result.clone();
+    if let Some(fields) = short.as_object_mut() {
+        fields.retain(|_, value| !value.is_array());
+        fields.remove("undo");
+    }
+    short.to_string()
+}
+
 /// Background body of `POST /api/files/copy`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_copy_job(
@@ -715,7 +730,7 @@ pub async fn run_copy_job(
                 &ctx.id,
                 &paths,
                 true,
-                value.to_string(),
+                without_lists(value),
             )
             .await;
         }
@@ -772,6 +787,10 @@ async fn copy_job_inner(
     };
     let mut copied: u64 = 0;
     let mut replaced: u64 = 0;
+    // What is new in the destination, and whether taking that away again
+    // undoes all of it (a folder that took more in stays as it is).
+    let mut items: Vec<String> = Vec::with_capacity(trees.len());
+    let mut undo = true;
     let root = &plan.dest.root_physical;
     for (index, entries) in &trees {
         let source = &plan.sources[*index];
@@ -785,6 +804,8 @@ async fn copy_job_inner(
         // The destination entry exists from here on (possibly partial if the
         // job stops), so its listing must be refreshed either way.
         affected.push(target.logical.as_string());
+        items.push(target.logical.as_string());
+        undo &= !there;
         if source.is_dir {
             tokio::fs::create_dir_all(&target.physical).await?;
             let mut touched = Touched::default();
@@ -847,6 +868,8 @@ async fn copy_job_inner(
         "bytes": progress.bytes,
         "replaced": replaced,
         "destination": plan.dest.logical.as_string(),
+        "items": items,
+        "undo": undo,
     }))
 }
 
@@ -906,7 +929,7 @@ pub async fn run_move_job(
                 &ctx.id,
                 &paths,
                 true,
-                value.to_string(),
+                without_lists(value),
             )
             .await;
         }
@@ -951,6 +974,8 @@ async fn move_job_inner(
         replaced: 0,
         left: 0,
     };
+    let mut items: Vec<Value> = Vec::with_capacity(plan.sources.len());
+    let mut undo = true;
     for source in &plan.sources {
         ctx.check_cancelled()?;
         let target = plan.target(source)?;
@@ -959,6 +984,9 @@ async fn move_job_inner(
         if there && !source.replaces {
             return Err(taken(&source.target_name));
         }
+        let (from, to) = (source.logical.as_string(), target.logical.as_string());
+        items.push(json!({"from": from, "to": to}));
+        undo &= !there;
         if there && source.is_dir {
             // Listings changed as soon as the first file went, also when a
             // later one fails.
@@ -975,8 +1003,9 @@ async fn move_job_inner(
                     there,
                 )
                 .await?;
-            affected.push(source.logical.as_string());
-            affected.push(target.logical.as_string());
+            marks::follow(pool, user.id, &from, &to).await;
+            affected.push(from);
+            affected.push(to);
         }
         done += 1;
         ctx.progress(done, total, &format!("Moving {}", source.name))
@@ -988,6 +1017,8 @@ async fn move_job_inner(
         "replaced": mover.replaced,
         "skipped": mover.left,
         "destination": plan.dest.logical.as_string(),
+        "items": items,
+        "undo": undo,
     }))
 }
 
@@ -1105,6 +1136,10 @@ impl Mover<'_> {
             let src = source.physical.join(&entry.relative);
             self.one(&src, source.in_home, &to, entry.is_dir, there)
                 .await?;
+            if let Ok(from) = inside(&source.logical, &entry.relative) {
+                let to = to.logical.as_string();
+                marks::follow(self.pool, self.user.id, &from.as_string(), &to).await;
+            }
             if entry.is_dir {
                 gone = Some(entry.relative);
             }
@@ -1159,7 +1194,7 @@ pub async fn run_delete_job(
                 &ctx.id,
                 &paths,
                 true,
-                value.to_string(),
+                without_lists(value),
             )
             .await;
         }
@@ -1195,6 +1230,7 @@ async fn delete_job_inner(
     let total = (logicals.len() as u64).max(1);
     let mut deleted: u64 = 0;
     let mut bytes: i64 = 0;
+    let mut trash_ids: Vec<String> = Vec::with_capacity(logicals.len());
     for logical in &logicals {
         ctx.check_cancelled()?;
         let resolved = storage
@@ -1202,6 +1238,7 @@ async fn delete_job_inner(
             .await?;
         let row = trash::move_to_trash(pool, storage, user, &resolved).await?;
         affected.push(logical.as_string());
+        trash_ids.push(row.id);
         deleted += 1;
         bytes = bytes.saturating_add(row.size_bytes);
         ctx.progress(
@@ -1211,7 +1248,7 @@ async fn delete_job_inner(
         )
         .await;
     }
-    Ok(json!({"deleted": deleted, "bytes": bytes, "trashed": true}))
+    Ok(json!({"deleted": deleted, "bytes": bytes, "trashed": true, "trash": trash_ids}))
 }
 
 /// Run a copy/move/delete operation in the foreground (tests and maintenance).
@@ -1403,6 +1440,52 @@ mod tests {
         assert!(home.join("src/a.txt").is_file());
         let info = quota::info(&ctx.pool, 1).await.unwrap();
         assert_eq!(info.used_bytes, 150);
+    }
+
+    /// What the jobs say they did is what File Station's Undo goes by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn jobs_say_what_would_undo_them() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        write(&home.join("a.txt"), 1);
+        write(&home.join("dir/in.txt"), 1);
+        write(&home.join("dest/a.txt"), 1);
+        write(&home.join("dest/dir/other.txt"), 1);
+
+        let both = || vec!["/a.txt".to_string(), "/dir".to_string()];
+        let job = run_job_as(&ctx, "file.copy", both(), "/dest", OnConflict::Rename).await;
+        let made = json!(["/dest/a (2).txt", "/dest/dir (2)"]);
+        assert_eq!(job["result"]["items"], made, "{job}");
+        assert_eq!(job["result"]["undo"], true);
+
+        let one = vec!["/a.txt".to_string()];
+        let job = run_job_as(&ctx, "file.move", one, "/dest", OnConflict::Rename).await;
+        let went = json!([{"from": "/a.txt", "to": "/dest/a (3).txt"}]);
+        assert_eq!(job["result"]["items"], went, "{job}");
+        assert_eq!(job["result"]["undo"], true);
+
+        // A folder that took another one in has no simple way back.
+        let folder = vec!["/dir".to_string()];
+        let job = run_job_as(&ctx, "file.move", folder, "/dest", OnConflict::Replace).await;
+        assert_eq!(job["result"]["undo"], false, "{job}");
+
+        let gone = vec!["/dest/dir".to_string()];
+        let job = run_job(&ctx, "file.delete", gone, "").await;
+        let ids: Vec<String> = serde_json::from_value(job["result"]["trash"].clone()).unwrap();
+        trash::restore(&ctx.pool, &ctx.storage, &ctx.user, &ids, false)
+            .await
+            .unwrap();
+        assert!(home.join("dest/dir/in.txt").is_file());
+
+        // The activity log has the paths already: no lists in its detail.
+        let details: Vec<String> = sqlx::query_scalar("SELECT detail FROM audit_logs")
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+        assert!(
+            details.iter().all(|detail| !detail.contains('[')),
+            "{details:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

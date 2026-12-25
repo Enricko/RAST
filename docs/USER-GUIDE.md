@@ -121,8 +121,25 @@ Browser for administrators.
 Your files: **Home** is yours alone; **Shared folders** are the ones an
 administrator gave you or your groups.
 
-File Station works like Windows File Explorer:
+File Station works like Windows File Explorer, with the best of the Mac's
+Finder:
 
+- **Quick access** is where a new window starts: your locations, the folders
+  you pinned, and the files you opened last, on any of your devices.
+- **Tabs** sit in the title bar: **+** opens one, and so does the middle mouse
+  button or **Open in new tab** on a folder. Each tab has its own Back and
+  Forward. Drop files on a tab to move them there, or hold them over it to
+  open it. The tabs come back with the window.
+- **Undo** (Ctrl+Z, or the button in the message) takes back renaming, moving,
+  copying, deleting and new folders, one after the other. Undo starts over
+  after a change in Server folders and after one folder took another one in
+  or files were replaced.
+- **Quick look**: press Space to see the selected item large, a folder too.
+  The arrow keys go on to the next one, Space closes it.
+- **Color tags**: right-click items and pick a color. The colors you use are
+  listed on the left and show their items from everywhere. Tags are yours
+  alone, also in shared folders. They stay with an item when it is renamed or
+  moved in RAST, or restored from the recycle bin.
 - **Back, Forward and Up** sit next to the address bar (also Alt+Left,
   Alt+Right, Alt+Up, Backspace and the mouse's side buttons). Right-click
   Back or Forward for the places you visited. Click the address bar, or press
@@ -133,8 +150,11 @@ File Station works like Windows File Explorer:
 - **The command bar** has New, Upload, Cut, Copy, Paste, Rename, Share,
   Delete, Sort and View; **See more** holds the rest.
 - **Views**: Details, List, Medium icons and Large icons (Ctrl+Shift+6, 5, 3
-  and 2), with picture thumbnails in the icon views. Click a column heading
-  to sort; folders come first.
+  and 2), with picture thumbnails in the icon views. **Columns** (Ctrl+Shift+7)
+  shows the folders above to the left and what the selected folder holds to the
+  right; Left and Right walk through them. **Gallery** (Ctrl+Shift+8) shows the
+  selected item large over a strip of all of them. Click a column heading to
+  sort; folders come first.
 - **Select** with a click, Ctrl+click, Shift+click, by dragging a box over
   empty space, Ctrl+A, or with item check boxes (View menu).
 - **Cut, copy and paste** (Ctrl+X, Ctrl+C, Ctrl+V) work between folders,
@@ -158,8 +178,8 @@ File Station works like Windows File Explorer:
 - **Open** a file with a double-click or Enter: text files open in
   [Notepad](#notepad), as on Windows, and pictures, PDFs, videos and music in
   the preview, where the left and right arrow keys go to the file before and
-  after it. The right-click menu also has **Preview** for text files and
-  **Open in …** for the other apps that open the file (such as VS Code).
+  after it. The right-click menu also has **Open in …** for the other apps that
+  open the file (such as VS Code).
 - **Copy, move and rename** with the toolbar, the right-click menu or
   drag and drop; long copies run as jobs you can follow. When a name is taken
   you choose: **Replace** puts what was there in the recycle bin (two folders

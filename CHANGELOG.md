@@ -31,6 +31,17 @@ this file by `scripts/changelog-section.sh`.
   Tailscale, or for everyone. RAST shows where the way to it stops, and adds the
   DNS record at Cloudflare once it has a token. Domains stay open while RAST
   restarts. The database moves to schema 54.
+- **File Station has tabs, in its title bar.** Each has its own Back and
+  Forward, takes files dropped on it, and comes back with the window.
+- **Undo in File Station**: Ctrl+Z, or the button in the message, takes back
+  renaming, moving, copying, deleting and new folders.
+- **Quick access page**: a new window starts with your locations, pinned folders
+  and the files you opened last.
+- **Color tags** for files and folders, per account. They follow an item that is
+  renamed, moved or restored.
+- **Columns and Gallery**, two more views as on a Mac, and **Quick look**: Space
+  shows the selected item large, the arrow keys go on. The database moves to
+  schema 55.
 - **Automatic security updates** (unattended-upgrades) install with one click.
 
 ### Changed
