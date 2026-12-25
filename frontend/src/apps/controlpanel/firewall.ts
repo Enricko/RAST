@@ -710,7 +710,7 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
     void ctx.api.get<PolicyView>("/api/security/policy").then((next) => {
       policy = next;
       if (sameGeneral()) fillGeneral(report.get());
-    });
+    }, () => undefined);
   });
   return () => {
     report.stop();
@@ -958,13 +958,13 @@ export async function renderProtectionPanel(p: PanelContext): Promise<() => void
     void ctx.api.get<BlockLists>("/api/security/autoblock").then((next) => {
       lists = next;
       redrawLists();
-    });
+    }, () => undefined);
   }, 250);
   const reloadPolicy = debounceTask(() => {
     void ctx.api.get<PolicyView>("/api/security/policy").then((next) => {
       if (JSON.stringify(read()) === baseline) fill(next);
       else policy = next;
-    });
+    }, () => undefined);
   }, 250);
   const stops = [
     realtime.on<{ part?: string }>("security.changed", (data) => {

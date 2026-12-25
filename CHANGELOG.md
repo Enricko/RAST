@@ -72,6 +72,35 @@ this file by `scripts/changelog-section.sh`.
   single-host field prefill (`host`) and format-specific server secret
   generation (`hex64`, `base64-32`, `alphanumeric64`).
 
+- **Share links in Control Panel.** A new page for administrators lists every
+  public link on the server with its owner, how long it works and whether it
+  does right now, to copy or stop it. Its **Rules** say who may share
+  (everyone, administrators, nobody), whether a shared folder's files may only
+  be shared by people who can change them, whether new links need a password
+  and how long they last at most.
+- **Share links where the files are.** The share dialog shows the links an
+  item already has: copy them, change how long they work or their password,
+  or stop them. Items you share carry a small link mark, and the lists follow
+  every change by themselves.
+- **Replace or keep both.** When a copied, moved or restored item meets one of
+  the same name, File Station offers both. **Replace** puts what was there in
+  the recycle bin and brings it back if the copy fails, and makes two folders
+  of the same name one. Pasting into the same folder makes a copy
+  (`onConflict` in the API).
+- **Upload whole folders**, dropped on the window or with **Upload folder…**,
+  several small files at a time. An answer to "this name is taken" can count
+  for all of them, and there is **Keep both**.
+- **Compress to zip** in the right-click menu makes the archive in the folder,
+  as a job, within your quota (`POST /api/files/compress`).
+- **Videos and music play in File Station's preview**, and the arrow keys go
+  to the file before and after the one shown.
+- **"Needs attention" on Control Panel's start page**: alerts that are on,
+  disks and accounts almost full, certificates about to expire, parts of RAST
+  with a problem and a new version, each a click from where it is dealt with.
+  It shows only when there is something.
+- **Shared folders in Control Panel** also name the groups that can open each
+  one, and **Open** shows it in File Station.
+
 ### Fixed
 
 - **Changes from outside show in every folder again, and RAST starts without
@@ -120,6 +149,66 @@ this file by `scripts/changelog-section.sh`.
   to write Docker's output. The worker now sends the output to RAST, which
   adds it to the log as it comes. Every app of the App Catalog is built from
   a Dockerfile.
+- **File Station no longer loses a file when two have the same name.**
+  Restoring two deleted versions of a file from the recycle bin, or copying
+  files of the same name from different folders (search results) in one go,
+  kept only one of them and said both were done. RAST now refuses and names
+  the file, and a restore never replaces a file that is there.
+- **Uploads go to the folder they were dropped in.** Files added while others
+  were still uploading went to the first ones' folder. A failed upload stays
+  in the list with its reason until you dismiss it (it disappeared after four
+  seconds), **Cancel** works for waiting files and while File Station asks
+  about a name, and a read-only folder or a size limit is named as such.
+- **Unzip unpacks archives made by Python and similar tools.** Files stored
+  with permissions but without a file type were left out, and the job said it
+  finished with an empty folder. When links or special files are left out,
+  File Station now says how many.
+- **Long lists in File Station.** Delete, copy, move and restore take
+  everything on a page of up to 500 items (more than 100 failed), folders come
+  first and "file 2" before "file 10" across all pages, the folder tree shows
+  every folder of a large one, and when the last page empties the page before
+  it opens instead of "This folder is empty".
+- **File Station says what went wrong.** A zip that can't be made and the
+  public page of a share link give the reason instead of "error 400", a long
+  copy or unzip is no longer called failed after 15 minutes while it runs, and
+  the progress of one job no longer hides another's.
+- **A mistyped current password no longer signs you out.** Changing the
+  password, making new recovery codes and turning off two-step sign-in in
+  Control Panel → Profile answered a wrong password as an ended session. The
+  API answers 403 for it now, not 401.
+- **Control Panel pages no longer mix.** Opening another page before one had
+  loaded could show both, or the wrong one. Lists that other people change
+  refresh in place without flickering, and a page whose refresh fails keeps
+  what it shows (Storage) or offers **Retry** (Alerts).
+- **Editing accounts, groups and shared folders in Control Panel.** An account
+  that can't be saved says why, a quota you don't touch is not rounded to
+  another size, a double-click opens one editor, saving no longer warns of a
+  change "in another session" that was your own, a shared folder shows the
+  right members on servers with more than 100 accounts, and a group folder
+  with a space in its name can be edited.
+- **Control Panel → Update** no longer says RAST is up to date when it has not
+  checked, or could not.
+- **A move between two disks keeps the copy it finished.** With homes and
+  shared folders on different disks, a move copies and then deletes. When the
+  delete failed halfway, RAST removed the finished copy as well, and what had
+  been deleted was gone. The copy stays now and File Station says what could
+  not be deleted; the recycle bin lists such an item too.
+- **One notice for a finished copy**, move, zip or unzip, where three said the
+  same.
+- **Control Panel → Storage** shows a disk once when RAST's files and its own
+  data are both on it, and notices line up with the page.
+
+### Security
+
+- **Share links follow File Station's access rules.** Making, listing and
+  deleting share links (`/api/links`) now needs File Station, as the files
+  themselves do: an account whose group policy denies File Station can no
+  longer use them. A link also stops working (it answers 404) while its
+  owner may not use File Station, and works again if access comes back.
+  Reported privately by Ugur Celik ([@ucsurf](https://github.com/ucsurf)).
+- **Every route of the API now has to say which app decides about it**: a test
+  fails when one is added without. A new password on a share link ends what
+  the one before had opened.
 
 ### Planned
 

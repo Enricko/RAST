@@ -17,7 +17,12 @@ use crate::{access, auth::AuthUser, error::AppError, state::AppState};
 
 /// API path prefixes mapped to the stable application ids.
 pub fn app_for_path(path: &str) -> Option<&'static str> {
-    if path == "/api/files" || path.starts_with("/api/files/") {
+    if path == "/api/files"
+        || path.starts_with("/api/files/")
+        // Share links are File Station's (`crate::api::links`).
+        || path == "/api/links"
+        || path.starts_with("/api/links/")
+    {
         Some("files")
     } else if path == "/api/monitor" || path.starts_with("/api/monitor/") {
         Some("monitor")
@@ -118,10 +123,99 @@ pub async fn enforce_app_policy(
 mod tests {
     use super::app_for_path;
 
+    /// Routes no app's rule decides about, and who does instead. A route that
+    /// is neither here nor in [`app_for_path`] was forgotten, as `/api/links`
+    /// was: its app stays open to accounts it is closed to.
+    const DECIDED_ELSEWHERE: &[(&str, &str)] = &[
+        ("/api/access", "the account's own rights"),
+        ("/api/alerts", "administrators only"),
+        ("/api/appearance", "the account's own desktop"),
+        ("/api/appfiles", "asks about the app whose window it is"),
+        ("/api/appweb", "public: the key in the address"),
+        ("/api/auth", "the account's own sign-in"),
+        ("/api/bootstrap", "public: the sign-in page"),
+        ("/api/desktop", "the account's own windows"),
+        ("/api/events", "asks for every event (access::event_app)"),
+        ("/api/fonts", "every account"),
+        ("/api/hardware", "administrators only"),
+        ("/api/jobs", "the account's own jobs"),
+        ("/api/network", "administrators only"),
+        ("/api/notifications", "the account's own"),
+        ("/api/packages", "asks about App Center itself"),
+        ("/api/public", "public: the link's secret"),
+        ("/api/security", "administrators only"),
+        ("/api/setup", "public until there is an administrator"),
+        ("/api/studio", "administrators, or the web app's own rule"),
+        (
+            "/api/system",
+            "says less to those who are not administrators",
+        ),
+        ("/api/webstorage", "asks about the app it belongs to"),
+        ("/api/{segment}", "an app package's own rule"),
+    ];
+
+    /// The addresses in the `.route("…", …)` calls of a source file, without
+    /// its tests.
+    fn routes_in(source: &str) -> Vec<&str> {
+        let source = source.split("#[cfg(test)]").next().unwrap_or("");
+        source
+            .split(".route(")
+            .skip(1)
+            .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
+            .filter(|path| path.starts_with("/api/"))
+            .collect()
+    }
+
+    #[test]
+    fn every_api_route_says_who_decides_about_it() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+        let mut seen = 0;
+        let mut used = std::collections::BTreeSet::new();
+        let mut forgotten = Vec::new();
+        for file in std::fs::read_dir(folder).unwrap() {
+            let source = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            for path in routes_in(&source) {
+                seen += 1;
+                let first = path.split('/').take(3).collect::<Vec<_>>().join("/");
+                let elsewhere = DECIDED_ELSEWHERE
+                    .iter()
+                    .find(|(prefix, _)| *prefix == first);
+                match (app_for_path(path), elsewhere) {
+                    (Some(_), None) => {}
+                    (None, Some((prefix, _))) => {
+                        used.insert(*prefix);
+                    }
+                    _ => forgotten.push(path.to_string()),
+                }
+            }
+        }
+        assert!(seen > 150, "only {seen} routes found");
+        assert!(
+            forgotten.is_empty(),
+            "map these to their app in app_for_path, or say in DECIDED_ELSEWHERE \
+             who decides about them: {forgotten:?}"
+        );
+        let unused: Vec<_> = DECIDED_ELSEWHERE
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .filter(|prefix| !used.contains(prefix))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "no route starts with {unused:?} any more"
+        );
+    }
+
     #[test]
     fn maps_api_prefixes_to_apps() {
         assert_eq!(app_for_path("/api/files"), Some("files"));
         assert_eq!(app_for_path("/api/files/upload/init"), Some("files"));
+        // Share links are File Station's; the public routes are not gated
+        // here (they check the link owner's access on every use).
+        assert_eq!(app_for_path("/api/links"), Some("files"));
+        assert_eq!(app_for_path("/api/links/abc"), Some("files"));
+        assert_eq!(app_for_path("/api/linksx"), None);
+        assert_eq!(app_for_path("/api/public/links/abc"), None);
         assert_eq!(app_for_path("/api/monitor/snapshot"), Some("monitor"));
         assert_eq!(app_for_path("/api/logs"), Some("logs"));
         assert_eq!(

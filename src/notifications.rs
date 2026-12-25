@@ -51,6 +51,7 @@ pub struct NewNotification {
     /// Optional client session id so the originating tab can avoid showing a
     /// duplicate popup when it already displayed a local toast.
     pub origin_session_id: Option<String>,
+    pub job_id: Option<String>,
 }
 
 impl NewNotification {
@@ -69,11 +70,18 @@ impl NewNotification {
             action_app: None,
             action_params: None,
             origin_session_id: None,
+            job_id: None,
         }
     }
 
     pub fn body(mut self, body: impl Into<String>) -> Self {
         self.body = body.into();
+        self
+    }
+
+    /// The background job it tells the outcome of.
+    pub fn job(mut self, id: impl Into<String>) -> Self {
+        self.job_id = Some(id.into());
         self
     }
 
@@ -243,6 +251,7 @@ pub async fn create(
             "notification": dto,
             "unreadCount": unread,
             "originSessionId": input.origin_session_id,
+            "jobId": input.job_id,
         }),
     );
     Ok(dto)
@@ -408,7 +417,7 @@ pub async fn clear_all(pool: &SqlitePool, events: &EventBus, user_id: i64) -> Ap
 pub async fn notify_job_outcome(
     pool: &SqlitePool,
     events: &EventBus,
-    job_kind: &str,
+    (job_id, job_kind): (&str, &str),
     owner: Option<i64>,
     success: bool,
     detail: &str,
@@ -429,7 +438,9 @@ pub async fn notify_job_outcome(
         format!("{action_label} failed")
     };
     let kind = if success { "success" } else { "error" };
-    let mut notif = NewNotification::new(app_id, app_name, kind, title).body(detail);
+    let mut notif = NewNotification::new(app_id, app_name, kind, title)
+        .body(detail)
+        .job(job_id);
     if app_id != "system" {
         notif = notif.action(app_id, None);
     }

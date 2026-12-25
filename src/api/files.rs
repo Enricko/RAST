@@ -30,9 +30,10 @@ use crate::{
     realtime,
     state::AppState,
     storage::{
-        chunked, extract as archive_extract, ops, safe_path, server, shares, transfer, trash,
-        zipstream, Access, EntryDto, LogicalPath, ResolvedPath, DEFAULT_PAGE_SIZE,
-        DEFAULT_TEXT_PREVIEW_BYTES, MAX_BATCH_PATHS, MAX_PAGE_SIZE, MAX_TEXT_PREVIEW_BYTES,
+        chunked, compress as archive_compress, extract as archive_extract, ops, safe_path, server,
+        shares, transfer, trash, zipstream, Access, EntryDto, LogicalPath, ResolvedPath,
+        DEFAULT_PAGE_SIZE, DEFAULT_TEXT_PREVIEW_BYTES, MAX_ARCHIVE_PATHS, MAX_PAGE_SIZE,
+        MAX_TEXT_PREVIEW_BYTES,
     },
     terminal::{TerminalClient, MAX_FILE_READ},
 };
@@ -60,6 +61,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/files/download", get(download))
         .route("/api/files/archive", get(archive))
         .route("/api/files/extract", post(extract))
+        .route("/api/files/compress", post(compress))
         .route("/api/files/preview", get(preview))
         .route("/api/files/text", get(text_preview))
         .route("/api/files/rename", post(rename))
@@ -143,6 +145,8 @@ pub struct BatchRequest {
     pub paths: Vec<String>,
     #[serde(rename = "destDir", alias = "dest_dir")]
     pub dest_dir: String,
+    #[serde(rename = "onConflict", default)]
+    pub on_conflict: transfer::OnConflict,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +157,14 @@ pub struct DeleteRequest {
 #[derive(Debug, Deserialize)]
 pub struct IdsRequest {
     pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestoreRequest {
+    pub ids: Vec<String>,
+    /// `fail` (default), or `rename` to restore beside what has the name now.
+    #[serde(default, rename = "onConflict")]
+    pub on_conflict: transfer::OnConflict,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1198,9 +1210,9 @@ pub async fn archive(
         .filter(|value| !value.is_empty())
         .collect();
     let paths = validated_paths(paths)?;
-    if paths.len() > MAX_BATCH_PATHS {
+    if paths.len() > MAX_ARCHIVE_PATHS {
         return Err(AppError::bad_request(format!(
-            "at most {MAX_BATCH_PATHS} items can be downloaded together"
+            "at most {MAX_ARCHIVE_PATHS} items can be downloaded together; download the folder they are in instead"
         )));
     }
     if server::involved(&paths, None) {
@@ -1284,6 +1296,38 @@ pub async fn extract(
     })
     .actor(&user)
     .message(format!("extract {name}"));
+    let job_id = state.jobs.submit(spec).await?;
+    Ok(Json(json!({"jobId": job_id})))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompressRequest {
+    pub paths: Vec<String>,
+}
+
+/// POST /api/files/compress — pack files and folders into a new zip archive
+/// beside the first of them, as a File Station job.
+pub async fn compress(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<CompressRequest>,
+) -> AppResult<Json<Value>> {
+    if server::involved(&body.paths, None) {
+        return Err(AppError::bad_request(
+            "items in Server folders cannot be compressed here",
+        ));
+    }
+    let plan = archive_compress::plan(&state.db, &state.storage, &user, &body.paths).await?;
+    let message = format!("make {}", plan.name());
+    let pool = state.db.clone();
+    let storage = (*state.storage).clone();
+    let events = state.events.clone();
+    let actor = user.clone();
+    let spec = JobSpec::new("file.compress", move |ctx| async move {
+        archive_compress::run_job(ctx, pool, storage, events, actor, body.paths).await
+    })
+    .actor(&user)
+    .message(message);
     let job_id = state.jobs.submit(spec).await?;
     Ok(Json(json!({"jobId": job_id})))
 }
@@ -1392,6 +1436,7 @@ pub async fn copy_paths(
 ) -> AppResult<Json<Value>> {
     let paths = validated_paths(body.paths)?;
     if server::involved(&paths, Some(&body.dest_dir)) {
+        require_plain(body.on_conflict)?;
         return server_transfer(&state, &user, paths, body.dest_dir, false).await;
     }
     transfer::plan_batch(
@@ -1401,10 +1446,12 @@ pub async fn copy_paths(
         &paths,
         &body.dest_dir,
         false,
+        body.on_conflict,
     )
     .await?;
     let count = paths.len();
-    let job = submit_transfer_job(&state, &user, "file.copy", paths, &body.dest_dir, true).await?;
+    let job =
+        submit_transfer_job(&state, &user, paths, body.dest_dir, true, body.on_conflict).await?;
     Ok(Json(json!({"jobId": job, "items": count})))
 }
 
@@ -1416,6 +1463,7 @@ pub async fn move_paths(
 ) -> AppResult<Json<Value>> {
     let paths = validated_paths(body.paths)?;
     if server::involved(&paths, Some(&body.dest_dir)) {
+        require_plain(body.on_conflict)?;
         return server_transfer(&state, &user, paths, body.dest_dir, true).await;
     }
     transfer::plan_batch(
@@ -1425,10 +1473,12 @@ pub async fn move_paths(
         &paths,
         &body.dest_dir,
         true,
+        body.on_conflict,
     )
     .await?;
     let count = paths.len();
-    let job = submit_transfer_job(&state, &user, "file.move", paths, &body.dest_dir, false).await?;
+    let job =
+        submit_transfer_job(&state, &user, paths, body.dest_dir, false, body.on_conflict).await?;
     Ok(Json(json!({"jobId": job, "items": count})))
 }
 
@@ -1456,6 +1506,17 @@ pub async fn delete_paths(
     .message(format!("delete {count} item(s)"));
     let job_id = state.jobs.submit(spec).await?;
     Ok(Json(json!({"jobId": job_id, "items": count})))
+}
+
+/// The root helper moves things to names that are free; replacing and
+/// numbering are for Home and shared folders, which have a recycle bin.
+fn require_plain(on_conflict: transfer::OnConflict) -> AppResult<()> {
+    if on_conflict == transfer::OnConflict::Fail {
+        return Ok(());
+    }
+    Err(AppError::bad_request(
+        "Server folders keep what is there: rename the item first",
+    ))
 }
 
 /// A copy or move touching Server folders, as a File Station job.
@@ -1509,7 +1570,10 @@ async fn server_transfer(
         outcome
     })
     .actor(user)
-    .message(format!("{kind}: {count} item(s)"));
+    .message(format!(
+        "{} {count} item(s)",
+        if moving { "move" } else { "copy" }
+    ));
     let job = state.jobs.submit(spec).await?;
     Ok(Json(json!({"jobId": job, "items": count})))
 }
@@ -1547,28 +1611,29 @@ async fn server_delete(
 async fn submit_transfer_job(
     state: &AppState,
     user: &AuthUser,
-    kind: &str,
     paths: Vec<String>,
-    dest_dir: &str,
+    dest: String,
     copy: bool,
+    mode: transfer::OnConflict,
 ) -> AppResult<String> {
     let count = paths.len();
     let pool = state.db.clone();
     let storage = (*state.storage).clone();
     let events = state.events.clone();
     let actor = user.clone();
-    let job_paths = paths;
-    let dest = dest_dir.to_string();
-    let kind_owned = kind.to_string();
-    let spec = JobSpec::new(kind_owned, move |ctx| async move {
+    let kind = if copy { "file.copy" } else { "file.move" };
+    let spec = JobSpec::new(kind, move |ctx| async move {
         if copy {
-            transfer::run_copy_job(ctx, pool, storage, actor, job_paths, dest, events).await
+            transfer::run_copy_job(ctx, pool, storage, actor, paths, dest, mode, events).await
         } else {
-            transfer::run_move_job(ctx, pool, storage, actor, job_paths, dest, events).await
+            transfer::run_move_job(ctx, pool, storage, actor, paths, dest, mode, events).await
         }
     })
     .actor(user)
-    .message(format!("{kind}: {count} item(s)"));
+    .message(format!(
+        "{} {count} item(s)",
+        if copy { "copy" } else { "move" }
+    ));
     state.jobs.submit(spec).await
 }
 
@@ -1648,9 +1713,13 @@ pub async fn trash_restore(
     State(state): State<AppState>,
     user: AuthUser,
     ip: ClientIp,
-    Json(body): Json<IdsRequest>,
+    Json(body): Json<RestoreRequest>,
 ) -> AppResult<Json<Value>> {
-    let restored = trash::restore(&state.db, &state.storage, &user, &body.ids).await?;
+    if body.on_conflict == transfer::OnConflict::Replace {
+        return Err(AppError::bad_request("a restore replaces nothing"));
+    }
+    let keep_both = body.on_conflict == transfer::OnConflict::Rename;
+    let restored = trash::restore(&state.db, &state.storage, &user, &body.ids, keep_both).await?;
     for item in &restored {
         audit_file(
             &state,

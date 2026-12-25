@@ -150,26 +150,36 @@ File Station works like Windows File Explorer:
   item's size, dates and access; **Properties** (Alt+Enter) shows the same
   for several items at once.
 
-- **Upload** with the button or by dropping files on the window; large
-  files upload in parts, so reverse proxies with size limits let them
-  through.
+- **Upload** with the button or by dropping files and whole folders on the
+  window (or **New** → **Upload folder…**); a few go at the same time, and
+  large files upload in parts, so reverse proxies with size limits let them
+  through. When a name is taken File Station asks: **Overwrite**, **Keep
+  both**, **Rename** or **Skip**, for one file or for all.
 - **Open** a file with a double-click or Enter: text files open in
-  [Notepad](#notepad), as on Windows, and pictures and PDFs in the preview.
-  The right-click menu also has **Preview** for text files and **Open in …**
-  for the other apps that open the file (such as VS Code).
+  [Notepad](#notepad), as on Windows, and pictures, PDFs, videos and music in
+  the preview, where the left and right arrow keys go to the file before and
+  after it. The right-click menu also has **Preview** for text files and
+  **Open in …** for the other apps that open the file (such as VS Code).
 - **Copy, move and rename** with the toolbar, the right-click menu or
-  drag and drop; long copies run as jobs you can follow.
+  drag and drop; long copies run as jobs you can follow. When a name is taken
+  you choose: **Replace** puts what was there in the recycle bin (two folders
+  become one), **Keep both** gives the new one a number. Pasting into the same
+  folder makes a copy.
 - **Download** a file, or select folders or several items and download
-  them as one **zip**. Right-click a `.zip`, `.tar`, `.tar.gz` or `.tar.xz`
-  file and choose **Unzip here** to unpack it next to itself; links inside
-  an archive are skipped.
+  them as one **zip**. **Compress to zip** makes the zip in the folder
+  instead. Right-click a `.zip`, `.tar`, `.tar.gz` or `.tar.xz` file and
+  choose **Unzip here** to unpack it next to itself; links inside an archive
+  are skipped.
 - **Share links**: right-click a file or folder and choose **Share link…**
   to get an address anyone can open to download it, without an account.
   Pick how long it works (1 hour to 90 days) and, if you like, a password.
-  **Share links…** under **See more** lists your links, how often each was
-  downloaded, and stops a link at once. A link stops by itself when it
-  expires, when the item is moved or deleted, or when your account loses
-  access to it. Server folders can't be shared or zipped.
+  The same dialog shows the links an item already has, to copy, change or
+  stop them, and a small link mark shows on every item you share.
+  **Share links…** under **See more** lists all your links and how often each
+  was downloaded. A link stops by itself when it expires, when the item is
+  moved or deleted, or when your account loses access to it. Server folders
+  can't be shared or zipped. An administrator decides who may share, and
+  sees everybody's links, in Control Panel → **Share links**.
 - **Deleted files** go to the **recycle bin** first, where you restore them
   or empty it.
 - **Quota**: File Station shows the space you use and your quota.
@@ -651,8 +661,10 @@ RAST's own for an app you trust less.
 
 ## Control Panel
 
-The Control Panel opens on **All settings**: every page you may open, as a
-tile with one line on what it holds, by group. The sidebar has a search box
+The Control Panel opens on **All settings**: what **needs attention** (an
+alert that is on, a disk or an account almost full, a certificate about to
+expire, a new version), when there is something, and every page you may open,
+as a tile with one line on what it holds, by group. The sidebar has a search box
 that also finds the tabs inside pages ("iptables", "2fa", "dns"), your
 account card at the top (it opens **Profile**), **All settings**, and the
 pages under these groups:
@@ -660,14 +672,23 @@ pages under these groups:
 | Group | Pages |
 | --- | --- |
 | **Personal** | **Profile** (name, password, 2-factor sign-in, your browsers and apps that open windows as you) · **Appearance** |
-| **Users & Files** | **Users & Groups** (for others: **My Groups**) · **Shared folders** · **Storage** |
+| **Users & Files** | **Users & Groups** (for others: **My Groups**) · **Shared folders** · **Share links** · **Storage** |
 | **Network & Security** | **Network** (read only) · **Security** |
 | **Services** | **Mail** |
 | **System** | **Components** · **Hardware** · **Alerts** · **Update** · **Settings** |
 
 Accounts that are not administrators see only the pages they may open;
-Network & Security, Hardware, Alerts, Update and Settings are for
+Share links, Network & Security, Hardware, Alerts, Update and Settings are for
 administrators. In a narrow window the sidebar becomes a row of icons.
+
+**Share links** (administrators) lists every link people made in File Station
+to share a file or folder without an account: whose it is, how long it works,
+how often it was downloaded and whether it works right now. Copy or stop any of
+them. **Rules** decide who may share (everyone who has File Station,
+administrators only, or nobody), whether files in a shared folder may only be
+shared by people who can change them, whether new links need a password, and
+how long a link may last. A link whose owner may no longer share **pauses**,
+and works again when they may.
 
 **Security** (administrators) has tabs for sign-in and session policy,
 2-factor and lockout rules, the firewall (ufw), iptables, fail2ban, **Auto

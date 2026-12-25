@@ -1229,7 +1229,7 @@ pub async fn affected_users_for_group(pool: &SqlitePool, group_id: i64) -> AppRe
 pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
     match kind {
         "monitor" => Some("monitor"),
-        "file.changed" | "file.quota" | "files.resync" => Some("files"),
+        "file.changed" | "file.quota" | "files.resync" | "links.changed" => Some("files"),
         "app.changed" | "app.deploy" | "app.logs" | "docker.changed" | "docker.inventory" => {
             Some("applications")
         }

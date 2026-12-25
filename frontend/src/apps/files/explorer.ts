@@ -157,6 +157,11 @@ export function serverSortKey(key: ExplorerSortKey): "name" | "size" | "modified
   return key === "type" ? "name" : key;
 }
 
+/** The last page with something on it, once `page` has nothing left (deleted, moved). */
+export function pageBefore(page: number, perPage: number, total: number): number {
+  return Math.max(1, Math.min(page - 1, Math.ceil(total / Math.max(1, perPage))));
+}
+
 // ---------------------------------------------------------------------------
 // Back / forward history
 // ---------------------------------------------------------------------------
@@ -315,6 +320,17 @@ export function normalizeTypedPath(value: string, current: string): string | nul
   const parts = text.split("/").filter((part) => part.length > 0);
   if (parts.some((part) => part === "." || part === "..")) return null;
   return `/${parts.join("/")}`;
+}
+
+/** "photo.jpg", then "photo (2).jpg", ...: numbered as the server does it. */
+export function uniqueFileName(name: string, taken: Iterable<string>): string {
+  const names = new Set<string>();
+  for (const other of taken) names.add(other.toLowerCase());
+  const dot = name.lastIndexOf(".");
+  const [stem, ending] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  let free = name;
+  for (let n = 2; names.has(free.toLowerCase()); n += 1) free = `${stem} (${n})${ending}`;
+  return free;
 }
 
 /** "New folder", then "New folder (2)", ... — a name not in `taken`. */

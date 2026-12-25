@@ -53,11 +53,14 @@ async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
     return level;
   };
 
-  async function load(): Promise<void> {
+  /** `quiet`: a live refresh keeps what is shown until there is something new. */
+  async function load(quiet = false): Promise<void> {
     const token = ++loadToken;
-    container.replaceChildren(
-      h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading shared folders…")),
-    );
+    if (!quiet) {
+      container.replaceChildren(
+        h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading shared folders…")),
+      );
+    }
     try {
       const access = await ctx.api.get<EffectiveAccess>("/api/access/me", { page: 1, perPage: 100 });
       if (disposed || token !== loadToken) return;
@@ -110,7 +113,7 @@ async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
         );
       }
     } catch (error) {
-      if (disposed || token !== loadToken) return;
+      if (quiet || disposed || token !== loadToken) return;
       container.replaceChildren(
         h(
           "div",
@@ -125,7 +128,7 @@ async function renderUserSharesTab(tab: TabRenderContext): Promise<() => void> {
 
   await load();
   const realtime = getRealtime(ctx.events);
-  const reload = debounceTask(() => void load(), 300);
+  const reload = debounceTask(() => void load(true), 300);
   const stops = [
     realtime.on("access.changed", () => reload.run()),
     realtime.on("group.changed", () => reload.run()),
@@ -150,7 +153,8 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
   host.append(h("div", { class: "syn-page" }, container));
 
   let users: User[] | null = null;
-  let unavailable = false;
+  /** Whether the page shows the folders, not a failure or nothing yet. */
+  let loaded = false;
   let shareDialogOpen = false;
   let pendingReload = false;
 
@@ -164,30 +168,39 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
 
   async function ensureUsers(): Promise<User[]> {
     if (users) return users;
-    const response = await ctx.api.get<Page<User>>("/api/users", { page: 1, perPage: 100 });
-    users = response.items;
-    return users;
+    const found: User[] = [];
+    for (let page = 1; ; page += 1) {
+      const response = await ctx.api.get<Page<User>>("/api/users", { page, perPage: 100 });
+      found.push(...response.items);
+      if (response.items.length === 0 || found.length >= response.total) break;
+    }
+    users = found;
+    return found;
   }
 
   let loadToken = 0;
 
-  async function load(): Promise<void> {
+  /** `quiet`: a live refresh keeps the list shown until there is a new one. */
+  async function load(quiet = false): Promise<void> {
     const token = ++loadToken;
-    container.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading shared folders…")));
+    quiet &&= loaded;
+    if (!quiet) {
+      container.replaceChildren(h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading shared folders…")));
+    }
     try {
       const shares = await ctx.api.get<Share[]>("/api/shares");
       if (token !== loadToken) return;
-      unavailable = false;
+      loaded = true;
       addButton.disabled = false;
       renderList(shares);
     } catch (error) {
-      if (token !== loadToken) return;
+      if (quiet || token !== loadToken) return;
+      loaded = false;
       renderUnavailableState(error);
     }
   }
 
   function renderUnavailableState(error: unknown): void {
-    unavailable = true;
     addButton.disabled = true;
     let title = "Shared folders are not available";
     let detail = apiErrorMessage(error);
@@ -256,9 +269,34 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
       iconSvg("trash", 15),
       "Delete",
     );
+    const open = h(
+      "button",
+      {
+        class: "btn btn-sm",
+        type: "button",
+        ariaLabel: `Open ${share.name} in File Station`,
+        onClick: () => ctx.openApp("files", { path: share.path || `/shared/${share.name}` }),
+      },
+      iconSvg("folder", 15),
+      "Open",
+    );
     const memberChips = h("div", { class: "share-members" });
-    if (share.members.length === 0) {
-      memberChips.appendChild(h("span", { class: "small faint" }, "No members. Administrators can still open it."));
+    const groups = share.groups ?? [];
+    if (share.members.length === 0 && !groups.some((group) => group.rule !== "none")) {
+      memberChips.appendChild(h("span", { class: "small faint" }, "Administrators only, until you add a member or give a group a rule for it."));
+    }
+    for (const group of groups) {
+      memberChips.appendChild(
+        h(
+          "span",
+          { class: "share-member", title: group.rule === "none" ? `Group ${group.name}: kept out` : `Group ${group.name}: ${group.rule}` },
+          h("span", { class: "share-member-icon", ariaHidden: true }, iconSvg("users", 13)),
+          h("span", { class: "share-member-name" }, group.name),
+          group.rule === "none"
+            ? badge("kept out", "error")
+            : badge(group.rule, group.rule === "write" ? "info" : "neutral"),
+        ),
+      );
     }
     for (const member of share.members) {
       memberChips.appendChild(
@@ -278,7 +316,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
         valueRow("Who can use it", memberChips),
         valueRow("Created", formatDateTime(share.createdAt)),
       ],
-      { aside: h("span", { class: "row" }, edit, remove) },
+      { aside: h("span", { class: "row" }, open, edit, remove) },
     );
   }
 
@@ -363,6 +401,11 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
           if (!member) return;
           member.userId = Number(userSelect.value);
         });
+        // A member whose account is not in the list keeps the name the folder has.
+        if (!knownUsers.some((user) => user.id === draft.userId)) {
+          const name = existing?.members.find((member) => member.userId === draft.userId)?.username ?? `#${draft.userId}`;
+          userSelect.prepend(h("option", { value: String(draft.userId), selected: true }, `@${name}`));
+        }
         const permSelect = h(
           "select",
           { class: "select", ariaLabel: "Permission" },
@@ -454,7 +497,8 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
             nameField.setError(null);
             descriptionField.setError(null);
             const name = nameInput.value.trim();
-            if (!NAME_PATTERN.test(name)) {
+            // A group's shared workspace is named after its group, spaces and all.
+            if (name !== existing?.name && !NAME_PATTERN.test(name)) {
               nameField.setError("Use 1–64 characters: letters, digits, dot, dash or underscore; must start with a letter or digit.");
               nameInput.focus();
               return;
@@ -505,13 +549,17 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
       pendingReload = true;
       return;
     }
-    void load();
+    void load(true);
   }, 300);
   const unsubscribeAudit = realtime.on<{ action?: string }>("audit.created", (data) => {
     const action = typeof data?.action === "string" ? data.action : "";
     if (action.startsWith("share.")) reloadShares.run();
   });
-  const unsubscribeUsers = realtime.on("user.changed", () => reloadShares.run());
+  const unsubscribeUsers = realtime.on("user.changed", () => {
+    users = null;
+    reloadShares.run();
+  });
+  const unsubscribeGroups = realtime.on("group.changed", () => reloadShares.run());
   const unsubscribeResync = realtime.onResync(() => reloadShares.run());
 
   // A dialog that was open (a reload, another device) opens again; a
@@ -541,7 +589,6 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
     }),
   ];
 
-  void unavailable;
   await load();
 
   return () => {
@@ -549,6 +596,7 @@ export async function renderSharesTab(tab: TabRenderContext): Promise<() => void
     reloadShares.cancel();
     unsubscribeAudit();
     unsubscribeUsers();
+    unsubscribeGroups();
     unsubscribeResync();
     loadToken += 1;
   };

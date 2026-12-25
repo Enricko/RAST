@@ -3,12 +3,18 @@ import test from "node:test";
 
 import {
   archiveUrl,
+  defaultExpiry,
   expiresIn,
+  expiryOptions,
   isExtractable,
+  lastsFor,
   linkCrumbs,
+  linkFacts,
+  linkProblem,
   publicLinkUrl,
   shareLinkAddress,
   shareTokenFromPath,
+  type ShareLink,
 } from "../src/apps/files/share-links";
 
 const TOKEN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123-_6";
@@ -57,4 +63,25 @@ test("breadcrumbs inside a folder link", () => {
     { label: "2026", path: "2026" },
     { label: "May", path: "2026/May" },
   ]);
+});
+
+test("the server's longest time decides what is offered", () => {
+  assert.deepEqual(expiryOptions(2160).map((option) => option.hours), [1, 24, 168, 720, 2160]);
+  assert.deepEqual(expiryOptions(48).map((option) => option.label), ["1 hour", "1 day", "2 days"]);
+  assert.deepEqual(expiryOptions(24).map((option) => option.hours), [1, 24]);
+  assert.equal(defaultExpiry(2160), 168);
+  assert.equal(defaultExpiry(48), 48);
+  assert.equal(lastsFor(1), "1 hour");
+  assert.equal(lastsFor(36), "36 hours");
+  assert.equal(lastsFor(240), "10 days");
+});
+
+test("what is said about a link", () => {
+  const now = 1_000_000_000_000;
+  const link = { expiresAt: now + 5 * 3_600_000, downloads: 1, hasPassword: true, owner: "Budi", state: "ok" } as ShareLink;
+  assert.deepEqual(linkFacts(link, now), ["Expires in 5 h", "1 download", "password"]);
+  assert.equal(linkProblem(link, true), null);
+  assert.equal(linkProblem({ ...link, state: undefined }, true), null);
+  assert.match(linkProblem({ ...link, state: "paused" }, false) ?? "", /Budi/);
+  assert.match(linkProblem({ ...link, state: "missing" }, true) ?? "", /moved or deleted/);
 });

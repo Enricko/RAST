@@ -217,7 +217,7 @@ for the group editor. Rename keeps rules (stable ids); delete cascades rules.
   revoked). Share create/update/delete rewrite group/user rules atomically and
   `bump_generation()`.
 * API middleware (`src/access/middleware.rs`): after authentication, non-admin
-  requests are mapped to an app prefix (`/api/files`→files, `/api/monitor`→monitor,
+  requests are mapped to an app prefix (`/api/files|/api/links`→files, `/api/monitor`→monitor,
   `/api/logs`→logs, `/api/users|/api/shares|/api/settings`→controlpanel,
   `/api/apps|/api/docker`→applications, `/api/backups`→backup,
   `/api/terminal`→terminal, `/api/ai`→agent) and denied with

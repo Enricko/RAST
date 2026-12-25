@@ -28,10 +28,11 @@ interface JobEventData {
 }
 
 const POLL_MS = 2000;
-const TIMEOUT_MS = 15 * 60 * 1000;
+/** How long without a word about the job before giving up on it. */
+const SILENCE_MS = 15 * 60 * 1000;
 
 /**
- * Watch a job until it finishes. Resolves with `cancelled` when the window is
+ * Watch a job until it finishes, however long it takes. Resolves with `cancelled` when the window is
  * closed before the job settles, so callers never leak pending promises.
  */
 export function watchJob(
@@ -44,8 +45,8 @@ export function watchJob(
     let settled = false;
     let lastReport = 0;
     let pollId = 0;
+    let lastWord = Date.now();
     const unsubscribers: Array<() => void> = [];
-    let timeoutId = 0;
     const controller = lifecycle.trackController(new AbortController());
 
     const cleanup = () => {
@@ -57,7 +58,6 @@ export function watchJob(
         }
       }
       unsubscribers.length = 0;
-      lifecycle.clearTimeout(timeoutId);
       if (pollId) lifecycle.clearInterval(pollId);
       lifecycle.releaseController(controller);
     };
@@ -128,6 +128,7 @@ export function watchJob(
           signal: controller.signal,
         });
         if (settled) return;
+        lastWord = Date.now();
         report({ progress: job.progress ?? 0, total: job.total ?? 0, message: job.message ?? "" });
         if (job.status === "done") finish({ status: "done", result: job.result });
         else if (job.status === "failed") finish({ status: "failed", error: job.error ?? "Job failed" });
@@ -135,14 +136,14 @@ export function watchJob(
       } catch (error) {
         if (isAbortError(error) || settled) return;
         // Job lookups can race the job row creation; keep polling quietly.
+        if (Date.now() - lastWord > SILENCE_MS) {
+          finish({ status: "failed", error: "The server stopped answering about this job. It may still be running." });
+        }
       }
     };
 
     pollId = lifecycle.setInterval(() => void poll(), POLL_MS);
     lifecycle.setTimeout(() => void poll(), 250);
-    timeoutId = lifecycle.setTimeout(() => {
-      finish({ status: "failed", error: "Timed out waiting for the job to finish" });
-    }, TIMEOUT_MS);
 
     lifecycle.add(() => finish({ status: "cancelled" }));
   });

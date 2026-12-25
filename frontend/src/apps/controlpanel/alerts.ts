@@ -102,9 +102,24 @@ export async function renderAlertsTab(tab: TabRenderContext): Promise<() => void
     const turn = ++shown;
     content.replaceChildren();
     if (current === "rules") {
-      const next = await renderRules(tab, content);
-      if (turn === shown) stop = next;
-      else next();
+      // In a place of its own: left while it loads, it finishes out of sight.
+      const page = h("div", { class: "cp-page" });
+      content.replaceChildren(page);
+      try {
+        const next = await renderRules(tab, page);
+        if (turn === shown) stop = next;
+        else next();
+      } catch (error) {
+        page.replaceChildren(
+          h(
+            "div",
+            { class: "error-state" },
+            h("div", { class: "error-title" }, "Could not load the alert rules"),
+            h("div", { class: "error-detail" }, apiErrorMessage(error)),
+            h("button", { class: "btn btn-sm", type: "button", onClick: () => void show() }, "Retry"),
+          ),
+        );
+      }
     } else {
       stop = renderAlertsPro(tab, current, content);
     }

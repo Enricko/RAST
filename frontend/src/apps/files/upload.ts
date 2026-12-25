@@ -17,7 +17,9 @@ import type { FileEntry } from "../../core/types";
 import { errorMessage, modal, promptDialog } from "../../core/ui";
 import { isAbortError, type AppLifecycle } from "../../components/lifecycle";
 import { progressBar } from "../../components/states";
-import { friendlyFileError, validateFileName } from "./types";
+import { isLeftBehind, type DroppedTree } from "./folders";
+import { uniqueFileName } from "./explorer";
+import { baseName, friendlyFileError, joinPath, parentPath, validateFileName } from "./types";
 
 type UploadStatus = "queued" | "uploading" | "done" | "error" | "cancelled";
 
@@ -32,6 +34,12 @@ interface UploadItem {
   id: number;
   file: File;
   name: string;
+  /** The folder it was dropped in, which may not be the one shown by now. */
+  dir: string;
+  /** What the list calls it: a file of a folder with its path in that folder. */
+  label: string;
+  /** The folder that is there already; those from here down to `dir` are made. */
+  base: string;
   status: UploadStatus;
   loaded: number;
   total: number;
@@ -49,7 +57,7 @@ interface RowRefs {
   state: HTMLElement;
   bar: { el: HTMLElement; update: (fraction: number, label?: string) => void; setError: (failed: boolean) => void };
   cancel: HTMLButtonElement;
-  remove: () => void;
+  remove: HTMLButtonElement;
 }
 
 interface InitUploadResponse {
@@ -89,6 +97,14 @@ class ChunkUploadError extends ApiError {
   }
 }
 
+/** Rows shown at once, however many files were dropped. */
+const MAX_ROWS = 100;
+/** Small files sent at the same time; of the large ones there goes one. */
+const AT_ONCE = 3;
+
+/** What to do with a file whose name is taken. */
+type Resolution = { overwrite: boolean; name: string } | "keep-both" | "skip" | "cancel-all";
+
 let nextUploadId = 1;
 
 export class UploadManager {
@@ -101,8 +117,15 @@ export class UploadManager {
   private readonly list: HTMLElement;
   private readonly rows = new Map<number, RowRefs>();
   private items: UploadItem[] = [];
-  private running = false;
+  private workers = 0;
+  /** Folders being made, or made, for what is uploaded now. */
+  private readonly made = new Map<string, Promise<void>>();
+  /** One question at a time, whichever upload it is about. */
+  private asking: Promise<unknown> = Promise.resolve();
+  /** The answer for every other name that is taken, once somebody said so. */
+  private always: "overwrite" | "keep-both" | "skip" | null = null;
   private hideTimer = 0;
+  private moreTimer = 0;
   private cancelAllButton: HTMLButtonElement;
 
   constructor(ctx: AppContext, lifecycle: AppLifecycle, options: UploadManagerOptions) {
@@ -125,31 +148,83 @@ export class UploadManager {
   }
 
   get busy(): boolean {
-    return this.running || this.items.some((item) => item.status === "queued" || item.status === "uploading");
+    return this.workers > 0 || this.items.some((item) => item.status === "queued" || item.status === "uploading");
   }
 
   enqueue(files: FileList | File[], targetDir?: string): void {
-    const incoming: File[] = [];
-    if (Array.isArray(files)) incoming.push(...files);
-    else {
-      for (let i = 0; i < files.length; i += 1) {
-        const file = files.item(i);
-        if (file) incoming.push(file);
-      }
-    }
-    if (incoming.length === 0) return;
+    const dir = targetDir ?? this.options.currentDir();
+    this.add(Array.from(files).map((file) => ({ file, dir, base: dir, label: file.name })));
+  }
 
+  /** Upload folders with everything in them into `targetDir`. */
+  enqueueTree(tree: DroppedTree, targetDir: string): void {
+    const files = tree.files.filter(({ file }) => !isLeftBehind(file.name));
+    this.add(
+      files.map(({ file, path }) => {
+        const folder = path.split("/").slice(0, -1).filter(Boolean);
+        return { file, dir: folder.reduce(joinPath, targetDir), base: targetDir, label: path };
+      }),
+    );
+    // A folder with nothing in it is made too.
+    const filled = new Set(files.map(({ path }) => path.split("/").slice(0, -1).join("/")));
+    const empty = tree.folders.filter((folder) => ![...filled].some((path) => path === folder || path.startsWith(`${folder}/`)));
+    if (empty.length > 0) void this.makeEmpty(empty, targetDir);
+    else if (files.length === 0) this.settle();
+  }
+
+  /** Show the list with a line of text, before there is anything in it. */
+  announce(text: string): void {
+    this.el.classList.remove("hidden");
+    if (this.items.length === 0) this.headerText.textContent = text;
+  }
+
+  private async makeEmpty(folders: string[], base: string): Promise<void> {
+    const results = await Promise.allSettled(
+      folders.map((folder) => this.ensureFolder(folder.split("/").filter(Boolean).reduce(joinPath, base), base)),
+    );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed?.status === "rejected") this.ctx.toast.error(`Could not make a folder: ${friendlyUploadError(failed.reason)}`);
+    if (this.workers === 0) {
+      this.made.clear();
+      this.options.onDrained();
+      this.settle();
+    }
+  }
+
+  /** Make `path` and the folders above it, up to `base`, once. */
+  private ensureFolder(path: string, base: string): Promise<void> {
+    if (path === base || path === "/") return Promise.resolve();
+    const known = this.made.get(path);
+    if (known) return known;
+    const making = this.ensureFolder(parentPath(path), base).then(async () => {
+      try {
+        await this.ctx.api.post("/api/files/mkdir", { path });
+      } catch (error) {
+        // It is there: its files join the ones it has.
+        if (!(error instanceof ApiError && error.status === 409)) throw error;
+      }
+    });
+    this.made.set(path, making);
+    making.catch(() => this.made.delete(path));
+    return making;
+  }
+
+  private add(incoming: Array<Pick<UploadItem, "file" | "dir" | "base" | "label">>): void {
+    if (incoming.length === 0) return;
     const max = this.options.maxUploadBytes?.() ?? 0;
     const rejected: string[] = [];
-    for (const file of incoming) {
+    for (const { file, dir, base, label } of incoming) {
       if (max > 0 && file.size > max) {
-        rejected.push(`${file.name} (${formatBytes(file.size)} > ${formatBytes(max)})`);
+        rejected.push(`${file.name} (${formatBytes(file.size)})`);
         continue;
       }
       this.items.push({
         id: nextUploadId++,
         file,
         name: file.name,
+        label,
+        dir,
+        base,
         status: "queued",
         loaded: 0,
         total: file.size,
@@ -161,14 +236,17 @@ export class UploadManager {
       });
     }
     if (rejected.length > 0) {
+      const names = rejected.length > 5 ? `${rejected.slice(0, 5).join(", ")}…` : rejected.join(", ");
       this.ctx.toast.error(
-        `Skipped ${rejected.length} file(s) larger than the ${formatBytes(max)} upload limit: ${rejected.join(", ")}`,
+        `Skipped ${rejected.length} file(s) larger than the ${formatBytes(max)} upload limit: ${names}`,
       );
     }
-    if (this.items.length === 0) return;
+    if (this.items.length === 0) {
+      this.settle();
+      return;
+    }
     this.renderList();
-    const dir = targetDir ?? this.options.currentDir();
-    void this.run(dir);
+    this.pump();
   }
 
   dismiss(): void {
@@ -179,47 +257,69 @@ export class UploadManager {
     this.el.classList.add("hidden");
   }
 
-  private async run(dir: string): Promise<void> {
-    if (this.running) return;
-    this.running = true;
+  /** The next file to send: large ones one after the other. */
+  private next(): UploadItem | undefined {
+    const large = this.items.some((item) => item.status === "uploading" && item.parts > 1);
+    return this.items.find((item) => item.status === "queued" && !(large && item.parts > 1));
+  }
+
+  /** Start as many uploads as may go at once. */
+  private pump(): void {
+    while (this.workers < AT_ONCE && !this.lifecycle.isDisposed && this.next()) {
+      this.workers += 1;
+      void this.work();
+    }
+  }
+
+  private async work(): Promise<void> {
     if (this.hideTimer) {
       this.lifecycle.clearTimeout(this.hideTimer);
       this.hideTimer = 0;
     }
     this.el.classList.remove("hidden");
-    this.updateHeader();
-
-    for (;;) {
-      const item = this.items.find((candidate) => candidate.status === "queued");
-      if (!item || this.lifecycle.isDisposed) break;
-      await this.uploadOne(item, dir);
+    for (let item = this.next(); item && !this.lifecycle.isDisposed; item = this.next()) {
+      await this.uploadOne(item);
+      this.renderMore();
     }
-
-    this.running = false;
+    this.workers -= 1;
+    if (this.workers > 0) return;
+    this.made.clear();
+    this.always = null;
     this.updateHeader();
     this.options.onDrained();
-    const hasWork = this.items.some((item) => item.status === "queued" || item.status === "uploading");
-    if (!hasWork) {
-      this.hideTimer = this.lifecycle.setTimeout(() => {
-        this.el.classList.add("hidden");
-        this.items = [];
-        this.rows.clear();
-        clear(this.list);
-        this.updateHeader();
-      }, 4000);
-    }
+    this.settle();
   }
 
-  private async uploadOne(item: UploadItem, dir: string): Promise<void> {
+  /** Put the list away in a moment. */
+  private settle(): void {
+    if (this.hideTimer) this.lifecycle.clearTimeout(this.hideTimer);
+    this.hideTimer = this.lifecycle.setTimeout(() => {
+      this.hideTimer = 0;
+      if (this.busy) return;
+      // What failed stays, with the reason, until it is dismissed.
+      this.items = this.items.filter((item) => item.status === "error");
+      this.renderList();
+      this.el.classList.toggle("hidden", this.items.length === 0);
+    }, this.items.length === 0 ? 0 : 4000);
+  }
+
+  private async uploadOne(item: UploadItem): Promise<void> {
     item.status = "uploading";
     item.controller = new AbortController();
     this.patchRow(item);
     try {
-      if (item.file.size > CHUNKED_THRESHOLD) {
-        await this.uploadChunked(item, dir);
-      } else {
-        await this.uploadSingle(item, dir);
+      await this.ensureFolder(item.dir, item.base);
+      if (item.controller.signal.aborted) {
+        this.cancelItem(item, "Cancelled");
+        return;
       }
+      if (item.file.size > CHUNKED_THRESHOLD) {
+        await this.uploadChunked(item);
+      } else {
+        await this.uploadSingle(item);
+      }
+      // Neither done nor failed: it was cancelled.
+      if (item.status === "uploading") this.cancelItem(item, "Cancelled");
     } catch (error) {
       if (item.status === "uploading") {
         item.status = "error";
@@ -231,14 +331,14 @@ export class UploadManager {
 
   // ------------------------------------------------------- single request
 
-  private async uploadSingle(item: UploadItem, dir: string): Promise<void> {
+  private async uploadSingle(item: UploadItem): Promise<void> {
     const controller = item.controller;
     if (!controller) return;
     let attemptName = item.name;
     let overwrite = false;
     for (;;) {
       try {
-        const entry = await this.ctx.api.upload(dir, item.file, {
+        const entry = await this.ctx.api.upload(item.dir, item.file, {
           name: attemptName,
           overwrite,
           signal: controller.signal,
@@ -253,7 +353,12 @@ export class UploadManager {
       } catch (error) {
         if (this.isCancelled(item, error)) return;
         if (error instanceof ApiError && error.status === 409) {
-          const resolution = await this.resolveConflict(item.name);
+          const resolution = await this.resolveConflict(item, attemptName);
+          if (controller.signal.aborted) return;
+          if (resolution === "keep-both") {
+            attemptName = await this.freeName(item, attemptName);
+            continue;
+          }
           if (resolution === "cancel-all") {
             this.cancelItem(item, "Cancelled");
             this.cancelAll();
@@ -277,10 +382,10 @@ export class UploadManager {
 
   // ------------------------------------------------------- chunked request
 
-  private async uploadChunked(item: UploadItem, dir: string): Promise<void> {
+  private async uploadChunked(item: UploadItem): Promise<void> {
     const controller = item.controller;
     if (!controller) return;
-    const init = await this.initChunked(item, dir, controller.signal);
+    const init = await this.initChunked(item, controller.signal);
     if (!init) return; // cancelled/skipped while resolving conflicts
     item.uploadId = init.uploadId;
 
@@ -337,7 +442,7 @@ export class UploadManager {
         }
         if (error instanceof ApiError && error.status === 413) {
           await this.cancelRemote(item);
-          throw new Error("The server rejected this upload: storage quota exceeded.");
+          throw new Error(friendlyFileError(error));
         }
         if (error instanceof ApiError && error.status === 404) {
           item.uploadId = null;
@@ -389,7 +494,7 @@ export class UploadManager {
     this.finishItem(item, entry);
   }
 
-  private async initChunked(item: UploadItem, dir: string, signal: AbortSignal): Promise<InitUploadResponse | null> {
+  private async initChunked(item: UploadItem, signal: AbortSignal): Promise<InitUploadResponse | null> {
     let attemptName = item.name;
     let overwrite = false;
     for (;;) {
@@ -400,7 +505,7 @@ export class UploadManager {
       }
       try {
         return await this.ctx.api.post<InitUploadResponse>("/api/files/upload/init", {
-          dir,
+          dir: item.dir,
           name: attemptName,
           size: item.file.size,
           overwrite,
@@ -408,7 +513,12 @@ export class UploadManager {
       } catch (error) {
         if (this.isCancelled(item, error)) return null;
         if (error instanceof ApiError && error.status === 409 && !overwrite) {
-          const resolution = await this.resolveConflict(item.name);
+          const resolution = await this.resolveConflict(item, attemptName);
+          if (signal.aborted) return null;
+          if (resolution === "keep-both") {
+            attemptName = await this.freeName(item, attemptName);
+            continue;
+          }
           if (resolution === "cancel-all") {
             this.cancelItem(item, "Cancelled");
             this.cancelAll();
@@ -423,7 +533,11 @@ export class UploadManager {
           continue;
         }
         if (error instanceof ApiError && error.status === 413) {
-          throw new Error("Not enough storage quota for this file. Free up space or ask an administrator.");
+          throw new Error(
+            /quota/i.test(error.message)
+              ? "Not enough storage quota for this file. Free up space or ask an administrator."
+              : friendlyFileError(error),
+          );
         }
         if (error instanceof ApiError && error.status === 401) {
           this.notifySessionLost();
@@ -469,22 +583,56 @@ export class UploadManager {
     void this.ctx.api.get("/api/auth/me").catch(() => undefined);
   }
 
-  private resolveConflict(
-    name: string,
-  ): Promise<{ overwrite: true; name: string } | { overwrite: false; name: string } | "skip" | "cancel-all"> {
+  /** A name beside `taken` in the item's folder that nothing has. */
+  private async freeName(item: UploadItem, taken: string): Promise<string> {
+    const names = new Set([taken, item.name]);
+    const dot = item.name.lastIndexOf(".");
+    try {
+      const q = dot > 0 ? item.name.slice(0, dot) : item.name;
+      const listing = await this.ctx.api.get<{ items?: FileEntry[] }>("/api/files", { path: item.dir, q, perPage: 500 });
+      for (const entry of listing.items ?? []) names.add(entry.name);
+    } catch {
+      // The server says 409 again if this one is taken too.
+    }
+    return uniqueFileName(item.name, names);
+  }
+
+  /** What to do about a taken name: as said for all, or ask. */
+  private resolveConflict(item: UploadItem, name: string): Promise<Resolution> {
+    const answer = (): Resolution | null =>
+      this.always === "overwrite" ? { overwrite: true, name } : this.always;
+    const known = answer();
+    if (known) return Promise.resolve(known);
+    const asked = this.asking.then(() => {
+      if (item.controller?.signal.aborted) return "skip" as const;
+      // Somebody may have said "for all" about the one before.
+      return answer() ?? this.askConflict(item, name);
+    });
+    this.asking = asked.catch(() => undefined);
+    return asked;
+  }
+
+  private askConflict({ dir, controller }: UploadItem, name: string): Promise<Resolution> {
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (value: { overwrite: true; name: string } | { overwrite: false; name: string } | "skip" | "cancel-all") => {
+      const waiting = this.items.filter((item) => item.status === "queued" || item.status === "uploading").length - 1;
+      const forAll = h("input", { type: "checkbox" });
+      const finish = (value: Resolution) => {
         if (settled) return;
         settled = true;
+        if (forAll.checked) {
+          if (value === "skip" || value === "keep-both") this.always = value;
+          else if (value !== "cancel-all" && value.overwrite) this.always = "overwrite";
+        }
         close();
         resolve(value);
       };
       const body = h(
         "div",
         { class: "col" },
-        h("p", {}, `“${name}” already exists in this folder.`),
-        h("p", { class: "small muted" }, "Choose what should happen to the new file. The existing file is never removed unless you choose Overwrite."),
+        h("p", {}, `“${name}” already exists in ${dir === "/" ? "Home" : `“${baseName(dir)}”`}.`),
+        h("p", { class: "small muted" }, "Overwrite replaces the file that is there for good. Keep both gives the new one a number."),
+        waiting > 0 ? h("label", { class: "row fs-share-everyone" }, forAll, "Do this for every other name that is taken") : null,
       );
       const close = modal({
         within: this.ctx.root,
@@ -519,8 +667,11 @@ export class UploadManager {
             variant: "danger",
             onClick: () => finish({ overwrite: true, name }),
           },
+          { label: "Keep both", onClick: () => finish("keep-both") },
         ],
       });
+      // Cancelled from the tray meanwhile: nothing left to ask.
+      controller?.signal.addEventListener("abort", () => finish("skip"), { once: true });
     });
   }
 
@@ -539,9 +690,17 @@ export class UploadManager {
   private renderList(): void {
     this.rows.clear();
     clear(this.list);
-    // Keep the DOM bounded even for huge drops.
-    const visible = this.items.slice(0, 100);
-    for (const item of visible) this.list.appendChild(this.buildRow(item));
+    // Keep the DOM bounded even for huge drops, with what goes on in view.
+    const over = (item: UploadItem): boolean => item.status === "done" || item.status === "cancelled";
+    const visible = (
+      this.items.length > MAX_ROWS
+        ? [...this.items.filter((item) => !over(item)), ...this.items.filter(over)]
+        : this.items
+    ).slice(0, MAX_ROWS);
+    for (const item of visible) {
+      this.list.appendChild(this.buildRow(item));
+      this.patchRow(item);
+    }
     if (this.items.length > visible.length) {
       this.list.appendChild(
         h("div", { class: "upload-more small muted" }, `…and ${this.items.length - visible.length} more file(s)`),
@@ -550,12 +709,21 @@ export class UploadManager {
     this.updateHeader();
   }
 
+  /** With more files than rows, those that wait take the place of the finished. */
+  private renderMore(): void {
+    if (this.items.length <= MAX_ROWS || this.moreTimer) return;
+    this.moreTimer = this.lifecycle.setTimeout(() => {
+      this.moreTimer = 0;
+      if (this.items.length > MAX_ROWS) this.renderList();
+    }, 600);
+  }
+
   private buildRow(item: UploadItem): HTMLElement {
-    const name = h("div", { class: "upload-name" }, item.name);
-    name.title = item.name;
-    const state = h("span", { class: "upload-state small muted" }, "Queued");
+    const name = h("div", { class: "upload-name" }, item.label);
+    name.title = item.label;
+    const state = h("span", { class: "upload-state small muted" });
     const bar = progressBar();
-    const cancelBtn = h("button", { class: "upload-cancel", type: "button", ariaLabel: `Cancel upload of ${item.name}` });
+    const cancelBtn = h("button", { class: "upload-cancel", type: "button", ariaLabel: `Cancel upload of ${item.name}` }, "Cancel");
     cancelBtn.addEventListener("click", () => {
       if (item.status === "queued") {
         item.status = "cancelled";
@@ -571,15 +739,15 @@ export class UploadManager {
       this.rows.get(item.id)?.root.remove();
       this.rows.delete(item.id);
       this.updateHeader();
+      if (this.items.length === 0) this.el.classList.add("hidden");
     });
-    removeBtn.classList.add("hidden");
     const root = h(
       "div",
       { class: "upload-item" },
       h("div", { class: "upload-row" }, name, state, cancelBtn, removeBtn),
       bar.el,
     );
-    this.rows.set(item.id, { root, state, bar, cancel: cancelBtn, remove: () => removeBtn.classList.remove("hidden") });
+    this.rows.set(item.id, { root, state, bar, cancel: cancelBtn, remove: removeBtn });
     return root;
   }
 
@@ -591,13 +759,9 @@ export class UploadManager {
     const fraction = item.total > 0 ? item.loaded / item.total : 0;
     row.bar.update(item.status === "done" ? 1 : fraction);
     row.state.textContent = labelFor(item);
-    if (item.status === "uploading") {
-      row.cancel.textContent = "Cancel";
-      row.cancel.classList.remove("hidden");
-    } else {
-      row.cancel.classList.add("hidden");
-      row.remove();
-    }
+    const active = item.status === "queued" || item.status === "uploading";
+    row.cancel.classList.toggle("hidden", !active);
+    row.remove.classList.toggle("hidden", active);
     if (item.status === "error" && item.error) row.root.title = item.error;
     this.updateHeader();
   }
@@ -717,7 +881,6 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 function friendlyUploadError(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 413) return "Not enough storage quota for this upload.";
     if (error.status === 429) return "Too many uploads right now — wait a moment and retry.";
     if (error.status === 401) return "Your session expired. Sign in again.";
     if (error.status === 409) return `Upload conflict: ${error.message}`;

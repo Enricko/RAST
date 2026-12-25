@@ -56,6 +56,7 @@ const KNOWN_EVENTS = [
   "file.changed",
   "file.quota",
   "files.resync",
+  "links.changed",
   "audit.created",
   "user.changed",
   "settings.changed",
