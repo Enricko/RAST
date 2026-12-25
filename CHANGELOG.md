@@ -9,6 +9,19 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Security
+
+- **The DKIM key library is up to date.** `mail-auth` 0.17 brings `rsa` 0.10,
+  which closes the Marvin timing side channel (CVE-2023-49092,
+  RUSTSEC-2023-0071). RAST signs outgoing mail with it in its queue, so the
+  timing was not visible from outside; `cargo audit` no longer makes an
+  exception for it. Existing DKIM keys keep working and sign the same.
+- Incoming mail: DKIM signatures that leave out `From`, or that use SHA-1, no
+  longer count as valid (RFC 6376 and RFC 8301).
+- The copy of Playwright 1.55.0 (CVE-2025-59288) is gone from the repository.
+  `tests/e2e/package.json` asks for 1.66.1 instead: `npm ci` there installs it.
+  It is a development tool and was never part of RAST itself.
+
 ### Planned
 
 - Project-key release signatures (minisign/cosign) in addition to the keyless
