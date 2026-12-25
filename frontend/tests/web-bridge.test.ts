@@ -58,6 +58,15 @@ test("an app that says ready takes documents, and opening hands it the bytes", a
   assert.deepEqual(h.posted.at(-1)?.transfer, [bytes]);
 });
 
+test("a link in the page is the window's to open, when it leads to a website", () => {
+  const followed: unknown[] = [];
+  const bridge = new WebBridge({ postMessage() {} }, { link: (url, own) => followed.push([url, own]) });
+  bridge.receive({ rastWeb: 1, kind: "link", url: "https://example.org/a", own: false });
+  bridge.receive({ rastWeb: 1, kind: "link", url: "http://example.org/b", own: true });
+  for (const url of ["javascript:alert(1)", "/api/files", "file:///etc/hosts", 7, undefined]) bridge.receive({ rastWeb: 1, kind: "link", url });
+  assert.deepEqual(followed, [["https://example.org/a", false], ["http://example.org/b", true]]);
+});
+
 test("an app without the contract is known once its page ran a while", async () => {
   const h = harness();
   h.bridge.receive({ rastWeb: 1, kind: "hello", app: "photocraft", started: true, documents: false, commands: false });

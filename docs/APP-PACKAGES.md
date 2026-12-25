@@ -36,6 +36,10 @@ an `app` section; the `runtime` section is optional:
   `image`, `pdf`, as File Station recognizes them) or an extension with its
   dot (`.py`), at most 64. The app opens with the parameters `{ path }`; a
   file without a preview opens in the first such app on a double-click.
+  After RAST 0.15.1 also addresses, `web` (websites) and `localhost`
+  (programs on this server, for administrators): links anywhere in RAST open
+  in the app. See [Links](#links). An older RAST lists a version with one of
+  the two as unsupported in App Center and keeps the one installed.
 - `window.widgets` (optional, a module window only): desktop widgets the app
   brings, at most 4, each `{ name, title, description?, addOnInstall? }`
   (`name` is lowercase letters, digits and `-`, up to 32; `title` up to 40
@@ -995,6 +999,31 @@ Added after RAST 0.13.1 (an app for older versions checks for them first:
   is for files the app uploads itself. The dialog also takes files of the
   computer the person is using ("From this computer", or dropped on it), and
   it resolves with `File` objects, or `[]`.
+
+### Links
+
+A link to a website in an app's window is an ordinary one, `<a href="https://…"
+target="_blank" rel="noopener">` or `window.open(url, "_blank", "noopener")`.
+The desktop opens it in the web browser among the account's apps (RAST
+Browser), or in a new tab of the browser RAST is open in when the account has
+none (after RAST 0.15.1; earlier versions always do the latter). An app does
+nothing for that, and:
+
+- keeps a click for itself with `preventDefault()`, as ever;
+- marks a link with `data-browser="own"` when it is for the person's own
+  browser. A click with a modifier key is, too, as are RAST's own addresses
+  (they need the sign-in there) and those of a private network
+  (`192.168.1.1`, `nas.local`);
+- gets no window back from `window.open` with `noopener`, so an app that wants
+  one leaves that out and gets a tab of the person's own browser.
+
+A web browser is an app whose window says `"opens": ["web", "localhost"]`, or
+one of the two. Its window opens with the parameters `{ url }`. One that is open
+comes forward and gets `{ url }` through `ctx.onReopen(callback)`, which such an
+app therefore registers while it mounts. An app that draws its pages at
+[web addresses of its own](#web-addresses-of-an-apps-own) gets links once an
+administrator chose all of them, where RAST is open at the address that may
+show them.
 
 ### Widgets
 

@@ -7,6 +7,7 @@ import { displayFactor } from "../../core/display";
 import { clear, h } from "../../core/dom";
 import { formatBytes, formatDateTime, formatPercent, formatTime, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
+import { opensLocalhost } from "../../core/links";
 import { askAi, canAskAi, fenced, tailOf } from "../../core/ask-ai";
 import { confirmDialog, contextMenu, copyText, errorMessage, sparkline, type ContextMenuEntry } from "../../core/ui";
 import { isAbortError, type AppLifecycle } from "../../components/lifecycle";
@@ -126,7 +127,7 @@ export function mountContainerPage(deps: ContainerPageDeps): ContainerPage {
       });
       actions.append(more);
     }
-    const links = portLinks(c.ports, window.location);
+    const links = portLinks(c.ports, window.location, opensLocalhost(ctx));
     const sub = h(
       "div",
       { class: "dk-page-sub" },
@@ -171,7 +172,7 @@ export function mountContainerPage(deps: ContainerPageDeps): ContainerPage {
     if (!detail) return [];
     const c = detail.container;
     const items: ContextMenuEntry[] = [];
-    const link = portLinks(c.ports, window.location).find((l) => l.href);
+    const link = portLinks(c.ports, window.location, opensLocalhost(ctx)).find((l) => l.href);
     if (link?.href) {
       const href = link.href;
       items.push({ label: `Open ${link.label.split(":")[0]} in browser`, icon: "external", onClick: () => window.open(href, "_blank", "noopener") });

@@ -303,14 +303,20 @@ function isDirectHost(hostname: string): boolean {
   return !hostname.includes(".");
 }
 
+/** Whether a port published at `hostIp` answers on the server's own localhost, too. */
+export function onLocalhost(hostIp: string | undefined): boolean {
+  return !hostIp || ["0.0.0.0", "::", "[::]", "127.0.0.1", "::1", "[::1]"].includes(hostIp);
+}
+
 /**
  * Published ports as labels ("8080:80") with a browser link when the port is
- * reachable from where RAST is opened: only on a direct address (an IP,
- * localhost, a .local/.lan name). Through a tunnel domain the port is not
- * reachable, so no link is offered. Ports bound to 127.0.0.1 are only linked
- * from the server itself.
+ * reachable: on the server's localhost when RAST's web browser opens that for
+ * the account (`localhost`), or else from where RAST is opened: only on a
+ * direct address (an IP, localhost, a .local/.lan name). Through a tunnel
+ * domain the port is not reachable, so no link is offered. Ports bound to
+ * 127.0.0.1 are only linked from the server itself.
  */
-export function portLinks(ports: PortMap[], location: { hostname: string; protocol?: string }): PortLink[] {
+export function portLinks(ports: PortMap[], location: { hostname: string; protocol?: string }, localhost = false): PortLink[] {
   const seen = new Set<string>();
   const out: PortLink[] = [];
   const direct = isDirectHost(location.hostname);
@@ -320,6 +326,10 @@ export function portLinks(ports: PortMap[], location: { hostname: string; protoc
     const label = `${port.hostPort}:${port.containerPort}${port.protocol && port.protocol !== "tcp" ? `/${port.protocol}` : ""}`;
     if (seen.has(label)) continue;
     seen.add(label);
+    if (localhost && port.protocol !== "udp" && onLocalhost(port.hostIp)) {
+      out.push({ label, href: `http://localhost:${port.hostPort}` });
+      continue;
+    }
     const loopback = port.hostIp === "127.0.0.1" || port.hostIp === "::1";
     const linkable = port.protocol !== "udp" && direct && (!loopback || local);
     const host = location.hostname.includes(":") && !location.hostname.startsWith("[") ? `[${location.hostname}]` : location.hostname;

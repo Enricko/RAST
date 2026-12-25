@@ -6,6 +6,7 @@ import {
   appStatusLabel,
   appStatusTone,
   containerStateTone,
+  hostIpOf,
   hostPortOf,
   listOf,
   normalizeContainers,
@@ -57,6 +58,7 @@ test("ports: labels, published list and host port", () => {
   assert.equal(hostPortOf("0.0.0.0:8443:443/tcp"), 8443);
   assert.equal(hostPortOf("80"), null);
   assert.equal(hostPortOf("abc:80"), null);
+  assert.deepEqual(["8080:80", "80", "127.0.0.1:8080:80/tcp", "[::1]:8080:80"].map(hostIpOf), [undefined, undefined, "127.0.0.1", "[::1]"]);
 });
 
 test("containers and lists from loose server payloads", () => {

@@ -6,6 +6,7 @@
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { detectPlatform } from "../../core/os-key";
+import { followTerminalLinks } from "../../core/terminal-links";
 import { CTRL_V, pasteKey, TerminalPaste } from "../../core/terminal-paste";
 import { copyText, errorMessage } from "../../core/ui";
 import { shortcutFor, themeColors, type TerminalPrefs, type TerminalShortcut } from "./prefs";
@@ -352,6 +353,7 @@ export function mountShell(options: ShellOptions): ShellView {
       fit = new xterm.FitAddon();
       term.loadAddon(fit);
       term.open(screen);
+      followTerminalLinks(term);
       fitSoon();
       term.onData((data) => send(encoder.encode(data)));
       term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));

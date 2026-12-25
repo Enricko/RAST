@@ -328,13 +328,16 @@ async fn the_app(
     Ok(app)
 }
 
-async fn view(state: &AppState, app: &App, admin: bool) -> Value {
+/// An app's addresses: the names chosen for them, and where RAST has to be
+/// open to show them. Null for an app without any.
+pub async fn addresses(state: &AppState, app: &App) -> Value {
+    let Some(site) = &app.spec.site else {
+        return Value::Null;
+    };
     let names = chosen(&state.db, &app.app_id).await;
-    let addresses: Vec<Value> = app
-        .spec
-        .site
+    let addresses: Vec<Value> = site
+        .addresses
         .iter()
-        .flat_map(|site| &site.addresses)
         .map(|address| {
             let name = names.get(&address.name);
             json!({
@@ -345,11 +348,15 @@ async fn view(state: &AppState, app: &App, admin: bool) -> Value {
             })
         })
         .collect();
-    let mut out = json!({
+    json!({
         "addresses": addresses,
         // Only RAST opened here may show them in a frame.
         "rast": rast_origin(&state.config),
-    });
+    })
+}
+
+async fn view(state: &AppState, app: &App, admin: bool) -> Value {
+    let mut out = addresses(state, app).await;
     if admin {
         // What an administrator chooses from: names under the domain the
         // web apps get theirs from, when there is one.

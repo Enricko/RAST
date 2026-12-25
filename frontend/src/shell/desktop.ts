@@ -2,6 +2,7 @@
 // panels (start menu / account / status / clock), context menus and shortcuts.
 
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
+import { browserFor, followLinks, type Address } from "../core/links";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions } from "../core/app";
 import { displayFactor, rectToStage, stageSize } from "../core/display";
@@ -130,6 +131,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   let sessionReady = false;
   /** Singleton windows that show new parameters when opened again. */
   const reopenListeners = new Map<string, (params: unknown) => void>();
+  /** Windows whose app is still starting, with the addresses it gets then (see `browse`). */
+  const starting = new Map<string, unknown[]>();
   /** Apps that follow another page moving them elsewhere. */
   const placeListeners = new Map<string, (params: unknown) => void>();
   /** Windows that answer other apps' requests (`ctx.onRequest`), by window. */
@@ -374,7 +377,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       params,
       async (mount) => {
         const windowId = mount.window.id;
+        starting.set(windowId, []);
         mount.onDispose(() => {
+          starting.delete(windowId);
           windowParams.delete(windowId);
           windowKeys.delete(windowId);
           placeListeners.delete(windowId);
@@ -472,9 +477,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
             if (!mount.window.isClosed()) requestHandlers.set(windowId, { appId: app.id, handle: handler });
           },
         };
-        await app.mount(ctx);
+        let early: unknown[] = [];
+        try {
+          await app.mount(ctx);
+        } finally {
+          early = starting.get(windowId) ?? [];
+          starting.delete(windowId);
+        }
         // Dialogs the window had open open again now that the app runs.
         dialogs.mounted();
+        for (const next of early) reopenListeners.get(windowId)?.(next);
       },
       { singleton: app.singleton, ...(restore ? { placement: restore.placement } : {}) },
     );
@@ -489,6 +501,31 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }
     if (sessionReady) sessionSaver.schedule();
   }
+
+  /**
+   * Show an address in the web browser among the account's apps: in a window
+   * of it that is open, the one in front first, or in a new one. False when
+   * no app opens such addresses, so that the person's own browser does.
+   */
+  function browse({ url, kind }: Address): boolean {
+    const app = browserFor(visibleApps(), kind, store.isAdmin());
+    if (!app) return false;
+    const windows = wm.list().filter((win) => win.appId === app.id).map((win) => win.id);
+    const id = wm.stackOrder().reverse().find((one) => windows.includes(one)) ?? "";
+    const reopen = reopenListeners.get(id);
+    const early = starting.get(id);
+    if (!reopen && !early) {
+      openApp(app.id, { url });
+      return true;
+    }
+    closePanel();
+    wm.reveal(id);
+    if (early) early.push({ url });
+    else reopen?.({ url });
+    return true;
+  }
+  // (An app's window on the server is alone there: its links stay as they are.)
+  if (!options.solo) disposers.push(followLinks(window, browse));
 
   // ------------------------------------------------------- desktop session
   function samePlace(a: WindowPlacement, b: WindowPlacement): boolean {
@@ -2559,14 +2596,17 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       }
     }
   }
+  const refreshPackagesSoon = (): void => {
+    if (packagesTimer !== undefined) window.clearTimeout(packagesTimer);
+    packagesTimer = window.setTimeout(() => {
+      packagesTimer = undefined;
+      void refreshPackageApps();
+    }, 400);
+  };
   disposers.push(
-    realtime.on("package.changed", () => {
-      if (packagesTimer !== undefined) window.clearTimeout(packagesTimer);
-      packagesTimer = window.setTimeout(() => {
-        packagesTimer = undefined;
-        void refreshPackageApps();
-      }, 400);
-    }),
+    realtime.on("package.changed", refreshPackagesSoon),
+    // An app's web addresses were chosen: RAST Browser is ready for links.
+    realtime.on("app.site", refreshPackagesSoon),
     () => {
       if (packagesTimer !== undefined) window.clearTimeout(packagesTimer);
     },

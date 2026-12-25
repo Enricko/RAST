@@ -577,12 +577,12 @@
               }
             },
             "opens": {
-              "description": "Files the window opens, offered in File Station's Open with: a kind (text, image, pdf) or an extension with its dot. The window is opened with the parameters {\"path\": \"<the file>\"}.",
+              "description": "What the window opens. Files, offered in File Station's Open with: a kind (text, image, pdf) or an extension with its dot; the window is opened with the parameters {\"path\": \"<the file>\"}. Addresses: web (websites) and localhost (programs on this server, for administrators); links anywhere in RAST open in the window, with {\"url\": \"<the address>\"}. A RAST that does not know web and localhost refuses the manifest.",
               "type": "array",
               "maxItems": 64,
               "items": {
                 "type": "string",
-                "pattern": "^(text|image|pdf|\\.[a-z0-9+_-]{1,15})$"
+                "pattern": "^(text|image|pdf|web|localhost|\\.[a-z0-9+_-]{1,15})$"
               }
             }
           }
