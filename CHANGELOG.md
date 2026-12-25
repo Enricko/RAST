@@ -146,6 +146,12 @@ this file by `scripts/changelog-section.sh`.
   kept, and is shared by everyone who asks. RAST DB Studio, VS Code, MySQL,
   the Android emulator and Terminal no longer wait for it, except for an
   account with a quota.
+- **Catalog: one website that is down no longer holds up every update.**
+  `rast catalog discover` stopped when a single website refused it (Adoptium,
+  for Java, answers GitHub with "403" now and then), and App Center got
+  nothing new until it answered again. That package now stays as it is and
+  the others go ahead; the run shows a warning. The renewal of the catalog
+  before it expires goes ahead too.
 - **RAST DB Studio finishes its work before it stops.** RAST stopped an
   account's RAST DB Studio two minutes after its window was closed, and at
   once when the package was updated, also in the middle of a backup or a
