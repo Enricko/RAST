@@ -7,9 +7,9 @@ use super::*;
 
 // The engine's reviewed image: its two names and its archive. The program
 // comes with the package, like the lab's relay, and only ever runs inside.
-const IMAGE: &str = "sha256:bc7f80aece386225d33aca20340e250d663edebaf852802eae238443b72fd655";
-const CLASSIC: &str = "sha256:4af04157e44697d94153a970b507176316290269153cbfff71f049c38d8b75a2";
-const ARCHIVE: &str = "9584db42aea6159c3b80e7152835b84a55bce550ccf09033fa615ee1c8015fe4";
+const IMAGE: &str = "sha256:ed0a1c1e900627697b80dc33b44cdc948262c0e174dba8eebfd683ded49f8342";
+const CLASSIC: &str = "sha256:9398cd4dc740fb25b0712b6cc65e3cfa5d7e311a9699d57cab35b2d897ed58db";
+const ARCHIVE: &str = "956ef30545d661aa1e343f33d9906650932603638ecb137efe3b7ce8057e1730";
 const PROGRAM: &str = "engine";
 /// What runs an ESP32-P4: Espressif's emulator, beside the program that is its
 /// circuit. It is large, so a container gets it with its first such sketch.
