@@ -69,6 +69,11 @@ export function hostPortOf(label: string): number | null {
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
 }
 
+/** The address of the server that a port is published at: "127.0.0.1" of "127.0.0.1:8080:80" (undefined for all of them). */
+export function hostIpOf(label: string): string | undefined {
+  return label.split("/")[0]!.split(":").slice(0, -2).join(":") || undefined;
+}
+
 export function normalizeContainers(value: unknown): ManagedApp["containers"] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: NonNullable<ManagedApp["containers"]> = [];

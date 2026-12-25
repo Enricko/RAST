@@ -7,6 +7,7 @@
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
+import { opensLocalhost } from "../../core/links";
 import { copyText, errorMessage, modal } from "../../core/ui";
 import type { AppLifecycle } from "../../components/lifecycle";
 import { jobProgressFraction, jobProgressLabel, watchJob } from "../../components/jobs";
@@ -194,12 +195,18 @@ export function installErrors(template: CatalogTemplate, values: Record<string, 
   return errors;
 }
 
-/** The address of the app's web page, or null when it has none. */
-export function openUrl(template: CatalogTemplate, values: Record<string, string>, location: { protocol: string; hostname: string }): string | null {
+/** The address of the app's web page, or null when it has none: on the server's localhost where RAST's web browser opens that (`localhost`). */
+export function openUrl(
+  template: CatalogTemplate,
+  values: Record<string, string>,
+  location: { protocol: string; hostname: string },
+  localhost = false,
+): string | null {
   if (!template.open) return null;
   const port = values[template.open.port];
   if (!port) return null;
-  const host = location.hostname.includes(":") && !location.hostname.startsWith("[") ? `[${location.hostname}]` : location.hostname;
+  const name = localhost ? "localhost" : location.hostname;
+  const host = name.includes(":") && !name.startsWith("[") ? `[${name}]` : name;
   // Apps serve plain HTTP on their port; RAST itself may be behind HTTPS.
   return `http://${host}:${port}${template.open.path || "/"}`;
 }
@@ -462,7 +469,7 @@ export function openInstallDialog(deps: InstallDialogDeps): void {
 
 function showDone(deps: InstallDialogDeps, name: string, values: Record<string, string>): void {
   const { ctx, template } = deps;
-  const url = openUrl(template, values, window.location);
+  const url = openUrl(template, values, window.location, opensLocalhost(ctx));
   const body = h(
     "div",
     { class: "col dk-run-form" },

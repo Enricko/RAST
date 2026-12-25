@@ -21,7 +21,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
 
-use super::App;
+use super::{site, App};
 use crate::{
     access,
     auth::{AuthUser, ClientIp},
@@ -447,7 +447,9 @@ pub async fn windows(State(state): State<AppState>, user: AuthUser) -> AppResult
     let mut out = Vec::new();
     for app in state.apps.list() {
         if may_open(&state, &user, &app).await? {
-            out.push(window_view(&state, &app, user.is_admin()));
+            let mut window = window_view(&state, &app, user.is_admin());
+            window["site"] = site::addresses(&state, &app).await;
+            out.push(window);
         }
     }
     Ok(Json(json!({ "apps": out })))

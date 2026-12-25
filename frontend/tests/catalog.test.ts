@@ -132,6 +132,7 @@ test("generated passwords are long and unambiguous", () => {
 test("open link uses the app's port", () => {
   assert.equal(openUrl(template(), { HTTP_PORT: "8090" }, { protocol: "https:", hostname: "nas.local" }), "http://nas.local:8090/");
   assert.equal(openUrl(template(), { HTTP_PORT: "8090" }, { protocol: "http:", hostname: "fd00::1" }), "http://[fd00::1]:8090/");
+  assert.equal(openUrl(template(), { HTTP_PORT: "8090" }, { protocol: "https:", hostname: "rast.example.com" }, true), "http://localhost:8090/");
   assert.equal(openUrl(template({ open: undefined }), { HTTP_PORT: "8090" }, { protocol: "http:", hostname: "nas" }), null);
 });
 

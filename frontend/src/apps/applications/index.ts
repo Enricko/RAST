@@ -12,6 +12,7 @@ import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realti
 import { createLiveIndicator, NoticeBar, type LiveIndicator } from "../../components/live";
 import { formatBytes, formatPercent } from "../../core/format";
 import { iconSvg } from "../../core/icons";
+import { opensLocalhost } from "../../core/links";
 import type {
   AppEnvVar,
   DockerStatus,
@@ -1020,7 +1021,7 @@ class ApplicationsApp {
   }
 
   private portsCell(ports: PortMap[]): HTMLElement {
-    const links = portLinks(ports, window.location);
+    const links = portLinks(ports, window.location, opensLocalhost(this.ctx));
     const cell = h("span", { class: "dk-cell dk-cell-ports", role: "cell" });
     if (links.length === 0) {
       cell.append(h("span", { class: "muted" }, "—"));
@@ -1196,7 +1197,7 @@ class ApplicationsApp {
 
   private containerMenu(container: EngineContainer): ContextMenuEntry[] {
     const items: ContextMenuEntry[] = [{ label: "Logs and details", icon: "logs", onClick: () => this.openPage(container.id) }];
-    const link = portLinks(container.ports, window.location).find((l) => l.href);
+    const link = portLinks(container.ports, window.location, opensLocalhost(this.ctx)).find((l) => l.href);
     if (link?.href) {
       const href = link.href;
       items.push({ label: `Open ${link.label.split(":")[0]} in browser`, icon: "external", onClick: () => window.open(href, "_blank", "noopener") });

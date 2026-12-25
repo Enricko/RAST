@@ -5,6 +5,7 @@
 import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
+import { followTerminalLinks } from "../../core/terminal-links";
 import { copyText, errorMessage } from "../../core/ui";
 
 export interface TerminalView {
@@ -180,6 +181,7 @@ export function mountTerminal(options: { ctx: AppContext; id: string; name: stri
       fit = new xterm.FitAddon();
       term.loadAddon(fit);
       term.open(screen);
+      followTerminalLinks(term);
       fit.fit();
       term.onData((data) => send(encoder.encode(data)));
       term.onBinary((data) => send(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff)));

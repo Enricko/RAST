@@ -66,7 +66,10 @@ export interface AppContext {
   withBusy<T>(promise: Promise<T>, label?: string): Promise<T>;
   onResize(callback: () => void): () => void;
   onDispose(callback: () => void): () => void;
-  /** A singleton window was opened again with new parameters (e.g. a page to show). */
+  /**
+   * A singleton window was opened again with new parameters (e.g. a page to
+   * show), or an app that opens addresses gets one (`{ url }`).
+   */
   onReopen(callback: (params: unknown) => void): void;
   /**
    * Where the app is now (e.g. `{ path }` in File Station), in the shape its
@@ -124,6 +127,9 @@ export interface AppDefinition {
    * (`text`, `image`, `pdf`), an extension with its dot (`.py`), or
    * `other-text` for files of no kind File Station knows that may be text
    * (hosts, Dockerfile). The app is opened with the parameters `{ path }`.
+   * And addresses, `web` and `localhost` (links.ts): links anywhere on the
+   * desktop open in the app with `{ url }`, in a window that is open through
+   * `AppContext.onReopen`.
    */
   opens?: string[];
   /**

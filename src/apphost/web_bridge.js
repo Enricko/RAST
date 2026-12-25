@@ -10,6 +10,9 @@
 // - fonts: the fonts installed on "this computer" (`queryLocalFonts`) are
 //   the ones RAST keeps for the apps, so WordCraft draws Word's and Google
 //   Docs' fonts;
+// - links to websites open from the window, in RAST's web browser or in a tab
+//   of the person's own: a tab opened from this frame would be as closed off
+//   as the frame is;
 // - AutoSave in the app's own place: WordCraft's AutoSave switch (locked in
 //   a browser) turns RAST's autosave on and off;
 // - an app that follows ArtCraft's Craft web host contract (craft-web-host,
@@ -122,6 +125,22 @@
     if (!downloads(this)) return native.follow.call(this);
     hand(this);
   };
+  // An address outside RAST, for the window to open.
+  const website = (address) => {
+    try {
+      const url = new URL(address, document.baseURI);
+      return /^https?:$/.test(url.protocol) && url.origin !== rast ? url.href : "";
+    } catch {
+      return "";
+    }
+  };
+  const open = window.open;
+  window.open = (address, target, features) => {
+    const url = /\b(noopener|noreferrer)\b/i.test(features || "") ? website(address) : "";
+    if (!url) return open.call(window, address, target, features);
+    post({ kind: "link", url, own: false });
+    return null;
+  };
   // The same for a click on the page (a file input, its label, a link).
   addEventListener(
     "click",
@@ -133,10 +152,13 @@
         void fill(target);
         return;
       }
-      const anchor = target instanceof Element ? target.closest("a") : null;
+      const anchor = target instanceof Element ? target.closest("a[href]") : null;
       if (downloads(anchor)) {
         event.preventDefault();
         hand(anchor);
+      } else if (anchor && website(anchor.href)) {
+        event.preventDefault();
+        post({ kind: "link", url: website(anchor.href), own: event.metaKey || event.ctrlKey || event.shiftKey });
       }
     },
     true,

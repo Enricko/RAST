@@ -434,7 +434,9 @@ pub struct AppWindow {
     /// Files the window opens, offered in File Station's "Open with": a
     /// kind (`text`, `image` or `pdf`, as File Station recognizes them) or
     /// an extension with its dot (`.py`). The window is opened with the
-    /// parameters `{"path": "<the file>"}`.
+    /// parameters `{"path": "<the file>"}`. And addresses: `web` (websites)
+    /// and `localhost` (programs on this server, for administrators) make it
+    /// the app that links anywhere in RAST open in, with `{"url": "…"}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opens: Vec<String>,
     /// Desktop widgets the app offers (RAST 0.13 and later). The window's
@@ -506,6 +508,9 @@ impl AppWindow {
 
 /// The file kinds a window may name in `opens`.
 pub const WINDOW_OPENS_KINDS: [&str; 3] = ["text", "image", "pdf"];
+/// The addresses a window may name in `opens`: websites, and programs on this
+/// server's localhost.
+pub const WINDOW_OPENS_ADDRESSES: [&str; 2] = ["web", "localhost"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1118,9 +1123,16 @@ fn validate_app(app: &AppSpec) -> Result<(), String> {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-_".contains(&b))
         });
-        if !extension && !WINDOW_OPENS_KINDS.contains(&entry.as_str()) {
+        if WINDOW_OPENS_ADDRESSES.contains(&entry.as_str()) {
+            // Its page takes files from RAST; nothing hands it an address.
+            if window.is_web() {
+                return Err(format!(
+                    "a web page window (app.window.entry ending in .html) does not open {entry:?}"
+                ));
+            }
+        } else if !extension && !WINDOW_OPENS_KINDS.contains(&entry.as_str()) {
             return Err(format!(
-                "app.window.opens entry {entry:?} must be text, image, pdf or a lowercase extension like \".py\""
+                "app.window.opens entry {entry:?} must be text, image, pdf, web, localhost or a lowercase extension like \".py\""
             ));
         }
     }
@@ -2021,6 +2033,14 @@ pub(crate) mod tests {
             parsed.app.unwrap().window.opens,
             ["text", ".py", ".c++", ".tar_gz"]
         );
+        // And addresses, which a web page window has no way to take.
+        opens["app"]["window"]["opens"] = serde_json::json!(["web", "localhost"]);
+        assert_eq!(
+            parse_value(&opens).unwrap().app.unwrap().window.opens,
+            ["web", "localhost"]
+        );
+        web["app"]["window"]["opens"] = serde_json::json!(["web"]);
+        assert!(parse_value(&web).unwrap_err().contains("web page window"));
         // Widgets: names unique, and what the desktop puts on install.
         let mut with_widgets = sample_app();
         with_widgets["app"]["window"]["widgets"] = serde_json::json!([

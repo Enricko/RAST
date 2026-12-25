@@ -10,6 +10,7 @@ import { displayFactor } from "../../core/display";
 import { clear, h } from "../../core/dom";
 import { formatBytes, formatDateTime, formatPercent, formatTime, relativeTime } from "../../core/format";
 import { iconSvg } from "../../core/icons";
+import { opensLocalhost } from "../../core/links";
 import { askAi, canAskAi, fenced, tailOf } from "../../core/ask-ai";
 import { contextMenu, copyText, type ContextMenuEntry } from "../../core/ui";
 import { isAbortError, type AppLifecycle } from "../../components/lifecycle";
@@ -19,6 +20,7 @@ import {
   appStatusLabel,
   appStatusTone,
   containerStateTone,
+  hostIpOf,
   hostPortOf,
   listOf,
   normalizeContainers,
@@ -27,6 +29,7 @@ import {
   recordTone,
   runningSummary,
 } from "./app-model";
+import { onLocalhost } from "./model";
 
 export type AppAction = "start" | "stop" | "restart" | "redeploy";
 
@@ -195,14 +198,15 @@ export function mountAppPage(deps: AppPageDeps): AppPage {
     return button;
   }
 
-  /** Links to the app's published ports on this server's address. */
+  /** Links to the app's published ports: on this server's localhost where RAST's web browser opens it, or else at the address RAST is open at. */
   function portLinks(): HTMLElement[] {
     const host = window.location.hostname;
     const scheme = window.location.protocol === "https:" ? "https" : "http";
+    const localhost = opensLocalhost(ctx);
     return publishedPorts(detail).map((label) => {
       const port = hostPortOf(label);
       if (!port || /\/udp$/.test(label) || !host) return h("span", { class: "dk-port is-plain", title: "Published on the server" }, label);
-      const href = `${scheme}://${host.includes(":") ? `[${host}]` : host}:${port}/`;
+      const href = localhost && onLocalhost(hostIpOf(label)) ? `http://localhost:${port}/` : `${scheme}://${host.includes(":") ? `[${host}]` : host}:${port}/`;
       return h("a", { class: "dk-port", href, target: "_blank", rel: "noopener noreferrer", title: `Open ${href}` }, label, iconSvg("external", 11));
     });
   }
