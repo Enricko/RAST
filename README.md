@@ -209,6 +209,18 @@ See [Repository stats](docs/REPO-STATS.md) for setup and exact definitions.
 
 ---
 
+## Contributors
+
+Thank you to the people who make RAST better:
+
+| Who | Contribution |
+| --- | --- |
+| **Ugur Celik** ([@ucsurf](https://github.com/ucsurf)) | Security: found and privately reported a gap in the access rules for share links, with a suggested fix |
+
+Found a security issue? [Report it privately](SECURITY.md#reporting-a-vulnerability). Reports that lead to a fix are credited here, in the security policy and in the release notes, unless you prefer to stay anonymous. To send code, start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
 ## Support
 
 RAST is free and open source (AGPL-3.0). If it saves you time on your server or homelab, you can support its development:
