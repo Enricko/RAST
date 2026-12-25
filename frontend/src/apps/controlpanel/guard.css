@@ -1,0 +1,37 @@
+/* The question after a firewall change, over every Control Panel page. */
+
+.guard-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin: 12px 20px 0;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+}
+
+.guard-icon {
+  display: inline-flex;
+  color: var(--warning);
+}
+
+.guard-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.guard-title {
+  font-weight: 600;
+}
+
+.guard-seconds {
+  font-variant-numeric: tabular-nums;
+}
+
+.guard-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}

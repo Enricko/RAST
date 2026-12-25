@@ -230,6 +230,7 @@ export function installedSize(p: Pick<PackageView, "installed">): number {
 export function componentIcon(id: string): string {
   if (id === "docker") return "docker";
   if (id === "ufw") return "shield";
+  if (id === "unattended-upgrades") return "refresh";
   if (id === "fail2ban") return "shieldAlert";
   if (id.endsWith("microcode")) return "cpu";
   if (id === "libreoffice") return "file";

@@ -1,8 +1,8 @@
 //! Server components: parts of the operating system that RAST's apps use and
 //! an administrator adds with one click, from App Center or the page that
 //! needs them: LibreOffice (RAST AI shows Word, Excel and PowerPoint files
-//! as pages), fail2ban and ufw (Control Panel → Security), and the CPU's
-//! microcode (Security → Advanced).
+//! as pages), fail2ban, ufw and automatic security updates (Control Panel →
+//! Security), and the CPU's microcode (Security → Advanced).
 //!
 //! * Each component is a fixed list of Ubuntu packages, installed with apt
 //!   from the server's own (signed) package sources; nothing else is ever
@@ -134,8 +134,8 @@ const COMPONENTS: &[Component] = &[Component {
     id: "ufw",
     name: "ufw",
     summary: "The firewall Control Panel → Security turns on and edits",
-    about: "ufw (Uncomplicated Firewall) filters incoming connections with rules. It arrives turned off; Control Panel → Security → Firewall turns it on and adds the rules.",
-    used_by: "Control Panel → Security → Firewall",
+    about: "ufw (Uncomplicated Firewall) filters incoming connections with rules. It arrives turned off; Control Panel → Security → Ports & Firewall turns it on and opens ports.",
+    used_by: "Control Panel → Security → Ports & Firewall",
     parts: &[Part {
         id: "ufw",
         label: "ufw: firewall rules for incoming connections",
@@ -146,6 +146,22 @@ const COMPONENTS: &[Component] = &[Component {
     core: ("ufw", "ufw"),
     applies: always,
     security_part: Some("firewall"),
+}, Component {
+    id: "unattended-upgrades",
+    name: "Automatic security updates",
+    summary: "Ubuntu installs its security updates by itself",
+    about: "unattended-upgrades looks for Ubuntu's security updates every day and installs them. A restart stays your choice: Control Panel → Security says when one is due.",
+    used_by: "Control Panel → Security",
+    parts: &[Part {
+        id: "unattended-upgrades",
+        label: "unattended-upgrades: daily security updates",
+        package: "unattended-upgrades",
+        headless: None,
+        marker: "/usr/bin/unattended-upgrade",
+    }],
+    core: ("unattended-upgrades", "unattended-upgrades"),
+    applies: always,
+    security_part: Some("updates"),
 }, Component {
     id: "intel-microcode",
     name: "Intel CPU microcode",

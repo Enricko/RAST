@@ -119,7 +119,7 @@ export function pageDescription(id: string, isAdmin: boolean): string {
     case "network":
       return "Server name, gateway, DNS, network interfaces and routes";
     case "security":
-      return "Sign-in protection, firewall, iptables, fail2ban, auto block and SSL certificates";
+      return "What needs a look, open ports, the firewall, certificates and sign-in protection";
     case "hardware":
       return "Video encoders, who uses them and which apps may";
     case "alerts":
@@ -148,14 +148,16 @@ export const SEARCH: SearchEntry[] = [
   { tab: "network", words: "network ip address gateway dns hostname server name proxy" },
   { tab: "network", section: "interface", label: "Network Interface", words: "interface ethernet wifi wireless lan tailscale docker bridge mac speed" },
   { tab: "network", section: "route", label: "Static Route", words: "route routing table gateway" },
-  { tab: "security", section: "security", label: "Security", words: "security sign-in session timeout idle logout cookies https" },
-  { tab: "security", section: "account", label: "Account", words: "2fa two-factor authentication lockout password protection" },
-  { tab: "security", section: "firewall", label: "Firewall", words: "firewall ufw ports rules allow deny blocked open ports" },
-  { tab: "security", section: "iptables", label: "iptables", words: "iptables ip6tables chains nat port forwarding nftables rules" },
+  { tab: "security", section: "overview", label: "Overview", words: "security advisor check safe problems fix" },
+  { tab: "security", section: "ports", label: "Ports", words: "open port close port ports in use who can reach program docker container ssh minecraft" },
+  { tab: "security", section: "firewall", label: "Firewall", words: "firewall ufw rules allow deny blocked connections turn on off" },
+  { tab: "security", section: "certificate", label: "Certificates", words: "certificate ssl tls https expiry domain" },
+  { tab: "security", section: "security", label: "Sign-in", words: "security sign-in session timeout idle logout cookies https trusted proxy" },
+  { tab: "security", section: "account", label: "2-factor & lockout", words: "2fa two-factor authentication lockout password protection account" },
+  { tab: "security", section: "protection", label: "Auto Block", words: "protection auto block allow list block list blocked addresses" },
   { tab: "security", section: "fail2ban", label: "fail2ban", words: "fail2ban ban unban jail ssh brute force failed sign-ins" },
-  { tab: "security", section: "protection", label: "Protection", words: "auto block allow list block list blocked addresses" },
-  { tab: "security", section: "certificate", label: "Certificate", words: "certificate ssl tls https expiry domain" },
-  { tab: "security", section: "advanced", label: "Advanced", words: "spectre meltdown cpu microcode mitigations" },
+  { tab: "security", section: "iptables", label: "iptables", words: "advanced iptables ip6tables chains nat port forwarding nftables rules" },
+  { tab: "security", section: "advanced", label: "CPU protection", words: "advanced spectre meltdown cpu microcode mitigations" },
   { tab: "mail", words: "mail email smtp imap dkim spf dmarc dns domain addresses" },
   { tab: "mail", section: "receiving", label: "Receiving", words: "receive incoming mail cloudflare email routing imap webhook port 25", adminOnly: true },
   { tab: "mail", section: "sending", label: "Sending", words: "send outgoing mail smtp relay queue gmail", adminOnly: true },

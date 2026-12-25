@@ -15,12 +15,17 @@
 //! expires) and expired auto blocks. Open pages follow `security.changed`
 //! (administrators only).
 
+pub mod advisor;
 pub mod autoblock;
 pub mod certs;
+pub mod docker_ports;
 pub mod fail2ban;
 pub mod firewall;
+pub mod guard;
 pub mod iptables;
 pub mod policy;
+pub mod ports;
+pub mod reach;
 
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -28,7 +33,8 @@ use sqlx::SqlitePool;
 use crate::{events::EventScope, state::AppState};
 
 /// Realtime event kind for the Security page
-/// (`{part: "firewall" | "certificates" | "policy" | "protection"}`).
+/// (`{part: "firewall" | "ports" | "guard" | "certificates" | "policy" |
+/// "protection"}`).
 pub const EVENT: &str = "security.changed";
 
 /// Tell open Security pages that `part` changed.
@@ -54,6 +60,10 @@ pub async fn load(pool: &SqlitePool) {
 /// sweep (`rast serve`).
 pub fn spawn(state: AppState) {
     firewall::spawn_watch(state.clone());
+    tokio::spawn({
+        let state = state.clone();
+        async move { guard::resume(&state).await }
+    });
     autoblock::spawn_sweep(state.clone());
     certs::spawn_checks(state);
 }

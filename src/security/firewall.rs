@@ -6,7 +6,8 @@
 //! below turn into a [`FirewallReport`]. Counting the kernel and SSH logs
 //! happens in the script, so the answer stays small on busy servers.
 //!
-//! The only change this module makes is a fail2ban unban ([`unban`]).
+//! What it changes: a fail2ban unban ([`unban`]) and ufw's rules, which
+//! return by themselves when nobody answers ([`super::guard`]).
 
 use std::{
     collections::BTreeMap,
@@ -432,6 +433,18 @@ pub fn report_json(report: &FirewallReport) -> Value {
     value
 }
 
+impl FirewallReport {
+    /// fail2ban runs and watches SSH's sign-ins.
+    pub(super) fn fail2ban_guards_ssh(&self) -> bool {
+        self.fail2ban.running
+            && self
+                .fail2ban
+                .jails
+                .iter()
+                .any(|j| j.name.starts_with("ssh"))
+    }
+}
+
 /// The parts of a report whose change open pages should hear about at once
 /// (not the packet counters: pages poll those while open).
 fn signature(report: &FirewallReport) -> String {
@@ -495,7 +508,7 @@ pub async fn collect() -> FirewallReport {
 // ---------------------------------------------------------------------------
 
 /// `@@name` sections, in order; empty lines dropped.
-fn sections(stdout: &str) -> Vec<(String, Vec<String>)> {
+pub(super) fn sections(stdout: &str) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for line in stdout.lines() {
         if let Some(name) = line.strip_prefix("@@") {
@@ -512,7 +525,7 @@ fn sections(stdout: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-fn section<'a>(all: &'a [(String, Vec<String>)], name: &str) -> Option<&'a [String]> {
+pub(super) fn section<'a>(all: &'a [(String, Vec<String>)], name: &str) -> Option<&'a [String]> {
     all.iter()
         .find(|(key, _)| key == name)
         .map(|(_, lines)| lines.as_slice())
@@ -767,7 +780,7 @@ const RULE_ACTIONS: &[&str] = &["allow", "deny", "reject", "limit"];
 
 /// `allow in on tailscale0`, `limit 22/tcp comment 'ssh'`,
 /// `allow from 192.168.1.0/24 to any port 8090 proto tcp` → rule.
-fn parse_added_rule(spec: &str) -> Option<AddedRule> {
+pub(super) fn parse_added_rule(spec: &str) -> Option<AddedRule> {
     let spec = spec.trim();
     let words = ufw_words(spec)?;
     let mut rule = AddedRule {
@@ -925,7 +938,7 @@ impl PortSpec {
 }
 
 /// `80,443`, `8000:8100` → ranges.
-fn port_ranges(text: &str) -> Option<Vec<(u16, u16)>> {
+pub(super) fn port_ranges(text: &str) -> Option<Vec<(u16, u16)>> {
     let mut ranges = Vec::new();
     for part in text.split(',') {
         let range = match part.split_once(':') {
@@ -940,11 +953,11 @@ fn port_ranges(text: &str) -> Option<Vec<(u16, u16)>> {
     (!ranges.is_empty()).then_some(ranges)
 }
 
-/// Well-known ufw application profiles.
 /// Port ranges and protocol.
-type Ports = (Vec<(u16, u16)>, Option<String>);
+pub(super) type Ports = (Vec<(u16, u16)>, Option<String>);
 
-fn app_profile(name: &str) -> Option<Ports> {
+/// Well-known ufw application profiles.
+pub(super) fn app_profile(name: &str) -> Option<Ports> {
     let tcp = Some("tcp".to_string());
     let (ranges, proto) = match name {
         "OpenSSH" => (vec![(22, 22)], tcp),
@@ -1333,15 +1346,15 @@ pub async fn unban(
 }
 
 // ---------------------------------------------------------------------------
-// Changing ufw (Control Panel → Security → Firewall)
+// Changing ufw (Control Panel → Security → Ports & Firewall)
 // ---------------------------------------------------------------------------
 
-fn sh_quote(text: &str) -> String {
+pub(super) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Run a ufw change through the root helper, keep it in the audit log and
-/// answer with a fresh report.
+/// Run a ufw change that undoes itself without an answer ([`super::guard`])
+/// and answer with a fresh report.
 async fn change_ufw(
     state: &AppState,
     user: &AuthUser,
@@ -1351,45 +1364,13 @@ async fn change_ufw(
     script: String,
 ) -> AppResult<Value> {
     let script = format!(
-        "export LC_ALL=C\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
-         command -v ufw >/dev/null 2>&1 || {{ echo 'ufw is not installed'; exit 4; }}\n{script}"
+        "command -v ufw >/dev/null 2>&1 || {{ echo 'ufw is not installed'; exit 4; }}\n{script}"
     );
-    let run = run_root(&script, 60).await.map_err(AppError::unavailable)?;
-    let ok = run.exit_code == Some(0);
-    let output = [run.stdout.trim(), run.stderr.trim()]
-        .into_iter()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    audit::record_with_events(&state.db, &state.events, {
-        let log = AuditLog::new(action)
-            .actor(user)
-            .ip(client_ip)
-            .object("firewall", "ufw")
-            .detail(detail);
-        if ok {
-            log.success()
-        } else {
-            log.failure()
-        }
-    })
-    .await;
-    if !ok {
-        let message: String = if output.contains("@@gone") {
-            "That rule changed meanwhile. The list now shows the current rules.".into()
-        } else {
-            output.chars().take(400).collect()
-        };
-        report(state, true).await;
-        super::changed(state, "firewall", json!({}));
-        return Err(AppError::bad_request(if message.is_empty() {
-            "ufw did not accept the change".to_string()
-        } else {
-            format!("ufw: {message}")
-        }));
-    }
+    let changed = super::guard::change(state, user, client_ip, action, detail, &script).await;
     let report = report(state, true).await;
+    super::ports::report(state, true).await;
     super::changed(state, "firewall", json!({}));
+    changed?;
     Ok(report_json(&report))
 }
 
@@ -1451,7 +1432,7 @@ fn valid_ports(text: &str) -> bool {
         })
 }
 
-fn valid_interface(name: &str) -> bool {
+pub(super) fn valid_interface(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
         && !name.starts_with('-')
@@ -1547,7 +1528,25 @@ pub async fn add_rule(
     .await
 }
 
-/// Delete a rule named by its `ufw show added` line, if it is still there.
+/// The command that deletes a rule named by its `ufw show added` line, if
+/// it is still there.
+pub(super) fn delete_command(spec: &str) -> Result<String, String> {
+    let spec = spec.trim();
+    let unknown = || "unknown rule".to_string();
+    let rule = parse_added_rule(spec).ok_or_else(unknown)?;
+    let words = ufw_words(&rule.spec).ok_or_else(unknown)?;
+    if words.iter().any(|w| w.chars().any(char::is_control)) || spec.len() > 400 {
+        return Err(unknown());
+    }
+    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    Ok(format!(
+        "{{ ufw show added 2>/dev/null | grep -Fxq -- {line} || {{ echo '@@gone'; false; }}; }} && ufw --force delete {words} 2>&1",
+        line = sh_quote(&format!("ufw {spec}")),
+        words = quoted.join(" "),
+    ))
+}
+
+/// Delete a rule from the list.
 pub async fn delete_rule(
     state: &AppState,
     user: &AuthUser,
@@ -1555,18 +1554,7 @@ pub async fn delete_rule(
     spec: &str,
 ) -> AppResult<Value> {
     let spec = spec.trim();
-    let rule = parse_added_rule(spec).ok_or_else(|| AppError::bad_request("unknown rule"))?;
-    let words = ufw_words(&rule.spec).ok_or_else(|| AppError::bad_request("unknown rule"))?;
-    if words.iter().any(|w| w.chars().any(char::is_control)) || spec.len() > 400 {
-        return Err(AppError::bad_request("unknown rule"));
-    }
-    let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
-    let script = format!(
-        "if ! ufw show added 2>/dev/null | grep -Fxq -- {line}; then echo '@@gone'; exit 3; fi\n\
-         ufw --force delete {words} 2>&1",
-        line = sh_quote(&format!("ufw {spec}")),
-        words = quoted.join(" "),
-    );
+    let script = delete_command(spec).map_err(AppError::bad_request)?;
     change_ufw(
         state,
         user,

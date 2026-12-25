@@ -1,9 +1,7 @@
-// Control Panel → Security, laid out like a NAS control panel: tabs for
-// Security (sign-in and web protections), Account (2-factor authentication
-// and account protection), Firewall (ufw), iptables (every rule), fail2ban
-// (bans after failed SSH sign-ins), Protection (auto block), Certificate and
-// Advanced (CPU vulnerability protection). Missing tools install with one
-// click. Settings tabs end
+// Control Panel → Security, laid out like a NAS control panel: Overview
+// (what needs a look), Ports & Firewall, Certificates, Sign-in & Blocking
+// and Advanced; the bigger tabs have a second row of tabs
+// (security-places.ts). Missing tools install with one click. Settings end
 // with Reset / Apply; every tab follows `security.changed` live.
 
 import "./security.css";
@@ -13,11 +11,14 @@ import { banner } from "../../core/components";
 import { h } from "../../core/dom";
 import { debounceTask, getRealtime } from "../../core/realtime";
 import type { TabRenderContext } from "./common";
+import { renderAdvisorPanel } from "./advisor";
 import { renderCertificatePanel } from "./certificates";
 import { renderFail2banPanel } from "./fail2ban";
 import { renderFirewallPanel, renderProtectionPanel } from "./firewall";
 import { installBox, jobTracker } from "./installer";
 import { renderIptablesPanel } from "./iptables";
+import { renderPortsPanel } from "./ports";
+import { SECURITY_TABS, securityPlace } from "./security-places";
 import {
   applyBar,
   checkOption,
@@ -27,7 +28,6 @@ import {
   radioGroup,
   tabStrip,
   valueRow,
-  type PanelTab,
 } from "./panel";
 
 /** What a tab of the Security page gets. */
@@ -71,18 +71,9 @@ export interface PolicyView {
 
 export type PolicyPatch = Partial<Policy> & { requireTwoFactor?: string };
 
-const TABS: PanelTab[] = [
-  { id: "security", label: "Security" },
-  { id: "account", label: "Account" },
-  { id: "firewall", label: "Firewall" },
-  { id: "iptables", label: "iptables" },
-  { id: "fail2ban", label: "fail2ban" },
-  { id: "protection", label: "Protection" },
-  { id: "certificate", label: "Certificate" },
-  { id: "advanced", label: "Advanced" },
-];
-
 const RENDERERS: Record<string, PanelRenderer> = {
+  overview: renderAdvisorPanel,
+  ports: renderPortsPanel,
   security: renderSecurityPanel,
   account: renderAccountPanel,
   firewall: renderFirewallPanel,
@@ -93,32 +84,30 @@ const RENDERERS: Record<string, PanelRenderer> = {
   advanced: renderAdvancedPanel,
 };
 
-/** Older links name these tabs differently. */
-function tabFor(section: string | undefined): string {
-  switch (section) {
-    case "certificates":
-      return "certificate";
-    case "autoblock":
-      return "protection";
-    default:
-      return section && RENDERERS[section] ? section : "security";
-  }
-}
-
 export async function renderSecurityTab(tab: TabRenderContext): Promise<() => void> {
   const { ctx, host, actions } = tab;
   host.replaceChildren();
   actions.replaceChildren();
-  let current = tabFor(tab.section);
   let cleanup: (() => void) | void;
   let token = 0;
   const body = h("div", { class: "syn-body" });
-  const strip = tabStrip(TABS, current, (id) => void show(id));
-  host.append(h("div", { class: "syn-page" }, strip.el, body));
+  const start = securityPlace(tab.section);
+  const strip = tabStrip(SECURITY_TABS, start.tab.id, (id) => void show(id));
+  const second = h("div", { class: "sec-second" });
+  host.append(h("div", { class: "syn-page" }, strip.el, second, body));
+  let parts: ReturnType<typeof tabStrip> | null = null;
+  let shownTab = "";
 
-  async function show(id: string): Promise<void> {
-    current = id;
-    strip.set(id);
+  async function show(place: string): Promise<void> {
+    const { tab: page, part: id } = securityPlace(place);
+    strip.set(page.id);
+    if (page.id !== shownTab) {
+      shownTab = page.id;
+      parts = page.parts.length > 1 ? tabStrip(page.parts, id, (part) => void show(part)) : null;
+      parts?.el.classList.add("is-small");
+      second.replaceChildren(...(parts ? [parts.el] : []));
+    }
+    parts?.set(id);
     ctx.saveState({ tab: "security", section: id });
     cleanup?.();
     cleanup = undefined;
@@ -151,7 +140,7 @@ export async function renderSecurityTab(tab: TabRenderContext): Promise<() => vo
     }
   }
 
-  await show(current);
+  await show(start.part);
   return () => {
     token++;
     cleanup?.();
@@ -354,7 +343,7 @@ function renderAccountPanel(p: PanelContext): Promise<() => void> {
         panelSection("Account Protection", [
           lockout.el,
           h("div", { class: "syn-indent" }, attempts.el, minutes.el),
-          hint("Auto Block in the Protection tab turns away addresses that keep failing, across all accounts."),
+          hint("Auto Block turns away addresses that keep failing, across all accounts."),
         ], { collapsible: true }),
       ],
       fill: (view) => {

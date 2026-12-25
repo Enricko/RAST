@@ -426,7 +426,7 @@ fn waiting_update(policy: &str) -> Option<String> {
 }
 
 /// Whether the server installs updates by itself (unattended-upgrades).
-async fn updates_itself() -> bool {
+pub(crate) async fn updates_itself() -> bool {
     if !Path::new("/usr/bin/unattended-upgrade").exists() {
         return false;
     }

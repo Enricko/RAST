@@ -1,4 +1,4 @@
-//! Auto block (Control Panel → Security → Protection): an address that keeps
+//! Auto block (Control Panel → Security → Sign-in & Blocking): an address that keeps
 //! failing to sign in is turned away from RAST for a while. Administrators
 //! also block and allow addresses by hand. Both lists live in `settings`
 //! (`security.autoblock.blocked`, `security.autoblock.allow`) and in memory,
@@ -182,7 +182,7 @@ fn refusal(request: &Request, config: &crate::config::Config) -> Option<Response
                     Json(json!({
                         "error": {
                             "code": "blocked",
-                            "message": "This address is blocked. An administrator can unblock it in Control Panel → Security → Protection."
+                            "message": "This address is blocked. An administrator can unblock it in Control Panel → Security → Sign-in & Blocking."
                         }
                     })),
                 )
