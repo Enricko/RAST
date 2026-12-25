@@ -22,7 +22,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 [![Clones in the last 14 days](https://raw.githubusercontent.com/Enricko/RAST/repo-stats/clones.svg)](#project-activity)
 [![Repository views in the last 14 days](https://raw.githubusercontent.com/Enricko/RAST/repo-stats/views.svg)](#project-activity)
 
-[Website](https://runrast.com) · [Quick Start](#quick-start) · [Features](#what-you-get) · [Documentation](#documentation) · [Changelog](CHANGELOG.md) · [Support](#support) · [Report an Issue](https://github.com/Enricko/RAST/issues/new/choose)
+[Website](https://runrast.com) · [Live demo](https://runrast.com/demo/) · [Quick Start](#quick-start) · [Features](#what-you-get) · [Documentation](#documentation) · [Changelog](CHANGELOG.md) · [Support](#support) · [Report an Issue](https://github.com/Enricko/RAST/issues/new/choose)
 
 </div>
 
@@ -42,6 +42,23 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 - **An AI assistant that works in your apps** — **RAST AI** chats with the models you connect, uses your files, a browser and the server's tools, and writes in your own WordCraft window while you watch and edit.
 - **Extensible with App Center** — verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig and more), **RAST AI**, **RAST Browser**, **RAST DB Studio**, and web apps such as **WordCraft** and **PdfCraft**, which open and save your RAST files.
 - **Security-first defaults** — no default password, Argon2id, 2-factor sign-in, an isolated Docker worker, firewall and fail2ban tools in Control Panel, and signed build provenance on every release.
+
+---
+
+## How RAST compares
+
+RAST is a self-hosted web desktop for one Linux server and the people who use it. Other tools are better at other jobs:
+
+| You want | Take |
+| --- | --- |
+| A desktop in the browser for a server that several people use | **RAST** |
+| One-click Docker apps at home | [CasaOS](https://runrast.com/compare/casaos/) |
+| To administer disks, services and virtual machines | [Cockpit](https://runrast.com/compare/cockpit/) |
+| Forms for BIND, Apache, Samba and other services | [Webmin](https://runrast.com/compare/webmin/) |
+| Containers on many hosts, or Kubernetes | [Portainer](https://runrast.com/compare/portainer/) |
+| One NAS device with disks and system from one maker | [Synology DSM](https://runrast.com/compare/synology-dsm/) |
+
+Each link leads to RAST and that tool side by side, with when to choose which. The name is short for Resource Administration & Storage Toolkit: it has nothing to do with the RAST allergy test or the RAST genome annotation service.
 
 ---
 
@@ -138,7 +155,7 @@ curl -fsSL https://github.com/Enricko/RAST/releases/latest/download/install.sh \
 
 </details>
 
-The installer creates the `rast` service account, `/etc/rast/`, `/var/lib/rast/` and `/srv/rast/`, installs `rast.service`, and listens on `127.0.0.1:8720`. [Installation](docs/INSTALL.md) covers reverse proxies, flags and pinning; [Getting started](docs/USER-GUIDE.md#getting-started) covers your first sign-in.
+The installer creates the `rast` service account, `/etc/rast/`, `/var/lib/rast/` and `/srv/rast/`, installs `rast.service`, and listens on `127.0.0.1:8720`. The [install guide on runrast.com](https://runrast.com/install/) shows every step up to HTTPS; [Installation](docs/INSTALL.md) covers reverse proxies, flags and pinning; [Getting started](docs/USER-GUIDE.md#getting-started) covers your first sign-in.
 
 **Updating:** Control Panel → **Update** (administrators get a notification when a release is out), or `sudo rast update`. Back up first — see [Operations](docs/OPERATIONS.md#updates).
 
