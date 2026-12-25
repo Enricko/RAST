@@ -1012,8 +1012,10 @@ nothing for that, and:
 - keeps a click for itself with `preventDefault()`, as ever;
 - marks a link with `data-browser="own"` when it is for the person's own
   browser. A click with a modifier key is, too, as are RAST's own addresses
-  (they need the sign-in there) and those of a private network
-  (`192.168.1.1`, `nas.local`);
+  (they need the sign-in there), those of a private network
+  (`192.168.1.1`, `nas.local`), and pages to sign in or to manage an account
+  (`/login`, `/oauth/authorize`, `/settings/keys`, `accounts.google.com`),
+  which the desktop knows by their address: an app marks others itself;
 - gets no window back from `window.open` with `noopener`, so an app that wants
   one leaves that out and gets a tab of the person's own browser.
 

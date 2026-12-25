@@ -105,11 +105,13 @@ whichever app it is in: in a new tab of its window, or in a new window. Without
 it, links open in a new tab of the browser you use RAST in. That browser also
 gets:
 
+- pages where you sign in or manage an account, such as connecting GitHub,
+  Google or Claude to an app: you are signed in there already;
 - links you click with Ctrl, ⌘ or Shift held, or with the middle button;
 - what needs your RAST sign-in (downloads, previews, web apps at RAST's own
   address) and devices on your own network;
 - a page you send there: *More → Open in your own browser* in RAST Browser, for
-  websites that turn servers away and for signing in to accounts that matter.
+  websites that turn servers away.
 
 Links to this server's `localhost`, such as the ports in Docker, open in RAST
 Browser for administrators.

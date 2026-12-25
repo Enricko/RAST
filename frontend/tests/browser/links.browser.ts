@@ -61,7 +61,12 @@ async function run(): Promise<void> {
   check("a page in a chat opens in the browser", !click(said(SITE)) && took() === `web:${SITE}` && panel === 0);
   check("a document opens beside the chat", !click(said("https://example.org/a.pdf?x=1")) && took() === "" && panel === 1);
 
+  const key = "https://github.com/login/device";
+  check("a page to sign in, in a chat, opens in the person's own browser", !click(said(key)) && took() === "" && panel === 1 && native.splice(0).join() === `${key},_blank,noopener,noreferrer`);
+
   // The person's own browser.
+  check("a page to sign in is the browser's", click(link(key)) && took() === "");
+  check("also in a new tab", (window.open(key, "_blank", "noopener,noreferrer"), took()) === "" && native.splice(0).length === 1);
   for (const how of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
     check(`a click with ${JSON.stringify(how)} is the browser's`, click(link(SITE), how) && took() === "");
   }

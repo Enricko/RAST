@@ -24,7 +24,9 @@ this file by `scripts/changelog-section.sh`.
   open: from RAST's own apps, from app packages, VS Code, mail messages, and
   WordCraft and PdfCraft. Without it, or where RAST is open at another address,
   links open in a new tab of your own browser as before. So they do with
-  Ctrl, ⌘ or Shift held. An app package takes this part by naming `web` or
+  Ctrl, ⌘ or Shift held, and so do pages where you sign in or manage an
+  account (Google, GitHub, a provider's keys): you are signed in there. An
+  app package takes this part by naming `web` or
   `localhost` in `window.opens`
   ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#links)).
 - **Docker's ports open wherever you are.** For administrators with RAST
