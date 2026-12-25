@@ -1858,3 +1858,310 @@ async fn removing_the_last_version_removes_the_apps_hardware_grants() {
         .unwrap()
         .is_empty());
 }
+
+/// Records `siteapp` (an app package with two web addresses of its own) as
+/// installed, with files in and beside its folder.
+async fn install_app_with_a_site(server: &Server) -> PathBuf {
+    let mut raw = version("1.0.0", None);
+    raw["id"] = "siteapp".into();
+    raw["type"] = "app".into();
+    raw["name"] = "Site App".into();
+    raw.as_object_mut().unwrap().remove("runtime");
+    raw["app"] = json!({
+        "id": "siteapp",
+        "window": {"entry": "ui/app.js", "sdk": 1, "opens": ["web"]},
+        "site": {
+            "folder": "site",
+            "addresses": [
+                {"name": "web", "title": "Websites"},
+                {"name": "local", "title": "Localhost"}
+            ]
+        }
+    });
+    let m = manifest::parse(&serde_json::to_vec(&raw).unwrap()).expect("app manifest");
+    let root = server.state.packages.layout.version_dir("siteapp", "1.0.0");
+    std::fs::create_dir_all(root.join("site/lib")).unwrap();
+    std::fs::create_dir_all(root.join("ui")).unwrap();
+    std::fs::write(root.join("site/index.html"), "<!doctype html>hello").unwrap();
+    std::fs::write(root.join("site/lib/a b.js"), "1").unwrap();
+    std::fs::write(root.join("site/lib/core.wasm"), "wasm").unwrap();
+    std::fs::write(root.join("ui/app.js"), "window code").unwrap();
+    std::os::unix::fs::symlink(root.join("ui/app.js"), root.join("site/out.js")).unwrap();
+    let target = server.state.packages.host.target.clone();
+    store::record_install(
+        &server.state.db,
+        store::NewVersion {
+            manifest: &m,
+            source: "official",
+            source_repo: None,
+            target: &target,
+            artifact_url: &m.artifacts[0].url,
+            artifact_sha256: &m.artifacts[0].sha256,
+            release_tag: None,
+            install_path: &root.display().to_string(),
+            size_bytes: 10,
+            check_output: "",
+            installed_by: "admin",
+            installed_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    store::set_default(&server.state.db, "siteapp", Some("1.0.0"))
+        .await
+        .unwrap();
+    server.state.apps.sync(&server.state).await;
+    root
+}
+
+/// A visitor of the web apps' listener.
+async fn visit(
+    server: &Server,
+    method: &str,
+    host: &str,
+    path: &str,
+    more: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, String) {
+    let front = rast::studio::serve::Front::from(&server.state);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, host);
+    for (name, value) in more {
+        request = request.header(*name, *value);
+    }
+    let response = rast::studio::domains::router(front)
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    (
+        parts.status,
+        parts.headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// RAST Browser keeps the ports that lead to RAST closed by this header.
+#[tokio::test]
+async fn every_answer_says_that_it_is_rasts() {
+    let server = Server::start().await;
+    for path in ["/", "/healthz", "/api/bootstrap", "/api/users", "/none"] {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = server.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.headers()["x-rast"], "1", "{path}");
+    }
+}
+
+/// A page at a neighbouring address can set a session cookie for the whole
+/// domain: RAST's own still signs in, wherever the browser puts it.
+#[tokio::test]
+async fn a_neighbours_cookie_signs_nobody_out() {
+    let server = Server::start().await;
+    let own = server.login("admin", Role::Admin).await;
+    let session = own[header::COOKIE].to_str().unwrap().to_string();
+    for sent in [
+        format!("rast_session=theirs; {session}"),
+        format!("{session}; rast_session=theirs"),
+        format!("x=é; rast_session=a; rast_session=; {session}"),
+    ] {
+        let mut headers = own.clone();
+        headers.insert(header::COOKIE, sent.as_bytes().try_into().unwrap());
+        let (status, body) = server
+            .request("GET", "/api/auth/me", None, headers.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}: {body}");
+        let (_, body) = server.request("GET", "/api/bootstrap", None, headers).await;
+        assert_eq!(body["authenticated"], true, "{sent}");
+    }
+    let mut headers = own.clone();
+    headers.insert(
+        header::COOKIE,
+        "rast_session=a; rast_session=b".parse().unwrap(),
+    );
+    let (status, _) = server.request("GET", "/api/auth/me", None, headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// An app's web addresses (`app.site`): administrators choose the names, and
+/// there RAST serves the files of one folder, without the rest of the
+/// package, a sign-in or anything of RAST's own.
+#[tokio::test]
+async fn an_app_has_web_addresses_of_its_own() {
+    let server = Server::start().await;
+    let admin = server.login("admin", Role::Admin).await;
+    let user = server.login("someone", Role::User).await;
+    install_app_with_a_site(&server).await;
+    let api = "/api/appsites/siteapp";
+
+    // Nothing chosen yet, and nothing answers.
+    let (status, body) = server.request("GET", api, None, admin.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["addresses"][0]["name"], "web");
+    assert_eq!(body["addresses"][0]["title"], "Websites");
+    assert_eq!(body["addresses"][0]["host"], Value::Null);
+    assert_eq!(body["setup"]["base"], Value::Null);
+    assert_eq!(body["rast"], "https://rast.test");
+    let (status, ..) = visit(&server, "GET", "browser.example.com", "/", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The desktop reads the same with the app's window: links go to an app
+    // that opens them once its pages can show.
+    let windows = |headers: HeaderMap| {
+        let server = &server;
+        async move {
+            let (status, body) = server.request("GET", "/api/appfiles", None, headers).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["apps"][0].clone()
+        }
+    };
+    let window = windows(user.clone()).await;
+    assert_eq!(window["opens"], json!(["web"]));
+    assert_eq!(window["site"]["addresses"][0]["host"], Value::Null);
+    assert_eq!(window["site"]["rast"], "https://rast.test");
+
+    // Administrators choose.
+    let names =
+        json!({"addresses": {"web": "Browser.Example.com", "local": "browser-local.example.com"}});
+    let (status, _) = server
+        .request("PUT", api, Some(names.clone()), user.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = server
+        .request("POST", "/api/appsites/siteapp/check", None, user.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut events = server.state.events.subscribe();
+    let (status, body) = server.request("PUT", api, Some(names), admin.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["addresses"][0]["host"], "browser.example.com");
+    assert_eq!(
+        body["addresses"][1]["url"],
+        "https://browser-local.example.com"
+    );
+    assert_eq!(server.audit("app.site").await.len(), 1);
+    let mut told = false;
+    while let Ok(event) = events.try_recv() {
+        told |= event.kind == "app.site" && event.data["app"] == "siteapp";
+    }
+    assert!(told, "app.site is published");
+    let window = windows(user.clone()).await;
+    assert_eq!(
+        window["site"]["addresses"][1]["host"],
+        "browser-local.example.com"
+    );
+
+    // The folder's files, and only those.
+    let https = [("x-forwarded-proto", "https")];
+    let (status, headers, text) =
+        visit(&server, "GET", "Browser.example.com:443", "/", &https).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (StatusCode::OK, "<!doctype html>hello")
+    );
+    assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(headers["origin-agent-cluster"], "?1");
+    assert_eq!(
+        headers[header::CONTENT_SECURITY_POLICY],
+        "frame-ancestors 'self' https://rast.test"
+    );
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let tag = headers[header::ETAG].to_str().unwrap().to_string();
+    let known = [("if-none-match", tag.as_str())];
+    let (status, _, text) = visit(&server, "GET", "browser.example.com", "/", &known).await;
+    assert_eq!((status, text.as_str()), (StatusCode::NOT_MODIFIED, ""));
+    let (status, _, text) = visit(
+        &server,
+        "GET",
+        "browser-local.example.com",
+        "/lib/a%20b.js",
+        &https,
+    )
+    .await;
+    assert_eq!((status, text.as_str()), (StatusCode::OK, "1"));
+    let (_, headers, text) = visit(
+        &server,
+        "HEAD",
+        "browser.example.com",
+        "/lib/core.wasm",
+        &https,
+    )
+    .await;
+    assert_eq!(headers[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(headers[header::CONTENT_LENGTH], "4");
+    assert_eq!(text, "");
+    for away in [
+        "/ui/app.js",
+        "/../ui/app.js",
+        "/%2e%2e/ui/app.js",
+        "/lib",
+        "/lib/",
+        "/out.js",
+        "/none",
+        "/api/bootstrap",
+    ] {
+        let (status, _, text) = visit(&server, "GET", "browser.example.com", away, &https).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{away}: {text}");
+    }
+    let (status, ..) = visit(&server, "POST", "browser.example.com", "/", &https).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, ..) = visit(&server, "GET", "other.example.com", "/", &https).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A proxy that makes certificates on demand asks first.
+    let ask = |name: &str| format!("/.well-known/rast-web-app-domain?domain={name}");
+    let (status, ..) = visit(&server, "GET", "x", &ask("browser.example.com"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = visit(&server, "GET", "x", &ask("other.example.com"), &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Names that lead elsewhere, or nowhere.
+    for (body, refused) in [
+        (json!({"web": "rast.test"}), StatusCode::CONFLICT),
+        (
+            json!({"web": "browser-local.example.com"}),
+            StatusCode::CONFLICT,
+        ),
+        (json!({"web": "not a name"}), StatusCode::BAD_REQUEST),
+        (json!({"other": "x.example.com"}), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, answer) = server
+            .request(
+                "PUT",
+                api,
+                Some(json!({ "addresses": body })),
+                admin.clone(),
+            )
+            .await;
+        assert_eq!(status, refused, "{body}: {answer}");
+    }
+
+    // Given up, it answers no more; the other stays.
+    let (status, body) = server
+        .request(
+            "PUT",
+            api,
+            Some(json!({"addresses": {"web": null}})),
+            admin.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["addresses"][0]["host"], Value::Null);
+    let (status, ..) = visit(&server, "GET", "browser.example.com", "/", &https).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, ..) = visit(&server, "GET", "browser-local.example.com", "/", &https).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Uninstalled, none does.
+    let (status, body) = server
+        .request(
+            "DELETE",
+            "/api/packages/siteapp?confirm=siteapp",
+            None,
+            admin,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, ..) = visit(&server, "GET", "browser-local.example.com", "/", &https).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

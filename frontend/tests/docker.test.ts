@@ -130,6 +130,18 @@ test("port links are offered only where the port is reachable", () => {
   assert.equal(portLinks(ports, { hostname: "nas.local" })[0]!.href, "http://nas.local:8080");
 });
 
+test("RAST's web browser opens published ports on the server's localhost, wherever RAST is open", () => {
+  const ports = [
+    { containerPort: 80, hostPort: 8080, hostIp: "0.0.0.0", protocol: "tcp" },
+    { containerPort: 5432, hostPort: 5432, hostIp: "127.0.0.1", protocol: "tcp" },
+    { containerPort: 53, hostPort: 5353, protocol: "udp" },
+    { containerPort: 81, hostPort: 81, hostIp: "192.168.1.20", protocol: "tcp" },
+  ];
+  const links = (hostname: string) => portLinks(ports, { hostname }, true).map(({ href }) => href);
+  assert.deepEqual(links("desktop.example.com"), ["http://localhost:8080", "http://localhost:5432", null, null]);
+  assert.deepEqual(links("192.168.1.20"), ["http://localhost:8080", "http://localhost:5432", null, "http://192.168.1.20:81"]);
+});
+
 test("usage sums samples found by id, short id or name", () => {
   const stat = (id: string, name: string, cpu: number, mem: number): ContainerStat => ({
     id,

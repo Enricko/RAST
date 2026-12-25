@@ -24,7 +24,7 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 
-use super::{Program, APP_ID, CODE, DB_STUDIO, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
+use super::{Program, APP_ID, CODE, DB_STUDIO, EDITOR, MYSQL, PACKAGE_ID, PHONE, PHPMYADMIN};
 use crate::{
     api,
     apphost::App,
@@ -70,6 +70,35 @@ async fn echo(request: Request) -> impl IntoResponse {
             (header::SET_COOKIE, "rast_session=forged; Path=/"),
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::CONTENT_TYPE, "application/json"),
+        ],
+        seen.to_string(),
+    )
+}
+
+/// An answer that asks for more than it may have: a script of RAST's origin,
+/// cookies, a policy of its own, and RAST's session for whoever reads it.
+async fn greedy(request: Request) -> impl IntoResponse {
+    let status = match request.uri().path().ends_with("/moved") {
+        true => StatusCode::FOUND,
+        false => StatusCode::OK,
+    };
+    let seen = json!({
+        "uri": request.uri().to_string(),
+        "cookie": request.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()),
+    });
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/javascript"),
+            (header::ETAG, "\"one\""),
+            (header::CACHE_CONTROL, "public, max-age=604800"),
+            (header::CONTENT_SECURITY_POLICY, "default-src *"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://rast.test"),
+            (header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true"),
+            (header::SET_COOKIE, "theme=mine; Path=/"),
+            (header::LINK, "</api/files>; rel=preload; as=fetch"),
+            (header::REFRESH, "0; url=/"),
+            (header::LOCATION, "/api/auth/me"),
         ],
         seen.to_string(),
     )
@@ -164,6 +193,8 @@ impl Rig {
             .route("/echo", any(echo))
             .route("/", any(echo))
             .route("/phpmyadmin/{*rest}", any(echo))
+            .route("/webview/{*rest}", any(greedy))
+            .route("/extension/{*rest}", any(greedy))
             .route("/ws", get(ws));
         tokio::spawn(async move {
             let _ = axum::serve(listener, stand_in).await;
@@ -548,6 +579,71 @@ async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
         reason_to_stop(&rig.state, &rig.state.code, &workspace(&version, true)).await,
         Some("the package was removed")
     );
+}
+
+/// A start replaces the container of an older version, and on a slow disk a
+/// new one is there for seconds before it runs. A look at that moment leaves
+/// it alone: what it was told is older than the start.
+#[tokio::test]
+async fn a_look_leaves_a_workspace_that_starts_alone() {
+    use super::{workspaces::look_after, Request};
+    use tokio::sync::{mpsc, Notify};
+    let rig = Rig::start().await;
+    let (_, boss_id) = rig.login("boss").await;
+    rig.install();
+    let workspaces = rig.state.code.clone();
+
+    // A stand-in for the worker: it lists the older version's container, and
+    // answers a start once the test says so.
+    let socket = CODE.control_socket(&rig.state.config.worker_socket);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let worker = UnixListener::bind(&socket).unwrap();
+    let (asked, mut heard) = mpsc::unbounded_channel();
+    let runs = Arc::new(Notify::new());
+    let ready = runs.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = worker.accept().await {
+            let (asked, ready) = (asked.clone(), ready.clone());
+            tokio::spawn(async move {
+                let (mut stream, mut line) = (BufReader::new(stream), String::new());
+                stream.read_line(&mut line).await.unwrap();
+                let request: Request = serde_json::from_str(&line).unwrap();
+                asked.send(request.clone()).unwrap();
+                let answer = match request {
+                    Request::List => json!({"ok": true, "workspaces": [
+                        {"owner": boss_id, "running": false, "version": "0.0.1"}
+                    ]}),
+                    Request::Start { .. } => {
+                        ready.notified().await;
+                        json!({"ok": true, "state": "running"})
+                    }
+                    _ => json!({"ok": true}),
+                };
+                let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
+            });
+        }
+    });
+
+    let (state, code) = (rig.state.clone(), workspaces.clone());
+    let started = tokio::spawn(async move {
+        code.start(&state, &signed_in(boss_id, "boss", Role::Admin))
+            .await
+    });
+    assert!(matches!(
+        heard.recv().await,
+        Some(Request::Start { owner, .. }) if owner == boss_id
+    ));
+    let mut limits_applied = true;
+    look_after(&rig.state, &workspaces, &mut limits_applied).await;
+    assert_eq!(heard.recv().await, Some(Request::List));
+    assert!(heard.try_recv().is_err(), "a start is under way: no stop");
+
+    // Once it is answered, a new list is to be believed.
+    runs.notify_one();
+    started.await.unwrap().unwrap();
+    look_after(&rig.state, &workspaces, &mut limits_applied).await;
+    assert_eq!(heard.recv().await, Some(Request::List));
+    assert_eq!(heard.recv().await, Some(Request::Stop { owner: boss_id }));
 }
 
 #[tokio::test]
@@ -1187,6 +1283,270 @@ async fn db_studio_finishes_its_work_before_it_stops() {
         .await
         .unwrap();
     assert_eq!(reason_to_stop(&rig.state, studio, &on).await, why);
+}
+
+#[tokio::test]
+async fn rast_code_talks_to_the_account_s_own_program_only() {
+    let rig = Rig::start().await;
+    let (boss, token, boss_id) = rig.login_with_csrf("boss").await;
+    let (alice, alice_id) = rig.login("alice").await;
+    let ws = "/api/rast-code/server/ws";
+    let start = "/api/rast-code/start";
+    let own = "https://rast.test";
+    let from_rast = [("x-csrf-token", token.as_str()), ("origin", own)];
+
+    // Not installed: said at once, and nothing is started.
+    let (status, _, body) = rig.send("POST", start, Some(&boss), &from_rast, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    let _license = crate::apphost::pro::tests::fixture(&rig.state, true);
+    // Installed: only a start with RAST's token goes on to the worker, which
+    // is not there in this test.
+    let (status, _, _) = rig.send("POST", start, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = rig.send("POST", start, Some(&boss), &from_rast, "").await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Not running: the page hears so instead of a WebSocket.
+    assert!(rig.websocket(ws, &boss, own).await.is_err());
+    rig.stand_in(&EDITOR, boss_id);
+    rig.stand_in(&EDITOR, alice_id);
+
+    // The terminals behind it open for RAST's own page only.
+    assert!(rig
+        .websocket(ws, &boss, "http://evil.example")
+        .await
+        .is_err());
+    let mut socket = rig.websocket(ws, &boss, own).await.unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(Msg::Text(_)))));
+    socket.send(Msg::Text("hi".into())).await.unwrap();
+    let Some(Ok(Msg::Text(text))) = socket.next().await else {
+        panic!("no answer")
+    };
+    assert_eq!(text.as_str(), "echo hi");
+    // It counts as use of this program, not of VS Code.
+    assert_eq!(rig.state.editor.open_sockets(boss_id), 1);
+    assert_eq!(rig.state.code.open_sockets(boss_id), 0);
+
+    // The prefix is RAST's, and a page elsewhere reads nothing.
+    let echo = "/api/rast-code/server/echo?a=1";
+    let (status, _, body) = rig.send("GET", echo, Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/echo?a=1");
+    let elsewhere = [("sec-fetch-site", "cross-site")];
+    let (status, _, _) = rig.send("GET", echo, Some(&boss), &elsewhere, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Others need a grant, and never reach someone else's.
+    let (status, _, body) = rig.send("GET", echo, Some(&alice), &[], "").await;
+    // 403, or 400 here: see `others_need_a_grant_…`.
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+        "{status} {body}"
+    );
+    assert!(rig.websocket(ws, &alice, own).await.is_err());
+    let (status, _, _) = rig.send("GET", echo, None, &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn rast_code_opens_with_a_rast_pro_license() {
+    let rig = Rig::start().await;
+    let (boss, token, boss_id) = rig.login_with_csrf("boss").await;
+    let (alice, _) = rig.login("alice").await;
+    let from_rast = [
+        ("x-csrf-token", token.as_str()),
+        ("origin", "https://rast.test"),
+    ];
+    let access = "/api/rast-code/access";
+    let ask = async |method: &str, path: &str| {
+        let (status, _, body) = rig.send(method, path, Some(&boss), &from_rast, "").await;
+        (status, body)
+    };
+    let both = [("GET", access), ("POST", "/api/rast-code/start")];
+    let locked = "RAST Code requires an active RAST Pro license.";
+    let unknown = "RAST Pro could not verify RAST Code access.";
+
+    assert_eq!(ask("GET", access).await.0, StatusCode::CONFLICT);
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    let refused = async |code: StatusCode, why: &str| {
+        for (method, path) in both {
+            let (status, body) = ask(method, path).await;
+            assert_eq!(status, code, "{path}: {body}");
+            assert!(body.contains(why), "{path}: {body}");
+        }
+    };
+    // Without RAST Pro there is no license; one that is starting cannot tell.
+    refused(StatusCode::FORBIDDEN, locked).await;
+    crate::apphost::pro::tests::silent(&rig.state);
+    refused(StatusCode::SERVICE_UNAVAILABLE, unknown).await;
+    let license = crate::apphost::pro::tests::fixture(&rig.state, false);
+    refused(StatusCode::FORBIDDEN, locked).await;
+    // An account without the app hears about its account, not about licenses.
+    let (status, _, body) = rig.send("GET", access, Some(&alice), &[], "").await;
+    // 403, or 400 here: see `others_need_a_grant_…`.
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+        "{status} {body}"
+    );
+    assert!(!body.contains(locked), "{body}");
+
+    license.send(true).unwrap();
+    assert_eq!(ask("GET", access).await, (StatusCode::OK, "{}".into()));
+    let (status, body) = ask("POST", "/api/rast-code/start").await;
+    assert!(
+        status != StatusCode::FORBIDDEN && !body.contains(unknown),
+        "on to the worker, which is not there in this test: {status} {body}"
+    );
+
+    // The license ends: what runs answers on, and a new start is refused.
+    rig.stand_in(&EDITOR, boss_id);
+    license.send(false).unwrap();
+    let (status, _) = ask("GET", "/api/rast-code/server/echo").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ask("POST", "/api/rast-code/start").await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// Headers an answer of the account's program may never bring along.
+fn nothing_greedy(headers: &HeaderMap) {
+    for name in [
+        header::SET_COOKIE,
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::LINK,
+        header::REFRESH,
+        header::LOCATION,
+    ] {
+        assert!(headers.get(&name).is_none(), "{name}");
+    }
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn what_rast_code_s_program_answers_is_data() {
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    rig.stand_in(&EDITOR, boss_id);
+    let of = |path: &str| format!("/api/rast-code/server/extension/{path}");
+
+    // Whatever runs in the account's sandbox may answer in the program's
+    // place: at RAST's own address it is neither a page nor a script.
+    let (status, headers, body) = rig.send("GET", &of("own/a.js"), Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    nothing_greedy(&headers);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.starts_with("sandbox; default-src 'none';"));
+    // What helps the browser keep it stays.
+    assert_eq!(headers[header::ETAG], "\"one\"");
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=604800");
+
+    // It sends the window nowhere else.
+    let (status, headers, _) = rig.send("GET", &of("moved"), Some(&boss), &[], "").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(headers.get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn pages_of_extensions_open_with_their_key_alone() {
+    use super::webviews::address;
+    let rig = Rig::start().await;
+    let (boss, boss_id) = rig.login("boss").await;
+    let (_, alice_id) = rig.login("alice").await;
+    let user = |id: i64| {
+        let state = rig.state.clone();
+        async move {
+            let session = sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = ?")
+                .bind(id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            let user = super::workspaces::account(&state, id).await.unwrap();
+            AuthUser {
+                session_id: session,
+                ..user.unwrap()
+            }
+        }
+    };
+    let pages = address(&rig.state, &user(boss_id).await);
+    let page = format!("{pages}abc/-/home/boss/a%20b.css?3");
+
+    // Not installed, then not running: nothing to show.
+    let (status, _, _) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    rig.install_package(EDITOR.app_id, EDITOR.package_id);
+    let (status, headers, _) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    nothing_greedy(&headers);
+    rig.stand_in(&EDITOR, boss_id);
+    rig.stand_in(&EDITOR, alice_id);
+
+    // Without a session: the frame has none. Only the part of the program
+    // for such pages is reached, and it sees no cookies.
+    let (status, headers, body) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen["uri"], "/webview/abc/-/home/boss/a%20b.css");
+    let (_, _, body) = rig.send("GET", &page, Some(&boss), &[], "").await;
+    let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(seen["cookie"].is_null(), "{seen}");
+
+    // Closed off from RAST, whatever the answer asks for.
+    nothing_greedy(&headers);
+    let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(policy.starts_with("sandbox allow-scripts "), "{policy}");
+    assert!(!policy.contains("allow-same-origin"));
+    assert!(!policy.contains("allow-top-navigation"));
+    assert!(policy.contains("frame-ancestors 'self'"));
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    let (status, headers, _) = rig
+        .send("GET", &format!("{pages}abc/moved"), None, &[], "")
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(headers.get(header::LOCATION).is_none());
+
+    // It reads only, and a made-up key opens nothing.
+    let (status, _, _) = rig.send("POST", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let theirs = page.replacen(&format!("/{boss_id}-"), &format!("/{alice_id}-"), 1);
+    assert_ne!(theirs, page);
+    for wrong in [
+        theirs.as_str(),
+        "/api/rast-code/webview/x/abc/",
+        "/api/rast-code/webview/1-/abc/",
+        &format!("/api/rast-code/webview/{boss_id}-{}/abc/", "0".repeat(64)),
+    ] {
+        let (status, headers, _) = rig.send("GET", wrong, Some(&boss), &[], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{wrong}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{wrong}");
+    }
+    // Neither does the key of an account without the app.
+    let theirs = format!("{}abc/", address(&rig.state, &user(alice_id).await));
+    let (status, _, _) = rig.send("GET", &theirs, None, &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // It ends with the session it was made for.
+    sqlx::query("UPDATE sessions SET revoked_at = 1 WHERE user_id = ?")
+        .bind(boss_id)
+        .execute(&rig.state.db)
+        .await
+        .unwrap();
+    let (status, _, _) = rig.send("GET", &page, None, &[], "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

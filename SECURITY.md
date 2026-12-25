@@ -248,3 +248,12 @@ and upgrade RAST once a build with the patched SQLite is published.
 - [ ] Verify release checksums **and** build-provenance attestations
       (`sha256sum --check --strict SHA256SUMS`, `gh attestation verify …`)
       before installing, especially on internet-facing servers.
+
+## Acknowledgements
+
+Thank you to the people who reported security issues in RAST privately:
+
+* **Ugur Celik** ([@ucsurf](https://github.com/ucsurf)): share links
+  (`/api/links`) were not covered by the File Station app policy, so an
+  account denied File Station could still share its files. Fixed in the
+  release after 0.15.1.

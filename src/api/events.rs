@@ -90,6 +90,11 @@ pub async fn stream(
         (None, Some(page)) => state.desk.connect(user.id, &page),
         _ => None,
     };
+    if window.is_none() {
+        // The desktop shows the files in its folder for as long as it is open,
+        // and does not ask for them again when RAST was started anew.
+        state.storage.look_at_desktop(&state.db, &user).await;
+    }
     let token = auth::cookie_value(&headers, session::SESSION_COOKIE).unwrap_or_default();
     let role = user.role.as_str().to_string();
     // Read the cursor *before* subscribing: an event published in between is

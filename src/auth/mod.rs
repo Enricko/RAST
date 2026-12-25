@@ -190,18 +190,45 @@ impl<S: Send + Sync> FromRequestParts<S> for AdminUser {
     }
 }
 
-/// Parse one cookie value from the `Cookie` header.
-pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let header = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in header.split(';') {
-        let pair = pair.trim();
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.trim() == name {
-                return Some(v.trim().to_string());
+/// A request's cookies, as names and values. A page at a neighbouring
+/// address can have set some of them: one that is no plain text leaves the
+/// others as they are.
+fn cookies(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for header in headers.get_all(header::COOKIE) {
+        for pair in String::from_utf8_lossy(header.as_bytes()).split(';') {
+            if let Some((name, value)) = pair.split_once('=') {
+                all.push((name.trim().to_string(), value.trim().to_string()));
             }
         }
     }
-    None
+    all
+}
+
+/// Parse one cookie value from the `Cookie` header.
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    cookie_values(headers, name).into_iter().next()
+}
+
+/// Every value sent for one cookie: a browser sends those of all addresses
+/// that may set it.
+pub fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+    let mut all = cookies(headers);
+    all.retain(|(known, _)| known == name);
+    all.into_iter().map(|(_, value)| value).collect()
+}
+
+/// Leave one value of a cookie in the request, and every other cookie.
+pub fn keep_cookie(headers: &mut HeaderMap, name: &str, value: &str) {
+    let mut kept = vec![format!("{name}={value}")];
+    for (other, value) in cookies(headers) {
+        if other != name {
+            kept.push(format!("{other}={value}"));
+        }
+    }
+    if let Ok(header) = HeaderValue::from_str(&kept.join("; ")) {
+        headers.insert(header::COOKIE, header);
+    }
 }
 
 /// Build a `Set-Cookie` value for the session token.
@@ -353,6 +380,26 @@ mod tests {
             Some("token123")
         );
         assert!(cookie_value(&headers, "missing").is_none());
+        // One of a neighbour's that is no plain text.
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_bytes("x=é; rast_session=token123".as_bytes()).unwrap(),
+        );
+        assert_eq!(
+            cookie_value(&headers, "rast_session").as_deref(),
+            Some("token123")
+        );
+        // Several of one name: all are read, and one is kept.
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("rast_session=theirs; a=1; rast_session=own"),
+        );
+        assert_eq!(
+            cookie_values(&headers, "rast_session"),
+            ["theirs".to_string(), "own".to_string()]
+        );
+        keep_cookie(&mut headers, "rast_session", "own");
+        assert_eq!(headers[header::COOKIE], "rast_session=own; a=1");
         let c = session_cookie("tok", 24, true);
         assert!(c.contains("HttpOnly"));
         assert!(c.contains("Secure"));

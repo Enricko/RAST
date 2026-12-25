@@ -11,6 +11,52 @@ this file by `scripts/changelog-section.sh`.
 
 ### Added
 
+- **The server side of RAST Code, an app of RAST Pro.** RAST runs the server
+  program of the `rast-code` package, a code editor made like VS Code, for
+  each account in a sandbox of its own: terminals, search in files, Git and
+  language servers (`/api/rast-code/*`,
+  [docs/RAST-CODE.md](docs/RAST-CODE.md)). It opens with a RAST Pro license
+  that includes it. It is granted like VS Code and Terminal, so accounts other
+  than administrators need a rule that allows it.
+- **Pages of extensions in RAST Code.** What a VS Code extension shows as a page
+  is served from an address of its own that opens with a key, closed off from
+  the session and from everything of RAST's
+  (`/api/rast-code/webview/{key}/…`). Whatever else the account's program
+  answers is data for the window: the browser runs none of it.
+- **Apps with keys of their own.** An app marks its window's content with
+  `data-keys="own"`: a key pressed there goes to the app first, and the desktop
+  takes what the app leaves ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#keys)).
+- **Web addresses of an app's own.** An app package can name one of its
+  folders and up to four addresses for it (`app.site`,
+  [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md)). An administrator chooses the
+  domain names in the app's window, and there RAST serves that folder's files
+  and nothing else: no sign-in, no cookies, no API. A page there is apart from
+  RAST's own, so an app can show what it does not trust. Only RAST's own page
+  may show such an address in a frame. RAST Browser is the first to use it,
+  for websites and for this server's localhost.
+- **Links open in RAST Browser.** With RAST Browser installed and its addresses
+  chosen, a link to a website opens there, in a new tab of the window that is
+  open: from RAST's own apps, from app packages, VS Code, mail messages, and
+  WordCraft and PdfCraft. Without it, or where RAST is open at another address,
+  links open in a new tab of your own browser as before. So they do with
+  Ctrl, ⌘ or Shift held, and so do pages where you sign in or manage an
+  account (Google, GitHub, a provider's keys): you are signed in there. An
+  app package takes this part by naming `web` or
+  `localhost` in `window.opens`
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#links)).
+- **Docker's ports open wherever you are.** For administrators with RAST
+  Browser, the published ports in Docker lead to this server's localhost, also
+  when RAST is open through a tunnel or a domain.
+- **Addresses in terminals are links.** A web address printed in Terminal or in
+  a container's terminal opens with a click. Pointing at a link says where it
+  leads.
+- **A neighbour's cookie signs nobody out.** A page at another name under
+  RAST's domain (a web app, RAST Browser) can set a session cookie for the
+  whole domain, which browsers may send before RAST's own: of several, the one
+  that signs in counts now.
+- **RAST says that an answer is its own** (`x-rast: 1`), and tells app
+  packages which ports it listens on (`ownPorts` in `/v1/info`), so that an
+  app that opens this server's localhost keeps RAST out of it.
 - **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
   templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
   `GET /v1/engine/catalog/{id}`, and
@@ -27,8 +73,64 @@ this file by `scripts/changelog-section.sh`.
   single-host field prefill (`host`) and format-specific server secret
   generation (`hex64`, `base64-32`, `alphanumeric64`).
 
+- **Share links in Control Panel.** A new page for administrators lists every
+  public link on the server with its owner, how long it works and whether it
+  does right now, to copy or stop it. Its **Rules** say who may share
+  (everyone, administrators, nobody), whether a shared folder's files may only
+  be shared by people who can change them, whether new links need a password
+  and how long they last at most.
+- **Share links where the files are.** The share dialog shows the links an
+  item already has: copy them, change how long they work or their password,
+  or stop them. Items you share carry a small link mark, and the lists follow
+  every change by themselves.
+- **Replace or keep both.** When a copied, moved or restored item meets one of
+  the same name, File Station offers both. **Replace** puts what was there in
+  the recycle bin and brings it back if the copy fails, and makes two folders
+  of the same name one. Pasting into the same folder makes a copy
+  (`onConflict` in the API).
+- **Upload whole folders**, dropped on the window or with **Upload folder…**,
+  several small files at a time. An answer to "this name is taken" can count
+  for all of them, and there is **Keep both**.
+- **Compress to zip** in the right-click menu makes the archive in the folder,
+  as a job, within your quota (`POST /api/files/compress`).
+- **Videos and music play in File Station's preview**, and the arrow keys go
+  to the file before and after the one shown.
+- **"Needs attention" on Control Panel's start page**: alerts that are on,
+  disks and accounts almost full, certificates about to expire, parts of RAST
+  with a problem and a new version, each a click from where it is dealt with.
+  It shows only when there is something.
+- **Shared folders in Control Panel** also name the groups that can open each
+  one, and **Open** shows it in File Station.
+
 ### Fixed
 
+- **Changes from outside show in every folder again, and RAST starts without
+  reading through the disk.** RAST watched every folder of every home and
+  shared folder: at each start it read through all of them, which takes minutes
+  on a hard disk with development caches, and one folder it may not read ended
+  the watch for all folders after it. On Linux it now watches the folders
+  people look at (File Station, the desktop, Notepad, search results), from the
+  moment they are shown.
+- **No false "Docker is not answering".** RAST asked Docker for each container's
+  size, which nothing reads. Docker refuses the whole list with sizes while one
+  container is being removed, so apps that start and remove containers could
+  raise the alert and leave the Docker app without its list for a moment.
+- **A "?" typed into an editor that uses the browser's `EditContext`** (Monaco)
+  stays in the text; it opened the desktop's list of shortcuts.
+- **A menu closed right after it opened** leaves the keyboard where it was.
+- **VS Code and the other programs that run for one account are left alone
+  while they start.** Every minute RAST stops those nobody uses. On a slow disk
+  a new container is there for seconds before it runs; a look at that moment
+  took it for one that had ended and removed it, so the program started a
+  second time under the person's hands. Right after a package was updated the
+  same could happen to the container of the new version.
+- **Copying from Claude Code in a terminal works.** Its full-screen view takes
+  the mouse and copies a selection by itself when the button is let go, as
+  tmux and vim do, with a terminal's copy sequence (OSC 52). VS Code in a
+  browser only remembered such a copy itself, and RAST's Terminal left it
+  out, so the computer's clipboard stayed as it was. Both put it on the
+  clipboard now, when it comes soon after a key or a click; a program that
+  asks for what is on the clipboard gets no answer.
 - **The storage widget no longer keeps the disk busy.** "My Storage" on the
   desktop asks every minute, in every browser, and RAST read through the
   whole home folder each time to sort its files by type. With development
@@ -37,6 +139,20 @@ this file by `scripts/changelog-section.sh`.
   and made again when files changed, at most a small part of the time, and
   one at a time. The same goes for "Files on disk" in Control Panel →
   Storage, which also held up other requests while it counted.
+- **After a restart, apps start and the storage counts finish.** On a hard
+  disk the first count of a large home folder takes minutes. A browser gave
+  up on it sooner, its result was lost while it went on reading, and every
+  new request began another: some twenty at a time kept the disk busy, and
+  RAST DB Studio stayed at "Connecting…". A count now goes on by itself, is
+  kept, and is shared by everyone who asks. RAST DB Studio, VS Code, MySQL,
+  the Android emulator and Terminal no longer wait for it, except for an
+  account with a quota.
+- **Catalog: one website that is down no longer holds up every update.**
+  `rast catalog discover` stopped when a single website refused it (Adoptium,
+  for Java, answers GitHub with "403" now and then), and App Center got
+  nothing new until it answered again. That package now stays as it is and
+  the others go ahead; the run shows a warning. The renewal of the catalog
+  before it expires goes ahead too.
 - **RAST DB Studio finishes its work before it stops.** RAST stopped an
   account's RAST DB Studio two minutes after its window was closed, and at
   once when the package was updated, also in the middle of a backup or a
@@ -47,6 +163,66 @@ this file by `scripts/changelog-section.sh`.
   to write Docker's output. The worker now sends the output to RAST, which
   adds it to the log as it comes. Every app of the App Catalog is built from
   a Dockerfile.
+- **File Station no longer loses a file when two have the same name.**
+  Restoring two deleted versions of a file from the recycle bin, or copying
+  files of the same name from different folders (search results) in one go,
+  kept only one of them and said both were done. RAST now refuses and names
+  the file, and a restore never replaces a file that is there.
+- **Uploads go to the folder they were dropped in.** Files added while others
+  were still uploading went to the first ones' folder. A failed upload stays
+  in the list with its reason until you dismiss it (it disappeared after four
+  seconds), **Cancel** works for waiting files and while File Station asks
+  about a name, and a read-only folder or a size limit is named as such.
+- **Unzip unpacks archives made by Python and similar tools.** Files stored
+  with permissions but without a file type were left out, and the job said it
+  finished with an empty folder. When links or special files are left out,
+  File Station now says how many.
+- **Long lists in File Station.** Delete, copy, move and restore take
+  everything on a page of up to 500 items (more than 100 failed), folders come
+  first and "file 2" before "file 10" across all pages, the folder tree shows
+  every folder of a large one, and when the last page empties the page before
+  it opens instead of "This folder is empty".
+- **File Station says what went wrong.** A zip that can't be made and the
+  public page of a share link give the reason instead of "error 400", a long
+  copy or unzip is no longer called failed after 15 minutes while it runs, and
+  the progress of one job no longer hides another's.
+- **A mistyped current password no longer signs you out.** Changing the
+  password, making new recovery codes and turning off two-step sign-in in
+  Control Panel → Profile answered a wrong password as an ended session. The
+  API answers 403 for it now, not 401.
+- **Control Panel pages no longer mix.** Opening another page before one had
+  loaded could show both, or the wrong one. Lists that other people change
+  refresh in place without flickering, and a page whose refresh fails keeps
+  what it shows (Storage) or offers **Retry** (Alerts).
+- **Editing accounts, groups and shared folders in Control Panel.** An account
+  that can't be saved says why, a quota you don't touch is not rounded to
+  another size, a double-click opens one editor, saving no longer warns of a
+  change "in another session" that was your own, a shared folder shows the
+  right members on servers with more than 100 accounts, and a group folder
+  with a space in its name can be edited.
+- **Control Panel → Update** no longer says RAST is up to date when it has not
+  checked, or could not.
+- **A move between two disks keeps the copy it finished.** With homes and
+  shared folders on different disks, a move copies and then deletes. When the
+  delete failed halfway, RAST removed the finished copy as well, and what had
+  been deleted was gone. The copy stays now and File Station says what could
+  not be deleted; the recycle bin lists such an item too.
+- **One notice for a finished copy**, move, zip or unzip, where three said the
+  same.
+- **Control Panel → Storage** shows a disk once when RAST's files and its own
+  data are both on it, and notices line up with the page.
+
+### Security
+
+- **Share links follow File Station's access rules.** Making, listing and
+  deleting share links (`/api/links`) now needs File Station, as the files
+  themselves do: an account whose group policy denies File Station can no
+  longer use them. A link also stops working (it answers 404) while its
+  owner may not use File Station, and works again if access comes back.
+  Reported privately by Ugur Celik ([@ucsurf](https://github.com/ucsurf)).
+- **Every route of the API now has to say which app decides about it**: a test
+  fails when one is added without. A new password on a share link ends what
+  the one before had opened.
 
 ### Planned
 

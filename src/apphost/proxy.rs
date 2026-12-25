@@ -21,7 +21,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
 
-use super::App;
+use super::{site, App};
 use crate::{
     access,
     auth::{AuthUser, ClientIp},
@@ -132,7 +132,7 @@ fn is_the_apps_user(app: &App, stream: &UnixStream) -> bool {
     }
 }
 
-pub(super) async fn connect(app: &App) -> AppResult<UnixStream> {
+pub(crate) async fn connect(app: &App) -> AppResult<UnixStream> {
     // A server that is starting gets a few seconds to open its socket.
     let mut last = None;
     for _ in 0..100 {
@@ -368,7 +368,7 @@ fn web_page_path(key: &str, entry: &str) -> String {
 }
 
 /// The media type RAST serves an app's file as.
-fn media_type(file: &std::path::Path) -> &'static str {
+pub(super) fn media_type(file: &std::path::Path) -> &'static str {
     let ext = file
         .extension()
         .and_then(|e| e.to_str())
@@ -447,7 +447,9 @@ pub async fn windows(State(state): State<AppState>, user: AuthUser) -> AppResult
     let mut out = Vec::new();
     for app in state.apps.list() {
         if may_open(&state, &user, &app).await? {
-            out.push(window_view(&state, &app, user.is_admin()));
+            let mut window = window_view(&state, &app, user.is_admin());
+            window["site"] = site::addresses(&state, &app).await;
+            out.push(window);
         }
     }
     Ok(Json(json!({ "apps": out })))

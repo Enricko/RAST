@@ -112,6 +112,16 @@ export function bytesToGib(bytes: number): number {
   return Math.round((bytes / GIB) * 100) / 100;
 }
 
+/**
+ * A size for a GiB box: rounded, but a small one never to 0, which means "no
+ * limit" there.
+ */
+export function gibText(bytes: number): string {
+  const rounded = bytesToGib(bytes);
+  if (rounded > 0 || !Number.isFinite(bytes) || bytes <= 0) return String(rounded);
+  return (bytes / GIB).toFixed(10).replace(/0+$/, "");
+}
+
 export function parseGib(value: string): number {
   const normalized = value.trim().replace(",", ".");
   if (normalized === "") return 0;

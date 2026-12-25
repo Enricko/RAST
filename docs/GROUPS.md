@@ -78,7 +78,7 @@ across renames.
 | `agent` | RAST AI | **denied** (admin-only; the app starts uninstalled) | chat in the account's own conversations with the providers its AI limits allow. Setting up providers, agents, skills and limits, and reading others' chats, remain admin-only |
 | `mail` | Mail | allowed | — |
 | `studio` | Web Apps | **administrators only**, whatever a rule says: its projects run as RAST's own service account | — (no rule opens it) |
-| an installed App Center app's id | its name | open when it is only a window (it can do no more than the account already may); **denied** when it runs a program on the server, as VS Code, MySQL and phpMyAdmin do. Phone is for administrators only | open the app |
+| an installed App Center app's id | its name | open when it is only a window (it can do no more than the account already may); **denied** when it runs a program on the server, as VS Code, RAST Code, MySQL and phpMyAdmin do. Phone is for administrators only | open the app |
 
 The ids above the last row are fixed; App Center's come and go with the apps.
 `GET /api/access/apps` (administrators) lists them all with what a rule does,
@@ -217,7 +217,7 @@ for the group editor. Rename keeps rules (stable ids); delete cascades rules.
   revoked). Share create/update/delete rewrite group/user rules atomically and
   `bump_generation()`.
 * API middleware (`src/access/middleware.rs`): after authentication, non-admin
-  requests are mapped to an app prefix (`/api/files`→files, `/api/monitor`→monitor,
+  requests are mapped to an app prefix (`/api/files|/api/links`→files, `/api/monitor`→monitor,
   `/api/logs`→logs, `/api/users|/api/shares|/api/settings`→controlpanel,
   `/api/apps|/api/docker`→applications, `/api/backups`→backup,
   `/api/terminal`→terminal, `/api/ai`→agent) and denied with

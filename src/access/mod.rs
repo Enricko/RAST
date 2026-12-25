@@ -298,9 +298,13 @@ pub(crate) fn app_default_allowed(app_id: &str) -> bool {
         "files" | "monitor" | "logs" | "controlpanel" | "mail"
     ) || (package_app(app_id).is_some_and(|app| app.window_only)
         // VS Code's window opens code-server, which runs the account's code
-        // (its terminal, tasks, extensions), and MySQL and phpMyAdmin run a
-        // database server of the account's own: granted like Terminal.
+        // (its terminal, tasks, extensions), RAST Code has terminals too, and
+        // MySQL and phpMyAdmin run a database server of the account's own:
+        // granted like Terminal. RAST Circuit Studio also starts a
+        // per-account simulator through Core.
+        && app_id != crate::circuit::APP_ID
         && app_id != crate::codeserver::APP_ID
+        && app_id != crate::codeserver::EDITOR.app_id
         && app_id != crate::codeserver::MYSQL.app_id
         && app_id != crate::codeserver::PHPMYADMIN.app_id)
 }
@@ -1225,7 +1229,7 @@ pub async fn affected_users_for_group(pool: &SqlitePool, group_id: i64) -> AppRe
 pub fn event_app(kind: &str, data: &serde_json::Value) -> Option<&'static str> {
     match kind {
         "monitor" => Some("monitor"),
-        "file.changed" | "file.quota" | "files.resync" => Some("files"),
+        "file.changed" | "file.quota" | "files.resync" | "links.changed" => Some("files"),
         "app.changed" | "app.deploy" | "app.logs" | "docker.changed" | "docker.inventory" => {
             Some("applications")
         }
@@ -1503,6 +1507,8 @@ mod tests {
             app("zz-server-app", "Zeta", false),
             app("zz-window-app", "Alpha", true),
             app("vscode", "VS Code", true),
+            app("circuit-studio", "RAST Circuit Studio", true),
+            app("rast-code", "RAST Code", true),
             // RAST AI keeps its built-in rules.
             app("agent", "RAST AI", false),
             // Notepad is built in and goes with File Station's rules.
@@ -1514,7 +1520,14 @@ mod tests {
         assert_eq!(&ids[..APP_IDS.len()], APP_IDS);
         assert_eq!(
             &ids[APP_IDS.len()..],
-            [SERVER_FILES, "zz-window-app", "vscode", "zz-server-app"]
+            [
+                SERVER_FILES,
+                "zz-window-app",
+                "circuit-studio",
+                "rast-code",
+                "vscode",
+                "zz-server-app"
+            ]
         );
         assert_eq!(app_label("zz-window-app"), "Alpha");
         assert_eq!(app_description("zz-server-app"), "Zeta does things");
@@ -1524,9 +1537,11 @@ mod tests {
         // A server program needs a grant, and a grant is a full one.
         assert!(!app_default_allowed("zz-server-app"));
         assert!(!app_grant_read_only("zz-server-app"));
-        // VS Code's window runs the account's code: granted like Terminal.
-        assert!(!app_default_allowed("vscode"));
-        assert!(!app_grant_read_only("vscode"));
+        // These windows run the account's code: granted like Terminal.
+        for app in ["vscode", "rast-code", "circuit-studio"] {
+            assert!(!app_default_allowed(app));
+            assert!(!app_grant_read_only(app));
+        }
         // The rule editors get them all, with what a rule does.
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::connect(&dir.path().join("apps.db"), 1)

@@ -2,6 +2,7 @@
 // desktop. It shows the shared file, or the shared folder's contents, with
 // download buttons, and asks for the password first when the link has one.
 
+import { apiErrorMessage, responseError } from "../../core/api";
 import { h } from "../../core/dom";
 import { formatBytes, formatDateTime } from "../../core/format";
 import { fileIcon, iconSvg } from "../../core/icons";
@@ -28,11 +29,6 @@ function saveGrant(token: string, grant: string | null): void {
   } catch {
     /* storage disabled: the grant lives in memory only */
   }
-}
-
-async function errorMessage(response: Response): Promise<string> {
-  const body = (await response.json().catch(() => null)) as { message?: string } | null;
-  return body?.message ?? `Something went wrong (error ${response.status}).`;
 }
 
 function downloadButton(href: string, label: string, primary = false): HTMLAnchorElement {
@@ -98,7 +94,7 @@ export function mountSharePage(root: HTMLElement, token: string): void {
             return;
           }
           button.disabled = false;
-          error.textContent = response.status === 403 ? "That password isn't right." : await errorMessage(response);
+          error.textContent = response.status === 403 ? "That password isn't right." : apiErrorMessage(await responseError(response));
           error.hidden = false;
           input.select();
         })
@@ -179,7 +175,7 @@ export function mountSharePage(root: HTMLElement, token: string): void {
         return;
       }
       if (!response.ok) {
-        show(...heading("Link not available", await errorMessage(response)));
+        show(...heading("Link not available", apiErrorMessage(await responseError(response))));
         return;
       }
       const info = (await response.json()) as PublicLinkInfo;

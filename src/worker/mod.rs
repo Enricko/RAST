@@ -46,6 +46,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod circuit;
 mod code;
 mod events;
 pub(crate) mod sandbox;
@@ -200,6 +201,7 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
         &crate::codeserver::MYSQL,
         &crate::codeserver::PHPMYADMIN,
         &crate::codeserver::DB_STUDIO,
+        &crate::codeserver::EDITOR,
     ] {
         match code::start(program, &cfg, &options) {
             Ok(served) => workspaces.push(tokio::spawn(served.serve(stopped(rx.clone())))),
@@ -207,6 +209,11 @@ pub async fn run(cfg: Config) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 tracing::warn!(error = %error, program = program.name, "workspaces are unavailable");
             }
         }
+    }
+    // RAST Circuit Studio: disposable, offline simulators (no home mounts).
+    match circuit::start(&cfg, &options) {
+        Ok(labs) => workspaces.push(tokio::spawn(labs.serve(stopped(rx.clone())))),
+        Err(error) => tracing::warn!(error = %error, "RAST Circuit Studio is unavailable"),
     }
     // Web Apps: a container per deployed app.
     match webapps::start(&cfg, &options) {
@@ -836,7 +843,9 @@ async fn project_or_all_containers(
     options: &WorkerOptions,
     project: Option<&str>,
 ) -> Result<Vec<Value>, WorkerError> {
-    let mut args = os_args(&["ps", "-a", "--no-trunc"]);
+    // Sizes are off: nobody reads them, Docker measures each container for them,
+    // and it refuses the whole list while one is being removed.
+    let mut args = os_args(&["ps", "-a", "--no-trunc", "--size=false"]);
     if let Some(project) = project {
         args.push(OsString::from("--filter"));
         args.push(OsString::from(format!(

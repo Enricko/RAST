@@ -40,13 +40,15 @@
 //! (Control Panel → Groups or Users, like Terminal): VS Code runs their code.
 //!
 //! An Android phone ([`PHONE`], the `android-emulator` package), a MySQL
-//! server ([`MYSQL`], the `mysql` package) and phpMyAdmin ([`PHPMYADMIN`],
-//! the `phpmyadmin` package) run the same way; [`program`] says what
-//! differs.
+//! server ([`MYSQL`], the `mysql` package), phpMyAdmin ([`PHPMYADMIN`], the
+//! `phpmyadmin` package), RAST DB Studio ([`DB_STUDIO`], the `rast-db`
+//! package) and the server side of RAST Code ([`EDITOR`], the `rast-code`
+//! package) run the same way; [`program`] says what differs.
 
 pub mod limits;
 pub mod program;
 pub mod proxy;
+pub mod webviews;
 pub mod workspaces;
 
 use std::{
@@ -62,7 +64,7 @@ use tokio::{
 };
 
 pub use limits::Limits;
-pub use program::{Program, CODE, DB_STUDIO, MYSQL, PHONE, PHPMYADMIN};
+pub use program::{Program, CODE, DB_STUDIO, EDITOR, MYSQL, PHONE, PHPMYADMIN};
 pub use workspaces::Workspaces;
 
 /// The App Center package that brings code-server.

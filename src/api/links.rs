@@ -1,6 +1,7 @@
 //! Share links API.
 //!
-//! Signed-in routes (`/api/links`) create, list and delete links. Public
+//! Signed-in routes (`/api/links`) create, list, change and delete links, and
+//! administrators set the server's rules for them (`/api/links/rules`). Public
 //! routes (`/api/public/links/{token}…`) are what someone who received a link
 //! uses: no session, the link's secret is the check. See
 //! [`crate::storage::links`] for the security rules.
@@ -14,7 +15,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, Method},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -23,7 +24,7 @@ use serde_json::{json, Value};
 use crate::{
     api::files::{archive_name, plan_archive, serve_file, zip_response, Disposition},
     audit::{self, AuditLog},
-    auth::{self, rate_limit::RateLimiter, AuthUser, ClientIp, PeerAddr},
+    auth::{self, rate_limit::RateLimiter, AdminUser, AuthUser, ClientIp, PeerAddr},
     error::{AppError, AppResult},
     state::AppState,
     storage::{links, ops, safe_path, zipstream, TEMP_PREFIX},
@@ -35,7 +36,16 @@ const MAX_LISTED: usize = 2000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/links", get(list).post(create))
-        .route("/api/links/{id}", delete(remove))
+        .route("/api/links/rules", get(rules).put(set_rules))
+        .route("/api/links/{id}", patch(change).delete(remove))
+}
+
+/// Tell the open windows of a link's owner and of administrators that the
+/// links changed.
+fn announce(state: &AppState, owner_id: i64, reason: &str) {
+    state
+        .events
+        .publish_user_and_admin("links.changed", owner_id, json!({ "reason": reason }));
 }
 
 pub fn public_routes() -> Router<AppState> {
@@ -53,6 +63,17 @@ pub fn public_routes() -> Router<AppState> {
 pub struct ListQuery {
     #[serde(default)]
     pub all: Option<bool>,
+    /// Look whether each link listed still works.
+    #[serde(default)]
+    pub check: Option<bool>,
+    /// Only links whose path or owner holds this text.
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub page: Option<i64>,
+    /// All of them when left out.
+    #[serde(default, rename = "perPage")]
+    pub per_page: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,14 +85,100 @@ pub struct CreateRequest {
     pub password: Option<String>,
 }
 
-/// GET /api/links — your links (`?all=true`: every account's, administrators).
+/// GET /api/links — your links (`?all=true`: every account's, administrators),
+/// and what the server's rules let you do.
 async fn list(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<Value>> {
-    let items = links::list(&state.db, &state.secrets, &user, query.all.unwrap_or(false)).await?;
-    Ok(Json(json!({ "items": items })))
+    let mut items =
+        links::list(&state.db, &state.secrets, &user, query.all.unwrap_or(false)).await?;
+    if let Some(text) = query.q.map(|q| q.trim().to_lowercase()) {
+        items.retain(|link| {
+            link.path.to_lowercase().contains(&text) || link.owner.to_lowercase().contains(&text)
+        });
+    }
+    let total = items.len();
+    let per_page = query.per_page.map(|n| n.clamp(1, 200));
+    let page = query.page.unwrap_or(1).max(1);
+    if let Some(per_page) = per_page {
+        let from = usize::try_from((page - 1).saturating_mul(per_page)).unwrap_or(usize::MAX);
+        items = items
+            .into_iter()
+            .skip(from)
+            .take(usize::try_from(per_page).unwrap_or(1))
+            .collect();
+    }
+    if query.check.unwrap_or(false) {
+        links::check_states(&state.db, &state.storage, &mut items).await?;
+    }
+    let rules = links::LinkRules::load(&state.db).await?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "perPage": per_page,
+        "allowed": rules.let_share(&user),
+        "passwordRequired": rules.password_required,
+        "onlyWritable": rules.only_writable,
+        "maxHours": rules.max_hours,
+    })))
+}
+
+/// GET /api/links/rules — who may share with links, and how.
+async fn rules(State(state): State<AppState>, _admin: AdminUser) -> AppResult<Json<Value>> {
+    let rules = links::LinkRules::load(&state.db).await?;
+    Ok(Json(rules_view(&rules)))
+}
+
+fn rules_view(rules: &links::LinkRules) -> Value {
+    json!({ "rules": rules, "longestHours": links::MAX_LINK_HOURS })
+}
+
+/// PUT /api/links/rules — set them. Who may share, and from where, holds for
+/// the links there are at once; the rest for new and changed ones.
+async fn set_rules(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<links::LinkRules>,
+) -> AppResult<Json<Value>> {
+    body.save(&state.db).await?;
+    // Everyone's File Station offers what the rules allow now.
+    state
+        .events
+        .publish("links.changed", json!({ "reason": "rules" }));
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("settings.update")
+            .actor(&admin.0)
+            .object("settings", "shareLinks")
+            .success()
+            .detail(format!(
+                "who may share: {}; longest {} hour(s){}{}",
+                match body.who {
+                    links::WhoShares::Everyone => "everyone with File Station",
+                    links::WhoShares::Admins => "administrators",
+                    links::WhoShares::Nobody => "nobody",
+                },
+                body.max_hours,
+                if body.password_required {
+                    "; password needed"
+                } else {
+                    ""
+                },
+                if body.only_writable {
+                    "; only folders one may change"
+                } else {
+                    ""
+                },
+            ))
+            .ip(ip.as_string()),
+    )
+    .await;
+    Ok(Json(rules_view(&body)))
 }
 
 /// POST /api/links — share a file or folder.
@@ -107,6 +214,50 @@ async fn create(
             .ip(ip.as_string()),
     )
     .await;
+    announce(&state, user.id, "created");
+    Ok(Json(json!({ "link": link })))
+}
+
+/// PATCH /api/links/{id} — let your link last longer or shorter, or give it
+/// another password (or none).
+async fn change(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    Json(body): Json<links::LinkChange>,
+) -> AppResult<Json<Value>> {
+    let mut done = Vec::new();
+    if let Some(hours) = body.expires_in_hours {
+        done.push(format!("expires in {hours} hour(s)"));
+    }
+    match body.password.as_deref().map(str::trim) {
+        Some("") => done.push("password taken away".to_string()),
+        Some(_) => done.push("new password".to_string()),
+        None => {}
+    }
+    if done.is_empty() {
+        return Err(AppError::bad_request("nothing to change"));
+    }
+    let path = links::change(&state.db, &user, &id, body).await?;
+    audit::record_with_events(
+        &state.db,
+        &state.events,
+        AuditLog::new("share_link.update")
+            .actor(&user)
+            .object("share_link", id.clone())
+            .path(path)
+            .success()
+            .detail(done.join(", "))
+            .ip(ip.as_string()),
+    )
+    .await;
+    announce(&state, user.id, "changed");
+    let link = links::list(&state.db, &state.secrets, &user, false)
+        .await?
+        .into_iter()
+        .find(|link| link.id == id)
+        .ok_or(AppError::NotFound("link not found"))?;
     Ok(Json(json!({ "link": link })))
 }
 
@@ -117,7 +268,7 @@ async fn remove(
     ip: ClientIp,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let path = links::delete(&state.db, &user, &id).await?;
+    let (owner_id, path) = links::delete(&state.db, &user, &id).await?;
     audit::record_with_events(
         &state.db,
         &state.events,
@@ -129,6 +280,7 @@ async fn remove(
             .ip(ip.as_string()),
     )
     .await;
+    announce(&state, owner_id, "stopped");
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -177,10 +329,10 @@ async fn open_link(
     grant: Option<&str>,
 ) -> AppResult<(links::LinkRecord, AuthUser)> {
     let record = links::find(&state.db, token).await?.ok_or_else(gone)?;
+    let owner = links::owner(&state.db, &record).await?.ok_or_else(gone)?;
     if !links::grant_ok(&state.secrets, &record, grant, now_secs()) {
         return Err(AppError::Unauthorized("this link needs its password"));
     }
-    let owner = links::owner(&state.db, &record).await?.ok_or_else(gone)?;
     Ok((record, owner))
 }
 
@@ -230,18 +382,19 @@ fn list_folder_blocking(dir: &std::path::Path, sub: &str) -> Vec<Value> {
 }
 
 /// GET /api/public/links/{token}?path=&grant= — what a link holds. A link
-/// with a password answers `{"locked": true}` until it is unlocked.
+/// with a password answers `{"locked": true}` until it is unlocked, and one
+/// that leads nowhere is gone, with or without: nobody types a password for it.
 async fn info(
     State(state): State<AppState>,
     Path(token): Path<String>,
     Query(query): Query<PublicQuery>,
 ) -> AppResult<Json<Value>> {
     let record = links::find(&state.db, &token).await?.ok_or_else(gone)?;
+    let owner = links::owner(&state.db, &record).await?.ok_or_else(gone)?;
+    let root = links::resolve(&state.db, &state.storage, &owner, &record, None).await?;
     if !links::grant_ok(&state.secrets, &record, query.grant.as_deref(), now_secs()) {
         return Ok(Json(json!({ "locked": true })));
     }
-    let owner = links::owner(&state.db, &record).await?.ok_or_else(gone)?;
-    let root = links::resolve(&state.db, &state.storage, &owner, &record, None).await?;
     let sub = query
         .path
         .as_deref()
@@ -285,6 +438,9 @@ async fn unlock(
         return Err(AppError::Forbidden("cross-origin request rejected"));
     }
     let record = links::find(&state.db, &token).await?.ok_or_else(gone)?;
+    // A link whose owner is disabled or may no longer use File Station is
+    // gone: it gives no grant either.
+    links::owner(&state.db, &record).await?.ok_or_else(gone)?;
     let ip = caller_ip(&state, &headers, peer);
     let key = format!("{ip}|{}", record.id);
     if let auth::rate_limit::Decision::Limited { retry_after_secs } = unlock_limiter().check(&key) {
@@ -329,6 +485,7 @@ async fn download(
     let head_only = method == Method::HEAD;
     if !head_only {
         links::record_use(&state.db, &record).await;
+        announce(&state, record.owner_id, "used");
         audit::record(
             &state.db,
             AuditLog::new("share_link.download")

@@ -7,6 +7,7 @@ import type { ApiClient } from "./api";
 import type { AppDefinition, AppInstance } from "./app";
 import { attachCodeWindow, CODE_APP, CODE_PACKAGE } from "./code-window";
 import { setPackageAppIcon } from "./icons";
+import { isAddressKind } from "./links";
 import { sdk } from "./sdk";
 import { isWebAppTabName, MAX_WEB_APP_TABS, type WebAppTabContext, type WebAppTabDefinition, type WebAppTabInstance } from "./web-app-tabs";
 import { mountWebPage } from "./web-window";
@@ -27,8 +28,10 @@ export interface PackageWindow {
   minSize?: { w: number; h: number } | null;
   /** The package's icon, shown wherever the app's icon is. */
   icon?: { mediaType: string; data: string } | null;
-  /** Files the window opens (File Station's "Open with"). */
+  /** Files the window opens (File Station's "Open with"), and addresses (links.ts). */
   opens?: string[] | null;
+  /** The web addresses of an app that draws its pages at some of its own (`app.site`). */
+  site?: PackageSite | null;
   /**
    * Set for a web page window: the page's address. It shows in a sandboxed
    * frame of its own origin, which reaches nothing of RAST.
@@ -38,6 +41,19 @@ export interface PackageWindow {
   widgets?: PackageWidget[] | null;
   /** Tabs on each web app's page that the window module mounts (`default.webAppTabs[name]`). */
   webAppTabs?: PackageWebAppTab[] | null;
+}
+
+/** An app's own web addresses: `host` is the name chosen for one, `rast` where RAST has to be open to show them. */
+export interface PackageSite {
+  addresses: { name: string; host: string | null }[];
+  rast: string | null;
+}
+
+/** Whether an app's own pages show in RAST as it is open at `origin`: their addresses are chosen, and may be framed here. */
+export function pagesShowAt(origin: string, site: PackageSite | null | undefined): boolean {
+  if (!site) return true;
+  const hosts = site.addresses.map(({ host }) => host ?? "");
+  return !hosts.includes("") && (site.rast === origin || hosts.every((host) => host.endsWith(".localhost")));
 }
 
 /** A tab as the package manifest declares it (`app.window.webAppTabs`). */
@@ -152,6 +168,9 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
   setPackageAppIcon(window.appId, window.icon);
   const widgets = packageWidgets(window);
   const webAppTabs = packageWebAppTabs(window);
+  // A web browser gets the desktop's links once it can show pages.
+  const browses = pagesShowAt(globalThis.location?.origin ?? "", window.site);
+  const opens = (window.opens ?? []).filter((rule) => browses || !isAddressKind(rule));
   return {
     id: window.appId,
     name: window.name,
@@ -161,7 +180,7 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
     ...(window.singleton ? { singleton: true } : {}),
     ...(window.defaultSize ? { defaultSize: window.defaultSize } : {}),
     ...(window.minSize ? { minSize: window.minSize } : {}),
-    ...(window.opens?.length ? { opens: window.opens.slice() } : {}),
+    ...(opens.length ? { opens } : {}),
     ...(widgets.length ? { widgets } : {}),
     ...(webAppTabs.length ? { webAppTabs } : {}),
     packageVersion: window.version,

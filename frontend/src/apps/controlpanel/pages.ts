@@ -53,6 +53,7 @@ export const PAGES: PageInfo[] = [
   { id: "appearance", label: "Appearance", icon: "wallpaper", tint: "purple", adminOnly: false },
   { id: "users", label: "Users & Groups", userLabel: "My Groups", icon: "users", tint: "blue", adminOnly: false },
   { id: "shares", label: "Shared folders", icon: "share", tint: "orange", adminOnly: false },
+  { id: "links", label: "Share links", icon: "link", tint: "teal", adminOnly: true },
   { id: "storage", label: "Storage", icon: "disk", tint: "slate", adminOnly: false },
   { id: "mail", label: "Mail", icon: "mail", tint: "indigo", adminOnly: false },
   { id: "components", label: "Components", icon: "activity", tint: "green", adminOnly: false },
@@ -70,7 +71,7 @@ export const PAGES: PageInfo[] = [
  */
 export const GROUPS: NavGroup[] = [
   { id: "personal", label: "Personal", tabs: ["profile", "appearance"] },
-  { id: "sharing", label: "Users & Files", tabs: ["users", "shares", "storage"] },
+  { id: "sharing", label: "Users & Files", tabs: ["users", "shares", "links", "storage"] },
   { id: "connectivity", label: "Network & Security", tabs: ["network", "security"] },
   { id: "services", label: "Services", tabs: ["mail"] },
   { id: "system", label: "System", tabs: ["components", "hardware", "alerts", "update", "settings"] },
@@ -107,6 +108,8 @@ export function pageDescription(id: string, isAdmin: boolean): string {
         : "Your group memberships and the apps you may open (read-only)";
     case "shares":
       return isAdmin ? "Shared folders and who may open them" : "Shared folders available to your account (read-only)";
+    case "links":
+      return "Files and folders people share with a link, and who may do that";
     case "storage":
       return isAdmin ? "Storage locations, capacity and per-user usage" : "Your storage quota and space usage (read-only)";
     case "mail":
@@ -139,6 +142,8 @@ export const SEARCH: SearchEntry[] = [
   { tab: "profile", words: "account name avatar password two-factor 2fa authenticator sessions sign out devices" },
   { tab: "appearance", words: "theme dark light wallpaper desktop icons taskbar pinned apps colors" },
   { tab: "shares", words: "shared folders permissions access files" },
+  { tab: "links", words: "share links public link download url stop expire outside people without account" },
+  { tab: "links", section: "rules", label: "Rules", words: "share link rules who may share administrators only nobody password required longest days" },
   { tab: "users", words: "accounts users groups members roles admin quota sign-in activity" },
   { tab: "network", words: "network ip address gateway dns hostname server name proxy" },
   { tab: "network", section: "interface", label: "Network Interface", words: "interface ethernet wifi wireless lan tailscale docker bridge mac speed" },

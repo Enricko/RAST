@@ -8298,7 +8298,8 @@ async fn password_change_guesses_are_limited() {
                 alice.headers_with_csrf(),
             )
             .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{n}: {body}");
+        // Not a 401: that is an ended session, and the desktop signs out on it.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{n}: {body}");
     }
     // Even the right password waits now.
     let (status, _, body) = server
@@ -14704,4 +14705,350 @@ async fn host_api_19_engine_catalog_lists_and_stages_templates() {
     assert!(wp_dir.join("app/Dockerfile").is_file());
     assert!(wp_dir.join("app/wp-config.php").is_file());
     assert!(wp_dir.join("app/entrypoint.sh").is_file());
+}
+
+// ---------------------------------------------------------------------------
+// Share links follow File Station's app policy
+// ---------------------------------------------------------------------------
+
+/// Deny or give back File Station for one account (a direct app rule).
+async fn set_files_rule(server: &TestServer, user_id: i64, rule: &str) {
+    sqlx::query(
+        "INSERT OR REPLACE INTO user_app_rules (user_id, app_id, rule, updated_at)
+         VALUES (?, 'files', ?, 1)",
+    )
+    .bind(user_id)
+    .bind(rule)
+    .execute(&server.state.db)
+    .await
+    .expect("app rule");
+    rast::access::bump_generation();
+}
+
+#[tokio::test]
+async fn share_links_follow_file_station_policy() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let home = server.state.storage.home_dir("alice");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("report.pdf"), b"pdf").unwrap();
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+
+    // With File Station, Alice shares a file and the link works.
+    let (status, _, body) = server
+        .request(
+            "POST",
+            "/api/links",
+            Some(json!({"path": "/report.pdf", "expiresInHours": 24})),
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let link_id = body["link"]["id"].as_str().unwrap().to_string();
+    let token = body["link"]["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/s/")
+        .to_string();
+    let info = format!("/api/public/links/{token}");
+    let download = format!("/api/public/links/{token}/download");
+    let unlock = format!("/api/public/links/{token}/unlock");
+    let (status, _, body) = server.request("GET", &info, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = server
+        .request_raw("GET", &download, Vec::new(), "text/plain", HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // File Station denied: the signed-in routes are closed to her...
+    set_files_rule(&server, alice.user_id, "none").await;
+    for (method, path, body) in [
+        ("GET", "/api/links".to_string(), None),
+        (
+            "POST",
+            "/api/links".to_string(),
+            Some(json!({"path": "/report.pdf", "expiresInHours": 24})),
+        ),
+        (
+            "PATCH",
+            format!("/api/links/{link_id}"),
+            Some(json!({"expiresInHours": 48})),
+        ),
+        ("DELETE", format!("/api/links/{link_id}"), None),
+    ] {
+        let (status, _, answer) = server
+            .request(method, &path, body, alice.headers_with_csrf())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+    // ...and her existing link answers 404 everywhere, unlock included.
+    let (status, _, body) = server.request("GET", &info, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _) = server
+        .request_raw("GET", &download, Vec::new(), "text/plain", HeaderMap::new())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut origin = HeaderMap::new();
+    origin.insert(header::ORIGIN, "https://rast.test".parse().unwrap());
+    let (status, _, body) = server
+        .request("POST", &unlock, Some(json!({"password": "x"})), origin)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // An administrator still sees and manages every link.
+    let (status, _, body) = server
+        .request("GET", "/api/links?all=true", None, admin.headers())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{body}");
+
+    // Given File Station back, the same link works again.
+    set_files_rule(&server, alice.user_id, "inherit").await;
+    let (status, _, body) = server.request("GET", &info, None, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = server
+        .request(
+            "DELETE",
+            &format!("/api/links/{link_id}"),
+            None,
+            alice.headers_with_csrf(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Control Panel → Share links: administrators decide who may share, and a
+/// link pauses while its owner may not.
+#[tokio::test]
+async fn an_administrators_rules_decide_about_share_links() {
+    let server = TestServer::start().await;
+    server
+        .create_user("admin", ADMIN_PASSWORD, Role::Admin)
+        .await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let home = server.state.storage.home_dir("alice");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("report.pdf"), b"pdf").unwrap();
+    std::fs::write(home.join("other.txt"), b"other").unwrap();
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let admin = server.login("admin", ADMIN_PASSWORD).await;
+    let call = async |who: &Session, method: &str, path: &str, body: Option<Value>| {
+        let (status, _, body) = server
+            .request(method, path, body, who.headers_with_csrf())
+            .await;
+        (status, body)
+    };
+    let share = |path: &str| Some(json!({"path": path, "expiresInHours": 24}));
+
+    let (status, made) = call(&alice, "POST", "/api/links", share("/report.pdf")).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let link_id = made["link"]["id"].as_str().unwrap().to_string();
+    let page = |made: &Value| {
+        let url = made["link"]["url"].as_str().unwrap();
+        format!("/api/public/links/{}", url.trim_start_matches("/s/"))
+    };
+    let public = page(&made);
+    let (_, made) = call(
+        &alice,
+        "POST",
+        "/api/links",
+        Some(json!({"path": "/other.txt", "expiresInHours": 24, "password": "Open-sesame-42"})),
+    )
+    .await;
+    let locked = page(&made);
+    let opens = async || {
+        let (status, _, _) = server.request("GET", &public, None, HeaderMap::new()).await;
+        status == StatusCode::OK
+    };
+    assert!(opens().await);
+
+    // The rules are the administrators'.
+    let rules = |who: &str| {
+        Some(json!({"who": who, "onlyWritable": false, "passwordRequired": false, "maxHours": 48}))
+    };
+    for (method, body) in [("GET", None), ("PUT", rules("nobody"))] {
+        let (status, body) = call(&alice, method, "/api/links/rules", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {body}");
+    }
+    for bad in [
+        json!({"who": "friends", "onlyWritable": false, "passwordRequired": false, "maxHours": 48}),
+        json!({"who": "everyone", "onlyWritable": false, "passwordRequired": false, "maxHours": 0}),
+        json!({"who": "everyone"}),
+    ] {
+        let (status, body) = call(&admin, "PUT", "/api/links/rules", Some(bad)).await;
+        assert!(status.is_client_error(), "{status}: {body}");
+    }
+    assert!(opens().await);
+
+    let (status, body) = call(&admin, "PUT", "/api/links/rules", rules("admins")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rules"]["who"], "admins");
+    assert!(!opens().await, "her link pauses");
+    // One with a password is gone as well, before anybody types it.
+    let mut origin = HeaderMap::new();
+    origin.insert(header::ORIGIN, "https://rast.test".parse().unwrap());
+    let password = Some(json!({"password": "Open-sesame-42"}));
+    for (method, path, body) in [
+        ("GET", locked.clone(), None),
+        ("GET", format!("{locked}/download"), None),
+        ("POST", format!("{locked}/unlock"), password.clone()),
+    ] {
+        let (status, _, body) = server.request(method, &path, body, origin.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+    }
+    let (status, body) = call(&alice, "POST", "/api/links", share("/other.txt")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let change = Some(json!({"expiresInHours": 1}));
+    let (status, body) = call(
+        &alice,
+        "PATCH",
+        &format!("/api/links/{link_id}"),
+        change.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // She sees why, and only her own.
+    let (_, body) = call(&alice, "GET", "/api/links?check=true", None).await;
+    assert_eq!(body["allowed"], false, "{body}");
+    for item in body["items"].as_array().unwrap() {
+        assert_eq!(item["state"], "paused", "{item}");
+    }
+    let (status, body) = call(&alice, "GET", "/api/links?all=true", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Given back, the same link opens again, within the longest time.
+    let (status, body) = call(&admin, "PUT", "/api/links/rules", rules("everyone")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(opens().await);
+    let (_, _, body) = server.request("GET", &locked, None, HeaderMap::new()).await;
+    assert_eq!(body, json!({"locked": true}));
+    let unlock = format!("{locked}/unlock");
+    let (status, _, body) = server.request("POST", &unlock, password, origin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let long = Some(json!({"path": "/other.txt", "expiresInHours": 72}));
+    let (status, body) = call(&alice, "POST", "/api/links", long).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(&alice, "PATCH", &format!("/api/links/{link_id}"), change).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let left = body["link"]["expiresAt"].as_i64().unwrap() - rast::db::now_ms();
+    assert!((3_000_000..=3_600_000).contains(&left), "{left}");
+
+    // An administrator finds it among everybody's, page by page.
+    let (status, body) = call(&alice, "POST", "/api/links", share("/other.txt")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (query, total, shown) in [
+        ("", 3, 3),
+        ("&q=REPORT", 1, 1),
+        ("&q=alice", 3, 3),
+        ("&q=bob", 0, 0),
+        ("&page=2&perPage=1", 3, 1),
+        ("&page=9&perPage=1", 3, 0),
+    ] {
+        let path = format!("/api/links?all=true&check=true{query}");
+        let (status, body) = call(&admin, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], total, "{query}: {body}");
+        assert_eq!(
+            body["items"].as_array().unwrap().len(),
+            shown,
+            "{query}: {body}"
+        );
+    }
+    // Stopping somebody's link is hers and the administrators' to do;
+    // changing it only hers.
+    let path = format!("/api/links/{link_id}");
+    let hours = Some(json!({"expiresInHours": 2}));
+    let (status, body) = call(&admin, "PATCH", &path, hours).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = call(&admin, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!opens().await);
+}
+
+/// File Station's answers to a name that is taken, and "Compress to zip".
+#[tokio::test]
+async fn copies_restores_and_zips_meet_names_that_are_taken() {
+    let server = TestServer::start().await;
+    server.create_user("alice", USER_PASSWORD, Role::User).await;
+    let home = server.state.storage.home_dir("alice");
+    std::fs::create_dir_all(home.join("dest")).unwrap();
+    std::fs::write(home.join("a.txt"), b"new").unwrap();
+    std::fs::write(home.join("dest/a.txt"), b"old").unwrap();
+    let alice = server.login("alice", USER_PASSWORD).await;
+    let post = async |path: &str, body: Value| {
+        let (status, _, body) = server
+            .request("POST", path, Some(body), alice.headers_with_csrf())
+            .await;
+        (status, body)
+    };
+    let run = async |path: &str, body: Value| {
+        let (status, body) = post(path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let job = wait_for_job(&server, &alice, body["jobId"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "done", "{path}: {job}");
+        job["result"].clone()
+    };
+    let read = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+
+    // As before without an answer, and with one nobody knows.
+    let copy = |mode: Option<&str>, dest: &str| {
+        let mut body = json!({"paths": ["/a.txt"], "destDir": dest});
+        if let Some(mode) = mode {
+            body["onConflict"] = json!(mode);
+        }
+        body
+    };
+    let (status, body) = post("/api/files/copy", copy(None, "/dest")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _) = post("/api/files/copy", copy(Some("overwrite"), "/dest")).await;
+    assert!(status.is_client_error());
+    // The root helper has no such thing.
+    let server_folder =
+        json!({"paths": ["/a.txt"], "destDir": "/server/tmp", "onConflict": "replace"});
+    let (status, body) = post("/api/files/copy", server_folder).await;
+    assert!(status.is_client_error(), "{status}: {body}");
+
+    run("/api/files/copy", copy(Some("rename"), "/")).await;
+    assert_eq!(read("a (2).txt"), "new");
+    let result = run("/api/files/copy", copy(Some("replace"), "/dest")).await;
+    assert_eq!(result["replaced"], 1, "{result}");
+    assert_eq!(read("dest/a.txt"), "new");
+
+    // What was replaced waits in the recycle bin.
+    let (_, _, bin) = server
+        .request("GET", "/api/files/trash", None, alice.headers())
+        .await;
+    assert_eq!(bin["items"][0]["originalPath"], "/dest/a.txt", "{bin}");
+    let ids = json!([bin["items"][0]["id"]]);
+    let restore = "/api/files/trash/restore";
+    let (status, body) = post(restore, json!({"ids": ids})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = post(restore, json!({"ids": ids, "onConflict": "replace"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = post(restore, json!({"ids": ids, "onConflict": "rename"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restored"][0]["path"], "/dest/a (2).txt", "{body}");
+    assert_eq!(read("dest/a (2).txt"), "old");
+
+    let result = run("/api/files/compress", json!({"paths": ["/dest"]})).await;
+    assert_eq!(result["path"], "/dest.zip", "{result}");
+    assert_eq!(result["files"], 2, "{result}");
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(home.join("dest.zip")).unwrap()).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("dest/a (2).txt").unwrap(), &mut text).unwrap();
+    assert_eq!(text, "old");
+    for paths in [
+        json!([]),
+        json!(["/"]),
+        json!(["/nothing"]),
+        json!(["/server/etc"]),
+    ] {
+        let (status, body) = post("/api/files/compress", json!({"paths": paths})).await;
+        assert!(status.is_client_error(), "{paths} {status}: {body}");
+    }
 }

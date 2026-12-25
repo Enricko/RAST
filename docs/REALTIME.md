@@ -71,6 +71,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `file.changed` | `User(owner)` for homes; `Share(shareId)` for shared folders; recycle-bin purges `User(actor)` | `{op, path, paths:[parent dirs to refetch], userId (actor, `null` for external), shareId? , entry? (without the actor's `readable`/`writable`), source:"api"|"external"}` — copy/move/delete jobs publish the source and destination entries that changed, also when the job fails or is cancelled part-way |
 | `file.quota` | owner | `{usedBytes, quotaBytes, trashBytes, userId}` |
 | `files.resync` | Broadcast | `{reason}` when a watcher overflowed |
+| `links.changed` | UserAndAdmin(owner), app `files`; Broadcast for `rules` | `{reason:"created"\|"changed"\|"stopped"\|"used"}` when a share link is made, changed, stopped or downloaded; `{reason:"rules"}` after an administrator changes who may share (File Station updates its marks and share dialogs, Control Panel → Share links its list) |
 | `app.changed` | Admin | `{appId, status, containers}` |
 | `app.logs` | Admin | `{appId, lines:[{ts,stream,message}]}` (bounded stream) |
 | `docker.changed` | Admin | `{available, version, reason}` |
@@ -79,6 +80,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `studio.changed` | UserAndAdmin(owner), app `studio` | `{projectId, reason:"created"\|"updated"\|"deleted"\|"deploying"\|"building"\|"deployed"\|"failed"\|"started"\|"stopped"\|"undeployed"\|"packaged"\|"domains"}` (Web Apps reloads its apps; `deployed` and `started` reload the preview). `{reason:"domains"}` without a `projectId` goes to administrators when the way in for every app, the base domain or the tunnel on this server changed. Logs are read every 2 s, and an app's `.env` files every 10 s, while their tab is open |
 | `terminal.changed` | User(owner), app `terminal` | `{reason:"opened"\|"closed"\|"exited"}` (Terminal lists the account's shells again: shells opened elsewhere show as tabs, shells closed elsewhere end) |
 | `app.server` | Admin | `{app, server}` when an app package's server program changes state (`server` as in `GET /api/appfiles`: `{state, pid, restarts, lastError, since, needs?}`; `needs` is `helper` or `helper-restart` while the root helper is off or old). App Center updates the app's page and notice in place |
+| `app.site` | Broadcast | `{app}` when an administrator chose a web address of an app package (`app.site` in its manifest); its windows fetch `GET /api/appsites/{app}` again, and desktops `GET /api/appfiles` (a web browser gets links once its addresses are chosen) |
 | `backup.changed` | Admin | `{reason, id?}` |
 | `hardware.changed` | Admin | `{scanning}` when a hardware scan starts (`true`) and when it ends (`false`); pages fetch `GET /api/hardware` again |
 | `hardware.leases` | Admin, app `controlpanel` | `{revision, used}` when a lease starts or ends or slots change, at most one per second; Control Panel → Hardware fetches `GET /api/hardware/leases` again |
@@ -118,11 +120,17 @@ Rules:
 
 ### External changes
 
-* **Files:** a bounded recursive watcher (`notify`) covers `storage_dir/homes`
-  and `storage_dir/shared` only, debounced ~400 ms, bounded to a few thousand
+* **Files:** a watcher (`notify`) covers folders in `storage_dir/homes` and
+  `storage_dir/shared` only, debounced ~400 ms, bounded to a few thousand
   events/second with coalescing. Overflow emits `files.resync`. Paths are mapped
   to the owning account (homes) or the shared folder's id (shared) before
   publishing; readers of the folder are decided per delivery.
+  On Linux it watches the folders someone looks at: listing a folder, asking for
+  a file or its text, search results and an open desktop (`/Desktop`) start it,
+  before the folder is read, and the last 4,096 stay watched. So an app hears of
+  changes in every folder it asked `/api/files` for, and asks again after a
+  reconnect. Watching both trees whole (as on macOS, where it costs nothing)
+  would read through every folder at each start: minutes on a hard disk.
 * **Containers:** a low-frequency reconciler compares managed application state
   every 5 s (and after reconnect) and emits `app.changed` when it differs.
   Docker events are used for per-container changes where available.

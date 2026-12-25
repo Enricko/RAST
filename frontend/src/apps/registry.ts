@@ -41,7 +41,9 @@ const packageAppsListeners = new Set<() => void>();
 
 /** Set the Package Center apps; true when the list changed. */
 export function setPackageApps(apps: AppDefinition[]): boolean {
-  const key = (list: AppDefinition[]) => list.map((app) => `${app.id}@${app.packageVersion ?? ""}`).join(",");
+  // What an app opens changes without a new version, too: a web browser is
+  // ready for links once its addresses are chosen.
+  const key = (list: AppDefinition[]) => list.map((app) => `${app.id}@${app.packageVersion ?? ""} ${app.opens?.join() ?? ""}`).join(";");
   if (key(apps) === key(packageApps)) return false;
   packageApps = apps.slice();
   for (const listener of [...packageAppsListeners]) {

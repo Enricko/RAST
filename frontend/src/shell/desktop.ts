@@ -2,13 +2,14 @@
 // panels (start menu / account / status / clock), context menus and shortcuts.
 
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
+import { browserFor, followLinks, type Address } from "../core/links";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
 import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions } from "../core/app";
 import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
 import { fullscreenShortcutLabel, fullscreenSupported, isFullscreen, isFullscreenShortcut, lockFullscreenKeys, onFullscreenChange, toggleFullscreen, unlockFullscreenKeys } from "../core/fullscreen";
-import { bridgeSameOriginIframes, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
+import { bridgeSameOriginIframes, followKeys, isInTerminal, isTextField, loadCustomKeybindings, matchDesktopShortcut, type CustomKeybindings, type DesktopShortcutAction } from "../core/desktop-shortcuts";
 import { detectPlatform, startMenuHint, watchOsKeyTap } from "../core/os-key";
 import { appIconSvg, iconSvg } from "../core/icons";
 import type { MeResponse, Settings } from "../core/types";
@@ -63,6 +64,7 @@ import {
   type SavedWindow,
   type SessionUpdate,
 } from "./window-session";
+import { ANNOUNCE_GRACE_MS, isAnnounced } from "../core/announced-jobs";
 import { ViewTracker, type WindowView } from "./window-view";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
 import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
@@ -130,6 +132,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   let sessionReady = false;
   /** Singleton windows that show new parameters when opened again. */
   const reopenListeners = new Map<string, (params: unknown) => void>();
+  /** Windows whose app is still starting, with the addresses it gets then (see `browse`). */
+  const starting = new Map<string, unknown[]>();
   /** Apps that follow another page moving them elsewhere. */
   const placeListeners = new Map<string, (params: unknown) => void>();
   /** Windows that answer other apps' requests (`ctx.onRequest`), by window. */
@@ -374,7 +378,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       params,
       async (mount) => {
         const windowId = mount.window.id;
+        starting.set(windowId, []);
         mount.onDispose(() => {
+          starting.delete(windowId);
           windowParams.delete(windowId);
           windowKeys.delete(windowId);
           placeListeners.delete(windowId);
@@ -472,9 +478,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
             if (!mount.window.isClosed()) requestHandlers.set(windowId, { appId: app.id, handle: handler });
           },
         };
-        await app.mount(ctx);
+        let early: unknown[] = [];
+        try {
+          await app.mount(ctx);
+        } finally {
+          early = starting.get(windowId) ?? [];
+          starting.delete(windowId);
+        }
         // Dialogs the window had open open again now that the app runs.
         dialogs.mounted();
+        for (const next of early) reopenListeners.get(windowId)?.(next);
       },
       { singleton: app.singleton, ...(restore ? { placement: restore.placement } : {}) },
     );
@@ -489,6 +502,31 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }
     if (sessionReady) sessionSaver.schedule();
   }
+
+  /**
+   * Show an address in the web browser among the account's apps: in a window
+   * of it that is open, the one in front first, or in a new one. False when
+   * no app opens such addresses, so that the person's own browser does.
+   */
+  function browse({ url, kind }: Address): boolean {
+    const app = browserFor(visibleApps(), kind, store.isAdmin());
+    if (!app) return false;
+    const windows = wm.list().filter((win) => win.appId === app.id).map((win) => win.id);
+    const id = wm.stackOrder().reverse().find((one) => windows.includes(one)) ?? "";
+    const reopen = reopenListeners.get(id);
+    const early = starting.get(id);
+    if (!reopen && !early) {
+      openApp(app.id, { url });
+      return true;
+    }
+    closePanel();
+    wm.reveal(id);
+    if (early) early.push({ url });
+    else reopen?.({ url });
+    return true;
+  }
+  // (An app's window on the server is alone there: its links stay as they are.)
+  if (!options.solo) disposers.push(followLinks(window, browse));
 
   // ------------------------------------------------------- desktop session
   function samePlace(a: WindowPlacement, b: WindowPlacement): boolean {
@@ -2009,7 +2047,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     message?: string;
     error?: string | null;
   }
-  const jobQueue: Array<{ kind: string; failed: boolean; error: string }> = [];
+  const jobQueue: Array<{ id?: string; kind: string; failed: boolean; error: string }> = [];
   let jobTimer: number | undefined;
   const jobLabel = (kind: string): string => {
     const labels: Record<string, string> = {
@@ -2024,14 +2062,19 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       restore: "Restore",
       "app.deploy": "App deployment",
       "docker.pull": "Image download",
+      "file.copy": "File copy",
+      "file.move": "File move",
+      "file.delete": "File delete",
       "file.extract": "Unzip",
+      "file.compress": "Zip",
     };
     return labels[kind] ?? (kind ? kind.charAt(0).toUpperCase() + kind.slice(1) : "Background job");
   };
   const flushJobs = (): void => {
     jobTimer = undefined;
-    if (disposed || jobQueue.length === 0) return;
-    const jobs = jobQueue.splice(0);
+    // A window that followed its job has said it.
+    const jobs = jobQueue.splice(0).filter((job) => !isAnnounced(job.id));
+    if (disposed || jobs.length === 0) return;
     if (jobs.length === 1) {
       const job = jobs[0]!;
       if (job.failed) toast.error(`${jobLabel(job.kind)} failed${job.error ? `: ${job.error}` : ""}`);
@@ -2048,10 +2091,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (typeof data?.userId === "number" && data.userId !== currentUserId) return;
     // App Center's jobs say what they did in their own notification.
     if (data?.kind?.startsWith("package")) return;
-    jobQueue.push({ kind: data?.kind ?? "", failed, error: data?.error ?? "" });
+    jobQueue.push({ id: data?.id, kind: data?.kind ?? "", failed, error: data?.error ?? "" });
     if (jobQueue.length > 20) jobQueue.shift();
     if (jobTimer !== undefined) window.clearTimeout(jobTimer);
-    jobTimer = window.setTimeout(flushJobs, 650);
+    jobTimer = window.setTimeout(flushJobs, ANNOUNCE_GRACE_MS);
   };
   disposers.push(realtime.on<JobNoticePayload>("job.done", (data) => queueJob(false, data)));
   disposers.push(realtime.on<JobNoticePayload>("job.failed", (data) => queueJob(true, data)));
@@ -2129,18 +2172,6 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   };
   document.addEventListener("pointerdown", onPointerDown, true);
   disposers.push(() => document.removeEventListener("pointerdown", onPointerDown, true));
-
-  const isEditable = (target: EventTarget | null): boolean => {
-    const el = target as HTMLElement | null;
-    if (!el) return false;
-    return Boolean(el.closest("input, textarea, select, [contenteditable='true']"));
-  };
-
-  const isInTerminal = (target: EventTarget | null): boolean => {
-    const el = target as HTMLElement | null;
-    if (!el) return false;
-    return Boolean(el.closest(".xterm, .terminal-stage"));
-  };
 
   const isInOverlay = (target: EventTarget | null): boolean => {
     const el = target as HTMLElement | null;
@@ -2329,7 +2360,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       !event.altKey &&
       !event.shiftKey &&
       (event.code === "KeyK" || event.key.toLowerCase() === "k") &&
-      !isEditable(event.target) &&
+      !isTextField(event.target) &&
       !isInOverlay(event.target) &&
       !isInTerminal(event.target) &&
       !(event.target instanceof Element && event.target.closest(".rdb"))
@@ -2354,7 +2385,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       event,
       platform,
       {
-        editable: isEditable(event.target),
+        editable: isTextField(event.target),
         inOverlay: isInOverlay(event.target),
         switcherOpen: switcher.isOpen(),
         inTerminal: isInTerminal(event.target),
@@ -2368,7 +2399,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       runDesktopAction(action);
       return;
     }
-    if (isEditable(event.target)) return;
+    if (isTextField(event.target)) return;
     if (event.key === "?" || ((event.ctrlKey || event.metaKey) && event.key === "/")) {
       event.preventDefault();
       showShortcuts();
@@ -2387,12 +2418,9 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }
   };
 
-  window.addEventListener("keydown", onKeyDown, true);
+  disposers.push(followKeys(window, onKeyDown, () => switcher.isOpen() || commandPalette.isOpen() || panel !== null));
   window.addEventListener("keyup", onKeyUp, true);
-  disposers.push(() => {
-    window.removeEventListener("keydown", onKeyDown, true);
-    window.removeEventListener("keyup", onKeyUp, true);
-  });
+  disposers.push(() => window.removeEventListener("keyup", onKeyUp, true));
   disposers.push(bridgeSameOriginIframes(windowsLayer, { onKeyDown, onKeyUp }));
   // Tap ⌘ Cmd (Mac) / the Windows key: open or close the start menu.
   disposers.push(
@@ -2559,14 +2587,17 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       }
     }
   }
+  const refreshPackagesSoon = (): void => {
+    if (packagesTimer !== undefined) window.clearTimeout(packagesTimer);
+    packagesTimer = window.setTimeout(() => {
+      packagesTimer = undefined;
+      void refreshPackageApps();
+    }, 400);
+  };
   disposers.push(
-    realtime.on("package.changed", () => {
-      if (packagesTimer !== undefined) window.clearTimeout(packagesTimer);
-      packagesTimer = window.setTimeout(() => {
-        packagesTimer = undefined;
-        void refreshPackageApps();
-      }, 400);
-    }),
+    realtime.on("package.changed", refreshPackagesSoon),
+    // An app's web addresses were chosen: RAST Browser is ready for links.
+    realtime.on("app.site", refreshPackagesSoon),
     () => {
       if (packagesTimer !== undefined) window.clearTimeout(packagesTimer);
     },

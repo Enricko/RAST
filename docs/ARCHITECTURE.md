@@ -162,7 +162,57 @@ and package id like the sessions grant). Such a package lists and reads the
 web apps (never their variables or databases), starts a deploy as Deploy does
 (`studio::deploy::begin_by`, which names the package in the release), follows
 it, and reads a fingerprint of an app's folder to deploy changed folders by
-itself, as RAST Pro does. Nothing in RAST checks a license.
+itself, as RAST Pro does. License verification stays in RAST Pro.
+
+Two apps of RAST Pro have a server side in RAST: RAST Circuit Studio and RAST
+Code. RAST asks the installed Pro server whether a license opens them
+(`src/apphost/pro.rs`); RAST Code is asked for when a window opens and before
+its program starts ([RAST-CODE.md](RAST-CODE.md)).
+
+RAST Circuit Studio's window and simulator files ship separately. Its Core
+broker (`src/circuit.rs`) checks the account, session and RAST Circuit Studio
+grant, then asks the installed `rast-pro` package (app `pro`) for the server's
+entitlement at `GET /api/pro/entitlements/circuit-studio` over the
+peer-verified app socket. This sends only the app token, not a user identity.
+Only HTTP 200 with `{"allowed":true}` grants access. A negative decision
+returns 403; a missing or invalid answer returns 503. Active displays recheck
+at least every ten seconds while idle. Core periodically stops revoked or
+outdated simulators through `circuit.sock`, without needing permission to
+start one. The worker (`src/worker/circuit.rs`) accepts only the Core peer,
+runs a pinned image without networking and never mounts the account's home.
+Project files are read and saved through File Station.
+
+Compile & Run takes one Arduino C++ file (UTF-8, at most 64 KiB) and a board.
+The worker (`src/worker/circuit/compiler.rs`) passes it on stdin to a container
+that lives for one build: no network, no mounts, a read-only root and limits
+on memory, processors, processes and time. The compiler image is pinned when
+RAST is built (`RAST_CIRCUIT_COMPILER_IMAGE`) and loaded by the operator; it is
+not part of the package, and without it the request returns 503. The worker
+checks the 4 MiB flash image it gets back and puts it in the package's own
+workspace for that board. Core (`src/circuit/compile.rs`) stops nothing until
+the build succeeded and the account's session is still the one it started
+from, so a failed build leaves the running simulator alone. Compiling does not
+save the sketch: `.cpp` files are opened and saved through File Station, with
+the same revision check as projects.
+
+The app's circuit editor simulates without PICSimLab. `POST …/studio/run`
+(`src/circuit/studio.rs`) takes the project's files, its diagram and a board,
+builds first and changes nothing when the build finds mistakes, which it
+returns by file and line. A mistake can name the header a project lacks, so the
+window can offer it: a library's, or `tft_setup.h`, the settings of the screen
+TFT_eSPI is built with. The worker (`src/worker/circuit/studio.rs`) keeps one
+container for each account that has the editor open: the package's `lab/engine`
+in an image pinned in Core and loaded from the package. It has no network, a
+read-only root and one read-only folder of its own, where the worker puts the
+flash, the diagram and the name of the run. So a changed sketch starts in the
+container that is already there. An ESP32-P4 is run by a second program of the
+package, Espressif's emulator (`lab/esp-emu`), which the worker adds to that
+folder before the first sketch for one; only the editor has this board. `…/studio/prepare` gets that container and one
+for the compiler ready when the window opens; both end after ten minutes
+without use. The window talks to the engine through the display route, whose
+bytes Core and the worker pass on without reading them. Projects are `.circuit`
+files (JSON, at most 2 MiB), opened and saved like sketches. At most four
+simulations run at once, PICSimLab's included.
 
 Host API 16 is the app engine (`src/apphost/host_engine.rs`): an app package
 that declares `app.server.engine` and that an administrator allowed
@@ -183,7 +233,7 @@ that is not the package's. `POST /api/studio/projects/{id}/take-back` empties
 | --- | --- | --- | --- |
 | `rast.service` | `/usr/local/bin/rast serve` | `rast:rast` | HTTP API, embedded UI, SQLite, file storage, background jobs, backup scheduling, SSE event stream |
 | `rast-worker.service` | `/usr/local/bin/rast worker` | `rast-worker`, primary group `rast`, supplementary group `docker` | Privileged Docker operations for the Applications app |
-| `rast-domains.service` | `/usr/local/bin/rast domains` | `rast:rast` | The deployed web apps' domains alone (`apps_bind`), open while `rast.service` restarts or is stopped |
+| `rast-domains.service` | `/usr/local/bin/rast domains` | `rast:rast` | The deployed web apps' domains and apps' web addresses alone (`apps_bind`), open while `rast.service` restarts or is stopped |
 
 The units are installed from [`deploy/`](../deploy):
 [`rast.service`](../deploy/rast.service),
@@ -239,7 +289,7 @@ keeps it inactive in that case.
 | `src/backup/` | Tar.gz backup archives (`db`, `config`, `users`, `apps` scopes), verification, restore, scheduling/retention |
 | `src/packages/` | App Center: manifest schema and validation (`manifest.rs`), signed catalog fetch/verify with anti-rollback (`catalog.rs`), origin-checked downloads (`net.rs`), safe tar.gz/tar.xz/zip extraction (`archive.rs`), staged install, checks and atomic activation (`install.rs`), the sandbox for version checks (`sandbox.rs`), detection of the runtimes the operating system already has (`system.rs`) and of services the server runs by itself that App Center has an app for, such as its own MySQL (`host_service.rs`), installing and updating those with apt through the root helper, databases saved first (`host_update.rs` and its script `host_service.sh`), the login-shell PATH entry and runtime permissions (`shell.rs`), GitHub release inspection (`github.rs`), host detection, persistence and the `PackageManager` service (jobs, events, audit) |
 | `src/hardware/` | Hardware detection: inventory of CPU, memory, GPUs, accelerators, V4L2 devices and disks read from `/sys` and `/proc` (`detect.rs`, `gpu.rs`, `disks.rs`), the codec test plan and unit argv (`video.rs`), NVML and V4L2 queries (`inspect.rs`), the root helper's probe (`probe.rs`), the cached `Hardware` service behind `GET /api/hardware` (`mod.rs`), and live GPU metrics: unprivileged sysfs readers (`readings.rs`), the sleep policy that keeps GPUs asleep (`watch.rs`), Intel engine counters through `perf_event_open` (`pmu.rs`), NVML metrics (`nvml.rs`, which also holds the library wrapper the probe uses), the program of `rast-gpu-metrics.service` (`metrics_unit.rs`), and the sample's types and the helper's side: device set, unit template, start or adopt, relay (`metrics.rs`); and phase 3's hardware broker: grants and slot settings (`grants.rs`), request checks, device choice and refusals (`broker.rs`), the lease table (`leases.rs`), the broker task and the activity log entries (`lease_service.rs`) |
-| `src/apphost/` | App package servers: the unit and socket supervisor, the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`, sessions and chunked uploads in `host_sessions.rs`, web apps in `host_webapps.rs`) and the WebSocket pass-through (`ws.rs`) |
+| `src/apphost/` | App package servers: the unit and socket supervisor, the proxy to `app.sock`, the host API over `host.sock` (`host_api.rs`, hardware routes in `host_hardware.rs`, sessions and chunked uploads in `host_sessions.rs`, web apps in `host_webapps.rs`), the WebSocket pass-through (`ws.rs`) and an app's web addresses of its own (`site.rs`: one public folder at names an administrator chooses, answered by the `apps_bind` listener) |
 | `src/server_id.rs` | The server's own ID (`settings` row `server.id`), made once at the first start and kept for good; a package's license names it |
 | `src/update.rs` | GitHub-Release self-update with checksum verification, DB backup, atomic binary replacement and rollback of the binary |
 | `src/audit.rs` | Append-only audit log writer |

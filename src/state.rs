@@ -51,6 +51,8 @@ pub struct AppState {
     pub sessions: Arc<crate::sessions::service::Sessions>,
     /// VS Code workspaces (the code-server package; `crate::codeserver`).
     pub code: Arc<crate::codeserver::Workspaces>,
+    /// Serializes RAST Circuit Studio operations within one account only.
+    pub(crate) circuit: Arc<crate::circuit::Accounts>,
     /// Android phones (the android-emulator package), run the same way.
     pub phones: Arc<crate::codeserver::Workspaces>,
     /// The administrators whose phpMyAdmin is open on the server's own MySQL.
@@ -62,6 +64,9 @@ pub struct AppState {
     /// RAST DB Studio for each account's own databases
     /// ([`crate::codeserver::DB_STUDIO`]).
     pub dbstudio: Arc<crate::codeserver::Workspaces>,
+    /// The server side of the accounts' RAST Code
+    /// ([`crate::codeserver::EDITOR`]).
+    pub editor: Arc<crate::codeserver::Workspaces>,
 }
 
 impl AppState {
@@ -112,7 +117,11 @@ impl AppState {
         // Scheduled backups (disabled until the operator enables them).
         crate::backup::schedule::spawn(db.clone(), config.clone(), jobs.clone(), events.clone());
         // Realtime filesystem watcher (external File Station changes).
-        crate::realtime::watch::spawn(&config, db.clone(), events.clone());
+        storage.show_through(crate::realtime::watch::spawn(
+            &config,
+            db.clone(),
+            events.clone(),
+        ));
         // Realtime container/application reconciler (external Docker changes).
         crate::docker::reconcile::spawn(&config, db.clone(), docker.clone(), events.clone());
         // Docker's own change stream: outside changes reach Applications at once.
@@ -156,6 +165,7 @@ impl AppState {
             desk: Arc::default(),
             hardware,
             sessions,
+            circuit: Arc::default(),
             code: crate::codeserver::Workspaces::new(
                 &crate::codeserver::CODE,
                 &config_worker_socket,
@@ -177,6 +187,10 @@ impl AppState {
                 &crate::codeserver::DB_STUDIO,
                 &config_worker_socket,
             ),
+            editor: crate::codeserver::Workspaces::new(
+                &crate::codeserver::EDITOR,
+                &config_worker_socket,
+            ),
         };
         // Mail: the delivery queue, the fetcher and (when on) the SMTP server.
         crate::mail::start(&state);
@@ -184,6 +198,7 @@ impl AppState {
         crate::alerts::spawn(&state);
         // VS Code: stop idle workspaces and those of accounts without access.
         crate::codeserver::workspaces::spawn_reapers(&state);
+        crate::circuit::spawn_reaper(&state);
         // Web Apps: deploys that a restart ended, containers nobody needs.
         {
             let state = state.clone();

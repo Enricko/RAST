@@ -1,10 +1,10 @@
 //! The programs RAST runs for one account in a container of its own, next to
 //! its Terminal sandbox: VS Code ([`CODE`]), an Android phone ([`PHONE`]), a
-//! MySQL server ([`MYSQL`]), phpMyAdmin ([`PHPMYADMIN`]) and RAST DB Studio
-//! ([`DB_STUDIO`]). All come from App Center, work on the account's home
-//! folder, listen on a Unix socket only and are served by RAST to the
-//! signed-in account. What differs is written down here; everything else is
-//! shared.
+//! MySQL server ([`MYSQL`]), phpMyAdmin ([`PHPMYADMIN`]), RAST DB Studio
+//! ([`DB_STUDIO`]) and the server side of RAST Code ([`EDITOR`]). All come
+//! from App Center, work on the account's home folder, listen on a Unix
+//! socket only and are served by RAST to the signed-in account. What differs
+//! is written down here; everything else is shared.
 
 use std::{
     path::{Path, PathBuf},
@@ -270,6 +270,39 @@ pub static DB_STUDIO: Program = Program {
     ready: READY,
 };
 
+/// RAST Code (the `rast-code` package): what its window asks of the server,
+/// as the account and in its home folder and shared folders: terminals,
+/// searches, Git and language servers, over one WebSocket. The window itself
+/// is a page of RAST's own, and files go through File Station's API.
+pub static EDITOR: Program = Program {
+    name: "RAST Code",
+    id: "editor",
+    app_id: "rast-code",
+    package_id: "rast-code",
+    program: "bin/rast-code-server",
+    package_mount: "/opt/rast-code",
+    socket_mount: "/run/rast-editor",
+    socket_name: "http.sock",
+    url_prefix: "/api/rast-code/server",
+    limits: Limits::NONE,
+    adjustable: true,
+    // Its terminals run builds and coding agents, as VS Code's do.
+    pids: None,
+    tmp_mb: None,
+    max_running: MAX_RUNNING,
+    stop: StopWhen::WindowClosed(WINDOW_CLOSED_STOP),
+    kvm: false,
+    shares: true,
+    server_mysql: false,
+    launch: Launch::Serve,
+    keep_prefix: false,
+    // What runs in a terminal goes on without the window.
+    busy_path: Some("/busy"),
+    // Shells and their programs hear that it is over.
+    stop_grace: Some(5),
+    ready: READY,
+};
+
 /// The first version of the `rast-db` package that runs for one account
 /// ([`DB_STUDIO`]); an older one is the app server only.
 pub const DB_STUDIO_SINCE: &str = "0.4.0";
@@ -378,6 +411,7 @@ mod tests {
             (&MYSQL, "mysql"),
             (&PHPMYADMIN, "phpmyadmin"),
             (&DB_STUDIO, "dbstudio"),
+            (&EDITOR, "editor"),
         ] {
             assert_eq!(program.container(7), format!("rast-{id}-7"));
             assert_eq!(program.label_user(), format!("rast.{id}.user"));
@@ -414,7 +448,7 @@ mod tests {
         assert!(matches!(PHPMYADMIN.stop, StopWhen::WindowClosed(_)));
         assert!(PHPMYADMIN.keep_prefix && !MYSQL.keep_prefix && !CODE.keep_prefix);
         assert!(MYSQL.stop_grace.is_some() && CODE.stop_grace.is_none());
-        for program in [&CODE, &PHONE, &MYSQL, &PHPMYADMIN, &DB_STUDIO] {
+        for program in [&CODE, &PHONE, &MYSQL, &PHPMYADMIN, &DB_STUDIO, &EDITOR] {
             assert!(
                 program.ready < super::super::START_TIMEOUT,
                 "{}",
@@ -445,5 +479,22 @@ mod tests {
         assert_eq!(DB_STUDIO.app_id, "db");
         assert_eq!(DB_STUDIO.package_id, "rast-db");
         assert!(!crate::access::app_admin_only(DB_STUDIO.app_id));
+    }
+
+    #[test]
+    fn rast_code_is_made_like_vs_code() {
+        assert_eq!(
+            EDITOR.args("/home/alice"),
+            ["serve", "/run/rast-editor/http.sock"]
+        );
+        assert_eq!(EDITOR.stop, CODE.stop);
+        assert!(EDITOR.shares && EDITOR.adjustable && !EDITOR.kvm && !EDITOR.keep_prefix);
+        assert_eq!(EDITOR.pids, CODE.pids);
+        assert_eq!(EDITOR.tmp_mb, CODE.tmp_mb);
+        // What runs in its terminals is asked about before it stops.
+        assert_eq!(EDITOR.busy_path, Some("/busy"));
+        // It runs the account's code: granted like Terminal and VS Code.
+        assert!(!crate::access::app_default_allowed(EDITOR.app_id));
+        assert!(!crate::access::app_admin_only(EDITOR.app_id));
     }
 }

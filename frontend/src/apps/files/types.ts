@@ -16,17 +16,21 @@ export function isAccessError(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 403 || error.status === 404);
 }
 
+export const READ_ONLY_MESSAGE = "You can look at this folder but not change what is in it.";
+
 /**
  * Map API errors from file endpoints to user-facing text. Access denials and
  * hidden resources (403/404) get the same friendly "access changed" copy used
- * by the revocation flow instead of raw server messages.
+ * by the revocation flow instead of raw server messages; a folder that is
+ * only read-only says so.
  */
 export function friendlyFileError(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 403) return ACCESS_CHANGED_MESSAGE;
+    if (error.status === 403) return /write permission/i.test(error.message) ? READ_ONLY_MESSAGE : ACCESS_CHANGED_MESSAGE;
     if (error.status === 404) return ACCESS_CHANGED_ITEM_MESSAGE;
     if (error.status === 409) return error.message || "A name conflict prevented this operation.";
-    if (error.status === 413) return "Not enough storage quota for this operation.";
+    // 413 is a full quota or something over a size limit: the server says which.
+    if (error.status === 413 && /quota/i.test(error.message)) return "Not enough storage quota for this operation.";
     if (error.status === 0) return "Cannot reach the RAST server.";
     return error.message || `Request failed (${error.status})`;
   }
@@ -74,7 +78,11 @@ export interface ConflictInfo {
   name: string;
 }
 
-export type PreviewKind = "image" | "text" | "pdf";
+export type PreviewKind = "image" | "text" | "pdf" | "video" | "audio";
+
+/** What the server serves for the browser to play (`preview_kind`). */
+const VIDEO_EXTENSIONS = ["mp4", "m4v", "webm", "mov", "ogv", "mkv"];
+const AUDIO_EXTENSIONS = ["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac"];
 
 const TEXT_MIME_PREFIXES = [
   "text/",
@@ -134,6 +142,8 @@ export function previewKind(entry: FileEntry): PreviewKind | null {
   if (TEXT_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix))) return "text";
   const ext = extension(entry.name);
   if (ext && TEXT_EXTENSIONS.includes(ext)) return "text";
+  if (VIDEO_EXTENSIONS.includes(ext)) return "video";
+  if (AUDIO_EXTENSIONS.includes(ext)) return "audio";
   return null;
 }
 

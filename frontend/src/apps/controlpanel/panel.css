@@ -1070,3 +1070,13 @@
     width: 100%;
   }
 }
+
+/* A notice lines up with the page around it. */
+.cp-page .banner {
+  margin-inline: 0;
+}
+
+.share-member-icon {
+  display: inline-flex;
+  color: var(--text-dim);
+}

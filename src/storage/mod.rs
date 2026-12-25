@@ -20,6 +20,7 @@
 //! OWNER: teammate `backend-storage`.
 
 pub mod chunked;
+pub mod compress;
 pub mod counted;
 pub mod extract;
 pub mod links;
@@ -36,7 +37,7 @@ pub mod zipstream;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use sqlx::SqlitePool;
@@ -58,8 +59,12 @@ pub const MAX_PAGE_SIZE: i64 = 500;
 /// Search is bounded so it can never pin a runtime thread for minutes.
 pub const MAX_SEARCH_RESULTS: usize = 500;
 pub const MAX_SEARCH_DEPTH: usize = 12;
-/// Maximum number of paths accepted by a single copy/move/delete request.
-pub const MAX_BATCH_PATHS: usize = 100;
+/// Maximum number of paths accepted by a single copy/move/delete request: a
+/// whole page of a listing, so "Select all" always works.
+pub const MAX_BATCH_PATHS: usize = MAX_PAGE_SIZE as usize;
+/// Maximum number of paths in one zip download: they are in its address, which
+/// servers and proxies keep short.
+pub const MAX_ARCHIVE_PATHS: usize = 100;
 /// Maximum number of tree entries a single copy/move operation will enumerate.
 pub const MAX_TREE_ENTRIES: usize = 1_000_000;
 /// Maximum sizes accepted by the text preview endpoint.
@@ -88,8 +93,12 @@ pub struct Storage {
     pub upload_ttl_ms: i64,
     /// Each account's bytes by type of file ([`ops::usage`]).
     by_type: Arc<Mutex<HashMap<i64, Arc<counted::Counted<ops::ByType>>>>>,
+    /// Each account's bytes for its quota ([`quota::recalculate`]).
+    used: Arc<Mutex<HashMap<i64, Arc<counted::Counted<i64>>>>>,
     /// All bytes below the storage root.
     total: Arc<counted::Counted<u64>>,
+    /// The watcher that announces changes in the folders someone looks at.
+    folders: Arc<OnceLock<crate::realtime::watch::Folders>>,
 }
 
 impl Storage {
@@ -121,12 +130,42 @@ impl Storage {
             uploads: Arc::new(Mutex::new(HashMap::new())),
             upload_ttl_ms: chunked::UPLOAD_TTL_MS,
             by_type: Arc::default(),
+            used: Arc::default(),
             total: Arc::default(),
+            folders: Arc::default(),
         })
+    }
+
+    /// Announces changes in the folders that are shown from here on.
+    pub fn show_through(&self, folders: crate::realtime::watch::Folders) {
+        let _ = self.folders.set(folders);
+    }
+
+    /// These folders are about to be read and shown.
+    pub(crate) async fn look(&self, folders: Vec<PathBuf>) {
+        if let Some(watcher) = self.folders.get() {
+            watcher.look(folders).await;
+        }
+    }
+
+    /// The account's desktop is on a screen: its files are in `/Desktop`.
+    pub async fn look_at_desktop(&self, pool: &SqlitePool, user: &AuthUser) {
+        if let Ok(desktop) = self.resolve(pool, user, "/Desktop", Access::Read).await {
+            self.look(vec![desktop.physical]).await;
+        }
     }
 
     pub(crate) fn by_type_of(&self, user_id: i64) -> Arc<counted::Counted<ops::ByType>> {
         self.by_type
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(user_id)
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn used_of(&self, user_id: i64) -> Arc<counted::Counted<i64>> {
+        self.used
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(user_id)

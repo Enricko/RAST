@@ -1,11 +1,11 @@
-// Control Panel: profile, appearance, users, shared folders, storage, mail,
-// hardware, components, network, security (with its Certificate tab), alerts,
-// update, settings.
+// Control Panel: profile, appearance, users, shared folders, share links,
+// storage, mail, hardware, components, network, security (with its
+// Certificate tab), alerts, update, settings.
 // Laid out like a NAS or desktop settings app: the sidebar has a search box
 // (it finds pages and the tabs inside them: "iptables", "2fa", "dns"), your
 // account card (Profile), All settings, and the pages under quiet group
-// labels, each with a coloured icon tile. The window opens on All settings,
-// every page as a tile by group. Every value comes from the live API and
+// labels, each with a coloured icon tile. The window opens on All settings:
+// what needs attention, then every page as a tile by group. Every value comes from the live API and
 // every page updates by itself.
 
 import type { AppContext, AppDefinition } from "../../core/app";
@@ -17,6 +17,7 @@ import type { TabRenderer } from "./common";
 import { renderAppearanceTab } from "./appearance";
 import { renderComponentsTab } from "./components";
 import { renderHardwareTab } from "./hardware";
+import { renderLinksTab } from "./links";
 import { renderMailTab } from "./mail";
 import { pageTile, renderOverview } from "./overview";
 import { renderProfileTab } from "./profile";
@@ -38,6 +39,7 @@ const RENDERERS: Record<string, TabRenderer> = {
   appearance: renderAppearanceTab,
   users: renderUsersTab,
   shares: renderSharesTab,
+  links: renderLinksTab,
   storage: renderStorageTab,
   mail: renderMailTab,
   components: renderComponentsTab,
@@ -112,7 +114,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   const headerIcon = h("span", { class: "cp-header-icon" });
   const headerTitle = h("h2", { class: "cp-header-title" });
   const headerDetail = h("div", { class: "cp-header-detail small muted" });
-  const headerActions = h("div", { class: "cp-header-actions" });
+  let headerActions = h("div", { class: "cp-header-actions" });
   const content = h("div", { class: "cp-content", role: "region", ariaLabel: "Control Panel page" });
   const header = h(
     "header",
@@ -262,18 +264,22 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     ctx.saveState(nextSection ? { tab: tab.id, section: nextSection } : { tab: tab.id });
     renderNav();
     setHeader(tab);
-    headerActions.replaceChildren();
-    content.replaceChildren();
     cleanup?.();
     cleanup = undefined;
     const token = ++renderToken;
     const loading = h("div", { class: "cp-loading", role: "status" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading…"));
-    content.appendChild(loading);
+    // Every page gets its own place to draw in: one left before it finished
+    // loading finishes out of sight, not over the page that is open by then.
+    const host = h("div", { class: "cp-page" }, loading);
+    const actions = h("div", { class: "cp-header-actions" });
+    content.replaceChildren(host);
+    headerActions.replaceWith(actions);
+    headerActions = actions;
     try {
       const result = await tab.render({
         ctx,
-        host: content,
-        actions: headerActions,
+        host,
+        actions,
         section,
         open: (next, nextSection) => go(next, nextSection),
       });
@@ -288,7 +294,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
       cleanup = result;
     } catch (error) {
       if (token !== renderToken) return;
-      content.replaceChildren(
+      host.replaceChildren(
         h(
           "div",
           { class: "error-state" },
@@ -311,12 +317,13 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   };
   ctx.onPlace(goTo);
   ctx.onReopen(goTo);
-  await selectTab(active, section);
-
   ctx.onDispose(() => {
+    // A page still loading cleans up as soon as it is done.
+    renderToken += 1;
     cleanup?.();
     cleanup = undefined;
   });
+  await selectTab(active, section);
 }
 
 /** `{tab, section}` from launch parameters; older names lead to their new place. */

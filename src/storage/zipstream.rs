@@ -17,7 +17,10 @@ use std::{
     collections::HashSet,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use zip::{
@@ -250,6 +253,16 @@ pub fn write_zip<W: Write>(
     out: W,
     cancelled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
+    write_zip_counted(plan, out, cancelled, &AtomicU64::new(0))
+}
+
+/// [`write_zip`], adding up in `done` how much of the files it has read.
+pub fn write_zip_counted<W: Write>(
+    plan: &ArchivePlan,
+    out: W,
+    cancelled: &dyn Fn() -> bool,
+    done: &AtomicU64,
+) -> io::Result<()> {
     let mut zip = ZipWriter::new_stream(out);
     let mut buffer = vec![0u8; 64 * 1024];
     for item in &plan.items {
@@ -296,6 +309,7 @@ pub fn write_zip<W: Write>(
                 break;
             }
             zip.write_all(&buffer[..n])?;
+            done.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
     zip.finish().map_err(zip_error)?;

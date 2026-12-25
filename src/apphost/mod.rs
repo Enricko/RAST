@@ -32,7 +32,9 @@ pub mod host_hardware;
 pub mod host_sessions;
 pub mod host_webapps;
 pub mod migrate;
+pub mod pro;
 pub mod proxy;
+pub mod site;
 pub mod ws;
 
 use std::{
@@ -219,6 +221,10 @@ impl App {
             helper_opens_socket,
         };
         self.socket_opened.store(false, Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    pub(crate) fn trust_test_peer(&self, uid: u32) {
+        self.trust_peer(uid, false);
     }
     /// Tests: the app's server runs under `pid`.
     #[doc(hidden)]
@@ -489,6 +495,18 @@ fn new_token() -> String {
     hex::encode(bytes)
 }
 
+/// App packages come from the official catalog only. This preview build also
+/// opens RAST Circuit Studio and RAST Code from packages an operator installed
+/// by hand (`local`, which App Center shows as custom apps), since they have
+/// no signed release yet. RAST Pro still decides on the license of the former.
+/// Not for `main`.
+fn opens_app(package: &store::PackageRow) -> bool {
+    package.source == "official"
+        || (package.source == "local"
+            && [crate::circuit::APP_ID, crate::codeserver::EDITOR.package_id]
+                .contains(&package.id.as_str()))
+}
+
 async fn installed_apps(state: &AppState) -> crate::error::AppResult<Vec<Installed>> {
     let packages = store::packages(&state.db).await?;
     let versions = store::versions(&state.db, None).await?;
@@ -506,8 +524,7 @@ async fn installed_apps(state: &AppState) -> crate::error::AppResult<Vec<Install
         let Some(spec) = row.manifest.app.clone() else {
             continue;
         };
-        // App packages come from the official catalog only.
-        if package.source != "official" {
+        if !opens_app(&package) {
             continue;
         }
         out.push(Installed {
@@ -1332,6 +1349,54 @@ mod tests {
                 "RAST_IFLOW_CLIENT_ID"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_preview_apps_open_from_a_package_installed_by_hand() {
+        let rig = Rig::new(true).await;
+        for (id, source) in [
+            ("circuit-studio", "local"),
+            ("rast-code", "local"),
+            ("custom-circuit-studio", "local"),
+            ("from-github", "github"),
+            ("signed", "official"),
+        ] {
+            let mut manifest = crate::packages::manifest::tests::sample_app();
+            manifest["id"] = id.into();
+            manifest["app"]["id"] = id.into();
+            manifest["app"].as_object_mut().unwrap().remove("server");
+            let manifest = serde_json::from_value(manifest).unwrap();
+            store::record_install(
+                &rig.state.db,
+                store::NewVersion {
+                    manifest: &manifest,
+                    source,
+                    source_repo: None,
+                    target: "any",
+                    artifact_url: "https://example.test/a.tar.gz",
+                    artifact_sha256: "00",
+                    release_tag: None,
+                    install_path: "/nonexistent",
+                    size_bytes: 1,
+                    check_output: "",
+                    installed_by: "admin",
+                    installed_at: None,
+                },
+            )
+            .await
+            .unwrap();
+            store::set_default(&rig.state.db, id, Some("1.0.0"))
+                .await
+                .unwrap();
+        }
+        let mut open: Vec<String> = installed_apps(&rig.state)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|app| app.package_id)
+            .collect();
+        open.sort();
+        assert_eq!(open, ["circuit-studio", "rast-code", "signed"]);
     }
 
     #[test]

@@ -5,8 +5,8 @@ import { ApiError, apiErrorMessage } from "../../core/api";
 import { badge, pager, switchControl } from "../../core/components";
 import { debounce, h } from "../../core/dom";
 import {
-  bytesToGib,
   formField,
+  gibText,
   gibToBytes,
   parseGib,
   passwordField,
@@ -78,11 +78,14 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
   const content = h("div", { class: "syn-body" });
   host.append(h("div", { class: "syn-page" }, content));
 
-  async function load(): Promise<void> {
+  /** `quiet`: a live refresh keeps what is shown until there is something new. */
+  async function load(quiet = false): Promise<void> {
     const token = ++loadToken;
-    content.replaceChildren(
-      h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading your groups…")),
-    );
+    if (!quiet) {
+      content.replaceChildren(
+        h("div", { class: "loading-block" }, h("span", { class: "spinner" }), h("span", { class: "muted" }, "Loading your groups…")),
+      );
+    }
     try {
       const access = await ctx.api.get<EffectiveAccess>("/api/access/me", { page: 1, perPage: 25 });
       if (disposed || token !== loadToken) return;
@@ -126,7 +129,7 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
         panelSection("Apps", appBody),
       );
     } catch (error) {
-      if (disposed || token !== loadToken) return;
+      if (quiet || disposed || token !== loadToken) return;
       content.replaceChildren(
         h(
           "div",
@@ -141,7 +144,7 @@ async function renderUserGroupsSummaryTab(tab: TabRenderContext): Promise<() => 
 
   await load();
   const realtime = getRealtime(ctx.events);
-  const reload = debounceTask(() => void load(), 300);
+  const reload = debounceTask(() => void load(true), 300);
   const stops = [
     realtime.on("access.changed", () => reload.run()),
     realtime.on("group.changed", () => reload.run()),
@@ -165,6 +168,7 @@ export async function renderUsersTab(tab: TabRenderContext): Promise<() => void>
   let active: "users" | "groups" = requested.inner === "groups" || tab.section === "groups" ? "groups" : "users";
   let cleanup: (() => void) | void;
   let switched = false;
+  let shown = 0;
 
   const content = h("div", { class: "users-groups-content" });
   const strip = tabStrip(
@@ -187,19 +191,26 @@ export async function renderUsersTab(tab: TabRenderContext): Promise<() => void>
       cleanup();
       cleanup = undefined;
     }
-    content.replaceChildren();
-    actions.replaceChildren();
+    // Each view in a place of its own, as in index.ts: switching quickly
+    // must not leave one view's parts in the other.
+    const turn = ++shown;
+    const view = h("div", { class: "cp-page" });
+    const viewActions = h("div", { class: "cp-page" });
+    content.replaceChildren(view);
+    actions.replaceChildren(viewActions);
     const innerTab: TabRenderContext = {
       ...tab,
-      host: content,
-      actions,
+      host: view,
+      actions: viewActions,
       section: switched ? undefined : tab.section,
     };
     switched = true;
     try {
-      cleanup = active === "users" ? await renderUsersView(innerTab) : await renderGroupsView(innerTab);
+      const stop = active === "users" ? await renderUsersView(innerTab) : await renderGroupsView(innerTab);
+      if (turn === shown) cleanup = stop;
+      else stop();
     } catch (error) {
-      content.replaceChildren(
+      view.replaceChildren(
         h(
           "div",
           { class: "error-state" },
@@ -213,6 +224,7 @@ export async function renderUsersTab(tab: TabRenderContext): Promise<() => void>
 
   await switchView();
   return () => {
+    shown += 1;
     cleanup?.();
     cleanup = undefined;
   };
@@ -228,6 +240,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
   let query = "";
   let adminCount: number | null = null;
   let loadToken = 0;
+  /** Whether the table shows accounts, not a failure or nothing yet. */
+  let loaded = false;
   interface UserAccessEditorHandle {
     userId: number;
     isDirty(): boolean;
@@ -339,9 +353,11 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     }
   }
 
-  async function load(): Promise<void> {
+  /** `quiet`: a live refresh keeps the rows shown until there are new ones. */
+  async function load(quiet = false): Promise<void> {
     const token = ++loadToken;
-    renderLoading();
+    quiet &&= loaded;
+    if (!quiet) renderLoading();
     try {
       const response = await ctx.api.get<Page<User>>("/api/users", {
         page,
@@ -352,9 +368,10 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       const pageCount = Math.max(1, Math.ceil(response.total / perPage));
       if (page > pageCount && response.total > 0) {
         page = pageCount;
-        void load();
+        void load(quiet);
         return;
       }
+      loaded = true;
       renderRows(response.items);
       const start = response.total === 0 ? 0 : (response.page - 1) * response.perPage + 1;
       const end = Math.min(response.total, response.page * response.perPage);
@@ -363,7 +380,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       // One page needs no way to the next.
       footer.hidden = pageCount <= 1;
     } catch (error) {
-      if (token !== loadToken) return;
+      if (quiet || token !== loadToken) return;
+      loaded = false;
       tableBody.replaceChildren(
         h(
           "tr",
@@ -778,8 +796,10 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     });
   }
 
+  let openingEditor = false;
   async function openEditModalAsync(user: User): Promise<void> {
-    if (openAccessEditor) return;
+    if (openAccessEditor || openingEditor) return;
+    openingEditor = true;
     const isSelf = user.id === viewerId;
     const isLastAdminRole = adminCount === 1 && user.role === "admin" && user.active;
 
@@ -789,6 +809,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
     } catch (error) {
       ctx.toast.error(apiErrorMessage(error));
       return;
+    } finally {
+      openingEditor = false;
     }
     const accessData = data;
 
@@ -825,12 +847,13 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       if (isSelf) activeSwitch.el.title = "You cannot deactivate your own account.";
       if (isLastAdminRole) activeSwitch.el.title = "The last active administrator cannot be deactivated.";
     }
+    const quotaShown = gibText(user.quotaBytes);
     const quota = h("input", {
       class: "input",
       type: "number",
       min: "0",
-      step: "1",
-      value: String(bytesToGib(user.quotaBytes)),
+      step: "any",
+      value: quotaShown,
       dataset: { editField: "quota" },
     });
     const quotaField = formField({ label: "Storage quota (GiB)", control: quota, hint: "0 means unlimited." });
@@ -886,7 +909,8 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       displayName: displayInput.value.trim(),
       role: role.disabled ? user.role : (role.value as User["role"]),
       active: activeSwitch.isChecked(),
-      quotaBytes: gibToBytes(parseGib(quota.value)),
+      // The box shows a rounded number: left alone, the quota stays as it is.
+      quotaBytes: quota.value === quotaShown ? user.quotaBytes : gibToBytes(parseGib(quota.value)),
       mustChangePassword: forceChange.isChecked(),
     });
     const signature = (): string =>
@@ -921,6 +945,11 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
       if (!workflow || closing) return;
       paintCounts();
       workflow.markEdited();
+      refreshDirty();
+    }
+    function refreshDirty(): void {
+      // Once saved, the editor only waits to close.
+      if (!workflow || closing || workflow.state === "saved") return;
       const dirty = signature() !== savedSignature;
       const invalid = validationMessage();
       if (dirty && invalid) workflow.setValidationError(invalid);
@@ -1021,11 +1050,12 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
           baselineMembership = JSON.stringify((groupPicker ? groupPicker.selectedIds() : []).sort((a, b) => a - b));
           baselineRules = normalizeRuleSignature(rulesEditor.collect());
           void refreshAdminCount();
-          void load();
+          void load(true);
           window.setTimeout(() => close(), 700);
         },
+        // Not markDirty: that is for edits, and would clear a failed save's message.
         onStateChange: () => {
-          queueMicrotask(() => markDirty());
+          queueMicrotask(() => refreshDirty());
         },
       },
     );
@@ -1367,7 +1397,7 @@ async function renderUsersView(tab: TabRenderContext): Promise<() => void> {
   const realtime = getRealtime(ctx.events);
   const reloadUsers = debounceTask(() => {
     void refreshAdminCount();
-    void load();
+    void load(true);
   }, 350);
   // Sign-ins, lockouts and new passwords refresh the table; they are no
   // edit of the account, so an open access editor keeps quiet about them.

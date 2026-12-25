@@ -6,7 +6,12 @@
 
 use axum::{http::StatusCode, middleware, response::IntoResponse, routing::get, Router};
 
-use crate::{auth::middleware::require_auth, error::AppError, server, state::AppState};
+use crate::{
+    auth::middleware::{one_session, require_auth},
+    error::AppError,
+    server,
+    state::AppState,
+};
 
 pub mod alerts;
 pub mod android;
@@ -19,6 +24,7 @@ pub mod dbstudio;
 pub mod desktop;
 pub mod desktop_requests;
 pub mod docker;
+pub mod editor;
 pub mod events;
 pub mod files;
 pub mod fonts;
@@ -72,9 +78,11 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .merge(docker::routes())
         .merge(terminal::routes())
         .merge(code::routes())
+        .merge(crate::circuit::routes())
         .merge(android::routes())
         .merge(mysql::routes())
         .merge(dbstudio::routes())
+        .merge(editor::routes())
         .merge(host_terminal::routes())
         .merge(monitor::routes())
         .merge(alerts::routes())
@@ -127,12 +135,26 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             "/api/dbstudio/mine/{*rest}",
             axum::routing::any(crate::codeserver::proxy::serve_db_studio),
         )
+        // The server side of the account's RAST Code (`crate::codeserver::EDITOR`).
+        .route(
+            "/api/rast-code/server/{*rest}",
+            axum::routing::any(crate::codeserver::proxy::serve_editor),
+        )
         // Package Center apps: their windows, and their APIs (any
         // `/api/<segment>` RAST does not answer itself).
         .route("/api/appfiles", get(crate::apphost::proxy::windows))
         .route(
             "/api/appfiles/{app_id}/{version}/{revision}/{*path}",
             get(crate::apphost::proxy::files),
+        )
+        // Their web addresses of their own.
+        .route(
+            "/api/appsites/{app_id}",
+            get(crate::apphost::site::get).put(crate::apphost::site::put),
+        )
+        .route(
+            "/api/appsites/{app_id}/check",
+            axum::routing::post(crate::apphost::site::check),
         )
         .route(
             "/api/{segment}",
@@ -157,7 +179,18 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
             state.clone(),
             crate::security::autoblock::guard,
         ))
+        .layer(middleware::from_fn_with_state(state.clone(), one_session))
+        .layer(middleware::map_response(says_rast))
         .with_state(state)
+}
+
+/// Every answer says that RAST gives it, also through a web server in front
+/// of it: RAST Browser keeps the ports that lead to RAST closed by it.
+async fn says_rast(mut response: axum::response::Response) -> axum::response::Response {
+    response
+        .headers_mut()
+        .insert("x-rast", axum::http::HeaderValue::from_static("1"));
+    response
 }
 
 fn public_routes() -> Router<AppState> {
@@ -173,6 +206,11 @@ fn public_routes() -> Router<AppState> {
         .route(
             "/api/appweb/{key}/{*path}",
             get(crate::apphost::proxy::web_files),
+        )
+        // The same for pages of RAST Code's extensions.
+        .route(
+            "/api/rast-code/webview/{key}/{*path}",
+            get(crate::codeserver::webviews::serve),
         )
         .merge(studio::public_routes())
         .merge(links::public_routes())
