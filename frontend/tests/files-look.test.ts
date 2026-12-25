@@ -4,8 +4,8 @@ import test from "node:test";
 import { columnPaths } from "../src/apps/files/columns";
 import { EXPLORER_VIEWS, parseView, pickView, sameEntries } from "../src/apps/files/explorer";
 import { isTagColor, readTags, wouldTag } from "../src/apps/files/marks";
-import { isPlace, savedTabs } from "../src/apps/files/tabs";
-import { clearUndo, lastUndo, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "../src/apps/files/undo";
+import { isPlace, matchTabs, newTab, savedTabs } from "../src/apps/files/tabs";
+import { clearUndo, inTurn, lastUndo, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "../src/apps/files/undo";
 import type { FileEntry, FileRoot } from "../src/core/types";
 
 const roots: FileRoot[] = [
@@ -97,4 +97,32 @@ test("a list that came again counts as new only when something in it changed", (
   assert.ok(!sameEntries([file("a")], [file("a", 2)]));
   assert.ok(!sameEntries([file("a")], [file("a"), file("b")]));
   assert.ok(!sameEntries([file("a")], [{ ...file("a"), writable: false }]));
+});
+
+test("tabs that changed on another device keep their way back here", () => {
+  const [a, b] = [newTab<null>("/a"), newTab<null>("/b")];
+  a.history.visit("/a/in");
+  // The open tab went on: it is the same tab still.
+  const on = matchTabs([a, b], a, ["/a/in/deeper", "/b"], 0);
+  assert.ok(on.went && on.tabs[0] === a && on.tabs[1] === b);
+  // Another tab opened there.
+  const more = matchTabs([a, b], a, ["/a/in", "/b", "/c"], 2);
+  assert.ok(!more.went);
+  assert.deepEqual([more.tabs[0] === a, more.tabs[1] === b, more.tabs[2]?.history.location], [true, true, "/c"]);
+  // The open one was closed there.
+  const less = matchTabs([a, b], a, ["/b"], 0);
+  assert.ok(!less.went && less.tabs.length === 1 && less.tabs[0] === b);
+});
+
+test("undos wait for each other, also after one that failed", async () => {
+  const order: string[] = [];
+  const slow = inTurn(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    order.push("first");
+    throw new Error("no");
+  });
+  const next = inTurn(async () => void order.push("second"));
+  await assert.rejects(slow);
+  await next;
+  assert.deepEqual(order, ["first", "second"]);
 });

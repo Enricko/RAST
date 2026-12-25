@@ -52,6 +52,15 @@ export function takeUndo(): UndoStep | undefined {
   return step;
 }
 
+let running: Promise<unknown> = Promise.resolve();
+
+/** One after the other: a step's paths are right only once the later ones are undone. */
+export function inTurn(run: () => Promise<void>): Promise<void> {
+  const next = running.then(run, run);
+  running = next.catch(() => undefined);
+  return next;
+}
+
 export function clearUndo(): void {
   if (steps.length === 0) return;
   steps = [];

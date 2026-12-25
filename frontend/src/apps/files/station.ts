@@ -107,8 +107,8 @@ import { openProperties } from "./properties";
 import { Columns } from "./columns";
 import { FileMarks, isTagColor, tagLabel, TAGS, wouldTag, type RecentFile, type TagColor } from "./marks";
 import { quickPage } from "./quick-page";
-import { canAddTab, newTab, QUICK_PLACE, savedTabs, TabStrip, TAG_PLACE, TRASH_PLACE, type FileTab, type TabLook } from "./tabs";
-import { canUndo, clearUndo, lastUndo, onUndoChange, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "./undo";
+import { canAddTab, matchTabs, newTab, QUICK_PLACE, savedTabs, TabStrip, TAG_PLACE, TRASH_PLACE, type FileTab, type TabLook } from "./tabs";
+import { canUndo, clearUndo, inTurn, lastUndo, onUndoChange, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "./undo";
 
 type Section = "files" | "trash" | "quick";
 
@@ -762,7 +762,6 @@ export class FileStation {
       this.folderFilter = true;
       this.searchInput.value = reveal.name;
       this.pendingSelect = { path: reveal.path };
-      this.savePlace();
     }
     const several = this.pick ? null : savedTabs(this.ctx.params);
     const start = this.placeIn(this.ctx.params) ?? (this.pick || reveal ? this.path : QUICK_PLACE);
@@ -771,6 +770,7 @@ export class FileStation {
       this.tabs = several.places.map((place) => newTab(place));
       this.tab = this.tabs[several.open] as FileTab<KeptPlace>;
     }
+    if (reveal) this.savePlace();
     this.setWindowTitle();
     // The same window on another page (tab, device) went elsewhere.
     this.ctx.onPlace((params) => {
@@ -1002,20 +1002,16 @@ export class FileStation {
     const several = this.pick ? null : savedTabs(params);
     const place = several ? several.places[several.open] : this.placeIn(params);
     if (!place) return;
-    const before = this.tabs;
-    const tabs = (several?.places ?? [place]).map((wanted) => {
-      const had = before.find((tab) => tab.history.location === wanted) ?? newTab<KeptPlace>(wanted);
-      before.splice(before.indexOf(had), before.includes(had) ? 1 : 0);
-      return had;
-    });
-    // One tab that went to another place keeps its way back.
-    if (tabs.length === 1 && before.includes(this.tab)) {
-      this.tabs = [this.tab];
+    const at = several?.open ?? 0;
+    const { tabs, went } = matchTabs(this.tabs, this.tab, several?.places ?? [place], at);
+    if (went) {
+      // The open tab went there: its way back stays.
+      this.tabs = tabs;
       this.history.visit(place);
       await this.openPlace(place);
       return;
     }
-    const open = tabs[several?.open ?? 0] as FileTab<KeptPlace>;
+    const open = tabs[at] as FileTab<KeptPlace>;
     const same = open === this.tab;
     this.tabs = tabs;
     if (same) {
@@ -4503,8 +4499,12 @@ export class FileStation {
     };
   }
 
-  /** Take the last change back (Ctrl+Z). */
-  private async undo(): Promise<void> {
+  /** Take the last change back (Ctrl+Z), once the one before it is done. */
+  private undo(): Promise<void> {
+    return inTurn(() => this.takeBack());
+  }
+
+  private async takeBack(): Promise<void> {
     const step = takeUndo();
     if (!step) {
       this.ctx.toast.info("Nothing to undo.");

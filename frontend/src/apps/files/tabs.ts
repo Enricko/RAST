@@ -43,6 +43,27 @@ export function savedTabs(params: unknown): { places: string[]; open: number } |
   return { places, open };
 }
 
+/**
+ * The tabs for `places`, as another device left them. The ones here that show
+ * the same place stay as they are. `went`: the open tab has no match, so it is
+ * the one that went to `places[at]`, and takes that place in the list.
+ */
+export function matchTabs<Kept>(
+  tabs: Array<FileTab<Kept>>,
+  open: FileTab<Kept>,
+  places: string[],
+  at: number,
+): { tabs: Array<FileTab<Kept>>; went: boolean } {
+  const left = [...tabs];
+  const found = places.map((place) => {
+    const index = left.findIndex((tab) => tab.history.location === place);
+    return index < 0 ? null : (left.splice(index, 1)[0] ?? null);
+  });
+  const went = found[at] === null && left.includes(open);
+  if (went) found[at] = open;
+  return { tabs: found.map((tab, index) => tab ?? newTab<Kept>(places[index] ?? "/")), went };
+}
+
 export interface TabLook {
   label: string;
   title: string;
