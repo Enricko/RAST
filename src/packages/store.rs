@@ -167,7 +167,7 @@ pub fn same_owner(
 pub async fn record_install(pool: &SqlitePool, v: NewVersion<'_>) -> AppResult<()> {
     let now = db::now_ms();
     let manifest_json = serde_json::to_string(v.manifest).unwrap_or_default();
-    let mut tx = pool.begin().await?;
+    let mut tx = db::begin_write(pool).await?;
     let owner = sqlx::query("SELECT source, source_repo, publisher_id FROM packages WHERE id = ?")
         .bind(&v.manifest.id)
         .fetch_optional(&mut *tx)
@@ -446,6 +446,32 @@ mod tests {
             installed_by: "admin",
             installed_at: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_install_waits_for_the_write_of_someone_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = db::connect(&dir.path().join("p.db"), 4).await.unwrap();
+        sqlx::query("CREATE TABLE others (n INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let busy = pool.clone();
+        let others = tokio::spawn(async move {
+            loop {
+                sqlx::query("INSERT INTO others VALUES (1)")
+                    .execute(&busy)
+                    .await
+                    .unwrap();
+            }
+        });
+        let package = manifest("someone");
+        for _ in 0..200 {
+            record_install(&pool, new_version(&package, "official", None))
+                .await
+                .unwrap();
+        }
+        others.abort();
     }
 
     #[tokio::test]

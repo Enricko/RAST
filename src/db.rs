@@ -7,7 +7,7 @@ use std::{
 
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    Row, SqlitePool,
+    Row, Sqlite, SqlitePool, Transaction,
 };
 
 use crate::{config::Config, error::AppResult};
@@ -26,6 +26,14 @@ pub fn now_ms() -> i64 {
 /// Current Unix epoch in seconds.
 pub fn now_secs() -> i64 {
     now_ms() / 1000
+}
+
+/// Begin a transaction that reads before it writes, with the write lock taken
+/// at once. One that begins by reading is refused ("database is locked")
+/// without any wait when another write lands before its own: what it read is
+/// old by then.
+pub async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
 }
 
 /// Open (and migrate) the database used by the server and CLI.

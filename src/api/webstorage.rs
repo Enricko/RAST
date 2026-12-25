@@ -505,7 +505,7 @@ pub async fn commit_database(
         None => None,
     };
     let now = db::now_ms();
-    let mut tx = pool.begin().await?;
+    let mut tx = db::begin_write(pool).await?;
     let known: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM web_storage
          WHERE user_id = ? AND app_id = ? AND kind = 'meta' AND db = ? AND store = '' AND key = ''",
