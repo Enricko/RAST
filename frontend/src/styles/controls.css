@@ -1044,9 +1044,8 @@ input[type="radio"]:disabled {
   color: var(--text);
 }
 
-.cp-nav-item.is-active,
-.cp-nav-item[aria-selected="true"] {
-  background: var(--selection-strong);
+.cp-nav-item.is-active {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text);
 }
 
@@ -1055,14 +1054,10 @@ input[type="radio"]:disabled {
   outline-offset: -2px;
 }
 
-.cp-nav {
-  background: var(--surface-2);
-  border-right: 1px solid var(--border);
-}
-
+/* One calm surface: the sidebar, the title and the page. */
+.cp-nav,
 .cp-header {
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--surface-inset);
 }
 
 /* ------------------------------------------------------- dialogs & overlays */

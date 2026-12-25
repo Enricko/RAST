@@ -22,6 +22,7 @@ import { renderMailTab } from "./mail";
 import { pageTile, renderOverview } from "./overview";
 import { renderProfileTab } from "./profile";
 import { renderNetworkTab } from "./network";
+import { findRow, showRow, TAB_CHANGED } from "./panel";
 import { guardBar } from "./guard";
 import { renderSecurityTab } from "./security";
 import { renderSettingsTab } from "./settings";
@@ -112,7 +113,6 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     );
   }
 
-  const headerIcon = h("span", { class: "cp-header-icon" });
   const headerTitle = h("h2", { class: "cp-header-title" });
   const headerDetail = h("div", { class: "cp-header-detail small muted" });
   let headerActions = h("div", { class: "cp-header-actions" });
@@ -120,7 +120,6 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   const header = h(
     "header",
     { class: "cp-header" },
-    headerIcon,
     h("div", { class: "cp-header-text" }, headerTitle, headerDetail),
     headerActions,
   );
@@ -143,13 +142,22 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     buttons[(at + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
   };
 
-  const go = (tabId: string, nextSection?: string): void => {
+  const go = (tabId: string, nextSection?: string, row?: string): void => {
     if (search.value) search.value = "";
-    void selectTab(tabId, nextSection);
+    void selectTab(tabId, nextSection).then(() => {
+      if (row && active === tabId) revealRow(row);
+    });
   };
 
-  const navButton = (tab: TabDefinition, options: { section?: string; sub?: string } = {}): HTMLElement => {
-    const current = tab.id === active && (!options.section || options.section === section);
+  /** A setting's row, once the page has drawn it (some draw a moment later). */
+  const revealRow = (name: string, tries = 20): void => {
+    const row = findRow(content, name);
+    if (row) showRow(row);
+    else if (tries > 0) window.setTimeout(() => revealRow(name, tries - 1), 100);
+  };
+
+  const navButton = (tab: TabDefinition, options: { section?: string; sub?: string; row?: string } = {}): HTMLElement => {
+    const current = !options.row && tab.id === active && (!options.section || options.section === section);
     const label = labelOf(tab);
     const button = h(
       "button",
@@ -158,16 +166,13 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
         type: "button",
         // Tooltip for the narrow-window icon rail (the label stays the accessible name).
         title: options.sub ? `${label} › ${options.sub}` : label,
-        onClick: () => go(tab.id, options.section),
+        onClick: () => go(tab.id, options.section, options.row),
         onKeyDown: moveFocus,
       },
       pageTile(tab.icon, tab.tint),
-      h(
-        "span",
-        { class: "cp-nav-label" },
-        label,
-        options.sub ? h("span", { class: "cp-nav-sub" }, ` › ${options.sub}`) : null,
-      ),
+      options.row
+        ? h("span", { class: "cp-nav-label cp-nav-setting" }, h("span", { class: "cp-nav-row" }, options.row), h("span", { class: "cp-nav-sub" }, options.sub ? `${label} › ${options.sub}` : label))
+        : h("span", { class: "cp-nav-label" }, label, options.sub ? h("span", { class: "cp-nav-sub" }, ` › ${options.sub}`) : null),
     );
     if (current) button.setAttribute("aria-current", "page");
     return button;
@@ -204,7 +209,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     if (query) {
       const found = findPages(query, isAdmin).flatMap((hit) => {
         const tab = tabOf(hit.tab);
-        return tab ? [navButton(tab, { section: hit.section, sub: hit.sub })] : [];
+        return tab ? [navButton(tab, { section: hit.section, sub: hit.sub, row: hit.row })] : [];
       });
       navList.replaceChildren(
         found.length
@@ -250,10 +255,37 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     }
   });
 
+  /**
+   * "Security › Sign-in & Blocking › Auto Block": the page and the tabs that
+   * are open on it, as the tabs themselves say. The page's name leads back to
+   * its first tab.
+   */
+  const showPath = (title: string): void => {
+    const strips = content.querySelectorAll<HTMLElement>(".syn-page > .syn-tabs, .syn-page > .sec-second > .syn-tabs");
+    const parts: string[] = [];
+    for (const strip of strips) {
+      const open = strip.querySelector<HTMLElement>(".syn-tab.is-active");
+      const name = open?.firstChild?.textContent?.trim() ?? "";
+      // The first tab of a page is the page.
+      if (name && (strip.querySelector(".syn-tab") !== open || parts.length)) parts.push(name);
+    }
+    const crumb = (name: string, onClick?: () => void): HTMLElement =>
+      onClick ? h("button", { class: "cp-crumb", type: "button", onClick }, name) : h("span", { class: "cp-crumb is-here" }, name);
+    headerTitle.replaceChildren(
+      ...[title, ...parts].flatMap((name, index, all) => [
+        ...(index ? [h("span", { class: "cp-crumb-sep", ariaHidden: true }, "›")] : []),
+        crumb(name, index === 0 && all.length > 1 ? () => go(active) : undefined),
+      ]),
+    );
+  };
+  content.addEventListener(TAB_CHANGED, () => {
+    const tab = tabOf(active);
+    if (tab) showPath(labelOf(tab));
+  });
+
   const setHeader = (tab: TabDefinition): void => {
     const title = labelOf(tab);
-    headerIcon.replaceChildren(pageTile(tab.icon, tab.tint, "md"));
-    headerTitle.textContent = title;
+    showPath(title);
     headerDetail.textContent = pageDescription(tab.id, isAdmin);
     ctx.setTitle(tab.id === OVERVIEW ? "Control Panel" : `Control Panel — ${title}`);
   };
@@ -295,6 +327,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
       // replacing it would otherwise keep "Loading…" on top forever.
       loading.remove();
       cleanup = result;
+      showPath(label);
     } catch (error) {
       if (token !== renderToken) return;
       host.replaceChildren(
@@ -314,8 +347,8 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   // notification opened the Control Panel at a page.
   const goTo = (next: unknown): void => {
     const place = placeOf(next);
-    if (place.tab && (place.tab !== active || (place.section && place.section !== section))) {
-      void selectTab(place.tab, place.section);
+    if (place.tab && (place.row || place.tab !== active || (place.section && place.section !== section))) {
+      go(place.tab, place.section, place.row);
     }
   };
   ctx.onPlace(goTo);
@@ -328,16 +361,18 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     cleanup = undefined;
   });
   await selectTab(active, section);
+  if (params.row) revealRow(params.row);
 }
 
-/** `{tab, section}` from launch parameters; older names lead to their new place. */
-function placeOf(raw: unknown): { tab?: string; section?: string } {
-  const value = (raw ?? {}) as { tab?: unknown; section?: unknown };
+/** `{tab, section, row}` from launch parameters; older names lead to their new place. */
+function placeOf(raw: unknown): { tab?: string; section?: string; row?: string } {
+  const value = (raw ?? {}) as { tab?: unknown; section?: unknown; row?: unknown };
+  const row = typeof value.row === "string" ? value.row : undefined;
   let tab = typeof value.tab === "string" ? value.tab : undefined;
   let section = typeof value.section === "string" ? value.section : undefined;
   if (tab === "certificates") {
     tab = "security";
     section = "certificate";
   }
-  return { tab, section };
+  return { tab, section, row };
 }
