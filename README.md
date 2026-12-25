@@ -40,7 +40,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 - **A real desktop in the browser** — windows, taskbar, pinned apps, a phone layout, light and dark themes, wallpapers, and every window kept in sync live across tabs and devices.
 - **NAS-grade access control** — groups, shared-folder and app rules, per-user overrides with an **Effective Access** inspector, live revocation and a full activity log.
 - **An AI assistant that works in your apps** — **RAST AI** chats with the models you connect, uses your files, a browser and the server's tools, and writes in your own WordCraft window while you watch and edit.
-- **Extensible with App Center** — verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig and more), RAST AI, and web apps such as **WordCraft** and **PdfCraft**, all opening and saving your RAST files.
+- **Extensible with App Center** — verified language runtimes (Python, Go, Node.js, Rust, Java, .NET, Bun, Zig and more), **RAST AI**, **RAST Browser**, **RAST DB Studio**, and web apps such as **WordCraft** and **PdfCraft**, which open and save your RAST files.
 - **Security-first defaults** — no default password, Argon2id, 2-factor sign-in, an isolated Docker worker, firewall and fail2ban tools in Control Panel, and signed build provenance on every release.
 
 ---
@@ -71,8 +71,10 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 | App | What it does |
 | --- | --- |
 | **RAST AI** | An AI assistant for every account: 26 model providers (API keys or plan sign-ins, several accounts each with round robin), agents and skills, memory between chats, files and artifacts, a sandboxed web browser, GitHub, usage limits per account, and group spaces. It works inside apps: in **WordCraft** it writes in your own window while you watch and edit, and its work goes on when your browser closes. |
+| **RAST Browser** | A web browser in a RAST window: tabs, search, favorites, files to save, full screen, and video with sound. The browser you are in draws the pages, and the server passes their connections on. Links in RAST's apps open in it, and administrators also reach the programs on this server's `localhost`, wherever they are. Needs RAST 0.15.2 and two web addresses, which an administrator chooses the first time it opens. |
+| **RAST DB Studio** | PostgreSQL, MySQL, MariaDB and SQLite in one window: each account's own databases and, for administrators, this server's and other servers'. SQL editors with completion and query plans, a query builder, rows to edit, ER diagrams, a comparison of two databases that writes the migration, CSV, JSON and SQL import, and backups and restores. |
 | **WordCraft** · **PdfCraft** | Word-style documents and PDFs in a desktop window. They open and save your RAST files, save by themselves (**AutoSave**), and WordCraft gets Word's and Google Docs' fonts. |
-| **Runtimes** | Python, PHP, Go, Node.js, Rust, Java (Temurin), Kotlin, C/C++, Zig, .NET, Bun, Deno, Flutter/Dart, Composer, CMake, Gradle and Maven, each in several versions, on every account's `PATH`. |
+| **Runtimes** | Python, PHP, Go, Node.js, Rust, Java (Temurin), Kotlin, C/C++, Zig, .NET, Bun, Deno, Flutter/Dart, Composer, CMake, Gradle and Maven, each in several versions, on every account's `PATH`, and PostgreSQL. |
 
 Everything updates live: one authenticated event stream per tab keeps files, apps, containers, backups, logs and settings current, including changes made outside RAST.
 
