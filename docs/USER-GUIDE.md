@@ -98,6 +98,22 @@ settings that are yours. Server owners set RAST up with
   the taskbar to reach the rest; connection status, full screen and the theme
   are in the account menu (your picture, at the end of the taskbar).
 
+### Links
+
+With RAST Browser installed and set up, a link to a website opens there,
+whichever app it is in: in a new tab of its window, or in a new window. Without
+it, links open in a new tab of the browser you use RAST in. That browser also
+gets:
+
+- links you click with Ctrl, ⌘ or Shift held, or with the middle button;
+- what needs your RAST sign-in (downloads, previews, web apps at RAST's own
+  address) and devices on your own network;
+- a page you send there: *More → Open in your own browser* in RAST Browser, for
+  websites that turn servers away and for signing in to accounts that matter.
+
+Links to this server's `localhost`, such as the ports in Docker, open in RAST
+Browser for administrators.
+
 ## File Station
 
 Your files: **Home** is yours alone; **Shared folders** are the ones an
@@ -307,7 +323,8 @@ colours and cursor under the gear. A pasted picture or a file dropped on a
 shell, in Terminal and in VS Code's terminals, is uploaded to
 `.cache/rast-paste/` in your home folder and typed as its path (Claude Code
 shows it as the picture); files dragged from File Station are typed as their
-own paths.
+own paths. A web address in a shell opens with a click, and pointing at it says
+where it leads.
 
 - **Administrators** get root shells once the root helper is on
   (`sudo rast terminal enable` on the server).

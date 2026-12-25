@@ -92,7 +92,6 @@ export function openAddress(url: string, own = false): void {
  */
 export function followLinks(page: Window & typeof globalThis, open: (address: Address) => boolean): () => void {
   const over = new AbortController();
-  const { signal } = over;
   const rast = page.location.origin;
   const known = new WeakSet<Document>();
 
@@ -101,7 +100,9 @@ export function followLinks(page: Window & typeof globalThis, open: (address: Ad
     return address !== null && open(address);
   };
 
-  const follow = (win: Window & typeof globalThis): void => {
+  // (A frame goes with what follows it: held on to from here, a closed VS Code
+  // would stay in memory for as long as the desktop is open.)
+  const follow = (win: Window & typeof globalThis, signal?: AbortSignal): void => {
     known.add(win.document);
     let ends = new AbortController();
     win.addEventListener(
@@ -140,7 +141,7 @@ export function followLinks(page: Window & typeof globalThis, open: (address: Ad
       if (alone && address && win.navigator.userActivation?.isActive !== false && show(String(address), win.document.baseURI)) return null;
       return native.call(win, address, target, features);
     };
-    signal.addEventListener("abort", () => (win.open = native));
+    signal?.addEventListener("abort", () => (win.open = native));
 
     // Each page that a frame loads, when it is one of RAST's address.
     win.document.addEventListener(
@@ -154,6 +155,6 @@ export function followLinks(page: Window & typeof globalThis, open: (address: Ad
     );
   };
 
-  follow(page);
+  follow(page, over.signal);
   return () => over.abort();
 }
