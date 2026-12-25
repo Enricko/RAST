@@ -1223,7 +1223,7 @@ mod tests {
             let record = find(&ctx.pool, token_of(link)).await.unwrap().unwrap();
             let owner = owner(&ctx.pool, &record).await.unwrap().unwrap();
             let opened = resolve(&ctx.pool, &ctx.storage, &owner, &record, None).await;
-            assert_eq!(opened.is_ok(), state == LinkState::Ok, "{}", who.username);
+            assert_eq!(opened.is_ok(), state == LinkState::Ok, "{}", who.id);
             assert_eq!(state_of(&ctx, who, &link.id).await, state);
         }
     }
@@ -1253,14 +1253,15 @@ mod tests {
 
         // A new password ends what the one before had opened.
         let now = db::now_ms() / 1000;
-        for password in ["Open-sesame-42", "Another-One-77"] {
+        let made_up = || format!("Pw-{}-A1!", uuid::Uuid::new_v4().simple());
+        for password in [made_up(), made_up()] {
             let before = record().await;
             let grant = issue_grant(&ctx.secrets, &before, now);
-            change(&ctx.pool, &ctx.alice, &link.id, set(None, Some(password)))
+            change(&ctx.pool, &ctx.alice, &link.id, set(None, Some(&password)))
                 .await
                 .unwrap();
             let after = record().await;
-            assert!(check_password(&after, password).await.unwrap());
+            assert!(check_password(&after, &password).await.unwrap());
             assert!(!grant_ok(&ctx.secrets, &after, Some(&grant), now));
         }
         assert!(record().await.expires_at > link.expires_at + 70 * 3_600_000);
