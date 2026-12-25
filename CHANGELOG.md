@@ -33,6 +33,20 @@ this file by `scripts/changelog-section.sh`.
   RAST's own, so an app can show what it does not trust. Only RAST's own page
   may show such an address in a frame. RAST Browser is the first to use it,
   for websites and for this server's localhost.
+- **Links open in RAST Browser.** With RAST Browser installed and its addresses
+  chosen, a link to a website opens there, in a new tab of the window that is
+  open: from RAST's own apps, from app packages, VS Code, mail messages, and
+  WordCraft and PdfCraft. Without it, or where RAST is open at another address,
+  links open in a new tab of your own browser as before. So they do with
+  Ctrl, ⌘ or Shift held. An app package takes this part by naming `web` or
+  `localhost` in `window.opens`
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#links)).
+- **Docker's ports open wherever you are.** For administrators with RAST
+  Browser, the published ports in Docker lead to this server's localhost, also
+  when RAST is open through a tunnel or a domain.
+- **Addresses in terminals are links.** A web address printed in Terminal or in
+  a container's terminal opens with a click. Pointing at a link says where it
+  leads.
 - **A neighbour's cookie signs nobody out.** A page at another name under
   RAST's domain (a web app, RAST Browser) can set a session cookie for the
   whole domain, which browsers may send before RAST's own: of several, the one

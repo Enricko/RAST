@@ -117,6 +117,8 @@ export interface WebBridgeHooks {
   save?(save: WebSave): void;
   dirty?(dirty: boolean): void;
   failed?(error: string): void;
+  /** A link to a website was followed; `own`: with a modifier key, for the person's own browser. */
+  link?(url: string, own: boolean): void;
   /** A desktop notification raised by the web app (`<app>:notify` or `window.rastNotify`). */
   notify?(notification: WebNotification): void;
   /** What the page stores (`web-storage.ts`): the answer to send back. */
@@ -213,6 +215,9 @@ export class WebBridge {
         break;
       case "autosave-placed":
         this.hooks.autosavePlaced?.(data.placed === true);
+        break;
+      case "link":
+        if (typeof data.url === "string" && /^https?:\/\//i.test(data.url)) this.hooks.link?.(data.url, data.own === true);
         break;
       case "failed":
         this.hooks.failed?.(typeof data.error === "string" ? data.error : "");

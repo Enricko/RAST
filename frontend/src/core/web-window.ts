@@ -29,6 +29,7 @@ import type { AppContext, AppInstance } from "./app";
 import { switchControl } from "./components";
 import { h } from "./dom";
 import { appIconSvg } from "./icons";
+import { openAddress } from "./links";
 import { errorMessage } from "./ui";
 import {
   appFileUrl,
@@ -340,6 +341,10 @@ export function mountWebPage(ctx: AppContext, window: WebWindow, page: string): 
             persist: item.persist,
           });
         }
+      },
+      // As for any page, only while the person does something.
+      link: (url, own) => {
+        if (navigator.userActivation?.isActive !== false) openAddress(url, own);
       },
       storage: (request) => storage.handle(request),
       pick: (request) => choose(request),

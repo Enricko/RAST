@@ -237,8 +237,7 @@ export class WindowManager {
     if (options.singleton) {
       const existing = this.findByApp(app.id);
       if (existing) {
-        if (existing.minimized) this.restore(existing.id);
-        this.focus(existing.id);
+        this.reveal(existing.id);
         return this.handle(existing);
       }
     }
@@ -536,6 +535,12 @@ export class WindowManager {
       other.el.classList.toggle("is-focused", other.id === id);
     }
     this.emitChange();
+  }
+
+  /** Bring a window forward, also from the taskbar. */
+  reveal(id: string): void {
+    if (this.records.get(id)?.minimized) this.restore(id);
+    this.focus(id);
   }
 
   private restore(id: string): void {

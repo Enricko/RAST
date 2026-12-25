@@ -1869,7 +1869,7 @@ async fn install_app_with_a_site(server: &Server) -> PathBuf {
     raw.as_object_mut().unwrap().remove("runtime");
     raw["app"] = json!({
         "id": "siteapp",
-        "window": {"entry": "ui/app.js", "sdk": 1},
+        "window": {"entry": "ui/app.js", "sdk": 1, "opens": ["web"]},
         "site": {
             "folder": "site",
             "addresses": [
@@ -2005,6 +2005,20 @@ async fn an_app_has_web_addresses_of_its_own() {
     assert_eq!(body["rast"], "https://rast.test");
     let (status, ..) = visit(&server, "GET", "browser.example.com", "/", &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // The desktop reads the same with the app's window: links go to an app
+    // that opens them once its pages can show.
+    let windows = |headers: HeaderMap| {
+        let server = &server;
+        async move {
+            let (status, body) = server.request("GET", "/api/appfiles", None, headers).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["apps"][0].clone()
+        }
+    };
+    let window = windows(user.clone()).await;
+    assert_eq!(window["opens"], json!(["web"]));
+    assert_eq!(window["site"]["addresses"][0]["host"], Value::Null);
+    assert_eq!(window["site"]["rast"], "https://rast.test");
 
     // Administrators choose.
     let names =
@@ -2031,6 +2045,11 @@ async fn an_app_has_web_addresses_of_its_own() {
         told |= event.kind == "app.site" && event.data["app"] == "siteapp";
     }
     assert!(told, "app.site is published");
+    let window = windows(user.clone()).await;
+    assert_eq!(
+        window["site"]["addresses"][1]["host"],
+        "browser-local.example.com"
+    );
 
     // The folder's files, and only those.
     let https = [("x-forwarded-proto", "https")];
