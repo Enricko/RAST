@@ -22,6 +22,7 @@ import { renderMailTab } from "./mail";
 import { pageTile, renderOverview } from "./overview";
 import { renderProfileTab } from "./profile";
 import { renderNetworkTab } from "./network";
+import { guardBar } from "./guard";
 import { renderSecurityTab } from "./security";
 import { renderSettingsTab } from "./settings";
 import { renderSharesTab } from "./shares";
@@ -123,7 +124,9 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
     h("div", { class: "cp-header-text" }, headerTitle, headerDetail),
     headerActions,
   );
-  const main = h("div", { class: "cp-main" }, header, content);
+  // A firewall change waits for an answer on every page.
+  const guard = isAdmin ? guardBar(ctx) : null;
+  const main = h("div", { class: "cp-main" }, header, guard?.el ?? null, content);
   ctx.root.append(nav, main);
 
   const labelOf = (tab: TabDefinition): string => pageLabel(tab, isAdmin);
@@ -320,6 +323,7 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
   ctx.onDispose(() => {
     // A page still loading cleans up as soon as it is done.
     renderToken += 1;
+    guard?.stop();
     cleanup?.();
     cleanup = undefined;
   });

@@ -9,6 +9,30 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
+### Added
+
+- **Security has an Overview** that checks the server like a NAS's security
+  advisor: administrators without 2-factor sign-in, the firewall, ports open to
+  everyone, SSH, certificates, updates and backups. Every finding has a button
+  that leads to its fix.
+- **Ports**: every port in use with its program or container and who can reach
+  it (only this server, your network, Tailscale or everyone), with **Open**,
+  **Change** and **Close** on the row. **Open a port** starts from a service
+  instead of numbers and addresses.
+- **A firewall change can no longer lock you out.** RAST asks "Still
+  connected?" after each one and puts the old rules back after a minute without
+  an answer, also when RAST itself has stopped. This covers the rule list and
+  the firewall's switch too. Closing SSH, or the port you came in by, asks first.
+- **Ports that Docker opens** past the firewall are shown as open, and RAST can
+  close them or limit them to your network and Tailscale, also after a restart.
+- **Automatic security updates** (unattended-upgrades) install with one click.
+
+### Changed
+
+- Control Panel → Security has five tabs instead of eight: Overview, Ports &
+  Firewall, Certificates, Sign-in & Blocking and Advanced. Older links and
+  search lead to the same pages.
+
 ### Security
 
 - **The DKIM key library is up to date.** `mail-auth` 0.17 brings `rsa` 0.10,

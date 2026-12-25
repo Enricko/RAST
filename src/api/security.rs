@@ -9,15 +9,21 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    auth::{AdminUser, ClientIp},
+    auth::{AdminUser, ClientIp, PeerAddr},
     error::AppResult,
-    security::{autoblock, certs, fail2ban, firewall, policy},
+    security::{advisor, autoblock, certs, fail2ban, firewall, guard, policy, ports},
     state::AppState,
 };
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/security/firewall", get(get_firewall))
+        .route("/api/security/advisor", get(get_advisor))
+        .route("/api/security/ports", get(get_ports))
+        .route("/api/security/ports/access", post(port_access))
+        .route("/api/security/guard", get(get_guard))
+        .route("/api/security/guard/keep", post(guard_keep))
+        .route("/api/security/guard/undo", post(guard_undo))
         .route("/api/security/fail2ban/unban", post(unban))
         .route("/api/security/fail2ban/ban", post(ban))
         .route("/api/security/fail2ban/service", post(fail2ban_service))
@@ -69,6 +75,69 @@ async fn get_firewall(
     let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
     let report = firewall::report(&state, fresh).await;
     Json(firewall::report_json(&report))
+}
+
+/// GET /api/security/advisor — what is safe and what needs a look.
+async fn get_advisor(State(state): State<AppState>, _admin: AdminUser) -> Json<Value> {
+    Json(advisor::view(&state).await)
+}
+
+/// GET /api/security/ports — every port in use and who reaches it.
+async fn get_ports(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(query): Query<FirewallQuery>,
+) -> Json<Value> {
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let report = ports::report(&state, fresh).await;
+    Json(ports::report_json(&report))
+}
+
+/// POST /api/security/ports/access — `{proto, port, access: {network,
+/// tailscale, everyone}, name, dropOthers, preview}`: who may use a port.
+async fn port_access(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    Json(body): Json<ports::AccessBody>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(ports::set_access(&state, &admin.0, ip.0, body).await?))
+}
+
+/// GET /api/security/guard — a firewall change that waits for "keep".
+async fn get_guard(_admin: AdminUser) -> Json<Value> {
+    Json(guard::view())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct KeepBody {
+    /// Keep it though this device could not come back.
+    pub anyway: bool,
+}
+
+/// POST /api/security/guard/keep — `{anyway}`: still connected, so the
+/// change stays.
+async fn guard_keep(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+    peer: PeerAddr,
+    Json(body): Json<KeepBody>,
+) -> AppResult<Json<Value>> {
+    let peer = Some(peer.0.ip().to_canonical());
+    Ok(Json(
+        guard::keep(&state, &admin.0, &ip.as_string(), peer, body.anyway).await?,
+    ))
+}
+
+/// POST /api/security/guard/undo — the rules from before, now.
+async fn guard_undo(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    ip: ClientIp,
+) -> AppResult<Json<Value>> {
+    Ok(Json(guard::undo(&state, &admin.0, &ip.as_string()).await?))
 }
 
 #[derive(Debug, Deserialize)]

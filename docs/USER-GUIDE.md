@@ -690,10 +690,33 @@ shared by people who can change them, whether new links need a password, and
 how long a link may last. A link whose owner may no longer share **pauses**,
 and works again when they may.
 
-**Security** (administrators) has tabs for sign-in and session policy,
-2-factor and lockout rules, the firewall (ufw), iptables, fail2ban, **Auto
-Block** of addresses that keep guessing, SSL certificates and their expiry,
-and CPU mitigations. fail2ban, ufw and CPU microcode install with one click.
+**Security** (administrators) has five tabs:
+
+- **Overview** checks the server and says what to fix first: administrators
+  without 2-factor sign-in, the firewall, ports open to everyone, SSH,
+  certificates, updates and backups. Every finding has a button to the page,
+  or the install, that deals with it.
+- **Ports & Firewall** lists every port in use with the program or container
+  behind it and who can reach it: only this server, your network, Tailscale or
+  everyone. **Open a port** starts from a service ("Minecraft"); **Change** and
+  **Close** are on every row, and **Show the commands** tells what RAST runs.
+  Docker opens its ports past the firewall (ufw); RAST shows that and can close
+  them too. The **Firewall** part turns ufw on and off, lists every rule and
+  shows what was turned away.
+- **Certificates** watches the SSL certificates of your domains.
+- **Sign-in & Blocking** holds session, 2-factor and lockout rules, **Auto
+  Block** of addresses that keep guessing, and fail2ban for SSH.
+- **Advanced** shows iptables and the CPU's protections.
+
+**A firewall change asks "Still connected?"** Press **Keep** and it stays.
+Without an answer within a minute the old rules return by themselves, also when
+your browser, or RAST itself, no longer answers. So a mistake never locks you
+out for longer than a minute. Opening a port reaches your own network and
+Tailscale; visitors from the internet stop at your router, so for them use a
+domain (a tunnel needs no open port) or let the router pass the port on.
+
+The firewall, fail2ban, automatic security updates and CPU microcode install
+with one click.
 
 **Alerts** (administrators) tells you when the server needs attention: a
 disk filling up, CPU or memory staying high, or a Docker container that was

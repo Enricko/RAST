@@ -272,3 +272,221 @@
 .sec-chart {
   margin: 6px 0 4px;
 }
+
+/* ---- Second row of tabs -------------------------------------------------------- */
+
+/* Lighter than the first row: words with a line under the open one. */
+.sec-second {
+  margin: 2px 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sec-second:empty {
+  display: none;
+}
+
+.sec-second .syn-tabs {
+  display: flex;
+  gap: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.sec-second .syn-tab {
+  margin-bottom: -1px;
+  padding: 6px 1px 8px;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+}
+
+.sec-second .syn-tab.is-active {
+  border-bottom-color: var(--accent);
+  background: none;
+  box-shadow: none;
+}
+
+.sec-second .syn-tab.is-active::after {
+  content: none;
+}
+
+/* ---- Overview ------------------------------------------------------------------ */
+
+.sec-verdict {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 10px 0 4px;
+}
+
+.sec-verdict-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border-radius: 50%;
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 15%, transparent);
+}
+
+.sec-verdict.is-ok {
+  --tone: var(--ok);
+}
+
+.sec-verdict.is-warn {
+  --tone: var(--warning);
+}
+
+.sec-verdict.is-error {
+  --tone: var(--danger);
+}
+
+.sec-verdict-title {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.sec-checks,
+.sec-ports {
+  list-style: none;
+  margin: 0 -14px;
+  padding: 0;
+}
+
+.sec-check,
+.sec-port {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.sec-check + .sec-check,
+.sec-port + .sec-port {
+  border-top: 1px solid var(--border);
+}
+
+.sec-check-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.sec-check.is-ok .sec-check-icon {
+  color: var(--ok);
+}
+
+.sec-check.is-warn .sec-check-icon {
+  color: var(--warning);
+}
+
+.sec-check.is-danger .sec-check-icon {
+  color: var(--danger);
+}
+
+.sec-check-text,
+.sec-port-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.sec-check-title,
+.sec-port-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Ports --------------------------------------------------------------------- */
+
+.sec-ports-top {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sec-port {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.sec-port-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 190px;
+}
+
+.sec-port-who .syn-dot.is-off {
+  background: color-mix(in srgb, var(--text) 25%, transparent);
+}
+
+.sec-port-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 0 148px;
+}
+
+/* On a phone the buttons line up under the name. */
+@container (max-width: 480px) {
+  .sec-port-main {
+    flex-basis: 100%;
+  }
+
+  .sec-port-who {
+    flex: 1 1 auto;
+  }
+
+  .sec-port-actions {
+    flex: 0 0 auto;
+  }
+}
+
+.sec-ports {
+  container-type: inline-size;
+}
+
+.sec-ports-note {
+  margin: 0 0 8px;
+}
+
+.sec-access {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.sec-access legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.sec-access-result {
+  margin: 8px 0 0;
+  font-weight: 500;
+}
+
+.sec-commands {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sec-commands-box summary {
+  cursor: pointer;
+  color: var(--text-dim);
+}

@@ -1,8 +1,8 @@
 // Control Panel → Security → Firewall and Protection. Firewall reads the
 // report the root helper makes (GET /api/security/firewall): ufw and its
-// rules (Create / Delete change them; Install adds ufw), packets refused in
-// the last 24 hours and the ports open to other machines. The iptables and
-// fail2ban tabs read the same report (iptables.ts, fail2ban.ts). Protection
+// rules (Create / Delete change them; Install adds ufw) and packets refused
+// in the last 24 hours; ports.ts lists the ports. The iptables and fail2ban
+// tabs read the same report (iptables.ts, fail2ban.ts). Protection
 // holds Auto Block (addresses that keep failing to sign in to RAST).
 // Everything is live: pages look again every 15 seconds while visible and at
 // once on `security.changed`, and open dialogs redraw with them.
@@ -238,7 +238,7 @@ export async function liveReport(
   };
 }
 
-export function helperBanner(v: FirewallReport): HTMLElement {
+export function helperBanner(v: { helperError?: string }): HTMLElement {
   return h(
     "div",
     { class: "sec-helper" },
@@ -314,7 +314,6 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
   const general = h("div", {});
   const rules = h("div", {});
   const blockedBox = h("div", {});
-  const portsBox = h("div", {});
   let baseline = { enabled: false, notify: true };
   const readGeneral = () => ({ enabled: enable.input.checked, notify: notify.input.checked });
   const sameGeneral = (): boolean => JSON.stringify(readGeneral()) === JSON.stringify(baseline);
@@ -328,9 +327,8 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
 
   host.append(
     panelSection("General", [general]),
-    panelSection("Firewall Rules", [rules]),
+    panelSection("All rules", [rules]),
     panelSection("Blocked Connections", [blockedBox], { aside: h("span", { class: "small muted" }, "last 24 hours") }),
-    panelSection("Open Ports", [portsBox]),
     h("div", { class: "syn-spacer" }),
     bar.el,
   );
@@ -652,55 +650,11 @@ export async function renderFirewallPanel(p: PanelContext): Promise<() => void> 
     });
   }
 
-  function drawPorts(v: FirewallReport): void {
-    if (!v.helper) {
-      portsBox.replaceChildren(hint("Shown once the root helper runs."));
-      return;
-    }
-    const tone: Record<string, Tone> = { open: "warn", limited: "info", blocked: "ok" };
-    const label: Record<string, string> = { open: "Open", limited: "Limited", blocked: "Blocked" };
-    const showAddress = (address: string): string => (address === "0.0.0.0" || address === "::" || address === "*" ? "All addresses" : address);
-    portsBox.replaceChildren(
-      v.ports.length
-        ? h(
-            "div",
-            { class: "syn-table-wrap" },
-            h(
-              "table",
-              { class: "syn-table" },
-              h("thead", {}, h("tr", {}, h("th", {}, "Port"), h("th", {}, "Program"), h("th", {}, "Listens on"), h("th", {}, "Reachable"))),
-              h(
-                "tbody",
-                {},
-                ...v.ports.map((port) =>
-                  h(
-                    "tr",
-                    {},
-                    h("td", { class: "sec-nowrap" }, h("code", {}, `${port.port}`), h("span", { class: "small muted" }, ` ${port.proto}`)),
-                    h("td", {}, port.process ?? "—"),
-                    h("td", { class: "small" }, [...new Set(port.addresses.map(showAddress))].join(", ")),
-                    h(
-                      "td",
-                      {},
-                      port.exposure ? badge(label[port.exposure] ?? port.exposure, tone[port.exposure] ?? "neutral") : h("span", { class: "small muted" }, "—"),
-                      port.exposureDetail ? h("div", { class: "small muted" }, port.exposureDetail) : null,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          )
-        : emptyList("Nothing listens beyond this machine."),
-      hint(`${plural(v.localPorts, "more service")} listen on this machine only (localhost). "Reachable" reads ufw's rules as a guide; rule order and Docker can change the picture.`),
-    );
-  }
-
   const jobs = jobTracker(p, () => void report.reload(true));
   const report = await liveReport(p, (v) => {
     drawGeneral(v);
     drawRules(v);
     drawBlocked(v);
-    drawPorts(v);
     for (const draw of liveDialogs) draw(v);
   });
   fillGeneral(report.get());
