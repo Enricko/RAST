@@ -2,6 +2,7 @@
 // streams `notification.created` / `notification.changed` over SSE, feeds
 // bottom-right popups, and tracks Do Not Disturb state.
 
+import { ANNOUNCE_GRACE_MS, isAnnounced } from "./announced-jobs";
 import type { ApiClient } from "./api";
 import type { EventStream } from "./sse";
 import type { ToastCenter, ToastKind, ToastSinkPayload } from "./toast";
@@ -97,6 +98,7 @@ export class NotificationService {
           notification?: NotificationItem;
           unreadCount?: number;
           originSessionId?: string | null;
+          jobId?: string | null;
         } | null;
         const item = data?.notification;
         if (!item) return;
@@ -117,25 +119,15 @@ export class NotificationService {
         const key = `${item.kind}|${item.appId}|${item.title}|${item.body}`;
         const postedAt = this.recentlyPosted.get(key);
         const justPostedHere = postedAt !== undefined && Date.now() - postedAt < 5000;
-        if (!fromThisSession && !justPostedHere) {
-          this.toast.show(item.body || item.title, {
-            title: item.body ? item.title : undefined,
-            kind: item.kind,
-            appId: item.appId,
-            appName: item.appName,
-            persist: false,
-            ...(item.actionApp
-              ? {
-                  action: {
-                    label: "Open",
-                    onClick: () => {
-                      void this.markRead(item.id);
-                      this.openApp(item.actionApp!, item.actionParams ?? undefined);
-                    },
-                  },
-                }
-              : {}),
-          });
+        if (fromThisSession || justPostedHere) return;
+        const jobId = data?.jobId;
+        if (!jobId) this.popUp(item);
+        else {
+          // The window that follows the job tells it itself, once it knows
+          // which job it is.
+          window.setTimeout(() => {
+            if (!isAnnounced(jobId)) this.popUp(item);
+          }, ANNOUNCE_GRACE_MS);
         }
       }),
     );
@@ -292,6 +284,27 @@ export class NotificationService {
     for (const dispose of this.disposers) dispose();
     this.disposers.length = 0;
     this.listeners.clear();
+  }
+
+  private popUp(item: NotificationItem): void {
+    this.toast.show(item.body || item.title, {
+      title: item.body ? item.title : undefined,
+      kind: item.kind,
+      appId: item.appId,
+      appName: item.appName,
+      persist: false,
+      ...(item.actionApp
+        ? {
+            action: {
+              label: "Open",
+              onClick: () => {
+                void this.markRead(item.id);
+                this.openApp(item.actionApp!, item.actionParams ?? undefined);
+              },
+            },
+          }
+        : {}),
+    });
   }
 
   private async persistFromToast(payload: ToastSinkPayload): Promise<void> {

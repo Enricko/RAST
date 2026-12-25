@@ -322,6 +322,17 @@ export function normalizeTypedPath(value: string, current: string): string | nul
   return `/${parts.join("/")}`;
 }
 
+/** "photo.jpg", then "photo (2).jpg", ...: numbered as the server does it. */
+export function uniqueFileName(name: string, taken: Iterable<string>): string {
+  const names = new Set<string>();
+  for (const other of taken) names.add(other.toLowerCase());
+  const dot = name.lastIndexOf(".");
+  const [stem, ending] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  let free = name;
+  for (let n = 2; names.has(free.toLowerCase()); n += 1) free = `${stem} (${n})${ending}`;
+  return free;
+}
+
 /** "New folder", then "New folder (2)", ... — a name not in `taken`. */
 export function uniqueName(base: string, taken: Iterable<string>): string {
   const names = new Set<string>();

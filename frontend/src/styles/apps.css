@@ -233,6 +233,34 @@
   background: var(--surface);
 }
 
+.preview-video {
+  display: block;
+  width: 100%;
+  max-height: calc(60 * var(--vh));
+  border-radius: 8px;
+  background: #000;
+}
+
+.preview-audio {
+  width: 100%;
+  margin: auto 0;
+}
+
+.preview-steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.preview-place {
+  min-width: 72px;
+  font-size: 12px;
+  color: var(--text-dim);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .preview-text {
   margin: 0;
   padding: 10px 12px;
@@ -772,19 +800,38 @@
 
 .fs-share-item {
   display: flex;
-  gap: 10px;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md, 8px);
 }
 
-.fs-share-item-main {
+.fs-share-item.is-new {
+  border-color: var(--accent);
+}
+
+.fs-share-foot {
+  gap: 6px;
+  align-items: center;
+}
+
+.fs-share-foot .field-hint {
   flex: 1;
   min-width: 0;
+}
+
+.fs-share-change {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.fs-share-buttons {
+  gap: 6px;
+  justify-content: flex-end;
 }
 
 .fs-share-item-name {

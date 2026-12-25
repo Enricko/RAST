@@ -16,6 +16,27 @@ export interface ShareLink {
   lastUsedAt: number | null;
   ownerId: number;
   owner: string;
+  /** Whether it works now; only in lists asked with `check=true`. */
+  state?: "ok" | "paused" | "missing";
+}
+
+/** What the server's rules let this account do about share links. */
+export interface ShareRules {
+  /** This account may share at all. */
+  allowed: boolean;
+  passwordRequired: boolean;
+  /** From a shared folder only what one may change. */
+  onlyWritable: boolean;
+  /** The longest a new link may last. */
+  maxHours: number;
+}
+
+/** GET /api/links */
+export interface ShareLinkList extends ShareRules {
+  items: ShareLink[];
+  total: number;
+  page: number;
+  perPage: number | null;
 }
 
 /** What `/api/public/links/{token}` returns once the link is open. */
@@ -49,6 +70,45 @@ export const SHARE_EXPIRY_OPTIONS: ReadonlyArray<{ hours: number; label: string 
 ];
 
 export const DEFAULT_SHARE_EXPIRY_HOURS = 24 * 7;
+
+/** A time a link lasts, in words ("1 hour", "36 hours", "10 days"). */
+export function lastsFor(hours: number): string {
+  if (hours % 24 !== 0) return `${hours} hour${hours === 1 ? "" : "s"}`;
+  const days = hours / 24;
+  return `${days} day${days === 1 ? "" : "s"}`;
+}
+
+/** What a link may last under the server's rules, its longest included. */
+export function expiryOptions(maxHours: number): Array<{ hours: number; label: string }> {
+  const options = SHARE_EXPIRY_OPTIONS.filter((option) => option.hours <= maxHours);
+  if (maxHours >= 1 && !options.some((option) => option.hours === maxHours)) {
+    options.push({ hours: maxHours, label: lastsFor(maxHours) });
+  }
+  return options;
+}
+
+/** The choice offered first: a week, or the longest when that is less. */
+export function defaultExpiry(maxHours: number): number {
+  return Math.min(DEFAULT_SHARE_EXPIRY_HOURS, maxHours);
+}
+
+/** What there is to know about a link, for the line under it. */
+export function linkFacts(link: ShareLink, now = Date.now()): string[] {
+  return [
+    `Expires ${expiresIn(link.expiresAt, now)}`,
+    `${link.downloads} download${link.downloads === 1 ? "" : "s"}`,
+    ...(link.hasPassword ? ["password"] : []),
+  ];
+}
+
+/** Why a link does not work now, or null when it does. */
+export function linkProblem(link: ShareLink, mine: boolean): string | null {
+  if (link.state === "missing") return "Not working: the item was moved or deleted.";
+  if (link.state !== "paused") return null;
+  return mine
+    ? "Paused: your account may not share this right now."
+    : `Paused: ${link.owner} may not share this right now.`;
+}
 
 const SHARE_PREFIX = "/s/";
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;

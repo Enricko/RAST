@@ -63,6 +63,7 @@ import {
   type SavedWindow,
   type SessionUpdate,
 } from "./window-session";
+import { ANNOUNCE_GRACE_MS, isAnnounced } from "../core/announced-jobs";
 import { ViewTracker, type WindowView } from "./window-view";
 import { WindowDialogs, type SavedDialog } from "./window-dialogs";
 import { CodedError, takeRequest, type DesktopRequestEvent } from "./desktop-requests";
@@ -2009,7 +2010,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     message?: string;
     error?: string | null;
   }
-  const jobQueue: Array<{ kind: string; failed: boolean; error: string }> = [];
+  const jobQueue: Array<{ id?: string; kind: string; failed: boolean; error: string }> = [];
   let jobTimer: number | undefined;
   const jobLabel = (kind: string): string => {
     const labels: Record<string, string> = {
@@ -2028,13 +2029,15 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       "file.move": "File move",
       "file.delete": "File delete",
       "file.extract": "Unzip",
+      "file.compress": "Zip",
     };
     return labels[kind] ?? (kind ? kind.charAt(0).toUpperCase() + kind.slice(1) : "Background job");
   };
   const flushJobs = (): void => {
     jobTimer = undefined;
-    if (disposed || jobQueue.length === 0) return;
-    const jobs = jobQueue.splice(0);
+    // A window that followed its job has said it.
+    const jobs = jobQueue.splice(0).filter((job) => !isAnnounced(job.id));
+    if (disposed || jobs.length === 0) return;
     if (jobs.length === 1) {
       const job = jobs[0]!;
       if (job.failed) toast.error(`${jobLabel(job.kind)} failed${job.error ? `: ${job.error}` : ""}`);
@@ -2051,10 +2054,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     if (typeof data?.userId === "number" && data.userId !== currentUserId) return;
     // App Center's jobs say what they did in their own notification.
     if (data?.kind?.startsWith("package")) return;
-    jobQueue.push({ kind: data?.kind ?? "", failed, error: data?.error ?? "" });
+    jobQueue.push({ id: data?.id, kind: data?.kind ?? "", failed, error: data?.error ?? "" });
     if (jobQueue.length > 20) jobQueue.shift();
     if (jobTimer !== undefined) window.clearTimeout(jobTimer);
-    jobTimer = window.setTimeout(flushJobs, 650);
+    jobTimer = window.setTimeout(flushJobs, ANNOUNCE_GRACE_MS);
   };
   disposers.push(realtime.on<JobNoticePayload>("job.done", (data) => queueJob(false, data)));
   disposers.push(realtime.on<JobNoticePayload>("job.failed", (data) => queueJob(true, data)));

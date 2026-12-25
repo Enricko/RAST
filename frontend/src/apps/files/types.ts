@@ -78,7 +78,11 @@ export interface ConflictInfo {
   name: string;
 }
 
-export type PreviewKind = "image" | "text" | "pdf";
+export type PreviewKind = "image" | "text" | "pdf" | "video" | "audio";
+
+/** What the server serves for the browser to play (`preview_kind`). */
+const VIDEO_EXTENSIONS = ["mp4", "m4v", "webm", "mov", "ogv", "mkv"];
+const AUDIO_EXTENSIONS = ["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac"];
 
 const TEXT_MIME_PREFIXES = [
   "text/",
@@ -138,6 +142,8 @@ export function previewKind(entry: FileEntry): PreviewKind | null {
   if (TEXT_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix))) return "text";
   const ext = extension(entry.name);
   if (ext && TEXT_EXTENSIONS.includes(ext)) return "text";
+  if (VIDEO_EXTENSIONS.includes(ext)) return "video";
+  if (AUDIO_EXTENSIONS.includes(ext)) return "audio";
   return null;
 }
 

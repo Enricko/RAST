@@ -1,9 +1,10 @@
-// Safe inline previews: images via <img>, PDFs via an iframe of the preview
-// (served with a `sandbox` CSP) and text via /api/files/text rendered with
-// textContent (never innerHTML).
+// Safe inline previews: images via <img>, videos and music in the browser's
+// own player, PDFs via an iframe of the preview (served with a `sandbox` CSP)
+// and text via /api/files/text rendered with textContent (never innerHTML).
 
 import { ApiError } from "../../core/api";
 import { h } from "../../core/dom";
+import { iconSvg } from "../../core/icons";
 import type { AppContext } from "../../core/app";
 import type { FileEntry } from "../../core/types";
 import { errorMessage, modal } from "../../core/ui";
@@ -14,10 +15,72 @@ import { ACCESS_CHANGED_ITEM_MESSAGE, openersFor, previewKind, type TextPayload 
 
 const TEXT_PREVIEW_BYTES = 262_144;
 
-export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry): void {
-  const kind = previewKind(entry);
+/**
+ * Show a file. With `among` (the files around it that have a preview, in the
+ * order they are shown), the ones before and after it are a key away.
+ */
+export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: FileEntry, among: FileEntry[] = []): void {
+  let at = among.findIndex((item) => item.path === entry.path);
+  let leave = (): void => undefined;
   const body = h("div", { class: "preview-body" });
+  const place = h("span", { class: "preview-place" });
+  const step = (by: number): void => {
+    const next = among[at + by];
+    if (!next) return;
+    at += by;
+    show(next);
+  };
+  const back = stepButton("arrowLeft", "Previous (Left Arrow)", () => step(-1));
+  const forward = stepButton("arrowRight", "Next (Right Arrow)", () => step(1));
+  const steps = among.length > 1 && at >= 0 ? h("div", { class: "preview-steps" }, back, place, forward) : null;
+
+  const show = (item: FileEntry): void => {
+    leave();
+    const shown = drawPreview(ctx, lifecycle, item, () => closeModal());
+    leave = shown.leave;
+    place.textContent = `${at + 1} of ${among.length}`;
+    back.disabled = at <= 0;
+    forward.disabled = at >= among.length - 1;
+    const title = `Preview — ${item.name}`;
+    const dialog = body.closest<HTMLElement>(".modal");
+    dialog?.setAttribute("aria-label", title);
+    const heading = dialog?.querySelector(".modal-title");
+    if (heading) heading.textContent = title;
+    body.replaceChildren(...(steps ? [steps] : []), ...shown.parts);
+    // A step to the last one leaves its button disabled: keep the keys here.
+    if (dialog && !dialog.contains(document.activeElement)) (back.disabled ? forward : back).focus();
+  };
+
+  const onKey = (event: KeyboardEvent): void => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    // In a player the arrows go through the film.
+    if (event.target instanceof HTMLMediaElement) return;
+    if (event.key === "ArrowLeft") step(-1);
+    else if (event.key === "ArrowRight") step(1);
+    else return;
+    event.preventDefault();
+  };
+  const closeModal = modal({
+    within: ctx.root,
+    title: `Preview — ${entry.name}`,
+    body,
+    wide: true,
+    onClose: () => leave(),
+  });
+  if (steps) body.closest<HTMLElement>(".modal")?.addEventListener("keydown", onKey);
+  show(entry);
+}
+
+/** One file's preview, and what to do when it goes away. */
+function drawPreview(
+  ctx: AppContext,
+  lifecycle: AppLifecycle,
+  entry: FileEntry,
+  close: () => void,
+): { parts: HTMLElement[]; leave: () => void } {
+  const kind = previewKind(entry);
   let controller: AbortController | null = null;
+  let media: HTMLMediaElement | null = null;
   let closed = false;
 
   const meta = h(
@@ -37,7 +100,7 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     actions.appendChild(
       actionButton(`Open in ${app.name}`, () => {
         ctx.openApp(app.id, { path: entry.path });
-        closeModal();
+        close();
       }),
     );
   }
@@ -54,10 +117,7 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     );
     actions.appendChild(anchor);
   }
-  body.append(meta, actions);
-
   const frame = h("div", { class: "preview-frame" });
-  body.appendChild(frame);
 
   if (kind === "image") {
     const image = h("img", { class: "preview-image" });
@@ -93,6 +153,21 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
         "If the browser blocks the embedded PDF viewer, use “Open in new tab” or download the file.",
       ),
     );
+  } else if (kind === "video" || kind === "audio") {
+    const player = kind === "video" ? h("video", { class: "preview-video" }) : h("audio", { class: "preview-audio" });
+    player.controls = true;
+    player.preload = "metadata";
+    player.setAttribute("aria-label", entry.name);
+    if (player instanceof HTMLVideoElement) player.playsInline = true;
+    player.addEventListener("error", () => {
+      if (closed) return;
+      frame.replaceChildren(
+        h("div", { class: "preview-note" }, "This browser has no player for this file. Download it to play it on your computer."),
+      );
+    });
+    player.src = ctx.api.previewUrl(entry.path);
+    media = player;
+    frame.appendChild(player);
   } else if (kind === "text") {
     frame.appendChild(
       h("div", { class: "spinner-wrap" }, h("span", { class: "spinner" }), "Loading text…"),
@@ -150,16 +225,26 @@ export function openPreview(ctx: AppContext, lifecycle: AppLifecycle, entry: Fil
     );
   }
 
-  const closeModal = modal({
-    within: ctx.root,
-    title: `Preview — ${entry.name}`,
-    body,
-    wide: true,
-    onClose: () => {
+  return {
+    parts: [meta, actions, frame],
+    leave: () => {
       closed = true;
       controller?.abort();
+      // A player goes on loading, and playing, until it has nothing to play.
+      if (media) {
+        media.pause();
+        media.removeAttribute("src");
+        media.load();
+      }
     },
-  });
+  };
+}
+
+function stepButton(icon: string, label: string, onClick: () => void): HTMLButtonElement {
+  const btn = h("button", { class: "btn btn-ghost btn-sm preview-step", type: "button", title: label, ariaLabel: label });
+  btn.appendChild(iconSvg(icon, 16));
+  btn.addEventListener("click", onClick);
+  return btn;
 }
 
 function actionButton(label: string, onClick: () => void): HTMLButtonElement {

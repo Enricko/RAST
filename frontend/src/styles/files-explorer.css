@@ -532,7 +532,8 @@
   font-size: 10px;
 }
 
-.fx-pin-mark {
+.fx-pin-mark,
+.fx-link-mark {
   display: inline-flex;
   color: var(--text-faint);
 }
@@ -818,6 +819,12 @@
   border-radius: 50%;
   background: var(--surface);
   color: var(--text-dim, var(--text));
+}
+
+/* In the other corner: an item can be pinned and shared. */
+.fx-tile-badge.is-link {
+  right: auto;
+  left: 6px;
 }
 
 .fx-tile .fx-label {

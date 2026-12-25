@@ -26,6 +26,7 @@ import {
 import { displayFactor } from "../../core/display";
 import type { FileEntry, FileListing, FileRoot, TrashEntry } from "../../core/types";
 import { AppLifecycle, isAbortError } from "../../components/lifecycle";
+import { announceJob, forgetJob } from "../../core/announced-jobs";
 import { watchJob, jobProgressFraction, jobProgressLabel, type JobUpdate } from "../../components/jobs";
 import { Pager } from "../../components/pager";
 import {
@@ -60,8 +61,10 @@ import {
   type TrashPage,
   type UsageStats,
 } from "./types";
-import { archiveUrl, isExtractable } from "./share-links";
+import { archiveUrl, isExtractable, type ShareLinkList } from "./share-links";
 import { openShareDialog, openShareLinksList } from "./share-dialogs";
+import { askConflict, askRestoreBoth, type ConflictAnswer } from "./conflicts";
+import { droppedEntries, readDropped } from "./folders";
 import {
   EXPLORER_VIEWS,
   NavHistory,
@@ -228,6 +231,7 @@ export class FileStation {
   private largeViewButton!: HTMLButtonElement;
   private readonly pager: Pager;
   private readonly fileInput: HTMLInputElement;
+  private readonly folderInput: HTMLInputElement;
   private readonly dropOverlay: HTMLElement;
   private readonly dropTitle: HTMLElement;
   private readonly uploads: UploadManager;
@@ -238,6 +242,7 @@ export class FileStation {
   private readonly syncListing: { run: () => void; cancel: () => void };
   private readonly syncUsage: { run: () => void; cancel: () => void };
   private readonly syncTree: { run: () => void; cancel: () => void };
+  private readonly syncShared: { run: () => void; cancel: () => void };
   private readonly accessCheck: { run: () => void; cancel: () => void };
 
   // State.
@@ -267,6 +272,8 @@ export class FileStation {
   private anchorPath: string | null = null;
   private focusPath: string | null = null;
   private itemEls = new Map<string, HTMLElement>();
+  /** What this account shares with links, by path. */
+  private shared = new Map<string, number>();
   /** Which app each shortcut file (`Name.desktop`) opens. */
   private shortcuts: ShortcutResolver | null = null;
   private selectAllBox: HTMLInputElement | null = null;
@@ -341,11 +348,13 @@ export class FileStation {
     }, SERVER_REFRESH_MS);
     this.syncUsage = debounceTask(() => void this.loadUsage(), 900);
     this.syncTree = debounceTask(() => this.reloadDirtyTree(), 400);
+    this.syncShared = debounceTask(() => void this.loadShared(), 300);
     this.accessCheck = debounceTask(() => void this.onAccessChanged(), 200);
     this.lc.add(() => {
       this.syncListing.cancel();
       this.syncUsage.cancel();
       this.syncTree.cancel();
+      this.syncShared.cancel();
       this.accessCheck.cancel();
       if (this.quietTimer !== undefined) window.clearTimeout(this.quietTimer);
       this.quietTimer = undefined;
@@ -378,6 +387,16 @@ export class FileStation {
       const files = this.fileInput.files;
       if (files && files.length > 0) this.uploads.enqueue(files, this.path);
       this.fileInput.value = "";
+    });
+    // The same box for a whole folder: its files come with their paths in it.
+    this.folderInput = h("input", { type: "file", multiple: true, class: "hidden", tabIndex: -1 });
+    this.folderInput.webkitdirectory = true;
+    this.folderInput.addEventListener("change", () => {
+      const files = [...(this.folderInput.files ?? [])];
+      this.folderInput.value = "";
+      if (files.length > 0) {
+        this.uploads.enqueueTree({ files: files.map((file) => ({ file, path: file.webkitRelativePath || file.name })), folders: [] }, this.path);
+      }
     });
 
     this.pager = new Pager({
@@ -436,6 +455,7 @@ export class FileStation {
       this.dropOverlay,
       this.uploads.el,
       this.fileInput,
+      this.folderInput,
     );
     this.registerInteractions();
     this.subscribeRealtime();
@@ -729,6 +749,12 @@ export class FileStation {
       if (ids && ids.every((id) => this.trashItems.some((item) => item.id === id))) void this.purgeIds(ids);
     });
     this.ctx.onDialog("empty-bin", () => void this.emptyBin());
+    this.ctx.onDialog("share-links", () => openShareLinksList(this.ctx));
+    this.ctx.onDialog("share-link", (params) => {
+      const path = folderParam(params, "path");
+      const { name, kind } = (params ?? {}) as { name?: unknown; kind?: unknown };
+      if (path && typeof name === "string") openShareDialog(this.ctx, path, name, kind === "dir" ? "dir" : "file");
+    });
     this.ctx.onDialog("rename", (params) => {
       const path = folderParam(params, "path");
       const name = ((params ?? {}) as { name?: unknown }).name;
@@ -736,10 +762,10 @@ export class FileStation {
     });
     this.renderUsage();
     if (saved.section === "trash") {
-      await Promise.all([this.loadRoots(), this.loadUsage(), this.showSection("trash", false)]);
+      await Promise.all([this.loadRoots(), this.loadUsage(), this.loadShared(), this.showSection("trash", false)]);
       return;
     }
-    await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage()]);
+    await Promise.all([this.loadRoots(), this.loadListing(), this.loadUsage(), this.loadShared()]);
     this.revealInTree(this.path);
   }
 
@@ -870,6 +896,7 @@ export class FileStation {
     this.lc.add(this.realtime.on<FileChangedEvent>("file.changed", (data) => this.onFileChanged(data)));
     this.lc.add(this.realtime.on<FileQuotaEvent>("file.quota", (data) => this.onFileQuota(data)));
     this.lc.add(this.realtime.on("files.resync", () => this.onFilesResync()));
+    this.lc.add(this.realtime.on("links.changed", () => this.syncShared.run()));
     // Group/user policy changes: revalidate roots + the open directory.
     this.lc.add(this.realtime.on("access.changed", () => this.accessCheck.run()));
     // Reconnect, sequence gap, tab wake or sign-in refresh.
@@ -942,6 +969,7 @@ export class FileStation {
       else this.treeKids.delete(path);
     }
     this.syncTree.run();
+    this.syncShared.run();
     void this.onAccessChanged();
   }
 
@@ -1639,6 +1667,47 @@ export class FileStation {
       this.noteTreeChange([parentPath(path)]);
     } catch (error) {
       this.ctx.toast.error(`Could not unzip: ${friendlyFileError(error)}`);
+    }
+  }
+
+  /** What this account shares, for the marks on its items. */
+  private async loadShared(): Promise<void> {
+    if (this.pick) return;
+    let shared: Map<string, number>;
+    try {
+      const list = await this.ctx.api.get<ShareLinkList>("/api/links");
+      shared = new Map();
+      for (const link of list.items) shared.set(link.path, (shared.get(link.path) ?? 0) + 1);
+    } catch {
+      return; // The marks stay as they were.
+    }
+    if (this.disposed) return;
+    const same = shared.size === this.shared.size && [...shared].every(([path, count]) => this.shared.get(path) === count);
+    this.shared = shared;
+    if (same || this.section !== "files" || this.loading || this.renaming) return;
+    this.renderPanel();
+    this.detailKey = "";
+    this.renderDetailPane();
+  }
+
+  /** "Shared with a link", for an item that is. */
+  private sharedTitle(path: string): string | null {
+    const count = this.shared.get(path) ?? 0;
+    if (count === 0) return null;
+    return count === 1 ? "Shared with a link" : `Shared with ${count} links`;
+  }
+
+  /** Pack items into a new zip beside them. */
+  private async compress(paths: string[]): Promise<void> {
+    try {
+      const { jobId } = await this.ctx.api.post<JobRef>("/api/files/compress", { paths });
+      const made = await this.runJob("Zip", jobId, (result) => {
+        const path = (result as { path?: unknown } | null)?.path;
+        if (isSafePath(path) && parentPath(path) === this.path) this.pendingSelect = { path };
+      });
+      if (made === "done") this.noteTreeChange([this.path]);
+    } catch (error) {
+      this.ctx.toast.error(`Could not make the zip: ${friendlyFileError(error)}`);
     }
   }
 
@@ -2428,6 +2497,8 @@ export class FileStation {
       if (this.pins.includes(entry.path)) {
         thumb.appendChild(h("span", { class: "fx-tile-badge", title: "Pinned to Quick access" }, iconSvg("pin", 11)));
       }
+      const shared = this.sharedTitle(entry.path);
+      if (shared) thumb.appendChild(h("span", { class: "fx-tile-badge is-link", title: shared }, iconSvg("link", 12)));
       const tile = h(
         "div",
         {
@@ -2471,6 +2542,8 @@ export class FileStation {
       if (!entry.readable) extras.appendChild(h("span", { class: "badge warn fx-badge" }, "no read"));
       if (!entry.writable) extras.appendChild(h("span", { class: "badge fx-badge" }, "read-only"));
     }
+    const shared = this.sharedTitle(entry.path);
+    if (shared) extras.appendChild(h("span", { class: "fx-link-mark", title: shared }, iconSvg("link", 12)));
     if (this.pins.includes(entry.path)) {
       extras.appendChild(h("span", { class: "fx-pin-mark", title: "Pinned to Quick access" }, iconSvg("pin", 11)));
     }
@@ -2786,6 +2859,8 @@ export class FileStation {
     } else {
       rows.push(["Access", `${entry.readable ? "Read" : "No read"} · ${entry.writable ? "write" : "read-only"}`]);
     }
+    const links = this.shared.get(entry.path) ?? 0;
+    if (links > 0) rows.push(["Shared", links === 1 ? "1 link" : `${links} links`]);
     const kv = h("dl", { class: "kv fx-detail-kv" });
     for (const [label, value] of rows) kv.append(h("dt", {}, label), h("dd", {}, value));
 
@@ -2808,7 +2883,7 @@ export class FileStation {
       }
       if (hasPreview) {
         actions.appendChild(
-          toolButton("Preview", "eye", () => openPreview(this.ctx, this.lc, entry), main ? "ghost" : "primary"),
+          toolButton("Preview", "eye", () => this.preview(entry), main ? "ghost" : "primary"),
         );
       }
       others.forEach((app, index) => {
@@ -3306,6 +3381,7 @@ export class FileStation {
         { label: "Folder", icon: "folder", shortcut: "Ctrl+Shift+N", onClick: () => void this.createFolderHere() },
         "separator",
         { label: "Upload files…", icon: "upload", onClick: () => this.fileInput.click() },
+        { label: "Upload folder…", icon: "folder", onClick: () => this.folderInput.click() },
       ],
       { anchor: this.newButton, ariaLabel: "New" },
     );
@@ -3437,7 +3513,7 @@ export class FileStation {
     const main = shortcut ? undefined : mainOpener(this.ctx.desktop.apps(), entry);
     if (main) {
       items.push({ label: `Open in ${main.name}`, app: main.id, icon: main.icon, shortcut: "Enter", onClick: () => this.openEntry(entry) });
-      if (kind) items.push({ label: "Preview", icon: "eye", onClick: () => openPreview(this.ctx, this.lc, entry) });
+      if (kind) items.push({ label: "Preview", icon: "eye", onClick: () => this.preview(entry) });
     } else {
       items.push({
         label: entry.kind === "dir" || shortcut || !kind ? "Open" : "Preview",
@@ -3505,6 +3581,14 @@ export class FileStation {
     if (!server && !several && entry.kind === "file" && isExtractable(entry.name)) {
       items.push({ label: "Unzip here", icon: "archive", onClick: () => void this.extractArchive(entry.path) });
     }
+    if (!server) {
+      items.push({
+        label: "Compress to zip",
+        icon: "archive",
+        disabled: this.readOnlyHere() || this.accessBlocked,
+        onClick: () => void this.compress(selectedPaths),
+      });
+    }
     if (!server && !several) {
       items.push({
         label: "Share link…",
@@ -3550,6 +3634,7 @@ export class FileStation {
         onClick: () => void this.createFolderHere(),
       },
       { label: "Upload files…", icon: "upload", disabled: readOnly, onClick: () => this.fileInput.click() },
+      { label: "Upload folder…", icon: "folder", disabled: readOnly, onClick: () => this.folderInput.click() },
       "separator",
       { label: "Select all", icon: "selectAll", shortcut: "Ctrl+A", onClick: () => this.selectAll() },
       {
@@ -3631,9 +3716,14 @@ export class FileStation {
       // Text opens in Notepad, as on Windows; pictures and PDFs in the preview.
       const app = mainOpener(this.ctx.desktop.apps(), entry);
       if (app) this.ctx.openApp(app.id, { path: entry.path });
-      else if (previewKind(entry)) openPreview(this.ctx, this.lc, entry);
+      else if (previewKind(entry)) this.preview(entry);
       else this.ctx.toast.info("Download saves this file to your computer, where its own app opens it.");
     }
+  }
+
+  /** The preview, with the other files here that have one a key away. */
+  private preview(entry: FileEntry): void {
+    openPreview(this.ctx, this.lc, entry, this.entries().filter((item) => previewKind(item) !== null));
   }
 
   private showProperties(): void {
@@ -3691,42 +3781,50 @@ export class FileStation {
     }
     let list = paths.filter((path) => !(kind === "move" && parentPath(path) === dest));
     if (list.length === 0) return null;
-    const conflicts = await this.findConflicts(list, dest);
+    const there = await this.findConflicts(list, dest);
     if (this.disposed) return null;
-    const verb = kind === "copy" ? "copy" : "move";
+    // Search results can hold namesakes from different folders.
+    const twins = list.filter((path, at) => list.findIndex((other) => baseName(other) === baseName(path)) < at);
+    const conflicts = list.filter((path) => there.includes(path) || twins.includes(path));
+    let onConflict: ConflictAnswer = "fail";
+    // Pasted where it came from: a copy beside it, as in any file manager.
+    const beside = kind === "copy" && conflicts.every((path) => parentPath(path) === dest);
     if (conflicts.length > 0) {
-      const destName = placeName(dest, this.roots);
-      if (conflicts.length === list.length) {
-        const sameFolder = list.every((path) => parentPath(path) === dest);
+      const server = this.inServer(dest) || list.some((path) => this.inServer(path));
+      if (server && conflicts.length === list.length) {
+        const place = quotedPath(placeName(dest, this.roots));
         this.ctx.toast.warning(
-          sameFolder
-            ? "These items are already in this folder. Rename them or paste into another folder."
-            : list.length === 1
-              ? `${quotedPath(baseName(list[0] ?? ""))} is already in ${quotedPath(destName)}.`
-              : `All ${list.length} items are already in ${quotedPath(destName)}.`,
+          list.length === 1 ? `${quotedPath(baseName(list[0] ?? ""))} is already in ${place}.` : `All ${list.length} items are already in ${place}.`,
         );
         return null;
       }
-      const shown = conflicts
-        .slice(0, 5)
-        .map((path) => baseName(path))
-        .join(", ");
-      const go = await confirmDialog({
-        title: "Some items already exist",
-        message: `${conflicts.length} of the ${list.length} items already exist in ${quotedPath(destName)}: ${shown}${
-          conflicts.length > 5 ? "…" : ""
-        }. Skip those and ${verb} the rest?`,
-        confirmLabel: `Skip and ${verb}`,
-        within: this.ctx.root,
-      });
-      if (!go) return null;
-      const skip = new Set(conflicts);
-      list = list.filter((path) => !skip.has(path));
+      const answer: ConflictAnswer | "skip" | null =
+        beside && !server
+          ? "rename"
+          : await askConflict(this.ctx, {
+              kind,
+              names: conflicts.map((path) => baseName(path)),
+              total: list.length,
+              place: placeName(dest, this.roots),
+              // The root helper only takes names that are free.
+              keepBoth: !server,
+              // Nothing takes its own place, or its namesake's from this lot.
+              replace: !server && twins.length === 0 && !conflicts.some((path) => parentPath(path) === dest),
+            });
+      if (!answer || this.disposed) return null;
+      if (answer === "skip") {
+        const skip = new Set(conflicts);
+        list = list.filter((path) => !skip.has(path));
+      } else {
+        onConflict = answer;
+      }
+      if (list.length === 0) return null;
     }
     try {
       const response = await this.ctx.api.post<JobRef>(kind === "copy" ? "/api/files/copy" : "/api/files/move", {
         paths: list,
         destDir: dest,
+        ...(onConflict === "fail" ? {} : { onConflict }),
       });
       let outcome: JobOutcome = "done";
       if (response?.jobId) {
@@ -3864,9 +3962,25 @@ export class FileStation {
     this.dragDepth = 0;
     this.dropOverlay.classList.add("hidden");
     const files = event.dataTransfer?.files;
-    if (!files || files.length === 0) return;
-    if (this.pick?.computer) this.pick.computer.take([...files]);
-    else this.uploads.enqueue(files, dest ?? this.path);
+    if (this.pick?.computer) {
+      if (files && files.length > 0) this.pick.computer.take([...files]);
+      return;
+    }
+    const folder = dest ?? this.path;
+    // The browser forgets what was dropped once this handler returns.
+    const entries = droppedEntries(event.dataTransfer);
+    if (entries.some((entry) => entry.isDirectory)) void this.uploadDropped(entries, folder);
+    else if (files && files.length > 0) this.uploads.enqueue(files, folder);
+  }
+
+  private async uploadDropped(entries: FileSystemEntry[], folder: string): Promise<void> {
+    this.uploads.announce("Looking through the folder…");
+    const tree = await readDropped(entries);
+    if (this.disposed) return;
+    this.uploads.enqueueTree(tree, folder);
+    if (tree.unread > 0) {
+      this.ctx.toast.warning(`${tree.unread === 1 ? "1 item" : `${tree.unread} items`} on your computer could not be read.`);
+    }
   }
 
   private setDropHighlight(el: HTMLElement | null): void {
@@ -4168,13 +4282,19 @@ export class FileStation {
     }
   }
 
-  private async runJob(label: string, jobId: string): Promise<JobOutcome> {
+  /** `done` sees a finished job's result before the folder is listed again. */
+  private async runJob(label: string, jobId: string, done?: (result: unknown) => void): Promise<JobOutcome> {
+    announceJob(jobId);
     this.setJob({ progress: 0, total: 0, message: label }, jobId);
     const outcome = await watchJob(this.ctx, this.lc, jobId, (update) => this.setJob(update, jobId));
     this.setJob(null, jobId);
-    if (this.disposed) return "cancelled";
+    if (this.disposed) {
+      forgetJob(jobId);
+      return "cancelled";
+    }
     let status: JobOutcome;
     if (outcome.status === "done") {
+      done?.(outcome.result);
       const skipped = Number((outcome.result as { skipped?: unknown } | null | undefined)?.skipped) || 0;
       if (skipped > 0) {
         this.ctx.toast.warning(
@@ -4215,20 +4335,25 @@ export class FileStation {
     await this.restoreIds([...this.trashSelection]);
   }
 
-  private async restoreIds(ids: string[]): Promise<void> {
+  private async restoreIds(ids: string[], onConflict: "fail" | "rename" = "fail"): Promise<void> {
     if (ids.length === 0) return;
     try {
-      await this.ctx.api.post("/api/files/trash/restore", { ids });
-      this.ctx.toast.success(`${ids.length} item(s) restored`);
-      this.markSelfChange();
-      this.trashSelection.clear();
-      for (const path of this.treeOpen) this.treeDirty.add(path);
-      this.syncTree.run();
-      await this.loadTrash();
-      void this.loadUsage();
+      await this.ctx.api.post("/api/files/trash/restore", { ids, onConflict });
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && onConflict === "fail") {
+        if (await askRestoreBoth(this.ctx, ids.length)) await this.restoreIds(ids, "rename");
+        return;
+      }
       this.ctx.toast.error(`Restore failed: ${friendlyFileError(error)}`);
+      return;
     }
+    this.ctx.toast.success(ids.length === 1 ? "Restored" : `${ids.length} items restored`);
+    this.markSelfChange();
+    this.trashSelection.clear();
+    for (const path of this.treeOpen) this.treeDirty.add(path);
+    this.syncTree.run();
+    await this.loadTrash();
+    void this.loadUsage();
   }
 
   private async purgeSelected(): Promise<void> {
