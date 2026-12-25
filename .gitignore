@@ -24,6 +24,7 @@
 
 # Node
 /frontend/node_modules/
+/tests/e2e/node_modules/
 /frontend/dist/
 npm-debug.log*
 

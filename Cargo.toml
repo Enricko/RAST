@@ -69,7 +69,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 notify = "8.2.2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
 mail-parser = "0.11"
-mail-auth = { version = "0.16", default-features = false, features = ["rust-crypto", "dns-hickory", "generate"] }
+mail-auth = { version = "0.17", default-features = false, features = ["rust-crypto", "dns-hickory", "generate"] }
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -99,5 +99,8 @@ debug = 1
 [profile.dev.package.rsa]
 opt-level = 3
 
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
 opt-level = 3
