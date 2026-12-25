@@ -23,6 +23,7 @@
 //!   cannot expand past it; entries are bounded by [`MAX_EXTRACT_ENTRIES`].
 
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
@@ -392,6 +393,11 @@ fn extract_tar<R: Read>(reader: R, writer: &mut Writer<'_>) -> AppResult<()> {
 
 /// A name for `wanted` inside `dir` that nothing uses yet (`a`, `a (2)`, …).
 pub fn free_name(dir: &Path, wanted: &str) -> AppResult<String> {
+    free_name_but(dir, wanted, &HashSet::new())
+}
+
+/// [`free_name`], and none of the names in `but` either.
+pub fn free_name_but(dir: &Path, wanted: &str, but: &HashSet<String>) -> AppResult<String> {
     for n in 1..10_000 {
         let candidate = if n == 1 {
             wanted.to_string()
@@ -404,15 +410,16 @@ pub fn free_name(dir: &Path, wanted: &str) -> AppResult<String> {
         if candidate.len() > safe_path::MAX_NAME_BYTES {
             break;
         }
+        if but.contains(&candidate) {
+            continue;
+        }
         match fs::symlink_metadata(dir.join(&candidate)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
             Err(e) => return Err(io_error(e)),
             Ok(_) => continue,
         }
     }
-    Err(AppError::Conflict(
-        "no free name for the extracted files".into(),
-    ))
+    Err(AppError::Conflict(format!("no free name for \"{wanted}\"")))
 }
 
 /// Move what was extracted into `staging` to its final place in `dest` and

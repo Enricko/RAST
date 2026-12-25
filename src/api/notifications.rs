@@ -75,6 +75,7 @@ async fn create_notification(
         action_app: body.action_app,
         action_params: body.action_params,
         origin_session_id: Some(user.session_id.clone()),
+        job_id: None,
     };
     let created = notifications::create(&state.db, &state.events, user.id, input).await?;
     let unread_count = notifications::unread_count(&state.db, user.id).await?;

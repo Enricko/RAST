@@ -71,6 +71,7 @@ is not held open by connected browsers; clients reconnect and resynchronise.
 | `file.changed` | `User(owner)` for homes; `Share(shareId)` for shared folders; recycle-bin purges `User(actor)` | `{op, path, paths:[parent dirs to refetch], userId (actor, `null` for external), shareId? , entry? (without the actor's `readable`/`writable`), source:"api"|"external"}` — copy/move/delete jobs publish the source and destination entries that changed, also when the job fails or is cancelled part-way |
 | `file.quota` | owner | `{usedBytes, quotaBytes, trashBytes, userId}` |
 | `files.resync` | Broadcast | `{reason}` when a watcher overflowed |
+| `links.changed` | UserAndAdmin(owner), app `files`; Broadcast for `rules` | `{reason:"created"\|"changed"\|"stopped"\|"used"}` when a share link is made, changed, stopped or downloaded; `{reason:"rules"}` after an administrator changes who may share (File Station updates its marks and share dialogs, Control Panel → Share links its list) |
 | `app.changed` | Admin | `{appId, status, containers}` |
 | `app.logs` | Admin | `{appId, lines:[{ts,stream,message}]}` (bounded stream) |
 | `docker.changed` | Admin | `{available, version, reason}` |

@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
@@ -23,8 +24,8 @@ use crate::{
     jobs::JobContext,
     realtime,
     storage::{
-        quota, safe_path, trash, Access, LogicalPath, Storage, MAX_BATCH_PATHS, MAX_TREE_ENTRIES,
-        TEMP_PREFIX,
+        extract, quota, safe_path, trash, Access, LogicalPath, ResolvedPath, Storage,
+        MAX_BATCH_PATHS, MAX_TREE_ENTRIES, TEMP_PREFIX,
     },
 };
 
@@ -39,16 +40,74 @@ pub struct PlannedSource {
     pub name: String,
     pub in_home: bool,
     pub is_dir: bool,
+    /// Its name in the destination.
+    pub target_name: String,
+    /// Something has that name there, and gives way ([`OnConflict::Replace`]).
+    pub replaces: bool,
+}
+
+/// What to do about an item whose name is taken where it goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnConflict {
+    /// Refuse the request (409).
+    #[default]
+    Fail,
+    /// Keep both: the new one gets a number, "report (2).txt".
+    Rename,
+    /// The new file takes the place of the one there, which goes to the
+    /// recycle bin. Two folders become one, file by file.
+    Replace,
 }
 
 /// A validated copy/move request.
 #[derive(Debug, Clone)]
 pub struct BatchPlan {
-    pub dest: PathBuf,
-    pub dest_root_physical: PathBuf,
-    pub dest_logical: LogicalPath,
-    pub dest_in_home: bool,
+    pub dest: ResolvedPath,
     pub sources: Vec<PlannedSource>,
+}
+
+impl BatchPlan {
+    /// Where `source` goes.
+    fn target(&self, source: &PlannedSource) -> AppResult<ResolvedPath> {
+        Ok(ResolvedPath {
+            logical: self.dest.logical.child(&source.target_name)?,
+            physical: self.dest.physical.join(&source.target_name),
+            ..self.dest.clone()
+        })
+    }
+}
+
+/// The item at `relative` in the folder `top`.
+fn below(top: &ResolvedPath, relative: &Path) -> AppResult<ResolvedPath> {
+    let parts: Vec<String> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Ok(ResolvedPath {
+        logical: top.logical.with_segments(&parts)?,
+        physical: top.physical.join(relative),
+        ..top.clone()
+    })
+}
+
+fn taken(name: &str) -> AppError {
+    AppError::conflict(format!("\"{name}\" already exists in the destination"))
+}
+
+/// Whether something is at `path` already, which must then be of the same
+/// kind as what goes there. Never through a symbolic link.
+fn same_kind_there(root: &Path, path: &Path, is_dir: bool) -> AppResult<bool> {
+    if !safe_path::verify_no_symlinks(root, path)? {
+        return Ok(false);
+    }
+    if std::fs::symlink_metadata(path)?.is_dir() == is_dir {
+        return Ok(true);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Err(AppError::conflict(format!(
+        "\"{name}\" is a folder in one place and a file in the other"
+    )))
 }
 
 /// One entry of an enumerated source tree (relative to the tree root).
@@ -72,6 +131,7 @@ pub async fn plan_batch(
     paths: &[String],
     dest_dir: &str,
     moving: bool,
+    on_conflict: OnConflict,
 ) -> AppResult<BatchPlan> {
     validate_batch(paths)?;
     let paths = if moving {
@@ -98,24 +158,38 @@ pub async fn plan_batch(
             return Err(AppError::bad_request("duplicate paths in request"));
         }
         let name = resolved.name().to_string();
+        let (_, target_physical, exists) = storage.child_target(&dest, &name)?;
+        let onto_itself = target_physical == resolved.physical;
+        if onto_itself && (moving || on_conflict == OnConflict::Replace) {
+            return Err(AppError::conflict("source and destination are the same"));
+        }
         // Search results can hold namesakes from different folders: the second
         // would take the first one's place.
-        if !names.insert(name.clone()) {
+        if names.contains(&name) && on_conflict != OnConflict::Rename {
             return Err(AppError::conflict(format!(
                 "\"{name}\" is selected more than once, from different folders"
             )));
         }
-        let (_, target_physical, exists) = storage.child_target(&dest, &name)?;
-        if exists {
-            return Err(AppError::conflict(format!(
-                "\"{name}\" already exists in the destination"
-            )));
+        if exists && on_conflict == OnConflict::Fail {
+            return Err(taken(&name));
         }
-        if target_physical == resolved.physical {
-            return Err(AppError::conflict("source and destination are the same"));
-        }
+        let target_name = if on_conflict == OnConflict::Rename {
+            extract::free_name_but(&dest.physical, &name, &names)?
+        } else {
+            name.clone()
+        };
+        names.insert(target_name.clone());
         let meta = tokio::fs::symlink_metadata(&resolved.physical).await?;
-        if resolved.physical.is_dir() && target_physical.starts_with(&resolved.physical) {
+        let replaces = exists && on_conflict == OnConflict::Replace;
+        if replaces {
+            same_kind_there(&dest.root_physical, &target_physical, meta.is_dir())?;
+            if resolved.physical.starts_with(&target_physical) {
+                return Err(AppError::conflict(format!(
+                    "\"{name}\" is inside the folder it would replace"
+                )));
+            }
+        }
+        if meta.is_dir() && !onto_itself && target_physical.starts_with(&resolved.physical) {
             return Err(AppError::bad_request(
                 "a folder cannot be copied or moved into itself",
             ));
@@ -126,15 +200,11 @@ pub async fn plan_batch(
             name,
             in_home: resolved.in_home,
             is_dir: meta.is_dir(),
+            target_name,
+            replaces,
         });
     }
-    Ok(BatchPlan {
-        dest: dest.physical,
-        dest_root_physical: dest.root_physical,
-        dest_logical: dest.logical,
-        dest_in_home: dest.in_home,
-        sources,
-    })
+    Ok(BatchPlan { dest, sources })
 }
 
 /// Validate a delete (recycle bin) request before enqueueing the job.
@@ -394,6 +464,46 @@ async fn copy_one_file(
     }
 }
 
+/// Put a copy of the file `src` in the place of `old`, which goes to the
+/// recycle bin once the copy is complete.
+async fn copy_in_place_of(
+    pool: &SqlitePool,
+    storage: &Storage,
+    user: &AuthUser,
+    src: &Path,
+    old: &ResolvedPath,
+) -> AppResult<u64> {
+    let staged = old
+        .physical
+        .with_file_name(format!("{TEMP_PREFIX}{}", Uuid::new_v4()));
+    let copied = copy_one_file(pool, user.id, src, &staged, old.in_home).await?;
+    let placed: AppResult<()> = async {
+        let row = trash::move_to_trash(pool, storage, user, old).await?;
+        if let Err(error) = tokio::fs::rename(&staged, &old.physical).await {
+            put_back(pool, storage, user, &row.id).await;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = placed {
+        let _ = remove_path(&staged).await;
+        if old.in_home {
+            let _ = quota::adjust_used(pool, user.id, -(copied as i64)).await;
+        }
+        return Err(error);
+    }
+    Ok(copied)
+}
+
+/// What gave way comes back: what should have taken its place did not.
+async fn put_back(pool: &SqlitePool, storage: &Storage, user: &AuthUser, trash_id: &str) {
+    let ids = [trash_id.to_string()];
+    if let Err(error) = trash::restore(pool, storage, user, &ids, false).await {
+        tracing::warn!(error = %error, "a replaced file stays in the recycle bin");
+    }
+}
+
 /// Recursively copy a tree without quota accounting (used by cross-device move
 /// fallbacks). The caller is responsible for the quota adjustment.
 async fn copy_tree_raw(ctx: &JobContext, src: &Path, dst: &Path, is_dir: bool) -> AppResult<()> {
@@ -421,17 +531,34 @@ async fn copy_tree_raw(ctx: &JobContext, src: &Path, dst: &Path, is_dir: bool) -
 }
 
 /// Rename a file/directory, falling back to stream-copy + delete across
-/// devices.
-async fn move_entry(ctx: &JobContext, src: &Path, dst: &Path, is_dir: bool) -> AppResult<()> {
+/// devices. `Some(error)`: the copy is complete, but the original could not be
+/// deleted, or only a part of it. The copy stays then: it may be the only one.
+async fn move_entry(
+    ctx: &JobContext,
+    src: &Path,
+    dst: &Path,
+    is_dir: bool,
+) -> AppResult<Option<AppError>> {
     match tokio::fs::rename(src, dst).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(None),
         Err(error) if error.raw_os_error() == Some(EXDEV) => {
-            copy_tree_raw(ctx, src, dst, is_dir).await?;
-            remove_path(src).await?;
-            Ok(())
+            if let Err(error) = copy_tree_raw(ctx, src, dst, is_dir).await {
+                let _ = remove_path(dst).await;
+                return Err(error);
+            }
+            Ok(remove_path(src).await.err())
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// What a move says when it ended as a copy.
+fn original_stays(path: &Path, error: &AppError) -> AppError {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    AppError::conflict(format!(
+        "\"{name}\" was copied, but the original could not be deleted: {}",
+        error.public_message()
+    ))
 }
 
 /// Blocking recursive copy used by the trash fallback path.
@@ -466,21 +593,24 @@ pub fn copy_tree_blocking(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Move a path, falling back to copy + delete when the rename crosses devices.
-pub async fn move_path(src: &Path, dst: &Path) -> AppResult<()> {
+/// Move a path to a name that is free, falling back to copy + delete when the
+/// rename crosses devices. `Some(error)`: as in [`move_entry`], the copy is
+/// complete and stays, and something of the original is left.
+pub async fn move_path(src: &Path, dst: &Path) -> AppResult<Option<AppError>> {
     match tokio::fs::rename(src, dst).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(None),
         Err(error) if error.raw_os_error() == Some(EXDEV) => {
-            let src = src.to_path_buf();
-            let dst = dst.to_path_buf();
-            tokio::task::spawn_blocking(move || -> AppResult<()> {
-                copy_tree_blocking(&src, &dst)?;
-                remove_path_blocking(&src)?;
-                Ok(())
+            let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = copy_tree_blocking(&src, &dst) {
+                    let _ = remove_path_blocking(&dst);
+                    return Err(AppError::from(error));
+                }
+                let left = remove_path_blocking(&src).err();
+                Ok(left.map(|error| original_stays(&src, &error.into())))
             })
             .await
-            .map_err(AppError::from)??;
-            Ok(())
+            .map_err(AppError::from)?
         }
         Err(error) => Err(error.into()),
     }
@@ -550,6 +680,7 @@ pub(crate) async fn audit_job(
 }
 
 /// Background body of `POST /api/files/copy`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_copy_job(
     ctx: JobContext,
     pool: SqlitePool,
@@ -557,6 +688,7 @@ pub async fn run_copy_job(
     user: AuthUser,
     paths: Vec<String>,
     dest_dir: String,
+    on_conflict: OnConflict,
     events: EventBus,
 ) -> AppResult<Value> {
     let mut affected: Vec<String> = Vec::new();
@@ -567,6 +699,7 @@ pub async fn run_copy_job(
         &user,
         &paths,
         &dest_dir,
+        on_conflict,
         &mut affected,
     )
     .await;
@@ -602,6 +735,7 @@ pub async fn run_copy_job(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn copy_job_inner(
     ctx: &JobContext,
     pool: &SqlitePool,
@@ -609,11 +743,12 @@ async fn copy_job_inner(
     user: &AuthUser,
     paths: &[String],
     dest_dir: &str,
+    on_conflict: OnConflict,
     affected: &mut Vec<String>,
 ) -> AppResult<Value> {
     let actor = revalidate_actor(pool, user).await?;
     let user = &actor;
-    let plan = plan_batch(pool, storage, user, paths, dest_dir, false).await?;
+    let plan = plan_batch(pool, storage, user, paths, dest_dir, false, on_conflict).await?;
     // Enumerate sources first: gives an accurate progress total and keeps the
     // copy loop simple.
     let mut trees: Vec<(usize, Vec<TreeEntry>)> = Vec::with_capacity(plan.sources.len());
@@ -636,20 +771,32 @@ async fn copy_job_inner(
         bytes: 0,
     };
     let mut copied: u64 = 0;
+    let mut replaced: u64 = 0;
+    let root = &plan.dest.root_physical;
     for (index, entries) in &trees {
         let source = &plan.sources[*index];
         ctx.check_cancelled()?;
-        let target = plan.dest.join(&source.name);
+        let target = plan.target(source)?;
+        // Never overwrite what appeared after validation.
+        let there = same_kind_there(root, &target.physical, source.is_dir)?;
+        if there && !source.replaces {
+            return Err(taken(&source.target_name));
+        }
         // The destination entry exists from here on (possibly partial if the
         // job stops), so its listing must be refreshed either way.
-        if let Ok(logical) = plan.dest_logical.child(&source.name) {
-            affected.push(logical.as_string());
-        }
+        affected.push(target.logical.as_string());
         if source.is_dir {
-            tokio::fs::create_dir_all(&target).await?;
+            tokio::fs::create_dir_all(&target.physical).await?;
+            let mut touched = Touched::default();
             for entry in entries {
                 ctx.check_cancelled()?;
-                let dst = target.join(&entry.relative);
+                let dst = target.physical.join(&entry.relative);
+                // A folder that was there already can hold anything, a link
+                // to somewhere else too: look before every step into it.
+                let taken = there && same_kind_there(root, &dst, entry.is_dir)?;
+                if there {
+                    touched.note(&target, &entry.relative, affected);
+                }
                 if entry.is_dir {
                     tokio::fs::create_dir_all(&dst).await?;
                 } else {
@@ -657,8 +804,13 @@ async fn copy_job_inner(
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     let src = source.physical.join(&entry.relative);
-                    progress.bytes +=
-                        copy_one_file(pool, user.id, &src, &dst, plan.dest_in_home).await?;
+                    progress.bytes += if taken {
+                        replaced += 1;
+                        let old = below(&target, &entry.relative)?;
+                        copy_in_place_of(pool, storage, user, &src, &old).await?
+                    } else {
+                        copy_one_file(pool, user.id, &src, &dst, plan.dest.in_home).await?
+                    };
                     copied += 1;
                 }
                 progress.done += 1;
@@ -673,8 +825,13 @@ async fn copy_job_inner(
                 .await;
             }
         } else {
-            progress.bytes +=
-                copy_one_file(pool, user.id, &source.physical, &target, plan.dest_in_home).await?;
+            progress.bytes += if there {
+                replaced += 1;
+                copy_in_place_of(pool, storage, user, &source.physical, &target).await?
+            } else {
+                let to = &target.physical;
+                copy_one_file(pool, user.id, &source.physical, to, plan.dest.in_home).await?
+            };
             copied += 1;
             progress.done += 1;
             ctx.progress(
@@ -688,11 +845,33 @@ async fn copy_job_inner(
     Ok(json!({
         "copied": copied,
         "bytes": progress.bytes,
-        "destination": plan.dest_logical.as_string(),
+        "replaced": replaced,
+        "destination": plan.dest.logical.as_string(),
     }))
 }
 
+/// The folders inside a merged one whose listings changed, for the open
+/// windows: one path for each, and not for thousands of them.
+#[derive(Default)]
+struct Touched {
+    parents: HashSet<PathBuf>,
+}
+
+impl Touched {
+    const MOST: usize = 200;
+
+    fn note(&mut self, top: &ResolvedPath, relative: &Path, affected: &mut Vec<String>) {
+        let parent = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+        if self.parents.len() < Self::MOST && self.parents.insert(parent) {
+            if let Ok(item) = below(top, relative) {
+                affected.push(item.logical.as_string());
+            }
+        }
+    }
+}
+
 /// Background body of `POST /api/files/move`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_move_job(
     ctx: JobContext,
     pool: SqlitePool,
@@ -700,6 +879,7 @@ pub async fn run_move_job(
     user: AuthUser,
     paths: Vec<String>,
     dest_dir: String,
+    on_conflict: OnConflict,
     events: EventBus,
 ) -> AppResult<Value> {
     let mut affected: Vec<String> = Vec::new();
@@ -710,6 +890,7 @@ pub async fn run_move_job(
         &user,
         &paths,
         &dest_dir,
+        on_conflict,
         &mut affected,
     )
     .await;
@@ -745,6 +926,7 @@ pub async fn run_move_job(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn move_job_inner(
     ctx: &JobContext,
     pool: &SqlitePool,
@@ -752,72 +934,208 @@ async fn move_job_inner(
     user: &AuthUser,
     paths: &[String],
     dest_dir: &str,
+    on_conflict: OnConflict,
     affected: &mut Vec<String>,
 ) -> AppResult<Value> {
     let actor = revalidate_actor(pool, user).await?;
     let user = &actor;
-    let plan = plan_batch(pool, storage, user, paths, dest_dir, true).await?;
+    let plan = plan_batch(pool, storage, user, paths, dest_dir, true, on_conflict).await?;
     let total = (plan.sources.len() as u64).max(1);
     let mut done: u64 = 0;
-    let mut bytes: u64 = 0;
+    let mut mover = Mover {
+        ctx,
+        pool,
+        storage,
+        user,
+        bytes: 0,
+        replaced: 0,
+        left: 0,
+    };
     for source in &plan.sources {
         ctx.check_cancelled()?;
-        let target = plan.dest.join(&source.name);
-        // Never overwrite a file that appeared after validation.
-        if safe_path::verify_no_symlinks(&plan.dest_root_physical, &target)? {
-            return Err(AppError::conflict(format!(
-                "\"{}\" already exists in the destination",
-                source.name
-            )));
+        let target = plan.target(source)?;
+        // Never overwrite what appeared after validation.
+        let there = same_kind_there(&plan.dest.root_physical, &target.physical, source.is_dir)?;
+        if there && !source.replaces {
+            return Err(taken(&source.target_name));
         }
-        let meta = tokio::fs::symlink_metadata(&source.physical).await?;
-        let size = if meta.is_dir() {
-            tree_size(&source.physical).await?
+        if there && source.is_dir {
+            // Listings changed as soon as the first file went, also when a
+            // later one fails.
+            affected.push(source.logical.as_string());
+            affected.push(target.logical.as_string());
+            mover.merge(source, &target, affected).await?;
         } else {
-            meta.len()
-        };
-        let cross_root = source.in_home != plan.dest_in_home;
-        let reserved = if cross_root && plan.dest_in_home {
-            if !quota::reserve(pool, user.id, size as i64).await? {
-                return Err(AppError::PayloadTooLarge("storage quota exceeded"));
-            }
-            size as i64
-        } else {
-            0
-        };
-        let outcome = move_entry(ctx, &source.physical, &target, source.is_dir).await;
-        match outcome {
-            Ok(()) => {
-                if reserved > 0 {
-                    quota::commit(pool, user.id, reserved, size as i64).await?;
-                } else if cross_root && source.in_home {
-                    quota::adjust_used(pool, user.id, -(size as i64)).await?;
-                }
-                done += 1;
-                bytes = bytes.saturating_add(size);
-                affected.push(source.logical.as_string());
-                if let Ok(logical) = plan.dest_logical.child(&source.name) {
-                    affected.push(logical.as_string());
-                }
-                ctx.progress(done, total, &format!("Moving {}", source.name))
-                    .await;
-            }
-            Err(error) => {
-                if reserved > 0 {
-                    let _ = quota::rollback(pool, user.id, reserved).await;
-                }
-                // The destination did not exist before this operation; remove
-                // any partial fallback copy before reporting the failure.
-                let _ = remove_path(&target).await;
-                return Err(error);
-            }
+            mover
+                .one(
+                    &source.physical,
+                    source.in_home,
+                    &target,
+                    source.is_dir,
+                    there,
+                )
+                .await?;
+            affected.push(source.logical.as_string());
+            affected.push(target.logical.as_string());
         }
+        done += 1;
+        ctx.progress(done, total, &format!("Moving {}", source.name))
+            .await;
     }
     Ok(json!({
         "moved": done,
-        "bytes": bytes,
-        "destination": plan.dest_logical.as_string(),
+        "bytes": mover.bytes,
+        "replaced": mover.replaced,
+        "skipped": mover.left,
+        "destination": plan.dest.logical.as_string(),
     }))
+}
+
+/// Moves items with their quota, and counts them.
+struct Mover<'a> {
+    ctx: &'a JobContext,
+    pool: &'a SqlitePool,
+    storage: &'a Storage,
+    user: &'a AuthUser,
+    bytes: u64,
+    replaced: u64,
+    /// Links and special files that stayed where they were.
+    left: u64,
+}
+
+impl Mover<'_> {
+    /// Move one file or folder to `target`. What has its name there goes to
+    /// the recycle bin first (`gives_way`), and comes back if this fails.
+    async fn one(
+        &mut self,
+        src: &Path,
+        from_home: bool,
+        target: &ResolvedPath,
+        is_dir: bool,
+        gives_way: bool,
+    ) -> AppResult<()> {
+        let size = if is_dir {
+            tree_size(src).await?
+        } else {
+            tokio::fs::symlink_metadata(src).await?.len()
+        };
+        let given_way = if gives_way {
+            let row = trash::move_to_trash(self.pool, self.storage, self.user, target).await?;
+            Some(row.id)
+        } else {
+            None
+        };
+        let outcome = self.carry(src, from_home, target, is_dir, size).await;
+        match (&outcome, given_way) {
+            (Ok(()), Some(_)) => self.replaced += 1,
+            (Err(_), Some(id)) => put_back(self.pool, self.storage, self.user, &id).await,
+            _ => {}
+        }
+        if outcome.is_ok() {
+            self.bytes = self.bytes.saturating_add(size);
+        }
+        outcome
+    }
+
+    /// Move to a name that is free, with the quota it needs.
+    async fn carry(
+        &self,
+        src: &Path,
+        from_home: bool,
+        target: &ResolvedPath,
+        is_dir: bool,
+        size: u64,
+    ) -> AppResult<()> {
+        let (pool, user_id) = (self.pool, self.user.id);
+        let size = i64::try_from(size).unwrap_or(i64::MAX);
+        let cross_root = from_home != target.in_home;
+        let reserved = if cross_root && target.in_home {
+            if !quota::reserve(pool, user_id, size).await? {
+                return Err(AppError::PayloadTooLarge("storage quota exceeded"));
+            }
+            size
+        } else {
+            0
+        };
+        match move_entry(self.ctx, src, &target.physical, is_dir).await {
+            Ok(left) => {
+                if reserved > 0 {
+                    quota::commit(pool, user_id, reserved, size).await?;
+                } else if cross_root && from_home && left.is_none() {
+                    quota::adjust_used(pool, user_id, -size).await?;
+                }
+                match left {
+                    None => Ok(()),
+                    Some(error) => Err(original_stays(src, &error)),
+                }
+            }
+            Err(error) => {
+                if reserved > 0 {
+                    let _ = quota::rollback(pool, user_id, reserved).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Move what is in the folder `source` into the folder of the same name
+    /// that is there. Folders it lacks go as a whole; files it has give way.
+    async fn merge(
+        &mut self,
+        source: &PlannedSource,
+        target: &ResolvedPath,
+        affected: &mut Vec<String>,
+    ) -> AppResult<()> {
+        let mut touched = Touched::default();
+        let mut gone: Option<PathBuf> = None;
+        for entry in enumerate_tree(&source.physical).await? {
+            self.ctx.check_cancelled()?;
+            if gone
+                .as_ref()
+                .is_some_and(|folder| entry.relative.starts_with(folder))
+            {
+                continue;
+            }
+            let to = below(target, &entry.relative)?;
+            let there = same_kind_there(&target.root_physical, &to.physical, entry.is_dir)?;
+            if there && entry.is_dir {
+                continue;
+            }
+            touched.note(target, &entry.relative, affected);
+            let src = source.physical.join(&entry.relative);
+            self.one(&src, source.in_home, &to, entry.is_dir, there)
+                .await?;
+            if entry.is_dir {
+                gone = Some(entry.relative);
+            }
+        }
+        // Only empty folders are left, or links and special files, which stay.
+        let folder = source.physical.clone();
+        self.left += tokio::task::spawn_blocking(move || remove_empty_blocking(&folder))
+            .await
+            .map_err(AppError::from)?;
+        Ok(())
+    }
+}
+
+/// Remove `folder` with the empty folders in it. Returns how many other
+/// things are left, whose folders stay.
+fn remove_empty_blocking(folder: &Path) -> u64 {
+    let mut left = 0;
+    for entry in walkdir::WalkDir::new(folder)
+        .follow_links(false)
+        .contents_first(true)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_dir() {
+            // Refused when something is still in it.
+            let _ = std::fs::remove_dir(entry.path());
+        } else {
+            left += 1;
+        }
+    }
+    left
 }
 
 /// Background body of `POST /api/files/delete` (moves to the recycle bin).
@@ -912,12 +1230,32 @@ pub async fn run_blocking_transfer(
     let (op, outcome) = if copy {
         (
             "copy",
-            copy_job_inner(ctx, pool, storage, user, paths, dest_dir, &mut affected).await,
+            copy_job_inner(
+                ctx,
+                pool,
+                storage,
+                user,
+                paths,
+                dest_dir,
+                OnConflict::Fail,
+                &mut affected,
+            )
+            .await,
         )
     } else {
         (
             "move",
-            move_job_inner(ctx, pool, storage, user, paths, dest_dir, &mut affected).await,
+            move_job_inner(
+                ctx,
+                pool,
+                storage,
+                user,
+                paths,
+                dest_dir,
+                OnConflict::Fail,
+                &mut affected,
+            )
+            .await,
         )
     };
     realtime::publish_commit(events, pool, user, op, &affected, None, true).await;
@@ -1004,6 +1342,16 @@ mod tests {
     }
 
     async fn run_job(ctx: &Ctx, kind: &str, paths: Vec<String>, dest: &str) -> Value {
+        run_job_as(ctx, kind, paths, dest, OnConflict::Fail).await
+    }
+
+    async fn run_job_as(
+        ctx: &Ctx,
+        kind: &str,
+        paths: Vec<String>,
+        dest: &str,
+        mode: OnConflict,
+    ) -> Value {
         let events = crate::events::EventBus::new();
         let manager = JobManager::new(ctx.pool.clone(), events.clone(), 2);
         let pool = ctx.pool.clone();
@@ -1018,10 +1366,12 @@ mod tests {
                 move |job_ctx| async move {
                     match kind_owned.as_str() {
                         "file.copy" => {
-                            run_copy_job(job_ctx, pool, storage, user, paths, dest, events).await
+                            run_copy_job(job_ctx, pool, storage, user, paths, dest, mode, events)
+                                .await
                         }
                         "file.move" => {
-                            run_move_job(job_ctx, pool, storage, user, paths, dest, events).await
+                            run_move_job(job_ctx, pool, storage, user, paths, dest, mode, events)
+                                .await
                         }
                         "file.delete" => {
                             run_delete_job(job_ctx, pool, storage, user, paths, events).await
@@ -1078,6 +1428,273 @@ mod tests {
             assert_eq!(job["status"], "failed", "{kind}: {job}");
             assert!(!home.join("dest/x.txt").exists(), "{kind}");
             assert!(home.join("a/x.txt").is_file() && home.join("b/x.txt").is_file());
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn put(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    async fn in_bin(ctx: &Ctx) -> Vec<String> {
+        let mut paths: Vec<String> = trash::list(&ctx.pool, 1, 1, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|row| row.original_path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn keeping_both_gives_the_new_one_a_number() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        put(&home.join("a/x.txt"), "a");
+        put(&home.join("b/x.txt"), "b");
+        put(&home.join("dest/x.txt"), "there");
+        // Two namesakes, and one of the same name that is there already.
+        let paths = || vec!["/a/x.txt".to_string(), "/b/x.txt".to_string()];
+        let job = run_job_as(&ctx, "file.copy", paths(), "/dest", OnConflict::Rename).await;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(read(&home.join("dest/x.txt")), "there");
+        assert_eq!(read(&home.join("dest/x (2).txt")), "a");
+        assert_eq!(read(&home.join("dest/x (3).txt")), "b");
+
+        // Into its own folder: a copy beside it.
+        let one = vec!["/a/x.txt".to_string()];
+        let job = run_job_as(&ctx, "file.copy", one, "/a", OnConflict::Rename).await;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(read(&home.join("a/x (2).txt")), "a");
+
+        // Folders too.
+        let folder = vec!["/a".to_string()];
+        let job = run_job_as(&ctx, "file.copy", folder, "/", OnConflict::Rename).await;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(read(&home.join("a (2)/x.txt")), "a");
+
+        let job = run_job_as(&ctx, "file.move", paths(), "/dest", OnConflict::Rename).await;
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(read(&home.join("dest/x (4).txt")), "a");
+        assert_eq!(read(&home.join("dest/x (5).txt")), "b");
+        assert!(!home.join("a/x.txt").exists() && !home.join("b/x.txt").exists());
+        assert!(in_bin(&ctx).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replaced_file_goes_to_the_recycle_bin() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        for kind in ["file.copy", "file.move"] {
+            put(&home.join("new/x.txt"), "the new one");
+            put(&home.join("dest/x.txt"), "old");
+            quota::recalculate(&ctx.pool, &ctx.storage, 1, &ctx.user.username)
+                .await
+                .unwrap();
+            let paths = vec!["/new/x.txt".to_string()];
+            let job = run_job_as(&ctx, kind, paths, "/dest", OnConflict::Replace).await;
+            assert_eq!(job["status"], "done", "{kind}: {job}");
+            assert_eq!(job["result"]["replaced"], 1, "{kind}");
+            assert_eq!(read(&home.join("dest/x.txt")), "the new one");
+            assert_eq!(home.join("new/x.txt").exists(), kind == "file.copy");
+            // What it replaced can be had back.
+            let (rows, _) = trash::list(&ctx.pool, 1, 1, 10).await.unwrap();
+            assert_eq!(rows.len(), 1, "{kind}");
+            assert_eq!(rows[0].original_path, "/dest/x.txt");
+            let kept = ctx.storage.user_trash_dir(1).join(&rows[0].id);
+            assert_eq!(read(&kept), "old");
+            // The books match the disk.
+            let booked = quota::info(&ctx.pool, 1).await.unwrap().used_bytes;
+            assert_eq!(booked, tree_size_blocking(&home) as i64, "{kind}");
+            trash::empty(&ctx.pool, &ctx.storage, &ctx.user)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacing_a_folder_makes_the_two_one() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        for kind in ["file.copy", "file.move"] {
+            put(&home.join("new/Photos/a.jpg"), "new a");
+            put(&home.join("new/Photos/2026/b.jpg"), "new b");
+            put(&home.join("new/Photos/only new/deep/c.jpg"), "new c");
+            put(&home.join("dest/Photos/a.jpg"), "old a");
+            put(&home.join("dest/Photos/old.jpg"), "old");
+            put(&home.join("dest/Photos/2026/kept.jpg"), "kept");
+            quota::recalculate(&ctx.pool, &ctx.storage, 1, &ctx.user.username)
+                .await
+                .unwrap();
+            let paths = vec!["/new/Photos".to_string()];
+            let job = run_job_as(&ctx, kind, paths, "/dest", OnConflict::Replace).await;
+            assert_eq!(job["status"], "done", "{kind}: {job}");
+            let photos = home.join("dest/Photos");
+            for (file, text) in [
+                ("a.jpg", "new a"),
+                ("2026/b.jpg", "new b"),
+                ("only new/deep/c.jpg", "new c"),
+                ("old.jpg", "old"),
+                ("2026/kept.jpg", "kept"),
+            ] {
+                assert_eq!(read(&photos.join(file)), text, "{kind}: {file}");
+            }
+            assert_eq!(in_bin(&ctx).await, ["/dest/Photos/a.jpg"], "{kind}");
+            assert_eq!(home.join("new/Photos").exists(), kind == "file.copy");
+            let booked = quota::info(&ctx.pool, 1).await.unwrap().used_bytes;
+            assert_eq!(booked, tree_size_blocking(&home) as i64, "{kind}");
+            trash::empty(&ctx.pool, &ctx.storage, &ctx.user)
+                .await
+                .unwrap();
+            std::fs::remove_dir_all(home.join("dest")).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_cannot_be_replaced_stays() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        put(&home.join("a/x"), "a file");
+        put(&home.join("dest/x/inside.txt"), "a folder");
+        put(&home.join("deep/deep/deep.txt"), "deep");
+        for (kind, path, dest) in [
+            // A file for a folder.
+            ("file.copy", "/a/x", "/dest"),
+            ("file.move", "/a/x", "/dest"),
+            // Itself, and the folder it is in.
+            ("file.copy", "/a/x", "/a"),
+            ("file.move", "/a/x", "/a"),
+            ("file.move", "/deep/deep", "/"),
+            ("file.copy", "/deep/deep", "/"),
+        ] {
+            let paths = vec![path.to_string()];
+            let job = run_job_as(&ctx, kind, paths, dest, OnConflict::Replace).await;
+            assert_eq!(job["status"], "failed", "{kind} {path} {dest}: {job}");
+        }
+        assert_eq!(read(&home.join("a/x")), "a file");
+        assert_eq!(read(&home.join("dest/x/inside.txt")), "a folder");
+        assert_eq!(read(&home.join("deep/deep/deep.txt")), "deep");
+        assert!(in_bin(&ctx).await.is_empty());
+
+        // The copy does not fit: the one there is not touched.
+        sqlx::query("UPDATE users SET quota_bytes = 10 WHERE id = 1")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        put(&home.join("big/y.txt"), &"b".repeat(500));
+        put(&home.join("dest/y.txt"), "small");
+        let paths = vec!["/big/y.txt".to_string()];
+        let job = run_job_as(&ctx, "file.copy", paths, "/dest", OnConflict::Replace).await;
+        assert_eq!(job["status"], "failed", "{job}");
+        assert_eq!(read(&home.join("dest/y.txt")), "small");
+        assert!(in_bin(&ctx).await.is_empty());
+        let names: Vec<_> = std::fs::read_dir(home.join("dest"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(TEMP_PREFIX))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// [`move_entry`] in a job: whether something of the original is left,
+    /// or None when the move failed.
+    async fn move_in_job(ctx: &Ctx, from: &Path, to: &Path) -> Option<bool> {
+        let manager = JobManager::new(ctx.pool.clone(), EventBus::new(), 1);
+        let (from, to) = (from.to_path_buf(), to.to_path_buf());
+        let id = manager
+            .submit(JobSpec::new("file.move", move |job| async move {
+                let left = move_entry(&job, &from, &to, true).await?;
+                Ok(json!({ "left": left.is_some() }))
+            }))
+            .await
+            .unwrap();
+        let job = wait_for_job(&ctx.pool, &id).await.unwrap();
+        job["result"]["left"].as_bool()
+    }
+
+    /// Homes and shared folders can be on two disks: a move is a copy and a
+    /// delete then, and the delete can fail halfway.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_between_disks_never_deletes_the_only_copy() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let ctx = setup().await;
+        let here = tempfile::tempdir().unwrap();
+        let Ok(there) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let (one, two) = (here.path().metadata(), there.path().metadata());
+        let (one, two) = (one.unwrap(), two.unwrap());
+        // Root deletes from any folder, so there would be nothing to see.
+        if one.dev() == two.dev() || one.uid() == 0 {
+            return;
+        }
+        let mode = |path: PathBuf, bits| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        for in_job in [true, false] {
+            let from = here.path().join(format!("from-{in_job}"));
+            let run = async |to: &Path| {
+                if in_job {
+                    move_in_job(&ctx, &from, to).await
+                } else {
+                    let left = move_path(&from, to).await.ok()?;
+                    Some(left.is_some())
+                }
+            };
+            // A copy that fails leaves the original whole, and no half copy.
+            put(&from.join("a/gone.txt"), "a");
+            put(&from.join("locked/stays.txt"), "b");
+            put(&from.join("secret.txt"), "c");
+            mode(from.join("secret.txt"), 0o000);
+            let to = there.path().join(format!("half-{in_job}"));
+            assert_eq!(run(&to).await, None);
+            assert!(!to.exists(), "half a copy is cleaned up");
+            assert_eq!(read(&from.join("a/gone.txt")), "a");
+            mode(from.join("secret.txt"), 0o644);
+
+            // One that is complete stays when the original does too.
+            mode(from.join("locked"), 0o555);
+            let to = there.path().join(format!("whole-{in_job}"));
+            assert_eq!(run(&to).await, Some(true));
+            for (name, text) in [("a/gone.txt", "a"), ("locked/stays.txt", "b")] {
+                assert_eq!(read(&to.join(name)), text, "{name}");
+            }
+            assert!(from.join("locked/stays.txt").exists());
+            mode(from.join("locked"), 0o755);
+
+            // And one where all goes well moves.
+            let to = there.path().join(format!("moved-{in_job}"));
+            assert_eq!(run(&to).await, Some(false));
+            assert!(!from.exists() && to.join("locked/stays.txt").exists());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn merging_never_follows_a_link_in_the_folder_that_was_there() {
+        let ctx = setup().await;
+        let home = ctx.storage.home_dir("alice");
+        let outside = ctx._dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), "untouched").unwrap();
+        for kind in ["file.copy", "file.move"] {
+            put(&home.join("new/Photos/sub/a.txt"), "planted");
+            std::fs::create_dir_all(home.join("dest/Photos")).unwrap();
+            let link = home.join("dest/Photos/sub");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let paths = vec!["/new/Photos".to_string()];
+            let job = run_job_as(&ctx, kind, paths, "/dest", OnConflict::Replace).await;
+            assert_eq!(job["status"], "failed", "{kind}: {job}");
+            assert_eq!(read(&outside.join("a.txt")), "untouched", "{kind}");
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{kind}");
+            assert_eq!(read(&home.join("new/Photos/sub/a.txt")), "planted");
         }
     }
 
@@ -1208,7 +1825,16 @@ mod tests {
         dest: &str,
         moving: bool,
     ) -> AppResult<BatchPlan> {
-        plan_batch(&ctx.pool, &ctx.storage, who, paths, dest, moving).await
+        plan_batch(
+            &ctx.pool,
+            &ctx.storage,
+            who,
+            paths,
+            dest,
+            moving,
+            OnConflict::Fail,
+        )
+        .await
     }
 
     async fn set_user_rule(pool: &SqlitePool, user_id: i64, share_name: &str, rule: &str) {

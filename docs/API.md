@@ -122,16 +122,17 @@ mounted read-only or read-write under `/shared/<name>` (per ACL). Use
 | GET | `/api/files/download?path=` | streamed, `Content-Disposition: attachment`, supports `Range` |
 | GET/HEAD | `/api/files/archive?path=&path=…` | one zip of up to 100 files and folders, streamed as it is made (`application/zip`, no `Content-Length`); one folder is `<name>.zip`, several items `files.zip`; links, devices and temporary upload files are left out; at most 200,000 entries; Server folders: 400 |
 | POST | `/api/files/extract` | `{path}` of a `.zip`, `.tar`, `.tar.gz`/`.tgz` or `.tar.xz`/`.txz` → `{jobId}`; the job unpacks next to the archive (one top-level item keeps its name, otherwise a folder named after the archive; a taken name gets " (2)"), and its result is `{path, files, folders, skipped, bytes}`; links and devices in the archive are skipped, names with `..` or absolute paths fail the job, and quota and a 64 GiB / 200,000-entry cap apply; Server folders: 400 |
-| GET | `/api/files/preview?path=` | inline preview for images/PDF/text; sandboxed CSP |
+| POST | `/api/files/compress` | `{paths:[]}` (up to 500) → `{jobId}`; the job packs them into a new `.zip` in the folder of the first one, which must be writable; it is named after the one item, or after the folder for several, a taken name gets " (2)"; the result is `{path, name, files, bytes}`; links and devices are left out, and an archive that outgrows the free quota is stopped and removed; Server folders: 400 |
+| GET | `/api/files/preview?path=` | inline preview for images, PDF, text, video (`mp4`, `m4v`, `webm`, `mov`, `ogv`, `mkv`) and music (`mp3`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `flac`); supports `Range`; sandboxed CSP |
 | GET | `/api/files/text?path=&maxBytes=262144` | `{content, truncated, encoding}` |
 | POST | `/api/files/rename` | `{path, newName}` |
-| POST | `/api/files/copy` | `{paths:[], destDir}` → `{jobId}`; up to 500 paths; two items of the same name from different folders: 409 |
-| POST | `/api/files/move` | `{paths:[], destDir}` → `{jobId}`; as for copy; an item inside another one of the list moves with it |
+| POST | `/api/files/copy` | `{paths:[], destDir, onConflict?}` → `{jobId}`; up to 500 paths. `onConflict` says what to do about a name that is taken: `fail` (default; 409, also for two items of the same name from different folders), `rename` (the new one becomes `name (2).ext`, also for a copy into its own folder) or `replace` (what is there goes to the recycle bin, and comes back if the copy fails; two folders become one, file by file; a file for a folder, or an item for itself: 409). Server folders take `fail` only |
+| POST | `/api/files/move` | `{paths:[], destDir, onConflict?}` → `{jobId}`; as for copy; an item inside another one of the list moves with it |
 | POST | `/api/files/delete` | `{paths:[]}` → moves to recycle bin, `{jobId}`; up to 500 paths |
 | GET | `/api/files/search?q=&path=&type=&page=` | recursive search (bounded) |
 | GET | `/api/files/usage` | `{quotaBytes, usedBytes, trashBytes, byType:{...}}` |
 | GET | `/api/files/trash?page=` | `{items:[{id, originalPath, sizeBytes, kind, deletedAt}], total}` |
-| POST | `/api/files/trash/restore` | `{ids:[]}`; up to 500; 409, and nothing restored, when two of them are versions of the same path or the path is taken |
+| POST | `/api/files/trash/restore` | `{ids:[], onConflict?}`; up to 500; 409, and nothing restored, when two of them are versions of the same path or the path is taken; with `onConflict: "rename"` those are restored beside it as `name (2).ext` |
 | POST | `/api/files/trash/delete` | `{ids:[]}` permanent delete (irreversible) |
 | DELETE | `/api/files/trash` | empty the bin |
 
@@ -170,28 +171,34 @@ Share links (accounts that may use File Station; see
 signing in, until it expires (1 hour to 90 days) or its owner, or an
 administrator, stops it. `/api/links` follows File Station's app policy (403
 when it is denied). A link reads as its owner: if the owner is disabled, may
-no longer use File Station, loses access, or the item is moved, deleted or
-replaced by something else, it answers 404. Server folders and the
-Home root can't be shared; 500 links per account at most.
+no longer use File Station or share, loses access, or the item is moved,
+deleted or replaced by something else, it answers 404. Server folders and the
+Home root can't be shared; 500 links per account at most. An administrator's
+rules (`/api/links/rules`) say who may share, from where, for how long, and
+whether a link needs a password; rules RAST cannot read close every link.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/links` | your links: `{items:[{id, url, path, name, kind, hasPassword, expiresAt, createdAt, downloads, lastUsedAt, ownerId, owner}]}`; `?all=true` (admins) every account's |
+| GET | `/api/links` | your links: `{items:[{id, url, path, name, kind, hasPassword, expiresAt, createdAt, downloads, lastUsedAt, ownerId, owner, state?}], total, page, perPage, allowed, passwordRequired, onlyWritable, maxHours}` (the last four: what the rules let you do); `?all=true` (admins) every account's; `?check=true` adds `state`: `ok`, `paused` (its owner may not share it now) or `missing` (the item is gone); `?q=` finds in paths and owners; `?page=&perPage=` (1–200) for one page |
 | POST | `/api/links` | `{path, expiresInHours, password?}` → `{link}`; `url` is `/s/<token>`; a password follows the account password rules |
+| PATCH | `/api/links/{id}` | `{expiresInHours?, password?}` → `{link}`; its owner only: how long it works from now on, and its password (`""` takes it away). A new password ends what the old one opened |
 | DELETE | `/api/links/{id}` | stop a link (its owner or an administrator; anyone else: 404) |
+| GET/PUT | `/api/links/rules` | admins: `{who:"everyone"\|"admins"\|"nobody", onlyWritable, passwordRequired, maxHours}` (PUT takes all four); answers `{rules, longestHours}`. `who` and `onlyWritable` (from shared folders, only what one may change) also pause links made before; `passwordRequired` and `maxHours` are for new and changed ones |
 | GET | `/api/public/links/{token}?path=&grant=` | public: `{locked:true}` until unlocked; then `{locked:false, name, kind, path, expiresAt, hasPassword}` plus `size, modified` for a file or `entries:[{name, path, kind, size, modified}]` (up to 2,000, folders first) for a folder; `path` is relative to a folder link |
 | POST | `/api/public/links/{token}/unlock` | public: `{password}` → `{grant}` (valid one hour); wrong: 403; 10 tries per address and link per 15 minutes |
 | GET/HEAD | `/api/public/links/{token}/download?path=&grant=` | public: the file (supports `Range`) or a folder as a zip; counts a download and is audited (`share_link.download`) |
 
 The page `/s/<token>` is the web UI's share page. Audit actions:
-`share_link.create`, `share_link.delete`, `share_link.unlock` (wrong
-password, denied), `share_link.download`; unzipping is `file.extract`.
+`share_link.create`, `share_link.update`, `share_link.delete`,
+`share_link.unlock` (wrong password, denied), `share_link.download`;
+`settings.update` with object `shareLinks` for the rules; unzipping is
+`file.extract` and zipping `file.compress`.
 
 Shared folders (admin CRUD; ACL enforced on every files endpoint):
 
 | Method | Path | Body |
 | --- | --- | --- |
-| GET | `/api/shares` | `[{id,name,path,description,members:[{userId,username,perms}],createdAt}]` |
+| GET | `/api/shares` | `[{id,name,path,description,members:[{userId,username,perms}],groups:[{id,name,rule}],createdAt}]` (`groups`: those with a rule for it, `none`, `read` or `write`) |
 | POST | `/api/shares` | `{name, description?, members:[{userId, perms:"read|write|admin"}]}` |
 | PATCH | `/api/shares/{id}` | `{name?, description?, members?}` |
 | DELETE | `/api/shares/{id}` | removes the share definition, keeps data |

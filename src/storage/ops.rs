@@ -196,12 +196,22 @@ pub fn classify_file(name: &str) -> &'static str {
     }
 }
 
+fn extension_of(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 /// What kind of inline preview a file supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
     Image,
     Pdf,
     Text,
+    Video,
+    Audio,
 }
 
 /// Decide whether a file may be previewed inline. Anything else (including
@@ -217,6 +227,8 @@ pub fn preview_kind(name: &str) -> Option<PreviewKind> {
             Some(PreviewKind::Image)
         }
         "pdf" => Some(PreviewKind::Pdf),
+        "mp4" | "m4v" | "webm" | "mov" | "ogv" | "mkv" => Some(PreviewKind::Video),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wav" | "flac" => Some(PreviewKind::Audio),
         "txt" | "log" | "md" | "markdown" | "json" | "xml" | "yaml" | "yml" | "toml" | "csv"
         | "tsv" | "ini" | "conf" | "cfg" | "sh" | "bash" | "rs" | "py" | "js" | "ts" | "css"
         | "html" | "htm" | "sql" | "env" | "properties" => Some(PreviewKind::Text),
@@ -230,6 +242,24 @@ pub fn preview_content_type(name: &str, kind: PreviewKind) -> String {
     match kind {
         PreviewKind::Pdf => "application/pdf".to_string(),
         PreviewKind::Text => "text/plain; charset=utf-8".to_string(),
+        // Only ever types a browser plays, whatever the file holds.
+        PreviewKind::Video => match extension_of(name).as_str() {
+            "webm" => "video/webm",
+            "ogv" => "video/ogg",
+            "mov" => "video/quicktime",
+            "mkv" => "video/x-matroska",
+            _ => "video/mp4",
+        }
+        .to_string(),
+        PreviewKind::Audio => match extension_of(name).as_str() {
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "flac" => "audio/flac",
+            "ogg" | "oga" | "opus" => "audio/ogg",
+            "aac" => "audio/aac",
+            _ => "audio/mp4",
+        }
+        .to_string(),
         PreviewKind::Image => {
             let mime = mime_for_name(name);
             if mime.starts_with("image/") {

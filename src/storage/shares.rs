@@ -50,7 +50,18 @@ pub struct ShareDto {
     pub path: String,
     pub description: String,
     pub members: Vec<MemberDto>,
+    /// The groups with a rule for it, by name.
+    pub groups: Vec<GroupRuleDto>,
     pub created_at: i64,
+}
+
+/// A group's rule for a shared folder (Control Panel → Users & Groups).
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupRuleDto {
+    pub id: i64,
+    pub name: String,
+    /// `none` | `read` | `write` | `admin`
+    pub rule: String,
 }
 
 /// Member entry accepted by create/update requests.
@@ -236,20 +247,42 @@ pub async fn member_ids(pool: &SqlitePool, share_id: &str) -> AppResult<Vec<i64>
     Ok(ids)
 }
 
-fn dto(record: ShareRecord, members: Vec<MemberDto>) -> ShareDto {
+/// The groups with a rule for a shared folder, by name.
+async fn group_rules(pool: &SqlitePool, share_id: &str) -> AppResult<Vec<GroupRuleDto>> {
+    let rows = sqlx::query(
+        "SELECT g.id, g.name, r.rule
+         FROM group_folder_rules r JOIN groups g ON g.id = r.group_id
+         WHERE r.share_id = ? ORDER BY g.name COLLATE NOCASE",
+    )
+    .bind(share_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| GroupRuleDto {
+            id: r.get("id"),
+            name: r.get("name"),
+            rule: r.get("rule"),
+        })
+        .collect())
+}
+
+fn dto(record: ShareRecord, members: Vec<MemberDto>, groups: Vec<GroupRuleDto>) -> ShareDto {
     ShareDto {
         path: format!("/shared/{}", record.name),
         id: record.id,
         name: record.name,
         description: record.description,
         members,
+        groups,
         created_at: record.created_at,
     }
 }
 
 async fn load_dto(pool: &SqlitePool, record: ShareRecord) -> AppResult<ShareDto> {
     let members = members(pool, &record.id).await?;
-    Ok(dto(record, members))
+    let groups = group_rules(pool, &record.id).await?;
+    Ok(dto(record, members, groups))
 }
 
 /// List shares visible to `user`, with the evaluated access level: admins see

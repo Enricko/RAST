@@ -20,6 +20,7 @@
 //! OWNER: teammate `backend-storage`.
 
 pub mod chunked;
+pub mod compress;
 pub mod counted;
 pub mod extract;
 pub mod links;

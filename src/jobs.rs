@@ -342,8 +342,8 @@ async fn run_job(
                 .and_then(Value::as_str)
                 .or_else(|| value.get("message").and_then(Value::as_str))
                 .unwrap_or(&spec_message);
-            crate::notifications::notify_job_outcome(&db, &events, &job_kind, owner, true, detail)
-                .await;
+            let job = (id.as_str(), job_kind.as_str());
+            crate::notifications::notify_job_outcome(&db, &events, job, owner, true, detail).await;
         }
         Err(AppError::Cancelled) => {
             let _ = sqlx::query(
@@ -369,10 +369,9 @@ async fn run_job(
             let failed_event =
                 json!({"id": id, "kind": job_kind, "error": message, "userId": owner});
             publish_job(&events, "job.failed", &job_kind, owner, failed_event);
-            crate::notifications::notify_job_outcome(
-                &db, &events, &job_kind, owner, false, &message,
-            )
-            .await;
+            let job = (id.as_str(), job_kind.as_str());
+            crate::notifications::notify_job_outcome(&db, &events, job, owner, false, &message)
+                .await;
         }
     }
     // Drop the cancellation flag now that the job is finished so the map stays
