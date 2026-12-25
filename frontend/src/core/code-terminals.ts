@@ -1,4 +1,5 @@
-// Files pasted or dropped on VS Code's terminals (see terminal-paste.ts).
+// Files pasted or dropped on VS Code's terminals (see terminal-paste.ts), and
+// what programs in them copy (see terminal-copy.ts).
 // VS Code's page is RAST's own address, so the window listens inside it,
 // before VS Code: its own paste reads text only, and in a browser a file
 // dropped from the computer has no path for its terminal to type.
@@ -9,12 +10,15 @@
 // * Files dropped on a terminal, from the computer or from File Station,
 //   are typed as their paths; files from File Station dropped on the
 //   editor open there.
+// * What a program copies (Claude Code, when a selection ends) reaches the
+//   computer's clipboard: VS Code in a browser only remembers it itself.
 //
 // Paths are typed through xterm's own paste, so a program that asked for
 // bracketed paste (Claude Code, the shell) gets them as one paste.
 
 import type { AppContext } from "./app";
 import { detectPlatform, type Platform } from "./os-key";
+import { TerminalCopies, type CopyingTerminal } from "./terminal-copy";
 import { carries, codePath, pasteKey, rastPathsOf, RAST_FILES_TYPE, TerminalPaste } from "./terminal-paste";
 
 /** Drag types VS Code fills itself (its Explorer, its editors): VS Code handles those drops. */
@@ -88,6 +92,27 @@ export function followCodeTerminals(ctx: Pick<AppContext, "api" | "toast">, fram
     platform,
     () => page?.navigator.clipboard,
   );
+
+  const copies = new TerminalCopies(
+    async (text) => {
+      try {
+        // The page's own: the browser asks for the focus to be in it.
+        await page!.navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    () => ctx.toast.error("The browser kept the clipboard closed: allow it for this page, then copy again."),
+  );
+
+  /** A key or the mouse in VS Code: the terminal it was in may copy now. */
+  const onAct = (event: Event): void => {
+    copies.act();
+    const wrapper = terminalOf(event.target)?.closest<HTMLElement & { xterm?: CopyingTerminal }>(".terminal-wrapper");
+    // VS Code leaves its xterm there (for its own tests).
+    if (wrapper?.xterm?.parser) copies.take(wrapper.xterm);
+  };
 
   function textArea(): HTMLTextAreaElement | null {
     const doc = page?.document;
@@ -185,6 +210,7 @@ export function followCodeTerminals(ctx: Pick<AppContext, "api" | "toast">, fram
       next.addEventListener(type, listener, true);
       detach.push(() => next.removeEventListener(type, listener, true));
     };
+    for (const type of ["keydown", "mousedown", "mouseup"] as const) on(type, onAct);
     on("keydown", onKey);
     on("paste", onPaste);
     on("dragover", onDragOver);

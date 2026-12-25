@@ -10,6 +10,8 @@ import { check, finish } from "./harness";
 const sent: string[] = [];
 const decoder = new TextDecoder();
 
+let shellSocket: FakeSocket | null = null;
+
 /** The shell's server: answers the start message, keeps what the terminal sends. */
 class FakeSocket extends EventTarget {
   static OPEN = 1;
@@ -17,6 +19,7 @@ class FakeSocket extends EventTarget {
   binaryType = "arraybuffer";
   constructor() {
     super();
+    shellSocket = this;
     setTimeout(() => {
       this.readyState = 1;
       this.dispatchEvent(new Event("open"));
@@ -35,6 +38,8 @@ class FakeSocket extends EventTarget {
   }
 }
 (window as unknown as { WebSocket: unknown }).WebSocket = FakeSocket;
+const copied: string[] = [];
+Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } });
 
 const uploads: string[] = [];
 const asked: string[][] = [];
@@ -144,6 +149,16 @@ async function main(): Promise<void> {
   await wait(200);
   check("a dropped file's name is kept safe for the shell", /\/\.cache\/rast-paste\/\d{8}-\d{6}-Q4-report-final\.pdf$/.test(uploads.at(-1) ?? ""), uploads.at(-1));
   check("and its path is typed", typed() === `/srv/rast/homes/admin${uploads.at(-1)} `, JSON.stringify(typed()));
+
+  // A program in the shell copies (OSC 52), as Claude Code does after a drag.
+  const print = (text: string): void => void shellSocket?.dispatchEvent(new MessageEvent("message", { data: new TextEncoder().encode(text).buffer }));
+  view.el.querySelector(".term-screen")?.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  print(`\x1b]52;c;${btoa("flutter run")}\x07`);
+  await wait(200);
+  check("what a program copies reaches the clipboard", JSON.stringify(copied) === JSON.stringify(["flutter run"]), copied);
+  print("\x1b]52;c;?\x07");
+  await wait(100);
+  check("a program that asks for the clipboard gets no answer", !typed().includes("]52"), JSON.stringify(typed()));
 
   // Other drags (text from a page) are left to the browser.
   const plain = new DataTransfer();
