@@ -13,6 +13,36 @@ export interface PanelTab {
   label: string;
 }
 
+/** Fired by a page's tabs when another one opens. */
+export const TAB_CHANGED = "cp-tab-changed";
+
+/**
+ * The row called `name` in a page: a switch, a value, a field or a section.
+ * Its name is compared without case; a required field's star is left out.
+ */
+export function findRow(host: HTMLElement, name: string): HTMLElement | null {
+  const wanted = name.trim().toLowerCase();
+  const names = host.querySelectorAll<HTMLElement>(".syn-check > span, .syn-field-label, .field-label, label, .syn-section-title > span");
+  for (const el of names) {
+    const text = (el.textContent ?? "").replace(/\*\s*$/, "").trim().toLowerCase();
+    if (text !== wanted || el.closest("[hidden]")) continue;
+    // A form field is a label inside a box with its hint: the box is the row.
+    const box = el.closest<HTMLElement>(".syn-option, .syn-field, .field, .syn-section") ?? el;
+    return box.parentElement?.matches(".field") ? box.parentElement : box;
+  }
+  return null;
+}
+
+/** Bring a row into view, light it up for a moment and give it the keyboard. */
+export function showRow(row: HTMLElement): void {
+  const details = row.closest("details");
+  if (details) details.open = true;
+  row.scrollIntoView({ block: "center" });
+  row.classList.add("is-found");
+  window.setTimeout(() => row.classList.remove("is-found"), 2400);
+  row.querySelector<HTMLElement>("input, select, textarea, button")?.focus({ preventScroll: true });
+}
+
 /** The tabs along the top of a page. */
 export function tabStrip(
   tabs: PanelTab[],
@@ -28,6 +58,8 @@ export function tabStrip(
       button.setAttribute("aria-selected", String(on));
       button.tabIndex = on ? 0 : -1;
     }
+    // The path at the top of the page follows.
+    el.dispatchEvent(new CustomEvent(TAB_CHANGED, { bubbles: true }));
   };
   tabs.forEach((tab, index) => {
     const button = h(

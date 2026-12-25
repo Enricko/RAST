@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
-import { GROUPS, groupsFor, OVERVIEW, pageDescription, pageLabel, PAGES } from "../src/apps/controlpanel/pages";
+import { findPages, GROUPS, groupsFor, OVERVIEW, pageDescription, pageLabel, PAGES, SETTINGS } from "../src/apps/controlpanel/pages";
 
 test("every Control Panel page sits in exactly one group", () => {
   const grouped = GROUPS.flatMap((group) => group.tabs);
@@ -59,4 +61,27 @@ test("pages keep their names, with the other accounts' name for Users & Groups",
   assert.equal(pageLabel(users, true), "Users & Groups");
   assert.equal(pageLabel(users, false), "My Groups");
   assert.ok(PAGES.every((page) => page.tint));
+});
+
+test("the search knows settings by the names on their rows", () => {
+  // The tests run from the frontend folder.
+  const folder = join(process.cwd(), "src/apps/controlpanel");
+  const sources = readdirSync(folder)
+    .filter((name) => name.endsWith(".ts") && name !== "pages.ts")
+    .map((name) => readFileSync(join(folder, name), "utf8"))
+    .join("\n");
+  for (const entry of SETTINGS) {
+    assert.ok(sources.includes(`"${entry.row}"`), `no row is called "${entry.row}"`);
+    assert.ok(PAGES.some((page) => page.id === entry.tab), entry.tab);
+  }
+});
+
+test("a setting is found by its name and by other words, a page by its own", () => {
+  const [hit] = findPages("idle", true).filter((found) => found.row);
+  assert.equal(hit?.row, "Sign out browsers after a period without activity");
+  assert.deepEqual([hit?.tab, hit?.section, hit?.sub], ["security", "security", "Sign-in"]);
+  assert.ok(findPages("login message", true).some((found) => found.row === "Login message"));
+  // The page's name lists the page and its tabs, not every row on it.
+  assert.ok(findPages("security", true).every((found) => !found.row));
+  assert.ok(findPages("auto block", false).every((found) => !found.row));
 });

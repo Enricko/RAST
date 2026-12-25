@@ -320,9 +320,9 @@ export function buildStartMenu(ctx: PanelContext, onClose: () => void): HTMLElem
       ? findPages(query, isAdmin).map((hit) =>
           resultRow(
             iconSvg(hit.icon, 22),
-            hit.sub ? `${hit.page} › ${hit.sub}` : hit.page,
-            "Control Panel",
-            () => launch("controlpanel", hit.section ? { tab: hit.tab, section: hit.section } : { tab: hit.tab }),
+            hit.row ?? (hit.sub ? `${hit.page} › ${hit.sub}` : hit.page),
+            hit.row ? `Control Panel › ${hit.page}${hit.sub ? ` › ${hit.sub}` : ""}` : "Control Panel",
+            () => launch("controlpanel", { tab: hit.tab, ...(hit.section ? { section: hit.section } : {}), ...(hit.row ? { row: hit.row } : {}) }),
           ),
         )
       : [];

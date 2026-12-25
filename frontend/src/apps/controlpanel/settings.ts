@@ -119,19 +119,11 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
     all: "Required for all accounts",
   };
   const twoFactorValue = h("span", {}, TWO_FACTOR_LABEL[settings.requireTwoFactor ?? "off"] ?? "Optional");
-  const requireTwoFactorField = {
-    el: h(
-      "div",
-      { class: "field" },
-      h("span", { class: "field-label" }, "Two-factor authentication (2FA)"),
-      h(
-        "div",
-        { class: "row wrap" },
-        twoFactorValue,
-        h("button", { class: "btn btn-sm", type: "button", onClick: () => tab.open?.("security", "account") }, "Change in Security → Account"),
-      ),
-    ),
-  };
+  const requireTwoFactorRow = valueRow(
+    "Two-factor authentication (2FA)",
+    twoFactorValue,
+    h("button", { class: "btn btn-sm", type: "button", onClick: () => tab.open?.("security", "account") }, "Change in Security"),
+  );
   const alert = h("div", { class: "banner banner-error", hidden: true, role: "alert" });
   const savedNote = h("span", { class: "saved-note small", ariaLive: "polite" });
   const saveButton = h("button", { class: "btn btn-primary", type: "button" }, iconSvg("check", 16), "Save settings");
@@ -301,11 +293,7 @@ export async function renderSettingsTab(tab: TabRenderContext): Promise<() => vo
   const formCard = panelSection("Preferences", [
     hint("Preferences stored in the RAST database. Changes apply immediately to all users."),
     conflictHost,
-    siteNameField.el,
-    loginMessageField.el,
-    h("div", { class: "form-grid-2" }, auditField.el, trashField.el),
-    defaultQuotaField.el,
-    requireTwoFactorField.el,
+    h("div", { class: "syn-rows" }, siteNameField.el, loginMessageField.el, auditField.el, trashField.el, defaultQuotaField.el, requireTwoFactorRow),
     alert,
     h("div", { class: "row wrap form-actions" }, saveButton, resetButton, savedNote),
   ]);

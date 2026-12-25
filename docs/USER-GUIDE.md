@@ -665,9 +665,12 @@ The Control Panel opens on **All settings**: what **needs attention** (an
 alert that is on, a disk or an account almost full, a certificate about to
 expire, a new version), when there is something, and every page you may open,
 as a tile with one line on what it holds, by group. The sidebar has a search box
-that also finds the tabs inside pages ("iptables", "2fa", "dns"), your
-account card at the top (it opens **Profile**), **All settings**, and the
-pages under these groups:
+that also finds the tabs inside pages ("iptables", "2fa", "dns") and the
+settings themselves: "idle" or "site name" opens the page and lights up the
+row. The start menu's search does the same. The title says where you are, such
+as **Security › Sign-in & Blocking › Auto Block**; its first part leads back.
+The sidebar also has your account card at the top (it opens **Profile**), **All
+settings**, and the pages under these groups:
 
 | Group | Pages |
 | --- | --- |

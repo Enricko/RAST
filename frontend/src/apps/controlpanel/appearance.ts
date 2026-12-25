@@ -92,7 +92,6 @@ function renderLoadError(tab: TabRenderContext, error: unknown, retry: () => voi
 
 async function mountAppearance(tab: TabRenderContext, retry: () => void): Promise<() => void> {
   const { ctx, host, actions } = tab;
-  host.replaceChildren();
   actions.replaceChildren();
 
   const service = getAppearanceService(ctx.api);
@@ -108,6 +107,8 @@ async function mountAppearance(tab: TabRenderContext, retry: () => void): Promis
   // Never seed the editor with defaults: saving them would replace the
   // account's real settings.
   if (!service.isKnown) return renderLoadError(tab, service.lastError, retry);
+  // "Loading…" stays until there is something to show.
+  host.replaceChildren();
   if (service.status === "cached") {
     ctx.toast.warning(`Showing the copy saved in this browser: ${errorMessage(service.lastError)}`);
   }

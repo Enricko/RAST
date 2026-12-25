@@ -35,6 +35,11 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **Control Panel has a calmer look**: one surface for the sidebar, title and
+  page, the path at the top (Security › Sign-in & Blocking › Auto Block), and a
+  row per setting with its switch or box on the right. The search in the
+  sidebar and in the start menu finds single settings, opens their page and
+  lights up the row.
 - Control Panel → Security has five tabs instead of eight: Overview, Ports &
   Firewall, Domains, Sign-in & Blocking and Advanced. Older links and
   search lead to the same pages.

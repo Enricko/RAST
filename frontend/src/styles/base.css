@@ -2418,23 +2418,29 @@ kbd {
 }
 
 .app-controlpanel .cp-nav {
-  border-right: 1px solid var(--border);
-  padding: 12px 10px;
-  overflow: auto;
+  padding: 12px 0 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
+/* The search stays in view; the pages scroll under it. */
 .cp-nav-list {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 12px;
+  min-height: 0;
+  padding: 0 10px 12px;
+  overflow: auto;
 }
 
 /* Search at the top of the sidebar: finds pages and the tabs inside them. */
 .cp-nav-search {
   position: relative;
+  flex: none;
+  margin: 0 10px;
   display: flex;
   align-items: center;
   color: var(--text-faint);
@@ -2489,10 +2495,11 @@ kbd {
 }
 
 .cp-nav-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 32px;
+  min-height: 34px;
   padding: 3px 8px;
   border-radius: 8px;
   border: 0;
@@ -2510,8 +2517,33 @@ kbd {
 }
 
 .cp-nav-item.is-active {
-  background: var(--selection-strong);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text);
+}
+
+/* Where you are: a short accent line in front of the page. */
+.cp-nav-item.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 16px;
+  border-radius: 3px;
+  background: var(--accent);
+  transform: translateY(-50%);
+}
+
+/* A setting the search found: its name, and where it is. */
+.cp-nav-setting {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 0;
+  line-height: 1.3;
+}
+
+.cp-nav-row {
+  white-space: normal;
 }
 
 .cp-nav-item:focus-visible {
@@ -2631,15 +2663,9 @@ kbd {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 24px;
-  border-bottom: 1px solid var(--border);
+  padding: 18px 24px 6px;
   flex: 0 0 auto;
   flex-wrap: wrap;
-}
-
-.cp-header-icon {
-  display: grid;
-  flex: none;
 }
 
 .cp-header-text {
@@ -2648,10 +2674,48 @@ kbd {
 }
 
 .cp-header-title {
-  font-size: 17px;
-  font-weight: 680;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
   margin: 0;
+  font-size: 21px;
+  font-weight: 650;
   letter-spacing: -0.01em;
+}
+
+/* "Security › Auto Block": the page leads back, the last part is here. */
+.cp-crumb {
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+button.cp-crumb {
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+button.cp-crumb:hover {
+  color: var(--text);
+}
+
+button.cp-crumb:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
+}
+
+.cp-crumb:not(.is-here):not(button),
+.cp-crumb-sep {
+  color: var(--text-dim);
+}
+
+.cp-crumb-sep {
+  font-weight: 400;
 }
 
 .cp-header-detail {

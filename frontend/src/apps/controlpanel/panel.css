@@ -68,7 +68,9 @@
 
 /* ---- Sections ------------------------------------------------------------- */
 
+/* Lines stay short enough to follow in a wide window. */
 .syn-section {
+  max-width: 1040px;
   margin-top: 18px;
 }
 
@@ -108,6 +110,28 @@
   transform: rotate(0deg);
 }
 
+/* A row the search jumped to. */
+.is-found {
+  border-radius: 6px;
+  animation: syn-found 2.2s ease-out;
+}
+
+@keyframes syn-found {
+  0%,
+  60% {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-found {
+    animation: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+  }
+}
+
 /* The section's box. */
 .syn-section-body {
   display: flex;
@@ -126,7 +150,181 @@
 
 .syn-section-body > .syn-field,
 .syn-section-body > .syn-option {
-  padding: 8px 0;
+  padding: 10px 0;
+}
+
+/* A setting in a section: its name on the left, its switch on the right. The
+   boxes in dialogs and lists stay boxes: there one chooses, here one turns
+   something on. */
+.syn-section-body .syn-option:not(.syn-radios *) > .syn-check:has(> .syn-checkbox) {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.syn-section-body .syn-check:has(> .syn-checkbox) + .syn-hint.is-under {
+  margin: 1px 60px 0 0;
+}
+
+.syn-section-body .syn-check > .syn-checkbox {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-3);
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease;
+}
+
+.syn-section-body .syn-check > .syn-checkbox::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition:
+    transform 0.16s ease,
+    background 0.16s ease;
+}
+
+.syn-section-body .syn-check > .syn-checkbox:checked {
+  border-color: transparent;
+  background: var(--accent);
+}
+
+.syn-section-body .syn-check > .syn-checkbox:checked::before {
+  background: var(--accent-fg, #fff);
+  transform: translateX(18px);
+}
+
+.syn-section-body .syn-check > .syn-checkbox:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.syn-section-body .syn-check > .syn-checkbox:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .syn-section-body .syn-check > .syn-checkbox:checked {
+    background: Highlight;
+  }
+
+  .syn-section-body .syn-check > .syn-checkbox::before {
+    background: ButtonText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syn-section-body .syn-check > .syn-checkbox,
+  .syn-section-body .syn-check > .syn-checkbox::before {
+    transition: none;
+  }
+}
+
+/* What is typed or chosen sits on the right as well. */
+.syn-section-body .syn-field:has(> .syn-field-control) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.syn-section-body .syn-field:has(> .syn-field-control):not(.is-disabled) > .syn-field-label {
+  color: var(--text);
+}
+
+.syn-section-body .syn-field.is-disabled > .syn-field-label {
+  color: var(--text-faint);
+}
+
+/* A form's fields as rows: name and hint on the left, the box on the right. */
+.syn-rows > .field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 320px);
+  align-items: center;
+  gap: 1px 20px;
+  margin: 0;
+  padding: 10px 0;
+}
+
+.syn-rows > * + * {
+  border-top: 1px solid var(--border-subtle, var(--border));
+}
+
+.syn-rows > .syn-field {
+  padding: 10px 0;
+}
+
+.syn-rows > .field > label.field {
+  display: contents;
+}
+
+.syn-rows .field-label {
+  grid-column: 1;
+  align-self: end;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.syn-rows .field-label:last-child {
+  align-self: center;
+}
+
+.syn-rows .field-hint {
+  grid-column: 1;
+  align-self: start;
+  color: var(--text-dim);
+  font-size: 12.5px;
+}
+
+.syn-rows label.field > :is(.input, .textarea, .select) {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+}
+
+.syn-rows label.field > .input[type="number"] {
+  justify-self: end;
+  width: 110px;
+}
+
+.syn-rows .field-error {
+  grid-column: 1 / -1;
+}
+
+@container cp (max-width: 560px) {
+  .syn-rows > .field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .syn-rows label.field > :is(.input, .textarea, .select) {
+    grid-row: auto;
+    grid-column: 1;
+  }
+
+  .syn-rows label.field > .input[type="number"] {
+    justify-self: start;
+  }
+}
+
+/* Settings that belong to the switch above them. */
+.syn-section-body > .syn-indent {
+  margin-left: 0;
+  padding: 0 0 6px 18px;
+}
+
+.syn-section-body .syn-indent .syn-indent {
+  margin-left: 0;
+  padding-left: 18px;
 }
 
 /* Lists and tables fill their box edge to edge. */

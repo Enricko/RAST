@@ -36,6 +36,18 @@ export interface SearchEntry {
   adminOnly?: true;
 }
 
+/** One setting on a page: search jumps to its row. */
+export interface SettingEntry {
+  tab: string;
+  section?: string;
+  /** The tabs it is on, after the page's name. */
+  label?: string;
+  /** The row's name, exactly as the page shows it (a test compares them). */
+  row: string;
+  /** Other words people look for it with. */
+  words?: string;
+}
+
 /** A place in the Control Panel that a search found. */
 export interface PageHit {
   tab: string;
@@ -44,6 +56,8 @@ export interface PageHit {
   page: string;
   /** The tab inside the page, when the hit is one. */
   sub?: string;
+  /** The setting's row, when the hit is one. */
+  row?: string;
   icon: string;
 }
 
@@ -180,6 +194,33 @@ export const SEARCH: SearchEntry[] = [
   { tab: "settings", section: "configuration", label: "Server configuration", words: "configuration read-only listen address public url data directory session upload docker cookies registration" },
 ];
 
+/** The settings themselves, by the names on their rows. */
+export const SETTINGS: SettingEntry[] = [
+  { tab: "security", section: "security", label: "Sign-in", row: "Sign out browsers after a period without activity", words: "idle logout timer timeout" },
+  { tab: "security", section: "security", label: "Sign-in", row: "Sign everyone out when RAST restarts", words: "clear sessions" },
+  { tab: "security", section: "security", label: "Sign-in", row: "Trusted proxies", words: "reverse proxy forwarded address" },
+  { tab: "security", section: "account", label: "2-factor & lockout", row: "Enforce 2-factor authentication for the following users", words: "2fa two-factor require everybody" },
+  { tab: "security", section: "account", label: "2-factor & lockout", row: "Lock an account from an address after repeated failed sign-ins", words: "lockout wrong password" },
+  { tab: "security", section: "protection", label: "Auto Block", row: "Enable auto block", words: "block address failed sign-in brute force" },
+  { tab: "security", section: "protection", label: "Auto Block", row: "Enable block expiration", words: "unblock after days" },
+  { tab: "security", section: "firewall", label: "Firewall", row: "Enable firewall", words: "ufw turn on off" },
+  { tab: "security", section: "firewall", label: "Firewall", row: "Enable firewall notifications", words: "notify stops" },
+  { tab: "security", section: "fail2ban", label: "fail2ban", row: "Enable fail2ban", words: "turn on off ban" },
+  { tab: "security", section: "fail2ban", label: "fail2ban", row: "Protect SSH sign-ins", words: "sshd jail" },
+  { tab: "links", section: "rules", label: "Rules", row: "Every new link needs a password", words: "share link" },
+  { tab: "links", section: "rules", label: "Rules", row: "A new link works for at most", words: "share link expire days longest" },
+  { tab: "links", section: "rules", label: "Rules", row: "From shared folders, only people who can change the files may share them", words: "share link" },
+  { tab: "alerts", row: "Turn on alerts", words: "notifications off" },
+  { tab: "alerts", row: "A Docker container stops", words: "container down unhealthy" },
+  { tab: "alerts", row: "Send alerts by email", words: "mail notification" },
+  { tab: "alerts", row: "Also tell me when an alert is over", words: "resolved" },
+  { tab: "settings", row: "Site name", words: "title brand name of this server" },
+  { tab: "settings", row: "Login message", words: "sign-in page text" },
+  { tab: "settings", row: "Activity log retention (days)", words: "audit log keep" },
+  { tab: "settings", row: "Recycle bin retention (days)", words: "trash keep deleted files" },
+  { tab: "settings", row: "Default quota for new users (GiB)", words: "space limit storage" },
+];
+
 /** The pages this account may open. */
 export function pagesFor(isAdmin: boolean): PageInfo[] {
   return PAGES.filter((page) => !page.adminOnly || isAdmin);
@@ -210,6 +251,21 @@ export function findPages(query: string, isAdmin: boolean): PageHit[] {
       ...(entry.section ? { section: entry.section } : {}),
       page: name,
       ...(entry.label ? { sub: entry.label } : {}),
+      icon: page.icon,
+    });
+  }
+  // A page's own name finds the page, not every setting on it.
+  for (const entry of SETTINGS) {
+    const page = pages.find((candidate) => candidate.id === entry.tab);
+    if (!page) continue;
+    const text = `${entry.row} ${entry.words ?? ""}`.toLowerCase();
+    if (!words.every((word) => text.includes(word))) continue;
+    hits.push({
+      tab: entry.tab,
+      ...(entry.section ? { section: entry.section } : {}),
+      page: pageLabel(page, isAdmin),
+      ...(entry.label ? { sub: entry.label } : {}),
+      row: entry.row,
       icon: page.icon,
     });
   }
