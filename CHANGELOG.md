@@ -9,69 +9,61 @@ this file by `scripts/changelog-section.sh`.
 
 ## [Unreleased]
 
-### Added
+### Planned
 
-- **The server side of RAST Code, an app of RAST Pro.** RAST runs the server
-  program of the `rast-code` package, a code editor made like VS Code, for
-  each account in a sandbox of its own: terminals, search in files, Git and
-  language servers (`/api/rast-code/*`,
-  [docs/RAST-CODE.md](docs/RAST-CODE.md)). It opens with a RAST Pro license
-  that includes it. It is granted like VS Code and Terminal, so accounts other
-  than administrators need a rule that allows it.
-- **Pages of extensions in RAST Code.** What a VS Code extension shows as a page
-  is served from an address of its own that opens with a key, closed off from
-  the session and from everything of RAST's
-  (`/api/rast-code/webview/{key}/…`). Whatever else the account's program
-  answers is data for the window: the browser runs none of it.
-- **Apps with keys of their own.** An app marks its window's content with
-  `data-keys="own"`: a key pressed there goes to the app first, and the desktop
-  takes what the app leaves ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#keys)).
-- **Web addresses of an app's own.** An app package can name one of its
-  folders and up to four addresses for it (`app.site`,
-  [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md)). An administrator chooses the
-  domain names in the app's window, and there RAST serves that folder's files
-  and nothing else: no sign-in, no cookies, no API. A page there is apart from
-  RAST's own, so an app can show what it does not trust. Only RAST's own page
-  may show such an address in a frame. RAST Browser is the first to use it,
-  for websites and for this server's localhost.
-- **Links open in RAST Browser.** With RAST Browser installed and its addresses
-  chosen, a link to a website opens there, in a new tab of the window that is
-  open: from RAST's own apps, from app packages, VS Code, mail messages, and
-  WordCraft and PdfCraft. Without it, or where RAST is open at another address,
-  links open in a new tab of your own browser as before. So they do with
-  Ctrl, ⌘ or Shift held, and so do pages where you sign in or manage an
-  account (Google, GitHub, a provider's keys): you are signed in there. An
-  app package takes this part by naming `web` or
-  `localhost` in `window.opens`
-  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#links)).
-- **Docker's ports open wherever you are.** For administrators with RAST
-  Browser, the published ports in Docker lead to this server's localhost, also
-  when RAST is open through a tunnel or a domain.
-- **Addresses in terminals are links.** A web address printed in Terminal or in
-  a container's terminal opens with a click. Pointing at a link says where it
-  leads.
-- **A neighbour's cookie signs nobody out.** A page at another name under
-  RAST's domain (a web app, RAST Browser) can set a session cookie for the
-  whole domain, which browsers may send before RAST's own: of several, the one
-  that signs in counts now.
-- **RAST says that an answer is its own** (`x-rast: 1`), and tells app
-  packages which ports it listens on (`ownPorts` in `/v1/info`), so that an
-  app that opens this server's localhost keeps RAST out of it.
-- **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
-  templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
-  `GET /v1/engine/catalog/{id}`, and
-  `POST /v1/engine/apps/{id}/releases/{n}/template`): 9Router, WordPress,
-  Ghost, Matomo, n8n, Open WebUI, PocketBase, Vaultwarden, Flowise, Directus,
-  Strapi, Uptime Kuma and Gitea. Each template unpacks a non-root `Dockerfile`
-  with `/data` persistence, optional RAST-managed MySQL socket wiring, URL
-  placeholder expansion (`{{BASE_URL}}`) and server-generated secrets, ready
-  for the regular `image` → `run` → `live` deploy pipeline.
-- **Docker app catalog templates.** Added 14 curated one-click templates to
-  Docker's App catalog: 9Router, Open WebUI, n8n, Ollama, LiteLLM Proxy,
-  Flowise, Vaultwarden, Ghost, PocketBase, Directus, Strapi, Umami, Plausible
-  Analytics and Matomo (alongside WordPress and the existing templates), with
-  single-host field prefill (`host`) and format-specific server secret
-  generation (`hex64`, `base64-32`, `alphanumeric64`).
+- Project-key release signatures (minisign/cosign) in addition to the keyless
+  build-provenance attestations; the installer already supports fail-closed
+  verification via `RAST_REQUIRE_SIGNATURE`.
+- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
+  attestations can be verified manually or with the installer).
+- Automated restore drills and a documented JSON schema for backup manifests.
+- Static musl builds are **not** planned for 0.1.x (see
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+## [0.15.2] - 2026-12-25
+
+A security fix for share links, with rules for them in Control Panel; a File
+Station that replaces or keeps both, uploads whole folders, makes zips and
+keeps every file when two have the same name; links that open in RAST
+Browser; and far less work for a hard disk. The database stays as it is.
+
+**Update soon if a group rule keeps accounts on your server away from File
+Station.** From 0.13.0 to 0.15.1 such an account could still make public
+links to its own files and to shared folders it may read.
+
+### Highlights
+
+- **Share links follow File Station's access rules**, and Control Panel →
+  Share links lists every public link on the server, with rules for who may
+  share, with a password or not, and for how long.
+- **File Station**: replace or keep both, whole folders, **Compress to zip**,
+  videos and music in the preview, and no file lost when two have the same
+  name.
+- **Control Panel** starts with what needs your attention, and its pages no
+  longer mix.
+- **Links open in RAST Browser** when it is installed, and so do Docker's
+  ports, wherever you are.
+- **Copying from Claude Code in a terminal works**, in Terminal and in VS
+  Code.
+- **A hard disk gets its rest**: the storage widget, the counts after a
+  restart and the watch over folders no longer read whole homes again and
+  again.
+- **App templates**: 14 more for Docker's App catalog, and 13 web apps for
+  RAST Deploy.
+
+### Security
+
+- **Share links follow File Station's access rules.** Making, listing and
+  deleting share links (`/api/links`) now needs File Station, as the files
+  themselves do: an account whose group policy denies File Station can no
+  longer use them. A link also stops working (it answers 404) while its
+  owner may not use File Station, and works again if access comes back.
+  Reported privately by Ugur Celik ([@ucsurf](https://github.com/ucsurf)).
+- **Every route of the API now has to say which app decides about it**: a test
+  fails when one is added without. A new password on a share link ends what
+  the one before had opened.
+
+### Added
 
 - **Share links in Control Panel.** A new page for administrators lists every
   public link on the server with its owner, how long it works and whether it
@@ -101,6 +93,60 @@ this file by `scripts/changelog-section.sh`.
   It shows only when there is something.
 - **Shared folders in Control Panel** also name the groups that can open each
   one, and **Open** shows it in File Station.
+- **Links open in RAST Browser.** With RAST Browser installed and its addresses
+  chosen, a link to a website opens there, in a new tab of the window that is
+  open: from RAST's own apps, from app packages, VS Code, mail messages, and
+  WordCraft and PdfCraft. Without it, or where RAST is open at another address,
+  links open in a new tab of your own browser as before. So they do with
+  Ctrl, ⌘ or Shift held, and so do pages where you sign in or manage an
+  account (Google, GitHub, a provider's keys): you are signed in there. An
+  app package takes this part by naming `web` or
+  `localhost` in `window.opens`
+  ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#links)).
+- **Docker's ports open wherever you are.** For administrators with RAST
+  Browser, the published ports in Docker lead to this server's localhost, also
+  when RAST is open through a tunnel or a domain.
+- **Addresses in terminals are links.** A web address printed in Terminal or in
+  a container's terminal opens with a click. Pointing at a link says where it
+  leads.
+- **Docker app catalog templates.** Added 14 curated one-click templates to
+  Docker's App catalog: 9Router, Open WebUI, n8n, Ollama, LiteLLM Proxy,
+  Flowise, Vaultwarden, Ghost, PocketBase, Directus, Strapi, Umami, Plausible
+  Analytics and Matomo (alongside WordPress and the existing templates), with
+  single-host field prefill (`host`) and format-specific server secret
+  generation (`hex64`, `base64-32`, `alphanumeric64`).
+- **Web App Catalog for RAST Deploy (Host API 19).** Added 13 curated web-app
+  templates compiled into RAST's app engine (`GET /v1/engine/catalog`,
+  `GET /v1/engine/catalog/{id}`, and
+  `POST /v1/engine/apps/{id}/releases/{n}/template`): 9Router, WordPress,
+  Ghost, Matomo, n8n, Open WebUI, PocketBase, Vaultwarden, Flowise, Directus,
+  Strapi, Uptime Kuma and Gitea. Each template unpacks a non-root `Dockerfile`
+  with `/data` persistence, optional RAST-managed MySQL socket wiring, URL
+  placeholder expansion (`{{BASE_URL}}`) and server-generated secrets, ready
+  for the regular `image` → `run` → `live` deploy pipeline.
+- **Web addresses of an app's own.** An app package can name one of its
+  folders and up to four addresses for it (`app.site`,
+  [docs/APP-PACKAGES.md](docs/APP-PACKAGES.md)). An administrator chooses the
+  domain names in the app's window, and there RAST serves that folder's files
+  and nothing else: no sign-in, no cookies, no API. A page there is apart from
+  RAST's own, so an app can show what it does not trust. Only RAST's own page
+  may show such an address in a frame. RAST Browser is the first to use it,
+  for websites and for this server's localhost.
+- **Apps with keys of their own.** An app marks its window's content with
+  `data-keys="own"`: a key pressed there goes to the app first, and the desktop
+  takes what the app leaves ([docs/APP-PACKAGES.md](docs/APP-PACKAGES.md#keys)).
+- **RAST says that an answer is its own** (`x-rast: 1`), and tells app
+  packages which ports it listens on (`ownPorts` in `/v1/info`), so that an
+  app that opens this server's localhost keeps RAST out of it.
+- **The server side of two apps of RAST Pro, RAST Code and RAST Circuit
+  Studio.** Neither app is in App Center yet. RAST Code is a code editor made
+  like VS Code; RAST runs its server program for each account in a sandbox of
+  its own, and serves the pages of its extensions from closed-off addresses
+  that open with a key ([docs/RAST-CODE.md](docs/RAST-CODE.md)). RAST Circuit
+  Studio simulates circuits with microcontrollers, in containers without a
+  network ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)). Both open with a
+  RAST Pro license that includes them, and accounts other than administrators
+  also need a rule that allows them.
 
 ### Fixed
 
@@ -211,29 +257,21 @@ this file by `scripts/changelog-section.sh`.
   same.
 - **Control Panel → Storage** shows a disk once when RAST's files and its own
   data are both on it, and notices line up with the page.
+- **A neighbour's cookie signs nobody out.** A page at another name under
+  RAST's domain (a web app, RAST Browser) can set a session cookie for the
+  whole domain, which browsers may send before RAST's own: of several, the one
+  that signs in counts now.
 
-### Security
+### Upgrade notes
 
-- **Share links follow File Station's access rules.** Making, listing and
-  deleting share links (`/api/links`) now needs File Station, as the files
-  themselves do: an account whose group policy denies File Station can no
-  longer use them. A link also stops working (it answers 404) while its
-  owner may not use File Station, and works again if access comes back.
-  Reported privately by Ugur Celik ([@ucsurf](https://github.com/ucsurf)).
-- **Every route of the API now has to say which app decides about it**: a test
-  fails when one is added without. A new password on a share link ends what
-  the one before had opened.
-
-### Planned
-
-- Project-key release signatures (minisign/cosign) in addition to the keyless
-  build-provenance attestations; the installer already supports fail-closed
-  verification via `RAST_REQUIRE_SIGNATURE`.
-- Provenance enforcement inside `rast update` (today: SHA-256 + version probe;
-  attestations can be verified manually or with the installer).
-- Automated restore drills and a documented JSON schema for backup manifests.
-- Static musl builds are **not** planned for 0.1.x (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+- Update with Control Panel → Update or `sudo rast update`. The database stays
+  at schema v53; settings and services stay as they are.
+- A share link whose owner may not use File Station answers 404 from now on.
+  Control Panel → Share links shows every link and whether it works.
+- For programs that use the API: a wrong current password answers 403 instead
+  of 401. Restoring onto a name that is taken, or copying two items of the
+  same name at once, answers 409 unless `onConflict` says what to do
+  ([docs/API.md](docs/API.md)).
 
 ## [0.15.1] - 2026-12-18
 

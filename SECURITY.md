@@ -9,8 +9,8 @@ behind TLS and restrict who can reach it.
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | ✅ Current release series |
-| `< 0.1` | ❌ No public releases exist |
+| `0.15.x` | ✅ Current release series |
+| `< 0.15` | ❌ Update to the newest release |
 
 Security fixes are released for the current minor series. Upgrade with the
 installer or `rast update`; see [docs/OPERATIONS.md](docs/OPERATIONS.md#updates).
@@ -255,5 +255,5 @@ Thank you to the people who reported security issues in RAST privately:
 
 * **Ugur Celik** ([@ucsurf](https://github.com/ucsurf)): share links
   (`/api/links`) were not covered by the File Station app policy, so an
-  account denied File Station could still share its files. Fixed in the
-  release after 0.15.1.
+  account denied File Station could still share its files. Fixed in
+  0.15.2; 0.13.0 to 0.15.1 are affected.

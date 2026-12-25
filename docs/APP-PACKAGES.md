@@ -36,7 +36,7 @@ an `app` section; the `runtime` section is optional:
   `image`, `pdf`, as File Station recognizes them) or an extension with its
   dot (`.py`), at most 64. The app opens with the parameters `{ path }`; a
   file without a preview opens in the first such app on a double-click.
-  After RAST 0.15.1 also addresses, `web` (websites) and `localhost`
+  From RAST 0.15.2 also addresses, `web` (websites) and `localhost`
   (programs on this server, for administrators): links anywhere in RAST open
   in the app. See [Links](#links). An older RAST lists a version with one of
   the two as unsupported in App Center and keeps the one installed.
@@ -196,7 +196,7 @@ an `app` section; the `runtime` section is optional:
   the app engine (`/v1/engine…`). An administrator still has to allow it. A
   RAST without host API 16 refuses the field, so a package that uses it sets
   `minRastVersion` to the first RAST with 16. See the `hostApi` 16 note below.
-- `site` (the first RAST after 0.15.1): `{folder, addresses}`, web addresses
+- `site` (RAST 0.15.2 or newer): `{folder, addresses}`, web addresses
   of the app's own; see [below](#web-addresses-of-an-apps-own). A RAST that
   does not know the field refuses the manifest, so a package that uses it sets
   `minRastVersion`.
@@ -326,8 +326,8 @@ handover (`src/apphost/migrate.rs`). A version's routes never change meaning;
 new routes come with later versions.
 
 An app that opens this server's ports for people keeps RAST's own out of
-them: `ownPorts` in `/v1/info` lists those RAST listens on (the first RAST
-after 0.15.1), and every answer of RAST's carries the header `x-rast: 1`,
+them: `ownPorts` in `/v1/info` lists those RAST listens on (RAST 0.15.2
+or newer), and every answer of RAST's carries the header `x-rast: 1`,
 also through a web server in front of it.
 
 The command and session routes are for RAST AI only (app `agent` of package
@@ -1005,7 +1005,7 @@ Added after RAST 0.13.1 (an app for older versions checks for them first:
 The desktop has keyboard shortcuts (Ctrl+Shift+P, Ctrl+Space, Alt+Shift+arrows
 and others) and hears of a key before the window does. An app with keys of its
 own, such as a code editor with a command palette, marks the element that holds
-its window with `data-keys="own"` (after RAST 0.15.1; earlier versions ignore
+its window with `data-keys="own"` (RAST 0.15.2 or newer; earlier versions ignore
 it). A key pressed there goes to the app first. Calling `preventDefault()` or
 `stopPropagation()` keeps it; any other key is the desktop's as before, so
 Alt+Tab still switches windows. With nothing focused the key belongs to the
@@ -1018,7 +1018,7 @@ A link to a website in an app's window is an ordinary one, `<a href="https://…
 target="_blank" rel="noopener">` or `window.open(url, "_blank", "noopener")`.
 The desktop opens it in the web browser among the account's apps (RAST
 Browser), or in a new tab of the browser RAST is open in when the account has
-none (after RAST 0.15.1; earlier versions always do the latter). An app does
+none (RAST 0.15.2 or newer; earlier versions always do the latter). An app does
 nothing for that, and:
 
 - keeps a click for itself with `preventDefault()`, as ever;

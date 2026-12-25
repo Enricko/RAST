@@ -51,7 +51,7 @@ Files, mail, live metrics, Docker Compose stacks, browser terminals, NAS-style p
 
 | App | What it does |
 | --- | --- |
-| **File Station** | Browse, upload (also very large files), download (folders as a zip), unzip, share with expiring links, rename, copy, move, preview and restore files in your home and shared folders, with quotas and **Open with**. Administrators (and accounts they allow) also open the **Server** location: the server's own folders, as root, with every change in Activity Logs. |
+| **File Station** | Browse, upload (whole folders and very large files), download (folders as a zip), zip and unzip, share with expiring links, rename, copy, move, preview (videos and music too) and restore files in your home and shared folders, with quotas and **Open with**. Administrators (and accounts they allow) also open the **Server** location: the server's own folders, as root, with every change in Activity Logs. |
 | **Notepad** | Plain text in tabs, like Windows Notepad: notes, settings (`/etc`, `.env`, nginx, files without an extension), logs up to 4 MB and quick code changes, with find and replace, go to line, zoom, and the file's own line endings. A double-click in File Station opens text here; it follows changes made elsewhere and keeps unsaved text in the browser. See [Notepad](docs/USER-GUIDE.md#notepad). |
 | **Mail** | Email on your own domain in a Gmail-like window: an address per account, shared addresses for teams, Cloudflare, SMTP, IMAP, webhooks or RAST's own mail server on port 25. See [Mail](docs/MAIL.md). |
 | **Applications** | One launcher for every app an account may open; pin apps to the desktop or the taskbar. |
