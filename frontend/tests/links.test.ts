@@ -21,6 +21,30 @@ test("websites and this server's programs go to RAST's browser", () => {
   assert.equal(addressOf("//example.org/x", `${RAST}/`, RAST)?.url, "https://example.org/x");
 });
 
+test("pages to sign in and of an account stay with the person's own browser", () => {
+  const own = `accounts.google.com/o/oauth2/v2/auth?client_id=x&redirect_uri=y aistudio.google.com/apikey api.together.ai/settings/api-keys
+    app.fireworks.ai/settings/users/api-keys auth.openai.com/oauth/authorize auth.openai.com/log-in auth.x.ai/oauth2/authorize claude.ai/oauth/authorize?code=true
+    claude.ai/login claude.ai/settings/usage chatgpt.com/codex/settings/usage chat.qwen.ai/device?user_code=QWEN-1234 www.kimi.com/code/authorize_device
+    iflow.cn/oauth?x=1 console.groq.com/keys console.mistral.ai/api-keys console.x.ai modelstudio.console.alibabacloud.com openrouter.ai/settings/keys
+    platform.claude.com/settings/keys platform.openai.com/api-keys platform.deepseek.com/api_keys platform.kimi.ai/console/api-keys platform.minimax.io
+    z.ai/manage-apikey/apikey-list huggingface.co/settings/tokens github.com/login github.com/login/device github.com/login/oauth/authorize?client_id=x
+    github.com/settings/applications/new github.com/settings/copilot github.com/acme/shop/settings/keys/new gitlab.com/acme/shop/-/settings/repository
+    gitlab.com/users/sign_in dash.cloudflare.com/profile/api-tokens dash.cloudflare.com/?to=/:account/tunnels login.microsoftonline.com/common/oauth2/v2.0/authorize
+    microsoft.com/devicelogin vercel.com/oauth/device?user_code=A fly.io/app/auth/cli/1 railway.com/cli-login?d=1 supabase.com/dashboard/cli/login www.npmjs.com/login?next=/x
+    app.netlify.com/authorize?ticket=1 dashboard.stripe.com/stripecli/confirm_auth login.tailscale.com/a/1 dashboard.ngrok.com/get-started/your-authtoken
+    device.sso.us-east-1.amazonaws.com/?user_code=A cli-auth.heroku.com/auth/cli/browser/1 shop.example/wp-login.php shop.example/en/Sign-In
+    sso.example.org/realms/a/protocol/openid-connect/auth shop.example/docs?client_id=1&response_type=code`;
+  for (const href of own.trim().split(/\s+/)) assert.equal(kindOf(`https://${href}`), "own", href);
+  const web = `github.com/oauth2-proxy/oauth2-proxy github.com/acme/auth github.com/acme/login/issues/2 github.com/acme/shop/blob/main/settings/index.ts huggingface.co/acme/keys
+    docs.github.com/en/authentication platform.claude.com/docs/en/api/overview developers.google.com/identity/protocols/oauth2 opencode.ai/docs/console/go/
+    supabase.com/docs/guides/auth stackoverflow.com/questions/1/how-to-login id.wikipedia.org/wiki/OAuth en.wikipedia.org/wiki/Login www.npmjs.com/package/login
+    www.google.com/search?q=login www.youtube.com/watch?v=device example.org/blog/login dash.org console.dev example.org/devices/keys/1 example.org/device/7
+    example.org/how-to-login-with-google example.org/authors/ann example.org/author example.org/?token=1`;
+  for (const href of web.trim().split(/\s+/)) assert.equal(kindOf(`https://${href}`), "web", href);
+  // A program on this server is out of the own browser's reach, its sign-in page as well.
+  assert.equal(kindOf("http://localhost:9000/login"), "localhost");
+});
+
 test("a program that listens everywhere is found on localhost", () => {
   assert.deepEqual(addressOf("http://0.0.0.0:8000/docs?x=1", RAST, RAST), { url: "http://localhost:8000/docs?x=1", kind: "localhost" });
   assert.deepEqual(addressOf("http://[::]:8000/", RAST, RAST), { url: "http://localhost:8000/", kind: "localhost" });

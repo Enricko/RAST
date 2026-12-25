@@ -10,9 +10,12 @@
 // * RAST's own addresses (a download, a preview): the sign-in is there;
 // * a click with a modifier key or another button, as in any browser;
 // * a link marked `data-browser="own"`;
+// * pages to sign in and of the person's accounts (`account-pages.ts`): that
+//   is where they are signed in;
 // * addresses of the network the device is in, which the server opens for
 //   nobody.
 
+import { isAccountPage } from "./account-pages";
 import type { AppContext, AppDefinition } from "./app";
 
 /** What a window may say it `opens`, beside files: websites, and programs on this server (administrators). */
@@ -48,7 +51,7 @@ export function addressOf(href: string, base: string, rast: string): Address | n
   const host = url.hostname.replace(/\.$/, "");
   // Programs that listen everywhere say so in place of an address.
   if (host === "0.0.0.0" || host === "[::]") url.hostname = "localhost";
-  else if (!/(^|\.)localhost$|^127\.0\.0\.1$|^\[::1\]$/.test(host)) return isNear(host) ? null : { url: url.href, kind: "web" };
+  else if (!/(^|\.)localhost$|^127\.0\.0\.1$|^\[::1\]$/.test(host)) return isNear(host) || isAccountPage(url) ? null : { url: url.href, kind: "web" };
   return { url: url.href, kind: "localhost" };
 }
 
@@ -99,11 +102,13 @@ export function followLinks(page: Window & typeof globalThis, open: (address: Ad
     const address = addressOf(href, base, rast);
     return address !== null && open(address);
   };
+  const isForAccount = (href: string, base: string): boolean => /^https?:/i.test(href) && URL.canParse(href, base) && isAccountPage(new URL(href, base));
 
   // (A frame goes with what follows it: held on to from here, a closed VS Code
   // would stay in memory for as long as the desktop is open.)
   const follow = (win: Window & typeof globalThis, signal?: AbortSignal): void => {
     known.add(win.document);
+    const native = win.open;
     let ends = new AbortController();
     win.addEventListener(
       "click",
@@ -114,7 +119,9 @@ export function followLinks(page: Window & typeof globalThis, open: (address: Ad
         const href = link?.getAttribute("href");
         if (!link || !href || link.hasAttribute("download") || link.closest(OWN)) return;
         if (link.matches(CHAT_LINK) && !DOCUMENT.test(href.replace(/[?#].*/, ""))) {
-          if (!show(href, link.baseURI)) return;
+          // (Its panel shows nobody signed in.)
+          if (isForAccount(href, link.baseURI)) native.call(win, href, "_blank", "noopener,noreferrer");
+          else if (!show(href, link.baseURI)) return;
           event.preventDefault();
           event.stopPropagation();
           return;
@@ -133,7 +140,6 @@ export function followLinks(page: Window & typeof globalThis, open: (address: Ad
       { capture: true, signal },
     );
 
-    const native = win.open;
     win.open = (address, target, features) => {
       // Whoever asks for no opener gets no window back either way. Without
       // the person's click the browser answers, as it does for any page.
