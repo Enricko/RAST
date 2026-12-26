@@ -600,7 +600,7 @@ Docker container**, and every shell it opens runs inside it.
 | | |
 | --- | --- |
 | Files | only the account's home folder, at `/home/<name>` (what it creates there shows up in File Station). No shared folders, nothing else of the server |
-| Tools | Ubuntu 24.04 with bash, git, curl, python3 (venv, pip), the C toolchain (gcc, make, pkg-config, libc headers), nano, vim, tmux, htop, jq, sqlite3, zip and more; App Center's runtimes (Python, Node.js, Go, PHP, Rust, Java, Clang, Flutter, …) read-only and first on `PATH` |
+| Tools | Ubuntu 24.04 with bash, git, curl, python3 (venv, pip), the C toolchain (gcc, make, pkg-config, libc headers), nano, vim, tmux, htop, jq, sqlite3, zip and more; what Chromium and Firefox need to run, with fonts and Xvfb ([below](#browsers-and-system-packages)); App Center's runtimes (Python, Node.js, Go, PHP, Rust, Java, Clang, Flutter, …) read-only and first on `PATH` |
 | Network | **none.** A container on Docker's network could reach services on the server and on its private networks (LAN, VPN), so sandboxes have no network at all |
 | Privileges | runs as the account that owns the home folders (not root), no capabilities, `no-new-privileges`, read-only system files, `/tmp` in memory (programs may run from it, as from the home folder) |
 | Limits | memory and cores as chosen for other users in Control Panel → Settings → App resources (none by default; a change reaches a running sandbox with its next window), no limit on processes; 4 shells per account, 16 on the server |
@@ -611,10 +611,26 @@ the Docker worker builds the image, starts the containers and runs the shells
 account only.
 
 **The first time** anyone opens a sandbox, the worker builds the image
-(`rast-shell:<hash>`, about 700 MB, from `src/sandbox/Dockerfile`); this
+(`rast-shell:<hash>`, about 1.4 GB, from `src/sandbox/Dockerfile`); this
 downloads Ubuntu packages and takes a few minutes. Terminal shows "Setting up
 Terminal" meanwhile. A RAST update that changes the recipe builds a new image
 the next time a sandbox opens.
+
+<a id="browsers-and-system-packages"></a>
+**Browsers and system packages.** Sandboxes, VS Code and RAST Code run in this
+image, so its system is the same for every account and separate from the
+server's: a package installed on the server with `apt` stays on the server.
+The image has the libraries, fonts and Xvfb that Playwright lists for Chromium
+and Firefox (WebKit's are left out for their size). The browsers themselves go
+into the home folder: `npx playwright install chromium`, which needs a network
+(administrators' VS Code and RAST Code have one).
+
+No one is root in there, so `sudo`, `apt` and `apt-get` are small commands of
+RAST's: asked to install packages the image has, they say so and succeed
+(`npx playwright install-deps chromium` and `install --with-deps` go on);
+asked for others, they name what is missing and fail. Everything else goes to
+the real `apt-get`, and `sudo` with any other command is refused. To add a
+package for every account, add it to the recipe.
 
 Sandbox shells keep running across reloads like root shells. One container
 per account holds all its shells (programs started in the background keep

@@ -330,6 +330,71 @@ mod tests {
         assert!(DOCKERFILE.contains("FROM ubuntu:24.04"));
     }
 
+    /// The image's own `apt-get` and `sudo`, as its recipe writes them.
+    fn helper(name: &str) -> String {
+        let end = format!("      > /usr/local/bin/{name} \\\n");
+        let (before, _) = DOCKERFILE.split_once(&end).expect("the recipe writes it");
+        let (_, lines) = before.rsplit_once("printf '%s\\n' \\\n").unwrap();
+        lines
+            .lines()
+            .map(|line| {
+                let line = line.trim_start().strip_suffix(" \\").unwrap();
+                let line = line.strip_prefix('\'').unwrap().strip_suffix('\'').unwrap();
+                assert!(!line.contains('\''), "a quote ends the line early: {line}");
+                format!("{line}\n")
+            })
+            .collect()
+    }
+
+    /// `npx playwright install-deps` asks `sudo` for packages with `apt-get`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installers_hear_that_packages_are_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("sudo", helper("sudo"));
+        write("apt-get", helper("apt-get"));
+        // Tests may run as root and on systems without dpkg.
+        write("id", "#!/bin/sh\necho 1000\n".into());
+        write(
+            "dpkg-query",
+            "#!/bin/sh\nprintf 'curl, , libasound2t64, libasound2 (= 1.2), libnss3, , '\n".into(),
+        );
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(dir.path().join("sudo"))
+                .args(args)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            let text = [out.stdout, out.stderr].concat();
+            (out.status.code(), String::from_utf8(text).unwrap())
+        };
+        let wants = "apt-get update&& apt-get install -y --no-install-recommends";
+        let there = format!("{wants} libnss3 libasound2 curl:amd64");
+        let (code, said) = run(&["--", "sh", "-c", &there]);
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("Already installed"), "{said}");
+        let other = format!("{wants} libnss3 libwoff1");
+        let (code, said) = run(&["--", "sh", "-c", &other]);
+        assert_eq!(code, Some(100), "{said}");
+        assert!(
+            said.contains("Missing from this terminal: libwoff1\n"),
+            "{said}"
+        );
+        let (code, said) = run(&["touch", "/tmp/rast-never"]);
+        assert_eq!(code, Some(1), "{said}");
+    }
+
     #[test]
     fn the_socket_sits_next_to_the_workers() {
         assert_eq!(

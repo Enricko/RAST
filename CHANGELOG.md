@@ -56,6 +56,12 @@ this file by `scripts/changelog-section.sh`.
   shows the selected item large, the arrow keys go on. The database moves to
   schema 55.
 - **Automatic security updates** (unattended-upgrades) install with one click.
+- **Browser tests run in every account's terminals.** Terminal sandboxes, VS Code
+  and RAST Code have what Chromium and Firefox need, with fonts and Xvfb, so
+  Playwright and Puppeteer start them. `npx playwright install-deps` says that
+  everything is there instead of asking for root's password. The first terminal
+  after the update waits while RAST builds the new image (about 1.4 GB); an
+  open VS Code or RAST Code gets it when it next starts.
 
 ### Changed
 
