@@ -33,6 +33,7 @@ pub mod watch;
 pub const FILE_CHANGED: &str = "file.changed";
 pub const FILE_QUOTA: &str = "file.quota";
 pub const FILE_MARKS: &str = "file.marks";
+pub const FILE_DRAGGED: &str = "file.dragged";
 pub const FILES_RESYNC: &str = "files.resync";
 
 /// Who may receive a file event.
@@ -271,6 +272,15 @@ pub async fn publish_quota(events: &EventBus, pool: &SqlitePool, user_id: i64) {
 /// on another device.
 pub fn publish_marks(events: &EventBus, user_id: i64, what: &str) {
     events.publish_user(FILE_MARKS, user_id, json!({ "what": what }));
+}
+
+/// The browser asked for a file that was dragged out of RAST: the page that
+/// named the drag `id` knows then that nothing in the browser stopped it.
+/// An id a page would not make is left out.
+pub fn publish_dragged(events: &EventBus, user_id: i64, id: &str) {
+    if (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        events.publish_user(FILE_DRAGGED, user_id, json!({ "id": id }));
+    }
 }
 
 /// Publish a committed mutation and, when it changed storage usage, a quota
@@ -524,6 +534,21 @@ mod tests {
         let event = rx.try_recv().unwrap();
         assert_eq!(event.data["path"], "");
         assert_eq!(event.data["paths"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_drag_out_is_told_to_its_own_account_only_when_the_id_is_sane() {
+        let events = EventBus::new();
+        let mut rx = events.subscribe();
+        publish_dragged(&events, 7, "");
+        publish_dragged(&events, 7, "<script>");
+        publish_dragged(&events, 7, &"a".repeat(41));
+        publish_dragged(&events, 7, "0a1b2c");
+        let event = rx.recv().await.unwrap();
+        assert_eq!(event.kind, FILE_DRAGGED);
+        assert_eq!(event.scope, crate::events::EventScope::User(7));
+        assert_eq!(event.data, json!({ "id": "0a1b2c" }));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

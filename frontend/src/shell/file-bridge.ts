@@ -10,7 +10,8 @@ import type { ApiClient } from "../core/api";
 import type { AppDefinition } from "../core/app";
 import type { ToastCenter } from "../core/toast";
 import type { FileEntry } from "../core/types";
-import { activeFileDrag, droppedPaths, FILES_DRAG_TYPE, hasDragType, type DraggedItem } from "../apps/files/drag";
+import { activeFileDrag, droppedPaths, FILES_DRAG_TYPE, hasDragType } from "../apps/files/drag";
+import type { DraggedItem } from "../apps/files/drag-out";
 import { formatBytes } from "../core/format";
 import { baseName, openersFor } from "../apps/files/types";
 

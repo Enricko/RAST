@@ -41,6 +41,7 @@ import {
   type ProgressHandle,
 } from "../../components/states";
 import { activeFileDrag, FILES_DRAG_TYPE, hasDragType, movedAway, noteMoved, setActiveFileDrag, startFileDrag } from "./drag";
+import { prepareDrag } from "./drag-out";
 import { openPreview, previewStage } from "./preview";
 import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
@@ -1211,6 +1212,10 @@ export class FileStation {
       // The columns beside the middle one see to their own clicks.
       if (target.closest(".fx-column:not(.is-here), .fx-stage")) return;
       this.startMarquee(event);
+    });
+    this.panel.addEventListener("pointerdown", (event) => {
+      const entry = event.button === 0 && event.pointerType === "mouse" && this.section === "files" && !this.pick ? this.entryAt(event.target) : null;
+      if (entry) prepareDrag(this.selection.has(entry.path) ? this.selectedEntries() : [entry], this.path, true);
     });
     this.panel.addEventListener("dragstart", (event) => this.onItemDragStart(event));
     this.panel.addEventListener("dragend", () => this.endItemDrag());
@@ -3339,6 +3344,7 @@ export class FileStation {
       const kept = this.focusPath && this.selection.has(this.focusPath) ? this.focusPath : [...this.selection][0];
       this.selection = new Set(kept ? [kept] : []);
     }
+    if (this.selection.size > 0 && !this.pick) prepareDrag(this.selectedEntries(), this.path);
     const clip = getClipboard();
     const cut = clip?.mode === "cut" ? new Set(clip.paths) : null;
     for (const [path, el] of this.itemEls) {

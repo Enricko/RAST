@@ -54,6 +54,7 @@ import { dropIndex, fitTaskbar, moveTo, taskbarSlots, type TaskbarDensity } from
 import { createDesktopIcons } from "./desktop-icons";
 import { createDesktopFiles, type DesktopFiles } from "./desktop-files";
 import { bridgeFileDrops } from "./file-bridge";
+import { watchDragsOut } from "../apps/files/drag-out";
 import { createWidgetLayer, type WidgetLayer } from "./widgets";
 import {
   MAX_SESSION_WINDOWS,
@@ -534,7 +535,16 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   }
 
   // (An app's window on the server is alone there.)
-  if (!options.solo) disposers.push(bridgeFileDrops({ api: deps.api, toast, findApp, openApp: (appId, params) => openApp(appId, params) }));
+  if (!options.solo) {
+    disposers.push(
+      bridgeFileDrops({ api: deps.api, toast, findApp, openApp: (appId, params) => openApp(appId, params) }),
+      watchDragsOut({
+        onAsked: (callback) => getRealtime(deps.events).on<{ id?: string }>("file.dragged", (data) => callback(data?.id ?? "")),
+        hears: () => deps.events.status === "connected",
+        toast,
+      }),
+    );
+  }
 
   /**
    * Show an address in the web browser among the account's apps: in a window

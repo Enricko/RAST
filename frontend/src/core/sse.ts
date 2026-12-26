@@ -55,6 +55,7 @@ const KNOWN_EVENTS = [
   "docker.inventory",
   "file.changed",
   "file.quota",
+  "file.dragged",
   "files.resync",
   "links.changed",
   "audit.created",
