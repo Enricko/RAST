@@ -74,6 +74,15 @@ this file by `scripts/changelog-section.sh`.
   Firewall, Domains, Sign-in & Blocking and Advanced. Older links and
   search lead to the same pages.
 
+### Fixed
+
+- **RAST restarts in seconds, every time.** A request left open, such as a
+  paused download, an app that was slow to stop or a download of RAST's own in
+  the background kept RAST waiting until
+  systemd ended it after 30 seconds, with the desktop away meanwhile. Requests
+  now get 3 seconds to finish and all apps together 3 more, and RAST no longer
+  starts an app again while it stops itself.
+
 ### Security
 
 - **The DKIM key library is up to date.** `mail-auth` 0.17 brings `rsa` 0.10,

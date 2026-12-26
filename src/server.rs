@@ -1,12 +1,21 @@
 //! Static asset serving: the frontend is embedded in the binary for release
-//! builds (and read from `frontend/dist` in debug builds).
+//! builds (and read from `frontend/dist` in debug builds). And how RAST
+//! listens until it is asked to stop ([`listen_until`]).
+
+use std::{
+    future::{Future, IntoFuture},
+    net::SocketAddr,
+    time::Duration,
+};
 
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
+    Router,
 };
 use rust_embed::RustEmbed;
+use tokio::net::TcpListener;
 
 use crate::state::AppState;
 
@@ -22,6 +31,49 @@ struct Assets;
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; \
 frame-src 'self' https: http://*.localhost:*; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// How long requests that still run may go on once RAST is asked to stop.
+/// Ordinary ones take milliseconds. One that never ends by itself (a paused
+/// download or video, a half sent upload) would hold the stop until systemd
+/// kills RAST, with every page away meanwhile and the last steps of a stop
+/// left out.
+pub const LAST_REQUESTS: Duration = Duration::from_secs(3);
+
+/// Serve `app` until `stop` resolves, then take no new connections and give
+/// the requests that run `grace` to end. What is open after that ends with
+/// the process.
+pub async fn listen_until(
+    listener: TcpListener,
+    app: Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+    grace: Duration,
+) -> std::io::Result<()> {
+    let (stopping, asked) = tokio::sync::oneshot::channel();
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let serving = axum::serve(listener, service)
+        .with_graceful_shutdown(async move {
+            stop.await;
+            let _ = stopping.send(());
+        })
+        .into_future();
+    let overdue = async {
+        if asked.await.is_err() {
+            // It ended without being asked: `serving` says why.
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        ended = serving => ended,
+        () = overdue => {
+            tracing::warn!(
+                waited_ms = grace.as_millis() as u64,
+                "requests are still open (a paused download, for one); stopping without them"
+            );
+            Ok(())
+        }
+    }
+}
 
 /// Fallback handler for every non-API route: serve the asset when it exists,
 /// otherwise serve the SPA shell so client-side routes survive a refresh.
@@ -120,4 +172,74 @@ fn asset_response(
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use axum::routing::get;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::oneshot,
+    };
+
+    use super::*;
+
+    const GRACE: Duration = Duration::from_millis(800);
+
+    /// A server with a quick page, a slow one and one that never answers,
+    /// one request to `path` under way, asked to stop: how long that took,
+    /// and what the request got.
+    async fn stop_during(path: Option<&str>) -> (Duration, String) {
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    "done"
+                }),
+            )
+            .route("/never", get(std::future::pending::<&'static str>));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let stopped = async move {
+            let _ = stopped.await;
+        };
+        let serving = tokio::spawn(listen_until(listener, app, stopped, GRACE));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        if let Some(path) = path {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: rast\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let begun = Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), serving)
+            .await
+            .expect("it stops")
+            .unwrap()
+            .unwrap();
+        let took = begun.elapsed();
+        assert!(TcpStream::connect(addr).await.is_err(), "still listening");
+        let mut answer = Vec::new();
+        let read = client.read_to_end(&mut answer);
+        let _ = tokio::time::timeout(Duration::from_millis(100), read).await;
+        (took, String::from_utf8(answer).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_requests_but_not_forever() {
+        // An open connection without a request holds nothing.
+        let (took, _) = stop_during(None).await;
+        assert!(took < GRACE, "{took:?}");
+        let (took, answer) = stop_during(Some("/slow")).await;
+        assert!(took < GRACE, "{took:?}");
+        assert!(answer.ends_with("done"), "{answer}");
+        let (took, answer) = stop_during(Some("/never")).await;
+        assert!(took >= GRACE && took < GRACE * 5, "{took:?}");
+        assert_eq!(answer, "");
+    }
 }

@@ -28,9 +28,11 @@ sudo -u rast rast doctor                    # config, permissions, DB, bind, Doc
 curl -fsS http://127.0.0.1:8720/healthz     # liveness probe ("ok"/"degraded")
 ```
 
-`rast.service` shuts down gracefully on `SIGTERM`: in-flight requests finish,
-then the SQLite WAL is checkpointed. `systemctl stop` waits up to 30 seconds
-(`TimeoutStopSec`). There is no configuration reload signal; restart the unit
+`rast.service` shuts down gracefully on `SIGTERM`: requests that run get up to
+3 seconds to finish, apps another 3, then the SQLite WAL is checkpointed. A
+stop takes well under a second when nothing is open; what still runs after its
+time (a paused download, a long upload) is cut off. systemd would end RAST after
+30 seconds (`TimeoutStopSec`). There is no configuration reload signal; restart the unit
 after editing `/etc/rast/rast.toml` or `/etc/rast/rast.env`.
 
 ### Logs and rotation

@@ -59,6 +59,7 @@ use tokio::{
 };
 
 use crate::{
+    config::Config,
     db::now_ms,
     events::EventScope,
     packages::{
@@ -468,8 +469,16 @@ impl AppHost {
         });
     }
 
-    /// Stop every app (RAST is shutting down).
-    pub async fn stop_all(&self) {
+    /// Stop every app (RAST is shutting down). They stop side by side and
+    /// share one time limit. Units of their own are systemd's to end (they
+    /// are bound to `rast.service`), so RAST waits for them only briefly;
+    /// children of RAST get the time [`terminate`] gives them.
+    pub async fn stop_all(&self, cfg: &Config) {
+        let limit = if cfg.app_servers_same_user {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(3)
+        };
         self.known.store(false, Ordering::SeqCst);
         let apps: Vec<Arc<App>> = {
             let mut map = self.apps.write().unwrap_or_else(|e| e.into_inner());
@@ -479,12 +488,17 @@ impl AppHost {
             app.rast_stopping.store(true, Ordering::SeqCst);
             let _ = app.stop.send(true);
         }
-        for app in &apps {
-            let mut waited = 0;
-            while app.status().state != "stopped" && waited < 120 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                waited += 1;
+        let running = || -> Vec<&str> {
+            let running = apps.iter().filter(|app| app.status().state != "stopped");
+            running.map(|app| app.app_id.as_str()).collect()
+        };
+        let begun = Instant::now();
+        while !running().is_empty() {
+            if begun.elapsed() >= limit {
+                tracing::warn!(apps = ?running(), "apps are still stopping; going on without them");
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 }
@@ -862,6 +876,11 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
             }
             continue;
         }
+        if state.events.is_shutting_down() {
+            // See below: a unit starts again with the next RAST.
+            let _ = stop.wait_for(|stopped| *stopped).await;
+            break;
+        }
         asked = true;
         let begun = tokio::select! {
             begun = begin(&state, &app, &server, &mut host) => begun,
@@ -916,6 +935,11 @@ async fn supervise_own_user(state: AppState, app: Arc<App>, server: AppServer) {
                     s.last_error = None;
                 }
             });
+            if state.events.is_shutting_down() {
+                // systemd ends the units with RAST. A start asked for now
+                // would wait until RAST is gone, and RAST for it.
+                continue;
+            }
             if view.state == "stopped" {
                 // Nobody restarts a unit that is gone or failed for good:
                 // start it again, with the same backoff as ever.
@@ -1624,6 +1648,45 @@ mod tests {
         // Without it (no_helper_means_no_app_servers) the same program stays
         // stopped: the setting is the only way to run it as RAST's user.
         assert!(!Rig::new(false).await.state.config.app_servers_same_user);
+    }
+
+    #[tokio::test]
+    async fn a_stopping_rast_starts_no_unit_again() {
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        let app = rig.app(true, helper.client());
+        let task = rig.run(&app);
+        eventually("running", || app.status().state == "running").await;
+
+        // systemd stops the units first, then RAST.
+        rig.state.events.begin_shutdown();
+        helper.script().unit = None;
+        tokio::time::sleep(POLL * 10 + backoff(1)).await;
+        assert_eq!(helper.lifecycle(), ["prepare", "start"]);
+        assert_eq!(app.status().state, "stopped");
+        assert!(!task.is_finished(), "it waits to be stopped");
+        stopped(&app, task).await;
+    }
+
+    #[tokio::test]
+    async fn apps_that_do_not_stop_share_one_time_limit() {
+        let rig = Rig::new(false).await;
+        let helper = FakeHelper::start(Some(1), &rig.data_dir(), me());
+        for id in ["one", "two", "three"] {
+            let app = rig.app(true, helper.client());
+            change(&rig.state, &app, |s| s.state = "running".into());
+            let mut apps = rig.state.apps.apps.write().unwrap();
+            apps.insert(id.into(), app);
+        }
+        let begun = Instant::now();
+        rig.state.apps.stop_all(&rig.state.config).await;
+        let took = begun.elapsed();
+        assert!(took >= Duration::from_secs(3), "{took:?}");
+        assert!(took < Duration::from_secs(6), "{took:?}");
+        // Nothing to wait for: at once.
+        let begun = Instant::now();
+        rig.state.apps.stop_all(&rig.state.config).await;
+        assert!(begun.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
