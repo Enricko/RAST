@@ -923,7 +923,8 @@ pre {
 }
 
 .window.is-dragging .package-web-frame,
-.window.is-resizing .package-web-frame {
+.window.is-resizing .package-web-frame,
+.is-file-drag .package-web-frame {
   pointer-events: none;
 }
 

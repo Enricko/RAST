@@ -130,6 +130,11 @@ Finder:
   button or **Open in new tab** on a folder. Each tab has its own Back and
   Forward. Drop files on a tab to move them there, or hold them over it to
   open it. The tabs come back with the window.
+- **Several windows**: the button beside **+** puts two File Station windows
+  side by side, to drag files from one to the other. Drag a tab out of the
+  window to make it a window of its own, or onto another window's tabs to put it
+  there. **Open in new window** is also in a folder's menu, and **New window** in
+  the menu of the taskbar button.
 - **Undo** (Ctrl+Z, or the button in the message) takes back renaming, moving,
   copying, deleting and new folders, one after the other. Undo starts over
   after a change in Server folders and after one folder took another one in
@@ -185,6 +190,13 @@ Finder:
   you choose: **Replace** puts what was there in the recycle bin (two folders
   become one), **Keep both** gives the new one a number. Pasting into the same
   folder makes a copy.
+- **Drag files out of RAST** to a folder of your computer, such as the Finder
+  or the desktop, in Chrome and Edge. A file goes as it is; a folder or several
+  items go as one zip. From Server folders, one file at a time.
+- **Drag files into apps**: Notepad, VS Code, WordCraft and PdfCraft open what
+  they know, Terminal types the path, and apps that take files of your computer
+  (RAST AI's chat, a mail) take RAST's files too, up to 500 MB at a time. To
+  reach a window behind others, hold the files over its button in the taskbar.
 - **Download** a file, or select folders or several items and download
   them as one **zip**. **Compress to zip** makes the zip in the folder
   instead. Right-click a `.zip`, `.tar`, `.tar.gz` or `.tar.xz` file and
