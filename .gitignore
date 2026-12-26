@@ -24,7 +24,8 @@
 
 # Node
 /frontend/node_modules/
-/tests/e2e/node_modules/
+# Pictures and reports of browser tests stay on the machine that made them.
+/tests/e2e/*/
 /frontend/dist/
 npm-debug.log*
 
