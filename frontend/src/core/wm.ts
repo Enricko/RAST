@@ -103,6 +103,18 @@ export interface WindowHandle {
   onResize(callback: () => void): () => void;
 }
 
+/**
+ * Whether a press in the title bar lands on something with a use of its own.
+ * The space around an app's tools moves the window like the rest of the bar,
+ * and so does a tool marked `data-window-drag`.
+ */
+export function onTitleControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target.closest(".win-control")) return true;
+  if (!target.closest(".win-tools") || target.closest("[data-window-drag]")) return false;
+  return target.closest("button, a, input, select, textarea, label, [role='tab']") !== null;
+}
+
 interface WindowRecord {
   id: string;
   appId: string;
@@ -326,7 +338,7 @@ export class WindowManager {
     record.cleanup.push(this.attachResize(record, app));
     record.cleanup.push(this.attachLayoutMenu(record));
     titlebar.addEventListener("dblclick", (event) => {
-      if ((event.target as HTMLElement).closest(".win-control, .win-tools")) return;
+      if (onTitleControl(event.target)) return;
       this.toggleMaximize(id);
     });
     el.addEventListener("pointerdown", () => this.focus(id), { capture: true });
@@ -1430,7 +1442,7 @@ export class WindowManager {
 
     const onPointerDown = (event: PointerEvent) => {
       if (this.isMobile) return;
-      if ((event.target as HTMLElement).closest(".win-control, .win-tools")) return;
+      if (onTitleControl(event.target)) return;
       if (event.button !== 0) return;
       dragging = true;
       moved = false;

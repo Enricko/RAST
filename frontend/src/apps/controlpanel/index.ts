@@ -278,6 +278,11 @@ async function mountControlPanel(ctx: AppContext): Promise<void> {
       ]),
     );
   };
+  // What scrolled away ends at a line, not in the middle of a sentence.
+  const lineWhenScrolled = (scroller: HTMLElement, above: HTMLElement): void =>
+    scroller.addEventListener("scroll", () => above.classList.toggle("is-over", scroller.scrollTop > 2), { passive: true });
+  lineWhenScrolled(content, header);
+  lineWhenScrolled(navList, nav);
   content.addEventListener(TAB_CHANGED, () => {
     const tab = tabOf(active);
     if (tab) showPath(labelOf(tab));
