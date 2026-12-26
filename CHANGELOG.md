@@ -34,6 +34,16 @@ this file by `scripts/changelog-section.sh`.
 - **File Station has tabs, in its title bar.** Each has its own Back and
   Forward, takes files dropped on it, and comes back with the window. The bar
   beside the tabs, and a window's only tab, move the window.
+- **File Station in several windows.** One click in the title bar puts two of
+  them side by side, and files are dragged from one to the other. A tab dragged
+  out becomes a window; dragged onto another window's tabs, it goes there.
+- **Files dragged out of RAST.** From File Station or the desktop to a folder of
+  the computer, such as the Finder (Chrome and Edge): a file goes as it is,
+  folders and several items as one zip.
+- **Files dragged into apps.** Every app that takes files of the computer takes
+  RAST's files the same way, such as RAST AI's chat or a mail. WordCraft and
+  PdfCraft open the documents dropped on them. Holding files over a window's
+  button in the taskbar brings that window up.
 - **Undo in File Station**: Ctrl+Z, or the button in the message, takes back
   renaming, moving, copying, deleting and new folders.
 - **Quick access page**: a new window starts with your locations, pinned folders

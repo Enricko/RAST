@@ -31,7 +31,15 @@ export interface DesktopActions {
    * open. Rejects when the app answers no requests or fails.
    */
   request(appId: string, method: string, params?: unknown): Promise<unknown>;
+  /**
+   * Another window of an app that may have several (`extraWindows`): `at` puts
+   * its title bar under that point of the page, `beside` shares the screen
+   * with that window, half each. Other apps open as usual.
+   */
+  newWindow(appId: string, params?: unknown, place?: NewWindowPlace): void;
 }
+
+export type NewWindowPlace = { at: { clientX: number; clientY: number } } | { beside: string };
 
 /** A window's answer to another app's request (see `DesktopActions.request`). */
 export type AppRequestHandler = (method: string, params: unknown) => Promise<unknown>;
@@ -118,6 +126,8 @@ export interface AppDefinition {
   description: string;
   adminOnly?: boolean;
   singleton?: boolean;
+  /** With `singleton`: opening it shows the window there is, and the person may ask for more windows. */
+  extraWindows?: boolean;
   defaultSize?: { w: number; h: number };
   minSize?: { w: number; h: number };
   /** Set for Package Center apps: the installed version. */

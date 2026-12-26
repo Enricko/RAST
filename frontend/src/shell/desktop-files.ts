@@ -32,7 +32,7 @@ import type { ToastCenter } from "../core/toast";
 import type { FileEntry, FileListing, FileRoot, Job } from "../core/types";
 import { confirmDialog, contextMenu, type ContextMenuEntry } from "../core/ui";
 import { AppLifecycle } from "../components/lifecycle";
-import { activeFileDrag, droppedPaths, FILES_DRAG_TYPE, hasDragType, setActiveFileDrag } from "../apps/files/drag";
+import { activeFileDrag, droppedPaths, FILES_DRAG_TYPE, hasDragType, noteMoved, setActiveFileDrag, startFileDrag } from "../apps/files/drag";
 import {
   dropEffect,
   fileCategory,
@@ -850,6 +850,7 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     if (!ok) return;
     const paths = list.map((entry) => entry.path);
     try {
+      noteMoved(paths);
       const response = await api.post<{ jobId?: string } | null>("/api/files/delete", { paths });
       forgetClipboardPaths(paths);
       selected.clear();
@@ -935,6 +936,7 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     if (dest === DESKTOP_FOLDER && at) {
       Object.assign(pending, cellsFrom(icons(), list.map(baseName), at, grid, blockedCells(), order));
     }
+    if (kind === "move") noteMoved(list);
     try {
       const response = await api.post<{ jobId?: string } | null>(
         kind === "copy" ? "/api/files/copy" : "/api/files/move",
@@ -1031,6 +1033,7 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
     const app = findApp(appId);
     const at = shown.find((item) => item.entry.path === paths[0])?.cell ?? null;
     try {
+      noteMoved(paths);
       const response = await api.post<{ jobId?: string } | null>("/api/files/delete", { paths });
       forgetClipboardPaths(paths);
       for (const path of paths) selected.delete(path);
@@ -1091,13 +1094,11 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
       return;
     }
     if (!selected.has(entry.path)) selectOnly(entry.path);
-    const paths = selectedEntries().map((item) => item.path);
+    const entries = selectedEntries();
+    const paths = entries.map((item) => item.path);
     grabbed = entry.name;
-    setActiveFileDrag({ paths, from: DESKTOP_FOLDER });
+    startFileDrag(event.dataTransfer, entries, DESKTOP_FOLDER);
     void fileRoots();
-    event.dataTransfer.effectAllowed = "copyMove";
-    event.dataTransfer.setData(FILES_DRAG_TYPE, JSON.stringify(paths));
-    event.dataTransfer.setData("text/plain", paths.join("\n"));
     // After the browser took its picture of the dragged icon.
     window.setTimeout(() => {
       if (!activeFileDrag()) return;

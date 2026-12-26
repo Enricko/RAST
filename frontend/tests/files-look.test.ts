@@ -6,6 +6,8 @@ import { EXPLORER_VIEWS, parseView, pickView, sameEntries } from "../src/apps/fi
 import { isTagColor, readTags, wouldTag } from "../src/apps/files/marks";
 import { isPlace, matchTabs, newTab, savedTabs } from "../src/apps/files/tabs";
 import { clearUndo, inTurn, lastUndo, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "../src/apps/files/undo";
+import { downloadOffer } from "../src/apps/files/drag";
+import { refusal } from "../src/shell/file-bridge";
 import type { FileEntry, FileRoot } from "../src/core/types";
 
 const roots: FileRoot[] = [
@@ -125,4 +127,28 @@ test("undos wait for each other, also after one that failed", async () => {
   await assert.rejects(slow);
   await next;
   assert.deepEqual(order, ["first", "second"]);
+});
+
+const dragged = (path: string, kind: "file" | "dir" = "file", mime = "text/plain; charset=utf-8", size = 10) => ({ path, name: path.split("/").pop() ?? "", kind, size, mime });
+
+test("a dragged file, folder or selection has a download for the computer", () => {
+  const at = "https://nas.example";
+  assert.equal(downloadOffer([dragged("/Docs/a b.txt")], "/Docs", at), "text/plain:a b.txt:https://nas.example/api/files/download?path=%2FDocs%2Fa%20b.txt");
+  // The browser splits the three parts at colons.
+  assert.equal(downloadOffer([dragged("/10:30.png", "file", "")], "/", at)?.split(":https")[0], "application/octet-stream:10-30.png");
+  assert.equal(downloadOffer([dragged("/Docs", "dir", "")], "/", at), "application/zip:Docs.zip:https://nas.example/api/files/archive?path=%2FDocs");
+  assert.match(downloadOffer([dragged("/Docs/a"), dragged("/Docs/b")], "/Docs", at) ?? "", /^application\/zip:Docs\.zip:.*path=%2FDocs%2Fa&path=%2FDocs%2Fb$/);
+  assert.match(downloadOffer([dragged("/a"), dragged("/b")], "/", at) ?? "", /^application\/zip:Home\.zip:/);
+  // Server folders have single files only, and a zip has its most.
+  assert.ok(downloadOffer([dragged("/server/etc/hosts")], "/server/etc", at));
+  assert.equal(downloadOffer([dragged("/server/etc", "dir")], "/server", at), null);
+  assert.equal(downloadOffer(Array.from({ length: 101 }, (_, n) => dragged(`/${n}`)), "/", at), null);
+  assert.equal(downloadOffer([], "/", at), null);
+});
+
+test("apps get files, up to what a browser holds", () => {
+  assert.equal(refusal([dragged("/a")]), null);
+  assert.match(refusal([dragged("/a"), dragged("/d", "dir")]) ?? "", /folder/);
+  assert.match(refusal(Array.from({ length: 51 }, (_, n) => dragged(`/${n}`))) ?? "", /50 files/);
+  assert.match(refusal([dragged("/big", "file", "", 600 * 1024 * 1024)]) ?? "", /500/);
 });

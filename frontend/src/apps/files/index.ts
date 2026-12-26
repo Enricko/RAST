@@ -9,6 +9,7 @@ export const filesApp: AppDefinition = {
   icon: "files",
   description: "Browse, upload, download and organise your files",
   singleton: true,
+  extraWindows: true,
   defaultSize: { w: 1080, h: 680 },
   minSize: { w: 380, h: 300 },
   widgets: FILES_WIDGETS,

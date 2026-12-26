@@ -4,7 +4,8 @@
 import { appsForPermissions, findApp, isAppAllowed, isAppInstalled, permissionsSignature, setPackageApps } from "../apps/registry";
 import { browserFor, followLinks, type Address } from "../core/links";
 import { fetchPackageWindows, packageAppDefinition } from "../core/package-apps";
-import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions } from "../core/app";
+import { APP_DRAG_TYPE, type AppContext, type AppDefinition, type AppRequestHandler, type DesktopActions, type NewWindowPlace } from "../core/app";
+import { activeFileDrag, FILES_DRAG_TYPE, hasDragType } from "../apps/files/drag";
 import { displayFactor, rectToStage, stageSize } from "../core/display";
 import { h } from "../core/dom";
 import { formatClock } from "../core/format";
@@ -52,6 +53,7 @@ import { openPersonalizeDialog } from "./personalize";
 import { dropIndex, fitTaskbar, moveTo, taskbarSlots, type TaskbarDensity } from "./taskbar-order";
 import { createDesktopIcons } from "./desktop-icons";
 import { createDesktopFiles, type DesktopFiles } from "./desktop-files";
+import { bridgeFileDrops } from "./file-bridge";
 import { createWidgetLayer, type WidgetLayer } from "./widgets";
 import {
   MAX_SESSION_WINDOWS,
@@ -358,6 +360,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
       view?: WindowView | undefined;
       dialogs?: SavedDialog[] | undefined;
     },
+    /** A window more, where the app may have several. */
+    extra?: { placement?: WindowPlacement | undefined },
   ): void {
     const app: AppDefinition | undefined = findApp(appId);
     if (!app) {
@@ -489,7 +493,11 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         dialogs.mounted();
         for (const next of early) reopenListeners.get(windowId)?.(next);
       },
-      { singleton: app.singleton, ...(restore ? { placement: restore.placement } : {}) },
+      {
+        // The windows of a saved session are all opened again.
+        singleton: app.singleton && !(app.extraWindows && (restore || extra)),
+        ...(restore ? { placement: restore.placement } : extra?.placement ? { placement: extra.placement } : {}),
+      },
     );
     if (!openBefore.has(handle.id)) {
       windowKeys.set(handle.id, restore?.key ?? newWindowKey());
@@ -502,6 +510,31 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     }
     if (sessionReady) sessionSaver.schedule();
   }
+
+  function newWindow(appId: string, params?: unknown, place?: NewWindowPlace): void {
+    const app = findApp(appId);
+    if (!app?.extraWindows) {
+      openApp(appId, params);
+      return;
+    }
+    const windowsOf = (): string[] => {
+      const own = new Set(wm.list().filter((win) => win.appId === appId).map((win) => win.id));
+      return wm.stackOrder().filter((id) => own.has(id));
+    };
+    const before = windowsOf();
+    if (place && "beside" in place) {
+      // A second window that is there already is the one to share the screen with.
+      if (!before.some((id) => id !== place.beside)) openApp(appId, params, undefined, {});
+      const other = windowsOf().filter((id) => id !== place.beside).pop();
+      if (other) wm.sideBySide(place.beside, other);
+      return;
+    }
+    const placement = place ? wm.placeUnder(place.at.clientX, place.at.clientY, before[before.length - 1] ?? null) : undefined;
+    openApp(appId, params, undefined, { placement });
+  }
+
+  // (An app's window on the server is alone there.)
+  if (!options.solo) disposers.push(bridgeFileDrops({ api: deps.api, toast, findApp, openApp: (appId, params) => openApp(appId, params) }));
 
   /**
    * Show an address in the web browser among the account's apps: in a window
@@ -848,6 +881,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     pin: pinApp,
     unpin: unpinApp,
     request: requestApp,
+    newWindow,
   };
 
   /** The topmost window of `appId` that answers requests. */
@@ -1413,6 +1447,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
           // Pinned apps move among the pins, other windows among each other.
           reorderGroup: isPinned(win.appId) ? "pinned" : "running",
           reorderKey: isPinned(win.appId) ? win.appId : win.id,
+          win: win.id,
         },
         onClick: () => {
           if (win.minimized) wm.toggleMinimize(win.id);
@@ -1441,6 +1476,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         win.maximized
           ? { label: "Restore size", icon: "restore", onClick: () => wm.toggleMaximize(win.id) }
           : { label: "Maximize", icon: "maximize", onClick: () => wm.toggleMaximize(win.id) },
+        ...(app?.extraWindows ? [{ label: "New window", icon: "new-window", onClick: () => newWindow(win.appId) }] : []),
         "separator",
         isPinned(win.appId)
           ? { label: "Unpin from taskbar", icon: "unpin", onClick: () => unpinApp(win.appId) }
@@ -1512,6 +1548,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     holdTimer: number | undefined;
     source: HTMLElement;
   }
+  const TASKBAR_HOLD_MS = 500;
   const REORDER_THRESHOLD = 5;
   const REORDER_TOUCH_SLOP = 8;
   const REORDER_HOLD_MS = 400;
@@ -2491,14 +2528,25 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
 
   // Apps dragged from the Applications folder (or a desktop icon) pin here.
   const carriesApp = (event: DragEvent): boolean => Boolean(event.dataTransfer?.types.includes(APP_DRAG_TYPE));
+  // Files held over a window's button bring that window to the front.
+  let heldOver: { id: string; timer: number } | null = null;
+  const holdOver = (id: string | null): void => {
+    if (heldOver?.id === id) return;
+    if (heldOver) window.clearTimeout(heldOver.timer);
+    heldOver = id ? { id, timer: window.setTimeout(() => wm.reveal(id), TASKBAR_HOLD_MS) } : null;
+  };
   taskbar.addEventListener("dragover", (event) => {
+    const button = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-win]") : null;
+    holdOver(activeFileDrag() || hasDragType(event, FILES_DRAG_TYPE) || hasDragType(event, "Files") ? (button?.dataset.win ?? null) : null);
     if (!carriesApp(event)) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
     taskbar.classList.add("is-drop-target");
   });
   taskbar.addEventListener("dragleave", (event) => {
-    if (!(event.relatedTarget instanceof Node) || !taskbar.contains(event.relatedTarget)) taskbar.classList.remove("is-drop-target");
+    if (event.relatedTarget instanceof Node && taskbar.contains(event.relatedTarget)) return;
+    taskbar.classList.remove("is-drop-target");
+    holdOver(null);
   });
   taskbar.addEventListener("drop", (event) => {
     if (!carriesApp(event)) return;
@@ -2514,7 +2562,10 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
     const index = before ? pinned.indexOf(before.key) : undefined;
     pinApp(appId, index === -1 ? undefined : index);
   });
-  const clearTaskbarDrop = (): void => taskbar.classList.remove("is-drop-target");
+  const clearTaskbarDrop = (): void => {
+    taskbar.classList.remove("is-drop-target");
+    holdOver(null);
+  };
   document.addEventListener("dragend", clearTaskbarDrop);
   disposers.push(() => document.removeEventListener("dragend", clearTaskbarDrop));
 

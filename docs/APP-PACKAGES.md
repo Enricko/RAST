@@ -1000,6 +1000,11 @@ Added after RAST 0.13.1 (an app for older versions checks for them first:
   computer the person is using ("From this computer", or dropped on it), and
   it resolves with `File` objects, or `[]`.
 
+A window that takes files dropped from the computer (`dragover` with `"Files"`
+among the types, then `drop`) also takes files dragged out of File Station: they
+arrive in the same events, as `File` objects with their contents. A web page
+window opens a dropped document that is in its `opens`.
+
 ### Keys
 
 The desktop has keyboard shortcuts (Ctrl+Shift+P, Ctrl+Space, Alt+Shift+arrows

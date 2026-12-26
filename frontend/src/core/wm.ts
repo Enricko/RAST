@@ -152,6 +152,13 @@ export interface WindowManagerOptions {
 }
 
 const MOBILE_BREAKPOINT = 820;
+/** Every window fills the screen here. */
+export function isPhoneScreen(): boolean {
+  return stageSize().width <= MOBILE_BREAKPOINT;
+}
+
+/** The least height of a window put under the pointer. */
+const PLACED_LEAST_H = 420;
 const DEFAULT_SIZE = { w: 940, h: 620 };
 const MIN_SIZE = { w: 360, h: 260 };
 /** Hovering the maximize button this long opens its layout menu. */
@@ -226,7 +233,7 @@ export class WindowManager {
   }
 
   get isMobile(): boolean {
-    return stageSize().width <= MOBILE_BREAKPOINT;
+    return isPhoneScreen();
   }
 
   open(
@@ -487,11 +494,44 @@ export class WindowManager {
     };
   }
 
+  /** The app's window, the one used last when it has several. */
   private findByApp(appId: string): WindowRecord | undefined {
+    let found: WindowRecord | undefined;
     for (const record of this.records.values()) {
-      if (record.appId === appId) return record;
+      if (record.appId === appId && (!found || Number(record.el.style.zIndex || 0) > Number(found.el.style.zIndex || 0))) found = record;
     }
-    return undefined;
+    return found;
+  }
+
+  /** A place for a new window of the size of `like`, its title bar under a point of the page. */
+  placeUnder(clientX: number, clientY: number, like: string | null): WindowPlacement {
+    const record = like ? this.records.get(like) : undefined;
+    const own = record ? (record.maximized || record.snap ? record.prevRect : this.rectOf(record)) : null;
+    const bounds = this.bounds();
+    const w = Math.min(own?.w ?? record?.defaultSize.w ?? DEFAULT_SIZE.w, bounds.w - 16);
+    const point = this.localPoint(clientX, clientY);
+    // Low on the screen it is less tall, so that its title bar is still where the pointer is.
+    const below = Math.max(PLACED_LEAST_H, bounds.h - point.y + 18);
+    const h = Math.min(own?.h ?? record?.defaultSize.h ?? DEFAULT_SIZE.h, bounds.h - 16, below);
+    return {
+      rect: {
+        x: Math.max(0, Math.min(point.x - 90, bounds.w - w)),
+        y: Math.max(0, Math.min(point.y - 18, bounds.h - h)),
+        w,
+        h,
+      },
+      state: "normal",
+      minimized: false,
+    };
+  }
+
+  /** Two windows share the screen, half each; the second one is in front. */
+  sideBySide(left: string, right: string): void {
+    for (const id of [left, right]) if (this.records.get(id)?.minimized) this.restore(id);
+    this.snapTo(left, { x: 0, y: 0, w: 0.5, h: 1 }, { assist: false });
+    this.snapTo(right, { x: 0.5, y: 0, w: 0.5, h: 1 }, { assist: false });
+    this.focus(left);
+    this.focus(right);
   }
 
   findWindow(appId: string): WindowHandle | null {

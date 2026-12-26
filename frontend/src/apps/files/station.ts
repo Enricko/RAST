@@ -18,6 +18,7 @@ import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realti
 import { createLiveIndicator, NoticeBar, quotedPath, type LiveIndicator } from "../../components/live";
 import { formatBytes, formatBytesShort, formatDateTime, relativeTime } from "../../core/format";
 import { appIconSvg, iconSvg } from "../../core/icons";
+import { isPhoneScreen } from "../../core/wm";
 import {
   confirmDialog,
   contextMenu,
@@ -39,7 +40,7 @@ import {
   unavailableReason,
   type ProgressHandle,
 } from "../../components/states";
-import { activeFileDrag, FILES_DRAG_TYPE, hasDragType, setActiveFileDrag } from "./drag";
+import { activeFileDrag, FILES_DRAG_TYPE, hasDragType, movedAway, noteMoved, setActiveFileDrag, startFileDrag } from "./drag";
 import { openPreview, previewStage } from "./preview";
 import { revealPlace, type RevealPlace } from "./reveal";
 import { askAi, canAskAi } from "../../core/ask-ai";
@@ -385,6 +386,20 @@ export class FileStation {
           add: () => void this.addTab(QUICK_PLACE),
           drop: (index, event) => this.dropOnTab(index, event),
           menu: (index, event) => this.showTabMenu(index, event),
+          move: (index, to) => {
+            const [tab] = this.tabs.splice(index, 1);
+            if (tab) this.tabs.splice(to, 0, tab);
+            this.renderTabs();
+            this.savePlace();
+          },
+          leave: (index, at) => this.tabToWindow(index, at),
+          give: (index) => {
+            if (this.tabs[index] === this.tab) this.keepTab();
+            return this.tabs[index];
+          },
+          take: (tab) => this.takeTab(tab as FileTab<KeptPlace>),
+          gone: (index) => void this.closeTab(index),
+          beside: () => this.sideBySide(),
         });
     this.paneOpen = !pick && readPref(PANE_KEY) !== "0";
     const checks = readPref(CHECKS_KEY);
@@ -858,15 +873,7 @@ export class FileStation {
 
   /** Where File Station is, saved with its window: the open tab, and all of them when there are several. */
   private savePlace(): void {
-    const place = this.history.location;
-    const here =
-      place === TRASH_PLACE
-        ? { section: "trash" }
-        : place === QUICK_PLACE
-          ? { section: "quick" }
-          : place.startsWith(TAG_PLACE)
-            ? { section: "tag", tag: place.slice(TAG_PLACE.length) }
-            : { path: place };
+    const here = this.paramsFor(this.history.location);
     this.ctx.saveState(
       this.tabs.length > 1
         ? { ...here, tabs: this.tabs.map((tab) => tab.history.location), tab: this.tabs.indexOf(this.tab) }
@@ -983,6 +990,46 @@ export class FileStation {
     }
   }
 
+  /** What a window needs to open at this place. */
+  private paramsFor(place: string): Record<string, unknown> {
+    if (place === TRASH_PLACE) return { section: "trash" };
+    if (place === QUICK_PLACE) return { section: "quick" };
+    return place.startsWith(TAG_PLACE) ? { section: "tag", tag: place.slice(TAG_PLACE.length) } : { path: place };
+  }
+
+  private newWindow(place: string): void {
+    this.ctx.desktop.newWindow("files", this.paramsFor(place));
+  }
+
+  private besideItems(): ContextMenuEntry[] {
+    if (this.pick || isPhoneScreen()) return [];
+    return [{ label: "Two windows side by side", icon: "split", onClick: () => this.sideBySide() }];
+  }
+
+  /** This window and another one, half the screen each. */
+  private sideBySide(): void {
+    this.ctx.desktop.newWindow("files", this.paramsFor(this.history.location), { beside: this.ctx.window.id });
+  }
+
+  private tabToWindow(index: number, at: { clientX: number; clientY: number } | null): void {
+    const place = this.tabs[index]?.history.location;
+    if (!place || this.tabs.length < 2) return;
+    void this.closeTab(index);
+    this.ctx.desktop.newWindow("files", this.paramsFor(place), at ? { at } : undefined);
+  }
+
+  private takeTab(tab: FileTab<KeptPlace>): boolean {
+    if (!canAddTab(this.tabs.length)) {
+      this.ctx.toast.info("Close a tab first: this window is full.");
+      return false;
+    }
+    // A tab of its own, with the way back it had.
+    this.tabs.push({ ...tab });
+    this.ctx.window.focus();
+    void this.openTab(this.tabs.length - 1);
+    return true;
+  }
+
   private async closeTab(index: number): Promise<void> {
     const tab = this.tabs[index];
     if (!tab || this.tabs.length < 2) return;
@@ -1032,6 +1079,11 @@ export class FileStation {
       [
         { label: "New tab", icon: "plus", onClick: () => void this.addTab(QUICK_PLACE) },
         { label: "Duplicate tab", icon: "copy", onClick: () => void this.addTab(place) },
+        "separator",
+        alone
+          ? { label: "New window", icon: "new-window", onClick: () => this.newWindow(place) }
+          : { label: "Move to a new window", icon: "new-window", onClick: () => this.tabToWindow(index, null) },
+        ...this.besideItems(),
         "separator",
         { label: "Close tab", icon: "close", disabled: alone, onClick: () => void this.closeTab(index) },
         {
@@ -1789,11 +1841,11 @@ export class FileStation {
       this.checkMissingCurrent = false;
       this.accessBlocked = false;
       const valid = new Set(items.map((entry) => entry.path));
-      const previousSelection = this.selection.size;
+      const lost = [...this.selection].filter((path) => !valid.has(path));
       this.selection = new Set([...this.selection].filter((path) => valid.has(path)));
       this.anchorPath = this.anchorPath && valid.has(this.anchorPath) ? this.anchorPath : null;
       this.focusPath = this.focusPath && valid.has(this.focusPath) ? this.focusPath : null;
-      if (options.silent && this.selection.size < previousSelection) {
+      if (options.silent && lost.some((path) => !movedAway(path))) {
         this.notice.show("One or more selected items are no longer accessible.", { kind: "warning" });
       }
       this.pager.set(this.page, this.perPage, this.total);
@@ -2331,7 +2383,7 @@ export class FileStation {
         event.preventDefault();
         contextMenu(event.clientX, event.clientY, [
           { label: "Open", icon: "folder", onClick: () => void this.navigate(pin) },
-          ...(this.pick ? [] : [this.newTabItem(pin)]),
+          ...(this.pick ? [] : this.newTabItems(pin)),
           { label: "Unpin from Quick access", icon: "unpin", onClick: () => this.togglePin(pin) },
           { label: "Copy path", icon: "copy", onClick: () => void this.copyPaths([pin]) },
         ]);
@@ -2509,7 +2561,7 @@ export class FileStation {
           onClick: () => this.toggleTree(path),
         },
         { label: "Open", icon: "folder", onClick: () => void this.navigate(path) },
-        ...(this.pick ? [] : [this.newTabItem(path)]),
+        ...(this.pick ? [] : this.newTabItems(path)),
         {
           label: pinned ? "Unpin from Quick access" : "Pin to Quick access",
           icon: pinned ? "unpin" : "pin",
@@ -2833,7 +2885,7 @@ export class FileStation {
             const pinned = this.pins.includes(path);
             contextMenu(event.clientX, event.clientY, [
               { label: "Open", icon: "folder", onClick: () => void this.navigate(path) },
-              this.newTabItem(path),
+              ...this.newTabItems(path),
               { label: pinned ? "Unpin from Quick access" : "Pin to Quick access", icon: pinned ? "unpin" : "pin", onClick: () => this.togglePin(path) },
             ]);
           },
@@ -2864,8 +2916,11 @@ export class FileStation {
     }
   }
 
-  private newTabItem(path: string): ContextMenuEntry {
-    return { label: "Open in new tab", icon: "plus", onClick: () => void this.addTab(path) };
+  private newTabItems(path: string): ContextMenuEntry[] {
+    return [
+      { label: "Open in new tab", icon: "plus", onClick: () => void this.addTab(path) },
+      { label: "Open in new window", icon: "new-window", onClick: () => this.newWindow(path) },
+    ];
   }
 
   private renderEmpty(): void {
@@ -4137,6 +4192,7 @@ export class FileStation {
       [
         ...this.viewOptionItems(),
         "separator",
+        ...this.besideItems(),
         { label: "Details pane", icon: "pane", shortcut: "Alt+P", checked: this.paneOpen, onClick: () => this.togglePane() },
         {
           label: "Item check boxes",
@@ -4234,7 +4290,7 @@ export class FileStation {
         onClick: () => this.openEntry(entry),
       });
     }
-    if (entry.kind === "dir") items.push(this.newTabItem(entry.path));
+    if (entry.kind === "dir") items.push(...this.newTabItems(entry.path));
     // Without an app of its own a picture opens in the same view anyway.
     if (!several && (main || !kind)) items.push({ label: "Quick look", icon: "eye", shortcut: "Space", onClick: () => this.quickLook(entry) });
     for (const app of openers) {
@@ -4652,6 +4708,7 @@ export class FileStation {
       }
       if (list.length === 0) return null;
     }
+    if (kind === "move") noteMoved(list);
     try {
       const response = await this.ctx.api.post<JobRef>(kind === "copy" ? "/api/files/copy" : "/api/files/move", {
         paths: list,
@@ -4714,11 +4771,9 @@ export class FileStation {
       this.focusPath = entry.path;
       this.updateSelectionUi();
     }
-    const paths = this.selectedEntries().map((item) => item.path);
-    setActiveFileDrag({ paths, from: this.path });
-    event.dataTransfer.effectAllowed = "copyMove";
-    event.dataTransfer.setData(FILES_DRAG_TYPE, JSON.stringify(paths));
-    event.dataTransfer.setData("text/plain", paths.join("\n"));
+    const entries = this.selectedEntries();
+    const paths = entries.map((item) => item.path);
+    startFileDrag(event.dataTransfer, entries, this.path);
     if (paths.length > 1) {
       const ghost = h("div", { class: "fx-drag-ghost" }, itemCount(paths.length));
       document.body.appendChild(ghost);
@@ -5113,6 +5168,7 @@ export class FileStation {
     );
     if (!confirmed) return;
     try {
+      noteMoved(paths);
       const response = await this.ctx.api.post<JobRef>("/api/files/delete", { paths });
       this.selection.clear();
       this.updateSelectionUi();

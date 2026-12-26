@@ -1,6 +1,7 @@
 // Tabs of a File Station window, in its title bar as in Windows 11. Each tab
 // is a place with its own way back; the station keeps what they hold.
 
+import { clientToStage } from "../../core/display";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { NavHistory } from "./explorer";
@@ -15,6 +16,12 @@ export const TAG_PLACE = "tag:";
 const MOST_TABS = 20;
 /** How long something is held over a tab before it opens. */
 const HOLD_MS = 600;
+/** A press that moves this far drags the tab. */
+const DRAG_PX = 6;
+/** This far above or below the tabs, a dragged tab leaves the window. */
+const LEAVE_PX = 26;
+/** A tab let go over another window's tabs: `detail` is the `FileTab`. */
+const TAB_IN = "rast-file-tab";
 
 export interface FileTab<Kept> {
   history: NavHistory;
@@ -76,6 +83,17 @@ export interface TabHost {
   add(): void;
   /** Something dragged was let go over a tab. */
   drop(index: number, event: DragEvent): void;
+  /** A tab was dragged to another place among the tabs. */
+  move(index: number, to: number): void;
+  /** A tab was dragged out of the window. */
+  leave(index: number, at: { clientX: number; clientY: number }): void;
+  /** Another window's tab was let go here: true when it is taken. */
+  take(tab: unknown): boolean;
+  /** The tab at `index`, for another window to take. */
+  give(index: number): unknown;
+  /** Another window took the tab at `index`. */
+  gone(index: number): void;
+  beside(): void;
   menu(index: number, event: MouseEvent): void;
 }
 
@@ -83,18 +101,29 @@ export class TabStrip {
   readonly el: HTMLElement;
   private readonly list: HTMLElement;
   private hold: { index: number; timer: number } | null = null;
+  private dragging: { stop: () => void } | null = null;
 
   constructor(private readonly host: TabHost) {
     this.list = h("div", { class: "fx-tabs-list", role: "tablist", ariaLabel: "Tabs" });
     const add = h("button", { class: "fx-tab-add", type: "button", title: "New tab", ariaLabel: "New tab" }, iconSvg("plus", 14));
     add.addEventListener("click", () => host.add());
-    this.el = h("div", { class: "fx-tabs" }, this.list, add);
+    const beside = h(
+      "button",
+      { class: "fx-tab-beside", type: "button", title: "Two windows side by side", ariaLabel: "Two windows side by side" },
+      iconSvg("split", 15),
+    );
+    beside.addEventListener("click", () => host.beside());
+    this.el = h("div", { class: "fx-tabs" }, this.list, add, beside);
+    this.el.addEventListener(TAB_IN, (event) => {
+      if (host.take((event as CustomEvent<unknown>).detail)) event.preventDefault();
+    });
     this.el.addEventListener("dragleave", (event) => {
       if (!(event.relatedTarget instanceof Node) || !this.el.contains(event.relatedTarget)) this.letGo();
     });
   }
 
   render(looks: TabLook[], open: number): void {
+    this.dragging?.stop();
     const focused = this.list.contains(document.activeElement);
     this.list.replaceChildren(...looks.map((look, index) => this.tab(look, index, index === open, looks.length > 1)));
     const current = this.list.children[open];
@@ -104,6 +133,89 @@ export class TabStrip {
 
   stop(): void {
     this.letGo();
+    this.dragging?.stop();
+  }
+
+  /** Dragging a tab: along the others, onto another window's tabs, or out into a window of its own. */
+  private startDrag(el: HTMLElement, index: number, down: PointerEvent): void {
+    if (down.button !== 0 || down.pointerType === "touch" || (down.target as Element).closest(".fx-tab-close")) return;
+    this.dragging?.stop();
+    let ghost: HTMLElement | null = null;
+    let over: HTMLElement | null = null;
+    const bounds = () => this.el.getBoundingClientRect();
+    const outside = (event: PointerEvent): boolean => {
+      const { top, bottom, left, right } = bounds();
+      return event.clientY < top - LEAVE_PX || event.clientY > bottom + LEAVE_PX || event.clientX < left - LEAVE_PX || event.clientX > right + LEAVE_PX;
+    };
+    /** Another File Station window's tabs under the pointer. */
+    const otherTabs = (event: PointerEvent): HTMLElement | null => {
+      const bar = document.elementFromPoint(event.clientX, event.clientY)?.closest(".win-titlebar");
+      const tabs = bar?.querySelector<HTMLElement>(".fx-tabs") ?? null;
+      return tabs === this.el ? null : tabs;
+    };
+    const place = (event: PointerEvent): number => {
+      const middles = [...this.list.children].map((tab) => {
+        const { left, width } = tab.getBoundingClientRect();
+        return left + width / 2;
+      });
+      return middles.filter((middle, at) => at !== index && middle < event.clientX).length;
+    };
+    const move = (event: PointerEvent): void => {
+      if (!ghost) {
+        if (Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) < DRAG_PX) return;
+        ghost = h("div", { class: "fx-tab-ghost", ariaHidden: true }, el.querySelector(".fx-tab-label")?.textContent ?? "");
+        document.body.appendChild(ghost);
+        el.classList.add("is-dragged");
+      }
+      const { x, y } = clientToStage(event.clientX, event.clientY);
+      ghost.style.left = `${x + 10}px`;
+      ghost.style.top = `${y + 12}px`;
+      const tabs = otherTabs(event);
+      if (tabs !== over) {
+        over?.classList.remove("is-tab-target");
+        tabs?.classList.add("is-tab-target");
+        over = tabs;
+      }
+      ghost.classList.toggle("is-window", !tabs && outside(event));
+    };
+    const stop = (): void => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("keydown", key, true);
+      ghost?.remove();
+      over?.classList.remove("is-tab-target");
+      el.classList.remove("is-dragged");
+      this.dragging = null;
+    };
+    const up = (event: PointerEvent): void => {
+      const dragged = ghost !== null;
+      const tabs = otherTabs(event);
+      const left = outside(event);
+      const to = place(event);
+      stop();
+      if (!dragged) return;
+      // The click that follows is the end of the drag, not a choice of the tab.
+      const swallow = (click: Event): void => click.stopPropagation();
+      el.addEventListener("click", swallow, { capture: true, once: true });
+      window.setTimeout(() => el.removeEventListener("click", swallow, { capture: true }), 0);
+      if (tabs) {
+        // Prevented: the other window has it now.
+        if (!tabs.dispatchEvent(new CustomEvent(TAB_IN, { detail: this.host.give(index), cancelable: true }))) this.host.gone(index);
+      } else if (left) this.host.leave(index, { clientX: event.clientX, clientY: event.clientY });
+      else if (to !== index) this.host.move(index, to);
+    };
+    const key = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      stop();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", stop);
+    window.addEventListener("keydown", key, true);
+    this.dragging = { stop };
   }
 
   private tab(look: TabLook, index: number, open: boolean, closes: boolean): HTMLElement {
@@ -136,6 +248,7 @@ export class TabStrip {
       const close = h("button", { class: "fx-tab-close", type: "button", title: "Close tab", ariaLabel: `Close ${look.label}`, tabIndex: -1 }, iconSvg("close", 11));
       close.addEventListener("click", () => this.host.close(index));
       el.appendChild(close);
+      el.addEventListener("pointerdown", (event) => this.startDrag(el, index, event));
     }
     // The middle button closes a tab, as in a browser.
     el.addEventListener("mousedown", (event) => {
