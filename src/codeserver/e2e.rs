@@ -568,7 +568,7 @@ async fn a_workspace_stops_only_for_a_reason_that_is_sure() {
         Some("the package was updated")
     );
     // The same while RAST shuts down.
-    rig.state.apps.stop_all().await;
+    rig.state.apps.stop_all(&rig.state.config).await;
     assert_eq!(
         reason_to_stop(&rig.state, &rig.state.code, &workspace(&version, true)).await,
         None

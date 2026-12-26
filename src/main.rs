@@ -514,7 +514,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let serves = matches!(command, Command::Serve { .. });
     let result = runtime.block_on(run(cli.config, cli.log_level, command));
+    if serves {
+        // Without a limit the process waits for work on threads of its own to
+        // end: a download in the background, a request that was left open.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
     match result {
         Ok(code) => code,
         Err(e) => {
@@ -1199,18 +1205,14 @@ async fn serve(
     };
 
     let events = state.events.clone();
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let stop = async move {
         shutdown_signal().await;
         // Graceful shutdown waits for open connections; SSE streams never end
         // on their own, so tell them to finish (clients reconnect + resync).
         tracing::info!("shutdown requested; closing live event streams");
         events.begin_shutdown();
-    })
-    .await?;
+    };
+    rast::server::listen_until(listener, app, stop, rast::server::LAST_REQUESTS).await?;
     if let Some(apps) = apps {
         apps.abort();
     }
@@ -1220,7 +1222,7 @@ async fn serve(
     tracing::info!("shutting down; ending hardware leases");
     state.hardware.shutdown().await;
     tracing::info!("shutting down; stopping apps");
-    state.apps.stop_all().await;
+    state.apps.stop_all(&state.config).await;
     tracing::info!("shutting down; checkpointing database");
     let _ = db::checkpoint(&state.db).await;
     Ok(ExitCode::SUCCESS)
