@@ -32,7 +32,8 @@ this file by `scripts/changelog-section.sh`.
   DNS record at Cloudflare once it has a token. Domains stay open while RAST
   restarts. The database moves to schema 54.
 - **File Station has tabs, in its title bar.** Each has its own Back and
-  Forward, takes files dropped on it, and comes back with the window.
+  Forward, takes files dropped on it, and comes back with the window. The bar
+  beside the tabs, and a window's only tab, move the window.
 - **Undo in File Station**: Ctrl+Z, or the button in the message, takes back
   renaming, moving, copying, deleting and new folders.
 - **Quick access page**: a new window starts with your locations, pinned folders

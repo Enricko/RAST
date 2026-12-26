@@ -1060,6 +1060,47 @@ input[type="radio"]:disabled {
   background: var(--surface-inset);
 }
 
+/* In dark, the same ground as the other windows, with the boxes a shade lighter. */
+:root[data-theme="dark"] .app-controlpanel {
+  --cp-ground: var(--surface);
+  --cp-raised: color-mix(in srgb, var(--surface) 45%, var(--surface-2));
+  --surface-inset: var(--cp-ground);
+}
+
+:root[data-theme="dark"] .app-controlpanel .cp-content {
+  --surface: var(--cp-raised);
+}
+
+.cp-header,
+.cp-nav-search {
+  position: relative;
+}
+
+.cp-header::after,
+.cp-nav-search::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 1px;
+  background: var(--border);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+
+.cp-nav-search::after {
+  right: -10px;
+  bottom: -10px;
+  left: -10px;
+}
+
+.cp-header.is-over::after,
+.cp-nav.is-over .cp-nav-search::after {
+  opacity: 1;
+}
+
 /* ------------------------------------------------------- dialogs & overlays */
 
 .modal-backdrop {

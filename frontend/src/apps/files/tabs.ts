@@ -130,6 +130,8 @@ export class TabStrip {
       }
     });
     const el = h("div", { class: `fx-tab${open ? " is-open" : ""}`, role: "none" }, button);
+    // The only tab is the window's title: it moves the window.
+    if (!closes) el.dataset.windowDrag = "";
     if (closes) {
       const close = h("button", { class: "fx-tab-close", type: "button", title: "Close tab", ariaLabel: `Close ${look.label}`, tabIndex: -1 }, iconSvg("close", 11));
       close.addEventListener("click", () => this.host.close(index));

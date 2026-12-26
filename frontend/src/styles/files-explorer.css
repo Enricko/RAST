@@ -1257,11 +1257,13 @@
   font-size: 0;
 }
 
+/* However many tabs there are, some of the bar is left to move the window by. */
 .fx-tabs {
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
+  padding-right: 44px;
   height: calc(100% - 5px);
 }
 
