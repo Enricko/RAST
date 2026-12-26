@@ -104,6 +104,13 @@ pub struct PathQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub path: Option<String>,
+    /// Set by a page for a file dragged out of it (`realtime::publish_dragged`).
+    pub drag: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SearchQuery {
     pub q: Option<String>,
     pub path: Option<String>,
@@ -1124,10 +1131,13 @@ pub async fn download(
     State(state): State<AppState>,
     user: AuthUser,
     ip: ClientIp,
-    Query(query): Query<PathQuery>,
+    Query(DownloadQuery { path, drag }): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let path = required_path(&query)?;
+    if let Some(id) = drag {
+        realtime::publish_dragged(&state.events, user.id, &id);
+    }
+    let path = required_path(&PathQuery { path })?;
     if let Some(server_path) = server::target(&state.db, &user, &path).await? {
         let name = server_path
             .rsplit('/')
@@ -1226,7 +1236,11 @@ pub async fn archive(
     method: Method,
     RawQuery(raw): RawQuery,
 ) -> AppResult<Response> {
-    let paths: Vec<String> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+    let raw = raw.unwrap_or_default();
+    if let Some((_, id)) = form_urlencoded::parse(raw.as_bytes()).find(|(key, _)| key == "drag") {
+        realtime::publish_dragged(&state.events, user.id, &id);
+    }
+    let paths: Vec<String> = form_urlencoded::parse(raw.as_bytes())
         .filter(|(key, _)| key == "path")
         .map(|(_, value)| value.into_owned())
         .filter(|value| !value.is_empty())

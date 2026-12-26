@@ -33,6 +33,7 @@ import type { FileEntry, FileListing, FileRoot, Job } from "../core/types";
 import { confirmDialog, contextMenu, type ContextMenuEntry } from "../core/ui";
 import { AppLifecycle } from "../components/lifecycle";
 import { activeFileDrag, droppedPaths, FILES_DRAG_TYPE, hasDragType, noteMoved, setActiveFileDrag, startFileDrag } from "../apps/files/drag";
+import { prepareDrag } from "../apps/files/drag-out";
 import {
   dropEffect,
   fileCategory,
@@ -458,6 +459,7 @@ export function createDesktopFiles(options: DesktopFilesOptions): DesktopFiles {
 
   // ------------------------------------------------------------ selection
   function updateSelection(): void {
+    if (selected.size > 0) prepareDrag(selectedEntries(), DESKTOP_FOLDER);
     const tabTarget = focusPath && buttons.has(focusPath) ? focusPath : ([...buttons.keys()][0] ?? null);
     for (const [path, button] of buttons) {
       const isSelected = selected.has(path);

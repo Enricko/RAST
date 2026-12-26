@@ -39,7 +39,9 @@ this file by `scripts/changelog-section.sh`.
   out becomes a window; dragged onto another window's tabs, it goes there.
 - **Files dragged out of RAST.** From File Station or the desktop to a folder of
   the computer, such as the Finder (Chrome and Edge): a file goes as it is,
-  folders and several items as one zip.
+  folders and several items as one zip. Where a browser extension stops these
+  downloads ("Blocked by your organization"), RAST notices and from then on
+  gets selected files ready first, up to 100 MB.
 - **Files dragged into apps.** Every app that takes files of the computer takes
   RAST's files the same way, such as RAST AI's chat or a mail. WordCraft and
   PdfCraft open the documents dropped on them. Holding files over a window's

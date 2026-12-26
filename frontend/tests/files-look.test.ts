@@ -6,7 +6,7 @@ import { EXPLORER_VIEWS, parseView, pickView, sameEntries } from "../src/apps/fi
 import { isTagColor, readTags, wouldTag } from "../src/apps/files/marks";
 import { isPlace, matchTabs, newTab, savedTabs } from "../src/apps/files/tabs";
 import { clearUndo, inTurn, lastUndo, pushUndo, stepOfJob, takeUndo, undoLabel, waysBack } from "../src/apps/files/undo";
-import { downloadOffer } from "../src/apps/files/drag";
+import { dragDownload, stopsDrags } from "../src/apps/files/drag-out";
 import { refusal } from "../src/shell/file-bridge";
 import type { FileEntry, FileRoot } from "../src/core/types";
 
@@ -132,18 +132,26 @@ test("undos wait for each other, also after one that failed", async () => {
 const dragged = (path: string, kind: "file" | "dir" = "file", mime = "text/plain; charset=utf-8", size = 10) => ({ path, name: path.split("/").pop() ?? "", kind, size, mime });
 
 test("a dragged file, folder or selection has a download for the computer", () => {
-  const at = "https://nas.example";
-  assert.equal(downloadOffer([dragged("/Docs/a b.txt")], "/Docs", at), "text/plain:a b.txt:https://nas.example/api/files/download?path=%2FDocs%2Fa%20b.txt");
-  // The browser splits the three parts at colons.
-  assert.equal(downloadOffer([dragged("/10:30.png", "file", "")], "/", at)?.split(":https")[0], "application/octet-stream:10-30.png");
-  assert.equal(downloadOffer([dragged("/Docs", "dir", "")], "/", at), "application/zip:Docs.zip:https://nas.example/api/files/archive?path=%2FDocs");
-  assert.match(downloadOffer([dragged("/Docs/a"), dragged("/Docs/b")], "/Docs", at) ?? "", /^application\/zip:Docs\.zip:.*path=%2FDocs%2Fa&path=%2FDocs%2Fb$/);
-  assert.match(downloadOffer([dragged("/a"), dragged("/b")], "/", at) ?? "", /^application\/zip:Home\.zip:/);
+  assert.deepEqual(dragDownload([dragged("/Docs/a b.txt")], "/Docs"), { type: "text/plain", name: "a b.txt", address: "/api/files/download?path=%2FDocs%2Fa%20b.txt" });
+  // The browser splits what a drag carries at colons.
+  const picture = dragDownload([dragged("/10:30.png", "file", "")], "/");
+  assert.deepEqual([picture?.type, picture?.name], ["application/octet-stream", "10-30.png"]);
+  assert.deepEqual(dragDownload([dragged("/Docs", "dir", "")], "/"), { type: "application/zip", name: "Docs.zip", address: "/api/files/archive?path=%2FDocs" });
+  assert.deepEqual(dragDownload([dragged("/Docs/a"), dragged("/Docs/b")], "/Docs"), { type: "application/zip", name: "Docs.zip", address: "/api/files/archive?path=%2FDocs%2Fa&path=%2FDocs%2Fb" });
+  assert.equal(dragDownload([dragged("/a"), dragged("/b")], "/")?.name, "Home.zip");
   // Server folders have single files only, and a zip has its most.
-  assert.ok(downloadOffer([dragged("/server/etc/hosts")], "/server/etc", at));
-  assert.equal(downloadOffer([dragged("/server/etc", "dir")], "/server", at), null);
-  assert.equal(downloadOffer(Array.from({ length: 101 }, (_, n) => dragged(`/${n}`)), "/", at), null);
-  assert.equal(downloadOffer([], "/", at), null);
+  assert.ok(dragDownload([dragged("/server/etc/hosts")], "/server/etc"));
+  assert.equal(dragDownload([dragged("/server/etc", "dir")], "/server"), null);
+  assert.equal(dragDownload(Array.from({ length: 101 }, (_, n) => dragged(`/${n}`)), "/"), null);
+  assert.equal(dragDownload([], "/"), null);
+});
+
+test("a browser that stopped a drag gets another chance after a month", () => {
+  const now = Date.UTC(2027, 0, 31);
+  assert.equal(stopsDrags(null, now), false);
+  assert.equal(stopsDrags("nonsense", now), false);
+  assert.equal(stopsDrags(String(now - 5 * 86_400_000), now), true);
+  assert.equal(stopsDrags(String(now - 31 * 86_400_000), now), false);
 });
 
 test("apps get files, up to what a browser holds", () => {

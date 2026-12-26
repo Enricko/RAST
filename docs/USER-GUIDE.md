@@ -192,7 +192,10 @@ Finder:
   folder makes a copy.
 - **Drag files out of RAST** to a folder of your computer, such as the Finder
   or the desktop, in Chrome and Edge. A file goes as it is; a folder or several
-  items go as one zip. From Server folders, one file at a time.
+  items go as one zip. From Server folders, one file at a time. If the browser
+  says **Blocked by your organization**, an extension such as an ad blocker
+  stopped it: RAST notices within a few seconds, gets the file ready and tells
+  you when to drag it again. After that, select a file, then drag it.
 - **Drag files into apps**: Notepad, VS Code, WordCraft and PdfCraft open what
   they know, Terminal types the path, and apps that take files of your computer
   (RAST AI's chat, a mail) take RAST's files too, up to 500 MB at a time. To
