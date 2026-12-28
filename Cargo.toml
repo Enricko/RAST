@@ -94,6 +94,51 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# Small, but for what every request, file and sample goes through: a sixth less
+# of the processor's time per request for 1 MB more (measured 2026-12-28; all
+# of it built for speed is 8 MB more for another tenth).
+[profile.release.package]
+# SQLite and what talks to it
+libsqlite3-sys.opt-level = 3
+sqlx-core.opt-level = 3
+sqlx-sqlite.opt-level = 3
+# Compression
+alloc-no-stdlib.opt-level = 3
+alloc-stdlib.opt-level = 3
+brotli.opt-level = 3
+brotli-decompressor.opt-level = 3
+crc32fast.opt-level = 3
+flate2.opt-level = 3
+miniz_oxide.opt-level = 3
+simd-adler32.opt-level = 3
+# Hashes
+argon2.opt-level = 3
+blake2.opt-level = 3
+sha2.opt-level = 3
+# Requests and answers
+aho-corasick.opt-level = 3
+axum.opt-level = 3
+axum-core.opt-level = 3
+bytes.opt-level = 3
+http.opt-level = 3
+http-body.opt-level = 3
+httparse.opt-level = 3
+hyper.opt-level = 3
+hyper-util.opt-level = 3
+itoa.opt-level = 3
+matchit.opt-level = 3
+memchr.opt-level = 3
+percent-encoding.opt-level = 3
+regex-automata.opt-level = 3
+serde.opt-level = 3
+serde_core.opt-level = 3
+serde_json.opt-level = 3
+tokio.opt-level = 3
+tokio-util.opt-level = 3
+tower.opt-level = 3
+# /proc
+sysinfo.opt-level = 3
+
 [profile.dev]
 debug = 1
 

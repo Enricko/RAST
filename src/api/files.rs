@@ -19,12 +19,12 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio_util::io::ReaderStream;
 
 use crate::{
     audit::{self, AuditLog},
     auth::{AdminUser, AuthUser, ClientIp},
     db,
+    encoding::body_of,
     error::{AppError, AppResult},
     jobs::JobSpec,
     realtime,
@@ -1000,8 +1000,7 @@ pub(crate) async fn serve_file(
     if start > 0 {
         file.seek(std::io::SeekFrom::Start(start)).await?;
     }
-    let stream = ReaderStream::new(file.take(length));
-    let mut response = Response::new(Body::from_stream(stream));
+    let mut response = Response::new(body_of(file, length));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     match HeaderValue::from_str(content_type) {
@@ -1090,8 +1089,7 @@ async fn serve_server_file(
         .map_err(server::error)?;
     let length = answer.get("length").and_then(Value::as_u64).unwrap_or(0);
     let total = answer.get("size").and_then(Value::as_u64).unwrap_or(size);
-    let stream = ReaderStream::new(reader.take(length));
-    let mut response = Response::new(Body::from_stream(stream));
+    let mut response = Response::new(body_of(reader, length));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(

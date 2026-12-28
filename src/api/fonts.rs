@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 
 use axum::{
-    body::Body,
     extract::{Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::Response,
@@ -19,10 +18,10 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use tokio_util::io::ReaderStream;
 
 use crate::{
     auth::AuthUser,
+    encoding::body_of,
     error::{AppError, AppResult},
     fonts,
     state::AppState,
@@ -67,9 +66,7 @@ async fn font_file(
     let current = query
         .get("v")
         .is_some_and(|v| *v == fonts::version_of(&opened_meta));
-    let mut response = Response::new(Body::from_stream(ReaderStream::new(
-        tokio::io::AsyncReadExt::take(opened, length),
-    )));
+    let mut response = Response::new(body_of(opened, length));
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));

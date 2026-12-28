@@ -73,18 +73,17 @@ impl EntryDto {
         meta: &std::fs::Metadata,
         writable: bool,
     ) -> Self {
-        let is_dir = meta.is_dir();
+        Self::from_facts(logical, name, Facts::of(meta), writable)
+    }
+
+    fn from_facts(logical: &LogicalPath, name: &str, facts: Facts, writable: bool) -> Self {
         Self {
             name: name.to_string(),
             path: logical.as_string(),
-            kind: if is_dir { "dir" } else { "file" }.to_string(),
-            size: if is_dir {
-                0
-            } else {
-                i64::try_from(meta.len()).unwrap_or(i64::MAX)
-            },
-            modified_at: modified_ms(meta),
-            mime: if is_dir {
+            kind: if facts.is_dir { "dir" } else { "file" }.to_string(),
+            size: facts.size,
+            modified_at: facts.modified_at,
+            mime: if facts.is_dir {
                 String::new()
             } else {
                 mime_for_name(name)
@@ -93,6 +92,30 @@ impl EntryDto {
             writable,
             trashed: false,
             server: None,
+        }
+    }
+}
+
+/// What the disk says of an entry, as far as File Station shows it.
+#[derive(Debug, Clone, Copy)]
+struct Facts {
+    is_dir: bool,
+    /// 0 for a folder.
+    size: i64,
+    modified_at: i64,
+}
+
+impl Facts {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        let is_dir = meta.is_dir();
+        Self {
+            is_dir,
+            size: if is_dir {
+                0
+            } else {
+                i64::try_from(meta.len()).unwrap_or(i64::MAX)
+            },
+            modified_at: modified_ms(meta),
         }
     }
 }
@@ -310,60 +333,142 @@ pub fn breadcrumbs_for(resolved: &ResolvedPath) -> Vec<BreadcrumbDto> {
 /// File Station's order, page by page: folders first whatever the order, then
 /// by the key; ties by name.
 pub(crate) fn sort_entries(items: &mut [EntryDto], sort: &str, order: &str) {
-    let descending = order.eq_ignore_ascii_case("desc");
-    let sort = sort.to_ascii_lowercase();
-    let directed = |cmp: Ordering| if descending { cmp.reverse() } else { cmp };
-    let is_file = |entry: &EntryDto| entry.kind != "dir";
-    items.sort_by(|a, b| {
-        let by_name = natural_cmp(&a.name, &b.name);
-        is_file(a)
-            .cmp(&is_file(b))
-            .then_with(|| match sort.as_str() {
-                "size" if is_file(a) => directed(a.size.cmp(&b.size)),
-                "modified" | "modifiedat" | "mtime" | "date" => {
-                    directed(a.modified_at.cmp(&b.modified_at))
-                }
-                "size" | "kind" => Ordering::Equal,
-                _ => directed(by_name),
-            })
-            .then(by_name)
+    sort_by_place(items, sort, order, |entry| {
+        let facts = Facts {
+            is_dir: entry.kind == "dir",
+            size: entry.size,
+            modified_at: entry.modified_at,
+        };
+        (entry.name.as_str(), facts)
     });
 }
 
-/// Names the way people order them: no difference between capital and small
-/// letters, and numbers by their value ("file 2" before "file 10").
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (low_a, low_b) = (a.to_lowercase(), b.to_lowercase());
-    let (mut rest_a, mut rest_b) = (low_a.as_str(), low_b.as_str());
-    loop {
-        let (digits_a, after_a) = split_digits(rest_a);
-        let (digits_b, after_b) = split_digits(rest_b);
-        if !digits_a.is_empty() && !digits_b.is_empty() {
-            let (value_a, value_b) = (
-                digits_a.trim_start_matches('0'),
-                digits_b.trim_start_matches('0'),
-            );
-            let cmp = value_a
-                .len()
-                .cmp(&value_b.len())
-                .then_with(|| value_a.cmp(value_b));
-            if cmp != Ordering::Equal {
-                return cmp;
-            }
-            (rest_a, rest_b) = (after_a, after_b);
-            continue;
+/// The same for whatever has a name and [`Facts`]. Where an entry goes is
+/// worked out once for each, not again at every comparison: a folder of 5000
+/// files takes 60,000 of them.
+fn sort_by_place<T>(items: &mut [T], sort: &str, order: &str, look: impl Fn(&T) -> (&str, Facts)) {
+    let descending = order.eq_ignore_ascii_case("desc");
+    let sort = sort.to_ascii_lowercase();
+    items.sort_by_cached_key(|item| {
+        let (name, facts) = look(item);
+        let (value, by_name) = match sort.as_str() {
+            "size" if !facts.is_dir => (facts.size, false),
+            "modified" | "modifiedat" | "mtime" | "date" => (facts.modified_at, false),
+            "size" | "kind" => (0, false),
+            _ => (0, true),
+        };
+        Place {
+            is_file: !facts.is_dir,
+            value,
+            name: NameKey::new(name),
+            values_down: descending,
+            names_down: descending && by_name,
         }
-        let (mut chars_a, mut chars_b) = (rest_a.chars(), rest_b.chars());
-        match (chars_a.next(), chars_b.next()) {
-            // The same but for capitals or zeros in front: one fixed order,
-            // or a name could be on two pages, or on none.
-            (None, None) => return a.cmp(b),
-            (left, right) if left == right => {
-                (rest_a, rest_b) = (chars_a.as_str(), chars_b.as_str());
+    });
+}
+
+/// Where an entry goes in its folder.
+#[derive(PartialEq, Eq)]
+struct Place {
+    is_file: bool,
+    value: i64,
+    name: NameKey,
+    values_down: bool,
+    names_down: bool,
+}
+
+impl Ord for Place {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let directed = |cmp: Ordering, down: bool| if down { cmp.reverse() } else { cmp };
+        (self.is_file.cmp(&other.is_file))
+            .then_with(|| directed(self.value.cmp(&other.value), self.values_down))
+            .then_with(|| directed(self.name.cmp(&other.name), self.names_down))
+    }
+}
+
+impl PartialOrd for Place {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A name the way people order them: no difference between capital and small
+/// letters, and numbers by their value ("file 2" before "file 10").
+#[derive(PartialEq, Eq)]
+struct NameKey {
+    low: String,
+    /// The name itself, when it has capitals.
+    exact: Option<String>,
+}
+
+impl NameKey {
+    fn new(name: &str) -> Self {
+        let low = name.to_lowercase();
+        let exact = (low != name).then(|| name.to_string());
+        Self { low, exact }
+    }
+
+    fn exact(&self) -> &str {
+        self.exact.as_deref().unwrap_or(&self.low)
+    }
+}
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let from = same_start(&self.low, &other.low);
+        let (mut rest_a, mut rest_b) = (&self.low[from..], &other.low[from..]);
+        loop {
+            let (digits_a, after_a) = split_digits(rest_a);
+            let (digits_b, after_b) = split_digits(rest_b);
+            if !digits_a.is_empty() && !digits_b.is_empty() {
+                let (value_a, value_b) = (
+                    digits_a.trim_start_matches('0'),
+                    digits_b.trim_start_matches('0'),
+                );
+                let cmp = value_a
+                    .len()
+                    .cmp(&value_b.len())
+                    .then_with(|| value_a.cmp(value_b));
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+                (rest_a, rest_b) = (after_a, after_b);
+                continue;
             }
-            (left, right) => return left.cmp(&right),
+            let (mut chars_a, mut chars_b) = (rest_a.chars(), rest_b.chars());
+            match (chars_a.next(), chars_b.next()) {
+                // The same but for capitals or zeros in front: one fixed
+                // order, or a name could be on two pages, or on none.
+                (None, None) => return self.exact().cmp(other.exact()),
+                (left, right) if left == right => {
+                    (rest_a, rest_b) = (chars_a.as_str(), chars_b.as_str());
+                }
+                (left, right) => return left.cmp(&right),
+            }
         }
     }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// How far two names are the same, up to the start of a number that both are
+/// in the middle of ("photo-10" and "photo-12": up to the 1) and never inside
+/// a letter.
+fn same_start(a: &str, b: &str) -> usize {
+    let same = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let number = a.as_bytes()[..same]
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    (0..=same - number)
+        .rev()
+        .find(|at| a.is_char_boundary(*at) && b.is_char_boundary(*at))
+        .unwrap_or(0)
 }
 
 fn split_digits(text: &str) -> (&str, &str) {
@@ -390,6 +495,34 @@ pub(crate) fn paginate<T>(mut items: Vec<T>, page: i64, per_page: i64) -> (Vec<T
 // Listing / stat
 // ---------------------------------------------------------------------------
 
+/// What File Station shows of a folder, read in one go: a trip to the thread
+/// that reads and back for each file took far longer than the reading.
+fn read_folder(folder: &Path) -> std::io::Result<Vec<(String, Facts)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        // Names that are not UTF-8 are not addressable over the API.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if safe_path::validate_new_name(&name).is_err() {
+            continue;
+        }
+        // One that is gone meanwhile was renamed or removed by somebody.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !(file_type.is_file() || file_type.is_dir()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        found.push((name, Facts::of(&meta)));
+    }
+    Ok(found)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn list(
     pool: &SqlitePool,
@@ -407,44 +540,31 @@ pub async fn list(
         return Err(AppError::bad_request("path is not a directory"));
     }
     storage.look(vec![resolved.physical.clone()]).await;
-    let mut entries: Vec<EntryDto> = Vec::new();
-    let mut reader = tokio::fs::read_dir(&resolved.physical).await?;
-    while let Some(entry) = reader.next_entry().await? {
-        let name_os = entry.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue; // non-UTF-8 names are not addressable over the API
-        };
-        if name.starts_with(TEMP_PREFIX) || safe_path::validate_component(name).is_err() {
-            continue;
+    let folder = resolved.physical.clone();
+    let needle = q
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(str::to_lowercase);
+    let (sort, order) = (sort.to_string(), order.to_string());
+    let (found, page, per_page, total) = tokio::task::spawn_blocking(move || {
+        let mut found = read_folder(&folder)?;
+        if let Some(needle) = needle {
+            found.retain(|(name, _)| name.to_lowercase().contains(&needle));
         }
-        let file_type = match entry.file_type().await {
-            Ok(file_type) => file_type,
-            Err(_) => continue,
-        };
-        if file_type.is_symlink() || !(file_type.is_file() || file_type.is_dir()) {
-            continue;
-        }
-        let meta = match entry.metadata().await {
-            Ok(meta) => meta,
-            Err(_) => continue, // raced with another operation
-        };
-        let logical = match resolved.logical.child(name) {
-            Ok(logical) => logical,
-            Err(_) => continue,
-        };
-        entries.push(EntryDto::new(
-            &logical,
-            name,
-            &meta,
-            resolved.perm.allows_write(),
-        ));
-    }
-    if let Some(query) = q.map(str::trim).filter(|query| !query.is_empty()) {
-        let needle = query.to_lowercase();
-        entries.retain(|entry| entry.name.to_lowercase().contains(&needle));
-    }
-    sort_entries(&mut entries, sort, order);
-    let (items, page, per_page, total) = paginate(entries, page, per_page);
+        sort_by_place(&mut found, &sort, &order, |(name, facts)| (name, *facts));
+        Ok::<_, std::io::Error>(paginate(found, page, per_page))
+    })
+    .await
+    .map_err(AppError::from)??;
+    // Only what goes out is described.
+    let writable = resolved.perm.allows_write();
+    let items = found
+        .iter()
+        .map(|(name, facts)| {
+            let logical = resolved.logical.child(name)?;
+            Ok(EntryDto::from_facts(&logical, name, *facts, writable))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
     let quota = quota::info(pool, user.id).await?;
     Ok(ListingDto {
         path: resolved.logical.as_string(),
@@ -1107,7 +1227,7 @@ mod tests {
             "2024-01-10",
             "2024-01-9",
         ];
-        names.sort_by(|a, b| natural_cmp(a, b));
+        names.sort_by_cached_key(|name| NameKey::new(name));
         assert_eq!(
             names,
             vec![
@@ -1123,8 +1243,98 @@ mod tests {
                 "file.txt",
             ]
         );
-        assert_eq!(natural_cmp("a", "a"), Ordering::Equal);
-        assert_ne!(natural_cmp("a", "A"), Ordering::Equal);
+        let cmp = |a: &str, b: &str| NameKey::new(a).cmp(&NameKey::new(b));
+        assert_eq!(cmp("a", "a"), Ordering::Equal);
+        assert_ne!(cmp("a", "A"), Ordering::Equal);
+    }
+
+    /// The order as RAST first had it: both names from their start, at every
+    /// comparison. The keys must say the same.
+    fn one_by_one(a: &str, b: &str) -> Ordering {
+        let (low_a, low_b) = (a.to_lowercase(), b.to_lowercase());
+        let (mut rest_a, mut rest_b) = (low_a.as_str(), low_b.as_str());
+        loop {
+            let (digits_a, after_a) = split_digits(rest_a);
+            let (digits_b, after_b) = split_digits(rest_b);
+            if !digits_a.is_empty() && !digits_b.is_empty() {
+                let (value_a, value_b) = (
+                    digits_a.trim_start_matches('0'),
+                    digits_b.trim_start_matches('0'),
+                );
+                let cmp = value_a
+                    .len()
+                    .cmp(&value_b.len())
+                    .then_with(|| value_a.cmp(value_b));
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+                (rest_a, rest_b) = (after_a, after_b);
+                continue;
+            }
+            let (mut chars_a, mut chars_b) = (rest_a.chars(), rest_b.chars());
+            match (chars_a.next(), chars_b.next()) {
+                // The same but for capitals or zeros in front: one fixed order,
+                // or a name could be on two pages, or on none.
+                (None, None) => return a.cmp(b),
+                (left, right) if left == right => {
+                    (rest_a, rest_b) = (chars_a.as_str(), chars_b.as_str());
+                }
+                (left, right) => return left.cmp(&right),
+            }
+        }
+    }
+
+    #[test]
+    fn keys_order_names_as_comparing_them_one_by_one_did() {
+        use rand::Rng;
+        let letters = [
+            "a", "A", "b", "0", "0", "1", "9", "10", "é", "É", "İ", "ß", "-", " ",
+        ];
+        let mut random = rand::rng();
+        let mut name = || -> String {
+            let length = random.random_range(0..7);
+            (0..length)
+                .map(|_| letters[random.random_range(0..letters.len())])
+                .collect()
+        };
+        for _ in 0..30_000 {
+            let (a, b) = (name(), name());
+            let keys = NameKey::new(&a).cmp(&NameKey::new(&b));
+            assert_eq!(keys, one_by_one(&a, &b), "{a:?} and {b:?}");
+        }
+    }
+
+    #[test]
+    fn folders_come_first_and_ties_go_by_name() {
+        let entry = |name: &'static str, is_dir, size, modified_at| {
+            let facts = Facts {
+                is_dir,
+                size,
+                modified_at,
+            };
+            (name, facts)
+        };
+        let folder = [
+            entry("b.txt", false, 5, 30),
+            entry("a10.txt", false, 5, 10),
+            entry("a9.txt", false, 7, 20),
+            entry("old", true, 0, 5),
+            entry("New", true, 0, 40),
+        ];
+        for (sort, order, expected) in [
+            ("name", "asc", "New old a9.txt a10.txt b.txt"),
+            ("name", "desc", "old New b.txt a10.txt a9.txt"),
+            ("size", "asc", "New old a10.txt b.txt a9.txt"),
+            ("size", "desc", "New old a9.txt a10.txt b.txt"),
+            ("modified", "asc", "old New a10.txt a9.txt b.txt"),
+            ("modified", "desc", "New old b.txt a9.txt a10.txt"),
+            ("kind", "desc", "New old a9.txt a10.txt b.txt"),
+        ] {
+            let mut items = folder;
+            sort_by_place(&mut items, sort, order, |(name, facts)| (name, *facts));
+            let names: Vec<&str> = items.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names.join(" "), expected, "{sort} {order}");
+        }
     }
 
     #[tokio::test]

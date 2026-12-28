@@ -606,9 +606,7 @@ async fn file_response(
         None => (None, tokio::fs::File::open(file).await?, meta.len()),
     };
     // A file that grows meanwhile ends where its length says.
-    let body = tokio::io::AsyncReadExt::take(opened, length);
-    let body = tokio_util::io::ReaderStream::with_capacity(body, 256 * 1024);
-    let mut response = Response::new(Body::from_stream(body));
+    let mut response = Response::new(encoding::body_of(opened, length));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     match form {

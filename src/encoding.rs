@@ -1,5 +1,5 @@
-//! Compressed answers: which encodings a browser takes (`Accept-Encoding`),
-//! and JSON answers compressed on their way out.
+//! How answers go out: in which encoding a browser takes them
+//! (`Accept-Encoding`), JSON compressed on its way, and files in large pieces.
 //!
 //! The desktop's own files are compressed by its build ([`crate::server`]) and
 //! the files of app packages once per version ([`crate::apphost::copies`]).
@@ -16,6 +16,8 @@ use axum::{
     response::Response,
 };
 use flate2::{write::GzEncoder, Compression};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::io::ReaderStream;
 
 /// A compressed form of a file or an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,6 +92,17 @@ pub fn accepted(headers: &HeaderMap) -> Vec<Encoding> {
         list.push(Encoding::Gzip);
     }
     list
+}
+
+/// The most that is read from a file at once.
+const PIECE: u64 = 256 * 1024;
+
+/// A body of the next `length` bytes of `reader`. Every piece is a trip to
+/// the thread that reads files and back, which costs more than reading: in
+/// pieces of 4 KB a large file took ten times the processor's time.
+pub fn body_of(reader: impl AsyncRead + Send + 'static, length: u64) -> Body {
+    let piece = length.clamp(1, PIECE) as usize;
+    Body::from_stream(ReaderStream::with_capacity(reader.take(length), piece))
 }
 
 /// Answers below this gain nothing.
