@@ -8,7 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::{
@@ -56,8 +56,9 @@ struct Outside {
     asked: Mutex<Vec<Asked>>,
     /// Who signed in to the MySQL stand-in, and to which database.
     signed_in: Mutex<Vec<(String, String)>>,
-    /// The next root command fails, saying this.
-    refuse: Mutex<Option<String>>,
+    /// The next root command for this account fails, saying this. By account:
+    /// the tests of this program run at the same time.
+    refuse: Mutex<HashMap<String, String>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -110,7 +111,7 @@ impl Outside {
             true => "orders\ninformation_schema\nmy shop\nmysql\nperformance_schema\nsys\n",
             false => "",
         };
-        let refused = locked(&self.refuse).take();
+        let refused = locked(&self.refuse).remove(&asked.user);
         let (code, stderr) = match &refused {
             Some(said) => (1, said.as_str()),
             None => (0, ""),
@@ -692,7 +693,10 @@ async fn a_web_app_uses_a_database_on_the_servers_mysql() {
 
     // What MySQL says about a refusal reaches the caller, the password in
     // the statement does not.
-    *locked(&outside.refuse) = Some(format!("ERROR 1819 (HY000): not '{again}'\n"));
+    locked(&outside.refuse).insert(
+        "shopkeeper".into(),
+        format!("ERROR 1819 (HY000): not '{again}'\n"),
+    );
     let third = make_release().await;
     let (status, body) = run_release(
         third,
@@ -858,7 +862,7 @@ async fn phpmyadmin_opens_the_servers_mysql_for_administrators() {
     };
     // MySQL is off at that moment: the password is forgotten all the same,
     // and the account is locked later.
-    *locked(&outside.refuse) = Some("Can't connect to MySQL server".into());
+    locked(&outside.refuse).insert("dbadmin".into(), "Can't connect to MySQL server".into());
     server.state.doors.close(&server.state, boss_id).await;
     let (_, _, body) = page(&boss).await;
     assert_eq!(body["wayIn"], json!([]), "{body}");
