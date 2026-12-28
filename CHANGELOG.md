@@ -65,6 +65,19 @@ this file by `scripts/changelog-section.sh`.
 
 ### Changed
 
+- **RAST is lighter for the browser.** The first visit loads the desktop alone,
+  413 KB of script instead of 1.4 MB; the apps follow in the background. RAST
+  sends its files compressed: a first visit is 315 KB with its wallpaper,
+  1.9 MB before in a local network.
+- **Windows of App Center apps open sooner** where the connection is the limit.
+  RAST keeps a compressed copy of their files, made once per version in the
+  background: WordCraft's program is 34 MB on its way instead of 133 MB.
+- **RAST is lighter for the server.** With nobody looking, RAST rests: it hears
+  from Docker and from the kernel when something changes, in place of about 110
+  small programs a minute that asked. The Resource Monitor reads processes and
+  temperatures while a page is open.
+- **Large folders and downloads** take about a tenth of the processor's time. A
+  folder of 5000 files opens and refreshes at once.
 - **Control Panel has a calmer look**: one surface for the sidebar, title and
   page, the path at the top (Security › Sign-in & Blocking › Auto Block), and a
   row per setting with its switch or box on the right. The search in the

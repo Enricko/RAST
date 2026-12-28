@@ -1,7 +1,7 @@
 // Notepad as the desktop knows it; the window's code loads when it opens.
 
-import type { AppDefinition } from "../../core/app";
-import { loadPart } from "../../core/parts";
+import type { AppContext, AppDefinition } from "../../core/app";
+import { fromPart } from "../../core/parts";
 import { NOTEPAD_OPENS } from "./kinds";
 
 export const NOTEPAD_ID = "notepad";
@@ -20,8 +20,5 @@ export const notepadApp: AppDefinition = {
   // It reads and writes with File Station's API: open to whoever may open
   // File Station.
   accessOf: "files",
-  async mount(ctx) {
-    const { mountNotepad } = await loadPart(() => import("./index"));
-    return mountNotepad(ctx);
-  },
+  mount: fromPart(() => import("./index"), (part, ctx: AppContext) => part.mountNotepad(ctx)),
 };

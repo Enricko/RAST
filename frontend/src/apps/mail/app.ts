@@ -1,7 +1,7 @@
 // Mail as the desktop knows it; the window's code loads when it opens.
 
-import type { AppDefinition } from "../../core/app";
-import { loadPart } from "../../core/parts";
+import type { AppContext, AppDefinition } from "../../core/app";
+import { fromPart } from "../../core/parts";
 import { MAIL_WIDGETS } from "./widgets";
 
 export const mailApp: AppDefinition = {
@@ -13,8 +13,5 @@ export const mailApp: AppDefinition = {
   defaultSize: { w: 1120, h: 720 },
   minSize: { w: 560, h: 420 },
   widgets: MAIL_WIDGETS,
-  async mount(ctx) {
-    const { openMail } = await loadPart(() => import("./index"));
-    return openMail(ctx);
-  },
+  mount: fromPart(() => import("./index"), (part, ctx: AppContext) => part.openMail(ctx)),
 };

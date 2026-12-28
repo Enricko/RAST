@@ -1,7 +1,7 @@
 // Resource Monitor as the desktop knows it; the window's code loads when it opens.
 
-import type { AppDefinition } from "../../core/app";
-import { loadPart } from "../../core/parts";
+import type { AppContext, AppDefinition } from "../../core/app";
+import { fromPart } from "../../core/parts";
 import { MONITOR_WIDGETS } from "./widgets";
 
 export const monitorApp: AppDefinition = {
@@ -13,8 +13,5 @@ export const monitorApp: AppDefinition = {
   defaultSize: { w: 1080, h: 720 },
   minSize: { w: 380, h: 320 },
   widgets: MONITOR_WIDGETS,
-  async mount(ctx) {
-    const { mountMonitor } = await loadPart(() => import("./index"));
-    return mountMonitor(ctx);
-  },
+  mount: fromPart(() => import("./index"), (part, ctx: AppContext) => part.mountMonitor(ctx)),
 };

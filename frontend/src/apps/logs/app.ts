@@ -1,7 +1,7 @@
 // Activity Logs as the desktop knows it; the window's code loads when it opens.
 
-import type { AppDefinition } from "../../core/app";
-import { loadPart } from "../../core/parts";
+import type { AppContext, AppDefinition } from "../../core/app";
+import { fromPart } from "../../core/parts";
 
 export const logsApp: AppDefinition = {
   id: "logs",
@@ -11,8 +11,5 @@ export const logsApp: AppDefinition = {
   singleton: true,
   defaultSize: { w: 1080, h: 680 },
   minSize: { w: 420, h: 360 },
-  async mount(ctx) {
-    const { openLogs } = await loadPart(() => import("./index"));
-    return openLogs(ctx);
-  },
+  mount: fromPart(() => import("./index"), (part, ctx: AppContext) => part.openLogs(ctx)),
 };

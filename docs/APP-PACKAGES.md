@@ -165,7 +165,9 @@ an `app` section; the `runtime` section is optional:
   throw `NotSupportedError`). One app keeps at most 256 MB for an account.
 - `window.entry`: an ES module whose default export is `{ mount(ctx, sdk) }`;
   RAST serves the entry's folder at
-  `/api/appfiles/<appId>/<version>/<revision>/…` (immutable per version).
+  `/api/appfiles/<appId>/<version>/<revision>/…` (immutable per version). RAST
+  sends scripts, sheets, WebAssembly and fonts compressed from a copy it makes
+  in the background after the install, so a package brings the plain files.
 - `server.apiPrefix`: `/api/<segment>`, a segment RAST does not use itself
   (`HOST_API_SEGMENTS` in `src/packages/manifest.rs`).
 - `server.eventPrefix`: the only live event kinds and audit actions the app
