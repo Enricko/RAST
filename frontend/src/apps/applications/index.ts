@@ -4,8 +4,8 @@
 // apps keep their deploy dialog, detail window (logs, history) and delete flow.
 // OWNER: teammate `frontend-apps`.
 
-import type { AppDefinition, AppContext } from "../../core/app";
-import { APPLICATIONS_WIDGETS } from "./widgets";
+import "../../styles/docker.css";
+import type { AppContext } from "../../core/app";
 import { displayFactor } from "../../core/display";
 import { h, clear, field } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
@@ -2157,18 +2157,7 @@ function validateCompose(compose: string): string | null {
 
 // ---------------------------------------------------------------------------
 
-export const applicationsApp: AppDefinition = {
-  id: "applications",
-  name: "Docker",
-  icon: "docker",
-  description: "Deploy and manage Docker containers",
-  adminOnly: true,
-  singleton: true,
-  defaultSize: { w: 1040, h: 680 },
-  minSize: { w: 380, h: 320 },
-  widgets: APPLICATIONS_WIDGETS,
-  async mount(ctx: AppContext) {
-    const app = new ApplicationsApp(ctx);
-    await app.start();
-  },
-};
+export async function mountApplications(ctx: AppContext): Promise<void> {
+  const app = new ApplicationsApp(ctx);
+  await app.start();
+}

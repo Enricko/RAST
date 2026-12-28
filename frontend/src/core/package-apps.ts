@@ -5,13 +5,16 @@
 
 import type { ApiClient } from "./api";
 import type { AppDefinition, AppInstance } from "./app";
-import { attachCodeWindow, CODE_APP, CODE_PACKAGE } from "./code-window";
 import { setPackageAppIcon } from "./icons";
 import { isAddressKind } from "./links";
+import { loadPart } from "./parts";
 import { sdk } from "./sdk";
 import { isWebAppTabName, MAX_WEB_APP_TABS, type WebAppTabContext, type WebAppTabDefinition, type WebAppTabInstance } from "./web-app-tabs";
-import { mountWebPage } from "./web-window";
 import type { AppWidgetDefinition, WidgetContext, WidgetInstance } from "./widgets";
+
+/** VS Code: its window also follows what the editor asks of RAST (code-window.ts). */
+export const CODE_PACKAGE = "code-server";
+export const CODE_APP = "vscode";
 
 export interface PackageWindow {
   appId: string;
@@ -185,7 +188,10 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
     ...(webAppTabs.length ? { webAppTabs } : {}),
     packageVersion: window.version,
     async mount(ctx) {
-      if (window.web) return mountWebPage(ctx, window, window.web);
+      if (window.web) {
+        const { mountWebPage } = await loadPart(() => import("./web-window"));
+        return mountWebPage(ctx, window, window.web);
+      }
       // The module reads the SDK as it loads: publish it first.
       const lent = sdk();
       await Promise.all(window.styles.map((url) => loadStyle(window.appId, url)));
@@ -193,7 +199,10 @@ export function packageAppDefinition(window: PackageWindow): AppDefinition {
       const app = module.default;
       if (!app || typeof app.mount !== "function") throw new Error(`${window.name} has no window to show`);
       const mounted = await app.mount(ctx, lent);
-      if (window.appId === CODE_APP && window.packageId === CODE_PACKAGE) attachCodeWindow(ctx);
+      if (window.appId === CODE_APP && window.packageId === CODE_PACKAGE) {
+        const { attachCodeWindow } = await loadPart(() => import("./code-window"));
+        attachCodeWindow(ctx);
+      }
       return mounted;
     },
   };

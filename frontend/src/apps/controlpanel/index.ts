@@ -8,7 +8,7 @@
 // what needs attention, then every page as a tile by group. Every value comes from the live API and
 // every page updates by itself.
 
-import type { AppContext, AppDefinition } from "../../core/app";
+import type { AppContext } from "../../core/app";
 import { h } from "../../core/dom";
 import { iconSvg } from "../../core/icons";
 import { errorMessage } from "../../core/ui";
@@ -58,20 +58,7 @@ const TABS: TabDefinition[] = PAGES.flatMap((page) => {
   return render ? [{ ...page, render }] : [];
 });
 
-export const controlPanelApp: AppDefinition = {
-  id: "controlpanel",
-  name: "Control Panel",
-  icon: "control",
-  description: "Profile, users, shared folders, storage and system settings",
-  singleton: true,
-  defaultSize: { w: 1060, h: 700 },
-  minSize: { w: 420, h: 380 },
-  mount(ctx) {
-    return mountControlPanel(ctx);
-  },
-};
-
-async function mountControlPanel(ctx: AppContext): Promise<void> {
+export async function mountControlPanel(ctx: AppContext): Promise<void> {
   const params = placeOf(ctx.params);
   const isAdmin = ctx.store.isAdmin();
   const groups = groupsFor(isAdmin);

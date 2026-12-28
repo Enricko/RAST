@@ -2,6 +2,8 @@
 //
 // Styles are imported in cascade order: the base design system first, then the
 // shell, then application-specific styles (apps.css is owned by the app team).
+// A style sheet of one app alone is imported by that app and loads with it,
+// after these.
 
 import "./styles/base.css";
 import "./styles/shell.css";
@@ -18,15 +20,10 @@ import "./styles/switcher.css";
 import "./styles/start-menu.css";
 import "./styles/taskbar-edges.css";
 import "./styles/files-explorer.css";
-import "./styles/app-center.css";
-import "./styles/terminal.css";
-import "./styles/notepad.css";
-import "./styles/docker.css";
-import "./styles/launcher.css";
 import { startDisplay } from "./core/display";
 import { boot } from "./shell";
 import { shareTokenFromPath } from "./apps/files/share-links";
-import { mountSharePage } from "./apps/files/share-page";
+import { loadPart } from "./core/parts";
 
 // Size the desktop (resolution / scale) before anything renders.
 startDisplay();
@@ -67,8 +64,10 @@ const app = document.getElementById("app");
 const shareToken = shareTokenFromPath(window.location.pathname);
 if (app && shareToken) {
   // A share link: its own small page, without signing in or the desktop.
-  mountSharePage(app, shareToken);
-  dismissSplash();
+  void loadPart(() => import("./apps/files/share-page"))
+    .then(({ mountSharePage }) => mountSharePage(app, shareToken))
+    .catch(fatalFallback)
+    .finally(dismissSplash);
 } else if (app) {
   bootstrap();
 } else {

@@ -17,8 +17,6 @@ import {
   loadText,
   MAX_COUNTED,
   MAX_PLACE_BYTES,
-  maybeText,
-  NOTEPAD_OPENS,
   nextUntitled,
   parentOf,
   placeWithin,
@@ -27,6 +25,7 @@ import {
   searchFor,
   untitledName,
 } from "../src/apps/notepad/text";
+import { maybeText, NOTEPAD_OPENS } from "../src/apps/notepad/kinds";
 import { mainOpener, openersFor } from "../src/apps/files/types";
 import type { AppDefinition } from "../src/core/app";
 import type { FileEntry } from "../src/core/types";

@@ -31,7 +31,8 @@ import { ToastCenter } from "../core/toast";
 import { NotificationService } from "../core/notifications";
 import { confirmDialog, contextMenu, dialogOpen, errorMessage, type ContextMenuEntry } from "../core/ui";
 import { getRealtime } from "../core/realtime";
-import { runningEntryScript, servesNewVersion } from "./new-version";
+import { runningEntryScript, servesNewVersion } from "../core/new-version";
+import { keepParts, loadPart } from "../core/parts";
 import { WindowManager, type SnapPlace, type WindowInfo, type WindowPlacement } from "../core/wm";
 import { sameRect } from "../core/snap";
 import { setFavicon } from "./brand";
@@ -49,9 +50,9 @@ import {
 } from "./panels";
 import type { DesktopController, DesktopOptions, SessionSnapshot, ShellDeps } from "./shared";
 import { openDisplaySettings } from "./display-settings";
-import { openPersonalizeDialog } from "./personalize";
 import { dropIndex, fitTaskbar, moveTo, taskbarSlots, type TaskbarDensity } from "./taskbar-order";
 import { createDesktopIcons } from "./desktop-icons";
+import type { PersonalizeOptions } from "./personalize";
 import { createDesktopFiles, type DesktopFiles } from "./desktop-files";
 import { bridgeFileDrops } from "./file-bridge";
 import { watchDragsOut } from "../apps/files/drag-out";
@@ -1072,7 +1073,13 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         });
       return;
     }
-    openPersonalizeDialog({
+    void loadPart(() => import("./personalize")).then(({ openPersonalizeDialog }) => {
+      if (!disposed) openPersonalizeDialog(personalizeOptions());
+    }, (error) => toast.error(errorMessage(error)));
+  }
+
+  function personalizeOptions(): PersonalizeOptions {
+    return {
       api: deps.api,
       events: deps.events,
       userId: me.user.id,
@@ -1089,7 +1096,7 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
         store.setThemePreference(saved.theme);
         applyAppearance(saved);
       },
-    });
+    };
   }
 
   async function requestSignOut(): Promise<void> {
@@ -2025,6 +2032,8 @@ export function startDesktop(deps: ShellDeps, me: MeResponse, options: DesktopOp
   // RAST restarted while this page ran (it restarts when it is updated):
   // when it now serves a newer desktop, offer it.
   const runningBundle = runningEntryScript();
+  // (An app's window on the server is alone there, and gone soon.)
+  if (!options.solo) disposers.push(keepParts());
   let offeredReload = false;
   disposers.push(
     realtime.onResync(() => {

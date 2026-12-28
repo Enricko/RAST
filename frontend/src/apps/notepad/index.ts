@@ -5,8 +5,9 @@
 // Unsaved words wait in this browser (drafts.ts) and come back when
 // Notepad opens again; the window keeps only which tabs are open.
 
+import "../../styles/notepad.css";
 import { ApiError } from "../../core/api";
-import type { AppContext, AppDefinition, AppInstance } from "../../core/app";
+import type { AppContext, AppInstance } from "../../core/app";
 import { canAskAi, askAi } from "../../core/ask-ai";
 import { h } from "../../core/dom";
 import { formatBytes, relativeTime } from "../../core/format";
@@ -34,7 +35,6 @@ import {
   loadText,
   MAX_READ_BYTES,
   nextUntitled,
-  NOTEPAD_OPENS,
   parentOf,
   placeWithin,
   readPlace,
@@ -45,25 +45,6 @@ import {
   type Place,
   type SavedTab,
 } from "./text";
-
-export const NOTEPAD_ID = "notepad";
-
-export const notepadApp: AppDefinition = {
-  id: NOTEPAD_ID,
-  name: "Notepad",
-  icon: "edit",
-  description: "Read and change text files: notes, settings, logs and code",
-  singleton: true,
-  defaultSize: { w: 880, h: 600 },
-  minSize: { w: 340, h: 260 },
-  // Files that read as text; File Station also offers Notepad for files it
-  // knows nothing about (hosts, Dockerfile, LICENSE), see `maybeText`.
-  opens: NOTEPAD_OPENS,
-  // It reads and writes with File Station's API: open to whoever may open
-  // File Station.
-  accessOf: "files",
-  mount: (ctx) => mountNotepad(ctx),
-};
 
 // ------------------------------------------------------------------ prefs
 

@@ -2,8 +2,7 @@
 // schedule editor, integrity verification and an offline restore guide.
 // OWNER: teammate `frontend-apps`.
 
-import type { AppDefinition, AppContext } from "../../core/app";
-import { BACKUP_WIDGETS } from "./widgets";
+import type { AppContext } from "../../core/app";
 import { clear, h } from "../../core/dom";
 import { debounceTask, getRealtime, type RealtimeStore } from "../../core/realtime";
 import { createLiveIndicator, NoticeBar, type LiveIndicator } from "../../components/live";
@@ -1853,18 +1852,7 @@ function fallbackSteps(backup: Backup): HTMLElement {
 
 // ---------------------------------------------------------------------------
 
-export const backupApp: AppDefinition = {
-  id: "backup",
-  name: "Backup Center",
-  icon: "backup",
-  description: "Back up and restore RAST configuration and data",
-  adminOnly: true,
-  singleton: true,
-  defaultSize: { w: 1020, h: 680 },
-  minSize: { w: 380, h: 320 },
-  widgets: BACKUP_WIDGETS,
-  async mount(ctx: AppContext) {
-    const app = new BackupCenterApp(ctx);
-    await app.start();
-  },
-};
+export async function mountBackup(ctx: AppContext): Promise<void> {
+  const app = new BackupCenterApp(ctx);
+  await app.start();
+}

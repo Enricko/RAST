@@ -2,7 +2,8 @@
    Applications (apps/launcher), laid out like App Center: its toolbar,
    sidebar, page heads and shelves come from app-center.css (.ac-*); this
    file adds the app cards, the large-icon layout, the layout switch and the
-   sidebar's counts. Loaded after app-center.css.
+   sidebar's counts. Each app's sheet loads when the app opens, so either of
+   the two may come last: a rule here that changes an .ac-* one names both.
    ========================================================================== */
 
 /* ---------------------------------------------------------------- toolbar */
@@ -72,7 +73,7 @@
 
 /* ---------------------------------------------------------------- grids */
 
-.la-content {
+.ac-content.la-content {
   gap: 26px;
 }
 

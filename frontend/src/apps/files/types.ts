@@ -3,7 +3,7 @@
 import { ApiError } from "../../core/api";
 import type { AppDefinition } from "../../core/app";
 import type { FileEntry, FileListing } from "../../core/types";
-import { maybeText } from "../notepad/text";
+import { maybeText } from "../notepad/kinds";
 
 /** Friendly copy shown when a folder/share/file becomes inaccessible mid-session. */
 export const ACCESS_CHANGED_MESSAGE =
