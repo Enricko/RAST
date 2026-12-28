@@ -26,6 +26,7 @@
 //! updating, switching or removing the package restarts or stops the app (on
 //! `package.changed`).
 
+mod copies;
 mod exit;
 pub mod host_api;
 pub mod host_engine;
@@ -308,6 +309,8 @@ pub struct AppHost {
     ws: Arc<ws::Shared>,
     /// Whether the list of apps says what is installed (see [`AppHost::known`]).
     known: Arc<AtomicBool>,
+    /// The apps' window files, compressed.
+    copies: Arc<copies::Copies>,
 }
 
 impl AppHost {
@@ -455,6 +458,8 @@ impl AppHost {
             tracing::info!(app = %app.app_id, version = %app.version, "starting app");
             tokio::spawn(supervise(state.clone(), app));
         }
+        let (copies, cfg, apps) = (self.copies.clone(), state.config.clone(), self.list());
+        tokio::task::spawn_blocking(move || copies.prepare(&cfg, &apps));
     }
 
     /// Start installed apps now and follow package changes.

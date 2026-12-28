@@ -25,6 +25,7 @@ use super::{site, App};
 use crate::{
     access,
     auth::{AuthUser, ClientIp},
+    encoding::{self, Encoding},
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -268,6 +269,8 @@ const WEB_BRIDGE: &str = include_str!("web_bridge.js");
 /// page's localStorage and IndexedDB, which the window keeps for the
 /// account (`/api/webstorage`). It goes before the bridge.
 const WEB_STORAGE: &str = include_str!("web_storage.js");
+/// The size of a file that goes out compressed (`web-window.ts` reads it).
+const WHOLE_SIZE: HeaderName = HeaderName::from_static("x-rast-size");
 /// Largest page RAST adds its script to (a larger one is served as it is).
 const MAX_BRIDGED_PAGE: u64 = 2 * 1024 * 1024;
 
@@ -463,6 +466,7 @@ pub async fn windows(State(state): State<AppState>, user: AuthUser) -> AppResult
 pub async fn web_files(
     State(state): State<AppState>,
     Path((key, path)): Path<(String, String)>,
+    request_headers: HeaderMap,
 ) -> AppResult<Response> {
     let not_found = || AppError::NotFound("app file not found");
     let app = state
@@ -495,10 +499,7 @@ pub async fn web_files(
     if !file.starts_with(&root) {
         return Err(not_found());
     }
-    let opened = tokio::fs::File::open(&file)
-        .await
-        .map_err(|_| not_found())?;
-    let meta = opened.metadata().await.map_err(|_| not_found())?;
+    let meta = tokio::fs::metadata(&file).await.map_err(|_| not_found())?;
     if !meta.is_file() {
         return Err(not_found());
     }
@@ -516,27 +517,20 @@ pub async fn web_files(
     } else {
         None
     };
-    let (body, length, cache) = match bridged {
-        Some(html) => {
-            let length = html.len() as u64;
-            (Body::from(html), length, "no-cache")
-        }
+    let (mut response, cache) = match bridged {
+        Some(html) => (page_response(html, &request_headers), "no-cache"),
         None => (
-            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-                opened,
-                256 * 1024,
-            )),
-            meta.len(),
+            file_response(&state, &app, &file, &meta, &request_headers)
+                .await
+                .map_err(|_| not_found())?,
             "public, max-age=31536000, immutable",
         ),
     };
-    let mut response = Response::new(body);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(media_type(&file)),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -577,6 +571,58 @@ pub(crate) async fn may_open(state: &AppState, user: &AuthUser, app: &App) -> Ap
         .allowed)
 }
 
+/// A window page with RAST's scripts in it, compressed for who takes it.
+fn page_response(html: String, request_headers: &HeaderMap) -> Response {
+    let takes_gzip = encoding::accepted(request_headers).contains(&Encoding::Gzip);
+    let small = takes_gzip
+        .then(|| encoding::gzip(html.as_bytes()))
+        .flatten();
+    match small {
+        Some(small) => {
+            let mut response = small.into_response();
+            Encoding::Gzip.mark(response.headers_mut());
+            response
+        }
+        None => {
+            let mut response = html.into_response();
+            encoding::vary(response.headers_mut());
+            response
+        }
+    }
+}
+
+/// A file of an app's window, as it is or its compressed copy.
+async fn file_response(
+    state: &AppState,
+    app: &App,
+    file: &std::path::Path,
+    meta: &std::fs::Metadata,
+    request_headers: &HeaderMap,
+) -> std::io::Result<Response> {
+    let copies = &state.apps.copies;
+    let copy = copies.open(&state.config, app, file, meta, request_headers);
+    let (form, opened, length) = match copy.await {
+        Some((form, opened, length)) => (Some(form), opened, length),
+        None => (None, tokio::fs::File::open(file).await?, meta.len()),
+    };
+    // A file that grows meanwhile ends where its length says.
+    let body = tokio::io::AsyncReadExt::take(opened, length);
+    let body = tokio_util::io::ReaderStream::with_capacity(body, 256 * 1024);
+    let mut response = Response::new(Body::from_stream(body));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    match form {
+        Some(form) => {
+            form.mark(headers);
+            // For the window's download progress: what arrives is counted
+            // after the browser unpacked it.
+            headers.insert(WHOLE_SIZE, HeaderValue::from(meta.len()));
+        }
+        None => encoding::vary(headers),
+    }
+    Ok(response)
+}
+
 /// GET /api/appfiles/{appId}/{version}/{revision}/{*path} — a file of the
 /// app's window (the folder of its entry module), for accounts that may
 /// open the app. A version's files never change: cached for a year.
@@ -584,6 +630,7 @@ pub async fn files(
     State(state): State<AppState>,
     user: AuthUser,
     Path((app_id, version, revision, path)): Path<(String, String, u32, String)>,
+    request_headers: HeaderMap,
 ) -> AppResult<Response> {
     let app = state
         .apps
@@ -617,11 +664,15 @@ pub async fn files(
         // A web page's files are served only sandboxed (`/api/appweb`).
         return Err(AppError::NotFound("app file not found"));
     }
-    let bytes = tokio::fs::read(&file)
+    let meta = tokio::fs::metadata(&file)
+        .await
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .ok_or(AppError::NotFound("app file not found"))?;
+    let mime = media_type(&file);
+    let mut response = file_response(&state, &app, &file, &meta, &request_headers)
         .await
         .map_err(|_| AppError::NotFound("app file not found"))?;
-    let mime = media_type(&file);
-    let mut response = bytes.into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     headers.insert(

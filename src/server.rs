@@ -3,12 +3,14 @@
 //! listens until it is asked to stop ([`listen_until`]).
 
 use std::{
+    borrow::Cow,
     future::{Future, IntoFuture},
     net::SocketAddr,
     time::Duration,
 };
 
 use axum::{
+    body::Bytes,
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -17,7 +19,7 @@ use axum::{
 use rust_embed::RustEmbed;
 use tokio::net::TcpListener;
 
-use crate::state::AppState;
+use crate::{encoding, state::AppState};
 
 #[derive(RustEmbed)]
 #[folder = "frontend/dist/"]
@@ -82,7 +84,25 @@ pub async fn static_files(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let path = uri.path().trim_start_matches('/');
+    file_answer(uri.path(), &headers, built)
+}
+
+/// A file of the desktop's build.
+struct Asset {
+    data: Cow<'static, [u8]>,
+    hash: [u8; 32],
+}
+
+fn built(path: &str) -> Option<Asset> {
+    let file = Assets::get(path)?;
+    Some(Asset {
+        hash: file.metadata.sha256_hash(),
+        data: file.data,
+    })
+}
+
+fn file_answer(path: &str, headers: &HeaderMap, file: impl Fn(&str) -> Option<Asset>) -> Response {
+    let path = path.trim_start_matches('/');
     if path == "api" || path.starts_with("api/") {
         return (
             StatusCode::NOT_FOUND,
@@ -94,16 +114,20 @@ pub async fn static_files(
     }
 
     let candidate = if path.is_empty() { "index.html" } else { path };
-    if let Some(asset) = Assets::get(candidate) {
-        return asset_response(candidate, asset, is_immutable(candidate), &headers);
+    // The build's compressed copies are for `Accept-Encoding` alone.
+    if candidate.ends_with(".br") || candidate.ends_with(".gz") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    if let Some(asset) = file(candidate) {
+        return asset_response(candidate, asset, is_immutable(candidate), headers, file);
     }
     let looks_like_file = candidate
         .rsplit('/')
         .next()
         .is_some_and(|last| last.contains('.'));
     if !looks_like_file {
-        if let Some(index) = Assets::get("index.html") {
-            return asset_response("index.html", index, false, &headers);
+        if let Some(index) = file("index.html") {
+            return asset_response("index.html", index, false, headers, file);
         }
     }
     (StatusCode::NOT_FOUND, "not found").into_response()
@@ -121,13 +145,23 @@ fn is_immutable(path: &str) -> bool {
 
 fn asset_response(
     path: &str,
-    asset: rust_embed::EmbeddedFile,
+    asset: Asset,
     immutable: bool,
     request_headers: &HeaderMap,
+    file: impl Fn(&str) -> Option<Asset>,
 ) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let hash = asset.metadata.sha256_hash();
-    let etag = format!("\"{}\"", hex::encode(&hash[..8]));
+    // The build's compressed copy that the browser takes, if there is one.
+    let copy = encoding::accepted(request_headers)
+        .into_iter()
+        .find_map(|form| Some((form, file(&format!("{path}.{}", form.extension()))?)));
+    let form = copy.as_ref().map(|(form, _)| *form);
+    // Each form is a body of its own, and has a tag of its own.
+    let hash = hex::encode(&asset.hash[..8]);
+    let etag = match form {
+        Some(form) => format!("\"{hash}-{}\"", form.extension()),
+        None => format!("\"{hash}\""),
+    };
 
     // Conditional request support (used by the service worker / browser cache).
     if let Some(inm) = request_headers
@@ -140,6 +174,7 @@ fn asset_response(
                 header::ETAG,
                 HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
             );
+            encoding::vary(response.headers_mut());
             return response;
         }
     }
@@ -152,9 +187,18 @@ fn asset_response(
         "public, max-age=3600"
     };
 
-    let mut response = asset.data.into_owned().into_response();
+    // What is in the program goes out from there, without a copy of its own.
+    let mut response = match copy.map_or(asset, |(_, copy)| copy).data {
+        Cow::Borrowed(data) => Bytes::from_static(data),
+        Cow::Owned(data) => Bytes::from(data),
+    }
+    .into_response();
     *response.status_mut() = StatusCode::OK;
     let response_headers = response.headers_mut();
+    match form {
+        Some(form) => form.mark(response_headers),
+        None => encoding::vary(response_headers),
+    }
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(mime.as_ref())
@@ -186,6 +230,94 @@ mod tests {
     };
 
     use super::*;
+
+    /// A build with a page, a script in all three forms and a plain icon.
+    fn built_here(path: &str) -> Option<Asset> {
+        let data: &'static str = match path {
+            "index.html" => "<!doctype html>",
+            "assets/app-1a2b.js" => "the script itself",
+            "assets/app-1a2b.js.br" => "br",
+            "assets/app-1a2b.js.gz" => "gzip",
+            "icon.svg" => "<svg/>",
+            _ => return None,
+        };
+        // As the build does it: every file has its own.
+        let mut hash = [0; 32];
+        hash[..path.len().min(32)].copy_from_slice(&path.as_bytes()[..path.len().min(32)]);
+        Some(Asset {
+            data: Cow::Borrowed(data.as_bytes()),
+            hash,
+        })
+    }
+
+    async fn ask(path: &str, takes: &str, has: Option<&HeaderValue>) -> (Response, String) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, takes.parse().unwrap());
+        if let Some(etag) = has {
+            headers.insert(header::IF_NONE_MATCH, etag.clone());
+        }
+        let (parts, body) = file_answer(path, &headers, built_here).into_parts();
+        let body = axum::body::to_bytes(body, 4096).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        (Response::from_parts(parts, axum::body::Body::empty()), body)
+    }
+
+    #[tokio::test]
+    async fn the_desktops_files_go_out_in_the_smallest_form_the_browser_takes() {
+        let mut tags = Vec::new();
+        for (takes, expected, form) in [
+            ("gzip, deflate, br", "br", Some("br")),
+            ("gzip, deflate", "gzip", Some("gzip")),
+            ("identity", "the script itself", None),
+        ] {
+            let (response, body) = ask("/assets/app-1a2b.js", takes, None).await;
+            assert_eq!(body, expected);
+            let headers = response.headers();
+            let said = headers.get(header::CONTENT_ENCODING);
+            assert_eq!(said.map(|v| v.to_str().unwrap()), form);
+            assert_eq!(headers[header::VARY], "accept-encoding", "{takes}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/javascript");
+            let cache = headers[header::CACHE_CONTROL].to_str().unwrap();
+            assert!(cache.contains("immutable"));
+            // A browser that has this form is told so, with nothing in it.
+            let etag = headers[header::ETAG].clone();
+            let (again, body) = ask("/assets/app-1a2b.js", takes, Some(&etag)).await;
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
+            tags.push(etag);
+        }
+        tags.dedup();
+        assert_eq!(tags.len(), 3, "each form has a tag of its own: {tags:?}");
+        let (other, _) = ask("/assets/app-1a2b.js", "identity", Some(&tags[0])).await;
+        assert_eq!(other.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_file_without_a_copy_goes_out_as_it_is() {
+        let (icon, body) = ask("/icon.svg", "gzip, br", None).await;
+        assert_eq!(body, "<svg/>");
+        assert!(!icon.headers().contains_key(header::CONTENT_ENCODING));
+        // Any page address opens the desktop, with its security policy.
+        for path in ["/", "/files/shared"] {
+            let (page, body) = ask(path, "gzip, br", None).await;
+            assert_eq!(body, "<!doctype html>");
+            assert!(page.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+            assert_eq!(page.headers()[header::CACHE_CONTROL], "no-cache");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_copies_have_no_address_of_their_own() {
+        for path in [
+            "/assets/app-1a2b.js.br",
+            "/assets/app-1a2b.js.gz",
+            "/assets/gone.js",
+            "/api/nothing",
+        ] {
+            let (response, _) = ask(path, "gzip, br", None).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
 
     const GRACE: Duration = Duration::from_millis(800);
 
